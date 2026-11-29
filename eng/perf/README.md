@@ -65,3 +65,9 @@ Use Linux Release builds and the repository-pinned SDK. Warmup, operation counts
 When the repository moves to a new .NET runtime major, the gate deliberately fails because `runtimeMajor` no longer matches. Re-run all cases on the new runtime, inspect at least five repeated CI executions, update the checked-in budgets in a dedicated PR, and retain before/after artifacts in the PR discussion. A runtime migration must not silently inherit the previous runtime's allocation budget.
 
 Throughput and latency remain soft evidence in the existing performance workflows. They are not coupled to these deterministic allocation thresholds.
+
+## Exact-head RPC allocation evidence
+
+The separate [M01 evidence runner](../../doc/rpc-allocation-baseline.md) records generated TCP
+Unary logical and drain windows, original Session identity, unmodified raw process counters,
+and a delayed positive control. It never updates or replaces the regression budgets above.
