@@ -34,9 +34,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = '869607f760a6af10cd158f317fa0e2cc7cd0ed3a'
+          test "$(git rev-parse HEAD^)" = 'b70c048746ed150396dc70971eb227c22906d05f'
+          test "$(git rev-parse HEAD^^)" = '869607f760a6af10cd158f317fa0e2cc7cd0ed3a'
           test "$(git rev-parse HEAD^{tree})" != 'bfa3e737e061f66701e5697ceec8f64ecb674987'
-          test "$(git rev-parse 'HEAD^^{tree}')" = 'bfa3e737e061f66701e5697ceec8f64ecb674987'
+          test "$(git rev-parse 'HEAD^^^{tree}')" = 'bfa3e737e061f66701e5697ceec8f64ecb674987'
           git cat-file -e '2bc6e9f76e4990b7bafbee9196f69deb79bfe409^{commit}'
 
       - name: Install exact SDK with official SHA-512

@@ -11,7 +11,7 @@ import subprocess
 HOME = Path(__file__).resolve().parent
 FILES = ["D03Decode.csproj", "Program.cs"]
 PLAN = json.loads((HOME.parent / "plan.json").read_text())
-PROFILES = PLAN["chunkSizes"]
+PROFILES = PLAN["chunk"]
 
 
 def run(args, **kwargs):
