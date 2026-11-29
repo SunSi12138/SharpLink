@@ -1,0 +1,75 @@
+name: '#1001 T01 suspended SharedMemory read evidence'
+
+on:
+  push:
+    branches: [codex/t01-shm-read-evidence]
+
+permissions:
+  contents: read
+
+jobs:
+  paired-reader-allocation:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 16
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          dotnet-version: '10.0.115'
+      - name: Verify exact same-fixture control and candidate and take fresh receipts
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/evidence"
+          mkdir -p "$out"
+          # Bind source trees and a linear history, not mutable branch names or a
+          # particular author's commit metadata. Keep actual commit IDs for binary validation.
+          candidate=$(git rev-parse HEAD^)
+          control=$(git rev-parse HEAD^^)
+          base=$(git rev-parse HEAD^^^)
+          project=test/SharpLink.T01ReadEvidence/SharpLink.T01ReadEvidence.csproj
+          fixture=test/SharpLink.T01ReadEvidence
+          dll=$fixture/bin/Release/net10.0/SharpLink.Benchmarks.dll
+          git show -s --format='%H %P %T %s' HEAD "$candidate" "$control" "$base" > "$out/commits.txt"
+          test "$(git show -s --format=%P HEAD)" = "$candidate"
+          test "$(git show -s --format=%P "$candidate")" = "$control"
+          test "$(git show -s --format=%P "$control")" = "$base"
+          test "$(git rev-parse "$base^{tree}")" = 4778934708fb32429087652b299a1c205bf9a055
+          test "$(git rev-parse "$control^{tree}")" = d39ec6d72a0f4e67e859ce6a71b2370bc227f99a
+          test "$(git rev-parse "$candidate^{tree}")" = 14d677190325c53705a4fb21091fcb6820e64e52
+          test "$(git diff --numstat "$control" "$candidate")" = $'1\t0\tsrc/SharpLink.Runtime/Transport/SharedMemoryPipelines.cs'
+          test "$(git diff "$control" "$candidate" -- src | grep '^+ *\[AsyncMethodBuilder' | wc -l)" -eq 1
+          dotnet --info > "$out/dotnet.txt"
+          test "$(dotnet --version)" = 10.0.115
+          lscpu > "$out/cpu.txt"
+          python3 eng/t01-shm-read-evidence.py --self-test
+          for role in a b; do
+            sha=$control
+            if [[ "$role" == b ]]; then sha=$candidate; fi
+            path="$RUNNER_TEMP/t01-$role"
+            git worktree add --detach "$path" "$sha"
+            cp -R "$fixture" "$path/test/"
+            (
+              cd "$path"
+              sha256sum "$fixture/Program.cs" "$project" > "$out/$role-fixture.sha256"
+              dotnet build "$project" -c Release -m:1 -p:UseSharedCompilation=false
+              sha256sum "$dll" "$fixture/bin/Release/net10.0/SharpLink.Runtime.dll" > "$out/$role-binaries.sha256"
+            ) 2>&1 | tee "$out/$role-build.log"
+          done
+          cmp "$out/a-fixture.sha256" "$out/b-fixture.sha256"
+          python3 eng/t01-shm-read-evidence.py \
+            --a "$RUNNER_TEMP/t01-a/$dll" --a-sha "$control" \
+            --b "$RUNNER_TEMP/t01-b/$dll" --b-sha "$candidate" --out "$out"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: t01-shm-read-receipts
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 7
