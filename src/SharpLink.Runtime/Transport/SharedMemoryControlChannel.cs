@@ -196,7 +196,9 @@ internal sealed class SharedMemoryControlChannel : IAsyncDisposable
                         continue;
                     if ((pending & CloseBit) != 0)
                         _closeWriteStarted.TrySetResult();
-                    await WriteSignalsAsync((byte)pending).ConfigureAwait(false);
+                    signal[0] = (byte)pending;
+                    await _stream.WriteAsync(signal).ConfigureAwait(false);
+                    RecordWrittenNotifications(pending);
                     if ((pending & CloseBit) != 0)
                         return;
                 }
@@ -218,20 +220,18 @@ internal sealed class SharedMemoryControlChannel : IAsyncDisposable
         {
             MarkClosed();
         }
+    }
 
-        async ValueTask WriteSignalsAsync(byte value)
-        {
-            signal[0] = value;
-            await _stream.WriteAsync(signal).ConfigureAwait(false);
-            if ((value & DataAvailableSignal) != 0)
-                SharpLinkTelemetry.RecordSharedMemoryNotification("data");
-            if ((value & SpaceAvailableSignal) != 0)
-                SharpLinkTelemetry.RecordSharedMemoryNotification("space");
-            if ((value & DataWaiterArmedSignal) != 0)
-                SharpLinkTelemetry.RecordSharedMemoryNotification("data-waiter-armed");
-            if ((value & SpaceWaiterArmedSignal) != 0)
-                SharpLinkTelemetry.RecordSharedMemoryNotification("space-waiter-armed");
-        }
+    private static void RecordWrittenNotifications(int signals)
+    {
+        if ((signals & DataAvailableBit) != 0)
+            SharpLinkTelemetry.RecordSharedMemoryNotification("data");
+        if ((signals & SpaceAvailableBit) != 0)
+            SharpLinkTelemetry.RecordSharedMemoryNotification("space");
+        if ((signals & DataWaiterArmedBit) != 0)
+            SharpLinkTelemetry.RecordSharedMemoryNotification("data-waiter-armed");
+        if ((signals & SpaceWaiterArmedBit) != 0)
+            SharpLinkTelemetry.RecordSharedMemoryNotification("space-waiter-armed");
     }
 
     public ValueTask DisposeAsync()
