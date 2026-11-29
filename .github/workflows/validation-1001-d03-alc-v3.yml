@@ -1,0 +1,139 @@
+name: '#1001 D03 V3 control diagnostics'
+
+on:
+  push:
+    branches:
+      - codex/1001-d03-immutablearray
+    paths:
+      - .github/workflows/validation-1001-d03-alc-v3.yml
+      - eng/validation-1001-d03-alc-v3/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validation-1001-d03-alc-v3
+  cancel-in-progress: false
+
+jobs:
+  diagnostics:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_CLI_USE_MSBUILD_SERVER: '0'
+      MSBUILDDISABLENODEREUSE: '1'
+    steps:
+      - name: Checkout temporary verification
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify exact clean product parent and source baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = '869607f760a6af10cd158f317fa0e2cc7cd0ed3a'
+          test "$(git rev-parse HEAD^{tree})" != 'bfa3e737e061f66701e5697ceec8f64ecb674987'
+          test "$(git rev-parse 'HEAD^^{tree}')" = 'bfa3e737e061f66701e5697ceec8f64ecb674987'
+          git cat-file -e '2bc6e9f76e4990b7bafbee9196f69deb79bfe409^{commit}'
+
+      - name: Install exact SDK with official SHA-512
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/d03-v3-sdk"
+          archive="$RUNNER_TEMP/d03-v3-sdk.tar.gz"
+          mkdir -p "$sdk"
+          curl --proto '=https' --fail --silent --show-error --location --retry 2 --max-time 180 \
+            --output "$archive" \
+            https://dotnetcli.blob.core.windows.net/dotnet/Sdk/10.0.115/dotnet-sdk-10.0.115-linux-x64.tar.gz
+          printf '%s  %s\n' \
+            '01bf048cf0495a7ce76be07b9623d385c9d9f172237d0267ded25c31f4b19604d74f1d328d0ee5fe6bcfb23cb20c41fb072c9b84fce6582c20edb1e3d93ea012' \
+            "$archive" | sha512sum --check -
+          tar -xf "$archive" -C "$sdk"
+          test "$("$sdk/dotnet" --version)" = '10.0.115'
+
+      - name: Build exact audited functional arms and check generated wire
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 eng/validation-1001-d03-alc-v3/functional/prepare.py \
+            --repo "$GITHUB_WORKSPACE" --dotnet "$RUNNER_TEMP/d03-v3-sdk/dotnet" \
+            --work "$RUNNER_TEMP/d03-v3-exact"
+
+      - name: Compile actual generated ALC probes and validate emitted config and diff
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash eng/validation-1001-d03-alc-v3/prepare.sh "$RUNNER_TEMP/d03-v3-sdk/dotnet" \
+            "$RUNNER_TEMP/d03-v3-exact" "$RUNNER_TEMP/d03-v3-evidence"
+          cpu="$(python3 -c 'import os; print(max(os.sched_getaffinity(0)))')"
+          printf 'D03_V3_CPU=%s\n' "$cpu" >> "$GITHUB_ENV"
+
+      - name: Verify exact generated codec identities and wire without timing
+        shell: bash
+        env:
+          D03_V3_DIAGNOSTICS_AUTHORIZED: '1'
+        run: |
+          set -euo pipefail
+          python3 eng/validation-1001-d03-alc-v3/qualify.py check \
+            --dotnet "$RUNNER_TEMP/d03-v3-sdk/dotnet" --work "$RUNNER_TEMP/d03-v3-evidence" --cpu "$D03_V3_CPU"
+
+      - name: Run pinned same-binary A/A diagnostic
+        shell: bash
+        env:
+          D03_V3_DIAGNOSTICS_AUTHORIZED: '1'
+        run: |
+          set -euo pipefail
+          python3 eng/validation-1001-d03-alc-v3/qualify.py aa \
+            --dotnet "$RUNNER_TEMP/d03-v3-sdk/dotnet" --work "$RUNNER_TEMP/d03-v3-evidence" --cpu "$D03_V3_CPU"
+
+      - name: Run separate baseline Empty injection diagnostic after a valid A/A
+        shell: bash
+        env:
+          D03_V3_DIAGNOSTICS_AUTHORIZED: '1'
+        run: |
+          set -euo pipefail
+          python3 eng/validation-1001-d03-alc-v3/qualify.py sensitivity \
+            --dotnet "$RUNNER_TEMP/d03-v3-sdk/dotnet" --work "$RUNNER_TEMP/d03-v3-evidence" --cpu "$D03_V3_CPU"
+
+      - name: Classify diagnostics without authorizing candidate timing
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/d03-v3-evidence" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+          work = Path(sys.argv[1])
+          results = [json.loads((work/f"{phase}-summary.json").read_text()) for phase in ["check","aa","sensitivity"]]
+          if any(not x["valid"] or x["candidateTimingAuthorized"] is not False for x in results):
+              raise SystemExit("Invalid diagnostics/provenance.")
+          if not all(x["pass"] for x in results):
+              raise SystemExit("Valid diagnostics; precision or sensitivity did not qualify. No candidate timing occurred.")
+          print("Diagnostic controls distinguished. No candidate timing occurred or is authorized.")
+          PY
+
+      - name: Preserve exact functional provenance and all passing or failed diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: d03-v3-diagnostic-evidence-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/d03-v3-exact/manifest.json
+            ${{ runner.temp }}/d03-v3-exact/*/build.log
+            ${{ runner.temp }}/d03-v3-evidence/*/build.log
+            ${{ runner.temp }}/d03-v3-evidence/alc-manifest.json
+            ${{ runner.temp }}/d03-v3-evidence/exact-v2-manifest.json
+            ${{ runner.temp }}/d03-v3-evidence/host/bin/Host.runtimeconfig.json
+            ${{ runner.temp }}/d03-v3-evidence/generated-d03.diff
+            ${{ runner.temp }}/d03-v3-evidence/*/generated/**/*.cs
+            ${{ runner.temp }}/d03-v3-evidence/*-raw.jsonl
+            ${{ runner.temp }}/d03-v3-evidence/*-host.jsonl
+            ${{ runner.temp }}/d03-v3-evidence/*-summary.json
+            ${{ runner.temp }}/d03-v3-evidence/*-stderr.log
+            eng/validation-1001-d03-alc-v3/plan.json
+          if-no-files-found: warn
+          retention-days: 14
