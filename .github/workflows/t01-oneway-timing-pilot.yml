@@ -1,0 +1,86 @@
+name: '#1001 T01 sustained OneWay dev cadence pilot'
+
+on:
+  push:
+    branches: [codex/t01-shm-read-evidence]
+    paths: [.github/workflows/t01-oneway-timing-pilot.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  dev-cadence:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 12
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          dotnet-version: '10.0.115'
+      - name: Build verified dev and run only predeclared positive-cadence trials
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/evidence"
+          mkdir -p "$out"
+          dev=2bc6e9f76e4990b7bafbee9196f69deb79bfe409
+          candidate=f2e6259b1bd598c2e6ece987be0114fceb15b324
+          test "$(git rev-parse HEAD^)" = "$candidate"
+          test "$(git rev-parse "$dev^{tree}")" = 4778934708fb32429087652b299a1c205bf9a055
+          test "$(git rev-parse "$candidate^{tree}")" = 14d677190325c53705a4fb21091fcb6820e64e52
+          git show -s --format='%H %P %T %s' HEAD "$dev" "$candidate" > "$out/commits.txt"
+          dotnet --info > "$out/dotnet.txt"
+          lscpu > "$out/cpu.txt"
+          cpus=$(python3 -c 'import os; a=sorted(os.sched_getaffinity(0)); assert len(a)>=2; print(",".join(map(str,a[:2])))')
+          printf '%s\n' "$cpus" > "$out/affinity.txt"
+          test "$(dotnet --version)" = 10.0.115
+          dir="$RUNNER_TEMP/t01-oneway-pilot-dev"
+          git worktree add --detach "$dir" "$dev"
+          fixture=test/SharpLink.T01OneWayPilot
+          cp -R "$fixture" "$dir/test/"
+          cd "$dir"
+          sha256sum "$fixture"/*.cs "$fixture"/*.csproj > "$out/fixture.sha256"
+          taskset -c "$cpus" dotnet build "$fixture/SharpLink.T01OneWayPilot.csproj" -c Release \
+            -m:1 -p:UseSharedCompilation=false 2>&1 | tee "$out/dev-build.log"
+          bin="$fixture/bin/Release/net10.0"
+          strings -e l "$bin/SharpLink.Runtime.dll" | grep -Fx "3.0.0+$dev"
+          sha256sum "$bin/SharpLink.Benchmarks.dll" "$bin/SharpLink.Runtime.dll" > "$out/binaries.sha256"
+          for rate in 2000 4000 8000; do
+            date -u +%FT%TZ > "$out/dev-$rate-start.txt"
+            timeout 70s taskset -c "$cpus" dotnet "$bin/SharpLink.Benchmarks.dll" \
+              --pilot "$rate" > "$out/dev-$rate.json" 2> "$out/dev-$rate.stderr"
+            date -u +%FT%TZ > "$out/dev-$rate-end.txt"
+          done
+          python3 - "$out" "$dev" <<'PY'
+          import json, sys
+          from pathlib import Path
+          out, sha = Path(sys.argv[1]), sys.argv[2]
+          rows = []
+          for rate in (2000, 4000, 8000):
+              r = json.loads((out / f"dev-{rate}.json").read_text())
+              assert r["phase"] == "dev-only feasibility" and r["runtimeAssembly"].endswith("+"+sha)
+              assert r["runtime"] == ".NET 10.0.15" and r["valid"] and r["final"]["IsDrained"], r
+              w = r["measured"]
+              assert w["OfferedRate"] == rate and w["Seconds"] == 10 and w["Planned"] == rate*10
+              assert w["Planned"] == w["Succeeded"] + w["Errors"] + w["MissedCadenceOffers"]
+              assert w["Succeeded"] == r["delivered"] and w["Errors"] == 0
+              rows.append(dict(rate=rate, qualified=r["cadenceQualified"], delivered=r["delivered"],
+                               maxBacklog=w["MaxDeliveryBacklog"], maxSendBytes=w["MaxClientSendBytes"],
+                               cpuTicksIncludingDrainPerDelivery=r["cpuTicksIncludingDrainPerDelivery"],
+                               callerP99Microseconds=w["CallerP99Microseconds"]))
+          (out / "pilot-summary.json").write_text(json.dumps(rows, indent=2) + "\n")
+          assert any(r["qualified"] for r in rows), "No predeclared dev rate achieved positive cadence."
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: t01-oneway-timing-pilot-receipts
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 7
