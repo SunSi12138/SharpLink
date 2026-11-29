@@ -446,6 +446,9 @@ public static class SharpLinkTelemetry
         }
     }
 
+    internal static string GetMetricStatusName(SharpLinkErrorCode code)
+        => Enum.GetName(code) ?? code.ToString();
+
     private static void RecordCallMetric(
         Counter<long> instrument,
         long value,
@@ -462,7 +465,7 @@ public static class SharpLinkTelemetry
             { "rpc.sharplink.method_id", method.MethodId }
         };
         if (status is { } code)
-            tags.Add("rpc.sharplink.status", code.ToString());
+            tags.Add("rpc.sharplink.status", GetMetricStatusName(code));
         SharpLinkTelemetryObserverIsolation.Add(instrument, value, tags);
     }
 
@@ -549,7 +552,7 @@ public static class SharpLinkTelemetry
                     { "rpc.side", _side },
                     { "rpc.sharplink.contract_id", _method.ContractId },
                     { "rpc.sharplink.method_id", _method.MethodId },
-                    { "rpc.sharplink.status", status?.ToString() ?? "Ok" }
+                    { "rpc.sharplink.status", status is { } code ? GetMetricStatusName(code) : "Ok" }
                 };
                 SharpLinkTelemetryObserverIsolation.Record(
                     RequestDuration,
