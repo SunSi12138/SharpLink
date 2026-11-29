@@ -163,6 +163,7 @@ internal sealed class SharedMemoryPipeReader : PipeReader
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public override async ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
     {
         if (Interlocked.CompareExchange(ref _readOperationPending, 1, 0) != 0)
