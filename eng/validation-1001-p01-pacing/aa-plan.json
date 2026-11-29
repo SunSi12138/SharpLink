@@ -1,0 +1,15 @@
+{
+  "scope": "One baseline-only hosted fixed-rate c8 A/A feasibility cell; not high-rate capacity or merge evidence",
+  "source": "2bc6e9f76e4990b7bafbee9196f69deb79bfe409",
+  "tree": "4778934708fb32429087652b299a1c205bf9a055",
+  "count": 65536,
+  "rate": 1000,
+  "sessions": 8,
+  "pairOrder": [["R","C"],["C","R"],["C","R"],["R","C"]],
+  "maxPercent": 2.0,
+  "maxBytesPerRpc": 4.0,
+  "windowScope": "receiver-process/header-to-physical-drain",
+  "counterScope": "Receiver/TCP process only, excludes separate issuer process and raw serialization, uses precise total managed allocation and total user+system process CPU",
+  "p99Scope": "success actual start to terminal and success intended schedule to terminal; conditional metrics do not conceal loss",
+  "hardStop": "Stop after the first independently revalidated ineligible workload, malformed session/digest/counter/clock receipt, or runner identity change. Preserve partial raw/summary. Otherwise run all four pairs regardless of numeric drift. Never run A/B."
+}

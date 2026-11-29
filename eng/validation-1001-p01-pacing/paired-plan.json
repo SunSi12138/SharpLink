@@ -1,0 +1,13 @@
+{
+  "baseCommit": "2bc6e9f76e4990b7bafbee9196f69deb79bfe409",
+  "baseTree": "4778934708fb32429087652b299a1c205bf9a055",
+  "candidateTree": "c13129ed7922b1757cafbb36df0e79eb5e3076e3",
+  "candidateReceipt": "f36218b28ad848967028351a2b4442619c43ae76",
+  "pairOrderAB": [["R","C"],["C","R"],["C","R"],["R","C"],["C","R"],["R","C"],["R","C"],["C","R"]],
+  "bootstrapResamples": 20000,
+  "bootstrapSeed": 10010091,
+  "minimumThroughputRatio": 0.98,
+  "maximumCostRatio": 1.02,
+  "maximumAllocationUpperBytesPerRpc": -16.0,
+  "rule": "A/A then AB/BA same job and runner. A/A hard failure blocks A/B; numerical A/A failure alone allows unchanged A/B as exploratory. A/B hard failure retains partial data and stops; no qualification or merge. Fixed-rate 1k/s c8 only."
+}
