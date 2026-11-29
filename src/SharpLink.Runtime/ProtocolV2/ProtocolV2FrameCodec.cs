@@ -98,17 +98,33 @@ public static class ProtocolV2FrameParser
                 $"Frame payload length {payloadLength} exceeds the {limitKind} maximum of {maxFramePayloadBytes} bytes.");
         }
 
-        var type = ParseType(typeRaw);
-        var flags = ParseFlags(flagsRaw);
+        var type = (ProtocolV2FrameType)typeRaw;
+        var flags = (ProtocolV2FrameFlags)flagsRaw;
         var requestId = unchecked((ulong)requestIdBits);
-        ValidateHeader(type, flags, requestId);
-        if (NStudyWire.IsBindingFrame(type))
-            NStudyWire.ValidateLength(type, payloadLength);
+        // These two fully classified headers need no control-frame dispatch. All
+        // other headers still go through the original validation before waiting for payload.
+        const ProtocolV2FrameFlags optional =
+            ProtocolV2FrameFlags.HasTimeBudget | ProtocolV2FrameFlags.Cancellable;
+        var plainRequest = type == ProtocolV2FrameType.Request &&
+                           (flags & ~optional) == ProtocolV2FrameFlags.HasReturn;
+        var plainRpc = requestId != 0 && (plainRequest ||
+            (type == ProtocolV2FrameType.Response && flags == ProtocolV2FrameFlags.None));
+        if (!plainRpc)
+        {
+            type = ParseType(typeRaw);
+            flags = ParseFlags(flagsRaw);
+            ValidateHeader(type, flags, requestId);
+            if (NStudyWire.IsBindingFrame(type))
+                NStudyWire.ValidateLength(type, payloadLength);
+        }
         if (buffer.Length - ProtocolV2Constants.HeaderBytes < payloadLength)
             return false;
 
         payload = buffer.Slice(ProtocolV2Constants.HeaderBytes, payloadLength);
-        ValidatePayloadShape(type, flags, payload, limits);
+        if (!plainRpc)
+            ValidatePayloadShape(type, flags, payload, limits);
+        else if (plainRequest)
+            ValidateRequestPayload(payload, flags, limits.MaxMetadataBytes);
         header = new ProtocolV2FrameHeader(type, flags, requestId);
         buffer = buffer.Slice(ProtocolV2Constants.HeaderBytes + payloadLength);
         return true;
