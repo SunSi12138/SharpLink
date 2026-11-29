@@ -39,6 +39,12 @@ public static class Program
             return;
         }
         if (args.Length > 0 && string.Equals(
+            args[0], "--wakeup-late-registration-evidence", StringComparison.Ordinal))
+        {
+            WakeupLateRegistrationEvidenceRunner.Run(args[1..]);
+            return;
+        }
+        if (args.Length > 0 && string.Equals(
             args[0], "--allocation-gate-self-test", StringComparison.Ordinal))
         {
             AllocationGateRunner.RunSelfTests(args[1..]);
