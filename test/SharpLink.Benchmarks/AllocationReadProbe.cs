@@ -20,6 +20,13 @@ internal sealed class AllocationReadProbe
 
     internal IServerTransportListener Wrap(IServerTransportListener listener) => new ObservedListener(listener, this);
 
+    internal PipeReader Observe(SharedMemoryPipeReader inner)
+    {
+        var reader = new ObservedReader(inner);
+        Volatile.Write(ref _reader, reader);
+        return reader;
+    }
+
     private sealed class ObservedListener(IServerTransportListener inner, AllocationReadProbe probe)
         : IServerTransportListener, IPerformanceProfileAwareTransport
     {
@@ -28,9 +35,7 @@ internal sealed class AllocationReadProbe
         public async ValueTask<ITransportConnection> AcceptAsync(CancellationToken cancellationToken = default)
         {
             var connection = await inner.AcceptAsync(cancellationToken).ConfigureAwait(false);
-            var reader = new ObservedReader((SharedMemoryPipeReader)connection.Input);
-            Volatile.Write(ref probe._reader, reader);
-            return new ObservedConnection(connection, reader);
+            return new ObservedConnection(connection, probe.Observe((SharedMemoryPipeReader)connection.Input));
         }
 
         public ValueTask DisposeAsync() => inner.DisposeAsync();
@@ -52,7 +57,8 @@ internal sealed class AllocationReadProbe
     private sealed class ObservedReader(SharedMemoryPipeReader inner) : PipeReader
     {
         private readonly Lock _gate = new();
-        private ValueTask<ReadResult> _lastRead;
+        private long _readGeneration;
+        private long _pendingReadGeneration;
         private bool _closed;
 
         internal bool HasPendingRead
@@ -60,15 +66,26 @@ internal sealed class AllocationReadProbe
             get
             {
                 lock (_gate)
-                    return !_closed && !_lastRead.IsCompleted && inner.HasPendingDataWait;
+                {
+                    var generation = Volatile.Read(ref _readGeneration);
+                    return !_closed &&
+                           generation != 0 &&
+                           generation == _pendingReadGeneration &&
+                           inner.HasPendingDataWait &&
+                           generation == Volatile.Read(ref _readGeneration);
+                }
             }
         }
 
         public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
         {
+            // Advance before calling inner so HasPendingRead cannot attribute a new
+            // pulse wait to the previously published read. Examine the ValueTask only
+            // before giving it to the consumer: a pooled source is reset by GetResult.
+            var generation = Interlocked.Increment(ref _readGeneration);
             var read = inner.ReadAsync(cancellationToken);
             lock (_gate)
-                _lastRead = read;
+                _pendingReadGeneration = read.IsCompleted ? 0 : generation;
             return read;
         }
 
