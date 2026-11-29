@@ -1,0 +1,120 @@
+name: '#1001 D03 decoder timing validation'
+
+on:
+  push:
+    branches:
+      - codex/1001-d03-immutablearray
+    paths:
+      - .github/workflows/validation-1001-d03-decoder.yml
+      - eng/validation-1001-d03/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validation-1001-d03-decoder
+  cancel-in-progress: false
+
+jobs:
+  decoder:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_CLI_USE_MSBUILD_SERVER: '0'
+      MSBUILDDISABLENODEREUSE: '1'
+    steps:
+      - name: Checkout validation commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify exact base and candidate ancestry
+        shell: bash
+        run: |
+          set -euo pipefail
+          readarray -t source_pair < <(python3 - <<'PY'
+          import json
+          from pathlib import Path
+          plan = json.loads(Path('eng/validation-1001-d03/plan.json').read_text())
+          print(plan['base'])
+          print(plan['candidate'])
+          PY
+          )
+          [[ "${#source_pair[@]}" -eq 2 ]]
+          [[ "$(git rev-parse HEAD^)" == "${source_pair[1]}" ]]
+          [[ "$(git rev-parse HEAD^^)" == "${source_pair[0]}" ]]
+
+      - name: Install exact same-feature-band SDK and verify checksum
+        id: sdk
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/d03-sdk.tar.gz"
+          sdk="$RUNNER_TEMP/d03-sdk"
+          mkdir -p "$sdk"
+          curl --proto '=https' --fail --silent --show-error --location --retry 2 --max-time 180             --output "$archive"             https://dotnetcli.blob.core.windows.net/dotnet/Sdk/10.0.115/dotnet-sdk-10.0.115-linux-x64.tar.gz
+          printf '%s  %s\n'             '01bf048cf0495a7ce76be07b9623d385c9d9f172237d0267ded25c31f4b19604d74f1d328d0ee5fe6bcfb23cb20c41fb072c9b84fce6582c20edb1e3d93ea012'             "$archive" | sha512sum --check -
+          tar -xf "$archive" -C "$sdk"
+          [[ "$("$sdk/dotnet" --version)" == '10.0.115' ]]
+
+      - name: Prepare both Release arms and check wire byte equality
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 eng/validation-1001-d03/run.py prepare             --dotnet "$RUNNER_TEMP/d03-sdk/dotnet"             --repo "$GITHUB_WORKSPACE"             --work "$RUNNER_TEMP/d03-evidence"
+          cpu="$(python3 -c 'import os; print(max(os.sched_getaffinity(0)))')"
+          printf 'D03_CPU=%s\n' "$cpu" >> "$GITHUB_ENV"
+
+      - name: Qualify same-binary A/A
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 eng/validation-1001-d03/run.py aa             --dotnet "$RUNNER_TEMP/d03-sdk/dotnet"             --work "$RUNNER_TEMP/d03-evidence" --cpu "$D03_CPU"
+
+      - name: Measure paired D03 only after qualified A/A
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 eng/validation-1001-d03/run.py ab             --dotnet "$RUNNER_TEMP/d03-sdk/dotnet"             --work "$RUNNER_TEMP/d03-evidence" --cpu "$D03_CPU"
+
+      - name: Run ordinary integration on the exact product after timing
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' }}
+        shell: bash
+        env:
+          TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+          TUNIT_MAX_PARALLEL_TESTS: '8'
+        run: |
+          set -euo pipefail
+          dotnet="$RUNNER_TEMP/d03-sdk/dotnet"
+          product="$RUNNER_TEMP/d03-integration-product"
+          results="$RUNNER_TEMP/d03-evidence/integration"
+          mkdir -p "$results"
+          git worktree add --detach "$product" "$(git rev-parse HEAD^)"
+          cd "$product"
+          "$dotnet" build test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj \
+            -c Release -m:1 -nodeReuse:false -p:UseSharedCompilation=false \
+            2>&1 | tee "$results/build.log"
+          "$dotnet" run -c Release --no-build --project test/SharpLink.IntegrationTests -- \
+            --maximum-parallel-tests 1 --timeout 360s --output Detailed \
+            --github-reporter-style full --no-progress --results-directory "$results" \
+            --junit-output-path "$results/junit.xml" \
+            --diagnostic --diagnostic-verbosity Trace --diagnostic-output-directory "$results" \
+            2>&1 | tee "$results/run.log"
+
+      - name: Preserve passing or failed raw evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: d03-decoder-evidence-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/d03-evidence/manifest.json
+            ${{ runner.temp }}/d03-evidence/*-raw.jsonl
+            ${{ runner.temp }}/d03-evidence/*-summary.json
+            ${{ runner.temp }}/d03-evidence/*/build.log
+            ${{ runner.temp }}/d03-evidence/wire/*.bin
+            ${{ runner.temp }}/d03-evidence/integration/
+            eng/validation-1001-d03/plan.json
+          if-no-files-found: warn
+          retention-days: 14
