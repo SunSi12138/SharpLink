@@ -1,0 +1,66 @@
+name: '#1001 P01 pacing baseline'
+on:
+  push:
+    branches: [codex/1001-p01]
+    paths: [.github/workflows/validation-1001-p01-pacing.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  pacing-baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_CLI_USE_MSBUILD_SERVER: '0'
+      MSBUILDDISABLENODEREUSE: '1'
+    steps:
+      - name: Checkout read-only validation
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Install pinned SDK
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: '10.0.115'
+      - name: Verify source and runner
+        working-directory: eng/validation-1001-p01-pacing
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 2bc6e9f76e4990b7bafbee9196f69deb79bfe409
+          git diff --name-only HEAD^ HEAD > changed-files.txt
+          if grep -Ev '^(\.github/workflows/validation-1001-p01-pacing\.yml|eng/validation-1001-p01-pacing/)' changed-files.txt; then exit 1; fi
+          sha256sum -c frozen.sha256
+          test "$(dotnet --version)" = 10.0.115
+          test "$(uname -m)" = x86_64
+          dotnet --info | tee dotnet-info.txt
+          dotnet --list-runtimes | grep -F 'Microsoft.NETCore.App 10.0.15'
+          lscpu | tee lscpu.txt
+          taskset -c 0 true
+          taskset -c 1-3 true
+          ln -s "$(dirname "$(readlink -f "$(command -v dotnet)")")" ../.sharplink-sdk-10.0.115
+      - name: Build stock launcher and run only no-RPC controls
+        working-directory: eng/validation-1001-p01-pacing
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/eng/validation-1001-p01-pacing"
+          taskset -c 1-3 dotnet build probe/P01Pace.csproj -c Release -m:1 /nodeReuse:false -p:UseSharedCompilation=false -o "$PWD/bin" 2>&1 | tee build.log
+          sha256sum bin/P01Pace.{dll,runtimeconfig.json} > binary.sha256
+          PYTHONDONTWRITEBYTECODE=1 python3 run-isolated.py calibration 2>&1 | tee calibration-session.log
+          cat calibration/summary.json
+      - name: Upload raw measurements and logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: p01-pacing-${{ github.sha }}
+          path: |
+            eng/validation-1001-p01-pacing/calibration/**
+            eng/validation-1001-p01-pacing/*.log
+            eng/validation-1001-p01-pacing/*.txt
+            eng/validation-1001-p01-pacing/*.sha256
+          retention-days: 14
+          if-no-files-found: warn
