@@ -1,0 +1,11 @@
+{
+  "base": "2bc6e9f76e4990b7bafbee9196f69deb79bfe409",
+  "candidate": "76baaa2785a4058a4eb09e418d283d243acf3d1d",
+  "runtime": ".NET 10.0.15",
+  "sdk": "10.0.115",
+  "iterations": 200000,
+  "pairs": 6,
+  "modes": ["format-old", "format-new", "off", "failed", "duration", "both", "both-inject"],
+  "noTiming": true,
+  "criteria": "Counter/histogram separately each improve by the same positive exact bytes/scope as direct formatting; both sum, disabled unchanged, existing positive injection detected, all per-mode measurements identical within each arm. No throughput or no-regression claim."
+}
