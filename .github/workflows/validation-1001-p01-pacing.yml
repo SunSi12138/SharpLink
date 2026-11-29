@@ -1,0 +1,133 @@
+name: '#1001 P01 pacing and exact-dev TCP'
+on:
+  push:
+    branches: [codex/1001-p01]
+    paths: [.github/workflows/validation-1001-p01-pacing.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  pacing-and-dev-tcp:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_CLI_USE_MSBUILD_SERVER: '0'
+      MSBUILDDISABLENODEREUSE: '1'
+      P01_BASE: 2bc6e9f76e4990b7bafbee9196f69deb79bfe409
+      P01_BASE_TREE: 4778934708fb32429087652b299a1c205bf9a055
+    steps:
+      - name: Checkout read-only validation
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install pinned SDK
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: '10.0.115'
+      - name: Verify validation-only ancestry and exact-dev source
+        working-directory: eng/validation-1001-p01-pacing
+        shell: bash
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$P01_BASE" HEAD^
+          test "$(git rev-parse 'HEAD^{tree}')" != "$P01_BASE_TREE"
+          test "$(git rev-parse 'HEAD^1^{tree}')" = "$P01_BASE_TREE"
+          test "$(git rev-parse "$P01_BASE^{tree}")" = "$P01_BASE_TREE"
+          git diff --name-only "$P01_BASE" HEAD > changed-files.txt
+          if grep -Ev '^(.github/workflows/validation-1001-p01-pacing.yml|eng/validation-1001-p01-pacing/)' changed-files.txt; then exit 1; fi
+          sha256sum -c frozen.sha256
+          test "$(dotnet --version)" = 10.0.115
+          test "$(uname -m)" = x86_64
+          dotnet --info | tee dotnet-info.txt
+          dotnet --list-runtimes | grep -F 'Microsoft.NETCore.App 10.0.15'
+          lscpu | tee lscpu.txt
+          {
+            echo "No physical-core reservation claimed."
+            for n in 0 1 2 3; do
+              p="/sys/devices/system/cpu/cpu$n/topology/thread_siblings_list"
+              printf 'cpu%s siblings: ' "$n"
+              if [[ -r "$p" ]]; then cat "$p"; else echo unobserved; fi
+            done
+            cat /proc/self/cgroup
+          } | tee affinity-and-siblings.txt
+          taskset -c 0 true
+          taskset -c 1-3 true
+          ln -s "$(dirname "$(readlink -f "$(command -v dotnet)")")" ../.sharplink-sdk-10.0.115
+          exact="$RUNNER_TEMP/p01-exact-dev"
+          git worktree add --detach "$exact" "$P01_BASE"
+          test "$(git -C "$exact" rev-parse HEAD)" = "$P01_BASE"
+          test "$(git -C "$exact" rev-parse 'HEAD^{tree}')" = "$P01_BASE_TREE"
+          test -z "$(git -C "$exact" status --porcelain)"
+          printf 'P01_EXACT_DEV=%s\n' "$exact" >> "$GITHUB_ENV"
+          printf '%s %s parent-tree=%s\n' "$P01_BASE" "$P01_BASE_TREE" "$(git rev-parse 'HEAD^1^{tree}')" > exact-dev.txt
+      - name: Audited builds before any measurement
+        working-directory: eng/validation-1001-p01-pacing
+        shell: bash
+        run: |
+          set -euo pipefail
+          here="$PWD"
+          (
+            cd "$P01_EXACT_DEV"
+            taskset -c 1-3 dotnet build "$here/probe/P01Pace.csproj" -c Release -m:1 /nodeReuse:false -p:UseSharedCompilation=false -o "$here/bin"
+          ) 2>&1 | tee build.log
+          (
+            cd "$P01_EXACT_DEV"
+            taskset -c 1-3 dotnet build "$here/tcp-probe/TcpTracking.csproj" -c Release -m:1 /nodeReuse:false \
+              -p:UseSharedCompilation=false -p:SharpLinkTree="$P01_EXACT_DEV" -o "$here/tcp-bin"
+          ) 2>&1 | tee tcp-build.log
+          test "$(git -C "$P01_EXACT_DEV" rev-parse HEAD)" = "$P01_BASE"
+          test -z "$(git -C "$P01_EXACT_DEV" status --porcelain)"
+          sha256sum bin/P01Pace.{dll,runtimeconfig.json} tcp-bin/SharpLink.{Benchmarks,Server}.dll > binary.sha256
+          stub="$(find tcp-probe/obj/Generated -type f -name 'IP01TrackingService*Stub.g.cs' -print -quit)"
+          test -n "$stub"
+          grep -F 'SupportsCancellation = true' "$stub" | tee generated-tracking.txt
+          grep -F 'impl.TrackedAsync' "$stub" | tee -a generated-tracking.txt
+      - name: Fresh same-runner positive pause and no-RPC eligibility
+        id: fresh
+        working-directory: eng/validation-1001-p01-pacing
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e calibration && test ! -e tcp-reviewed.json
+          PYTHONDONTWRITEBYTECODE=1 python3 run-isolated.py calibration 2>&1 | tee calibration-session.log
+          PYTHONDONTWRITEBYTECODE=1 python3 verify-hosted.py calibration --guard same-run-gate.json | tee -a "$GITHUB_OUTPUT"
+          cat calibration/summary.json
+      - name: Record failed no-RPC eligibility without launching TCP
+        if: steps.fresh.outputs.eligible == 'false'
+        shell: bash
+        run: echo 'The fresh no-RPC fixture was ineligible. Exact-dev TCP was skipped; a green workflow is not pacing or RPC qualification.' >> "$GITHUB_STEP_SUMMARY"
+      - name: One bounded exact-dev TCP cell, no candidate
+        if: steps.fresh.outputs.eligible == 'true'
+        working-directory: eng/validation-1001-p01-pacing
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum -c binary.sha256
+          PYTHONDONTWRITEBYTECODE=1 python3 verify-hosted.py before-tcp --guard same-run-gate.json
+          PYTHONDONTWRITEBYTECODE=1 python3 run-isolated.py tcp --tcp "$PWD/tcp-bin/SharpLink.Benchmarks.dll" 2>&1 | tee tcp-session.log
+          PYTHONDONTWRITEBYTECODE=1 python3 verify-hosted.py tcp --guard same-run-gate.json --binary "$PWD/tcp-bin/SharpLink.Benchmarks.dll"
+          {
+            echo 'Exact-dev baseline only, no A/A, no A/B, no merge evidence.'
+            echo '```json'
+            cat tcp-reviewed.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload raw measurements and logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: p01-exact-dev-tcp-${{ github.sha }}
+          path: |
+            eng/validation-1001-p01-pacing/calibration/**
+            eng/validation-1001-p01-pacing/tcp/dev-only/**
+            eng/validation-1001-p01-pacing/tcp/summary.json
+            eng/validation-1001-p01-pacing/tcp/manifest.json
+            eng/validation-1001-p01-pacing/*.json
+            eng/validation-1001-p01-pacing/*.log
+            eng/validation-1001-p01-pacing/*.txt
+            eng/validation-1001-p01-pacing/*.sha256
+          retention-days: 14
+          if-no-files-found: warn
