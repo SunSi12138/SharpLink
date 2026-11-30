@@ -1,0 +1,46 @@
+# Temporary evidence branch only. Do not merge this workflow or its fixture.
+name: C04 Windows paired TCP timing
+on:
+  push:
+    branches: ['codex/verify-c04-win-1020-dev29-c8']
+
+permissions:
+  contents: read
+
+jobs:
+  paired:
+    runs-on: windows-2025
+    timeout-minutes: 105
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
+      DOTNET_NOLOGO: '1'
+      DOTNET_CLI_USE_MSBUILD_SERVER: '0'
+      MSBUILDDISABLENODEREUSE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Isolate the SDK
+        shell: pwsh
+        run: |
+          "DOTNET_INSTALL_DIR=$env:RUNNER_TEMP/c04sdk" >> $env:GITHUB_ENV
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: '10.0.115'
+      - name: Compare pristine commits on one runner
+        shell: pwsh
+        run: ./eng/c04-same-runner/replay.ps1
+      - name: Always retain evidence and the exact fixture
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: c04-windows-paired-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            c04-results/
+            eng/c04-same-runner/
+            .github/workflows/c04-same-runner.yml
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 30
