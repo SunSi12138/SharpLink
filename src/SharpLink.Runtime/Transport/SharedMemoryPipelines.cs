@@ -163,6 +163,7 @@ internal sealed class SharedMemoryPipeReader : PipeReader
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public override async ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
     {
         if (Interlocked.CompareExchange(ref _readOperationPending, 1, 0) != 0)
@@ -201,7 +202,9 @@ internal sealed class SharedMemoryPipeReader : PipeReader
                 {
                     SharpLinkTelemetry.RecordSharedMemoryWait("reader");
                     _control.SignalDataWaiterArmed();
-                    await _control.WaitForDataAsync(cancellationToken).ConfigureAwait(false);
+                    using var registration = _control.ArmDataWait(cancellationToken);
+                    _ = await _control.WaitForDataPulseAsync().ConfigureAwait(false);
+                    _control.CheckDataWait(cancellationToken);
                 }
                 catch (SharpLinkException exception) when (
                     _control.IsClosed && exception.Code == SharpLinkErrorCode.ConnectionClosed)
