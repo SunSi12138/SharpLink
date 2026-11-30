@@ -20,7 +20,7 @@
     <PackageVersion Include="System.Threading.RateLimiting" Version="11.0.0" />
     <!--  第三方依赖  -->
     <PackageVersion Include="SharpPack" Version="2.0.0" />
-    <PackageVersion Include="ZstdSharp.Port" Version="[0.8.8]" />
+    <PackageVersion Include="ZstdSharp.Port" Version="[0.9.1]" />
     <PackageVersion Include="BenchmarkDotNet" Version="0.15.8" />
     <PackageVersion Include="PublicApiGenerator" Version="11.5.4" />
     <PackageVersion Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="11.0.0" />

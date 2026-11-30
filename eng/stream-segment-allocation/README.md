@@ -13,7 +13,7 @@ cannot be treated as a pass merely because the test process exits successfully.
 The `Stream Segment Pool` Actions workflow runs on pushes to
 `codex/p01-stream-segment-pool`, relevant pull requests, or manual dispatch.
 `run.py` deliberately refuses local allocation runs. The baseline is the exact
-post-#1010 dev commit `87c2a6faceee93bdac52dff9657c6f7e62b67ed0`; the candidate
+post-#1010 dev commit `008489317b8e1744440845c32dc329176043d140`; the candidate
 is the checked-out commit, not a moving `dev` ref or a PR merge commit.
 
 The runner creates separate detached worktrees and builds both with the same SDK,

@@ -14,7 +14,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 PROBE = Path("eng/stream-segment-allocation")
 RUNTIME = Path("src/SharpLink.Runtime/PooledAsyncStreamDispatcher.cs")
-BASELINE = "87c2a6faceee93bdac52dff9657c6f7e62b67ed0"
+BASELINE = "008489317b8e1744440845c32dc329176043d140"
 ENV = dict(os.environ, DOTNET_TieredCompilation="0", DOTNET_gcServer="0",
            DOTNET_CLI_TELEMETRY_OPTOUT="1")
 

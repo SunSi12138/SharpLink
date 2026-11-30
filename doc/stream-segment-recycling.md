@@ -2,7 +2,7 @@
 
 This change replaces only the instance `_freeSegments` container in
 `PooledAsyncStreamDispatcher<T>`. The reviewed baseline is
-[`dev@87c2a6faceee93bdac52dff9657c6f7e62b67ed0`](https://github.com/SunSi12138/SharpLink/commit/87c2a6faceee93bdac52dff9657c6f7e62b67ed0).
+[`dev@008489317b8e1744440845c32dc329176043d140`](https://github.com/SunSi12138/SharpLink/commit/008489317b8e1744440845c32dc329176043d140).
 It implements one part of [#1001 P01](https://github.com/SunSi12138/SharpLink/issues/1001),
 following the cleanup-before-retention boundary used by
 [#1010](https://github.com/SunSi12138/SharpLink/pull/1010)
@@ -234,9 +234,9 @@ the unmodified correctness binaries.
 
 ## Source anchors
 
-- [Baseline dispatcher and free-stack use](https://github.com/SunSi12138/SharpLink/blob/87c2a6faceee93bdac52dff9657c6f7e62b67ed0/src/SharpLink.Runtime/PooledAsyncStreamDispatcher.cs)
-- [Baseline terminal-publication handshake](https://github.com/SunSi12138/SharpLink/blob/87c2a6faceee93bdac52dff9657c6f7e62b67ed0/src/SharpLink.Runtime/PooledAsyncStreamDispatcher.Terminal.cs)
-- [Baseline StreamManager dispatch ownership](https://github.com/SunSi12138/SharpLink/blob/87c2a6faceee93bdac52dff9657c6f7e62b67ed0/src/SharpLink.Runtime/StreamManager.cs)
-- [Baseline client cancellation drain and retirement](https://github.com/SunSi12138/SharpLink/blob/87c2a6faceee93bdac52dff9657c6f7e62b67ed0/src/SharpLink.Client/ClientConnection.cs)
-- [Existing dispatcher regression tests](https://github.com/SunSi12138/SharpLink/blob/87c2a6faceee93bdac52dff9657c6f7e62b67ed0/test/SharpLink.UnitTests/Runtime/PooledAsyncStreamDispatcherTests.cs)
+- [Baseline dispatcher and free-stack use](https://github.com/SunSi12138/SharpLink/blob/008489317b8e1744440845c32dc329176043d140/src/SharpLink.Runtime/PooledAsyncStreamDispatcher.cs)
+- [Baseline terminal-publication handshake](https://github.com/SunSi12138/SharpLink/blob/008489317b8e1744440845c32dc329176043d140/src/SharpLink.Runtime/PooledAsyncStreamDispatcher.Terminal.cs)
+- [Baseline StreamManager dispatch ownership](https://github.com/SunSi12138/SharpLink/blob/008489317b8e1744440845c32dc329176043d140/src/SharpLink.Runtime/StreamManager.cs)
+- [Baseline client cancellation drain and retirement](https://github.com/SunSi12138/SharpLink/blob/008489317b8e1744440845c32dc329176043d140/src/SharpLink.Client/ClientConnection.cs)
+- [Existing dispatcher regression tests](https://github.com/SunSi12138/SharpLink/blob/008489317b8e1744440845c32dc329176043d140/test/SharpLink.UnitTests/Runtime/PooledAsyncStreamDispatcherTests.cs)
 - [.NET 10 ConcurrentStack implementation](https://github.com/dotnet/runtime/blob/v10.0.0/src/libraries/System.Collections.Concurrent/src/System/Collections/Concurrent/ConcurrentStack.cs)
