@@ -1,3 +1,4 @@
+# Packet attempt 2: resolve one PATH executable by normal precedence.
 name: '#1001 P01 native Windows packet smoke'
 on:
   push:
