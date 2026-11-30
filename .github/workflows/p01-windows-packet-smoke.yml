@@ -1,0 +1,54 @@
+name: '#1001 P01 native Windows packet smoke'
+on:
+  push:
+    branches: [codex/1001-p01]
+    paths: [.github/workflows/p01-windows-packet-smoke.yml]
+permissions:
+  contents: read
+jobs:
+  windows-package:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 50
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          dotnet-version: '10.0.115'
+      - name: Verify, build and run exact Windows untimed smoke
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:GITHUB_WORKSPACE 'p01-smoke-receipts'
+          New-Item -ItemType Directory $out | Out-Null
+          $zip = Join-Path $env:RUNNER_TEMP 'p01-qualification-windows.zip'
+          $src = Join-Path $env:RUNNER_TEMP 'p01-package'
+          $work = Join-Path $env:RUNNER_TEMP 'p01-exact-work'
+          [IO.File]::WriteAllBytes($zip, [Convert]::FromBase64String((Get-Content 'eng/p01-windows-packet-smoke/packet.base64' -Raw)))
+          $expected = (Get-Content 'eng/p01-windows-packet-smoke/packet.sha256' -Raw).Trim()
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected) { throw 'Archive SHA256 mismatch' }
+          Expand-Archive -LiteralPath $zip -DestinationPath $src
+          $pkg = @(Get-ChildItem $src -Recurse -Filter 'prepare-win.ps1' -File)
+          if ($pkg.Length -ne 1) { throw 'Unexpected pack contents' }
+          $runner = Join-Path $pkg[0].DirectoryName 'run-win.py'
+          Set-Location $pkg[0].DirectoryName
+          python -B $runner verify-packet 2>&1 | Tee-Object (Join-Path $out 'verify.log')
+          if ($LASTEXITCODE -ne 0) { throw 'Packet verify failed' }
+          try {
+            & $pkg[0].FullName -Repository $env:GITHUB_WORKSPACE -Work $work 2>&1 | Tee-Object (Join-Path $out 'prepare.log')
+            $freeze = (Get-Content (Join-Path $work 'install-freeze.txt') -Raw).Trim()
+            python -B $runner smoke --work $work --freeze $freeze --out (Join-Path $out 'smoke') 2>&1 | Tee-Object (Join-Path $out 'smoke.log')
+            if ($LASTEXITCODE -ne 0) { throw 'Native smoke failed' }
+          } finally {
+            if (Test-Path $work) {
+              Get-ChildItem $work -Depth 0 -File | Where-Object { $_.Name -match '\.(log|json|sha256)$' } | Copy-Item -Destination $out
+            }
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: p01-native-windows-untimed-smoke
+          path: p01-smoke-receipts/
+          retention-days: 7
