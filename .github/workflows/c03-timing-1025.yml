@@ -1,0 +1,48 @@
+name: Temporary C03 pending unary paired timing
+on:
+  push:
+    branches: [validation/c03-timing-1025]
+permissions:
+  contents: read
+concurrency:
+  group: c03-timing-1025
+  cancel-in-progress: false
+jobs:
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      MSBUILDDISABLENODEREUSE: '1'
+      DOTNET_CLI_USE_MSBUILD_SERVER: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: driver
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 008489317b8e1744440845c32dc329176043d140
+          path: arm-a
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: bc87dfe2038f9b21f9eef45caf12c920247b728a
+          path: arm-b
+          persist-credentials: false
+      - name: Isolate exact SDK from runner defaults
+        shell: bash
+        run: echo "DOTNET_INSTALL_DIR=$RUNNER_TEMP/c03sdk" >> "$GITHUB_ENV"
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          dotnet-version: '10.0.115'
+      - name: Compile both exact arms on this runner
+        run: bash driver/eng/c03-timing-1025/build.sh arm-a arm-b evidence
+      - name: Synchronous correctness smoke, A/A gates, then ABBA and BAAB
+        run: python3 driver/eng/c03-timing-1025/study.py arm-a arm-b evidence
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: c03-timing-1025
+          path: evidence/
+          retention-days: 7
