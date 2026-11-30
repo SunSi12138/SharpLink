@@ -59,7 +59,7 @@ internal sealed partial class SharpLinkServer
                 }
                 return ValueTask.CompletedTask;
             }
-            var requestOwner = requestPermit;
+            var requestOwner = new ServerDispatchPermit(requestPermit);
 
             IRpcByteBufferWriter? decodedRequestOwner = null;
             try

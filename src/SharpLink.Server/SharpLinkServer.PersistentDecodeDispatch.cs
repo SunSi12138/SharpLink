@@ -14,7 +14,7 @@ internal sealed partial class SharpLinkServer
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         CancellationToken serverLoopToken,
         ServerCallCancellationState? admittedCallState,
-        ServerRequestPermit requestOwner,
+        ServerDispatchPermit requestOwner,
         ServerRetainedAdmissionPayload? retainedAdmissionPayload)
     {
         var session = connection.Session;
@@ -198,7 +198,7 @@ internal sealed partial class SharpLinkServer
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         CancellationToken serverLoopToken,
         ServerCallCancellationState callState,
-        ServerRequestPermit requestOwner)
+        ServerDispatchPermit requestOwner)
     {
         var session = connection.Session;
         var retainedUseOwned = true;

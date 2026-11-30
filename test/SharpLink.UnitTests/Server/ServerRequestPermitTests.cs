@@ -229,6 +229,164 @@ public class ServerRequestPermitTests
         await connection.ServiceCleanupTask;
     }
 
+    [Test]
+    public async Task PlainDispatchSlotShouldFallbackAndIgnoreStaleAliasesAcrossReuse()
+    {
+        await using var server = CreateDispatchPermitServer();
+        await using var session = CreateSession("plain-dispatch-slot");
+        var (connection, admission) = CreateDispatchPermitConnection(server, session);
+        try
+        {
+            var first = ReservePlainDispatch(admission, connection);
+            Ensure(UsesPlainSlot(first) && first.IsReserved, "first call must use the reusable slot");
+            first.Activate();
+
+            var fallback = ReservePlainDispatch(admission, connection);
+            Ensure(!UsesPlainSlot(fallback) && fallback.IsReserved, "a busy slot uses the original heap permit");
+            fallback.Activate();
+            var rejection = admission.TryReserveDispatchCall(connection, false, true, out _);
+            Ensure(rejection == ServerCallAdmissionResult.PerConnectionCapacityExhausted,
+                "slot fallback must not add or replace capacity semantics");
+            Ensure(server.ActiveCallCountForDiagnostics == 2 && connection.ActiveCalls == 2, "both permits counted");
+
+            first.Dispose();
+            var next = ReservePlainDispatch(admission, connection);
+            Ensure(UsesPlainSlot(next) && next.IsReserved, "released slot must be usable again");
+            Ensure(!first.IsReserved && !first.IsActive, "old alias observes only its own generation");
+            first.ReleaseDecodeResources();
+            first.Dispose();
+            try
+            {
+                first.Activate();
+                throw new Exception("stale activation must fail");
+            }
+            catch (ObjectDisposedException) { }
+
+            Ensure(next.IsReserved && connection.ActiveCalls == 2, "old alias must not mutate the next generation");
+            Ensure(!next.TryAcquireDecodePermit(0, out var decodePermit) && decodePermit is null,
+                "reusable plain slot must never acquire decode resources");
+            next.Activate();
+            fallback.Dispose();
+            fallback.Dispose();
+            next.Dispose();
+            next.Dispose();
+            Ensure(server.ActiveCallCountForDiagnostics == 0 && connection.ActiveCalls == 0,
+                "both the slot and heap fallback release exactly once");
+        }
+        finally
+        {
+            SetServerState(server, 3);
+            await connection.CloseAsync();
+            await connection.ServiceCleanupTask;
+        }
+    }
+
+    [Test]
+    public async Task PlainDispatchSlotShouldStayOccupiedUntilFaultedResponseFinishes()
+    {
+        await using var server = CreateDispatchPermitServer();
+        await using var session = CreateSession("plain-dispatch-slot-response");
+        var (connection, admission) = CreateDispatchPermitConnection(server, session);
+        try
+        {
+            var slot = ReservePlainDispatch(admission, connection);
+            Ensure(UsesPlainSlot(slot), "slot acquired");
+            slot.Activate();
+
+            var send = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var signal = new InvalidOperationException("injected response failure");
+            var releaseAfterResponse = typeof(SharpLinkServer).GetMethod(
+                "ReleaseDispatchResourcesAfterResponseAsync",
+                BindingFlags.Instance | BindingFlags.NonPublic)
+                ?? throw new Exception("cannot find response-completion release helper");
+            var pending = (ValueTask)releaseAfterResponse.Invoke(server,
+            [
+                new ValueTask(send.Task),
+                null,
+                71L,
+                connection.CallCancellations,
+                connection,
+                slot
+            ])!;
+            Ensure(!pending.IsCompleted && connection.ActiveCalls == 1 && slot.IsActive,
+                "a pending response still owns the active slot and capacity");
+            var fallback = ReservePlainDispatch(admission, connection);
+            Ensure(!UsesPlainSlot(fallback), "the pending owner cannot be reused");
+            fallback.Dispose();
+
+            SetServerState(server, 3);
+            InvokeTrySignalCallsDrained(server);
+            Ensure(!server.CallsDrainedForDiagnostics.IsCompleted, "response retains server drain");
+            send.SetException(signal);
+            try
+            {
+                await pending;
+                throw new Exception("faulted response must propagate original failure");
+            }
+            catch (InvalidOperationException error) when (ReferenceEquals(error, signal)) { }
+
+            await server.CallsDrainedForDiagnostics.WaitAsync(TimeSpan.FromSeconds(1));
+            Ensure(!slot.IsActive && server.ActiveCallCountForDiagnostics == 0 && connection.ActiveCalls == 0,
+                "the faulted response must release both scopes before drain closes");
+        }
+        finally
+        {
+            SetServerState(server, 3);
+            await connection.CloseAsync();
+            await connection.ServiceCleanupTask;
+        }
+    }
+
+    private static SharpLinkServer CreateDispatchPermitServer()
+        => (SharpLinkServer)SharpLinkServerBuilder.Create()
+            .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+            .DisableAutomaticServiceRegistration()
+            .UseRuntime(options =>
+            {
+                options.FlowControl.MaxConcurrentCallsPerConnection = 2;
+                options.FlowControl.MaxConcurrentCallsPerServer = 2;
+            })
+            .UseTransport(new IdleListener())
+            .Build();
+
+    private static (ServerConnectionState Connection, ServerCallAdmission Admission) CreateDispatchPermitConnection(
+        SharpLinkServer server,
+        RpcSession session)
+    {
+        var admissionField = typeof(SharpLinkServer).GetField(
+            "_callAdmission", BindingFlags.Instance | BindingFlags.NonPublic)
+            ?? throw new Exception("cannot find server call admission owner");
+        var admission = (ServerCallAdmission)admissionField.GetValue(server)!;
+        var connection = new ServerConnectionState(
+            session,
+            new RpcSessionGeneratedServerBridge(session),
+            new StripedLongMap<ServerCallCancellationState>(),
+            CancellationToken.None,
+            TimeProvider.System,
+            maxConcurrentCalls: 2,
+            plainRequestPermitAdmission: admission);
+        Ensure(connection.MarkReady(null), "connection ready");
+        SetServerState(server, 2);
+        return (connection, admission);
+    }
+
+    private static ServerDispatchPermit ReservePlainDispatch(
+        ServerCallAdmission admission,
+        ServerConnectionState connection)
+    {
+        var result = admission.TryReserveDispatchCall(connection, false, true, out var permit);
+        Ensure(result == ServerCallAdmissionResult.Acquired, "plain dispatch permit acquired");
+        return permit;
+    }
+
+    private static bool UsesPlainSlot(ServerDispatchPermit permit)
+    {
+        var generationField = typeof(ServerDispatchPermit).GetField(
+            "_generation", BindingFlags.Instance | BindingFlags.NonPublic)
+            ?? throw new Exception("cannot find dispatch permit generation");
+        return (long)generationField.GetValue(permit)! != 0;
+    }
+
     private static RpcSession CreateSession(string id)
     {
         var input = new Pipe();

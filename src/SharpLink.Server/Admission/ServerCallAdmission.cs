@@ -139,6 +139,36 @@ internal sealed class ServerCallAdmission
         }
     }
 
+    internal ServerCallAdmissionResult TryReserveDispatchCall(
+        ServerConnectionState connection,
+        bool mayDecode,
+        bool reusePlainPermit,
+        out ServerDispatchPermit permit)
+    {
+        var result = TryAcquireCall(connection);
+        if (result != ServerCallAdmissionResult.Acquired)
+        {
+            permit = default;
+            return result;
+        }
+
+        try
+        {
+            // The admission is already granted. A busy slot (or a retired one) cannot
+            // change capacity or rejection behavior; just use the original permit.
+            if (!mayDecode && reusePlainPermit && connection.TryRentPlainRequestPermit(this, out permit))
+                return ServerCallAdmissionResult.Acquired;
+
+            permit = new ServerDispatchPermit(new ServerRequestPermit(this, connection, testHooks: null, mayDecode));
+            return ServerCallAdmissionResult.Acquired;
+        }
+        catch
+        {
+            ReleaseCall(connection);
+            throw;
+        }
+    }
+
     internal void ReleaseCall(ServerConnectionState connection)
     {
         ArgumentNullException.ThrowIfNull(connection);

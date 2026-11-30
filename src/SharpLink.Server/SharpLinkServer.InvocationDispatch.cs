@@ -204,8 +204,12 @@ internal sealed partial class SharpLinkServer
                     requestId, NStudyBindingRetiredError(), connection.ConnectionToken);
             }
 
-            var admission = TryReserveCall(connection, mayDecode: isCompressed, out var requestPermit);
-            if (admission != ServerCallAdmissionResult.Acquired || requestPermit is null)
+            // Reuse only on ordinary, uncompressed unary. Other shapes and admission/decode
+            // paths keep their existing unique heap permit.
+            var reusePlainPermit = !isCompressed && admissionProgram is null && facts.Descriptor.Kind == RpcMethodKind.Unary;
+            var admission = _callAdmission.TryReserveDispatchCall(
+                connection, mayDecode: isCompressed, reusePlainPermit, out var requestOwner);
+            if (admission != ServerCallAdmissionResult.Acquired)
             {
                 if (admittedCallState is not null)
                     ReleasePendingAdmissionState(session, requestCancellationMap, requestId, admittedCallState);
@@ -228,7 +232,6 @@ internal sealed partial class SharpLinkServer
                 return session.SendRpcErrorWithBackpressureAsync(
                     requestId, rejection, connection.ConnectionToken);
             }
-            var requestOwner = requestPermit;
 
             if (isCompressed && ShouldUsePersistentDecode(flags, payload))
             {
@@ -413,7 +416,7 @@ internal sealed partial class SharpLinkServer
         SharpLinkCallContextSnapshot callContext,
         RpcMethodDescriptor method,
         CancellationToken cancellationToken,
-        ServerRequestPermit requestPermit)
+        ServerDispatchPermit requestPermit)
     {
         try
         {
@@ -498,7 +501,7 @@ internal sealed partial class SharpLinkServer
         SharpLinkCallContextSnapshot callContext,
         RpcMethodDescriptor method,
         CancellationToken cancellationToken,
-        ServerRequestPermit requestPermit)
+        ServerDispatchPermit requestPermit)
     {
         var ownsWriter = true;
         try
@@ -595,7 +598,7 @@ internal sealed partial class SharpLinkServer
         long requestId,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         ServerConnectionState connection,
-        ServerRequestPermit requestPermit)
+        ServerDispatchPermit requestPermit)
     {
         _ = connection;
         if (requestPermit.IsReserved)
@@ -616,7 +619,7 @@ internal sealed partial class SharpLinkServer
         long requestId,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         ServerConnectionState connection,
-        ServerRequestPermit requestPermit)
+        ServerDispatchPermit requestPermit)
     {
         if (requestPermit.IsReserved)
             requestPermit.ReleaseDecodeResources();
@@ -647,7 +650,7 @@ internal sealed partial class SharpLinkServer
         long requestId,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         ServerConnectionState connection,
-        ServerRequestPermit requestPermit)
+        ServerDispatchPermit requestPermit)
     {
         try
         {
@@ -671,7 +674,7 @@ internal sealed partial class SharpLinkServer
         long requestId,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         ServerConnectionState connection,
-        ServerRequestPermit requestPermit)
+        ServerDispatchPermit requestPermit)
     {
         if (responseSend.IsCompletedSuccessfully)
         {
@@ -701,7 +704,7 @@ internal sealed partial class SharpLinkServer
         long requestId,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         ServerConnectionState connection,
-        ServerRequestPermit requestPermit)
+        ServerDispatchPermit requestPermit)
     {
         try
         {

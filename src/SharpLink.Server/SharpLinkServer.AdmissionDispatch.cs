@@ -207,7 +207,7 @@ internal sealed partial class SharpLinkServer
                 }
                 return ValueTask.CompletedTask;
             }
-            var requestOwner = requestPermit;
+            var requestOwner = new ServerDispatchPermit(requestPermit);
 
             IRpcByteBufferWriter? decodedRequestOwner = null;
             try
@@ -706,7 +706,7 @@ internal sealed partial class SharpLinkServer
         long requestId,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         ServerConnectionState connection,
-        ServerRequestPermit requestPermit)
+        ServerDispatchPermit requestPermit)
     {
         _ = connection;
         if (callState is not null)

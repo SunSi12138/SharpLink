@@ -12,7 +12,7 @@ internal sealed partial class SharpLinkServer
         RpcSession session,
         RpcMethodDescriptor method,
         CancellationToken cancellationToken,
-        ServerRequestPermit requestPermit)
+        ServerDispatchPermit requestPermit)
     {
         try
         {

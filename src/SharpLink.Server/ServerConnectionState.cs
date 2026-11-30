@@ -9,7 +9,7 @@ internal enum ServerConnectionLifecycleState : byte
 }
 
 /// <summary>Owns all mutable server state associated with one physical RPC connection.</summary>
-internal sealed class ServerConnectionState
+internal sealed partial class ServerConnectionState
 {
     private readonly CancellationTokenSource _connectionCancellation;
     private readonly CancellationToken _connectionToken;
@@ -43,8 +43,9 @@ internal sealed class ServerConnectionState
 #if DEBUG
         , Action? afterLocalCallAdmission = null
 #endif
-        )
+        , ServerCallAdmission? plainRequestPermitAdmission = null)
     {
+        _plainRequestPermitAdmission = plainRequestPermitAdmission;
         Session = session ?? throw new ArgumentNullException(nameof(session));
         GeneratedBridge = generatedBridge ?? throw new ArgumentNullException(nameof(generatedBridge));
         CallCancellations = callCancellations ?? throw new ArgumentNullException(nameof(callCancellations));
