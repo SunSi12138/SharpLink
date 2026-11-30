@@ -68,7 +68,7 @@ internal sealed partial class RpcSession
                         var moveNextTask = moveNext.AsTask();
                         try
                         {
-                            if (!await SharpLinkTimer.WaitAsync(
+                            if (!await SharpLinkTimer.WaitForGeneratedMoveAsync(
                                     moveNextTask, deadline, deadlineTimeProvider,
                                     lifetimeCancellation.Token).ConfigureAwait(false))
                             {
