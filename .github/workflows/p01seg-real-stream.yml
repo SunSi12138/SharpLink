@@ -1,0 +1,66 @@
+name: P01 segment real streaming comparison (temporary)
+on:
+  push:
+    branches: ['codex/validation-1021-stream-latency']
+permissions:
+  contents: read
+concurrency:
+  group: p01-segment-stream-timing-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  both-arms:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '4'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Isolate the SDK
+        shell: pwsh
+        run: |
+          "DOTNET_INSTALL_DIR=$env:RUNNER_TEMP/p01segsdk" >> $env:GITHUB_ENV
+      - name: Install measured .NET 10.0.115 SDK
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          dotnet-version: '10.0.115'
+      - name: Check selected SDK on this host
+        shell: pwsh
+        run: |
+          if ((& "$env:DOTNET_INSTALL_DIR/dotnet.exe" --version).Trim() -ne '10.0.115') { throw 'Expected .NET SDK 10.0.115 as on local preflight.' }
+      - name: Build exact baseline and candidate with identical probes
+        shell: pwsh
+        run: |
+          python eng/validation-p01seg/paired.py build --dotnet "$env:DOTNET_INSTALL_DIR/dotnet.exe" --repo . --work "$env:RUNNER_TEMP/w"
+      - name: Path and ownership proof, both arms
+        shell: pwsh
+        run: python eng/validation-p01seg/paired.py preflight --dotnet "$env:DOTNET_INSTALL_DIR/dotnet.exe" --work "$env:RUNNER_TEMP/w" --output artifacts/p01seg/preflight
+      - name: Same-runner pristine timed A/A then ABBA/BAAB
+        shell: pwsh
+        run: |
+          python eng/validation-p01seg/paired.py time --dotnet "$env:DOTNET_INSTALL_DIR/dotnet.exe" --work "$env:RUNNER_TEMP/w" --preflight artifacts/p01seg/preflight --output artifacts/p01seg/timing
+          if ($LASTEXITCODE -eq 2 -or $LASTEXITCODE -eq 3) {
+            Write-Output "Inconclusive or non-regression not established; read summary. Not a merge pass."
+            exit $LASTEXITCODE
+          }
+          exit $LASTEXITCODE
+      - name: Keep identities, preflight counts and all raw timing windows
+        if: always()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force artifacts/p01seg/build | Out-Null
+          Get-ChildItem "$env:RUNNER_TEMP/w" -Filter '*.log' -File -ErrorAction SilentlyContinue | Copy-Item -Destination artifacts/p01seg/build
+          if (Test-Path "$env:RUNNER_TEMP/w/manifest.json") { Copy-Item "$env:RUNNER_TEMP/w/manifest.json" artifacts/p01seg/build }
+          foreach ($arm in 'A-pristine','A-probe','B-pristine','B-probe') {
+            $dir="artifacts/p01seg/build/$arm"; New-Item -ItemType Directory -Force $dir | Out-Null
+            Get-ChildItem "$env:RUNNER_TEMP/w/$arm" -File -ErrorAction SilentlyContinue | Copy-Item -Destination $dir
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: p01seg-both-arms-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/p01seg
+          retention-days: 14
