@@ -1,0 +1,35 @@
+name: Temporary T01 paired native SHM evidence
+on:
+  push:
+    branches: [validation/t01-native-20261130]
+permissions:
+  contents: read
+jobs:
+  same-runner-evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      TUNIT_MAX_PARALLEL_TESTS: '4'
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Isolate the measured SDK
+        shell: bash
+        run: echo "DOTNET_INSTALL_DIR=$RUNNER_TEMP/t01sdk" >> "$GITHUB_ENV"
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: '10.0.115'
+      - name: Run native correctness and paired evidence, no overlapping workloads
+        run: bash _validation/t01/run.sh
+      - name: Preserve exact identities, raw receipts and gate decisions (including inconclusive runs)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: t01-native-paired-evidence
+          path: t01-native-receipts/
+          retention-days: 14
+          if-no-files-found: error
