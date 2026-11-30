@@ -1,22 +1,19 @@
 name: Stream Segment Pool
 
 on:
-  push:
-    branches: ['codex/p01-stream-segment-pool']
-  pull_request:
-    types: [opened, synchronize, reopened]
-    paths:
-      - '.github/workflows/stream-segment-pool.yml'
-      - 'eng/stream-segment-allocation/**'
-      - 'src/SharpLink.Runtime/PooledAsyncStreamDispatcher*'
-      - 'test/SharpLink.UnitTests/Runtime/PooledAsyncStreamDispatcher*'
   workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Exact historical P01 candidate (the test census is pinned)
+        required: true
+        type: string
+        default: c7867e05ea417ea38d97a3d9c835319c0700613e
 
 permissions:
   contents: read
 
 concurrency:
-  group: stream-segment-pool-${{ github.event.pull_request.number || github.ref }}
+  group: stream-segment-pool-${{ inputs.candidate_sha }}
   cancel-in-progress: true
 
 jobs:
@@ -30,7 +27,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.candidate_sha }}
       - uses: ./.github/actions/setup-dotnet
       - name: Build pristine candidate unit tests
         run: dotnet build test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release -v minimal
@@ -53,7 +50,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: stream-segment-pool-${{ github.event.pull_request.head.sha || github.sha }}-attempt${{ github.run_attempt }}
+          name: stream-segment-pool-${{ inputs.candidate_sha }}-attempt${{ github.run_attempt }}
           path: |
             artifacts/stream-segment-tests
             artifacts/stream-segment-allocation/*.json

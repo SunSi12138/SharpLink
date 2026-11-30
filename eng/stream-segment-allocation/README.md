@@ -10,11 +10,14 @@ cannot be treated as a pass merely because the test process exits successfully.
 
 ## Reproduction and identities
 
-The `Stream Segment Pool` Actions workflow runs on pushes to
-`codex/p01-stream-segment-pool`, relevant pull requests, or manual dispatch.
-`run.py` deliberately refuses local allocation runs. The baseline is the exact
-post-#1010 dev commit `008489317b8e1744440845c32dc329176043d140`; the candidate
-is the checked-out commit, not a moving `dev` ref or a PR merge commit.
+The `Stream Segment Pool` Actions workflow is manual-only. Its default
+`candidate_sha` is the exact reviewed historical candidate
+`c7867e05ea417ea38d97a3d9c835319c0700613e`. It checks out that commit and
+compares it with the fixed baseline `008489317b8e1744440845c32dc329176043d140`.
+The case census is intentionally pinned for historical reproduction, not a
+long-term PR check. Use a separate, explicitly pinned comparison for future
+changes; do not enter a moving branch or PR merge ref as the candidate.
+`run.py` deliberately refuses local allocation runs.
 
 The runner creates separate detached worktrees and builds both with the same SDK,
 runtime, machine, workstation GC, and tiered compilation disabled. The artifacts
