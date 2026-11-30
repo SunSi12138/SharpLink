@@ -896,12 +896,11 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
             }
 
             var index = (int)(unchecked((ulong)_publishedWritePosition) & (uint)_direction.Mask);
-            var count = Math.Min(
-                Math.Min(free, _direction.Capacity - index),
-                _spill.FirstMemory.Length);
-            _spill.FirstMemory.Span[..count]
+            var source = _spill.GetFirstWrittenMemory();
+            var count = Math.Min(Math.Min(free, _direction.Capacity - index), source.Length);
+            source.Span[..count]
                 .CopyTo(_direction.Memory.Span.Slice(index, count));
-            _spill.Consume(count);
+            _spill.ConsumeFirst(count);
             _publishedWritePosition = unchecked(_publishedWritePosition + count);
             _reservedWritePosition = _publishedWritePosition;
             _direction.PublishWritePosition(_publishedWritePosition);
@@ -1008,8 +1007,15 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
         private int _disposed;
 
         public int WrittenCount => _writtenCount;
-        public ReadOnlyMemory<byte> FirstMemory
-            => _first!.WrittenMemory[_firstOffset..];
+
+        // Called with bytes pending. A zero-byte Advance can leave an empty
+        // reservation in front of a later, larger one.
+        public ReadOnlyMemory<byte> GetFirstWrittenMemory()
+        {
+            while (_first!.WrittenCount == _firstOffset)
+                ReleaseFirst();
+            return _first.WrittenMemory[_firstOffset..];
+        }
 
         public Memory<byte> GetMemory(int sizeHint)
         {
@@ -1039,30 +1045,14 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
             _writtenCount = checked(_writtenCount + count);
         }
 
-        public void Consume(int count)
+        public void ConsumeFirst(int count)
         {
-            if (count < 0 || count > WrittenCount)
+            if ((uint)count > (uint)(_first!.WrittenCount - _firstOffset))
                 throw new ArgumentOutOfRangeException(nameof(count));
             _writtenCount -= count;
-            while (count != 0)
-            {
-                var available = _first!.WrittenCount - _firstOffset;
-                if (count < available)
-                {
-                    _firstOffset += count;
-                    return;
-                }
-
-                count -= available;
-                var consumed = _first;
-                _first = consumed.Next;
-                consumed.Next = null;
-                ReturnSegment(consumed);
-                _firstOffset = 0;
-            }
-
-            if (_first is null)
-                _last = null;
+            _firstOffset += count;
+            if (_firstOffset == _first.WrittenCount)
+                ReleaseFirst();
         }
 
         public void Dispose()
@@ -1070,15 +1060,19 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
             if (Interlocked.Exchange(ref _disposed, 1) != 0)
                 return;
             while (_first is not null)
-            {
-                var segment = _first;
-                _first = segment.Next;
-                segment.Next = null;
-                ReturnSegment(segment);
-            }
-            _last = null;
-            _firstOffset = 0;
+                ReleaseFirst();
             _writtenCount = 0;
+        }
+
+        private void ReleaseFirst()
+        {
+            var first = _first!;
+            _first = first.Next;
+            if (_first is null)
+                _last = null;
+            first.Next = null;
+            _firstOffset = 0;
+            ReturnSegment(first);
         }
 
         private void AppendSegment(int capacity)

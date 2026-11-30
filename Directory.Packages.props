@@ -6,7 +6,7 @@
     <!-- Only eng/SharpLink.ApiInventory loads the pinned SDK MSBuild. -->
     <PackageVersion Include="Microsoft.Build.Locator" Version="1.11.2" />
     <!--  分析器依赖  -->
-    <PackageVersion Include="Microsoft.CodeAnalysis.Analyzers" Version="5.9.0">
+    <PackageVersion Include="Microsoft.CodeAnalysis.Analyzers" Version="5.12.0">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageVersion>
@@ -19,7 +19,7 @@
     <PackageVersion Include="System.Text.Json" Version="10.0.14" />
     <PackageVersion Include="System.Threading.RateLimiting" Version="11.0.0" />
     <!--  第三方依赖  -->
-    <PackageVersion Include="SharpPack" Version="[1.1.0]" />
+    <PackageVersion Include="SharpPack" Version="2.0.0" />
     <PackageVersion Include="ZstdSharp.Port" Version="[0.9.1]" />
     <PackageVersion Include="BenchmarkDotNet" Version="0.15.8" />
     <PackageVersion Include="PublicApiGenerator" Version="11.5.4" />
@@ -32,6 +32,6 @@
     <PackageVersion Include="Microsoft.Extensions.Logging.Console" Version="11.0.0" />
     <PackageVersion Include="Microsoft.Extensions.Hosting" Version="11.0.0" />
     <PackageVersion Include="Microsoft.Extensions.Hosting.Abstractions" Version="11.0.0" />
-    <PackageVersion Include="TUnit" Version="1.78.0" />
+    <PackageVersion Include="TUnit" Version="1.90.0" />
   </ItemGroup>
 </Project>
