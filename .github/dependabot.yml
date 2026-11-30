@@ -1,6 +1,7 @@
 version: 2
 updates:
   - package-ecosystem: nuget
+    target-branch: dev
     directory: /
     schedule:
       interval: weekly
@@ -21,6 +22,7 @@ updates:
           - Microsoft.Testing.*
 
   - package-ecosystem: github-actions
+    target-branch: dev
     directory: /
     schedule:
       interval: weekly
