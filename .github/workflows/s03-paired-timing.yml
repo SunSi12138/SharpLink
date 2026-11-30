@@ -1,0 +1,37 @@
+name: S03 generated TCP paired timing (#1024)
+
+on:
+  push:
+    branches: ['codex/verify-s03-win-1024']
+
+permissions:
+  contents: read
+
+jobs:
+  paired:
+    if: github.repository == 'SunSi12138/SharpLink'
+    runs-on: windows-2025
+    timeout-minutes: 65
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Isolate exact SDK
+        shell: pwsh
+        run: |
+          "DOTNET_INSTALL_DIR=$env:RUNNER_TEMP/s03sdk" >> $env:GITHUB_ENV
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: '10.0.115'
+      - name: Build exact arms and run frozen preflight and paired study
+        run: python eng/s03-timing/replay.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: s03-paired-${{ github.sha }}-attempt${{ github.run_attempt }}
+          path: s03-results
+          if-no-files-found: error
+          retention-days: 30
