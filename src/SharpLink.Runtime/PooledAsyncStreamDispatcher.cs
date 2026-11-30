@@ -27,7 +27,9 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
     private BufferSegment _firstSegment = new(16);
     private BufferSegment _consumerSegment;
     private BufferSegment _producerSegment;
-    private readonly ConcurrentStack<BufferSegment> _freeSegments = [];
+    // Only segment handoff uses this instance-local gate; item delivery remains SPSC.
+    private readonly Lock _freeSegmentsGate = new();
+    private BufferSegment? _freeSegments;
     private int _consumerIndex;
     private int _producerIndex;
     private int _totalCapacity = 16;
@@ -1194,7 +1196,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
         if (index == segment.Items.Length)
         {
             BufferSegment next;
-            if (_freeSegments.TryPop(out var recycled))
+            if (TakeFreeSegment() is { } recycled)
             {
                 next = recycled;
             }
@@ -1287,7 +1289,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
                 _consumerIndex = 0;
                 Volatile.Write(ref segment.Next, null);
                 Volatile.Write(ref segment.Published, 0);
-                _freeSegments.Push(segment);
+                ReturnFreeSegment(segment);
                 continue;
             }
 
@@ -1300,6 +1302,31 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool IsEmpty()
         => Volatile.Read(ref _bufferedCount) == 0;
+
+    private BufferSegment? TakeFreeSegment()
+    {
+        lock (_freeSegmentsGate)
+        {
+            var segment = _freeSegments;
+            if (segment is not null)
+            {
+                _freeSegments = segment.FreeNext;
+                segment.FreeNext = null;
+            }
+            return segment;
+        }
+    }
+
+    private void ReturnFreeSegment(BufferSegment segment)
+    {
+        // The consumer has advanced past this segment and cleared Next/Published.
+        // No payload, credit callback, or lifecycle cleanup runs under this gate.
+        lock (_freeSegmentsGate)
+        {
+            segment.FreeNext = _freeSegments;
+            _freeSegments = segment;
+        }
+    }
 
     // --------------------------
     // Wait/Signal (async)
@@ -1436,8 +1463,12 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
 
         if (_totalCapacity > ShrinkThreshold)
         {
-            while (_freeSegments.TryPop(out _))
+            // Return has exclusive ownership after the lease transition and final owner
+            // check above. Unlink discarded segments without taking the handoff gate.
+            while (_freeSegments is { } segment)
             {
+                _freeSegments = segment.FreeNext;
+                segment.FreeNext = null;
             }
             _firstSegment = new BufferSegment(InitialCapacity);
             _totalCapacity = InitialCapacity;
@@ -1450,17 +1481,13 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
             Array.Clear(active.EncodedByteCounts);
             Volatile.Write(ref active.Published, 0);
             Volatile.Write(ref active.Next, null);
-            // ConcurrentStack<T>.GetEnumerator allocates even when the stack is empty.
-            if (!_freeSegments.IsEmpty)
+            for (var segment = _freeSegments; segment is not null; segment = segment.FreeNext)
             {
-                foreach (var segment in _freeSegments)
-                {
-                    if (RuntimeHelpers.IsReferenceOrContainsReferences<T>())
-                        Array.Clear(segment.Items);
-                    Array.Clear(segment.EncodedByteCounts);
-                    Volatile.Write(ref segment.Published, 0);
-                    Volatile.Write(ref segment.Next, null);
-                }
+                if (RuntimeHelpers.IsReferenceOrContainsReferences<T>())
+                    Array.Clear(segment.Items);
+                Array.Clear(segment.EncodedByteCounts);
+                Volatile.Write(ref segment.Published, 0);
+                Volatile.Write(ref segment.Next, null);
             }
             _firstSegment = active;
         }
@@ -1517,7 +1544,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
                 return false;
             if (SegmentHasReferences(_firstSegment))
                 return true;
-            foreach (var segment in _freeSegments)
+            for (var segment = _freeSegments; segment is not null; segment = segment.FreeNext)
             {
                 if (SegmentHasReferences(segment))
                     return true;
@@ -1567,6 +1594,8 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
         internal readonly int[] EncodedByteCounts = new int[capacity];
         internal int Published;
         internal BufferSegment? Next;
+        // Separate from the active data chain; cleared before producer ownership resumes.
+        internal BufferSegment? FreeNext;
     }
 
     private sealed class DisposeCompletion(long leaseState)
