@@ -19,7 +19,7 @@ def log(cmd,cwd,f):
     with f.open("w",encoding="utf-8") as s:
         p=subprocess.run([str(v) for v in cmd],cwd=cwd,env=ENV,stdout=s,stderr=subprocess.STDOUT,timeout=420)
     if p.returncode:raise RuntimeError(f"{p.returncode}: {cmd}; see {f}\n"+f.read_text(encoding='utf-8',errors='replace')[-2200:])
-def git(cwd,*args):return subprocess.check_output(["git","-C",str(cwd),*args],env=ENV,text=True).strip()
+def git(cwd,*args):return subprocess.check_output(["git","-C",str(cwd),*args],env=ENV,text=True,encoding="utf-8").strip()
 def replace1(s,a,b):
     if s.count(a)!=1: raise ValueError(f'instrumentation signature drift: {a}')
     return s.replace(a,b,1)
