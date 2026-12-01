@@ -1,3 +1,4 @@
+using System.IO.Pipelines;
 using System.IO.Pipes;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -146,6 +147,57 @@ public class SharedMemoryPipelineLifecycleTests
         reader.AdvanceTo(next.Buffer.End);
         reader.Complete();
         writer.Complete();
+    }
+
+    [Test]
+    public async Task ReaderShouldWaitForNewBytesAfterExaminingTheStagedTail()
+    {
+        await using var harness = await PipelineHarness.CreateAsync();
+        var reader = new SharedMemoryPipeReader(harness.Direction, harness.Control, spinCount: 0);
+        var writer = new SharedMemoryPipeWriter(harness.Direction, harness.PeerControl, spinCount: 0);
+        var capacity = harness.Direction.Capacity;
+
+        try
+        {
+            await WriteAsync(capacity, 1);
+            var first = await ReadAsync();
+            reader.AdvanceTo(first.Buffer.Start, first.Buffer.End);
+
+            await WriteAsync(capacity, 2);
+            var firstTwo = await ReadAsync();
+            await Assert.That(firstTwo.Buffer.Length).IsEqualTo(2L * capacity);
+            reader.AdvanceTo(firstTwo.Buffer.GetPosition(capacity), firstTwo.Buffer.End);
+
+            await WriteAsync(capacity, 3);
+            var lastTwo = await ReadAsync();
+            await Assert.That(lastTwo.Buffer.Length).IsEqualTo(2L * capacity);
+            await Assert.That(lastTwo.Buffer.FirstSpan.Length).IsEqualTo(capacity);
+            await Assert.That(lastTwo.Buffer.FirstSpan[0]).IsEqualTo((byte)2);
+            // This releases the current first staging segment, whose running index is nonzero.
+            reader.AdvanceTo(lastTwo.Buffer.GetPosition(capacity), lastTwo.Buffer.End);
+
+            await Assert.That(reader.TryRead(out _)).IsFalse();
+            await WriteAsync(1, 4);
+            var tail = await ReadAsync();
+            await Assert.That(tail.Buffer.Length).IsEqualTo(capacity + 1L);
+            await Assert.That(tail.Buffer.FirstSpan[0]).IsEqualTo((byte)3);
+            await Assert.That(tail.Buffer.Slice(capacity).FirstSpan[0]).IsEqualTo((byte)4);
+            reader.AdvanceTo(tail.Buffer.End);
+        }
+        finally
+        {
+            reader.Complete();
+            writer.Complete();
+        }
+
+        Task<ReadResult> ReadAsync() => reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+
+        async Task WriteAsync(int length, byte value)
+        {
+            writer.GetSpan(length)[..length].Fill(value);
+            writer.Advance(length);
+            await writer.FlushAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        }
     }
 
     [Test]
