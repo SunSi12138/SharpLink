@@ -152,7 +152,7 @@ def main():
                 command = ["dotnet", "test", "--project", PROJECT, "-c", "Release", "--no-build"]
                 # SDK 11 defaults to worktree/TestResults for project-mode runs.
                 # Keep the report location explicit for the fresh-report gate.
-                if arm == "current":
+                if arm == "candidate":
                     command += ["--results-directory", str(reports)]
                 if test_filter:
                     command += ["--treenode-filter", test_filter]
