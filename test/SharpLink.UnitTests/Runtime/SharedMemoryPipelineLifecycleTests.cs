@@ -1,4 +1,3 @@
-using System.IO.Pipelines;
 using System.IO.Pipes;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -190,7 +189,7 @@ public class SharedMemoryPipelineLifecycleTests
             writer.Complete();
         }
 
-        Task<ReadResult> ReadAsync() => reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        Task<System.IO.Pipelines.ReadResult> ReadAsync() => reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
 
         async Task WriteAsync(int length, byte value)
         {
