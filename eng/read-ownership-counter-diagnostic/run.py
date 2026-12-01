@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Bounded diagnostic; preserve every failed observation and never retry until green.
 
-Build the original 1bf57e7b unit project once, then execute that exact DLL under
-default GC and nonconcurrent GC. No runtime/test source overlay is applied.
+Build the original 1bf57e7b unit project once, then use the failing gate's
+dotnet test --project ... -c Release --no-build entrypoint under default GC and
+nonconcurrent GC. No runtime/test source overlay is applied.
 An ordered direct-method probe is supplemental and does not replace TUnit runs.
 """
 
@@ -68,12 +69,21 @@ def main():
     deadline = started + args.budget_seconds
     manifest = {
         "status": "collecting", "diagnosticOnly": True,
+        "diagnosticRevision": 2,
         "pinnedSourceSha": PINNED_SOURCE,
         "sourceAndAssertionsModified": False,
         "host": {"platform": platform.platform(), "python": sys.version},
         "inheritedEnvironment": {key: os.environ.get(key) for key in ENV_KEYS},
         "plannedTUnitObservations": 8,
         "plannedGcModes": ["default", "nonconcurrent"],
+        "tunitEntrypoint": ["dotnet", "test", "--project", str(UNIT_PROJECT), "-c", "Release", "--no-build"],
+        "entrypointDifferenceFromFirstRun": {
+            "previousRunId": 46550025856,
+            "previous": "dotnet exec <unit DLL> --results-directory <per-observation directory>",
+            "current": "dotnet test --project <unit project> -c Release --no-build; no results-directory argument",
+            "reportHandling": "Archive default TestResults after each run, then remove the archived directory before the next TUnit run.",
+            "unchanged": "One unit build, fixed original source/assertions, same-DLL identity checks, GC arms, repetitions, controls and ordered helper."
+        },
         "runs": [], "harnessErrors": [],
         "limitations": [
             "Fixed diagnostic executions, not retries of failed product gates.",
@@ -84,12 +94,14 @@ def main():
         ],
     }
     rows = manifest["runs"]
+    last_default_archive = None
 
     def save():
         manifest["elapsedSeconds"] = round(time.monotonic() - started, 3)
         (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
     def execute(name, command, mode=None, expected_count=None, timeout=150, kind="observation"):
+        nonlocal last_default_archive
         folder = out / name
         folder.mkdir(parents=True)
         environment = dict(os.environ)
@@ -111,6 +123,18 @@ def main():
             row["status"] = "not-run-budget-exhausted"
             save()
             return row
+        default_reports = repo / UNIT_BIN / "TestResults"
+        if kind == "tunit":
+            row["entrypoint"] = "dotnet test --project -c Release --no-build"
+            if default_reports.exists():
+                # Every previous TUnit run was copied below before it returned.
+                # Preserve any first-run preexisting reports before removing them too.
+                if last_default_archive is None:
+                    last_default_archive = out / "preexisting-default-path-reports"
+                    shutil.copytree(default_reports, last_default_archive)
+                row["previousDefaultReportsArchive"] = str(last_default_archive.relative_to(out))
+                shutil.rmtree(default_reports)
+            row["defaultResultsAbsentBeforeRun"] = not default_reports.exists()
         row["status"] = "running"
         save()
         began = time.monotonic()
@@ -139,10 +163,11 @@ def main():
             )
             if not row["censusMatches"]:
                 manifest["harnessErrors"].append(name + ": incomplete or unexpected TUnit census")
-        # Retain any default-path reports in addition to the per-observation directory.
-        default_reports = repo / UNIT_BIN / "TestResults"
+        # Each archive contains only this execution's newly produced default reports.
         if kind == "tunit" and default_reports.exists():
-            shutil.copytree(default_reports, folder / "default-path-reports", dirs_exist_ok=True)
+            last_default_archive = folder / "default-path-reports"
+            shutil.copytree(default_reports, last_default_archive)
+            row["defaultReportsArchive"] = str(last_default_archive.relative_to(out))
         save()
         print(json.dumps({key: row[key] for key in
                           ("name", "gcMode", "exitCode", "timedOut", "elapsedSeconds")}), flush=True)
@@ -204,7 +229,7 @@ def main():
             for mode in modes:
                 for scope, count in (("focused", 2), ("full", 2312)):
                     name = f"{scope}-{mode}-r{repetition}"
-                    command = ["dotnet", "exec", str(unit_dll), "--results-directory", str(out / name / "test-results")]
+                    command = ["dotnet", "test", "--project", str(UNIT_PROJECT), "-c", "Release", "--no-build"]
                     if scope == "focused":
                         command.extend(("--treenode-filter", FOCUSED))
                     execute(name, command, mode, expected_count=count,
