@@ -24,7 +24,7 @@ TEST = "test/SharpLink.UnitTests/Runtime/StreamFlowControllerLeaseRaceTests.cs"
 BIN = "test/SharpLink.UnitTests/bin/Release/net10.0"
 FOCUSED_FILTER = "/*/*/StreamFlowControllerLeaseRaceTests/*"
 FOCUSED_COUNT = 8
-FULL_COUNT = 2307  # 2299 Linux candidate cases + 8 unchanged injected controls.
+FULL_COUNT = 2318  # 2310 Linux candidate cases + 8 unchanged injected controls.
 
 
 def digest(path):
