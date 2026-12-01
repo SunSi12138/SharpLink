@@ -1,8 +1,8 @@
 # Temporary evidence branch only. Do not merge this workflow or its fixture.
-name: C04 Windows long-window c1 TCP
+name: C04 Windows long-window c1 TCP (fixed settle)
 on:
   push:
-    branches: ['codex/verify-c04-win-1020-dev29-c1']
+    branches: ['codex/verify-c04-win-1020-dev29-c1-settle']
 
 permissions:
   contents: read

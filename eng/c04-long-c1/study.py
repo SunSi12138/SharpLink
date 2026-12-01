@@ -139,6 +139,11 @@ def main():
     for arm, dll in heads.items():
         run(dll, "--check", out/f"{arm}-check.log")
 
+    # One fixed, predeclared cooldown. Do not poll, retry, or select on idle samples.
+    print("Waiting a fixed 90 seconds after builds and functional preflight.", flush=True)
+    time.sleep(90)
+    write_json(out/"fixed-settle.json", dict(seconds=90, strategy="single settle before frozen entry gate"))
+
     # Qualify the guest only once after build and functional preflight. No selective retries.
     busy = idle_windows_guest()
     write_json(out/"guest-entry-idle.json", dict(samples_pct=busy, mean=statistics.mean(busy), max=max(busy),
