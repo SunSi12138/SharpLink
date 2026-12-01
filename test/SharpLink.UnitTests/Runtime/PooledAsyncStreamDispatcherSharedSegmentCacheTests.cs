@@ -346,8 +346,10 @@ public sealed class PooledAsyncStreamDispatcherSharedSegmentCacheTests
                 "large values must exhaust the array-element byte budget independently of either count cap");
             AssertCacheAccounting<LargeItem>(budget);
 
-            Ensure(16L * (Unsafe.SizeOf<OversizedItem>() + sizeof(int)) > full.MaxGlobalPayloadBytes,
-                "even the smallest oversized-type segment must exceed the entire cache byte allowance");
+            var oversizedInitialPayload = 16L * (Unsafe.SizeOf<OversizedItem>() + sizeof(int));
+            Ensure(oversizedInitialPayload <= full.MaxGlobalPayloadBytes &&
+                oversizedInitialPayload * 2 > full.MaxGlobalPayloadBytes,
+                "a legal large array element must fit one 16-slot segment but make every 32-slot-or-larger segment exceed the cache allowance");
             await FillDefaultAsync(oversized, 257);
             Ensure(oversized.BufferCapacityForTests == 288,
                 "a cache miss caused by large values must still follow ordinary logical growth");
@@ -366,6 +368,34 @@ public sealed class PooledAsyncStreamDispatcherSharedSegmentCacheTests
             PooledAsyncStreamDispatcher<LargeItem>.ClearPoolForTests();
             Ensure(Snapshot<OversizedItem>().GlobalCount == 0 && Snapshot<OversizedItem>().GlobalPayloadBytes == 0,
                 "returning the accepted cache contents must exactly undo the byte reservations");
+
+            // With an empty budget, a 16-slot segment fits while even one 32-slot
+            // segment is intrinsically too large. This distinguishes an oversized
+            // admission from the full-budget fallback exercised above.
+            oversized = RentDefault<OversizedItem>();
+            await FillDefaultAsync(oversized, 257);
+            Ensure(oversized.BufferCapacityForTests == 288,
+                "intrinsically oversized expansion segments must still preserve normal stream growth");
+            var emptyBudgetReturns = OwnedSegments(oversized);
+            oversized.Complete(exception: null);
+            await oversized.DisposeAsync();
+            var admitted = Snapshot<OversizedItem>();
+            var admittedSegments = AssertCacheAccounting<OversizedItem>(budget);
+            Ensure(oversized.BufferCapacityForTests == 16 && admitted.TypeCount == 1 && admitted.GlobalCount == 1 &&
+                admitted.TypePayloadBytes == oversizedInitialPayload && admitted.GlobalPayloadBytes == oversizedInitialPayload &&
+                admittedSegments.Length == 1 && ((Array)Field(admittedSegments[0], "Items")!).Length == 16 &&
+                emptyBudgetReturns.Contains(admittedSegments[0]),
+                "an empty budget must accept exactly one original 16-slot segment and charge its actual array payload");
+            foreach (var segment in emptyBudgetReturns)
+            {
+                AssertClearedSegment<OversizedItem>(segment);
+                if (((Array)Field(segment, "Items")!).Length >= 32)
+                    Ensure(!admittedSegments.Contains(segment) && Field(segment, "FreeNext") is null,
+                        "every intrinsically oversized segment must be rejected and detached even when the budget started empty");
+            }
+            PooledAsyncStreamDispatcher<OversizedItem>.ClearPoolForTests();
+            Ensure(Snapshot<OversizedItem>().GlobalCount == 0 && Snapshot<OversizedItem>().GlobalPayloadBytes == 0,
+                "clearing the one accepted large-element segment must release its complete reservation");
         }
         finally
         {
@@ -630,7 +660,7 @@ public sealed class PooledAsyncStreamDispatcherSharedSegmentCacheTests
 
     [StructLayout(LayoutKind.Sequential, Size = 4096)]
     private struct LargeItem { }
-    [StructLayout(LayoutKind.Sequential, Size = 65536)]
+    [StructLayout(LayoutKind.Sequential, Size = 32768)]
     private struct OversizedItem { }
     private sealed class IdentityCase { }
     private sealed class CapacityCase { }
