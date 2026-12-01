@@ -7,13 +7,16 @@ internal sealed partial class RpcSession
         ushort streamId,
         IRpcCodec<T> codec,
         bool payloadNullable,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        StreamSegmentPoolScope? streamSegments = null)
     {
         ArgumentNullException.ThrowIfNull(codec);
         var dispatcher = PooledAsyncStreamDispatcher<T>.Rent(
             cancellationToken,
             codec,
-            payloadNullable);
+            payloadNullable,
+            physicalOwner: null,
+            streamSegments);
         try
         {
             StreamManager.Register(requestId, streamId, dispatcher);
@@ -411,7 +414,8 @@ internal sealed class RpcSessionGeneratedServerBridge(RpcSession session) : IRpc
             streamId,
             codec,
             payloadNullable,
-            cancellationToken);
+            cancellationToken,
+            session.RuntimeContext.NeutralStreamSegments);
 
     public ValueTask PumpOutboundStreamAsync<T>(
         long requestId,

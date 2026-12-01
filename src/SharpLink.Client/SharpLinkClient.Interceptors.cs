@@ -45,10 +45,11 @@ internal sealed partial class SharpLinkClient
         IRpcCodec<TResponse> responseCodec,
         ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        StreamSegmentPoolScope? streamSegments)
     {
         var state = new ServerStreamingInterceptorState<TRequest, TResponse>(
-            this, method, request, requestCodec, responseCodec, interceptors, control, cancellationToken);
+            this, method, request, requestCodec, responseCodec, interceptors, control, cancellationToken, streamSegments);
         return new InterceptedAsyncEnumerable<TResponse>(
             state.InvokeAsync(), method.ResponseNullable, state.Deadline,
             _runtimeContext.TimeProvider, state.LogicalCall, state.InvocationCancellation);
@@ -62,11 +63,12 @@ internal sealed partial class SharpLinkClient
         TStreams streams,
         ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        StreamSegmentPoolScope? streamSegments)
         where TStreams : struct, IRpcClientStreamWriter
     {
         var state = new DuplexStreamingInterceptorState<TRequest, TResponse, TStreams>(
-            this, method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken);
+            this, method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken, streamSegments);
         return new InterceptedAsyncEnumerable<TResponse>(
             state.InvokeAsync(), method.ResponseNullable, state.Deadline,
             _runtimeContext.TimeProvider, state.LogicalCall, state.InvocationCancellation);
@@ -487,6 +489,7 @@ internal sealed partial class SharpLinkClient
         private readonly TRequest _request;
         private readonly IRpcCodec<TRequest> _requestCodec;
         private readonly IRpcCodec<TResponse> _responseCodec;
+        private readonly StreamSegmentPoolScope? _streamSegments;
 
         public ServerStreamingInterceptorState(
             SharpLinkClient client,
@@ -496,13 +499,15 @@ internal sealed partial class SharpLinkClient
             IRpcCodec<TResponse> responseCodec,
             ClientInterceptorGeneration interceptors,
             ResolvedCallControl control,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            StreamSegmentPoolScope? streamSegments)
             : base(client, method, request, interceptors, control, cancellationToken)
         {
             _method = method;
             _request = request;
             _requestCodec = requestCodec;
             _responseCodec = responseCodec;
+            _streamSegments = streamSegments;
         }
 
         protected override ValueTask<SharpLinkClientInvocationResult> InvokeTerminalAsync(
@@ -512,7 +517,7 @@ internal sealed partial class SharpLinkClient
             {
                 var stream = Client.InvokeServerStreamingCore(
                     _method, _request, _requestCodec, _responseCodec,
-                    GetTerminalControl(context), context.CancellationToken);
+                    GetTerminalControl(context), context.CancellationToken, _streamSegments);
                 MarkTerminalSucceeded(context);
                 return ValueTask.FromResult(new SharpLinkClientInvocationResult(stream));
             }
@@ -541,6 +546,7 @@ internal sealed partial class SharpLinkClient
         private readonly TRequest _request;
         private readonly IRpcCodec<TRequest> _requestCodec;
         private readonly IRpcCodec<TResponse> _responseCodec;
+        private readonly StreamSegmentPoolScope? _streamSegments;
         private readonly TStreams _streams;
 
         public DuplexStreamingInterceptorState(
@@ -552,13 +558,15 @@ internal sealed partial class SharpLinkClient
             TStreams streams,
             ClientInterceptorGeneration interceptors,
             ResolvedCallControl control,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            StreamSegmentPoolScope? streamSegments)
             : base(client, method, request, interceptors, control, cancellationToken)
         {
             _method = method;
             _request = request;
             _requestCodec = requestCodec;
             _responseCodec = responseCodec;
+            _streamSegments = streamSegments;
             _streams = streams;
         }
 
@@ -569,7 +577,7 @@ internal sealed partial class SharpLinkClient
             {
                 var stream = Client.InvokeDuplexStreamingCore(
                     _method, _request, _requestCodec, _responseCodec, _streams,
-                    GetTerminalControl(context), context.CancellationToken);
+                    GetTerminalControl(context), context.CancellationToken, _streamSegments);
                 MarkTerminalSucceeded(context);
                 return ValueTask.FromResult(new SharpLinkClientInvocationResult(stream));
             }

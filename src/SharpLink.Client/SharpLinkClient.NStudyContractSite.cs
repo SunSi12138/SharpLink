@@ -751,7 +751,7 @@ internal sealed partial class SharpLinkClient
         {
             var prepared = CaptureSiteForCall(method, RpcMethodKind.ServerStreaming);
             return SharpLinkModuleRpcChannel.InvokeServerStreamingDeferred(_client, _registration.Module, method, request,
-                codec, responseCodec, metadata ?? _metadata, ct, prepared);
+                codec, responseCodec, metadata ?? _metadata, ct, prepared, _registration.StreamSegments);
         }
 
         IAsyncEnumerable<TResponse> IRpcContractChannel.InvokeDuplexStreamingAsync<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
@@ -766,7 +766,7 @@ internal sealed partial class SharpLinkClient
         {
             var prepared = CaptureSiteForCall(method, RpcMethodKind.DuplexStreaming);
             return SharpLinkModuleRpcChannel.InvokeDuplexStreamingDeferred(_client, _registration.Module, method, request,
-                codec, responseCodec, streams, metadata ?? _metadata, ct, prepared);
+                codec, responseCodec, streams, metadata ?? _metadata, ct, prepared, _registration.StreamSegments);
         }
     }
     internal sealed class NStudyContractSite<T> : NStudyContractSite where T : IService

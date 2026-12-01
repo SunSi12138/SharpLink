@@ -237,7 +237,8 @@ internal sealed class RpcGeneratedManifestRegistration : IDisposable
         IReadOnlyDictionary<Type, RpcGeneratedCodecRegistration> contractCodecs,
         IReadOnlyDictionary<Type, RpcGeneratedCodecRegistration> codecs,
         IRpcCodecProvider baseProvider,
-        IRpcCodecAdapterScope[] scopes)
+        IRpcCodecAdapterScope[] scopes,
+        StreamSegmentPoolBudget? streamSegmentBudget)
     {
         Manifest = manifest;
         OwnerAssembly = manifest.OwnerAssembly;
@@ -245,10 +246,13 @@ internal sealed class RpcGeneratedManifestRegistration : IDisposable
         Codecs = codecs;
         BaseProvider = baseProvider;
         _scopes = scopes;
+        if (streamSegmentBudget is not null)
+            StreamSegments = new StreamSegmentPoolScope(streamSegmentBudget, OwnerAssembly);
     }
 
     internal ISharpLinkGeneratedAssemblyManifest Manifest { get; }
     internal System.Reflection.Assembly OwnerAssembly { get; }
+    internal StreamSegmentPoolScope? StreamSegments { get; }
 
     /// <summary>Gets Codec bindings visible only to RPC Contracts owned by this manifest.</summary>
     internal IReadOnlyDictionary<Type, RpcGeneratedCodecRegistration> ContractCodecs { get; }
@@ -280,7 +284,10 @@ internal sealed class RpcGeneratedManifestRegistration : IDisposable
         => ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
     internal void BeginRetirement()
-        => Volatile.Write(ref _publicationRetired, 1);
+    {
+        Volatile.Write(ref _publicationRetired, 1);
+        StreamSegments?.Seal();
+    }
 
     internal void ThrowIfPublicationRetired()
         => ObjectDisposedException.ThrowIf(
@@ -288,7 +295,8 @@ internal sealed class RpcGeneratedManifestRegistration : IDisposable
 
     internal static RpcGeneratedManifestRegistration Create(
         ISharpLinkGeneratedAssemblyManifest manifest,
-        IRpcCodecProvider provider)
+        IRpcCodecProvider provider,
+        StreamSegmentPoolBudget? streamSegmentBudget)
     {
         ArgumentNullException.ThrowIfNull(manifest);
         ArgumentNullException.ThrowIfNull(provider);
@@ -336,7 +344,8 @@ internal sealed class RpcGeneratedManifestRegistration : IDisposable
                 contractCodecs,
                 publishedCodecs,
                 provider,
-                [.. scopes]);
+                [.. scopes],
+                streamSegmentBudget);
             ownerBox.Value = registration;
 
             foreach (var codecRegistration in publishedCodecs.Values)
@@ -429,6 +438,7 @@ internal sealed class RpcGeneratedManifestRegistration : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
+        StreamSegments?.Seal();
         List<Exception>? failures = null;
         for (var index = _scopes.Length - 1; index >= 0; index--)
         {

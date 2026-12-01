@@ -8,6 +8,7 @@ namespace SharpLink.Runtime;
 public sealed class SharpLinkRuntimeContext : IRpcRuntimeContext, IRpcContractCodecProviderResolver, IDisposable
 {
     private readonly SharpLinkRuntimeOptions _options;
+    private readonly StreamSegmentPoolBudget? _streamSegmentBudget;
     private readonly Lock _registrationGate = new();
     private readonly HashSet<RpcGeneratedManifestRegistration> _manifestRegistrations = [];
     private readonly Dictionary<System.Reflection.Assembly, List<ManifestCodecProviderEntry>> _manifestCodecProviders = [];
@@ -31,6 +32,11 @@ public sealed class SharpLinkRuntimeContext : IRpcRuntimeContext, IRpcContractCo
         _options = options.CloneValidated();
         Concurrency = concurrency.CloneValidated();
         Codecs = new RpcCodecProvider();
+        if (_options.EnableCrossCallStreamSegmentPooling)
+        {
+            _streamSegmentBudget = new StreamSegmentPoolBudget();
+            NeutralStreamSegments = new StreamSegmentPoolScope(_streamSegmentBudget);
+        }
         var generatedRegistrations = new Dictionary<Type, RpcGeneratedCodecRegistration>();
         var prepared = new List<RpcGeneratedManifestRegistration>(generatedManifests.Count);
         try
@@ -104,6 +110,10 @@ public sealed class SharpLinkRuntimeContext : IRpcRuntimeContext, IRpcContractCo
 
     IRpcBufferWriterPool IRpcRuntimeContext.Buffers => Buffers;
     internal RuntimeConcurrencyOptions Concurrency { get; }
+    internal StreamSegmentPoolScope? NeutralStreamSegments { get; }
+
+    internal StreamSegmentPoolSnapshot GetStreamSegmentPoolSnapshot()
+        => _streamSegmentBudget?.GetSnapshot() ?? default;
 
     // An endpoint owns application work even when a physical Session is replaced.
     internal NStudyApprovalScheduler NStudyApprovals
@@ -161,7 +171,7 @@ public sealed class SharpLinkRuntimeContext : IRpcRuntimeContext, IRpcContractCo
         ArgumentNullException.ThrowIfNull(manifest);
         SharpLinkGeneratedManifestCompatibility.ThrowIfIncompatible(manifest);
         SharpLinkGeneratedManifestStructureValidator.Validate(manifest);
-        var registration = RpcGeneratedManifestRegistration.Create(manifest, Codecs);
+        var registration = RpcGeneratedManifestRegistration.Create(manifest, Codecs, _streamSegmentBudget);
         if (!validateReferencedDependencies)
             return registration;
         try
@@ -368,6 +378,8 @@ public sealed class SharpLinkRuntimeContext : IRpcRuntimeContext, IRpcContractCo
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
         SealNStudyVersionObservations();
+        _streamSegmentBudget?.Seal();
+        NeutralStreamSegments?.Seal();
         RpcGeneratedManifestRegistration[] registrations;
         lock (_registrationGate)
         {

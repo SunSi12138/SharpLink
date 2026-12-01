@@ -7,6 +7,7 @@ internal sealed class ServiceRegistrationDefinition
     private readonly Func<IServiceProvider, object>? _factory;
     private readonly object? _instance;
     private readonly bool _callerOwned;
+    private readonly StreamSegmentPoolScope? _staticStreamSegments;
 
     internal ServiceRegistrationDefinition(
         Type contractType,
@@ -14,7 +15,8 @@ internal sealed class ServiceRegistrationDefinition
         SharpLinkServiceLifetime lifetime,
         Func<IServiceProvider, object>? factory,
         object? instance,
-        bool callerOwned)
+        bool callerOwned,
+        StreamSegmentPoolScope? staticStreamSegments = null)
     {
         ContractType = contractType ?? throw new ArgumentNullException(nameof(contractType));
         Stub = stub ?? throw new ArgumentNullException(nameof(stub));
@@ -22,6 +24,7 @@ internal sealed class ServiceRegistrationDefinition
         _factory = factory;
         _instance = instance;
         _callerOwned = callerOwned;
+        _staticStreamSegments = staticStreamSegments;
     }
 
     internal Type ContractType { get; }
@@ -33,6 +36,15 @@ internal sealed class ServiceRegistrationDefinition
         SharpLinkDynamicModule? module = null)
     {
         ArgumentNullException.ThrowIfNull(serviceProvider);
+        var registration = BuildCore(serviceProvider, module);
+        // Static definitions capture the exact stub provider. Dynamic services use
+        // the exact admitted module generation even for an imported contract.
+        registration.StreamSegments = module is not null ? module.CodecRegistration.StreamSegments : _staticStreamSegments;
+        return registration;
+    }
+
+    private ServiceRegistration BuildCore(IServiceProvider serviceProvider, SharpLinkDynamicModule? module)
+    {
         if (_instance is not null)
         {
             return ServiceRegistration.CreateSingleton(
@@ -114,6 +126,8 @@ internal sealed class ServiceRegistration : IAsyncDisposable
     private FrozenDictionary<long, NStudyMethodFacts> _nStudyMethods = FrozenDictionary<long, NStudyMethodFacts>.Empty;
     private RpcGeneratedMethodExecutor[] _nStudyExecutors = [];
     internal RpcHash128 NStudyContractHash { get; private set; }
+    // Bound only during private definition materialization, before this registration is visible.
+    internal StreamSegmentPoolScope? StreamSegments { get; set; }
     internal NStudyTarget NStudyTarget => Module is { } module
         ? new(module.NStudyRegistration, module.NStudyPublication)
         : new(_nStaticRegistration, 1);

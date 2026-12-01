@@ -61,14 +61,21 @@ internal sealed class ServerGeneratedBridge(
         bool payloadNullable,
         CancellationToken cancellationToken)
     {
-        var input = new UserCodeEntryAsyncEnumerable<T>(this, requestId,
-            session.CreateGeneratedInboundStream(requestId, streamId, codec, payloadNullable, cancellationToken));
         if (TryCaptureCall(requestId, out var callLease) && callLease.TryAcquire())
         {
-            try { callLease.State.TrackGeneratedInput(input); }
+            try
+            {
+                var input = new UserCodeEntryAsyncEnumerable<T>(this, requestId,
+                    session.CreateGeneratedInboundStream(requestId, streamId, codec, payloadNullable,
+                        cancellationToken, callLease.State.StreamSegments ?? session.RuntimeContext.NeutralStreamSegments));
+                callLease.State.TrackGeneratedInput(input);
+                return input;
+            }
             finally { callLease.ReleaseUse(); }
         }
-        return input;
+        // No captured request generation. Do not guess a pool for a potentially stale call.
+        return new UserCodeEntryAsyncEnumerable<T>(this, requestId,
+            session.CreateGeneratedInboundStream(requestId, streamId, codec, payloadNullable, cancellationToken));
     }
 
     internal async ValueTask FinishGeneratedInputsAsync(long requestId)

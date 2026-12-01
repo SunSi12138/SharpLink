@@ -80,6 +80,7 @@ internal sealed class ServerCallCancellationState : IDisposable
     private IRpcByteBufferWriter? _payloadOwner;
     private ServerDecodedBytesPermit? _decodedBytesPermit;
     private ServerGeneratedInputOwner? _generatedInputs;
+    private StreamSegmentPoolScope? _streamSegments;
     private int _earlyInputStreamCount;
     private TimeProvider? _timeProvider;
 
@@ -196,6 +197,12 @@ internal sealed class ServerCallCancellationState : IDisposable
 
     internal void SetEarlyInputStreamCount(int streamCount)
         => Volatile.Write(ref _earlyInputStreamCount, streamCount);
+
+    internal void BindStreamSegments(StreamSegmentPoolScope streamSegments)
+        => Volatile.Write(ref _streamSegments, streamSegments);
+
+    internal StreamSegmentPoolScope? StreamSegments
+        => Volatile.Read(ref _streamSegments);
 
     internal void TrackGeneratedInput(ServerGeneratedInputOwner input)
     {
@@ -579,6 +586,7 @@ internal sealed class ServerCallCancellationState : IDisposable
         RequestId = 0;
         Deadline = default;
         _timeProvider = null;
+        _streamSegments = null;
         _reason = (int)ServerCallCancellationReason.None;
         _abandonedRecorded = 0;
         _moduleDrainResponseClaimed = 0;

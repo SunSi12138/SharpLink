@@ -107,7 +107,8 @@ internal sealed class ServerServiceRegistrationPlan
             Lifetime,
             Factory,
             Instance,
-            CallerOwned);
+            CallerOwned,
+            (codecs as RpcManifestCodecProvider)?.StreamSegments);
 
     internal void ValidateDependencies(IServiceProvider provider)
     {

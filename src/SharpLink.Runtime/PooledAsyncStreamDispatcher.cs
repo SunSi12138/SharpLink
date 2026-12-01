@@ -30,6 +30,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
     // Only segment handoff uses this instance-local gate; item delivery remains SPSC.
     private readonly Lock _freeSegmentsGate = new();
     private BufferSegment? _freeSegments;
+    private StreamSegmentPoolScope? _streamSegments;
     private int _consumerIndex;
     private int _producerIndex;
     private int _totalCapacity = 16;
@@ -163,7 +164,8 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
         => Rent(enumerationToken, codec, payloadNullable, physicalOwner: null);
 
     internal static PooledAsyncStreamDispatcher<T> Rent(
-        CancellationToken enumerationToken, IRpcCodec<T> codec, bool payloadNullable, IDisposable? physicalOwner)
+        CancellationToken enumerationToken, IRpcCodec<T> codec, bool payloadNullable, IDisposable? physicalOwner,
+        StreamSegmentPoolScope? streamSegments = null)
     {
         ArgumentNullException.ThrowIfNull(codec);
         if (!Pool.TryPop(out var dispatcher))
@@ -173,6 +175,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
 
         dispatcher.Reset(enumerationToken, codec, payloadNullable);
         dispatcher._physicalOwner = physicalOwner;
+        dispatcher._streamSegments = streamSegments;
         dispatcher.ActivateLease();
         return dispatcher;
     }
@@ -1206,7 +1209,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
                 var nextCapacity = retainedCapacityRemaining > 0
                     ? Math.Min(segment.Items.Length << 1, retainedCapacityRemaining)
                     : Math.Min(segment.Items.Length << 1, ShrinkThreshold);
-                next = new BufferSegment(nextCapacity);
+                next = _streamSegments?.TryRent<T>(nextCapacity) ?? new BufferSegment(nextCapacity);
                 _totalCapacity += nextCapacity;
             }
             Volatile.Write(ref segment.Next, next);
@@ -1461,16 +1464,33 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
         Volatile.Write(ref _enumeratorTaken, 0);
         _current = default;
 
+        // Do not leave a generation handle rooted by the static dispatcher pool.
+        var streamSegments = _streamSegments;
+        _streamSegments = null;
+        BufferSegment? sharedReturns = null;
         if (_totalCapacity > ShrinkThreshold)
         {
-            // Return has exclusive ownership after the lease transition and final owner
-            // check above. Unlink discarded segments without taking the handoff gate.
-            while (_freeSegments is { } segment)
+            // The return winner owns every segment exclusively. Detach the old roots before
+            // allowing any old segment to be published for a different dispatcher.
+            if (streamSegments is not null)
             {
-                _freeSegments = segment.FreeNext;
-                segment.FreeNext = null;
+                var active = _consumerSegment;
+                var free = _freeSegments;
+                _freeSegments = null;
+                sharedReturns = PrepareSegmentReturns(active, free, out var initial);
+                // Keeping an existing 16 avoids minting a new spare on every spilled
+                // call: private inventory and shared inventory each stay stable warm.
+                _firstSegment = initial ?? new BufferSegment(InitialCapacity);
             }
-            _firstSegment = new BufferSegment(InitialCapacity);
+            else
+            {
+                while (_freeSegments is { } segment)
+                {
+                    _freeSegments = segment.FreeNext;
+                    segment.FreeNext = null;
+                }
+                _firstSegment = new BufferSegment(InitialCapacity);
+            }
             _totalCapacity = InitialCapacity;
         }
         else
@@ -1508,6 +1528,10 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
         var owner = _physicalOwner;
         _physicalOwner = null;
         owner?.Dispose();
+        // Owner disposal may release the last old-generation lease and seal its cache.
+        // If disposal throws, neither the dispatcher nor any detached segment is reused.
+        if (sharedReturns is not null)
+            streamSegments!.ReturnPreparedChain<T>(sharedReturns);
         // 注意：_completed/_disposed 会在下次 Reset 时统一清
         if (Interlocked.Increment(ref s_retainedCount) <= MaxRetainedDispatchers)
         {
@@ -1518,6 +1542,52 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
         Interlocked.Decrement(ref s_retainedCount);
     }
 
+    // Only the exclusive oversized return path (never item delivery) scrubs and publishes.
+    private static BufferSegment? PrepareSegmentReturns(BufferSegment active, BufferSegment? free, out BufferSegment? initial)
+    {
+        BufferSegment? prepared = null;
+        initial = null;
+        var count = 0;
+        for (BufferSegment? segment = active; segment is not null &&
+             (count < StreamSegmentPoolScope.MaxRetainedSegments || initial is null);)
+        {
+            var next = segment.Next;
+            PrepareDetachedSegment(segment, ref prepared, ref count, ref initial);
+            segment = next;
+        }
+        for (var segment = free; segment is not null &&
+             (count < StreamSegmentPoolScope.MaxRetainedSegments || initial is null);)
+        {
+            var next = segment.FreeNext;
+            PrepareDetachedSegment(segment, ref prepared, ref count, ref initial);
+            segment = next;
+        }
+        return prepared;
+    }
+
+    private static void PrepareDetachedSegment(
+        BufferSegment segment, ref BufferSegment? prepared, ref int count, ref BufferSegment? initial)
+    {
+        if (initial is null && segment.Items.Length == InitialCapacity)
+            initial = PrepareSegment(segment, head: null);
+        else if (count < StreamSegmentPoolScope.MaxRetainedSegments)
+        {
+            prepared = PrepareSegment(segment, prepared);
+            count++;
+        }
+    }
+
+    private static BufferSegment PrepareSegment(BufferSegment segment, BufferSegment? head)
+    {
+        if (RuntimeHelpers.IsReferenceOrContainsReferences<T>())
+            Array.Clear(segment.Items);
+        Array.Clear(segment.EncodedByteCounts);
+        segment.Published = 0;
+        segment.Next = null;
+        segment.FreeNext = head;
+        return segment;
+    }
+
     internal static int RetainedCountForTests => Volatile.Read(ref s_retainedCount);
 
     internal int BufferCapacityForTests => _totalCapacity;
@@ -1526,7 +1596,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
     {
         get
         {
-            if (_codec is not null || _physicalOwner is not null || _error is not null || Volatile.Read(ref _dispatchState) is not null ||
+            if (_codec is not null || _physicalOwner is not null || _streamSegments is not null || _error is not null || Volatile.Read(ref _dispatchState) is not null ||
                 _bytesConsumed is not null || _localAbortBytesConsumed is not null ||
                 _consumerAbandoned is not null || _consumerAbandonedAsync is not null ||
                 _current is not null || _enumerationToken.CanBeCanceled ||
@@ -1588,7 +1658,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
             _additionalEnumerationToken.ThrowIfCancellationRequested();
     }
 
-    private sealed class BufferSegment(int capacity)
+    internal sealed class BufferSegment(int capacity)
     {
         internal readonly T[] Items = new T[capacity];
         internal readonly int[] EncodedByteCounts = new int[capacity];

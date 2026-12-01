@@ -62,6 +62,7 @@ Runtime Context 是运行时共享机制的实例级所有权边界：
 5. Context 释放时，Runtime 自己创建并拥有的资源必须随之释放；调用方显式提供且保留所有权的对象不得被越权释放。
 
 动态注册、替换与 collectible ALC 的细节见 [`dynamic-modules-and-multicluster.md`](dynamic-modules-and-multicluster.md)。
+流缓冲段的跨调用复用与代际隔离见 [`stream-segment-generation-pool.md`](stream-segment-generation-pool.md)。
 
 ## Session 生命周期
 

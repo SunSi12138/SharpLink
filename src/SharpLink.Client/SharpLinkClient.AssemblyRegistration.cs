@@ -45,6 +45,7 @@ internal sealed partial class SharpLinkClient
             Descriptor = descriptor;
             Module = module;
             Codecs = codecs;
+            StreamSegments = (codecs as RpcManifestCodecProvider)?.StreamSegments;
             NStudyAssemblyHash = nStudyAssemblyHash;
             NStudyPreparation = preparationCell ?? new();
         }
@@ -54,6 +55,8 @@ internal sealed partial class SharpLinkClient
         internal SharpLinkDynamicModule? Module { get; }
 
         internal IRpcCodecProvider Codecs { get; }
+
+        internal StreamSegmentPoolScope? StreamSegments { get; }
 
         internal RpcHash128 NStudyAssemblyHash { get; }
 

@@ -45,6 +45,10 @@ internal sealed partial class SharpLinkServer
             callState.AttachExecutionLease(executionLease);
         }
 
+        // Carry the exact admitted service generation, not the currently published codec provider.
+        if (methodDescriptor.HasClientStreams && registration.StreamSegments is { } streamSegments)
+            callState?.BindStreamSegments(streamSegments);
+
         var execute = registration.GetNStudyExecutor(facts.ExecutorSlot);
         if (registration.TryGetStaticSingleton(connection.GeneratedBridge, requestId, out var singleton))
             return InvokeServiceTrackedAsync(execute, singleton, session, connection.GeneratedBridge,

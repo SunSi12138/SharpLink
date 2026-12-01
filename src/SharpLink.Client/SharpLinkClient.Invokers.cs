@@ -111,7 +111,8 @@ internal sealed partial class SharpLinkClient
         IRpcCodec<TResponse> responseCodec,
         ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        StreamSegmentPoolScope? streamSegments = null)
     {
         ArgumentNullException.ThrowIfNull(requestCodec);
         ArgumentNullException.ThrowIfNull(responseCodec);
@@ -123,11 +124,11 @@ internal sealed partial class SharpLinkClient
         {
             IAsyncEnumerable<TResponse> invocation;
             if (SharpLinkTelemetry.ClientCallsEnabled)
-                invocation = InvokeServerStreamingWithTelemetry(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken);
+                invocation = InvokeServerStreamingWithTelemetry(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken, streamSegments);
             else if (interceptors.Count != 0)
-                invocation = InvokeServerStreamingIntercepted(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken);
+                invocation = InvokeServerStreamingIntercepted(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken, streamSegments);
             else
-                invocation = InvokeServerStreamingCore(method, request, requestCodec, responseCodec, control, cancellationToken);
+                invocation = InvokeServerStreamingCore(method, request, requestCodec, responseCodec, control, cancellationToken, streamSegments);
             return CompleteLogicalInvocation(invocation);
         }
         catch
@@ -143,11 +144,12 @@ internal sealed partial class SharpLinkClient
         IRpcCodec<TRequest> requestCodec,
         IRpcCodec<TResponse> responseCodec,
         ResolvedCallControl control,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        StreamSegmentPoolScope? streamSegments)
     {
         var owner = control.OutputLifetime;
         var dispatcher = RentGeneratedOutputDispatcher(cancellationToken, responseCodec, method.ResponseNullable, owner,
-            out var close);
+            streamSegments ?? _runtimeContext.NeutralStreamSegments, out var close);
         try
         {
             TrackFrameworkTask(
@@ -163,12 +165,13 @@ internal sealed partial class SharpLinkClient
     }
 
     private static PooledAsyncStreamDispatcher<T> RentGeneratedOutputDispatcher<T>(CancellationToken cancellationToken,
-        IRpcCodec<T> responseCodec, bool payloadNullable, NStudyServerOutputLifetime? owner, out Func<ValueTask>? close)
+        IRpcCodec<T> responseCodec, bool payloadNullable, NStudyServerOutputLifetime? owner,
+        StreamSegmentPoolScope? streamSegments, out Func<ValueTask>? close)
     {
         owner?.ClaimDispatcher();
         try
         {
-            var dispatcher = PooledAsyncStreamDispatcher<T>.Rent(cancellationToken, responseCodec, payloadNullable, owner);
+            var dispatcher = PooledAsyncStreamDispatcher<T>.Rent(cancellationToken, responseCodec, payloadNullable, owner, streamSegments);
             close = owner is null ? null : dispatcher.CapturePhysicalLeaseClose();
             return dispatcher;
         }
@@ -184,7 +187,8 @@ internal sealed partial class SharpLinkClient
         in TStreams streams,
         ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        StreamSegmentPoolScope? streamSegments = null)
         where TStreams : struct, IRpcClientStreamWriter
     {
         ArgumentNullException.ThrowIfNull(requestCodec);
@@ -196,10 +200,10 @@ internal sealed partial class SharpLinkClient
         try
         {
             if (SharpLinkTelemetry.ClientCallsEnabled)
-                return InvokeDuplexStreamingWithTelemetry(method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken);
+                return InvokeDuplexStreamingWithTelemetry(method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken, streamSegments);
             if (interceptors.Count != 0)
-                return InvokeDuplexStreamingIntercepted(method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken);
-            return InvokeDuplexStreamingCore(method, request, requestCodec, responseCodec, streams, control, cancellationToken);
+                return InvokeDuplexStreamingIntercepted(method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken, streamSegments);
+            return InvokeDuplexStreamingCore(method, request, requestCodec, responseCodec, streams, control, cancellationToken, streamSegments);
         }
         catch
         {
@@ -215,12 +219,13 @@ internal sealed partial class SharpLinkClient
         IRpcCodec<TResponse> responseCodec,
         TStreams streams,
         ResolvedCallControl control,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        StreamSegmentPoolScope? streamSegments)
         where TStreams : struct, IRpcClientStreamWriter
     {
         var owner = control.OutputLifetime;
         var dispatcher = RentGeneratedOutputDispatcher(cancellationToken, responseCodec, method.ResponseNullable, owner,
-            out var close);
+            streamSegments ?? _runtimeContext.NeutralStreamSegments, out var close);
         try
         {
             TrackFrameworkTask(

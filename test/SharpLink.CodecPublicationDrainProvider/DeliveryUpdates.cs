@@ -30,6 +30,7 @@ public sealed class DeliveryUpdates : IDeliveryUpdates
     public static int Uploaded;
     public static int Reconciled;
     public static int TwoWayInputExits;
+    public static Func<CancellationToken, Task>? BeforeReconcileInput { get; set; }
     public static Task WaitingForApproval => Waiting.Task;
     public static void Approve() => Approval.TrySetResult();
 
@@ -56,6 +57,8 @@ public sealed class DeliveryUpdates : IDeliveryUpdates
     {
         try
         {
+            if (BeforeReconcileInput is { } hold)
+                await hold(cancellationToken);
             var total = 0;
             await foreach (var reading in readings.WithCancellation(cancellationToken))
             {

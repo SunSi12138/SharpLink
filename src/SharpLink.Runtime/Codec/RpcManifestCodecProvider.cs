@@ -90,6 +90,8 @@ internal sealed class RpcManifestCodecProvider : IRpcCodecProvider, IRpcGenerate
         _scope = scope;
     }
 
+    internal StreamSegmentPoolScope? StreamSegments => _owner.StreamSegments;
+
     public IRpcCodec<T> GetCodec<T>()
     {
         _owner.ThrowIfDisposed();

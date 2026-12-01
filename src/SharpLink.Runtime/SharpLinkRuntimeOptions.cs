@@ -211,12 +211,19 @@ public sealed class SharpLinkRuntimeOptions
     /// <summary>Gets negotiated payload-compression options. An empty provider list disables compression.</summary>
     public SharpLinkCompressionOptions Compression { get; } = new();
 
+    // Internally opt in while cross-call benefit and allocation regressions are qualified.
+    internal bool EnableCrossCallStreamSegmentPooling { get; set; }
+
     internal SharpLinkRuntimeOptions CloneValidated()
     {
         if (!Enum.IsDefined(PerformanceProfile))
             throw new ArgumentOutOfRangeException(nameof(PerformanceProfile));
 
-        var clone = new SharpLinkRuntimeOptions { PerformanceProfile = PerformanceProfile };
+        var clone = new SharpLinkRuntimeOptions
+        {
+            PerformanceProfile = PerformanceProfile,
+            EnableCrossCallStreamSegmentPooling = EnableCrossCallStreamSegmentPooling
+        };
         CopyProtocol(Protocol.CloneValidated(), clone.Protocol);
         CopyFlowControl(ApplyProfileDefaults(FlowControl.CloneValidated(), PerformanceProfile), clone.FlowControl);
         CopyCompression(Compression.CloneValidated(), clone.Compression);

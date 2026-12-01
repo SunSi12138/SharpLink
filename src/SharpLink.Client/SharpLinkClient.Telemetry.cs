@@ -115,14 +115,15 @@ internal sealed partial class SharpLinkClient
         IRpcCodec<TResponse> responseCodec,
         ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        StreamSegmentPoolScope? streamSegments)
     {
         var detailMode = control.TelemetryDetailMode;
         var stream = interceptors.Count != 0
             ? InvokeServerStreamingIntercepted(
-                method, request, requestCodec, responseCodec, interceptors, control, cancellationToken)
+                method, request, requestCodec, responseCodec, interceptors, control, cancellationToken, streamSegments)
             : InvokeServerStreamingCore(
-                method, request, requestCodec, responseCodec, control, cancellationToken);
+                method, request, requestCodec, responseCodec, control, cancellationToken, streamSegments);
         return ObserveStream(method, stream, control.LifetimeSource, detailMode);
     }
 
@@ -134,15 +135,16 @@ internal sealed partial class SharpLinkClient
         TStreams streams,
         ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        StreamSegmentPoolScope? streamSegments)
         where TStreams : struct, IRpcClientStreamWriter
     {
         var detailMode = control.TelemetryDetailMode;
         var stream = interceptors.Count != 0
             ? InvokeDuplexStreamingIntercepted(
-                method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken)
+                method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken, streamSegments)
             : InvokeDuplexStreamingCore(
-                method, request, requestCodec, responseCodec, streams, control, cancellationToken);
+                method, request, requestCodec, responseCodec, streams, control, cancellationToken, streamSegments);
         return ObserveStream(method, stream, control.LifetimeSource, detailMode);
     }
 

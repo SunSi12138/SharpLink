@@ -282,6 +282,8 @@ internal sealed class SharpLinkDynamicModule
             ref _state,
             (int)SharpLinkDynamicModuleState.Draining,
             (int)SharpLinkDynamicModuleState.Running) == (int)SharpLinkDynamicModuleState.Running;
+        if (changed)
+            Volatile.Read(ref _codecRegistration)?.StreamSegments?.Seal();
         if ((changed || State == SharpLinkDynamicModuleState.Draining) && RemainingCalls == 0)
             _drained.TrySetResult();
         return changed;

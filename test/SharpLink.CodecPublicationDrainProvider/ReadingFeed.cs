@@ -80,6 +80,7 @@ public sealed class ReadingFeed : IReadingFeed, IAsyncDisposable
     private static readonly TaskCompletionSource Waiting = NewSignal();
     private static readonly TaskCompletionSource Finishing = NewSignal();
     public static int FirstValue { get; set; } = 10;
+    public static int BurstLength { get; set; } = 1;
     public static int ClosedFeeds;
     public static int DisposedServices;
     public static Task WaitingForUpdate => Waiting.Task;
@@ -94,7 +95,14 @@ public sealed class ReadingFeed : IReadingFeed, IAsyncDisposable
         {
             yield return new(FirstValue);
             if (!follow)
+            {
+                for (var offset = 1; offset < BurstLength; offset++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    yield return new(FirstValue + offset);
+                }
                 yield break;
+            }
             Waiting.TrySetResult();
             await Update.Task.WaitAsync(cancellationToken);
             yield return new(FirstValue + 1);
