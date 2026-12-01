@@ -16,6 +16,7 @@
 
 - Added native 3.0 contract inventory and coordinated assembly replacement. Eligible calls already executing stay on the old registration through physical completion; activated peers can use the replacement on the same connection. See [coordinating a service replacement](doc/coordinated-version-change.md).
 
+- Removed the legacy SDK type forwarders. The contract types and their `SharpLink.Sdk` namespace remain unchanged in `SharpLink.Abstractions`; rebuild against 3.0 and update any stored type names or reflection lookups that refer to the old SDK assembly identity.
 - Retired the draft `SharpLink.GenerationControl` package from the 3.0 shipping set. Use built-in version coordination for prepared connection routes; deployment-specific inventory contracts remain application-owned RPCs.
 
 ### Changed
