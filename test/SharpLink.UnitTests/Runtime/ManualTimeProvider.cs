@@ -19,6 +19,7 @@ internal sealed class ManualTimeProvider : TimeProvider
     private long _timestamp;
     private int _utcNowReadCount;
     private int _timestampReadCount;
+    private int _createdTimerCount;
 
     public ManualTimeProvider(DateTimeOffset? start = null)
     {
@@ -71,6 +72,8 @@ internal sealed class ManualTimeProvider : TimeProvider
         }
     }
 
+    internal int CreatedTimerCount => Volatile.Read(ref _createdTimerCount);
+
     internal long EarliestTimerTimestamp
     {
         get
@@ -117,6 +120,7 @@ internal sealed class ManualTimeProvider : TimeProvider
         TimeSpan period)
     {
         ArgumentNullException.ThrowIfNull(callback);
+        Interlocked.Increment(ref _createdTimerCount);
         var timer = new ManualTimer(this, callback, state);
         timer.Change(dueTime, period);
         return timer;
