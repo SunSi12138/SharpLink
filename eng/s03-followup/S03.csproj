@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>SharpLink.Benchmarks</AssemblyName><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable>
+    <EmitCompilerGeneratedFiles>true</EmitCompilerGeneratedFiles>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(SharpLinkRoot)/src/SharpLink.Client/SharpLink.Client.csproj" />
+    <ProjectReference Include="$(SharpLinkRoot)/src/SharpLink.Server/SharpLink.Server.csproj" />
+    <ProjectReference Include="$(SharpLinkRoot)/src/SharpLink.Sdk/SharpLink.Sdk.csproj" />
+    <ProjectReference Include="$(SharpLinkRoot)/src/SharpLink.Generator/SharpLink.Generator.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+</Project>

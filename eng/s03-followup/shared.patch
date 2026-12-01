@@ -1,0 +1,250 @@
+diff --git a/src/SharpLink.Abstractions/GeneratedMoveDeadlineScope.cs b/src/SharpLink.Abstractions/GeneratedMoveDeadlineScope.cs
+new file mode 100644
+index 00000000..78ec2c2c
+--- /dev/null
++++ b/src/SharpLink.Abstractions/GeneratedMoveDeadlineScope.cs
+@@ -0,0 +1,123 @@
++namespace SharpLink.Abstractions;
++
++// One generated output pump owns this scope. The source Task remains the unique
++// adapter/physical receipt; this owner only shares the deadline and logical wait state.
++// Waits are serial. The pump closes the scope after its logical wait has exited;
++// Dispose does not cancel, consume, or wait for the physical source.
++internal sealed class GeneratedMoveDeadlineScope(
++    RpcDeadline deadline,
++    TimeProvider timeProvider,
++    CancellationToken cancellationToken) : IDisposable
++{
++    private readonly Lock _gate = new();
++    private TaskCompletionSource? _signal;
++    private ITimer? _timer;
++    private bool _closed;
++
++    internal async ValueTask<bool> WaitAsync(Task source)
++    {
++        if (deadline.IsExpired(timeProvider))
++            return false;
++        if (source.IsCompleted)
++            return ClaimCompletedSource(source);
++
++        // A pre-existing cancellation precedes timer creation, which may itself
++        // advance a custom provider. An already completed source still wins above.
++        cancellationToken.ThrowIfCancellationRequested();
++        var signal = EnsureSignal();
++        // Register after this MoveNext returned. A stream-wide registration
++        // would be older than cancellation callbacks installed by later items.
++        using var registration = signal.IsCompleted ? default : cancellationToken.UnsafeRegister(
++            static (state, token) => ((GeneratedMoveDeadlineScope)state!).OnCancellation(token), this);
++        await Task.WhenAny(source, signal).ConfigureAwait(false);
++
++        if (source.IsCompleted)
++            return ClaimCompletedSource(source);
++        if (signal.IsCanceled && !deadline.IsExpired(timeProvider))
++            cancellationToken.ThrowIfCancellationRequested();
++        return false;
++    }
++
++    private bool ClaimCompletedSource(Task source)
++    {
++        if (deadline.IsExpired(timeProvider))
++            return false;
++        source.GetAwaiter().GetResult();
++        return true;
++    }
++
++    private Task EnsureSignal()
++    {
++        try
++        {
++            lock (_gate)
++            {
++                ObjectDisposedException.ThrowIf(_closed, this);
++                if (_signal is not null)
++                    return _signal.Task;
++
++                _signal = new(TaskCreationOptions.RunContinuationsAsynchronously);
++                _timer = timeProvider.CreateTimer(
++                    static state => ((GeneratedMoveDeadlineScope)state!).OnTimer(),
++                    this, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
++                ArmFromAbsoluteDeadline();
++                return _signal.Task;
++            }
++        }
++        catch
++        {
++            Dispose();
++            throw;
++        }
++    }
++
++    private void OnCancellation(CancellationToken token)
++    {
++        lock (_gate)
++        {
++            if (!_closed)
++                _signal!.TrySetCanceled(token);
++        }
++    }
++
++    private void OnTimer()
++    {
++        lock (_gate)
++        {
++            if (!_closed && _timer is not null)
++                ArmFromAbsoluteDeadline();
++        }
++    }
++
++    // Called under the same gate used to detach the timer. A late callback can
++    // neither rearm a disposed timer nor touch a later stream (this scope is not pooled).
++    private void ArmFromAbsoluteDeadline()
++    {
++        var remaining = deadline.GetRemaining(timeProvider);
++        if (remaining == TimeSpan.Zero)
++        {
++            _signal!.TrySetResult();
++            return;
++        }
++
++        var dueTime = remaining > SharpLinkTimer.MaximumDelay ? SharpLinkTimer.MaximumDelay : remaining;
++        _timer!.Change(dueTime, Timeout.InfiniteTimeSpan);
++        if (deadline.IsExpired(timeProvider))
++            _signal!.TrySetResult();
++    }
++
++    public void Dispose()
++    {
++        ITimer? timer;
++        lock (_gate)
++        {
++            if (_closed)
++                return;
++            _closed = true;
++            timer = _timer;
++            _timer = null;
++        }
++
++        timer?.Dispose();
++    }
++}
+diff --git a/src/SharpLink.Abstractions/SharpLinkTimer.GeneratedMove.cs b/src/SharpLink.Abstractions/SharpLinkTimer.GeneratedMove.cs
+new file mode 100644
+index 00000000..6b0acc6f
+--- /dev/null
++++ b/src/SharpLink.Abstractions/SharpLinkTimer.GeneratedMove.cs
+@@ -0,0 +1,32 @@
++namespace SharpLink.Abstractions;
++
++internal static partial class SharpLinkTimer
++{
++    // The pump retains unfinished physical work before exposing timeout/cancellation. Race
++    // the actual source directly: wrapping it in WaitAsync on a second, linked CTS would
++    // just add a second cancellation registration and a proxy task for each pending item.
++    internal static async ValueTask<bool> WaitForGeneratedMoveAsync(
++        Task task, RpcDeadline deadline, TimeProvider timeProvider, CancellationToken cancellationToken)
++    {
++        if (deadline.IsExpired(timeProvider))
++            return false;
++        if (task.IsCompleted)
++            return await ClaimTaskCompletionAsync(task, deadline, timeProvider).ConfigureAwait(false);
++
++        cancellationToken.ThrowIfCancellationRequested();
++        using var signal = new AbsoluteDeadlineSignal(deadline, timeProvider);
++        if (signal.IsCompleted)
++            return false;
++        using var registration = signal.ObserveWaitCancellation(cancellationToken);
++        await Task.WhenAny(task, signal.Completion).ConfigureAwait(false);
++
++        if (task.IsCompleted)
++            return await ClaimTaskCompletionAsync(task, deadline, timeProvider).ConfigureAwait(false);
++
++        // A successful signal means the absolute timer won. On a canceled signal, expiry
++        // still wins a tie; otherwise publish the original lifetime token, not a proxy token.
++        if (signal.Completion.IsCanceled && !deadline.IsExpired(timeProvider))
++            cancellationToken.ThrowIfCancellationRequested();
++        return false;
++    }
++}
+diff --git a/src/SharpLink.Abstractions/SharpLinkTimer.cs b/src/SharpLink.Abstractions/SharpLinkTimer.cs
+index 41c8c783..bcbfbe7f 100644
+--- a/src/SharpLink.Abstractions/SharpLinkTimer.cs
++++ b/src/SharpLink.Abstractions/SharpLinkTimer.cs
+@@ -3 +3 @@ namespace SharpLink.Abstractions;
+-internal static class SharpLinkTimer
++internal static partial class SharpLinkTimer
+@@ -172,0 +173,6 @@ internal static class SharpLinkTimer
++        // Used only by the generated output MoveNext race. Timer and caller cancellation
++        // compete for the same signal without canceling or consuming the physical source.
++        internal CancellationTokenRegistration ObserveWaitCancellation(CancellationToken token)
++            => token.UnsafeRegister(static (state, canceledToken) =>
++                ((AbsoluteDeadlineSignal)state!)._completion.TrySetCanceled(canceledToken), this);
++
+diff --git a/src/SharpLink.Runtime/RpcSession.GeneratedServerBridge.cs b/src/SharpLink.Runtime/RpcSession.GeneratedServerBridge.cs
+index 1ef16743..fb784f6b 100644
+--- a/src/SharpLink.Runtime/RpcSession.GeneratedServerBridge.cs
++++ b/src/SharpLink.Runtime/RpcSession.GeneratedServerBridge.cs
+@@ -48,0 +49 @@ internal sealed partial class RpcSession
++        GeneratedMoveDeadlineScope? moveDeadline = null;
+@@ -71,3 +72,3 @@ internal sealed partial class RpcSession
+-                            if (!await SharpLinkTimer.WaitAsync(
+-                                    moveNextTask, deadline, deadlineTimeProvider,
+-                                    lifetimeCancellation.Token).ConfigureAwait(false))
++                            moveDeadline ??= new GeneratedMoveDeadlineScope(
++                                deadline, deadlineTimeProvider, lifetimeCancellation.Token);
++                            if (!await moveDeadline.WaitAsync(moveNextTask).ConfigureAwait(false))
+@@ -140,2 +141,7 @@ internal sealed partial class RpcSession
+-                TryCancelGeneratedLifetime(lifetimeCancellation);
+-                if (hasPhysicalTail || deadlineWon)
++                try
++                {
++                    // No logical wait remains. Detach our control registration before
++                    // canceling the lifetime; the enumerator's own observers still run.
++                    moveDeadline?.Dispose();
++                }
++                finally
+@@ -143,5 +149,2 @@ internal sealed partial class RpcSession
+-                    // Compiler iterators reject DisposeAsync during an in-flight MoveNext.
+-                    // The cold owner invokes it once, only after the prior work really exits.
+-                    // Even EOF can select the deadline with no pending work: hand off before
+-                    // entering a potentially blocking synchronous DisposeAsync prefix.
+-                    if (!hasPhysicalTail)
++                    TryCancelGeneratedLifetime(lifetimeCancellation);
++                    if (hasPhysicalTail || deadlineWon)
+@@ -149,2 +152,10 @@ internal sealed partial class RpcSession
+-                        stream = RetainGeneratedPhysicalWork(stream, Task.CompletedTask);
+-                        hasPhysicalTail = true;
++                        // Compiler iterators reject DisposeAsync during an in-flight MoveNext.
++                        // The cold owner invokes it once, only after the prior work really exits.
++                        // Even EOF can select the deadline with no pending work: hand off before
++                        // entering a potentially blocking synchronous DisposeAsync prefix.
++                        if (!hasPhysicalTail)
++                        {
++                            stream = RetainGeneratedPhysicalWork(stream, Task.CompletedTask);
++                            hasPhysicalTail = true;
++                        }
++                        deferDisposal = true;
+@@ -152 +163,2 @@ internal sealed partial class RpcSession
+-                    deferDisposal = true;
++                    else
++                        await enumerator.DisposeAsync().ConfigureAwait(false);
+@@ -154,2 +165,0 @@ internal sealed partial class RpcSession
+-                else
+-                    await enumerator.DisposeAsync().ConfigureAwait(false);
+@@ -160,5 +170,12 @@ internal sealed partial class RpcSession
+-            if (hasPhysicalTail)
+-                ((IGeneratedOutputPhysicalLifetime)stream).GetPhysicalTail().Seal(
+-                    lifetimeCancellation, deferDisposal ? enumerator : null);
+-            else
+-                lifetimeCancellation.Dispose();
++            try
++            {
++                moveDeadline?.Dispose();
++            }
++            finally
++            {
++                if (hasPhysicalTail)
++                    ((IGeneratedOutputPhysicalLifetime)stream).GetPhysicalTail().Seal(
++                        lifetimeCancellation, deferDisposal ? enumerator : null);
++                else
++                    lifetimeCancellation.Dispose();
++            }

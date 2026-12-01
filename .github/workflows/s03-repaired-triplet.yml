@@ -1,0 +1,30 @@
+name: S03 repaired cancellation triplet evidence
+on:
+  push:
+    branches: ['codex/verify-s03-cancellation-triplet']
+permissions:
+  contents: read
+jobs:
+  triplet:
+    if: github.repository == 'SunSi12138/SharpLink'
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: |
+            11.0.100
+            10.0.115
+      - name: Build the three arms and run serial balanced triplets
+        run: python eng/s03-followup/build-and-run.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: s03-repaired-triplet-${{ github.sha }}
+          path: s03-followup-results
+          if-no-files-found: error
+          retention-days: 30
