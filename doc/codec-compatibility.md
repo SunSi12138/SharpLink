@@ -45,11 +45,11 @@ The current non-Mono mobile workflow is intentionally an evidence graph rather t
 
 There is currently no retained Android <-> iOS, iOS x64 <-> iOS arm64, or mobile -> desktop codec evidence. Those missing edges must not be described as verified compatibility. Simulator/emulator evidence must not be presented as physical-device evidence.
 
-The .NET 10 servicing workflow keeps the platform identity fixed to Linux x64 CoreCLR and varies the exact SDK/runtime pair. Baseline and latest each act as producer and consumer, yielding baseline -> baseline, baseline -> latest, latest -> baseline, and latest -> latest. Exact runtime versions are pinned and validated in the manifests.
+The .NET 10 servicing workflow keeps the platform identity fixed to Linux x64 CoreCLR and varies the exact SDK/runtime pair. The baseline SDK is pinned by [`eng/net10/global.json`](../eng/net10/global.json), independently of the production build SDK. Baseline and latest each act as producer and consumer, yielding baseline -> baseline, baseline -> latest, latest -> baseline, and latest -> latest. Exact runtime versions are pinned and validated in the manifests.
 
 ### .NET 11 toolchain
 
-The explicit Browser CoreCLR and iOS CoreCLR jobs select SDK **11.0.100** from [`eng/net11/global.json`](../eng/net11/global.json) through the shared `setup-dotnet11` action. The SDK includes .NET runtime **11.0.0** and C# 15; its WebAssembly SDK pack is **11.0.0**. Prerelease SDK selection and SDK roll-forward are disabled for these jobs. The root `global.json`, default `net10.0` targets, and .NET 10 package versions remain the normal development and release entry points.
+The explicit Browser CoreCLR and iOS CoreCLR jobs select SDK **11.0.100** from [`eng/net11/global.json`](../eng/net11/global.json) through the shared `setup-dotnet11` action. The SDK includes .NET runtime **11.0.0** and C# 15; its WebAssembly SDK pack is **11.0.0**. Prerelease SDK selection and SDK roll-forward are disabled for these jobs. Production builds use the root .NET 11 SDK and ship both `net10.0` and `net11.0` library assets. Existing Android and Browser Mono evidence still uses the .NET 10 SDK from [`eng/net10/global.json`](../eng/net10/global.json).
 
 These versions are published in the official [.NET 11 GA release notes](https://github.com/dotnet/core/blob/main/release-notes/11.0/11.0.0/11.0.0.md), [release metadata](https://dotnetcli.blob.core.windows.net/dotnet/release-metadata/11.0/releases.json), and [WebAssembly SDK package](https://www.nuget.org/packages/Microsoft.NET.Sdk.WebAssembly.Pack/11.0.0).
 
@@ -57,7 +57,7 @@ The iOS job additionally pins workload set **11.0.100.1**, which supplies `Micro
 
 **Restore x64 coverage:** supply an Intel runner with Xcode 27.2 or later, then run the pinned GA producer, Linux-desktop -> x64 consumer, and x64 self checks. Retain a manifest identifying `ios-x64-simulator-coreclr-net11`, SDK 11.0.100, and runtime 11.0.0; require the semantic validation to pass. Then restore the x64 matrix row to `experimental: false` and include its artifact in the blocking summary. Until that change passes CI, current GA acceptance covers arm64 only; earlier x64 preview results remain historical evidence.
 
-For a standalone .NET 11 experiment, run the CLI from `eng/net11` and pass the project path explicitly, so the root .NET 10 SDK selection is not changed. Runtime Async is a separate compiler opt-in in a `net11.0` project:
+For a standalone experiment requiring an exact .NET 11 SDK, run the CLI from `eng/net11` and pass the project path explicitly, independently of the root SDK patch roll-forward policy. Runtime Async is a separate compiler opt-in in a `net11.0` project:
 
 ```xml
 <PropertyGroup>

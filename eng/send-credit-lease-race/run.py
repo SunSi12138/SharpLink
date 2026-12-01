@@ -170,7 +170,8 @@ def main():
                 reports = work / BIN / "TestResults"
                 if reports.exists():
                     shutil.rmtree(reports)  # Prior run's reports are already archived.
-                command = ["dotnet", "test", "--project", PROJECT, "-c", "Release", "--no-build"]
+                command = ["dotnet", "test", "--project", PROJECT, "-c", "Release", "--no-build",
+                           "--results-directory", str(reports)]
                 if focused:
                     command += ["--treenode-filter", FOCUSED_FILTER]
                 code = execute(command, name, work)
