@@ -22,6 +22,9 @@ on:
       - 'eng/tests/test_release_versions.py'
       - 'eng/run-quickstart-package-smoke.sh'
       - 'eng/verify-packages.sh'
+      - 'eng/verify-public-api.py'
+      - 'eng/verify-public-api.sh'
+      - 'eng/tests/test_verify_public_api.py'
       - 'eng/run-project-reference-trim-smoke.sh'
       - 'eng/run-shared-memory-aot-process-smoke.sh'
       - 'src/SharpLink.Runtime/**'
@@ -90,6 +93,7 @@ jobs:
       - name: Verify reviewed public API
         shell: bash
         run: |
+          python3 -m unittest discover -s eng/tests -p 'test_verify_public_api.py'
           if ! bash ./eng/verify-public-api.sh; then
             cat artifacts/public-api/current/public-api.diff || true
             exit 1
