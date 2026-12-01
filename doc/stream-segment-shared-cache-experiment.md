@@ -155,8 +155,118 @@ from allocated-byte totals. Baseline identities, every instrumented source,
 binary hashes, SDK/runtime, GC settings and raw samples are retained as Actions
 artifacts. See `eng/stream-segment-cache/README.md` for runnable commands.
 
-At creation of this document, CI evidence is pending. Numerical results will be
-added only from the completed Actions artifact for the exact candidate commit.
+## Observed Actions results
+
+The completed evidence is from [run 46547063040, attempt 1](https://github.com/SunSi12138/SharpLink/actions/runs/46547063040):
+
+- Baseline: `59c7ad57025e4058e15e40edf1f0412cf2d6f7a7`, tree `0ac176338736bb2b3f7471b005df835efda03134`.
+- Tested candidate: `cb7d04dfc0789264ab88ca2a3895f45683a7884c`, tree `a53f747d31b4e49062c8db5ebc27bf74ae9795ee`.
+- Artifact: `stream-segment-cache-cb7d04dfc0789264ab88ca2a3895f45683a7884c-attempt1`, ID `15438808250`.
+- Downloaded artifact ZIP SHA256: `9d2ea80122437975bb27e10d23be85d3a487feba7ad3b2146697333f4424a5c1`, matching the Actions artifact digest.
+- Ubuntu 24.04.5 LTS, x64, four reported processors; SDK 10.0.115; the probe ran on .NET 10.0.15, workstation GC, Interactive latency, with tiered compilation disabled.
+
+Pristine candidate build succeeded with zero warnings and errors. Exact test
+receipts are **58/58 focused** and **2,312/2,312 full Linux unit tests**, with zero
+failures and zero skips. Both instrumented probe builds also had zero warnings
+and errors. All 137 baseline and 139 candidate pristine runtime source hashes
+were checked against their respective Git commits after downloading the
+artifact. Probe, project and runtime-overlay hashes match between the two arms.
+Subsequent result-document edits do not change these tested runtime, test or
+harness sources.
+
+### Stable cases
+
+The following process-wide totals were identical in all four A/B pairs, and all
+four A/A controls and later A observations agreed. Totals include physical return
+but exclude the separately reported preparation windows. No process noise was
+subtracted. Counts and credit reconciliation passed in each run.
+
+| Case and measured workload | A process bytes | B process bytes | B minus A | New segments A → B | Verdict |
+| --- | ---: | ---: | ---: | ---: | --- |
+| First observed use, one 257-item stream | 5,408 | 5,552 | +144 | 7 → 7 | REGRESSED |
+| Empty driver, 196,608 iterations | 0 | 0 | 0 | 0 → 0 | UNCHANGED |
+| Held stream, 196,608 items / 8,192 transfers | 32 | 32 | 0 | 0 → 0 | UNCHANGED |
+| 4,096 complete 16-item streams | 131,072 | 131,072 | 0 | 0 → 0 | UNCHANGED |
+| 4,096 complete 65-item streams | 131,408 | 131,408 | 0 | 0 → 0 | UNCHANGED |
+| 4,096 complete 257-item streams | 16,843,088 | 131,408 | -16,711,680 | 24,576 → 0 | IMPROVED |
+| Eight waves of 32 simultaneously live 4,096-item streams | 13,891,920 | 12,597,904 | -1,294,016 | 5,888 → 5,128 | IMPROVED |
+
+For the held stream, the **active window is exactly zero on both process and
+thread counters**; the separate final-return window is 32 bytes in each arm.
+The table's 32 bytes must not be mistaken for a per-item cost.
+
+The warm 257-item result normalizes to **4,112.08203125 → 32.08203125 process
+bytes per complete stream**, an exact reduction of **4,080 bytes/stream** in
+this workload. That is 16.062820434570312 MiB → 128.328125 KiB for all 4,096
+streams, a 99.21981052405592% reduction in the measured dispatcher allocation.
+Thread attribution is 16,842,752 → 131,072 bytes, or 4,112 → 32 bytes/stream;
+the 336-byte process/thread difference in each arm is retained in the primary
+totals. It is not removed as a presumed background constant.
+
+Every 257-item stream still peaks at 288 slots and physically returns with 16.
+The candidate ends this serial case with six cached segments and 3,456 bytes of
+array-element storage. Those counters exclude object/array headers and the
+dispatcher-retained 16-slot segment. The warm allocation result is not a total
+heap or whole-RPC allocation measurement, and the full lifecycle is not zero
+allocation.
+
+The saturated case saves 5,054.75 process bytes per complete stream (9.314882320082466%
+of this measured allocation), while still constructing 5,128 segments. The
+candidate ends with 64 cached segments and 145,920 payload bytes. Its peak
+capacity remains 4,320 and its return capacity remains 16. This explicitly
+demonstrates finite-cache fallback instead of assuming enough storage for every
+concurrent working set.
+
+### First-use, preparation and unstable cases
+
+The first observed use regression of **144 bytes** is part of the result. The
+first-use window contains seven segment constructions in both arms and the
+candidate's initial cache setup. It does not measure complete process startup.
+
+Preparation is included as separate raw evidence, not hidden or amortized into
+the steady-state figures:
+
+| Preparation workload | A process bytes | B process bytes |
+| --- | ---: | ---: |
+| Held-stream rental and 4,800 items | 1,272 | 1,272 |
+| 64 complete 16-item streams | 2,832 | 2,832 |
+| 64 complete 65-item streams | 4,192 | 4,192 |
+| 64 complete 257-item streams | 263,952 | 6,912 |
+| Two waves of 32 × 4,096-item streams | 3,497,984 | 3,327,056 |
+| Four phases of 16 × 128 × 257-item streams | 33,713,200–33,715,056 | 331,992–342,368 |
+
+The concurrent preparation row shows the observed ranges from the four A/B
+pairs; raw per-run windows are retained in the artifact. These preparation
+windows occur after first observed generic use and are not process-cold figures.
+
+Two cases are **INCONCLUSIVE for an exact process-allocation saving**:
+
+- `cold-cache-257`: A/A process totals are `[4896, 4896, 5232, 5232]`.
+  The four A/B A totals are `[4896, 5232, 4896, 4896]` and B totals are
+  `[5232, 5232, 4896, 4896]`. Each arm constructs seven segments and attributes
+  4,896 bytes to the driving thread. Thread agreement does not override the
+  unstable process counter.
+- `concurrent-16x257`: each measured phase completes 2,048 streams and 526,336
+  items. A/A process totals are `[8421792, 8421712, 8421712, 8421376]`.
+  All four A/B A totals are 8,421,712 bytes; the B totals are
+  `[65536, 67440, 66208, 65872]`. B's new-segment counts are `[0, 4, 0, 0]`,
+  while A constructs 12,288 in each phase. The candidate has much lower observed
+  allocation, but neither a fixed concurrent saving nor universal zero segment
+  construction is established. Worker-thread byte sums remain attribution only.
+
+The positive control allocated an observable 64-byte array for every held-stream
+item. Both counters detected **17,301,504 active-window bytes for 196,608
+injections**; the ordinary empty driver remained zero. All paired workloads,
+credit amounts, physical-owner counts and capacity invariants matched. The
+experiment status `COMPLETE` means those controls and observations completed;
+it does not turn the two inconclusive rows into passes.
+
+This evidence supports continuing the bounded-cache experiment. It establishes
+the serial warm allocation benefit and its finite-cache/first-use costs, but
+does not establish CPU, throughput, tail latency, Server GC behavior, application
+DTO allocation, AOT or end-to-end RPC improvement. In particular, the added
+shared gate still needs a timing experiment before a production performance
+claim.
 
 ## Existing `ref` deserialization support
 
