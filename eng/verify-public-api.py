@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Compare the API of the actual shipping packages with the reviewed release-line surface."""
+"""Compare each shipped target's packed API with the reviewed release-line surface."""
 
 import argparse
 import difflib
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -14,11 +15,67 @@ PACKAGES = (
     "SharpLink.Client",
     "SharpLink.Server",
     "SharpLink.Hosting",
-    "SharpLink.GenerationControl",
     "SharpLink.Sdk",
     "SharpLink.Serializer.SharpPack",
     "SharpLink.Compression.Zstd",
 )
+FRAMEWORKS = {"net10.0": "10.0.0", "net11.0": "11.0.0"}
+FORWARDERS = "SharpLink.Sdk.forwarders.txt"
+
+
+def extract_assemblies(packages, version, framework, assemblies):
+    assemblies.mkdir()
+    for package in PACKAGES:
+        with zipfile.ZipFile(packages / f"{package}.{version}.nupkg") as archive:
+            expected = f"lib/{framework}/{package}.dll"
+            if archive.namelist().count(expected) != 1:
+                raise ValueError(f"{package} must contain exactly one {expected}")
+            (assemblies / f"{package}.dll").write_bytes(archive.read(expected))
+
+
+def read_inventory(directory):
+    expected = {f"{package}.api.txt" for package in PACKAGES}
+    actual = {path.name for path in directory.glob("*.api.txt")}
+    if actual != expected:
+        raise ValueError(f"{directory}: API inventory mismatch: {sorted(actual ^ expected)}")
+    if not (directory / FORWARDERS).is_file():
+        raise ValueError(f"{directory}: missing SDK ExportedType forwarding inventory")
+    return {name: (directory / name).read_text(encoding="utf-8")
+            for name in sorted(expected | {FORWARDERS})}
+
+
+def inventory_diff(expected, actual, source, target):
+    # Forwarders in these inventories lock the target assembly's simple name.
+    for name, original in expected.items():
+        candidate = actual[name]
+        if original != candidate:
+            yield from difflib.unified_diff(original.splitlines(keepends=True),
+                                            candidate.splitlines(keepends=True),
+                                            fromfile=f"{source}/{name}",
+                                            tofile=f"{target}/{name}")
+
+
+def compare_inventories(inventories, baseline, output, update=False):
+    if update:
+        first = next(iter(FRAMEWORKS))
+        reference = inventories[first]
+        source = f"packed/{first}"
+        comparisons = {tfm: inventory for tfm, inventory in inventories.items() if tfm != first}
+    else:
+        reference = read_inventory(baseline)
+        source = "reviewed"
+        comparisons = inventories
+    differences = [line for tfm, inventory in comparisons.items()
+                   for line in inventory_diff(reference, inventory, source, f"packed/{tfm}")]
+    diff = output / "public-api.diff"
+    if differences:
+        diff.write_text("".join(differences), encoding="utf-8")
+        raise ValueError(f"Unreviewed public API or type-forwarding identity changes; inspect {diff}")
+    if update:
+        baseline.mkdir(parents=True, exist_ok=True)
+        for name, content in reference.items():
+            (baseline / name).write_text(content, encoding="utf-8")
+        print("Wrote the common candidate API baselines and SDK forwarders; review before committing.")
 
 
 def main():
@@ -28,72 +85,32 @@ def main():
     parser.add_argument("--version", default="3.0.0")
     parser.add_argument("--baseline", type=Path, default=root / "eng/public-api/3.0.0")
     parser.add_argument("--output", type=Path, default=root / "artifacts/public-api/current")
-    parser.add_argument("--update", action="store_true", help="Write a candidate baseline for explicit review")
+    parser.add_argument("--update", action="store_true", help="Write a shared candidate baseline if both targets agree")
     options = parser.parse_args()
     options.output.mkdir(parents=True, exist_ok=True)
+    (options.output / "public-api.diff").unlink(missing_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="sharplink-public-api-") as temporary:
-        assemblies = Path(temporary)
-        for package in PACKAGES:
-            with zipfile.ZipFile(options.packages / f"{package}.{options.version}.nupkg") as archive:
-                expected = f"lib/net10.0/{package}.dll"
-                matches = [name for name in archive.namelist() if name == expected]
-                if len(matches) != 1:
-                    raise ValueError(f"{package} must contain exactly one {expected}")
-                (assemblies / f"{package}.dll").write_bytes(archive.read(expected))
+    emitter = root / "eng/SharpLink.PublicApi/bin/Release/net10.0/SharpLink.PublicApi.dll"
+    inventories = {}
+    with tempfile.TemporaryDirectory(prefix="sharplink-public-api-") as directory:
+        temporary = Path(directory)
+        for framework, version in FRAMEWORKS.items():
+            assemblies, output = temporary / framework, options.output / framework
+            extract_assemblies(options.packages, options.version, framework, assemblies)
+            # Keep one tool binary, but reflect over each group on its own runtime.
+            runtimeconfig = temporary / f"{framework}.runtimeconfig.json"
+            runtimeconfig.write_text(json.dumps({"runtimeOptions": {
+                "tfm": framework,
+                "framework": {"name": "Microsoft.NETCore.App", "version": version},
+                "rollForward": "LatestPatch",
+            }}), encoding="utf-8")
+            subprocess.run(["dotnet", "exec", "--runtimeconfig", str(runtimeconfig),
+                            str(emitter), str(assemblies), str(output)], check=True)
+            inventories[framework] = read_inventory(output)
 
-        subprocess.run(
-            ["dotnet", str(root / "eng/SharpLink.PublicApi/bin/Release/net10.0/SharpLink.PublicApi.dll"),
-             str(assemblies), str(options.output)],
-            check=True,
-        )
-
-    expected_files = {f"{package}.api.txt" for package in PACKAGES}
-    actual_files = {path.name for path in options.output.glob("*.api.txt")}
-    if actual_files != expected_files:
-        raise ValueError(f"Generated API inventory mismatch: {actual_files ^ expected_files}")
-    # Keep SDK forwarding identities independent of the textual type-shape API.
-    # Only the stable target assembly *simple name* is locked: assembly version,
-    # culture and public key token are intentionally not part of this baseline.
-    forwarders_name = "SharpLink.Sdk.forwarders.txt"
-    current_forwarders = options.output / forwarders_name
-    if not current_forwarders.is_file():
-        raise ValueError(f"Missing SDK ExportedType forwarding inventory: {current_forwarders}")
-
-    if options.update:
-        options.baseline.mkdir(parents=True, exist_ok=True)
-        for name in sorted(expected_files | {forwarders_name}):
-            (options.baseline / name).write_bytes((options.output / name).read_bytes())
-        print("Wrote nine candidate API baselines and SDK forwarder inventory; review the diff before committing.")
-        return
-
-    baseline_files = {path.name for path in options.baseline.glob("*.api.txt")}
-    if baseline_files != expected_files:
-        raise ValueError(f"Reviewed API inventory mismatch: {baseline_files ^ expected_files}")
-    differences = []
-    for name in sorted(expected_files):
-        expected = (options.baseline / name).read_text(encoding="utf-8")
-        actual = (options.output / name).read_text(encoding="utf-8")
-        if expected != actual:
-            differences.extend(difflib.unified_diff(
-                expected.splitlines(keepends=True), actual.splitlines(keepends=True),
-                fromfile=f"reviewed/{name}", tofile=f"packed/{name}"))
-    baseline_forwarders = options.baseline / forwarders_name
-    if not baseline_forwarders.is_file():
-        raise ValueError(f"Missing reviewed SDK forwarding inventory: {baseline_forwarders}")
-    expected_forwarding = baseline_forwarders.read_text(encoding="utf-8")
-    actual_forwarding = current_forwarders.read_text(encoding="utf-8")
-    if expected_forwarding != actual_forwarding:
-        differences.extend(difflib.unified_diff(
-            expected_forwarding.splitlines(keepends=True),
-            actual_forwarding.splitlines(keepends=True),
-            fromfile=f"reviewed/{forwarders_name}",
-            tofile=f"packed/{forwarders_name}"))
-    if differences:
-        diff = options.output / "public-api.diff"
-        diff.write_text("".join(differences), encoding="utf-8")
-        raise ValueError(f"Unreviewed public API or type-forwarding identity changes; inspect {diff}")
-    print("Verified nine package public/protected APIs and the exact SDK ExportedType forwarding inventory.")
+    compare_inventories(inventories, options.baseline, options.output, options.update)
+    if not options.update:
+        print("Verified eight packed public/protected APIs and SDK forwarders for net10.0 and net11.0.")
 
 
 if __name__ == "__main__":

@@ -626,7 +626,7 @@ public class SendPumpTests
         }
     }
 
-    private sealed class TimerArmObservingTimeProvider(
+    internal sealed class TimerArmObservingTimeProvider(
         ManualTimeProvider inner,
         TimeSpan expectedDueTime) : TimeProvider
     {

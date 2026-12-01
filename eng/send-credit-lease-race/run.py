@@ -24,7 +24,7 @@ TEST = "test/SharpLink.UnitTests/Runtime/StreamFlowControllerLeaseRaceTests.cs"
 BIN = "test/SharpLink.UnitTests/bin/Release/net10.0"
 FOCUSED_FILTER = "/*/*/StreamFlowControllerLeaseRaceTests/*"
 FOCUSED_COUNT = 8
-FULL_COUNT = 2304  # 2296 Linux candidate cases + 8 unchanged injected controls.
+FULL_COUNT = 2307  # 2299 Linux candidate cases + 8 unchanged injected controls.
 
 
 def digest(path):
@@ -170,7 +170,8 @@ def main():
                 reports = work / BIN / "TestResults"
                 if reports.exists():
                     shutil.rmtree(reports)  # Prior run's reports are already archived.
-                command = ["dotnet", "test", "--project", PROJECT, "-c", "Release", "--no-build"]
+                command = ["dotnet", "test", "--project", PROJECT, "-c", "Release", "--no-build",
+                           "--results-directory", str(reports)]
                 if focused:
                     command += ["--treenode-filter", FOCUSED_FILTER]
                 code = execute(command, name, work)

@@ -16,13 +16,22 @@
 
 - Added native 3.0 contract inventory and coordinated assembly replacement. Eligible calls already executing stay on the old registration through physical completion; activated peers can use the replacement on the same connection. See [coordinating a service replacement](doc/coordinated-version-change.md).
 
-- Added the optional `SharpLink.GenerationControl` package for application-owned deployment inventories. One peer can query the other or exchange inventories over a client-initiated duplex stream. Each peer still controls its own rollout and artifact handling. This package adds no protocol frames of its own.
+- Removed the legacy SDK type forwarders. The contract types and their `SharpLink.Sdk` namespace remain unchanged in `SharpLink.Abstractions`; rebuild against 3.0 and update any stored type names or reflection lookups that refer to the old SDK assembly identity.
+- Retired the draft `SharpLink.GenerationControl` package from the 3.0 shipping set. Use built-in version coordination for prepared connection routes; deployment-specific inventory contracts remain application-owned RPCs.
 
 ### Changed
 
 - **3.0 breaking change:** Create a contract-bound proxy with `CreateProxy` and call `PrepareAsync` before RPCs; this replaces `Get`, `GetWithMetadata` and the unbound channel. Rebuild both peers and generated assemblies together for wire minor 6 and generated API 5. See the [3.0 migration guide](doc/rpc-channel-3.0-migration.md).
 
 - Client-streaming and duplex calls start producing input after publishing the request, without waiting for a per-call acknowledgement. Input remains flow-controlled and the server still must admit the call before delivering input to the service.
+
+## [2.0.4] - 2026-10-11
+
+### Changed
+
+- Reduced the internal footprint of RpcMethodDescriptor while retaining its public API, removed redundant unary retry and server service-acquisition work, and reduced suspended OneWay allocations.
+- Made pending producer-progress checks lock-free and pooled suspended transport-read async state machines, with regression coverage for ownership, completion, cancellation, and lifetime handling.
+- Restored server call-admission hot-path benchmark coverage and synchronized timed send-batch deadline tests.
 
 - Client calls now allocate the shared logical-call state only for the shapes that can observe one deadline claim from more than one participant: client/server/duplex streaming, OneWay with client streams, and any shape with a client interceptor. Plain unary and plain oneway calls re-check their frozen deadline directly from the resolved call control, which brings unary/oneway allocation back to the 1.1.1 per-call level. That state now holds only the mutable deadline-claim flag: the frozen deadline, time provider, telemetry detail, and captured retry generation live on the call control and survive control copies intact.
 

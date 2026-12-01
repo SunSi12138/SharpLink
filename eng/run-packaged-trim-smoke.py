@@ -21,7 +21,7 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = tuple("SharpLink." + name for name in (
-    "Abstractions", "Client", "Compression.Zstd", "GenerationControl", "Hosting",
+    "Abstractions", "Client", "Compression.Zstd", "Hosting",
     "Runtime", "Sdk", "Serializer.SharpPack", "Server"))
 CONSUMERS = (("PackageTrimSmoke", "full", False),
              ("PackagePartialTrimSmoke", "partial", False),
@@ -56,7 +56,7 @@ def package_manifest(directory, version, commit):
     expected = {f"{name}.{version}.{ext}" for name in PACKAGES for ext in ("nupkg", "snupkg")}
     actual = {p.name for p in directory.iterdir() if p.suffix in (".nupkg", ".snupkg")}
     if actual != expected:
-        raise ValueError(f"Nine-package closure mismatch: missing={sorted(expected - actual)}, extra={sorted(actual - expected)}")
+        raise ValueError(f"Package closure mismatch: missing={sorted(expected - actual)}, extra={sorted(actual - expected)}")
     result = {}
     for name in PACKAGES:
         nupkg, snupkg = (directory / f"{name}.{version}.{ext}" for ext in ("nupkg", "snupkg"))
@@ -101,7 +101,7 @@ def verify_assets(assets, cache, manifest, version):
         if library.get("sha512") != expected["sha512"] or digest(package).hex() != expected["sha256"]:
             raise ValueError(f"Restored package bytes differ from candidate: {identity}")
         consumed[identity] = expected["sha256"]
-    required = {f"SharpLink.{name}/{version}" for name in ("Abstractions", "GenerationControl", "Runtime", "Sdk")}
+    required = {f"SharpLink.{name}/{version}" for name in ("Abstractions", "Runtime", "Sdk")}
     if not required.issubset(consumed):
         raise ValueError(f"Missing required candidate dependencies: {sorted(required - consumed.keys())}")
     return consumed

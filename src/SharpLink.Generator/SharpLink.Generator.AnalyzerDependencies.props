@@ -1,0 +1,9 @@
+<Project>
+  <ItemGroup>
+    <!-- Portable runtime closure of System.Text.Json for the netstandard2.0 analyzer.
+         Roslyn and its runtime dependencies must continue to come from the compiler host. -->
+    <_SharpLinkAnalyzerDependencyName Include="Microsoft.Bcl.AsyncInterfaces;System.Buffers;System.IO.Pipelines;System.Memory;System.Numerics.Vectors;System.Runtime.CompilerServices.Unsafe;System.Text.Encodings.Web;System.Text.Json;System.Threading.Tasks.Extensions" />
+    <!-- These packages supply an upstream notice in the exact restored package. -->
+    <_SharpLinkAnalyzerNoticePackage Include="Microsoft.Bcl.AsyncInterfaces;System.IO.Pipelines;System.Text.Encodings.Web;System.Text.Json" />
+  </ItemGroup>
+</Project>

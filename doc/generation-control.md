@@ -1,8 +1,8 @@
-# Generation control extension
+# Application-owned deployment inventories
 
-`SharpLink.GenerationControl` is an optional, statically compiled generation-declaration contract for deployments where either endpoint can change generation first. It is deliberately separate from Protocol v2 and the ordinary RPC data path.
+SharpLink 3.0 does not ship the draft `SharpLink.GenerationControl` package. For coordinated generation changes on prepared connection routes, use [built-in version coordination](coordinated-version-change.md).
 
-The package ships the RPC contract, DTOs, generated API 5 artifacts, and local provider interfaces only. Applications implement the service, inventory publication, epoch/revision acceptance, reconciliation loop, and provider. There is no built-in coordinator or automatic synchronization service.
+If a deployment also exchanges custom inventories, remove the old package reference and define the RPC contract and DTOs in your own contract assembly referencing `SharpLink.Sdk`. Use the same application contract on both peers and rebuild both endpoints; the Core API is not a drop-in replacement for the old inventory RPC. The service, inventory publication, epoch/revision acceptance and reconciliation policy remain application-owned.
 
 The central rule is:
 
@@ -12,7 +12,7 @@ The central rule is:
 
 SharpLink v2 currently permits RPC requests to be initiated by the Client. A Server-sent `Request` is a protocol violation, so peer synchronization must not assume a Server can call a Client service.
 
-The extension therefore maps logical peer-to-peer synchronization onto the existing transport direction:
+An application can therefore map logical peer-to-peer synchronization onto the existing transport direction:
 
 - `GetInventoryAsync` lets the Client query the Server's current declared inventory.
 - `SynchronizeAsync(clientInventories, ...)` is a Client-initiated duplex stream. The Client sends its own complete inventories/revisions through the request stream; the Server returns its own complete inventories/revisions through the response stream.
@@ -67,9 +67,9 @@ Client g11 -> g12
                                                  +-> Server publishes its new inventory
 ```
 
-`ISharpLinkGenerationProvider` is a local SPI with stage, validate, activate, and drain operations. It separates reconciliation policy from materialization. Provider outcomes are structured through `SharpLinkGenerationOperationStatus`; human-readable messages are diagnostic only.
+Use a local provider for stage, validate, activate and drain. Keep it outside the RPC interface to separate reconciliation policy from materialization. Use structured outcomes for policy decisions; human-readable messages are diagnostic only.
 
-The package does not choose a global authority, implement version solving, or define an automatic rollout algorithm.
+This application pattern does not choose a global authority, implement version solving, or define an automatic rollout algorithm.
 
 ## Lifecycle
 
@@ -77,7 +77,7 @@ A local provider can report:
 
 `Absent -> Staged -> Validated -> Ready -> Active -> Draining -> Removed`
 
-`Failed` records a failed local preparation/activation observation. The package does not implement automatic rollback.
+`Failed` records a failed local preparation/activation observation. This application pattern does not implement automatic rollback.
 
 ## JIT and NativeAOT
 
@@ -89,4 +89,4 @@ The peer only learns the resulting declared generation state. It does not initia
 
 ## Non-goals
 
-The package does not provide artifact transfer, credentials, signing roots, signature verification infrastructure, version solving, rollout percentages, health policy, automatic rollback, remote code-execution semantics, or Server-initiated RPC.
+This application pattern does not provide artifact transfer, credentials, signing roots, signature verification infrastructure, version solving, rollout percentages, health policy, automatic rollback, remote code-execution semantics, or Server-initiated RPC.

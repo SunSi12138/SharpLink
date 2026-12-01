@@ -69,14 +69,16 @@ jobs:
         run: dotnet restore Sharplink.slnx
 
       - name: Build
-        run: dotnet build Sharplink.slnx --no-restore -c Release -v minimal
+        run: dotnet build Sharplink.slnx --no-restore -c Release -m:1 -v minimal
 
       - name: Verify Generated Assemblies Do Not Reference Runtime
         if: runner.os == 'Linux'
         run: ./eng/verify-generated-assembly-dependencies.sh
 
       - name: Unit Tests
-        run: dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release --no-build
+        run: >-
+          dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release --no-build
+          --results-directory test/SharpLink.UnitTests/bin/Release/net10.0/TestResults
 
       - name: Upload Unit Test Diagnostics
         if: always()
@@ -92,6 +94,9 @@ jobs:
 
       - name: Load Test Tests
         run: dotnet test --project test/SharpLink.LoadTest.Tests/SharpLink.LoadTest.Tests.csproj -c Release --no-build
+
+      - name: Stream Load Test Tests
+        run: dotnet test --project test/SharpLink.StreamLoadTest.Tests/SharpLink.StreamLoadTest.Tests.csproj -c Release --no-build
 
       - name: Integration Tests
         # TUnit's timeout caps the entire serial session, not each test.
@@ -177,8 +182,11 @@ jobs:
       - name: Restore
         run: dotnet restore Sharplink.slnx
 
+      - name: Build Release
+        run: dotnet build Sharplink.slnx --no-restore -c Release -m:1 -v minimal
+
       - name: Pack
-        run: dotnet pack Sharplink.slnx --no-restore -c Release -o artifacts/nuget -v minimal
+        run: dotnet pack Sharplink.slnx --no-build --no-restore -c Release -o artifacts/nuget -v minimal
 
       - name: Verify NuGet package contracts
         uses: ./.github/actions/verify-packages
@@ -188,6 +196,7 @@ jobs:
 
       - name: Verify reviewed public API and release versions
         run: |
+          python3 -m unittest discover -s eng/tests -p 'test_verify_public_api.py'
           bash ./eng/verify-public-api.sh
           python3 ./eng/verify-release-versions.py
           bash ./eng/verify-runtime-architecture.sh
@@ -388,7 +397,6 @@ jobs:
         run: |
           packages=(
             SharpLink.Abstractions
-            SharpLink.GenerationControl
             SharpLink.Runtime
             SharpLink.Sdk
             SharpLink.Serializer.SharpPack

@@ -24,7 +24,7 @@ TEST = "test/SharpLink.UnitTests/Runtime/SendCreditTerminalAccountingTests.cs"
 BIN = "test/SharpLink.UnitTests/bin/Release/net10.0"
 FOCUSED_FILTER = "/*/*/SendCreditTerminalAccountingTests/*"
 FOCUSED_COUNT = 1
-FULL_COUNT = 2296  # Linux candidate suite; focused controls unchanged.
+FULL_COUNT = 2299  # Linux candidate suite; focused controls unchanged.
 
 
 def digest(path):
@@ -183,7 +183,8 @@ def main():
                 reports = work / BIN / "TestResults"
                 if reports.exists():
                     shutil.rmtree(reports)  # Prior run's reports are already archived.
-                command = ["dotnet", "test", "--project", PROJECT, "-c", "Release", "--no-build"]
+                command = ["dotnet", "test", "--project", PROJECT, "-c", "Release", "--no-build",
+                           "--results-directory", str(reports)]
                 if focused:
                     command += ["--treenode-filter", FOCUSED_FILTER]
                 code = execute(command, name, work)
