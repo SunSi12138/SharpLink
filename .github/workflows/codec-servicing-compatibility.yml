@@ -26,7 +26,7 @@ jobs:
         shell: bash
         run: |
           if [[ "${{ matrix.lane }}" == "baseline" ]]; then
-            sdk_spec="$(node -p "JSON.parse(require('fs').readFileSync('global.json','utf8')).sdk.version")"
+            sdk_spec="$(node -p "JSON.parse(require('fs').readFileSync('eng/net10/global.json','utf8')).sdk.version")"
           else
             sdk_spec="10.0.x"
           fi
@@ -286,6 +286,7 @@ jobs:
         run: >-
           python3 eng/summarize-codec-servicing-evidence.py
           --input artifacts/codec-servicing/evidence
+          --global-json eng/net10/global.json
           --output artifacts/codec-servicing/summary
 
       - name: Upload servicing compatibility summary

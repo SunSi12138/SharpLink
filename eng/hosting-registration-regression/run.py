@@ -149,7 +149,8 @@ def main():
                 reports = work / BIN / "TestResults"
                 if reports.exists():
                     shutil.rmtree(reports)
-                command = ["dotnet", "test", "--project", PROJECT, "-c", "Release", "--no-build"]
+                command = ["dotnet", "test", "--project", PROJECT, "-c", "Release", "--no-build",
+                           "--results-directory", str(reports)]
                 if test_filter:
                     command += ["--treenode-filter", test_filter]
                 code = execute(command, name, work)

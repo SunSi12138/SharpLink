@@ -29,7 +29,6 @@ on:
       - 'src/SharpLink.Generator/**'
       - 'src/SharpLink.Sdk/**'
       - 'src/SharpLink.Abstractions/**'
-      - 'src/SharpLink.GenerationControl/**'
       - 'src/SharpLink.Client/**'
       - 'src/SharpLink.Server/**'
       - 'src/SharpLink.Hosting/**'
@@ -50,7 +49,7 @@ concurrency:
 jobs:
   package-smoke:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
       TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
     steps:
@@ -69,7 +68,7 @@ jobs:
         run: dotnet restore Sharplink.slnx
 
       - name: Build Release
-        run: dotnet build Sharplink.slnx --no-restore -c Release -v minimal
+        run: dotnet build Sharplink.slnx --no-restore -c Release -m:1 -v minimal
 
       - name: Run ProjectReference trim-only UnsafeBlit smoke
         env:
@@ -98,6 +97,23 @@ jobs:
 
       - name: Run NuGet package smoke
         uses: ./.github/actions/package-smoke
+
+      - name: Consume the package with SDK 10, with and without application JSON 11
+        shell: bash
+        env:
+          SHARPLINK_CONSUMER_SDK_VERSION: 10.0.115
+          SHARPLINK_CONSUMER_TFM: net10.0
+        run: |
+          ./eng/run-quickstart-package-smoke.sh artifacts/nuget
+          SHARPLINK_CONSUMER_JSON11=true ./eng/run-quickstart-package-smoke.sh artifacts/nuget
+
+      - name: Consume both net10.0 and net11.0 packages with SDK 11
+        shell: bash
+        run: |
+          export SHARPLINK_CONSUMER_SDK_VERSION="$(dotnet --version)"
+          [[ "$SHARPLINK_CONSUMER_SDK_VERSION" == 11.* ]]
+          SHARPLINK_CONSUMER_TFM=net10.0 ./eng/run-quickstart-package-smoke.sh artifacts/nuget
+          SHARPLINK_CONSUMER_TFM=net11.0 ./eng/run-quickstart-package-smoke.sh artifacts/nuget
 
       - name: Upload packaged Trim and NativeAOT evidence
         if: always()

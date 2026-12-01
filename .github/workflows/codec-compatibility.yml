@@ -16,6 +16,8 @@ on:
       - '.github/workflows/codec-compatibility.yml'
       - '.github/actions/setup-dotnet11/**'
       - 'eng/net11/global.json'
+      - '.github/actions/setup-dotnet10/**'
+      - 'eng/net10/global.json'
       - 'test/SharpLink.CodecCompatibility.Browser/**'
   workflow_dispatch:
     inputs:
@@ -51,8 +53,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup .NET CI environment
-        uses: ./.github/actions/setup-dotnet
+      - name: Setup .NET 10 compatibility environment
+        uses: ./.github/actions/setup-dotnet10
 
       - name: Record SDK version
         shell: bash
@@ -84,8 +86,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup .NET CI environment
-        uses: ./.github/actions/setup-dotnet
+      - name: Setup .NET 10 compatibility environment
+        uses: ./.github/actions/setup-dotnet10
 
       - name: Install WebAssembly workload
         run: dotnet workload install wasm-tools
@@ -184,8 +186,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup .NET CI environment
-        uses: ./.github/actions/setup-dotnet
+      - name: Setup .NET 10 compatibility environment
+        uses: ./.github/actions/setup-dotnet10
 
       - name: Record SDK version
         shell: bash
@@ -229,8 +231,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup .NET CI environment
-        uses: ./.github/actions/setup-dotnet
+      - name: Setup .NET 10 compatibility environment
+        uses: ./.github/actions/setup-dotnet10
 
       - name: Install WebAssembly workload
         run: dotnet workload install wasm-tools
@@ -639,8 +641,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup .NET CI environment
-        uses: ./.github/actions/setup-dotnet
+      - name: Setup .NET 10 compatibility environment
+        uses: ./.github/actions/setup-dotnet10
 
       - name: Record SDK version
         shell: bash
