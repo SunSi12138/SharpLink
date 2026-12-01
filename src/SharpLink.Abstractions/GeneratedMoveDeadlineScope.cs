@@ -3,7 +3,7 @@ using System.Threading.Tasks.Sources;
 namespace SharpLink.Abstractions;
 
 // One generated output pump owns this scope. The source Task remains the unique
-// adapter/physical receipt; this owner only shares deadline and wait cancellation.
+// adapter/physical receipt; this owner only shares the deadline and logical wait state.
 // Waits are serial. The pump closes the scope after its logical wait has exited;
 // Dispose does not cancel, consume, or wait for the physical source.
 internal sealed class GeneratedMoveDeadlineScope(
@@ -49,28 +49,41 @@ internal sealed class GeneratedMoveDeadlineScope(
         // advance a custom provider. An already completed source still wins above.
         cancellationToken.ThrowIfCancellationRequested();
         var signal = EnsureSignal();
-        lock (_gate)
+        // Arm after this MoveNext, so later-item application callbacks cannot
+        // hold up our notification while cancellation unwinds in LIFO order.
+        var registration = signal.IsCompleted ? default : cancellationToken.UnsafeRegister(
+            static (state, token) => ((GeneratedMoveDeadlineScope)state!).OnCancellation(token), this);
+        try
         {
-            ObjectDisposedException.ThrowIf(_closed, this);
-            if (source.IsCompleted || signal.IsCompleted)
-                return ValueTask.CompletedTask;
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_closed, this);
+                _registration = registration;
+                registration = default;
+                if (source.IsCompleted || signal.IsCompleted)
+                    return ValueTask.CompletedTask;
 
-            // Task.IsCompleted does not prove that our notification callback has
-            // run. Only that callback clears its pending flag. Control is sticky
-            // for the stream, so a control wake cannot precede another pending arm.
-            if (!_readinessConsumed || _sourceCallbackPending || _consumerQueued ||
-                _consumerContinuation is not null)
-                throw new InvalidOperationException("The previous generated move waiter is still in use.");
+                // Task.IsCompleted does not prove that our notification callback has
+                // run. Only that callback clears its pending flag. Control is sticky
+                // for the stream, so a control wake cannot precede another pending arm.
+                if (!_readinessConsumed || _sourceCallbackPending || _consumerQueued ||
+                    _consumerContinuation is not null)
+                    throw new InvalidOperationException("The previous generated move waiter is still in use.");
 
-            _readiness.Reset();
-            _readinessConsumed = false;
-            _ready = false;
-            _consumerRegistered = false;
-            _coreContinuation = false;
-            _sourceCallbackPending = true;
-            _sourceContinuation ??= OnSourceCompleted;
-            source.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(_sourceContinuation);
-            return new ValueTask(this, _readiness.Version);
+                _readiness.Reset();
+                _readinessConsumed = false;
+                _ready = false;
+                _consumerRegistered = false;
+                _coreContinuation = false;
+                _sourceCallbackPending = true;
+                _sourceContinuation ??= OnSourceCompleted;
+                source.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(_sourceContinuation);
+                return new ValueTask(this, _readiness.Version);
+            }
+        }
+        finally
+        {
+            registration.Dispose(); // Dispose only an untransferred registration.
         }
     }
 
@@ -78,11 +91,24 @@ internal sealed class GeneratedMoveDeadlineScope(
     // original deadline/source/caller arbitration instead of callback order.
     internal bool Claim(Task source)
     {
-        if (source.IsCompleted)
-            return ClaimCompletedSource(source);
-        if (_signal?.Task.IsCanceled == true && !deadline.IsExpired(timeProvider))
-            cancellationToken.ThrowIfCancellationRequested();
-        return false;
+        CancellationTokenRegistration registration;
+        lock (_gate)
+        {
+            registration = _registration;
+            _registration = default;
+        }
+        try
+        {
+            if (source.IsCompleted)
+                return ClaimCompletedSource(source);
+            if (_signal?.Task.IsCanceled == true && !deadline.IsExpired(timeProvider))
+                cancellationToken.ThrowIfCancellationRequested();
+            return false;
+        }
+        finally
+        {
+            registration.Dispose();
+        }
     }
 
     private bool ClaimCompletedSource(Task source)
@@ -108,24 +134,8 @@ internal sealed class GeneratedMoveDeadlineScope(
                     static state => ((GeneratedMoveDeadlineScope)state!).OnTimer(),
                     this, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
                 ArmFromAbsoluteDeadline();
-                if (_signal.Task.IsCompleted)
-                    return _signal.Task;
+                return _signal.Task;
             }
-
-            // Registration may execute the callback synchronously. Publish all
-            // callback state first and never dispose a registration under its gate.
-            var registration = cancellationToken.UnsafeRegister(
-                static (state, token) => ((GeneratedMoveDeadlineScope)state!).OnCancellation(token), this);
-            lock (_gate)
-            {
-                if (!_closed)
-                {
-                    _registration = registration;
-                    return _signal.Task;
-                }
-            }
-            registration.Dispose();
-            throw new ObjectDisposedException(nameof(GeneratedMoveDeadlineScope));
         }
         catch
         {

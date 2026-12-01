@@ -163,7 +163,7 @@ await proxy.PrepareAsync(TimeSpan.FromSeconds(5), cancellationToken);
 
 ## 应用自定义的跨端 generation 清单
 
-单端的 `ISharpLinkAssemblyRegistry` 不负责驱动另一个 endpoint 升级。如果应用需要交换自定义部署清单，可选包 [`SharpLink.GenerationControl`](generation-control.md) 提供静态 RPC 声明面。它与恢复指定连接绑定的 [Core 版本协调](coordinated-version-change.md) 是两项不同的能力。由于 SharpLink v2 只允许 Client 发起普通 RPC，Client 可用 `GetInventoryAsync` 查询 Server snapshot，并通过 `SynchronizeAsync` duplex stream 双向交换双方完整 generation inventory。每份 inventory 携带 `EndpointEpoch` 和 epoch-local `Revision`；revision 可能重置或 endpoint 实例/authority 切换时必须更换 epoch，接收方看到新 epoch 时不能用旧 revision 判 stale。
+单端的 `ISharpLinkAssemblyRegistry` 不负责驱动另一个 endpoint 升级。已有连接上的 prepared route 换代使用 [Core 版本协调](coordinated-version-change.md)。如果还需要交换应用自定义的部署清单，可在应用里定义独立的 [部署清单 RPC](generation-control.md)。
 
 任一端收到 peer 的新 snapshot 后，都只在本地比较 local/peer generation，再由自己的 provider 决定是否 stage/validate/activate/drain。远端没有 Stage/Activate RPC，也不能直接改变本端状态。该扩展不改变 Protocol v2，也不传输 artifact bytes；JIT 可在本地映射到 collectible ALC + assembly registry，NativeAOT 则由本地 provider 返回 process replacement required。
 

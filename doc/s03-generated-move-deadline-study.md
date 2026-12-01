@@ -1,5 +1,8 @@
 # S03：generated MoveNext 的每流 deadline 与可复用等待实验
 
+> **当前产品修正：** 下文 A/R1 的每流取消注册与分配数据是历史实验，不代表最终实现。独立审核发现第二次 pending MoveNext 的应用取消回调可能在 LIFO 顺序中阻塞过早注册的框架回调。修正版保留每流 deadline/timer 和可复用 readiness，但在每个真正 pending 的 MoveNext 返回后注册原 lifetime token，并在逻辑 claim 后注销，不改变物理 tail 所有权。新增回归测试要求应用回调仍阻塞时，等待已经带原 lifetime token 退出。当前完整 UnitTests census 为 2328，lease 注入控制仍为 8（合计 2336）。
+
+
 日期：2026-12-01。关联 [#1001 S03](https://github.com/SunSi12138/SharpLink/issues/1001) 与 [PR #1024](https://github.com/SunSi12138/SharpLink/pull/1024)。
 
 本轮交付两个可独立比较的实验：A 共享每流 deadline 控制资源，R1 在 A 上复用逻辑 readiness。两者都保留原 `AsTask()` 和 physical Task，send 路径不变。组件证据支持继续评估 R1；完整仓库构建、stock TUnit、真实 generated TCP、QPS/P99 和完整 S03 验收仍未通过，不能以这里的数字替代。

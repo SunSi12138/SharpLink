@@ -73,7 +73,9 @@ jobs:
         run: ./eng/verify-generated-assembly-dependencies.sh
 
       - name: Unit Tests
-        run: dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release --no-build
+        run: >-
+          dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release --no-build
+          --results-directory test/SharpLink.UnitTests/bin/Release/net10.0/TestResults
 
       - name: Upload Unit Test Diagnostics
         if: always()

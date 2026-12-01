@@ -7,7 +7,6 @@ using System.Net.Sockets;
 using SharpLink.Abstractions;
 using SharpLink.Client;
 using SharpLink.Compression.Zstd;
-using SharpLink.GenerationControl;
 using SharpLink.Runtime;
 using SharpLink.Sdk;
 using SharpLink.Server;
@@ -145,7 +144,6 @@ public static class Program
     {
         ExternalApiBoundaryProbe.Run();
         GenerationControlSerializationProbe.Run();
-        AssertGenerationControlPackageSurface();
         AssertEnginePublicApiBoundary();
         AssertStandaloneUnsafeBlitRequiresRegistration();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -607,67 +605,6 @@ public static class Program
         if (!File.Exists(path))
             throw new FileNotFoundException("The reference-rooting package smoke assembly was not built.", path);
         return path;
-    }
-
-    private static void AssertGenerationControlPackageSurface()
-    {
-        var contract = typeof(ISharpLinkGenerationControl);
-        if (!typeof(IService).IsAssignableFrom(contract) ||
-            contract.GetCustomAttributes(typeof(RpcContractAttribute), inherit: false).Length != 1)
-        {
-            throw new InvalidOperationException(
-                "Generation-control package did not expose the expected static RPC contract.");
-        }
-
-        var methods = contract.GetMethods()
-            .Select(static method => method.Name)
-            .OrderBy(static name => name, StringComparer.Ordinal)
-            .ToArray();
-        string[] expectedMethods = ["GetInventoryAsync", "SynchronizeAsync"];
-        if (!methods.SequenceEqual(expectedMethods, StringComparer.Ordinal))
-            throw new InvalidOperationException("Generation-control RPC surface must remain declaration-only.");
-
-        var manifests = contract.Assembly.GetCustomAttributes(typeof(SharpLinkGeneratedAssemblyManifestAttribute), inherit: false);
-        if (manifests.Length != 1 || manifests[0] is not SharpLinkGeneratedAssemblyManifestAttribute manifest ||
-            manifest.ApiVersion != SharpLinkGeneratedManifestVersions.Api ||
-            manifest.ProtocolVersion != SharpLinkGeneratedManifestVersions.Protocol ||
-            !string.Equals(manifest.AbiIdentity, SharpLinkGeneratedManifestVersions.AbiIdentity, StringComparison.Ordinal))
-            throw new InvalidOperationException("Generation-control package must match the runtime's exact generated ABI.");
-        if (typeof(IService).IsAssignableFrom(typeof(ISharpLinkGenerationProvider)) ||
-            typeof(ISharpLinkGenerationProvider).GetCustomAttributes(typeof(RpcContractAttribute), inherit: false).Length != 0)
-            throw new InvalidOperationException("Generation provider must remain a local SPI, never a remote contract.");
-
-        var providerMethods = typeof(ISharpLinkGenerationProvider).GetMethods()
-            .Select(static method => method.Name)
-            .Where(static name => name.EndsWith("Async", StringComparison.Ordinal))
-            .OrderBy(static name => name, StringComparer.Ordinal)
-            .ToArray();
-        string[] expectedProviderMethods = ["ActivateAsync", "DrainAsync", "StageAsync", "ValidateAsync"];
-        if (!providerMethods.SequenceEqual(expectedProviderMethods, StringComparer.Ordinal))
-            throw new InvalidOperationException("Generation-control local provider surface changed unexpectedly.");
-
-        var descriptor = new SharpLinkGenerationDescriptor
-        {
-            Identity = new SharpLinkGenerationIdentity
-            {
-                CapabilityId = "package-smoke",
-                GenerationId = "g1"
-            },
-            WireIdentity = "wire-v1",
-            GeneratedAbiIdentity = "abi-v1",
-            ArtifactHash = "sha256:package-smoke",
-            ArtifactReference = "package-smoke://g1"
-        };
-        var inventory = new SharpLinkGenerationInventory
-        {
-            EndpointEpoch = "package-smoke-local-epoch",
-            Revision = 1,
-            Generations = [new SharpLinkGenerationSnapshot { Descriptor = descriptor, State = SharpLinkGenerationState.Active }]
-        };
-        if (inventory.EndpointEpoch != "package-smoke-local-epoch" ||
-            inventory.Generations.Length != 1 ||
-            inventory.Generations[0].State != SharpLinkGenerationState.Active)
-            throw new InvalidOperationException("Generation-control package DTO surface could not be consumed.");
     }
 
     private static void AssertEnginePublicApiBoundary()

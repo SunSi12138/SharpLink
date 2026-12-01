@@ -44,6 +44,8 @@ public partial class RpcGenerator
         AppendSizeFieldsByType(sb, model.Methods);
         AppendPreparedMethods(sb, model);
         AppendStubResponseAwaitHelpers(sb, model.Methods.Where(StubWritesResponse));
+        if (model.Methods.Any(method => CanPoolUnaryStubResult(method, concreteCodecTypes)))
+            AppendPooledUnaryStubResult(sb);
         sb.AppendLine("""
                             private static void __ValidateResponse<T>(T result, bool responseNullable)
                             {
@@ -52,7 +54,7 @@ public partial class RpcGenerator
                             }
 
                         """);
-        AppendStubExecutionBodies(sb, model);
+        AppendStubExecutionBodies(sb, model, concreteCodecTypes);
     }
 
     private static bool StubWritesResponse(RpcMethodModel method)
@@ -189,7 +191,10 @@ public partial class RpcGenerator
         sb.AppendLine("    }");
     }
 
-    private static void AppendStubExecutionBodies(StringBuilder sb, RpcInterfaceModel model)
+    private static void AppendStubExecutionBodies(
+        StringBuilder sb,
+        RpcInterfaceModel model,
+        IReadOnlyDictionary<string, string> concreteCodecTypes)
     {
         foreach (var method in model.Methods)
         {
@@ -315,6 +320,12 @@ public partial class RpcGenerator
                     sb.AppendLine("                }");
                     sb.AppendLine("                else");
                     sb.AppendLine("                {");
+                    if (CanPoolUnaryStubResult(method, concreteCodecTypes))
+                    {
+                        var pool = $"__UnaryResultPool<{GetResponseType(method)}>";
+                        sb.AppendLine($"                    if ({pool}.Enabled)");
+                        sb.AppendLine($"                        return {pool}.WriteAsync(pending, {GetStubResponseCodecField(method)}, output!, method.ResponseNullable);");
+                    }
                     sb.AppendLine($"                    return __AwaitValueTaskResultAsync_{GetMethodSuffix(method)}(pending, output!, method.ResponseNullable);");
                     sb.AppendLine("                }");
                 }

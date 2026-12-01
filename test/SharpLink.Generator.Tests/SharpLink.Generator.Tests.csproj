@@ -11,6 +11,8 @@
   <ItemGroup>
     <PackageReference Include="TUnit" />
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" />
+    <!-- This is an ordinary runtime consumer of the generator, not an analyzer host. -->
+    <PackageReference Include="System.Text.Json" PrivateAssets="all" ExcludeAssets="analyzers" Condition="'$(TargetFramework)' == 'net10.0'" />
     <PackageReference Include="SharpPack" PrivateAssets="all" />
   </ItemGroup>
 
