@@ -26,6 +26,8 @@ def digest(path):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", required=True)
+    parser.add_argument("--profile-only", action="store_true",
+                        help="Follow-up capture of both windows; baseline remains run 46595706386")
     parser.add_argument("--product", help="Existing exact-SHA local product checkout")
     parser.add_argument("--direct-local", action="store_true",
                         help="Local helper validation only; cannot establish normal dotnet test equivalence")
@@ -117,7 +119,9 @@ def main():
             "diagnosticOnly": True,
             "directLocal": args.direct_local,
             "originalGcAssertionsIterationsUnchanged": True,
-            "fixedBudget": {"originalFull": 1, "profiledFull": 1},
+            "fixedBudget": {"originalFull": 0 if args.profile_only else 1, "profiledFull": 1},
+            "previousOriginalFullRun": 46595706386 if args.profile_only else None,
+            "profiledWindows": 2,
             "gcAndJitOverrides": {},
             "samplesSha": SAMPLES
         }, indent=2))
@@ -127,9 +131,10 @@ def main():
         if args.direct_local:
             command = ["dotnet", str(binary / "SharpLink.UnitTests.dll"), "--treenode-filter",
                        "/*/*/ReadOwnershipPipeReaderLifetimeTests/*ShouldNotAllocateAfterWarmup"]
-        original = run("original-full" if not args.direct_local else "original-focused-direct",
-                       command, product, timeout=600)
-        report_copy(binary, "original-TestResults")
+        if not args.profile_only:
+            original = run("original-full" if not args.direct_local else "original-focused-direct",
+                           command, product, timeout=600)
+            report_copy(binary, "original-TestResults")
 
         samples = temp / "dotnet-samples"
         require("samples-init", ["git", "init", str(samples)], repo)
@@ -186,14 +191,20 @@ def main():
             "RELAYER_ALLOCATION_PROFILER": str(so),
             "RELAYER_ALLOCATION_OUTPUT": str(out/"objects.jsonl"),
             "RELAYER_ALLOCATION_STACKS": str(out/"stacks.jsonl"),
+            "RELAYER_ALLOCATION_MULTI_REGION": "1",
             "SHARPLINK_ATTRIBUTION_WINDOW": str(out/"window.json")
         }
         diagnostic = run("profiled-full" if not args.direct_local else "profiled-focused-direct",
                          command, product, overrides=profiler_env, timeout=600)
         report_copy(binary, "profiled-TestResults")
-        valid = run("verify-profile", ["python3", str(tools/"verify_report.py"),
-                                      str(out/"objects.jsonl"), str(out/"stacks.jsonl"),
-                                      "--windows", "3", "--window-metadata", str(out/"window.json")], repo)
+        validations = []
+        for region in (1, 2):
+            suffix = ".region" + str(region)
+            validations.append(run("verify-profile-region" + str(region),
+                                   ["python3", str(tools/"verify_report.py"),
+                                    str(out/("objects.jsonl"+suffix)), str(out/("stacks.jsonl"+suffix)),
+                                    "--windows", "3", "--window-metadata", str(out/("window.json"+suffix))], repo))
+        valid = max(validations)
         status = "completed-with-observed-failures" if original or diagnostic else "completed-without-observed-test-failure"
         if valid:
             status = "profile-invalid"

@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -21,6 +22,7 @@ internal static class AllocationAttribution
     private static ThreadDelegate? _nativeThread;
     private static int _prepared;
     private static int _selected;
+    private static int _region;
     private static string? _test;
     private static int _managedThread;
     private static ulong _caller;
@@ -28,6 +30,8 @@ internal static class AllocationAttribution
     private static int _gen1;
     private static int _gen2;
     private static string? _prepareError;
+    private static Func<int[]>? _readCastCache;
+    private static int[]? _cacheBefore;
 
     // Called before each original test's setup and unchanged explicit GC.
     internal static void Prepare()
@@ -42,6 +46,16 @@ internal static class AllocationAttribution
             _checkpoint = Marshal.GetDelegateForFunctionPointer<CheckpointDelegate>(NativeLibrary.GetExport(handle, "CheckpointAllocationRegion"));
             _end = Marshal.GetDelegateForFunctionPointer<EndDelegate>(NativeLibrary.GetExport(handle, "EndAllocationRegion"));
             _nativeThread = Marshal.GetDelegateForFunctionPointer<ThreadDelegate>(NativeLibrary.GetExport(handle, "CurrentAllocationThread"));
+            // Read-only generated getter: no reflection invocation or runtime field writes in a window.
+            var field = typeof(object).Assembly.GetType("System.Runtime.CompilerServices.CastHelpers")!
+                .GetField("s_table", BindingFlags.Static | BindingFlags.NonPublic)!;
+            var getter = new DynamicMethod("ReadCastCacheForAttribution", typeof(int[]), Type.EmptyTypes,
+                typeof(AllocationAttribution).Module, true);
+            var il = getter.GetILGenerator();
+            il.Emit(OpCodes.Ldsfld, field);
+            il.Emit(OpCodes.Ret);
+            _readCastCache = getter.CreateDelegate<Func<int[]>>();
+            _ = _readCastCache();
             // Compile delegate transitions and marker helpers before the original GC/warmup.
             // Calling an invalid checkpoint to warm it would poison the native coverage ledger.
             RuntimeHelpers.PrepareDelegate(_begin);
@@ -67,13 +81,15 @@ internal static class AllocationAttribution
     [MethodImpl(MethodImplOptions.NoInlining)]
     internal static bool Begin(string test)
     {
-        if (_begin is null || Interlocked.CompareExchange(ref _selected, 1, 0) != 0) return false;
+        if (_begin is null || _prepareError is not null) return false;
+        _region = Interlocked.Increment(ref _selected);
         _test = test;
         _managedThread = Environment.CurrentManagedThreadId;
         _caller = _nativeThread!();
         _gen0 = GC.CollectionCount(0);
         _gen1 = GC.CollectionCount(1);
         _gen2 = GC.CollectionCount(2);
+        _cacheBefore = _readCastCache!();
         return _begin() == 1;
     }
 
@@ -98,6 +114,7 @@ internal static class AllocationAttribution
         var gen0After = GC.CollectionCount(0);
         var gen1After = GC.CollectionCount(1);
         var gen2After = GC.CollectionCount(2);
+        var cacheAfter = _readCastCache!();
         var firstCheckpoint = _checkpoint!(0, measured, 0);
 
         var positiveBefore = GC.GetAllocatedBytesForCurrentThread();
@@ -114,9 +131,9 @@ internal static class AllocationAttribution
 
         var path = Environment.GetEnvironmentVariable("SHARPLINK_ATTRIBUTION_WINDOW");
         if (string.IsNullOrEmpty(path)) return;
-        File.WriteAllText(path, JsonSerializer.Serialize(new
+        File.WriteAllText(path + ".region" + _region, JsonSerializer.Serialize(new
         {
-            test = _test, measured, callerThread = _caller, nativeEndThread,
+            region = _region, test = _test, measured, callerThread = _caller, nativeEndThread,
             managedThread = _managedThread, endThread, originalGen2Before, originalGen2After,
             gen0Before = _gen0, gen0After, gen1Before = _gen1, gen1After,
             gen2Before = _gen2, gen2After, positiveBytes, emptyBytes,
@@ -127,6 +144,14 @@ internal static class AllocationAttribution
             serverGC = System.Runtime.GCSettings.IsServerGC,
             latencyMode = System.Runtime.GCSettings.LatencyMode.ToString(),
             gcConfiguration = GC.GetConfigurationVariables(),
+            castCache = new
+            {
+                beforeLength = _cacheBefore!.Length, beforeMask = _cacheBefore[1],
+                afterLength = cacheAfter.Length, afterMask = cacheAfter[1],
+                identityChanged = !ReferenceEquals(_cacheBefore, cacheAfter),
+                afterObjectBytesX64 = 24L + 4L * cacheAfter.Length,
+                note = "Read-only snapshots outside the original counter interval; identity alone does not identify the allocating thread."
+            },
             note = "index 0 is the native marker envelope around the original counter interval, including marker-boundary work; 1 is an escaping byte[64] positive; 2 is empty. Original assertions execute after export."
         }, new JsonSerializerOptions { WriteIndented = true }));
     }

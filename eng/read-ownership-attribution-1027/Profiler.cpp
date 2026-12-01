@@ -17,6 +17,10 @@ constexpr GUID ProfilerId = {0x32b7ef07,0x25e8,0x4ac7,{0xb0,0x11,0x9a,0x43,0x21,
 struct Count { unsigned long long objects = 0, bytes = 0; std::string name; };
 std::mutex gate;
 bool initialized = false, active = false, begun = false;
+// Marker-only opt-in: every completed region gets its own report and state.
+// The default remains one Begin/End pair per process.
+bool multiRegion = false, regionEnded = false;
+unsigned long long regionIndex = 0;
 unsigned long long failures = 0;
 std::map<ClassID, Count> counts;
 struct Window { long long measured; ThreadID caller; std::map<ClassID, Count> counts; };
@@ -187,6 +191,8 @@ public:
         auto hr = unknown->QueryInterface(__uuidof(ICorProfilerInfo12), reinterpret_cast<void**>(&info));
         if (FAILED(hr)) return hr;
         nativeTail = std::getenv("RELAYER_ALLOCATION_BDN_TAIL") != nullptr;
+        const char* multi = std::getenv("RELAYER_ALLOCATION_MULTI_REGION");
+        multiRegion = multi && std::strcmp(multi, "1") == 0;
         DWORD mask = COR_PRF_MONITOR_OBJECT_ALLOCATED | COR_PRF_ENABLE_OBJECT_ALLOCATED;
         if (const char* path = std::getenv("RELAYER_ALLOCATION_STACKS")) {
             if (!*path) return E_INVALIDARG;
@@ -197,6 +203,7 @@ public:
         const char* method = std::getenv("RELAYER_ALLOCATION_METHOD");
         if ((type != nullptr) != (method != nullptr)) return E_INVALIDARG;
         if (nativeTail && type) return E_INVALIDARG;
+        if (multiRegion && (nativeTail || type)) return E_INVALIDARG;
         if (type && method) {
             if (!*type || !*method) return E_INVALIDARG;
             selectedType = type; selectedMethod = method;
@@ -346,7 +353,22 @@ extern "C" __attribute__((visibility("default"))) HRESULT STDMETHODCALLTYPE DllG
 extern "C" __attribute__((visibility("default"))) int BeginAllocationRegion()
 {
     std::lock_guard<std::mutex> lock(gate);
-    if (!initialized || nativeTail || begun || !selectedMethod.empty()) return 0;
+    if (!initialized || nativeTail || !selectedMethod.empty()
+        || (begun && (!multiRegion || !regionEnded))) return 0;
+    if (multiRegion) {
+        // End must finish writing the previous report before state is discarded.
+        // Clear only while capture is inactive and the callback gate is held.
+        counts.clear();
+        previousCounts.clear();
+        windows.clear();
+        stackCounts.clear();
+        frameNames.clear();
+        failures = 0;
+        stackFailures = 0;
+        windowsCompleted = false;
+        regionEnded = false;
+        ++regionIndex;
+    }
     begun = true; active = true;
     return 1;
 }
@@ -356,11 +378,12 @@ int writeReport()
 {
     const char* path = std::getenv("RELAYER_ALLOCATION_OUTPUT");
     if (!path) return 0;
-    std::ofstream output(path, std::ios::out | std::ios::trunc);
+    const std::string suffix = multiRegion ? ".region" + std::to_string(regionIndex) : "";
+    std::ofstream output(std::string(path) + suffix, std::ios::out | std::ios::trunc);
     if (!output) return 0;
     bool stacksWritten = true;
     if (!stackPath.empty()) {
-        std::ofstream stacks(stackPath, std::ios::out | std::ios::trunc);
+        std::ofstream stacks(stackPath + suffix, std::ios::out | std::ios::trunc);
         for (const auto& frame : frameNames)
             stacks << "{\"kind\":\"frame\",\"functionId\":" << frame.first << ",\"name\":\"" << frame.second << "\"}\n";
         unsigned long long objects = 0, bytes = 0;
@@ -433,7 +456,9 @@ extern "C" __attribute__((visibility("default"))) int EndAllocationRegion()
                 || found->second.bytes != entry.second.bytes) ++failures;
         }
     }
-    return writeReport();
+    const int result = writeReport();
+    if (multiRegion) regionEnded = true;
+    return result;
 }
 
 // External probe markers partition this instrumented process envelope, not the
