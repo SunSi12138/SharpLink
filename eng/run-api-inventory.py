@@ -224,7 +224,9 @@ def main():
                 if run(["dotnet", "build", str(project), "-c", "Release", "-m:1", "-v", "minimal",
                         "-warnaserror:CS8784,CS8785,CS8032,CS8033,CS8034"], root,
                        prebuild / f"{index:02}-{project.stem}.log"):
-                    raise ValueError(f"All-framework reference build failed: {relative}; see multitarget-build")
+                    # Keep the failure in the completeness verdict, while still
+                    # collecting per-TFM build evidence and diagnostics.
+                    errors.append(f"All-framework reference build failed: {relative}; see multitarget-build")
         for index, target in enumerate(expected):
             relative, framework = target["project"], target["framework"]
             directory = output / "targets" / f"{index:02}-{Path(relative).stem}-{framework}"

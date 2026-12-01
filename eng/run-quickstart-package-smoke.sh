@@ -44,6 +44,24 @@ if [[ -n "$consumer_sdk" ]]; then
   [[ $consumer_sdk =~ ^(10|11)\.[0-9]+\.[0-9]+$ ]] || exit 1
   printf '{"sdk":{"version":"%s","rollForward":"disable","allowPrerelease":false}}\n' "$consumer_sdk" > "$work_dir/global.json"
 fi
+# Set the copied projects' own TFM so restore, ProjectReference negotiation,
+# build and run all agree. A global -p:TargetFramework does not retarget a
+# referenced project when MSBuild selects that project's compatible framework.
+if [[ -n "$consumer_tfm" ]]; then
+  python3 - "$work_dir" "$consumer_tfm" <<'PYTHON'
+from pathlib import Path
+import sys
+
+root, framework = sys.argv[1:]
+for name in ("QuickStart.Contracts", "QuickStart.Server", "QuickStart.Client"):
+    project = Path(root, name, name + ".csproj")
+    source = project.read_text()
+    original = "<TargetFramework>net10.0</TargetFramework>"
+    if source.count(original) != 1:
+        raise SystemExit(f"Expected one net10.0 target in {project}")
+    project.write_text(source.replace(original, f"<TargetFramework>{framework}</TargetFramework>"))
+PYTHON
+fi
 if [[ -n "$consumer_sdk" || "$consumer_json" == true ]]; then cd "$work_dir"; fi
 if [[ -n "$consumer_sdk" && $(dotnet --version) != "$consumer_sdk" ]]; then
   echo "Unexpected external consumer SDK." >&2
@@ -96,7 +114,6 @@ package_args=(
   -p:UseSharpLinkPackages=true
   -p:SharpLinkPackageVersion="$package_version"
 )
-if [[ -n "$consumer_tfm" ]]; then package_args+=("-p:TargetFramework=$consumer_tfm"); fi
 if [[ -n "$consumer_sdk" ]]; then package_args+=("-p:EmitCompilerGeneratedFiles=true"); fi
 
 restore_and_build() {
