@@ -52,7 +52,7 @@ internal sealed class AllocationReadProbe
     private sealed class ObservedReader(SharedMemoryPipeReader inner) : PipeReader
     {
         private readonly Lock _gate = new();
-        private ValueTask<ReadResult> _lastRead;
+        private bool _readReturnedPending;
         private bool _closed;
 
         internal bool HasPendingRead
@@ -60,16 +60,20 @@ internal sealed class AllocationReadProbe
             get
             {
                 lock (_gate)
-                    return !_closed && !_lastRead.IsCompleted && inner.HasPendingDataWait;
+                    return !_closed && _readReturnedPending && inner.HasPendingDataWait;
             }
         }
 
         public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
         {
-            var read = inner.ReadAsync(cancellationToken);
             lock (_gate)
-                _lastRead = read;
-            return read;
+            {
+                var read = inner.ReadAsync(cancellationToken);
+                // The caller may consume a pooled ValueTask immediately. Never inspect its
+                // token after handing it out; the pulse tracks whether this read is still armed.
+                _readReturnedPending = !read.IsCompleted;
+                return read;
+            }
         }
 
         public override bool TryRead(out ReadResult result) => inner.TryRead(out result);

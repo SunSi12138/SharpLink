@@ -51,9 +51,17 @@ public class SharedMemoryPipelineLifecycleTests
             await first.WaitAsync(TimeSpan.FromSeconds(2));
             throw new Exception("expected the active read to observe its cancellation token");
         }
-        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        catch (OperationCanceledException exception) when (exception.CancellationToken == cancellation.Token)
         {
         }
+
+        // Cancellation of the first wait must not poison a reused state machine or pulse.
+        var next = reader.ReadAsync();
+        await Assert.That(next.IsCompleted).IsFalse();
+        reader.CancelPendingRead();
+        var canceled = await next.AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        await Assert.That(canceled.IsCanceled && canceled.Buffer.IsEmpty).IsTrue();
+        reader.AdvanceTo(canceled.Buffer.End);
         reader.Complete();
     }
 

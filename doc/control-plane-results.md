@@ -68,7 +68,7 @@ Desired configuration generation 与 rolling-refresh intent 是两个不同的 c
 
 ## Generation control extension
 
-`SharpLink.GenerationControl` 的远程 RPC surface 不返回“执行命令”的 structured result，因为 peer 不能 stage/activate 对端。SharpLink 当前只允许 Client 发起 RPC，因此声明面使用 `GetInventoryAsync` 供 Client 查询 Server，并使用 Client 发起的 `SynchronizeAsync` duplex stream 双向交换完整 generation inventory/revision；Server 不需要、也不能反向发起 Request。
+应用自有的[部署清单 RPC](generation-control.md) 不返回“执行命令”的 structured result，因为 peer 不能 stage/activate 对端。SharpLink 当前只允许 Client 发起 RPC，因此声明面使用 `GetInventoryAsync` 供 Client 查询 Server，并使用 Client 发起的 `SynchronizeAsync` duplex stream 双向交换完整 generation inventory/revision；Server 不需要、也不能反向发起 Request。
 
 本地 `ISharpLinkGenerationProvider` 的 stage/validate/activate/drain 继续使用 `SharpLinkGenerationOperationStatus`：`Succeeded`、`AlreadySatisfied`、`ProcessReplacementRequired`、`Rejected` 或 `Unsupported`；`Message` 只用于诊断。非法 descriptor、caller cancellation、application-owned artifact/provider fault 与内部 invariant failure 仍通过异常传播。
 

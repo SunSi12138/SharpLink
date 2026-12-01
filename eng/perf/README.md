@@ -39,15 +39,24 @@ dotnet run --project test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj \
   -c Release --no-build -- --server-call-admission-smoke-test
 ```
 
-A negative-control run can inject managed allocation into each measured target operation:
+On the #999 study branch, real RPC benchmark setup calls `PrepareAsync` before the timed work.
+Endpoint-selection cases prepare the full Ready set after their configured readiness gate.
+`LocalProxyCreationBenchmarks` measures only `CreateProxy` on disconnected clients: static and
+collectible registrations are set up before timing, and neither case connects or binds. The historical
+`ProxyCacheBenchmarks.RepeatedGet_*` measured cache retrieval on the old API; those rows are not
+an A/B baseline for the new creation benchmark. Measure cold Prepare separately if needed.
+
+Run the same negative control as CI:
 
 ```bash
-./eng/run-allocation-gate.sh \
-  --filter rpc-add-sharedmemory-c1 \
-  --inject-bytes-per-operation 512
+bash ./eng/run-allocation-negative-control.sh
 ```
 
-That command is expected to fail once budgets are calibrated. It exists to prove that the gate is capable of rejecting a concrete per-operation regression rather than only producing evidence.
+It injects 2,048 B per `rpc-add-sharedmemory-c1` operation, more than the unchanged 1,450 B/op
+budget even if the uninstrumented path's allocations fall to zero. The script succeeds only when the
+harness exits with its failure status and a fresh, single-case report shows a median over the
+checked-in budget with a complete, stable sample set. A crash or inconclusive measurement does not
+prove the gate rejected the injection.
 
 ## Budget maintenance
 
@@ -58,3 +67,9 @@ Use Linux Release builds and the repository-pinned SDK. Warmup, operation counts
 When the repository moves to a new .NET runtime major, the gate deliberately fails because `runtimeMajor` no longer matches. Re-run all cases on the new runtime, inspect at least five repeated CI executions, update the checked-in budgets in a dedicated PR, and retain before/after artifacts in the PR discussion. A runtime migration must not silently inherit the previous runtime's allocation budget.
 
 Throughput and latency remain soft evidence in the existing performance workflows. They are not coupled to these deterministic allocation thresholds.
+
+## Exact-head RPC allocation evidence
+
+The separate [M01 evidence runner](../../doc/rpc-allocation-baseline.md) records generated TCP
+Unary logical and drain windows, original Session identity, unmodified raw process counters,
+and a delayed positive control. It never updates or replaces the regression budgets above.

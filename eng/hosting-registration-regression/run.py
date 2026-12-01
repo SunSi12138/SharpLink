@@ -24,7 +24,7 @@ BIN = "test/SharpLink.UnitTests/bin/Release/net10.0"
 CORE_FILTER = "/*/*/HostingBuilderRegistrationTests/Repeated*"
 HEALTH_FILTER = "/*/*/HostingBuilderRegistrationTests/PreRegistered*"
 ALL_FILTER = "/*/*/HostingBuilderRegistrationTests/*"
-FULL_COUNT = 2259  # 2255 previous cases + 4 shared-memory short-spin cases.
+FULL_COUNT = 2332  # Linux candidate suite; historical focused controls unchanged.
 
 
 def digest(path):
@@ -150,6 +150,10 @@ def main():
                 if reports.exists():
                     shutil.rmtree(reports)
                 command = ["dotnet", "test", "--project", PROJECT, "-c", "Release", "--no-build"]
+                # SDK 11 defaults to worktree/TestResults for project-mode runs.
+                # Keep the report location explicit for the fresh-report gate.
+                if arm == "candidate":
+                    command += ["--results-directory", str(reports)]
                 if test_filter:
                     command += ["--treenode-filter", test_filter]
                 code = execute(command, name, work)

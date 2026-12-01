@@ -93,10 +93,24 @@ internal sealed class SharedMemoryControlChannel : IAsyncDisposable
             peerSpaceWaiterArmed();
     }
 
-    public ValueTask WaitForDataAsync(CancellationToken cancellationToken)
-        => cancellationToken.CanBeCanceled
-            ? WaitWithCancellationAsync(_dataAvailable, cancellationToken)
-            : WaitWithoutCancellationAsync(_dataAvailable);
+    // The reader owns the cancellation registration through consumption of the
+    // pulse. Await the pulse directly in that state machine, not in a second one.
+    internal CancellationTokenRegistration ArmDataWait(CancellationToken cancellationToken)
+    {
+        CheckDataWait(cancellationToken);
+        return cancellationToken.CanBeCanceled
+            ? RegisterWaitCancellation(_dataAvailable, cancellationToken)
+            : default;
+    }
+
+    internal ValueTask<bool> WaitForDataPulseAsync() => _dataAvailable.WaitAsync();
+
+    internal void CheckDataWait(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (IsClosed)
+            ThrowClosed();
+    }
 
     internal bool HasPendingDataWait => !IsClosed && _dataAvailable.HasPendingWait;
 
@@ -121,14 +135,16 @@ internal sealed class SharedMemoryControlChannel : IAsyncDisposable
         cancellationToken.ThrowIfCancellationRequested();
         if (IsClosed)
             ThrowClosed();
-        using var cancellationRegistration = cancellationToken.UnsafeRegister(
-            static state => ((SharedMemoryAsyncPulse)state!).Pulse(),
-            pulse);
+        using var cancellationRegistration = RegisterWaitCancellation(pulse, cancellationToken);
         _ = await pulse.WaitAsync().ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
         if (IsClosed)
             ThrowClosed();
     }
+
+    private static CancellationTokenRegistration RegisterWaitCancellation(
+        SharedMemoryAsyncPulse pulse, CancellationToken cancellationToken)
+        => cancellationToken.UnsafeRegister(static state => ((SharedMemoryAsyncPulse)state!).Pulse(), pulse);
 
     private async Task RunReaderAsync()
     {
@@ -196,7 +212,9 @@ internal sealed class SharedMemoryControlChannel : IAsyncDisposable
                         continue;
                     if ((pending & CloseBit) != 0)
                         _closeWriteStarted.TrySetResult();
-                    await WriteSignalsAsync((byte)pending).ConfigureAwait(false);
+                    signal[0] = (byte)pending;
+                    await _stream.WriteAsync(signal).ConfigureAwait(false);
+                    RecordWrittenNotifications(pending);
                     if ((pending & CloseBit) != 0)
                         return;
                 }
@@ -218,20 +236,18 @@ internal sealed class SharedMemoryControlChannel : IAsyncDisposable
         {
             MarkClosed();
         }
+    }
 
-        async ValueTask WriteSignalsAsync(byte value)
-        {
-            signal[0] = value;
-            await _stream.WriteAsync(signal).ConfigureAwait(false);
-            if ((value & DataAvailableSignal) != 0)
-                SharpLinkTelemetry.RecordSharedMemoryNotification("data");
-            if ((value & SpaceAvailableSignal) != 0)
-                SharpLinkTelemetry.RecordSharedMemoryNotification("space");
-            if ((value & DataWaiterArmedSignal) != 0)
-                SharpLinkTelemetry.RecordSharedMemoryNotification("data-waiter-armed");
-            if ((value & SpaceWaiterArmedSignal) != 0)
-                SharpLinkTelemetry.RecordSharedMemoryNotification("space-waiter-armed");
-        }
+    private static void RecordWrittenNotifications(int signals)
+    {
+        if ((signals & DataAvailableBit) != 0)
+            SharpLinkTelemetry.RecordSharedMemoryNotification("data");
+        if ((signals & SpaceAvailableBit) != 0)
+            SharpLinkTelemetry.RecordSharedMemoryNotification("space");
+        if ((signals & DataWaiterArmedBit) != 0)
+            SharpLinkTelemetry.RecordSharedMemoryNotification("data-waiter-armed");
+        if ((signals & SpaceWaiterArmedBit) != 0)
+            SharpLinkTelemetry.RecordSharedMemoryNotification("space-waiter-armed");
     }
 
     public ValueTask DisposeAsync()

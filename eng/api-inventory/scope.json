@@ -3,8 +3,7 @@
   "scope": "production-declarations",
   "projectGlob": "src/**/*.csproj",
   "requiredGeneratedProjects": [
-    "src/SharpLink.Client/SharpLink.Client.csproj",
-    "src/SharpLink.GenerationControl/SharpLink.GenerationControl.csproj"
+    "src/SharpLink.Client/SharpLink.Client.csproj"
   ],
   "excludedScopes": [
     "Generated consumer projects in demo/test/samples and synthetic Generator.Tests source strings are not included in this production-only slice.",

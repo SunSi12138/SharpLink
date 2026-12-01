@@ -1,6 +1,6 @@
 namespace SharpLink.Abstractions;
 
-internal static class SharpLinkTimer
+internal static partial class SharpLinkTimer
 {
     internal static readonly TimeSpan MaximumDelay = TimeSpan.FromMilliseconds(int.MaxValue);
     private static readonly Task Never = Task.Delay(Timeout.InfiniteTimeSpan);
@@ -169,6 +169,12 @@ internal static class SharpLinkTimer
         internal Task Completion => _completion.Task;
 
         internal bool IsCompleted => _completion.Task.IsCompleted;
+
+        // Used only by the generated output MoveNext race. Timer and caller cancellation
+        // compete for the same signal without canceling or consuming the physical source.
+        internal CancellationTokenRegistration ObserveWaitCancellation(CancellationToken token)
+            => token.UnsafeRegister(static (state, canceledToken) =>
+                ((AbsoluteDeadlineSignal)state!)._completion.TrySetCanceled(canceledToken), this);
 
         private void OnTimer()
         {

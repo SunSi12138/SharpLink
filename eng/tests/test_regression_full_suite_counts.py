@@ -8,9 +8,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNNERS = (
-    ("send-credit-lease-race", 2267, 8),
-    ("generated-stream-snapshot-regression", 2259, 2),
-    ("send-credit-terminal-regression", 2259, 1),
+    ("send-credit-lease-race", 2340, 8),
+    ("generated-stream-snapshot-regression", 2332, 2),
+    ("send-credit-terminal-regression", 2332, 1),
 )
 
 
@@ -38,7 +38,7 @@ class ExactRegressionSuiteCensusTests(unittest.TestCase):
 
     def test_hosting_current_full_census_is_declared_and_exact(self):
         runner = load_runner("hosting-registration-regression")
-        count = 2259
+        count = 2332
         self.assertEqual(runner.FULL_COUNT, count)
         self.assertEqual(runner.inspect(summary(count), count, 0, ())["total"], count)
         for text in (summary(count - 1), summary(count + 1), summary(count, failed=1),

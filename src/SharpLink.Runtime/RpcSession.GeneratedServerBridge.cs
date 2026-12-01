@@ -2,7 +2,7 @@ namespace SharpLink.Runtime;
 
 internal sealed partial class RpcSession
 {
-    internal IAsyncEnumerable<T> CreateGeneratedInboundStream<T>(
+    internal PooledAsyncStreamDispatcher<T> CreateGeneratedInboundStream<T>(
         long requestId,
         ushort streamId,
         IRpcCodec<T> codec,
@@ -46,6 +46,7 @@ internal sealed partial class RpcSession
         var deferDisposal = false;
         var deadlineWon = false;
         IAsyncEnumerator<T>? enumerator = null;
+        GeneratedMoveDeadlineScope? moveDeadline = null;
         try
         {
             enumerator = stream.GetAsyncEnumerator(lifetimeCancellation.Token);
@@ -68,9 +69,10 @@ internal sealed partial class RpcSession
                         var moveNextTask = moveNext.AsTask();
                         try
                         {
-                            if (!await SharpLinkTimer.WaitAsync(
-                                    moveNextTask, deadline, deadlineTimeProvider,
-                                    lifetimeCancellation.Token).ConfigureAwait(false))
+                            moveDeadline ??= new GeneratedMoveDeadlineScope(
+                                deadline, deadlineTimeProvider, lifetimeCancellation.Token);
+                            await moveDeadline.WaitForReadyAsync(moveNextTask).ConfigureAwait(false);
+                            if (!moveDeadline.Claim(moveNextTask))
                             {
                                 deadlineWon = true;
                                 TryCancelGeneratedLifetime(lifetimeCancellation);
@@ -137,31 +139,47 @@ internal sealed partial class RpcSession
             }
             finally
             {
-                TryCancelGeneratedLifetime(lifetimeCancellation);
-                if (hasPhysicalTail || deadlineWon)
+                try
                 {
-                    // Compiler iterators reject DisposeAsync during an in-flight MoveNext.
-                    // The cold owner invokes it once, only after the prior work really exits.
-                    // Even EOF can select the deadline with no pending work: hand off before
-                    // entering a potentially blocking synchronous DisposeAsync prefix.
-                    if (!hasPhysicalTail)
-                    {
-                        stream = RetainGeneratedPhysicalWork(stream, Task.CompletedTask);
-                        hasPhysicalTail = true;
-                    }
-                    deferDisposal = true;
+                    // No logical wait remains. Detach our control registration before
+                    // canceling the lifetime; the enumerator's own observers still run.
+                    moveDeadline?.Dispose();
                 }
-                else
-                    await enumerator.DisposeAsync().ConfigureAwait(false);
+                finally
+                {
+                    TryCancelGeneratedLifetime(lifetimeCancellation);
+                    if (hasPhysicalTail || deadlineWon)
+                    {
+                        // Compiler iterators reject DisposeAsync during an in-flight MoveNext.
+                        // The cold owner invokes it once, only after the prior work really exits.
+                        // Even EOF can select the deadline with no pending work: hand off before
+                        // entering a potentially blocking synchronous DisposeAsync prefix.
+                        if (!hasPhysicalTail)
+                        {
+                            stream = RetainGeneratedPhysicalWork(stream, Task.CompletedTask);
+                            hasPhysicalTail = true;
+                        }
+                        deferDisposal = true;
+                    }
+                    else
+                        await enumerator.DisposeAsync().ConfigureAwait(false);
+                }
             }
         }
         finally
         {
-            if (hasPhysicalTail)
-                ((IGeneratedOutputPhysicalLifetime)stream).GetPhysicalTail().Seal(
-                    lifetimeCancellation, deferDisposal ? enumerator : null);
-            else
-                lifetimeCancellation.Dispose();
+            try
+            {
+                moveDeadline?.Dispose();
+            }
+            finally
+            {
+                if (hasPhysicalTail)
+                    ((IGeneratedOutputPhysicalLifetime)stream).GetPhysicalTail().Seal(
+                        lifetimeCancellation, deferDisposal ? enumerator : null);
+                else
+                    lifetimeCancellation.Dispose();
+            }
         }
     }
 
@@ -418,15 +436,13 @@ internal sealed class RpcSessionGeneratedServerBridge(RpcSession session) : IRpc
         ushort streamId,
         IAsyncEnumerable<T> stream,
         IRpcCodec<T> codec,
-        bool payloadNullable,
-        long contractId,
-        long methodId,
+        RpcMethodDescriptor method,
         CancellationToken cancellationToken)
         => session.PumpGeneratedOutboundStreamAsync(
             requestId,
             streamId,
             stream,
             codec,
-            payloadNullable,
+            method.ResponseNullable,
             cancellationToken);
 }
