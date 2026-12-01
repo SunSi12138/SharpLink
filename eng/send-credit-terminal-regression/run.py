@@ -184,6 +184,10 @@ def main():
                 if reports.exists():
                     shutil.rmtree(reports)  # Prior run's reports are already archived.
                 command = ["dotnet", "test", "--project", PROJECT, "-c", "Release", "--no-build"]
+                # SDK 11 defaults to worktree/TestResults for project-mode runs.
+                # Keep the report location explicit for the fresh-report gate.
+                if arm == "current":
+                    command += ["--results-directory", str(reports)]
                 if focused:
                     command += ["--treenode-filter", FOCUSED_FILTER]
                 code = execute(command, name, work)
