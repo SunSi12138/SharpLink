@@ -1,0 +1,17 @@
+// Measurement-only overlay. Not compiled into the committed production tree.
+namespace SharpLink.Runtime;
+
+internal sealed partial class PooledAsyncStreamDispatcher<T>
+{
+    internal static long EvidenceSegmentExpansions;
+    internal static long EvidenceSegmentRecycles;
+    internal static long EvidenceSegmentCreations;
+
+    // Both snapshots use the same allocation expression and counter. One Items
+    // array construction identifies one newly constructed segment, not a rental.
+    private static T[] EvidenceCreateItems(int capacity)
+    {
+        Interlocked.Increment(ref EvidenceSegmentCreations);
+        return new T[capacity];
+    }
+}

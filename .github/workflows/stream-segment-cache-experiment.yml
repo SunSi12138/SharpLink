@@ -1,0 +1,77 @@
+name: Stream Segment Cache Experiment
+
+on:
+  push:
+    branches: [codex/p02-stream-segment-cache]
+    paths:
+      - 'src/SharpLink.Runtime/**'
+      - 'test/SharpLink.UnitTests/Runtime/PooledAsyncStreamDispatcher*'
+      - 'eng/stream-segment-cache/**'
+      - '!eng/stream-segment-cache/README.md'
+      - '.github/workflows/stream-segment-cache-experiment.yml'
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Exact experiment candidate; leave empty for the selected branch head
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stream-segment-cache-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  regression-and-allocation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '8'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.candidate_sha || github.sha }}
+      - name: Record the exact checked-out candidate
+        id: source
+        shell: bash
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/setup-dotnet
+      - name: Build pristine candidate unit tests
+        run: dotnet build test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release -v minimal
+      - name: Focused stream lifecycle regressions on pristine candidate
+        shell: bash
+        run: |
+          mkdir -p artifacts/stream-segment-cache-tests
+          set -o pipefail
+          dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release --no-build --treenode-filter '/*/*/PooledAsyncStreamDispatcher*/*' | tee artifacts/stream-segment-cache-tests/focused.log
+          python3 eng/stream-segment-cache/verify_test_log.py artifacts/stream-segment-cache-tests/focused.log 58 > artifacts/stream-segment-cache-tests/focused-counts.json
+      - name: Full unit suite on pristine candidate
+        shell: bash
+        run: |
+          set -o pipefail
+          dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release --no-build | tee artifacts/stream-segment-cache-tests/full.log
+          python3 eng/stream-segment-cache/verify_test_log.py artifacts/stream-segment-cache-tests/full.log 2312 > artifacts/stream-segment-cache-tests/full-counts.json
+      - name: Exact-source A/A and alternating A/B with allocation positive control
+        run: python3 eng/stream-segment-cache/run.py --candidate HEAD --out artifacts/stream-segment-cache
+      - name: Retain raw windows, cache budgets, source overlays and identities
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stream-segment-cache-${{ steps.source.outputs.sha }}-attempt${{ github.run_attempt }}
+          path: |
+            artifacts/stream-segment-cache-tests
+            artifacts/stream-segment-cache/*.json
+            artifacts/stream-segment-cache/*.txt
+            artifacts/stream-segment-cache/*.cs
+            artifacts/stream-segment-cache/*.csproj
+            artifacts/stream-segment-cache/*.py
+            artifacts/stream-segment-cache/*.log
+            artifacts/stream-segment-cache/A
+            artifacts/stream-segment-cache/B
+            test/SharpLink.UnitTests/bin/Release/net10.0/TestResults/*report.html
+          if-no-files-found: error
+          retention-days: 30

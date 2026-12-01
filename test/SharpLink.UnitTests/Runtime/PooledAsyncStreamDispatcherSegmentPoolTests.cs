@@ -101,12 +101,21 @@ public sealed class PooledAsyncStreamDispatcherSegmentPoolTests
                     AssertClearedArrays(segment);
                 if (sample.Capacity > 256)
                 {
-                    foreach (var segment in oldSegments)
-                        AssertNoFreeLink(segment);
                     Ensure(FreeSegments(dispatcher).Length == 0,
                         "shrinking must drop every old free segment");
-                    Ensure(!oldSegments.Contains(Field(dispatcher, "_consumerSegment")),
-                        "shrinking must replace the active segment with the initial-size segment");
+                    Ensure(!AssertOwnership(dispatcher).Any(oldSegments.Contains),
+                        "shrinking must detach every old segment from the dispatcher before sharing it");
+                    var shared = SharedSegments();
+                    foreach (var segment in shared)
+                    {
+                        Ensure(oldSegments.Contains(segment), "a fresh typed cache may contain only this return's detached segments");
+                        Ensure(Field(segment, "Next") is null && (int)Field(segment, "Published")! == 0,
+                            "shared admission must clear active publication metadata");
+                        AssertClearedArrays(segment);
+                    }
+                    foreach (var segment in oldSegments)
+                        if (!shared.Contains(segment))
+                            AssertNoFreeLink(segment);
                 }
             }
             finally
@@ -430,6 +439,27 @@ public sealed class PooledAsyncStreamDispatcherSegmentPoolTests
         Ensure(result.Count != 0 && ReferenceEquals(result[^1], Field(dispatcher, "_producerSegment")),
             "the producer must exclusively own the last active segment");
         return result.ToArray();
+    }
+
+    private static object[] SharedSegments()
+    {
+        var cacheType = typeof(PooledAsyncStreamDispatcher<SegmentItem>).GetNestedType("SharedSegmentCache", BindingFlags.NonPublic);
+        if (cacheType is null)
+            return [];
+        if (cacheType.ContainsGenericParameters)
+            cacheType = cacheType.MakeGenericType(typeof(SegmentItem));
+        var heads = (Array)cacheType.GetField("s_heads", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
+        var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        foreach (var head in heads)
+        {
+            var segment = head;
+            while (segment is not null)
+            {
+                Ensure(seen.Add(segment), "shared cache buckets must not contain a cycle or duplicate segment");
+                segment = Field(segment, "FreeNext");
+            }
+        }
+        return seen.ToArray();
     }
 
     private static object[] AssertOwnership(PooledAsyncStreamDispatcher<SegmentItem> dispatcher)

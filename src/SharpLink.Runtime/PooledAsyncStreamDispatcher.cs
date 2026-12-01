@@ -24,7 +24,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
     private ManualResetValueTaskSourceCore<bool> _waitSource;
 
     // Growable SPSC segments avoid copying a ring while the consumer is reading it.
-    private BufferSegment _firstSegment = new(16);
+    private BufferSegment _firstSegment = SharedSegmentCache.Rent(InitialCapacity);
     private BufferSegment _consumerSegment;
     private BufferSegment _producerSegment;
     // Only segment handoff uses this instance-local gate; item delivery remains SPSC.
@@ -1206,7 +1206,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
                 var nextCapacity = retainedCapacityRemaining > 0
                     ? Math.Min(segment.Items.Length << 1, retainedCapacityRemaining)
                     : Math.Min(segment.Items.Length << 1, ShrinkThreshold);
-                next = new BufferSegment(nextCapacity);
+                next = SharedSegmentCache.Rent(nextCapacity);
                 _totalCapacity += nextCapacity;
             }
             Volatile.Write(ref segment.Next, next);
@@ -1461,17 +1461,19 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
         Volatile.Write(ref _enumeratorTaken, 0);
         _current = default;
 
+        BufferSegment? sharedReturns = null;
         if (_totalCapacity > ShrinkThreshold)
         {
-            // Return has exclusive ownership after the lease transition and final owner
-            // check above. Unlink discarded segments without taking the handoff gate.
-            while (_freeSegments is { } segment)
-            {
-                _freeSegments = segment.FreeNext;
-                segment.FreeNext = null;
-            }
-            _firstSegment = new BufferSegment(InitialCapacity);
+            // The existing return winner owns every segment exclusively. Detach all
+            // dispatcher roots before preparing old storage for another dispatcher.
+            var active = _consumerSegment;
+            var free = _freeSegments;
+            _firstSegment = SharedSegmentCache.Rent(InitialCapacity);
+            _consumerSegment = _firstSegment;
+            _producerSegment = _firstSegment;
+            _freeSegments = null;
             _totalCapacity = InitialCapacity;
+            sharedReturns = PrepareSharedSegmentReturns(active, free);
         }
         else
         {
@@ -1507,7 +1509,18 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
         };
         var owner = _physicalOwner;
         _physicalOwner = null;
-        owner?.Dispose();
+        try
+        {
+            owner?.Dispose();
+        }
+        catch
+        {
+            // Preserve the existing failed-owner-return behavior: no dispatcher or
+            // old segment is published for another lease after a failed return.
+            UnlinkSharedSegmentReturns(sharedReturns);
+            throw;
+        }
+        SharedSegmentCache.ReturnPreparedChain(sharedReturns);
         // 注意：_completed/_disposed 会在下次 Reset 时统一清
         if (Interlocked.Increment(ref s_retainedCount) <= MaxRetainedDispatchers)
         {
@@ -1574,6 +1587,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
     {
         while (Pool.TryPop(out _))
             Interlocked.Decrement(ref s_retainedCount);
+        SharedSegmentCache.Clear();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
