@@ -278,7 +278,7 @@ public class SharedMemoryControlChannelTests
 
         try
         {
-            await control.WaitForDataAsync(default);
+            await ConsumeDataWaitAsync(control, default);
             throw new Exception("expected unknown shared-memory control signal rejection");
         }
         catch (SharpLinkException exception)
@@ -324,7 +324,7 @@ public class SharedMemoryControlChannelTests
         await accept;
         await using var control = new SharedMemoryControlChannel(server);
         using var cancellation = new CancellationTokenSource();
-        var wait = control.WaitForDataAsync(cancellation.Token).AsTask();
+        var wait = ConsumeDataWaitAsync(control, cancellation.Token).AsTask();
 
         cancellation.Cancel();
         try
@@ -360,6 +360,14 @@ public class SharedMemoryControlChannelTests
         await dispose.WaitAsync(TimeSpan.FromSeconds(2));
 
         await Assert.That(returnedBeforeWriterExited).IsFalse();
+    }
+
+    private static async ValueTask ConsumeDataWaitAsync(
+        SharedMemoryControlChannel control, CancellationToken cancellationToken)
+    {
+        using var registration = control.ArmDataWait(cancellationToken);
+        _ = await control.WaitForDataPulseAsync();
+        control.CheckDataWait(cancellationToken);
     }
 
     private static async Task<Exception> CaptureFailureAsync(Task operation)

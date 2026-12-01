@@ -46,15 +46,17 @@ collectible registrations are set up before timing, and neither case connects or
 `ProxyCacheBenchmarks.RepeatedGet_*` measured cache retrieval on the old API; those rows are not
 an A/B baseline for the new creation benchmark. Measure cold Prepare separately if needed.
 
-A negative-control run can inject managed allocation into each measured target operation:
+Run the same negative control as CI:
 
 ```bash
-./eng/run-allocation-gate.sh \
-  --filter rpc-add-sharedmemory-c1 \
-  --inject-bytes-per-operation 512
+bash ./eng/run-allocation-negative-control.sh
 ```
 
-That command is expected to fail once budgets are calibrated. It exists to prove that the gate is capable of rejecting a concrete per-operation regression rather than only producing evidence.
+It injects 2,048 B per `rpc-add-sharedmemory-c1` operation, more than the unchanged 1,450 B/op
+budget even if the uninstrumented path's allocations fall to zero. The script succeeds only when the
+harness exits with its failure status and a fresh, single-case report shows a median over the
+checked-in budget with a complete, stable sample set. A crash or inconclusive measurement does not
+prove the gate rejected the injection.
 
 ## Budget maintenance
 

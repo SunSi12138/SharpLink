@@ -13,10 +13,11 @@ import time
 
 ROOT = Path.cwd()
 OUT = ROOT / "c02-results"
-ARMS = {"A": ("008489317b8e1744440845c32dc329176043d140", "5de476220a23f7a9261956c94f536eca640a3785"),
-        "B": ("f40e945c235e92ce5764436430f09123952eca32", "ac5884bcb214005edabf8d52e15953d80f6227c0")}
+ARMS = {"A": ("29e47081b638e880980748bbc3c969c4ffb662d2", "34b197fa8b521735e1cd0c364a3b0d999af832f8"),
+        "B": ("ceaf58b57e9eed2b0f509d12d7d9c14f00c548e5", "b4dd0d9d443fbc31666a05d9f4656329f1845192")}
 APP = Path("test/SharpLink.LoadTest/bin/Release/net10.0/SharpLink.LoadTest.dll")
-WARM, DURATION, LIMIT = 15, 25, 0.02
+WINDOWS = {1: (15, 25), 8: (30, 60)}  # warmup, measurement (seconds); fixed before the run
+LIMIT = 0.02
 METRICS = ("qps", "cpuUsPerRpc", "p99Us")
 ENV = dict(os.environ)
 CORES = 4  # Guest logical processors, not a claim of physical SMT isolation.
@@ -88,6 +89,7 @@ def warm_host_then_build():
 def parse(report, arm, c):
     r, = report["Results"]
     cfg = report["Configuration"]
+    warm, duration = WINDOWS[c]
     require(report["SourceCommit"] == ARMS[arm][0] and report["ProcessArchitecture"] == "X64"
             and "Windows" in report["OperatingSystem"] and report["OsArchitecture"] == "X64"
             and report["ProcessorCount"] == CORES and report["Runtime"] == ".NET 10.0.15"
@@ -96,14 +98,14 @@ def parse(report, arm, c):
             and cfg["MinConnections"] == cfg["MaxConnections"] == 1
             and cfg["Host"] == cfg["BindIp"] == "127.0.0.1" and cfg["ConcurrencyConfig"] == [c]
             and cfg["RequestTimeoutMode"] == cfg["AdmissionMode"] == "disabled"
-            and cfg["DurationSeconds"] == DURATION and cfg["WarmupSeconds"] == WARM
+            and cfg["DurationSeconds"] == duration and cfg["WarmupSeconds"] == warm
             and cfg["Operation"] == r["Operation"] == "add" and not cfg["TailObserver"], "Unexpected workload")
     n = r["OperationsCompleted"]
     require(r["FormalComparable"] and r["RecorderMode"] == "formal" and r["Concurrency"] == c and
             r["Success"] == r["OperationsStartedDuringMeasurement"] == n == r["SampleCount"] and n >= 10000
             and r["Failure"] == r["SendQueueBackpressureRetries"] == 0 and
-            WARM * .99 <= r["WarmupDurationSeconds"] <= WARM * 1.05 and
-            DURATION * .99 <= r["MeasurementDurationSeconds"] <= DURATION * 1.05, "Invalid window or incomplete accounting")
+            warm * .99 <= r["WarmupDurationSeconds"] <= warm * 1.05 and
+            duration * .99 <= r["MeasurementDurationSeconds"] <= duration * 1.05, "Invalid window or incomplete accounting")
     metrics = dict(zip(METRICS, (r["Qps"], 1000 * r["Evidence"]["CpuMilliseconds"] / n, r["P99Us"])))
     require(all(x > 0 and math.isfinite(x) for x in metrics.values()), "Invalid raw metric")
     return metrics
@@ -113,12 +115,13 @@ def measure(work, dotnet, c, stage, block, index, arm):
     name = f"c{c}-{stage}-{block}-{index}-{arm}"
     root = work / arm
     raw = OUT / (name + ".json")
+    warm, duration = WINDOWS[c]
     args = [dotnet, "--fx-version", "10.0.15", str(root / APP), "--mode", "local", "--transport", "tcp",
             "--host", "127.0.0.1", "--bind-ip", "127.0.0.1", "--operation", "add", "--concurrency", str(c),
-            "--duration", str(DURATION), "--warmup", str(WARM), "--request-timeout", "disabled",
+            "--duration", str(duration), "--warmup", str(warm), "--request-timeout", "disabled",
             "--admission", "disabled", "--recording", "formal", "--min-connections", "1", "--max-connections", "1",
             "--json-output", str(raw)]
-    logged(args, root, name + ".log", env=dict(ENV, SHARPLINK_COMMIT=ARMS[arm][0]), timeout=WARM+DURATION+60)
+    logged(args, root, name + ".log", env=dict(ENV, SHARPLINK_COMMIT=ARMS[arm][0]), timeout=warm+duration+60)
     result = parse(json.loads(raw.read_text(encoding="utf-8-sig")), arm, c)
     print(name, result, flush=True)
     return result
@@ -152,18 +155,19 @@ def main():
     OUT.mkdir(exist_ok=True)
     summary = {"base": ARMS["A"][0], "candidate": ARMS["B"][0], "limitsFraction": LIMIT,
                "scope": "hosted Windows guest; warmed TCP Add with c1/c8, one connection; no deadline/admission",
-               "profiles": {}, "status": "RUNNING", "warmup": WARM, "duration": DURATION,
+               "profiles": {}, "status": "RUNNING",
                "aaBlocks": ["AAAA","AAAA"], "abBlocks": ["ABBA","BAAB","ABBA","BAAB"]}
     write("summary.json", summary)
     try:
         work, dotnet = warm_host_then_build()
-        for c in (1, 8):
-            d = {"aa": [], "ab": [], "status": "RUNNING"}
+        for c, (warm, duration) in WINDOWS.items():
+            d = {"aa": [], "ab": [], "status": "RUNNING", "warmup": warm, "duration": duration}
             summary["profiles"][f"c{c}"] = d
             for block in range(2):
                 windows = [measure(work,dotnet,c,"aa",block,i,"A") for i in range(4)]
                 ratios = pairs(windows, bool(block % 2))
                 d["aa"].append(ratios)
+                d["aaMaxPairDeviation"] = {m: max(abs(p[m]-1) for b in d["aa"] for p in b) for m in METRICS}
                 if any(abs(v-1) > LIMIT + 1e-12 for pair in ratios for v in pair.values()):
                     d["status"] = "INCONCLUSIVE_AA"
                     break  # Distinct profile may still be measured; no A/B here, no retries.
@@ -194,7 +198,9 @@ def main():
             with open(ENV["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
                 print(f"**C02:** {summary['status']} (not a timing PASS unless both profiles qualify).", file=f)
                 for name, cell in summary["profiles"].items():
-                    print(f"- {name}: {cell['status']}", file=f)
+                    print(f"- {name}, {cell['warmup']}s warmup / {cell['duration']}s measurement: {cell['status']}", file=f)
+                    if "aaMaxPairDeviation" in cell:
+                        print("  - A/A max: " + ", ".join(f"{m} {d:.2%}" for m,d in cell["aaMaxPairDeviation"].items()), file=f)
     return 0 if summary["status"] == "SCOPED_NO_REGRESSION" else 2
 
 
