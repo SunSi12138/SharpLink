@@ -33,6 +33,45 @@ cp -R "$ROOT/samples/ProductionTemplate.Contracts" "$work_dir/ProductionTemplate
 cp -R "$ROOT/samples/ProductionTemplate.Server" "$work_dir/ProductionTemplate.Server"
 cp -R "$ROOT/samples/ProductionTemplate.Client" "$work_dir/ProductionTemplate.Client"
 
+# Additional external-consumer lanes pin the compiler independently of the SDK
+# used to build the package. These projects are outside the repository.
+consumer_sdk="${SHARPLINK_CONSUMER_SDK_VERSION:-}"
+consumer_tfm="${SHARPLINK_CONSUMER_TFM:-}"
+consumer_json="${SHARPLINK_CONSUMER_JSON11:-false}"
+case "$consumer_tfm" in ""|net10.0|net11.0) ;; *) echo "Invalid consumer TFM" >&2; exit 1 ;; esac
+case "$consumer_json" in true|false) ;; *) echo "Invalid JSON 11 control flag" >&2; exit 1 ;; esac
+if [[ -n "$consumer_sdk" ]]; then
+  [[ $consumer_sdk =~ ^(10|11)\.[0-9]+\.[0-9]+$ ]] || exit 1
+  printf '{"sdk":{"version":"%s","rollForward":"disable","allowPrerelease":false}}\n' "$consumer_sdk" > "$work_dir/global.json"
+fi
+if [[ -n "$consumer_sdk" || "$consumer_json" == true ]]; then cd "$work_dir"; fi
+if [[ -n "$consumer_sdk" && $(dotnet --version) != "$consumer_sdk" ]]; then
+  echo "Unexpected external consumer SDK." >&2
+  exit 1
+fi
+if [[ "$consumer_json" == true ]]; then
+  # This is a real application PackageReference, independent of the compiler plug-in.
+  python3 - <<'PYTHON'
+from pathlib import Path
+
+project = Path("QuickStart.Client/QuickStart.Client.csproj")
+contents = project.read_text()
+assert contents.count("</Project>") == 1
+project.write_text(contents.replace("</Project>", """  <ItemGroup>
+    <PackageReference Include="System.Text.Json" Version="11.0.0" />
+  </ItemGroup>
+</Project>"""))
+program = Path("QuickStart.Client/Program.cs")
+program.write_text(program.read_text() + """
+if (typeof(System.Text.Json.JsonSerializer).Assembly.GetName().Version?.Major != 11 ||
+    System.Text.Json.JsonSerializer.Deserialize<string>(
+        System.Text.Json.JsonSerializer.Serialize(reply.Message)) != reply.Message)
+    throw new InvalidOperationException("The application did not use JSON 11 for its own serialization.");
+Console.WriteLine("QUICKSTART_APPLICATION_JSON11_PASS");
+""")
+PYTHON
+fi
+
 cat >"$work_dir/NuGet.config" <<EOF
 <?xml version="1.0" encoding="utf-8"?>
 <configuration>
@@ -57,6 +96,8 @@ package_args=(
   -p:UseSharpLinkPackages=true
   -p:SharpLinkPackageVersion="$package_version"
 )
+if [[ -n "$consumer_tfm" ]]; then package_args+=("-p:TargetFramework=$consumer_tfm"); fi
+if [[ -n "$consumer_sdk" ]]; then package_args+=("-p:EmitCompilerGeneratedFiles=true"); fi
 
 restore_and_build() {
   local project="$1"
@@ -75,9 +116,50 @@ restore_and_build() {
 restore_and_build "$work_dir/QuickStart.Contracts/QuickStart.Contracts.csproj"
 restore_and_build "$work_dir/QuickStart.Server/QuickStart.Server.csproj"
 restore_and_build "$work_dir/QuickStart.Client/QuickStart.Client.csproj"
-restore_and_build "$work_dir/ProductionTemplate.Contracts/ProductionTemplate.Contracts.csproj"
-restore_and_build "$work_dir/ProductionTemplate.Server/ProductionTemplate.Server.csproj"
-restore_and_build "$work_dir/ProductionTemplate.Client/ProductionTemplate.Client.csproj"
+if [[ -z "$consumer_sdk" ]]; then
+  restore_and_build "$work_dir/ProductionTemplate.Contracts/ProductionTemplate.Contracts.csproj"
+  restore_and_build "$work_dir/ProductionTemplate.Server/ProductionTemplate.Server.csproj"
+  restore_and_build "$work_dir/ProductionTemplate.Client/ProductionTemplate.Client.csproj"
+else
+  # Exercise analyzer-private JSON reading, not just generated output. First
+  # produce a real baseline, then force the same compiler to read it on rebuild.
+  manifest="$(find "$work_dir/QuickStart.Contracts" -type f -name 'SharpLink.Contracts.sharplink.json' -print -quit)"
+  if [[ -z "$manifest" ]]; then
+    echo "The external contracts did not emit their JSON manifest." >&2
+    exit 1
+  fi
+  cp "$manifest" "$work_dir/contract-baseline.json"
+  dotnet build "$work_dir/QuickStart.Contracts/QuickStart.Contracts.csproj" -t:Rebuild -c Release --no-restore \
+    "-p:SharpLinkContractBaseline=$work_dir/contract-baseline.json" "${package_args[@]}"
+  for consumer in QuickStart.Client QuickStart.Server; do
+    generated="$(find "$work_dir/$consumer/obj" -type f -path '*/SharpLink.Generator/*' -name '*.g.cs' -print -quit)"
+    if [[ -z "$generated" ]]; then
+      echo "$consumer did not produce SharpLink RPC source." >&2
+      exit 1
+    fi
+  done
+  if [[ -n "$consumer_tfm" ]]; then
+    python3 - "$consumer_tfm" "$consumer_json" <<'PYTHON'
+import json
+from pathlib import Path
+import sys
+
+tfm, with_json = sys.argv[1:]
+project = Path("QuickStart.Client")
+targets = json.loads((project / "obj/project.assets.json").read_text())["targets"][tfm]
+runtime = next(v for k, v in targets.items() if k.startswith("SharpLink.Client/"))
+assert f"lib/{tfm}/SharpLink.Client.dll" in runtime["runtime"], runtime
+deps = json.loads((project / f"bin/Release/{tfm}/QuickStart.Client.deps.json").read_text())
+assert not any(name.startswith("SharpLink.Generator/") for name in deps["libraries"])
+assert not any("analyzers/" in path for group in deps["targets"].values()
+               for package in group.values() for path in package.get("runtime", {}))
+if with_json == "true":
+    assert "System.Text.Json/11.0.0" in deps["libraries"]
+else:
+    assert not any(name.startswith("System.Text.Json/") for name in deps["libraries"])
+PYTHON
+  fi
+fi
 
 if grep -F '"SharpLink.Runtime/' "$work_dir/QuickStart.Contracts/obj/project.assets.json" >/dev/null; then
   echo "QuickStart.Contracts unexpectedly restored SharpLink.Runtime." >&2
@@ -126,6 +208,9 @@ client_output="$(dotnet run \
   "${package_args[@]}")"
 printf '%s\n' "$client_output"
 printf '%s\n' "$client_output" | grep -F 'QUICKSTART_CLIENT_PASS response=Hello, SharpLink!' >/dev/null
+if [[ "$consumer_json" == true ]]; then
+  printf '%s\n' "$client_output" | grep -F 'QUICKSTART_APPLICATION_JSON11_PASS' >/dev/null
+fi
 
 stopped=false
 for _ in {1..100}; do

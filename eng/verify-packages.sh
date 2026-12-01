@@ -48,15 +48,34 @@ for package_id in "${PACKAGES[@]}"; do
     exit 1
   fi
 
-  unzip -Z1 "$nupkg" | grep -Fx "lib/net10.0/$package_id.dll" >/dev/null
-  unzip -Z1 "$nupkg" | grep -Fx "lib/net10.0/$package_id.xml" >/dev/null
+  for tfm in net10.0 net11.0; do
+    unzip -Z1 "$nupkg" | grep -Fx "lib/$tfm/$package_id.dll" >/dev/null
+    unzip -Z1 "$nupkg" | grep -Fx "lib/$tfm/$package_id.xml" >/dev/null
+    unzip -Z1 "$snupkg" | grep -Fx "lib/$tfm/$package_id.pdb" >/dev/null
+  done
   unzip -Z1 "$nupkg" | grep -Fx "sharplink-icon.png" >/dev/null
-  unzip -Z1 "$snupkg" | grep -Fx "lib/net10.0/$package_id.pdb" >/dev/null
   python3 "$ROOT/eng/verify-package-identities.py" "$nupkg" "$snupkg" "$package_id" "$EXPECTED_VERSION" "$EXPECTED_COMMIT"
 done
 
-unzip -Z1 "$ARTIFACT_DIR/SharpLink.Sdk.$EXPECTED_VERSION.nupkg" |
-  grep -Fx "analyzers/dotnet/cs/SharpLink.Generator.dll" >/dev/null
+python3 - "$ARTIFACT_DIR/SharpLink.Sdk.$EXPECTED_VERSION.nupkg" \
+  "$ROOT/src/SharpLink.Generator/SharpLink.Generator.AnalyzerDependencies.props" <<'PYTHON'
+import sys
+import xml.etree.ElementTree as ET
+from zipfile import ZipFile
+
+prefix = "analyzers/dotnet/cs/"
+expected = {prefix + "SharpLink.Generator.dll"}
+for item in ET.parse(sys.argv[2]).findall(".//_SharpLinkAnalyzerDependencyName"):
+    expected.update(prefix + name + ".dll" for name in item.attrib["Include"].split(";"))
+with ZipFile(sys.argv[1]) as sdk:
+    actual = [name for name in sdk.namelist() if name.startswith(prefix) and name.endswith(".dll")]
+    if set(actual) != expected or len(actual) != len(expected):
+        raise SystemExit(f"Wrong analyzer closure: expected {sorted(expected)}, got {sorted(actual)}")
+    spec = ET.fromstring(sdk.read("SharpLink.Sdk.nuspec"))
+    private = {name[len(prefix):-4].casefold() for name in expected}
+    if any(node.attrib["id"].casefold() in private for node in spec.findall(".//{*}dependency")):
+        raise SystemExit("Compiler-private analyzer assemblies must not be SDK consumer dependencies.")
+PYTHON
 unzip -p "$ARTIFACT_DIR/SharpLink.Sdk.$EXPECTED_VERSION.nupkg" SharpLink.Sdk.nuspec |
   grep -F "<dependency id=\"SharpLink.Abstractions\" version=\"$EXPECTED_VERSION\"" >/dev/null
 if unzip -p "$ARTIFACT_DIR/SharpLink.Sdk.$EXPECTED_VERSION.nupkg" SharpLink.Sdk.nuspec |
@@ -96,8 +115,10 @@ fi
 
 # Full public/protected signatures are checked by verify-public-api.sh against eng/public-api/3.0.0.
 # Keep this independent packed XML documentation check for the documented Runtime configuration.
-unzip -p "$ARTIFACT_DIR/SharpLink.Runtime.$EXPECTED_VERSION.nupkg" lib/net10.0/SharpLink.Runtime.xml |
-  grep -F '<member name="P:SharpLink.Runtime.SharpLinkFlowControlOptions.MaxPreCreditSerializedBytes">' >/dev/null
+for tfm in net10.0 net11.0; do
+  unzip -p "$ARTIFACT_DIR/SharpLink.Runtime.$EXPECTED_VERSION.nupkg" "lib/$tfm/SharpLink.Runtime.xml" |
+    grep -F '<member name="P:SharpLink.Runtime.SharpLinkFlowControlOptions.MaxPreCreditSerializedBytes">' >/dev/null
+done
 
 runtime_package="$ARTIFACT_DIR/SharpLink.Runtime.$EXPECTED_VERSION.nupkg"
 if unzip -Z1 "$runtime_package" | grep -E '^buildTransitive/SharpLink.Runtime.(targets|TrimSuppressions.xml)$'; then

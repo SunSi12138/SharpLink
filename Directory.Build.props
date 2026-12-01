@@ -1,6 +1,21 @@
 <Project>
     <PropertyGroup>
-        <TargetFramework Condition="'$(MSBuildProjectName)' != 'SharpLink.Generator'">net10.0</TargetFramework>
+        <!-- Only shipping libraries multi-target. Preserve the existing framework of test,
+             demo, tool and explicit platform projects; keep the analyzer host compatible. -->
+        <SharpLinkShippingLibrary Condition="
+            '$(MSBuildProjectName)' == 'SharpLink.Abstractions' or
+            '$(MSBuildProjectName)' == 'SharpLink.Client' or
+            '$(MSBuildProjectName)' == 'SharpLink.Compression.Zstd' or
+            '$(MSBuildProjectName)' == 'SharpLink.GenerationControl' or
+            '$(MSBuildProjectName)' == 'SharpLink.Hosting' or
+            '$(MSBuildProjectName)' == 'SharpLink.Runtime' or
+            '$(MSBuildProjectName)' == 'SharpLink.Sdk' or
+            '$(MSBuildProjectName)' == 'SharpLink.Serializer.SharpPack' or
+            '$(MSBuildProjectName)' == 'SharpLink.Server'">true</SharpLinkShippingLibrary>
+        <!-- The repository SDK and package lane always ship both. Historical compatibility
+             lanes that pin a .NET 10 SDK still compile their previous net10.0 graph. -->
+        <TargetFrameworks Condition="'$(SharpLinkShippingLibrary)' == 'true' and '$(NETCoreSdkVersion)' != '' and $([MSBuild]::VersionGreaterThanOrEquals('$(NETCoreSdkVersion)', '11.0.100'))">net10.0;net11.0</TargetFrameworks>
+        <TargetFramework Condition="'$(TargetFramework)' == '' and '$(TargetFrameworks)' == '' and '$(MSBuildProjectName)' != 'SharpLink.Generator'">net10.0</TargetFramework>
         <TargetFramework Condition="'$(MSBuildProjectName)' == 'SharpLink.Generator'">netstandard2.0</TargetFramework>
         <Nullable>enable</Nullable>
         <ImplicitUsings>disable</ImplicitUsings>
@@ -38,7 +53,7 @@
     <!-- 项目描述 -->
     <PropertyGroup>
         <Description Condition="'$(MSBuildProjectName)' == 'SharpLink.Abstractions'">SharpLink RPC contracts, protocol models, and transport abstractions for .NET.</Description>
-        <Description Condition="'$(MSBuildProjectName)' == 'SharpLink.Compression.Zstd'">Official Zstandard compression provider for SharpLink RPC on .NET 10.</Description>
+        <Description Condition="'$(MSBuildProjectName)' == 'SharpLink.Compression.Zstd'">Official Zstandard compression provider for SharpLink RPC on .NET.</Description>
         <Description Condition="'$(MSBuildProjectName)' == 'SharpLink.Client'">High-performance SharpLink RPC client with generated proxies, streaming, resilience, and multiple transports.</Description>
         <Description Condition="'$(MSBuildProjectName)' == 'SharpLink.Generator'">Compile-time analyzers and source generators used by SharpLink.Sdk.</Description>
         <Description Condition="'$(MSBuildProjectName)' == 'SharpLink.GenerationControl'">Optional peer generation declaration and local reconciliation contracts for SharpLink RPC.</Description>

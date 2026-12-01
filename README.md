@@ -8,7 +8,7 @@
 [![Nightly Regression](https://github.com/SunSi12138/SharpLink/actions/workflows/nightly.yml/badge.svg)](https://github.com/SunSi12138/SharpLink/actions/workflows/nightly.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-SharpLink 是一个面向 .NET 10 的高性能 RPC 框架。契约、代理、Stub 和 DTO Codec 由 Source Generator 在编译期生成；运行时支持 Unary/Streaming、TLS、deadline、取消、背压、服务发现、韧性、OpenTelemetry 和优雅排空。
+SharpLink 是一个面向 .NET 10 和 .NET 11 的高性能 RPC 框架。契约、代理、Stub 和 DTO Codec 由 Source Generator 在编译期生成；运行时支持 Unary/Streaming、TLS、deadline、取消、背压、服务发现、韧性、OpenTelemetry 和优雅排空。
 
 ## 安装与 package map
 
@@ -26,7 +26,7 @@ SharpLink 是一个面向 .NET 10 的高性能 RPC 框架。契约、代理、St
 
 ## Quick Start：Contracts → Server → Client
 
-要求：.NET 10 SDK。
+要求：.NET 10 或 .NET 11 SDK。以下例子使用 `net10.0`，使用 .NET 11 时也可将三个项目一起改为 `net11.0`。从源码构建本仓库使用 `global.json` 锁定的 .NET 11 SDK。
 
 从空目录创建三个项目：
 

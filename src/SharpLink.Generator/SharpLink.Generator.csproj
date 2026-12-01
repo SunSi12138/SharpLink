@@ -1,6 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk"
          TreatAsLocalProperty="PublishAot;RuntimeIdentifier;RuntimeIdentifiers;SelfContained;PublishSingleFile">
 
+    <Import Project="SharpLink.Generator.AnalyzerDependencies.props" />
+
     <PropertyGroup>
         <IsPackable>false</IsPackable>
         <LangVersion>latest</LangVersion>
@@ -23,12 +25,57 @@
         </PackageReference>
         <!-- Published analyzers must remain loadable by the compiler bundled with the pinned SDK. -->
         <PackageReference Include="Microsoft.CodeAnalysis.CSharp" VersionOverride="5.0.0" />
-        <PackageReference Include="System.Text.Json" PrivateAssets="all" />
+        <PackageReference Include="System.Text.Json" PrivateAssets="all" ExcludeAssets="analyzers" />
     </ItemGroup>
 
     <ItemGroup>
         <Compile Include="..\SharpLink.Shared\RpcBuiltinCollectionWireCatalog.cs"
                  Link="Shared\RpcBuiltinCollectionWireCatalog.cs" />
     </ItemGroup>
+
+    <Target Name="_ResolveSharpLinkAnalyzerDependencies" DependsOnTargets="ResolvePackageAssets">
+        <PropertyGroup>
+            <_SharpLinkAnalyzerDependencyNames>;@(_SharpLinkAnalyzerDependencyName);</_SharpLinkAnalyzerDependencyNames>
+            <_SharpLinkAnalyzerNoticePackages>;@(_SharpLinkAnalyzerNoticePackage);</_SharpLinkAnalyzerNoticePackages>
+        </PropertyGroup>
+        <ItemGroup>
+            <_SharpLinkAnalyzerDependency Include="@(RuntimeCopyLocalItems)"
+                                         Condition="'%(RuntimeCopyLocalItems.Extension)' == '.dll' and $([System.String]::Copy('$(_SharpLinkAnalyzerDependencyNames)').Contains(';%(RuntimeCopyLocalItems.Filename);'))" />
+            <_SharpLinkAnalyzerNoticeAssembly Include="@(_SharpLinkAnalyzerDependency)"
+                                               Condition="$([System.String]::Copy('$(_SharpLinkAnalyzerNoticePackages)').Contains(';%(_SharpLinkAnalyzerDependency.NuGetPackageId);'))" />
+            <_SharpLinkAnalyzerNotice Include="@(_SharpLinkAnalyzerNoticeAssembly->'%(RootDir)%(Directory)../../THIRD-PARTY-NOTICES.TXT')" />
+        </ItemGroup>
+        <Error Condition="'@(_SharpLinkAnalyzerDependency->Count())' != '@(_SharpLinkAnalyzerDependencyName->Count())'"
+               Text="The analyzer's private JSON runtime closure no longer matches the resolved NuGet assets." />
+        <Error Condition="'@(_SharpLinkAnalyzerNotice->Count())' != '@(_SharpLinkAnalyzerNoticePackage->Count())'"
+               Text="The analyzer's NuGet notice closure no longer matches the expected packages." />
+        <Error Condition="!Exists('%(_SharpLinkAnalyzerNotice.Identity)')"
+               Text="A bundled analyzer dependency's upstream NuGet notice is missing: %(_SharpLinkAnalyzerNotice.Identity)" />
+    </Target>
+
+    <Target Name="_CopySharpLinkAnalyzerDependencies"
+            AfterTargets="CopyFilesToOutputDirectory"
+            DependsOnTargets="_ResolveSharpLinkAnalyzerDependencies"
+            Inputs="@(_SharpLinkAnalyzerDependency);@(_SharpLinkAnalyzerNotice)"
+            Outputs="@(_SharpLinkAnalyzerDependency->'$(TargetDir)%(Filename)%(Extension)');@(_SharpLinkAnalyzerNotice->'$(TargetDir)analyzer-notices/%(NuGetPackageId)-THIRD-PARTY-NOTICES.TXT')">
+        <Copy SourceFiles="@(_SharpLinkAnalyzerDependency)" DestinationFolder="$(TargetDir)" />
+        <Copy SourceFiles="@(_SharpLinkAnalyzerNotice)"
+              DestinationFiles="@(_SharpLinkAnalyzerNotice->'$(TargetDir)analyzer-notices/%(NuGetPackageId)-THIRD-PARTY-NOTICES.TXT')" />
+        <ItemGroup>
+            <FileWrites Include="@(_SharpLinkAnalyzerDependency->'$(TargetDir)%(Filename)%(Extension)');@(_SharpLinkAnalyzerNotice->'$(TargetDir)analyzer-notices/%(NuGetPackageId)-THIRD-PARTY-NOTICES.TXT')" />
+        </ItemGroup>
+    </Target>
+
+    <!-- Passing the co-located paths as outputs lets Roslyn register dependencies of
+         OutputItemType=Analyzer references, not merely discover the generator DLL.
+         ResolveableAssembly=false keeps them out of normal ProjectReference inputs. -->
+    <Target Name="_GetSharpLinkAnalyzerDependencyPaths"
+            AfterTargets="GetTargetPathWithTargetPlatformMoniker">
+        <ItemGroup>
+            <TargetPathWithTargetPlatformMoniker Include="@(_SharpLinkAnalyzerDependencyName->'$(TargetDir)%(Identity).dll')"
+                                                  ResolveableAssembly="false"
+                                                  IncludeRuntimeDependency="false" />
+        </ItemGroup>
+    </Target>
 
 </Project>
