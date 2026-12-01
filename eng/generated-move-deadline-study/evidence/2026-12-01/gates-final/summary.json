@@ -1,0 +1,154 @@
+{
+  "createdUtc": "2026-12-01T04:17:18.610275+00:00",
+  "repositoryHeadAtFinish": "07a981fc312c8c9ab4ee0243e12f5f4a8eb387a6",
+  "runs": [
+    {
+      "name": "regression-count-selftests",
+      "command": [
+        "python3",
+        "-m",
+        "unittest",
+        "eng/tests/test_regression_full_suite_counts.py"
+      ],
+      "cwd": "/workspace/scratch/66eeece22d3d/SharpLink",
+      "startedUtc": "2026-12-01T04:17:15.564847+00:00",
+      "timeoutSeconds": 60,
+      "finishedUtc": "2026-12-01T04:17:15.627679+00:00",
+      "elapsedSeconds": 0.062447,
+      "exitCode": 0,
+      "timedOut": false,
+      "stdoutBytes": 0,
+      "stderrBytes": 104
+    },
+    {
+      "name": "maintainability-selftests",
+      "command": [
+        "python3",
+        "eng/test-verify-maintainability.py"
+      ],
+      "cwd": "/workspace/scratch/66eeece22d3d/SharpLink",
+      "startedUtc": "2026-12-01T04:17:15.565499+00:00",
+      "timeoutSeconds": 60,
+      "finishedUtc": "2026-12-01T04:17:15.776745+00:00",
+      "elapsedSeconds": 0.211088,
+      "exitCode": 0,
+      "timedOut": false,
+      "stdoutBytes": 0,
+      "stderrBytes": 104
+    },
+    {
+      "name": "project-reference-boundaries",
+      "command": [
+        "python3",
+        "eng/check-project-reference-boundaries.py",
+        "--dotnet",
+        "/workspace/scratch/66eeece22d3d/toolchain/msbuild-host"
+      ],
+      "cwd": "/workspace/scratch/66eeece22d3d/SharpLink",
+      "startedUtc": "2026-12-01T04:17:15.566541+00:00",
+      "timeoutSeconds": 60,
+      "finishedUtc": "2026-12-01T04:17:18.469571+00:00",
+      "elapsedSeconds": 2.902734,
+      "exitCode": 0,
+      "timedOut": false,
+      "stdoutBytes": 105,
+      "stderrBytes": 0
+    },
+    {
+      "name": "diff-check",
+      "command": [
+        "git",
+        "diff",
+        "--check",
+        "cf52cefa70b80a3468e91c86bbd32cd12a1afc09"
+      ],
+      "cwd": "/workspace/scratch/66eeece22d3d/SharpLink",
+      "startedUtc": "2026-12-01T04:17:15.566781+00:00",
+      "timeoutSeconds": 60,
+      "finishedUtc": "2026-12-01T04:17:15.577968+00:00",
+      "elapsedSeconds": 0.010975,
+      "exitCode": 0,
+      "timedOut": false,
+      "stdoutBytes": 0,
+      "stderrBytes": 0
+    },
+    {
+      "name": "stock-release-build",
+      "command": [
+        "/workspace/scratch/66eeece22d3d/toolchain/run-dotnet",
+        "build",
+        "Sharplink.slnx",
+        "-c",
+        "Release",
+        "-m:1",
+        "/nodeReuse:false"
+      ],
+      "cwd": "/workspace/scratch/66eeece22d3d/SharpLink",
+      "startedUtc": "2026-12-01T04:17:18.495217+00:00",
+      "timeoutSeconds": 60,
+      "finishedUtc": "2026-12-01T04:17:18.610074+00:00",
+      "elapsedSeconds": 0.114806,
+      "exitCode": 1,
+      "timedOut": false,
+      "stdoutBytes": 0,
+      "stderrBytes": 1160
+    }
+  ],
+  "sourceParity": {
+    "createdUtc": "2026-12-01T04:17:18.494974+00:00",
+    "method": "git show raw bytes; no newline or whitespace normalization",
+    "sendBlockStartInclusive": "                    var send = SendGeneratedStreamChunkAsync(",
+    "sendBlockEndExclusive": "                ThrowIfGeneratedStreamDeadlineExpired(deadline, deadlineTimeProvider, ref deadlineWon);",
+    "files": {
+      "bridge": "src/SharpLink.Runtime/RpcSession.GeneratedServerBridge.cs",
+      "physicalTail": "src/SharpLink.Runtime/GeneratedOutputPhysicalTail.cs"
+    },
+    "refs": {
+      "baseline": {
+        "requestedRef": "cf52cefa70b80a3468e91c86bbd32cd12a1afc09",
+        "commit": "cf52cefa70b80a3468e91c86bbd32cd12a1afc09",
+        "tree": "c23f615b8f2721bf1b61de1681d7c22c64b273f6",
+        "bridgeBlob": "1d17e95f16081646e5907bf1e910caf02c4315fe",
+        "bridgeWholeFileSha256": "137357b4603a3825315b30eed6718eaefe4953640188c5f6a260f0ffd3151747",
+        "sendBlockBytes": 1673,
+        "sendBlockSha256": "1811e4fbe6b7064300812152a1602a120799b810b8c419a42d44d7a96409c4e1",
+        "tailBlob": "b4a82680bcf416cb0853ecfa760ba0894ef8cf2f",
+        "tailBytes": 2764,
+        "tailSha256": "e335dde5ef56f80f834ef856841cc53e71ce2e2d54075fc4ef851467a6648bfe",
+        "sendBlockEqualsBaseline": true,
+        "tailWholeFileEqualsBaseline": true
+      },
+      "A2": {
+        "requestedRef": "9b4a86579b257d40ef6f32d342d112e644250eb2",
+        "commit": "9b4a86579b257d40ef6f32d342d112e644250eb2",
+        "tree": "44eeacef228c32a82dc780a93ad1b374285d0d6e",
+        "bridgeBlob": "fb784f6bab3e9af862fac2ad911b24cd273d81e7",
+        "bridgeWholeFileSha256": "f044830ee58ae08b0f1f2974d9e367006487a41cf4d443fa6b7b001b831a9575",
+        "sendBlockBytes": 1673,
+        "sendBlockSha256": "1811e4fbe6b7064300812152a1602a120799b810b8c419a42d44d7a96409c4e1",
+        "tailBlob": "b4a82680bcf416cb0853ecfa760ba0894ef8cf2f",
+        "tailBytes": 2764,
+        "tailSha256": "e335dde5ef56f80f834ef856841cc53e71ce2e2d54075fc4ef851467a6648bfe",
+        "sendBlockEqualsBaseline": true,
+        "tailWholeFileEqualsBaseline": true
+      },
+      "R1": {
+        "requestedRef": "07a981fc312c8c9ab4ee0243e12f5f4a8eb387a6",
+        "commit": "07a981fc312c8c9ab4ee0243e12f5f4a8eb387a6",
+        "tree": "2469ca2d61cd1e99c62de473dac6661a44093b24",
+        "bridgeBlob": "817340111095fbc1dddced9f92ac6a650983515e",
+        "bridgeWholeFileSha256": "693b76831ab0fa7dec50c59c2bf3fd5c1b6f1009bd39c5f4306e7e3568145e71",
+        "sendBlockBytes": 1673,
+        "sendBlockSha256": "1811e4fbe6b7064300812152a1602a120799b810b8c419a42d44d7a96409c4e1",
+        "tailBlob": "b4a82680bcf416cb0853ecfa760ba0894ef8cf2f",
+        "tailBytes": 2764,
+        "tailSha256": "e335dde5ef56f80f834ef856841cc53e71ce2e2d54075fc4ef851467a6648bfe",
+        "sendBlockEqualsBaseline": true,
+        "tailWholeFileEqualsBaseline": true
+      }
+    },
+    "allSendBlocksByteIdentical": true,
+    "allPhysicalTailFilesByteIdentical": true
+  },
+  "qualification": "Self-tests and source parity do not constitute complete native, RPC, TCP, or performance gates."
+}

@@ -1,0 +1,58 @@
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Threading.Tasks.Sources;
+
+internal sealed class PlainSource : IValueTaskSource
+{
+    private ManualResetValueTaskSourceCore<bool> _core = new() { RunContinuationsAsynchronously = true };
+    internal ValueTask Operation => new(this, _core.Version);
+    internal void Complete() => _core.SetResult(true);
+    public void GetResult(short token) => _core.GetResult(token);
+    public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
+    public void OnCompleted(Action<object?> callback, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+    {
+        Console.WriteLine($"flags={flags}");
+        _core.OnCompleted(callback, state, token, flags);
+    }
+}
+
+internal sealed class BareContext(Func<string?> observe) : SynchronizationContext
+{
+    private SendOrPostCallback? _callback;
+    private object? _state;
+    internal TaskCompletionSource Posted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public override void Post(SendOrPostCallback callback, object? state)
+    {
+        Console.WriteLine($"ambient-in-Post={observe()}");
+        _callback = callback;
+        _state = state;
+        Posted.SetResult();
+    }
+    internal void RunOne() => _callback!(_state);
+}
+
+internal static class ContextProbe
+{
+    public static async Task Main()
+    {
+        var source = new PlainSource();
+        var ambient = new AsyncLocal<string?> { Value = "registration" };
+        var context = new BareContext(() => ambient.Value);
+        var done = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var previous = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(context);
+        var readiness = source.Operation;
+        readiness.GetAwaiter().OnCompleted(() =>
+        {
+            readiness.GetAwaiter().GetResult();
+            done.SetResult(ambient.Value);
+        });
+        SynchronizationContext.SetSynchronizationContext(previous);
+        ambient.Value = "after-registration";
+        await Task.Run(source.Complete);
+        await context.Posted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        context.RunOne();
+        Console.WriteLine($"ambient-in-continuation={await done.Task.WaitAsync(TimeSpan.FromSeconds(5))}");
+    }
+}
