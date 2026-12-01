@@ -1,3 +1,5 @@
+using System.Threading.Tasks.Sources;
+
 namespace SharpLink.Abstractions;
 
 // One generated output pump owns this scope. The source Task remains the unique
@@ -7,30 +9,78 @@ namespace SharpLink.Abstractions;
 internal sealed class GeneratedMoveDeadlineScope(
     RpcDeadline deadline,
     TimeProvider timeProvider,
-    CancellationToken cancellationToken) : IDisposable
+    CancellationToken cancellationToken) : IDisposable, IValueTaskSource, IThreadPoolWorkItem
 {
     private readonly Lock _gate = new();
     private TaskCompletionSource? _signal;
     private ITimer? _timer;
     private CancellationTokenRegistration _registration;
     private bool _closed;
-
-    internal async ValueTask<bool> WaitAsync(Task source)
+    private ManualResetValueTaskSourceCore<bool> _readiness = new()
     {
-        if (deadline.IsExpired(timeProvider))
-            return false;
-        if (source.IsCompleted)
-            return ClaimCompletedSource(source);
+        RunContinuationsAsynchronously = true,
+    };
+    private Action? _sourceContinuation;
+    private Action<object?>? _consumerContinuation;
+    private object? _consumerState;
+    private bool _sourceCallbackPending;
+    private bool _readinessConsumed = true;
+    private bool _ready;
+    private bool _consumerRegistered;
+    private bool _coreContinuation;
+    private bool _consumerQueued;
+
+    // Per-instance seams for deterministic callback/consumer crossing tests.
+    internal Action? BeforeSourceCallbackForTests { get; set; }
+    internal Action? AfterSourceReadinessPublishedForTests { get; set; }
+    internal Action? AfterSourceCallbackForTests { get; set; }
+
+    internal bool HasPendingSourceCallbackForTests
+    {
+        get { lock (_gate) return _sourceCallbackPending; }
+    }
+
+    internal ValueTask WaitForReadyAsync(Task source)
+    {
+        if (deadline.IsExpired(timeProvider) || source.IsCompleted)
+            return ValueTask.CompletedTask;
 
         // A pre-existing cancellation precedes timer creation, which may itself
         // advance a custom provider. An already completed source still wins above.
         cancellationToken.ThrowIfCancellationRequested();
         var signal = EnsureSignal();
-        await Task.WhenAny(source, signal).ConfigureAwait(false);
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_closed, this);
+            if (source.IsCompleted || signal.IsCompleted)
+                return ValueTask.CompletedTask;
 
+            // Task.IsCompleted does not prove that our notification callback has
+            // run. Only that callback clears its pending flag. Control is sticky
+            // for the stream, so a control wake cannot precede another pending arm.
+            if (!_readinessConsumed || _sourceCallbackPending || _consumerQueued ||
+                _consumerContinuation is not null)
+                throw new InvalidOperationException("The previous generated move waiter is still in use.");
+
+            _readiness.Reset();
+            _readinessConsumed = false;
+            _ready = false;
+            _consumerRegistered = false;
+            _coreContinuation = false;
+            _sourceCallbackPending = true;
+            _sourceContinuation ??= OnSourceCompleted;
+            source.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(_sourceContinuation);
+            return new ValueTask(this, _readiness.Version);
+        }
+    }
+
+    // Readiness is neutral. Claim at the pump's continuation, preserving the
+    // original deadline/source/caller arbitration instead of callback order.
+    internal bool Claim(Task source)
+    {
         if (source.IsCompleted)
             return ClaimCompletedSource(source);
-        if (signal.IsCanceled && !deadline.IsExpired(timeProvider))
+        if (_signal?.Task.IsCanceled == true && !deadline.IsExpired(timeProvider))
             cancellationToken.ThrowIfCancellationRequested();
         return false;
     }
@@ -88,8 +138,8 @@ internal sealed class GeneratedMoveDeadlineScope(
     {
         lock (_gate)
         {
-            if (!_closed)
-                _signal!.TrySetCanceled(token);
+            if (!_closed && _signal!.TrySetCanceled(token))
+                PublishReadinessUnderGate();
         }
     }
 
@@ -109,14 +159,126 @@ internal sealed class GeneratedMoveDeadlineScope(
         var remaining = deadline.GetRemaining(timeProvider);
         if (remaining == TimeSpan.Zero)
         {
-            _signal!.TrySetResult();
+            if (_signal!.TrySetResult())
+                PublishReadinessUnderGate();
             return;
         }
 
         var dueTime = remaining > SharpLinkTimer.MaximumDelay ? SharpLinkTimer.MaximumDelay : remaining;
         _timer!.Change(dueTime, Timeout.InfiniteTimeSpan);
-        if (deadline.IsExpired(timeProvider))
-            _signal!.TrySetResult();
+        if (deadline.IsExpired(timeProvider) && _signal!.TrySetResult())
+            PublishReadinessUnderGate();
+    }
+
+    private void OnSourceCompleted()
+    {
+        var afterCallback = AfterSourceCallbackForTests;
+        BeforeSourceCallbackForTests?.Invoke();
+        try
+        {
+            lock (_gate)
+            {
+                _sourceCallbackPending = false;
+                if (_closed)
+                    return;
+                var afterPublication = AfterSourceReadinessPublishedForTests;
+                PublishReadinessUnderGate();
+                afterPublication?.Invoke();
+            }
+        }
+        finally
+        {
+            // Capture before entry; the exit seam must not read a newer item's
+            // fields after releasing the publication gate.
+            afterCallback?.Invoke();
+        }
+        // The consumer can already have armed another item after the gate exits.
+        // Nothing may access this owner after leaving that publication gate.
+    }
+
+    private void PublishReadinessUnderGate()
+    {
+        if (_readinessConsumed || _ready)
+            return;
+        _ready = true;
+        var coreContinuation = _coreContinuation;
+        _readiness.SetResult(true);
+        if (coreContinuation)
+            return; // A custom context can reenter; no further owner access here.
+        QueueConsumerUnderGate();
+    }
+
+    private void QueueConsumerUnderGate()
+    {
+        if (_consumerContinuation is null || _consumerQueued)
+            return;
+        _consumerQueued = true;
+        ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+    }
+
+    ValueTaskSourceStatus IValueTaskSource.GetStatus(short token)
+    {
+        lock (_gate)
+            return _readiness.GetStatus(token);
+    }
+
+    void IValueTaskSource.GetResult(short token)
+    {
+        lock (_gate)
+        {
+            _ = _readiness.GetResult(token);
+            if (_readinessConsumed)
+                throw new InvalidOperationException("The generated move readiness was already consumed.");
+            _readinessConsumed = true;
+        }
+    }
+
+    void IValueTaskSource.OnCompleted(
+        Action<object?> continuation,
+        object? state,
+        short token,
+        ValueTaskSourceOnCompletedFlags flags)
+    {
+        ArgumentNullException.ThrowIfNull(continuation);
+        lock (_gate)
+        {
+            _ = _readiness.GetStatus(token);
+            if (_readinessConsumed || _consumerRegistered)
+                throw new InvalidOperationException("The generated move readiness accepts one consumer.");
+            _consumerRegistered = true;
+            if (flags != ValueTaskSourceOnCompletedFlags.None)
+            {
+                // Preserve execution/scheduling-context behavior outside the
+                // generated pump's ConfigureAwait(false) fast path.
+                _coreContinuation = true;
+                _readiness.OnCompleted(continuation, state, token, flags);
+                return;
+            }
+
+            // The core never owns this continuation. SetResult cannot inline the
+            // pump or allocate its own delegate scheduling wrapper on this path.
+            _consumerContinuation = continuation;
+            _consumerState = state;
+            if (_ready)
+                QueueConsumerUnderGate();
+        }
+    }
+
+    void IThreadPoolWorkItem.Execute()
+    {
+        Action<object?> continuation;
+        object? state;
+        lock (_gate)
+        {
+            continuation = _consumerContinuation!;
+            state = _consumerState;
+            _consumerContinuation = null;
+            _consumerState = null;
+            _consumerQueued = false;
+        }
+        continuation(state);
+        // The continuation may synchronously arm another item. Do not touch this
+        // owner's fields again after invoking it.
     }
 
     public void Dispose()

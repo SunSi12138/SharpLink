@@ -250,8 +250,11 @@ public sealed class GeneratedMoveSharedDeadlineTests
     private static GeneratedMoveDeadlineScope CreateScope(CountingTimeProvider provider, CancellationToken token = default)
         => new(RpcDeadline.Create(TimeSpan.FromSeconds(10), provider), provider, token);
 
-    private static Task<bool> Start(GeneratedMoveDeadlineScope scope, Task source)
-        => scope.WaitAsync(source).AsTask();
+    private static async Task<bool> Start(GeneratedMoveDeadlineScope scope, Task source)
+    {
+        await scope.WaitForReadyAsync(source).ConfigureAwait(false);
+        return scope.Claim(source);
+    }
 
     private static TaskCompletionSource NewSource()
         => new(TaskCreationOptions.RunContinuationsAsynchronously);

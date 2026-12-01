@@ -71,7 +71,8 @@ internal sealed partial class RpcSession
                         {
                             moveDeadline ??= new GeneratedMoveDeadlineScope(
                                 deadline, deadlineTimeProvider, lifetimeCancellation.Token);
-                            if (!await moveDeadline.WaitAsync(moveNextTask).ConfigureAwait(false))
+                            await moveDeadline.WaitForReadyAsync(moveNextTask).ConfigureAwait(false);
+                            if (!moveDeadline.Claim(moveNextTask))
                             {
                                 deadlineWon = true;
                                 TryCancelGeneratedLifetime(lifetimeCancellation);
