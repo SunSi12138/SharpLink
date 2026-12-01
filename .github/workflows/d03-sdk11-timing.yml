@@ -1,0 +1,54 @@
+name: D03 same-runner decode qualification
+on:
+  push:
+    branches: ['codex/verify-d03-sdk11']
+permissions:
+  contents: read
+jobs:
+  decode:
+    if: github.repository == 'SunSi12138/SharpLink'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_CLI_USE_MSBUILD_SERVER: '0'
+      MSBUILDDISABLENODEREUSE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: |
+            11.0.100
+            10.0.115
+      - name: Build exact Release arms and verify wire equality
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool="$(command -v dotnet)"
+          out="$RUNNER_TEMP/d03-repin"
+          python3 eng/d03-sdk11/run.py prepare --dotnet "$tool" --repo "$GITHUB_WORKSPACE" --work "$out"
+          cpu="$(python3 eng/d03-sdk11/select-cpu.py "$out/idle.json")"
+          printf 'D03_CPU=%s\n' "$cpu" >> "$GITHUB_ENV"
+      - name: Same-binary A/A qualification
+        shell: bash
+        run: python3 eng/d03-sdk11/run.py aa --dotnet "$(command -v dotnet)" --work "$RUNNER_TEMP/d03-repin" --cpu "$D03_CPU"
+      - name: Candidate only after unchanged A/A gate
+        shell: bash
+        run: python3 eng/d03-sdk11/run.py ab --dotnet "$(command -v dotnet)" --work "$RUNNER_TEMP/d03-repin" --cpu "$D03_CPU"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: d03-sdk11-evidence-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/d03-repin/manifest.json
+            ${{ runner.temp }}/d03-repin/idle.json
+            ${{ runner.temp }}/d03-repin/*-raw.jsonl
+            ${{ runner.temp }}/d03-repin/*-summary.json
+            ${{ runner.temp }}/d03-repin/*/build.log
+            ${{ runner.temp }}/d03-repin/wire/*.bin
+            eng/d03-sdk11/plan.json
+          if-no-files-found: warn
+          retention-days: 30

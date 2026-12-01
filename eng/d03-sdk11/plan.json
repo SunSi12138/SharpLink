@@ -1,0 +1,34 @@
+{
+  "base": "9a3b7bc13661857e093b9f523ee5548eaf11c100",
+  "candidate": "0368b404769e2e99bd67f8c2a95ffa0674afe533",
+  "sdk": "11.0.100",
+  "runtime": ".NET 10.0.15",
+  "pairs": 12,
+  "bootstrapResamples": 20000,
+  "bootstrapSeed": 100103,
+  "timingMaxRegressionPercent": 2,
+  "minTimingMilliseconds": 500,
+  "aaAbsoluteAllocationToleranceBytesPerDecode": 0,
+  "profiles": {
+    "empty": {
+      "itemCount": 0,
+      "iterations": 48000000,
+      "allocIterations": 30000
+    },
+    "managed8": {
+      "itemCount": 8,
+      "iterations": 3000000,
+      "allocIterations": 30000
+    },
+    "managed128-segmented": {
+      "itemCount": 128,
+      "iterations": 240000,
+      "allocIterations": 4000
+    }
+  },
+  "trees": {
+    "base": "fbe113fd62029b08adbfb4410dbfc4505a15ed46",
+    "candidate": "01fb84fe05f5d477c0836dd1d561d146a8c3fffd"
+  },
+  "runtimePatch": "10.0.15"
+}
