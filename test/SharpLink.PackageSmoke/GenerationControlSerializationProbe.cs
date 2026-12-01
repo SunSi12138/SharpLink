@@ -1,8 +1,5 @@
 using System.Buffers;
 using SharpLink.Runtime;
-using SharpLink.Sdk;
-
-[assembly: SharpLinkClusterContractAssembly("generation-control", typeof(ISharpLinkGenerationControl))]
 
 namespace SharpLink.PackageSmoke;
 

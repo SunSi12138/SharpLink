@@ -209,6 +209,22 @@ def main():
         for required in config.get("requiredGeneratedProjects", []):
             if required not in {target["project"] for target in expected}:
                 errors.append(f"Required generated project not discovered: {required}")
+        # MSBuildWorkspace opens every inner TFM before selecting the requested
+        # compilation. Materialize all production dependency outputs first so
+        # it never falls back to loading a reference as source from another TFM.
+        counts = {}
+        for target in expected:
+            relative = target["project"]
+            counts[relative] = counts.get(relative, 0) + 1
+        if any(count > 1 for count in counts.values()):
+            prebuild = output / "multitarget-build"
+            prebuild.mkdir()
+            for index, relative in enumerate(counts):
+                project = root / relative
+                if run(["dotnet", "build", str(project), "-c", "Release", "-m:1", "-v", "minimal",
+                        "-warnaserror:CS8784,CS8785,CS8032,CS8033,CS8034"], root,
+                       prebuild / f"{index:02}-{project.stem}.log"):
+                    raise ValueError(f"All-framework reference build failed: {relative}; see multitarget-build")
         for index, target in enumerate(expected):
             relative, framework = target["project"], target["framework"]
             directory = output / "targets" / f"{index:02}-{Path(relative).stem}-{framework}"

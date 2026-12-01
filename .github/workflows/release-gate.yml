@@ -69,7 +69,7 @@ jobs:
         run: dotnet restore Sharplink.slnx
 
       - name: Build
-        run: dotnet build Sharplink.slnx --no-restore -c Release -v minimal
+        run: dotnet build Sharplink.slnx --no-restore -c Release -m:1 -v minimal
 
       - name: Verify Generated Assemblies Do Not Reference Runtime
         if: runner.os == 'Linux'
@@ -183,7 +183,7 @@ jobs:
         run: dotnet restore Sharplink.slnx
 
       - name: Build Release
-        run: dotnet build Sharplink.slnx --no-restore -c Release -v minimal
+        run: dotnet build Sharplink.slnx --no-restore -c Release -m:1 -v minimal
 
       - name: Pack
         run: dotnet pack Sharplink.slnx --no-build --no-restore -c Release -o artifacts/nuget -v minimal

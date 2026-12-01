@@ -68,7 +68,7 @@ jobs:
         run: dotnet restore Sharplink.slnx
 
       - name: Build Release
-        run: dotnet build Sharplink.slnx --no-restore -c Release -v minimal
+        run: dotnet build Sharplink.slnx --no-restore -c Release -m:1 -v minimal
 
       - name: Run ProjectReference trim-only UnsafeBlit smoke
         env:
