@@ -45,17 +45,18 @@ internal sealed class SharedMemoryPipeReader : PipeReader
             return;
 
         long consumedBytes;
+        bool examinedAll;
         try
         {
             consumedBytes = _currentBuffer.Slice(0, consumed).Length;
-            _ = _currentBuffer.Slice(0, examined).Length;
+            // Consuming a staging segment can clear or recycle the current sequence's start.
+            examinedAll = _currentBuffer.Slice(0, examined).Length == _currentBuffer.Length;
         }
         catch (ArgumentOutOfRangeException exception)
         {
             throw new InvalidOperationException("Consumed and examined positions must belong to the active shared-memory read buffer.", exception);
         }
 
-        var examinedBytes = _currentBuffer.Slice(0, examined).Length;
         if (Volatile.Read(ref _completed) != 0)
         {
             // Connection disposal can race the consumer's finally/AdvanceTo. The mapping
@@ -65,7 +66,7 @@ internal sealed class SharedMemoryPipeReader : PipeReader
         else if (_currentIsStaging)
         {
             _staging!.Consume(checked((int)consumedBytes));
-            _stagingExaminedAll = examinedBytes == _currentBuffer.Length && _staging.WrittenCount != 0;
+            _stagingExaminedAll = examinedAll && _staging.WrittenCount != 0;
             if (_staging.WrittenCount == 0)
             {
                 _staging.Dispose();
@@ -80,7 +81,7 @@ internal sealed class SharedMemoryPipeReader : PipeReader
             // Pipe consumers are allowed to examine an incomplete frame without consuming it.
             // Move that examined tail out of the bounded ring so a frame larger than the ring,
             // or a frame crossing an arbitrary wrap boundary, can continue arriving.
-            var shouldStage = remaining != 0 && examinedBytes == _currentBuffer.Length;
+            var shouldStage = remaining != 0 && examinedAll;
             if (shouldStage)
             {
                 _staging = new PooledReadBuffer(remaining);
