@@ -120,9 +120,9 @@ internal sealed class ManualTimeProvider : TimeProvider
         TimeSpan period)
     {
         ArgumentNullException.ThrowIfNull(callback);
-        Interlocked.Increment(ref _createdTimerCount);
         var timer = new ManualTimer(this, callback, state);
         timer.Change(dueTime, period);
+        Interlocked.Increment(ref _createdTimerCount);
         return timer;
     }
 
