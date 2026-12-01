@@ -6,6 +6,17 @@ Its frozen control is `59c7ad57025e4058e15e40edf1f0412cf2d6f7a7`: the current
 node-free instance segment recycler plus `dev@29e47081`. The original P01
 historical workflow and its measurements are unchanged.
 
+## Review status
+
+[Draft PR #1026](https://github.com/SunSi12138/SharpLink/pull/1026) is **not ready
+to merge**. Two dedicated Actions experiments reproduce the serial warm
+allocation improvement, but four regular PR regression workflows fail an
+existing `ReadOwnershipPipeReaderLifetimeTests` zero-allocation assertion with
+98,352 measured bytes. The cause is unresolved. Successful focused tests,
+successful dedicated full-suite runs and successful PR Fast runs do not
+override those failures. See [Repeated evidence and remaining validation
+blocker](#repeated-evidence-and-remaining-validation-blocker).
+
 ## Question and scope
 
 The existing 257-item burst grows the dispatcher beyond its 256-slot retention
@@ -76,7 +87,7 @@ A segment belongs to exactly one of these states:
 
 | State | Owner and links | Permitted next state |
 | --- | --- | --- |
-| Active | One dispatcher's SPSC data chain; `FreeNext` is null | Instance-free after consumer advances |
+| Active | One dispatcher's SPSC data chain; `FreeNext` is null | Instance-free after consumer advances, or prepared during exclusive quiescent shrink |
 | Instance-free | One dispatcher's `_freeSegments`; `Next` is null and `Published` is zero | Active in that dispatcher, or prepared on shrink |
 | Prepared | A stack-local chain owned by the one successful return operation | Shared after successful physical return, otherwise discarded |
 | Shared | One exact-capacity bucket, accounted in the global and per-type budget | Active in one renter, or discarded by explicit test cleanup |
@@ -171,8 +182,9 @@ failures and zero skips. Both instrumented probe builds also had zero warnings
 and errors. All 137 baseline and 139 candidate pristine runtime source hashes
 were checked against their respective Git commits after downloading the
 artifact. Probe, project and runtime-overlay hashes match between the two arms.
-Subsequent result-document edits do not change these tested runtime, test or
-harness sources.
+The result-recording commit `1bf57e7bead3c4c3d102d39fc75786b3dc0cbc5f`
+changed documentation only. Later test-fixture and diagnostic changes are
+identified separately below; they must not be represented as this tested tree.
 
 ### Stable cases
 
@@ -267,6 +279,106 @@ does not establish CPU, throughput, tail latency, Server GC behavior, applicatio
 DTO allocation, AOT or end-to-end RPC improvement. In particular, the added
 shared gate still needs a timing experiment before a production performance
 claim.
+
+## Repeated evidence and remaining validation blocker
+
+### Second complete allocation experiment
+
+[Run 46549384493, attempt 1](https://github.com/SunSi12138/SharpLink/actions/runs/46549384493)
+tested `6bad7dd80892d6f4199ca894f4c4bbb1ce0395b6`, tree
+`0134bb19f5c3bd883c1c8da142da33842652b026`, against the same frozen baseline.
+Artifact ID is `15440552076`; the downloaded ZIP SHA256 is
+`95007a05d60937682a42d365b5ac078f8ce165a46b3750ddb9d3295aad094d25`.
+The pristine focused and full receipts again show **58/58** and
+**2,312/2,312**, with zero failures and skips.
+
+Runtime and allocation-harness sources are unchanged from the first complete
+experiment. The intervening fixture change uses two distinct 4,096-byte value
+types to exercise the real 1 MiB byte limit with less test memory. A 256-slot
+segment costs 1,049,600 element-storage bytes and is rejected. With an empty
+budget, exact 16/32/64/128-slot segments total 984,000 bytes and are admitted.
+This change preserves the oversized-segment and full-budget rejection checks.
+
+Every row in the earlier **Stable cases** table repeats exactly, including the
+4,080 B/stream warm saving, the +144 B first-use cost, and the finite-cache
+saturation result. The two less stable cases must retain both observations:
+
+- `cold-cache-257` is `UNCHANGED` in this second run: all paired totals are
+  5,232 bytes per arm, with seven new segments. The first run remains
+  inconclusive; the second run does not retroactively remove that variation.
+- `concurrent-16x257` remains `INCONCLUSIVE` for an exact process saving.
+  Candidate totals are 65,872 bytes in all four pairs, while baseline totals
+  are `[8421376, 8421712, 8421712, 8421712]`. All four candidate samples create
+  zero segments in this run; the first run's one four-segment sample remains
+  part of the evidence.
+
+### Regular PR checks remain blocked
+
+The first regular full-suite failures appeared at the documentation-only
+`1bf57e7b` commit. They persisted after the smaller budget fixture (`6bad7dd8`)
+and after an attempted finalizer-drain setup (`8cadca79`). The latter reused
+the test file's existing `Collect()` helper before warmup, without changing
+the zero-byte assertion, iteration counts or GC mode. It did not fix the
+failure and has been reverted. `ReadOwnershipPipeReaderLifetimeTests.cs` is
+restored to its baseline content; the final experiment diff does not modify
+those tests.
+
+The following completed checks are pinned to `8cadca79ba8bfb989d2bc2c718d4350d4255db34`:
+
+| Check | Observed result |
+| --- | --- |
+| [PR Fast](https://github.com/SunSi12138/SharpLink/actions/runs/46551171072) | All jobs passed, including unit tests and the managed-allocation gate |
+| [Hosting registration](https://github.com/SunSi12138/SharpLink/actions/runs/46551171301) | Full suite: 2,311 passed, 1 failed, 0 skipped |
+| [Send-credit terminal](https://github.com/SunSi12138/SharpLink/actions/runs/46551171196) | First full suite: 2,311 passed, 1 failed, 0 skipped; subsequent full runs did not execute |
+| [Generated stream snapshot](https://github.com/SunSi12138/SharpLink/actions/runs/46551171110) | Full suite: 2,311 passed, 1 failed, 0 skipped |
+| [Send-credit lease race](https://github.com/SunSi12138/SharpLink/actions/runs/46551170969) | First full suite: 2,319 passed, 1 failed, 0 skipped, including eight overlay regressions; subsequent full runs did not execute |
+| [Public API](https://github.com/SunSi12138/SharpLink/actions/runs/46551170946), [Package](https://github.com/SunSi12138/SharpLink/actions/runs/46551171436), [Trim/AOT](https://github.com/SunSi12138/SharpLink/actions/runs/46551171187) | Passed; Trim/AOT includes Linux, macOS and Windows jobs |
+
+Hosting, terminal and generated-snapshot runs fail
+`SuccessfulSuspensionsShouldNotAllocateAfterWarmup`; the lease-race run fails
+`RegisteredConsumerSuspensionsShouldNotAllocateAfterWarmup`. Each measured
+98,352 bytes against an expected zero. The new cache regressions pass in those
+same reports. In the inspected failing reports, the first of the two allocation
+tests fails and the later one passes; their reported test windows do not overlap
+other tests. This observation does not identify the allocating code or establish
+that the shared cache is unrelated.
+
+### Independent counter investigation
+
+Two diagnostic runs use an auxiliary branch based on `1bf57e7b`. Their four
+diagnostic-only files are outside this PR; production sources and original
+assertions are unchanged. Each run builds once, verifies unchanged unit-test
+binaries throughout that run, preserves every passing and failing observation,
+and runs both default settings and `DOTNET_gcConcurrent=0`.
+
+- [Run 46550025856](https://github.com/SunSi12138/SharpLink/actions/runs/46550025856)
+  uses direct test-assembly execution. All four focused observations (2/2 each)
+  and four full observations (2,312/2,312 each) pass. This run does not reproduce
+  the blocker.
+- [Run 46551133155](https://github.com/SunSi12138/SharpLink/actions/runs/46551133155)
+  uses the regular `dotnet test --project ... -c Release --no-build` entry point.
+  All four focused observations pass. Of four full observations, the first
+  default-setting run passes; both `DOTNET_gcConcurrent=0` runs and the second
+  default-setting run fail the same successful-suspension assertion at 98,352
+  bytes. The collector records `completed-with-observed-failures` and fails the
+  workflow instead of selecting a passing repetition.
+
+Both runs' explicit counter controls observe zero for empty windows and 88
+bytes for an escaping 64-byte array, over 16 repetitions of each control per
+mode. Ordered invocation of the large-value fixture and the original two
+allocation tests also passes. The helper reports concurrent GC disabled in the
+nonconcurrent setting; the `dotnet test` child itself is not instrumented to
+report its effective GC mode. The two diagnostic runs have separate builds,
+so binary identity is established within each run, not between them.
+
+These observations do not support treating a background-GC setting change or
+finalizer drain as a fix. They also do not establish a runtime counter defect,
+a test-runner defect, or a production allocation regression as the root cause.
+The next useful evidence is an allocation type/stack captured inside the
+failing measurement window together with counter and collection state. Until
+the failure is explained and the required checks pass, the PR remains a draft.
+No thresholds are relaxed, assertions skipped, GC modes changed in regular
+CI, or production performance improvements claimed from these diagnostics.
 
 ## Existing `ref` deserialization support
 
