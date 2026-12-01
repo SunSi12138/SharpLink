@@ -1,0 +1,46 @@
+using System;
+using System.Linq;
+using System.Threading.Tasks;
+
+namespace SharpLink.Generator.Tests;
+
+public partial class RpcAnalyzerTests
+{
+    [Test]
+    public Task OnlyEligibleTypedUnaryStubsPoolPendingResponseWrites()
+    {
+        const string source = """
+            using System.Collections.Generic;
+            using System.Threading;
+            using System.Threading.Tasks;
+            using SharpLink.Sdk;
+            public sealed class Payload { public int Value { get; set; } }
+            [RpcContract]
+            public interface IShapes : IService
+            {
+                ValueTask<int> First(CancellationToken token);
+                ValueTask<int> Second(CancellationToken token);
+                Task<int> TaskValue(CancellationToken token);
+                ValueTask<Payload> ConcreteCodec(CancellationToken token);
+                ValueTask<int> Upload(IAsyncEnumerable<int> input, CancellationToken token);
+                ValueTask Confirm(CancellationToken token);
+            }
+            """;
+        var reference = RealAbstractionsCompilationReference.Create();
+        EnsureGeneratorOutputCompiles(source, reference);
+        var stub = RunGeneratorAndGetSources(source, reference)
+            .Single(text => text.Contains("private sealed class __Stub_", StringComparison.Ordinal));
+        Ensure(CountOccurrences(stub, "if (__UnaryResultPool<int>.Enabled)") == 2 &&
+               CountOccurrences(stub, "__UnaryResultPool<int>.WriteAsync(") == 2 &&
+               CountOccurrences(stub, "PoolingAsyncValueTaskMethodBuilder") == 1 &&
+               stub.Contains("!typeof(__UnaryResultPool<TResult>).IsCollectible", StringComparison.Ordinal),
+            "use one private helper for typed unary ValueTask responses already using a bound interface codec; preserve the collectible fallback");
+        const string sync = "if (pending.IsCompletedSuccessfully)";
+        var firstSync = stub.IndexOf(sync, StringComparison.Ordinal);
+        var firstResult = stub.IndexOf("var result = pending.Result;", StringComparison.Ordinal);
+        var firstPool = stub.IndexOf("if (__UnaryResultPool<int>.Enabled)", StringComparison.Ordinal);
+        Ensure(firstSync >= 0 && firstSync < firstResult && firstResult < firstPool,
+            "completed values stay on the existing direct response writer");
+        return Task.CompletedTask;
+    }
+}
