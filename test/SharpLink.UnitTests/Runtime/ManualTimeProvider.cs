@@ -72,7 +72,10 @@ internal sealed class ManualTimeProvider : TimeProvider
         }
     }
 
-    internal int CreatedTimerCount => Volatile.Read(ref _createdTimerCount);
+    internal int CreatedTimerCount
+    {
+        get { lock (_gate) return _createdTimerCount; }
+    }
 
     internal long EarliestTimerTimestamp
     {
@@ -122,7 +125,6 @@ internal sealed class ManualTimeProvider : TimeProvider
         ArgumentNullException.ThrowIfNull(callback);
         var timer = new ManualTimer(this, callback, state);
         timer.Change(dueTime, period);
-        Interlocked.Increment(ref _createdTimerCount);
         return timer;
     }
 
@@ -202,6 +204,7 @@ internal sealed class ManualTimeProvider : TimeProvider
                         TaskCreationOptions.RunContinuationsAsynchronously);
                 }
                 _timers.Add(timer);
+                _createdTimerCount++;
             }
 
             timer.PeriodTicks = periodTicks <= 0 ? long.MaxValue : periodTicks;
