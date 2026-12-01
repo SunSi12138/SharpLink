@@ -454,8 +454,7 @@ internal sealed class SharedMemoryPipeReader : PipeReader
     private sealed class PooledReadBuffer : IDisposable
     {
         private const int MaxRetainedSegments = 256;
-        private static readonly ConcurrentStack<StagingSegment> SegmentPool = [];
-        private static int s_retainedSegments;
+        private static readonly SharedMemorySegmentPool<StagingSegment> SegmentPool = new(MaxRetainedSegments);
 
         private readonly int _minimumSegmentSize;
         private StagingSegment? _first;
@@ -558,10 +557,7 @@ internal sealed class SharedMemoryPipeReader : PipeReader
 
         private static StagingSegment RentSegment(int capacity, long runningIndex)
         {
-            if (!SegmentPool.TryPop(out var segment))
-                segment = new StagingSegment();
-            else
-                Interlocked.Decrement(ref s_retainedSegments);
+            var segment = SegmentPool.TryRent() ?? new StagingSegment();
             segment.Initialize(capacity, runningIndex);
             return segment;
         }
@@ -569,12 +565,7 @@ internal sealed class SharedMemoryPipeReader : PipeReader
         private static void ReturnSegment(StagingSegment segment)
         {
             segment.Release();
-            if (Interlocked.Increment(ref s_retainedSegments) <= MaxRetainedSegments)
-            {
-                SegmentPool.Push(segment);
-                return;
-            }
-            Interlocked.Decrement(ref s_retainedSegments);
+            SegmentPool.Return(segment);
         }
 
         private sealed class StagingSegment : ReadOnlySequenceSegment<byte>
@@ -1000,8 +991,7 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
     private sealed class PooledSpillBuffer : IDisposable
     {
         private const int MaxRetainedSegments = 256;
-        private static readonly ConcurrentStack<SpillSegment> SegmentPool = [];
-        private static int s_retainedSegments;
+        private static readonly SharedMemorySegmentPool<SpillSegment> SegmentPool = new(MaxRetainedSegments);
 
         private SpillSegment? _first;
         private SpillSegment? _last;
@@ -1090,10 +1080,7 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
 
         private static SpillSegment RentSegment(int capacity)
         {
-            if (!SegmentPool.TryPop(out var segment))
-                segment = new SpillSegment();
-            else
-                Interlocked.Decrement(ref s_retainedSegments);
+            var segment = SegmentPool.TryRent() ?? new SpillSegment();
             segment.Initialize(capacity);
             return segment;
         }
@@ -1101,12 +1088,7 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
         private static void ReturnSegment(SpillSegment segment)
         {
             segment.Release();
-            if (Interlocked.Increment(ref s_retainedSegments) <= MaxRetainedSegments)
-            {
-                SegmentPool.Push(segment);
-                return;
-            }
-            Interlocked.Decrement(ref s_retainedSegments);
+            SegmentPool.Return(segment);
         }
 
         private sealed class SpillSegment
