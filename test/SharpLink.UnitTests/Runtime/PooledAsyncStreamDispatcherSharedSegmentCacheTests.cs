@@ -346,12 +346,13 @@ public sealed class PooledAsyncStreamDispatcherSharedSegmentCacheTests
                 "large values must exhaust the array-element byte budget independently of either count cap");
             AssertCacheAccounting<LargeItem>(budget);
 
-            var oversizedInitialPayload = 16L * (Unsafe.SizeOf<OversizedItem>() + sizeof(int));
-            Ensure(oversizedInitialPayload <= full.MaxGlobalPayloadBytes &&
-                oversizedInitialPayload * 2 > full.MaxGlobalPayloadBytes,
-                "a legal large array element must fit one 16-slot segment but make every 32-slot-or-larger segment exceed the cache allowance");
-            await FillDefaultAsync(oversized, 257);
-            Ensure(oversized.BufferCapacityForTests == 288,
+            var oversizedSlotPayload = (long)Unsafe.SizeOf<OversizedItem>() + sizeof(int);
+            Ensure(full.MaxGlobalPayloadBytes == 1_048_576 &&
+                128 * oversizedSlotPayload <= full.MaxGlobalPayloadBytes &&
+                256 * oversizedSlotPayload == 1_049_600,
+                "a 4 KiB value must fit smaller segments while a 256-slot segment exceeds the actual 1 MiB cache allowance");
+            await FillDefaultAsync(oversized, 481);
+            Ensure(oversized.BufferCapacityForTests == 736,
                 "a cache miss caused by large values must still follow ordinary logical growth");
             var rejectedSegments = OwnedSegments(oversized);
             oversized.Complete(exception: null);
@@ -369,33 +370,39 @@ public sealed class PooledAsyncStreamDispatcherSharedSegmentCacheTests
             Ensure(Snapshot<OversizedItem>().GlobalCount == 0 && Snapshot<OversizedItem>().GlobalPayloadBytes == 0,
                 "returning the accepted cache contents must exactly undo the byte reservations");
 
-            // With an empty budget, a 16-slot segment fits while even one 32-slot
-            // segment is intrinsically too large. This distinguishes an oversized
-            // admission from the full-budget fallback exercised above.
+            // With an empty budget, smaller segments fit while a 256-slot segment
+            // is intrinsically too large. Use 4 KiB values and the real 1 MiB limit
+            // to cover the boundary without very large struct array elements.
             oversized = RentDefault<OversizedItem>();
-            await FillDefaultAsync(oversized, 257);
-            Ensure(oversized.BufferCapacityForTests == 288,
+            await FillDefaultAsync(oversized, 481);
+            Ensure(oversized.BufferCapacityForTests == 736,
                 "intrinsically oversized expansion segments must still preserve normal stream growth");
             var emptyBudgetReturns = OwnedSegments(oversized);
+            Ensure(emptyBudgetReturns.Count(segment => ((Array)Field(segment, "Items")!).Length == 256) == 1,
+                "the boundary fixture must actually allocate one intrinsically oversized 256-slot segment");
             oversized.Complete(exception: null);
             await oversized.DisposeAsync();
             var admitted = Snapshot<OversizedItem>();
             var admittedSegments = AssertCacheAccounting<OversizedItem>(budget);
-            Ensure(oversized.BufferCapacityForTests == 16 && admitted.TypeCount == 1 && admitted.GlobalCount == 1 &&
-                admitted.TypePayloadBytes == oversizedInitialPayload && admitted.GlobalPayloadBytes == oversizedInitialPayload &&
-                admittedSegments.Length == 1 && ((Array)Field(admittedSegments[0], "Items")!).Length == 16 &&
-                emptyBudgetReturns.Contains(admittedSegments[0]),
-                "an empty budget must accept exactly one original 16-slot segment and charge its actual array payload");
+            var admittedCapacities = admittedSegments.Select(segment => ((Array)Field(segment, "Items")!).Length).Order().ToArray();
+            Ensure(oversized.BufferCapacityForTests == 16 && admitted.TypeCount == 4 && admitted.GlobalCount == 4 &&
+                admitted.TypePayloadBytes == 984_000 && admitted.GlobalPayloadBytes == 984_000 &&
+                admittedCapacities.SequenceEqual(new[] { 16, 32, 64, 128 }) &&
+                admittedSegments.All(emptyBudgetReturns.Contains),
+                "an empty budget must accept exactly four original small segments totaling 240 slots and 984000 payload bytes");
             foreach (var segment in emptyBudgetReturns)
             {
                 AssertClearedSegment<OversizedItem>(segment);
-                if (((Array)Field(segment, "Items")!).Length >= 32)
-                    Ensure(!admittedSegments.Contains(segment) && Field(segment, "FreeNext") is null,
-                        "every intrinsically oversized segment must be rejected and detached even when the budget started empty");
+                if (((Array)Field(segment, "Items")!).Length == 256)
+                    Ensure(!admittedSegments.Contains(segment),
+                        "the intrinsically oversized segment must be rejected even when the budget started empty");
+                if (!admittedSegments.Contains(segment))
+                    Ensure(Field(segment, "FreeNext") is null,
+                        "every rejected segment must be detached from the prepared return chain");
             }
             PooledAsyncStreamDispatcher<OversizedItem>.ClearPoolForTests();
             Ensure(Snapshot<OversizedItem>().GlobalCount == 0 && Snapshot<OversizedItem>().GlobalPayloadBytes == 0,
-                "clearing the one accepted large-element segment must release its complete reservation");
+                "clearing the four accepted small segments must release their complete reservation");
         }
         finally
         {
@@ -660,7 +667,7 @@ public sealed class PooledAsyncStreamDispatcherSharedSegmentCacheTests
 
     [StructLayout(LayoutKind.Sequential, Size = 4096)]
     private struct LargeItem { }
-    [StructLayout(LayoutKind.Sequential, Size = 32768)]
+    [StructLayout(LayoutKind.Sequential, Size = 4096)]
     private struct OversizedItem { }
     private sealed class IdentityCase { }
     private sealed class CapacityCase { }
