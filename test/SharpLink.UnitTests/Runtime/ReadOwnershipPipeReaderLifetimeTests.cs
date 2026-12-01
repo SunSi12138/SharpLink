@@ -426,9 +426,9 @@ public class ReadOwnershipPipeReaderLifetimeTests
         // a controlled allocation regression, not a promise for bursts or cross-thread reads.
         var fake = new AllocationFreePipeReader();
         var reader = new ReadOwnershipPipeReader(fake);
-        // Background GC can inflate the per-thread allocation counter on .NET 10
-        // (dotnet/runtime#134724). Finish prior collections and reject a disturbed window.
-        GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+        // Drain pending finalizers from prior tests before warming the same-thread cache.
+        // Keep rejecting any Gen2 collection during the measurement window.
+        Collect();
         var gen2Before = GC.CollectionCount(2);
         for (var i = 0; i < 1_000; i++)
             Round();
@@ -482,8 +482,8 @@ public class ReadOwnershipPipeReaderLifetimeTests
             reader.AdvanceTo(result.Buffer.End);
             consumed++;
         };
-        // Keep the same Gen2-free measurement contract as the unregistered fixture.
-        GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+        // Drain prior finalizers before warmup, matching the unregistered fixture.
+        Collect();
         var gen2Before = GC.CollectionCount(2);
         for (var i = 0; i < 1_000; i++)
             Round();
