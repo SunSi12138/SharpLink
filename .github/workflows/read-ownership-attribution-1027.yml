@@ -1,0 +1,34 @@
+name: Read Ownership Allocation Attribution (1027)
+
+on:
+  push:
+    branches: ['diagnostic/1027-read-allocation-attribution-20261201']
+    paths:
+      - '.github/workflows/read-ownership-attribution-1027.yml'
+      - 'eng/read-ownership-attribution-1027/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  attribution:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '8'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Preserve original full result and attribute the original allocation window
+        run: python3 eng/read-ownership-attribution-1027/run.py --out artifacts/read-ownership-attribution-1027
+      - name: Retain original failures, exact object stacks and all identities
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: read-ownership-attribution-1027-${{ github.sha }}-attempt${{ github.run_attempt }}
+          path: artifacts/read-ownership-attribution-1027
+          if-no-files-found: error
+          retention-days: 30
+
