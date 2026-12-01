@@ -1,0 +1,36 @@
+name: Read ownership counter diagnostic
+
+on:
+  push:
+    branches:
+      - 'codex/diagnostic-read-ownership-1bf57e7b'
+    paths:
+      - '.github/workflows/read-ownership-counter-diagnostic.yml'
+      - 'eng/read-ownership-counter-diagnostic/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  observe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '8'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Observe the original fixture with one fixed test binary
+        run: python3 eng/read-ownership-counter-diagnostic/run.py --out artifacts/read-ownership-counter-diagnostic --budget-seconds 720
+      - name: Retain all observations including failed executions
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: read-ownership-counter-diagnostic-${{ github.sha }}-attempt${{ github.run_attempt }}
+          path: artifacts/read-ownership-counter-diagnostic
+          if-no-files-found: error
+          retention-days: 30
