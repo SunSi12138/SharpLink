@@ -16,7 +16,7 @@
 
 - Added native 3.0 contract inventory and coordinated assembly replacement. Eligible calls already executing stay on the old registration through physical completion; activated peers can use the replacement on the same connection. See [coordinating a service replacement](doc/coordinated-version-change.md).
 
-- Added the optional `SharpLink.GenerationControl` package for application-owned deployment inventories. One peer can query the other or exchange inventories over a client-initiated duplex stream. Each peer still controls its own rollout and artifact handling. This package adds no protocol frames of its own.
+- Retired the draft `SharpLink.GenerationControl` package from the 3.0 shipping set. Use built-in version coordination for prepared connection routes; deployment-specific inventory contracts remain application-owned RPCs.
 
 ### Changed
 

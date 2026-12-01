@@ -29,7 +29,6 @@ on:
       - 'src/SharpLink.Generator/**'
       - 'src/SharpLink.Sdk/**'
       - 'src/SharpLink.Abstractions/**'
-      - 'src/SharpLink.GenerationControl/**'
       - 'src/SharpLink.Client/**'
       - 'src/SharpLink.Server/**'
       - 'src/SharpLink.Hosting/**'

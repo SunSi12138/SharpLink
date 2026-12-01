@@ -55,9 +55,7 @@
 
     <Target Name="_CopySharpLinkAnalyzerDependencies"
             AfterTargets="CopyFilesToOutputDirectory"
-            DependsOnTargets="_ResolveSharpLinkAnalyzerDependencies"
-            Inputs="@(_SharpLinkAnalyzerDependency);@(_SharpLinkAnalyzerNotice)"
-            Outputs="@(_SharpLinkAnalyzerDependency->'$(TargetDir)%(Filename)%(Extension)');@(_SharpLinkAnalyzerNotice->'$(TargetDir)analyzer-notices/%(NuGetPackageId)-THIRD-PARTY-NOTICES.TXT')">
+            DependsOnTargets="_ResolveSharpLinkAnalyzerDependencies">
         <Copy SourceFiles="@(_SharpLinkAnalyzerDependency)" DestinationFolder="$(TargetDir)" />
         <Copy SourceFiles="@(_SharpLinkAnalyzerNotice)"
               DestinationFiles="@(_SharpLinkAnalyzerNotice->'$(TargetDir)analyzer-notices/%(NuGetPackageId)-THIRD-PARTY-NOTICES.TXT')" />

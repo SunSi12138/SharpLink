@@ -47,7 +47,7 @@ class PackagedTrimSmokeTests(unittest.TestCase):
     def assets(self):
         libraries = {}
         cache = self.directory / "cache"
-        for short in ("Abstractions", "GenerationControl", "Runtime", "Sdk"):
+        for short in ("Abstractions", "Runtime", "Sdk"):
             name = "SharpLink." + short
             source = self.feed / f"{name}.{VERSION}.nupkg"
             relative = f"{name.lower()}/{VERSION}"
@@ -64,10 +64,10 @@ class PackagedTrimSmokeTests(unittest.TestCase):
                                "TreatWarningsAsErrors": "true", "ILLinkTreatWarningsAsErrors": "true",
                                "IlcTreatWarningsAsErrors": "true"}, "Items": {"ProjectReference": []}}
 
-    def test_complete_nine_package_closure_and_exact_bytes(self):
-        self.assertEqual(18, len(self.manifest()))
+    def test_complete_eight_package_closure_and_exact_bytes(self):
+        self.assertEqual(16, len(self.manifest()))
         assets, cache = self.assets()
-        self.assertEqual(4, len(smoke.verify_assets(assets, cache, self.manifest(), VERSION)))
+        self.assertEqual(3, len(smoke.verify_assets(assets, cache, self.manifest(), VERSION)))
 
     def test_missing_package_rejected(self):
         (self.feed / f"SharpLink.Hosting.{VERSION}.nupkg").unlink()
@@ -76,6 +76,11 @@ class PackagedTrimSmokeTests(unittest.TestCase):
 
     def test_extra_or_second_version_package_rejected(self):
         self.package("SharpLink.Hosting", version="2.0.3")
+        with self.assertRaisesRegex(ValueError, "closure mismatch"):
+            self.manifest()
+
+    def test_retired_draft_package_rejected(self):
+        self.package("SharpLink.GenerationControl")
         with self.assertRaisesRegex(ValueError, "closure mismatch"):
             self.manifest()
 
@@ -90,7 +95,7 @@ class PackagedTrimSmokeTests(unittest.TestCase):
             self.manifest()
 
     def test_dependency_outside_candidate_closure_rejected(self):
-        for name, version in (("SharpLink.Runtime", "2.0.3"), ("SharpLink.Generator", VERSION)):
+        for name, version in (("SharpLink.Runtime", "2.0.3"), ("SharpLink.Generator", VERSION), ("SharpLink.GenerationControl", VERSION)):
             with self.subTest(name=name):
                 self.package("SharpLink.Client", dependency=f'<dependency id="{name}" version="{version}" />')
                 with self.assertRaisesRegex(ValueError, "outside candidate closure"):
@@ -98,7 +103,7 @@ class PackagedTrimSmokeTests(unittest.TestCase):
 
     def test_candidate_internal_dependency_accepted(self):
         self.package("SharpLink.Client", dependency=f'<dependency id="SharpLink.Runtime" version="{VERSION}" />')
-        self.assertEqual(18, len(self.manifest()))
+        self.assertEqual(16, len(self.manifest()))
 
     def test_stale_cache_bytes_rejected(self):
         assets, cache = self.assets()
@@ -126,7 +131,7 @@ class PackagedTrimSmokeTests(unittest.TestCase):
 
     def test_missing_required_consumed_package_rejected(self):
         assets, cache = self.assets()
-        del assets["libraries"][f"SharpLink.GenerationControl/{VERSION}"]
+        del assets["libraries"][f"SharpLink.Sdk/{VERSION}"]
         with self.assertRaisesRegex(ValueError, "Missing required"):
             smoke.verify_assets(assets, cache, self.manifest(), VERSION)
 

@@ -21,7 +21,7 @@ on:
   workflow_call:
     inputs:
       package-artifact:
-        description: Same-run nine-package artifact already produced and verified by the release pack job. Empty builds one candidate for this matrix.
+        description: Same-run eight-package artifact already produced and verified by the release pack job. Empty builds one candidate for this matrix.
         type: string
         default: ''
 
@@ -40,8 +40,11 @@ jobs:
       - name: Verify packaged gate fixtures and reject controls
         run: python -m unittest discover -s eng/tests -p test_packaged_trim_smoke.py -v
 
+      - name: Build the dual-target release artifacts
+        run: dotnet build Sharplink.slnx -c Release -v minimal
+
       - name: Pack one candidate for all three native hosts
-        run: dotnet pack Sharplink.slnx -c Release -o artifacts/nuget -v minimal
+        run: dotnet pack Sharplink.slnx --no-build --no-restore -c Release -o artifacts/nuget -v minimal
 
       - name: Verify NuGet package contracts
         uses: ./.github/actions/verify-packages

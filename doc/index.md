@@ -17,7 +17,7 @@
 11. [Hosting 与服务生命周期](hosting-and-services.md)：Generic Host、DI、健康检查、排空与动态模块。
 12. [拦截器与可观测性](observability.md)：Interceptor、Activity、Meter 与日志事件。
 13. [多集群与动态模块](dynamic-modules-and-multicluster.md)：编译期路由、动态注册/替换/注销和 ALC 所有权。
-14. [在现有连接上协调服务换代](coordinated-version-change.md)：启用协调、选择参与者、确认恢复和排空。应用自定义清单见可选的 [Generation control extension](generation-control.md)。
+14. [在现有连接上协调服务换代](coordinated-version-change.md)：启用协调、选择参与者、确认恢复和排空。应用自定义清单见 [部署清单 RPC](generation-control.md)。
 15. [限制与调优](limits-and-tuning.md)：默认值、硬上限和性能 Profile。
 16. [故障排查](troubleshooting.md)：常见配置、协议、资源和生命周期错误。
 17. [迁移到 3.0](migration.md)：Generated API 5、协议升级、代理准备和重新生成要求。[Codec 专项迁移](unsafe-blit-3.0-migration.md)覆盖 owner-bound ABI 和序列化策略。

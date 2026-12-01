@@ -20,11 +20,13 @@
           Pack="true"
           PackagePath="notices/SharpLink.Generator/"
           Visible="false" />
-    <None Update="notices\SharpLink.Generator\MIT-LICENSE.TXT"
+    <None Remove="notices\SharpLink.Generator\MIT-LICENSE.TXT" />
+    <None Include="notices\SharpLink.Generator\MIT-LICENSE.TXT"
           Pack="true"
-          PackagePath="notices/SharpLink.Generator/"
+          PackagePath="notices/SharpLink.Generator/MIT-LICENSE.TXT"
           Visible="false" />
-    <None Update="buildTransitive\SharpLink.Sdk.targets"
+    <None Remove="buildTransitive\SharpLink.Sdk.targets" />
+    <None Include="buildTransitive\SharpLink.Sdk.targets"
           Pack="true"
           PackagePath="build\SharpLink.Sdk.targets;buildTransitive\SharpLink.Sdk.targets"
           Visible="false" />

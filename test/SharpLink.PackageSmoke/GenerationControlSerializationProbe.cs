@@ -1,5 +1,4 @@
 using System.Buffers;
-using SharpLink.GenerationControl;
 using SharpLink.Runtime;
 using SharpLink.Sdk;
 
