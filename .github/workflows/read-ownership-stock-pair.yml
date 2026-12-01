@@ -1,0 +1,155 @@
+name: ReadOwnership stock A/B diagnostic
+
+on:
+  push:
+    branches: [codex/verify-1027-read-alloc-pair]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stock:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '8'
+      BASELINE_SHA: 59c7ad57025e4058e15e40edf1f0412cf2d6f7a7
+      CANDIDATE_SHA: 1299ef8d6a1b216d3962189b7669b18948ab446d
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/read-ownership-dotnet
+        with:
+          dotnet-version: '10.0.115'
+      - name: Build and run the stock unit suite in fixed A/B/B/A order
+        shell: bash
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/read-ownership-dotnet
+        run: |
+          root="$RUNNER_TEMP/read-ownership-worktrees"
+          out="$RUNNER_TEMP/read-ownership-stock"
+          project=test/SharpLink.UnitTests/SharpLink.UnitTests.csproj
+          bin=test/SharpLink.UnitTests/bin/Release/net10.0
+          mkdir -p "$out" "$root"
+          for name in PATH DOTNET_ROOT DOTNET_INSTALL_DIR TESTINGPLATFORM_TELEMETRY_OPTOUT TUNIT_MAX_PARALLEL_TESTS ImageOS ImageVersion RUNNER_OS RUNNER_ARCH; do
+            printf '%s=%s\n' "$name" "${!name-}"
+          done > "$out/settings.txt"
+          {
+            uname -a
+            cat /etc/os-release
+            lscpu || nproc
+            # Keep the names of any inherited runtime/test switches visible without disclosing their values.
+            compgen -e | grep -Ei '^(COMPlus|DOTNET|TUNIT|TESTINGPLATFORM)_' | sort
+          } > "$out/host.txt"
+          uname -m | grep -x x86_64
+          test "$(readlink -f "$(command -v dotnet)")" = "$(readlink -f "$DOTNET_INSTALL_DIR/dotnet")"
+          dotnet --info > "$out/dotnet-info.txt"
+          dotnet --list-runtimes > "$out/dotnet-runtimes.txt"
+          runtime="$DOTNET_INSTALL_DIR/shared/Microsoft.NETCore.App/10.0.15"
+          sha256sum "$runtime/libcoreclr.so" "$runtime/System.Private.CoreLib.dll" > "$out/runtime.sha256"
+          test -z "$(compgen -e | grep -Ei '^(COMPlus_|DOTNET_(GC|Jit|Tiered|EnableEventPipe|EventPipe|Startup[Hh]ooks|EnableDiagnostics|ReadyToRun)|CORECLR_)' || true)"
+
+          for arm in A B; do
+            sha="$BASELINE_SHA"
+            if [[ $arm == B ]]; then sha="$CANDIDATE_SHA"; fi
+            if ! git cat-file -e "$sha^{commit}"; then git fetch --no-tags origin "$sha"; fi
+            git worktree add --detach "$root/$arm" "$sha"
+            (
+              cd "$root/$arm"
+              test "$(git rev-parse HEAD)" = "$sha"
+              test "$(dotnet --version)" = 10.0.115
+              test -z "$(git status --porcelain=v1 --untracked-files=all)"
+              git rev-parse HEAD HEAD^{tree} > "$out/$arm-revision.txt"
+              dotnet restore Sharplink.slnx
+              dotnet build Sharplink.slnx --no-restore -c Release -v minimal
+              test -z "$(git status --porcelain=v1 --untracked-files=all)"
+              sha256sum "$bin"/SharpLink.{UnitTests,Runtime}.dll "$bin"/SharpLink.{UnitTests,Runtime}.pdb \
+                "$bin"/SharpLink.UnitTests.{runtimeconfig,deps}.json > "$out/$arm-binaries.sha256"
+              cp "$bin/SharpLink.UnitTests.runtimeconfig.json" "$out/$arm-runtimeconfig.json"
+            ) 2>&1 | tee "$out/$arm-build.log"
+          done
+
+          printf 'trial\tarm\texit\ttest_results\n' > "$out/results.tsv"
+          printf '%s\n' 'dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release --no-build' > "$out/command.txt"
+          status=0
+          i=0
+          for arm in A B B A; do
+            i=$((i+1))
+            evidence="$out/$i-$arm"
+            mkdir "$evidence"
+            (
+              cd "$root/$arm"
+              test ! -e "$bin/TestResults" || exit 2
+              sha256sum --check "$out/$arm-binaries.sha256" > "$evidence/binaries-before.txt" || exit 2
+              date -u --iso-8601=seconds > "$evidence/start.txt"
+              rc=0
+              dotnet test --project "$project" -c Release --no-build > "$evidence/stdout.log" 2> "$evidence/stderr.log" || rc=$?
+              date -u --iso-8601=seconds > "$evidence/end.txt"
+              results=missing
+              if [[ -d "$bin/TestResults" ]]; then
+                mv "$bin/TestResults" "$evidence/"
+                results=present
+              fi
+              printf '%s\t%s\t%s\t%s\n' "$i" "$arm" "$rc" "$results" >> "$out/results.tsv"
+              sha256sum --check "$out/$arm-binaries.sha256" > "$evidence/binaries-after.txt" || exit 2
+              test -z "$(git status --porcelain=v1 --untracked-files=all)" || exit 2
+              expected=2305
+              if [[ $arm == B ]]; then expected=2311; fi
+              python3 - "$evidence" "$expected" <<'PYTHON' || exit 3
+          import json
+          from pathlib import Path
+          import re
+          import sys
+
+          evidence, expected = Path(sys.argv[1]), int(sys.argv[2])
+          reports = list((evidence / "TestResults").glob("*.tunit-report.json"))
+          assert len(reports) == 1, f"Expected single TUnit JSON report, got {reports}"
+          report = json.loads(reports[0].read_text())
+          assert report["assemblyName"] == "SharpLink.UnitTests", report["assemblyName"]
+          assert report["runtimeVersion"] == ".NET 10.0.15", report["runtimeVersion"]
+          summary = report["summary"]
+          target = next(g for g in report["groups"]
+                        if g["className"] == "ReadOwnershipPipeReaderLifetimeTests")
+          methods = [t for t in target["tests"]
+                     if t["methodName"].endswith("SuspensionsShouldNotAllocateAfterWarmup")]
+          (evidence / "stock-receipt.json").write_text(json.dumps({
+              "runtimeVersion": report["runtimeVersion"],
+              "tunitVersion": report["tunitVersion"],
+              "testCensus": summary,
+              "readOwnershipTests": methods,
+          }, indent=2) + "\n")
+          output = re.sub(r"\x1b\[[0-9;]*m", "", (evidence / "stdout.log").read_text())
+          assert len(methods) == 2, methods
+          assert sorted(t["methodName"] for t in methods) == [
+              "RegisteredConsumerSuspensionsShouldNotAllocateAfterWarmup",
+              "SuccessfulSuspensionsShouldNotAllocateAfterWarmup",
+          ], methods
+          assert summary["total"] == expected, summary
+          assert summary["passed"] + summary["failed"] == expected, summary
+          assert not any(summary[k] for k in ("skipped", "cancelled", "timedOut")), summary
+          for stdout_key, json_key in (("total", "total"), ("succeeded", "passed"), ("skipped", "skipped")):
+              assert re.findall(rf"^ +{stdout_key}: (\d+)$", output, re.M)[-1:] == [
+                  str(summary[json_key])
+              ], (stdout_key, summary)
+          PYTHON
+              if [[ $rc != 0 || $results != present ]]; then exit 1; fi
+            ) || status=1
+          done
+          cat "$out/results.tsv"
+          exit "$status"
+
+      - name: Retain all four trials, including failed assertions
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: read-ownership-stock-${{ github.run_id }}-attempt${{ github.run_attempt }}
+          path: ${{ runner.temp }}/read-ownership-stock/
+          if-no-files-found: error
+          retention-days: 7
