@@ -1,0 +1,40 @@
+{
+  "label": "shared",
+  "commit": "9c250ad2ba71f372175af7a247d9b59c8263c36d",
+  "tree": "a3ebb07e667be0f46f6a7ff50dcfa8b639e3378d",
+  "symbols": [
+    "CANDIDATE"
+  ],
+  "sources": [
+    {
+      "repositoryPath": "src/SharpLink.Abstractions/RpcDeadline.cs",
+      "file": "/workspace/scratch/66eeece22d3d/SharpLink/artifacts/generated-move-deadline-study/empty-stream-control/shared/RpcDeadline.cs",
+      "sha256": "5648864c5aea72ca269e1f4bba38ae375a3261becbb03cc734021efa2c504001"
+    },
+    {
+      "repositoryPath": "src/SharpLink.Abstractions/SharpLinkTime.cs",
+      "file": "/workspace/scratch/66eeece22d3d/SharpLink/artifacts/generated-move-deadline-study/empty-stream-control/shared/SharpLinkTime.cs",
+      "sha256": "7a2a7c7f908f152c2b0131772570505dd59dd8bac4a1aef49b9c8158db7f69ed"
+    },
+    {
+      "repositoryPath": "src/SharpLink.Abstractions/SharpLinkTimer.cs",
+      "file": "/workspace/scratch/66eeece22d3d/SharpLink/artifacts/generated-move-deadline-study/empty-stream-control/shared/SharpLinkTimer.cs",
+      "sha256": "4689fdc8dc2dcf3d8e8029fee6e4e1317a1fc733d480a237f335fb2807028da2"
+    },
+    {
+      "repositoryPath": "src/SharpLink.Abstractions/SharpLinkTimer.GeneratedMove.cs",
+      "file": "/workspace/scratch/66eeece22d3d/SharpLink/artifacts/generated-move-deadline-study/empty-stream-control/shared/SharpLinkTimer.GeneratedMove.cs",
+      "sha256": "e38a91a05086c4844706e630dbb2f4f13fe87813d421444cda7be68c83273848"
+    },
+    {
+      "repositoryPath": "src/SharpLink.Abstractions/GeneratedMoveDeadlineScope.cs",
+      "file": "/workspace/scratch/66eeece22d3d/SharpLink/artifacts/generated-move-deadline-study/empty-stream-control/shared/GeneratedMoveDeadlineScope.cs",
+      "sha256": "8330bb9cadbf242d3e209d7ae2a277b3fc981d44c6f1b6b257bb7cea37897549"
+    }
+  ],
+  "probeSha256": "0decdfbd8f48f7ed9b5b893eef202322bbe12149f3a95c685e64c2a4e0ce9cc4",
+  "sdkRoot": "/workspace/scratch/66eeece22d3d/toolchain/dotnet/sdk/10.0.102",
+  "runtimeVersion": "10.0.2",
+  "fullRepositoryBuild": "NOT_RUN",
+  "generatedTcp": "NOT_RUN"
+}

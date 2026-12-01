@@ -1,0 +1,78 @@
+{
+  "validationKind": "restricted-source-component-harness",
+  "stockTUnitExecution": false,
+  "repositoryCommit": "9c250ad2ba71f372175af7a247d9b59c8263c36d",
+  "sources": [
+    {
+      "path": "/workspace/scratch/66eeece22d3d/SharpLink/src/SharpLink.Abstractions/RpcDeadline.cs",
+      "sha256": "5648864c5aea72ca269e1f4bba38ae375a3261becbb03cc734021efa2c504001",
+      "bytes": 7146
+    },
+    {
+      "path": "/workspace/scratch/66eeece22d3d/SharpLink/src/SharpLink.Abstractions/SharpLinkTime.cs",
+      "sha256": "7a2a7c7f908f152c2b0131772570505dd59dd8bac4a1aef49b9c8158db7f69ed",
+      "bytes": 2831
+    },
+    {
+      "path": "/workspace/scratch/66eeece22d3d/SharpLink/src/SharpLink.Abstractions/SharpLinkTimer.cs",
+      "sha256": "4689fdc8dc2dcf3d8e8029fee6e4e1317a1fc733d480a237f335fb2807028da2",
+      "bytes": 14845
+    },
+    {
+      "path": "/workspace/scratch/66eeece22d3d/SharpLink/src/SharpLink.Abstractions/SharpLinkTimer.GeneratedMove.cs",
+      "sha256": "e38a91a05086c4844706e630dbb2f4f13fe87813d421444cda7be68c83273848",
+      "bytes": 1586
+    },
+    {
+      "path": "/workspace/scratch/66eeece22d3d/SharpLink/src/SharpLink.Abstractions/GeneratedMoveDeadlineScope.cs",
+      "sha256": "d3f5c6b57a0107f03e730b1fc4ce3f35784e78ff63a1613fb2db1d39f9165da2",
+      "bytes": 10629
+    },
+    {
+      "path": "/workspace/scratch/66eeece22d3d/SharpLink/src/SharpLink.Runtime/GeneratedOutputPhysicalTail.cs",
+      "sha256": "e335dde5ef56f80f834ef856841cc53e71ce2e2d54075fc4ef851467a6648bfe",
+      "bytes": 2764
+    },
+    {
+      "path": "/workspace/scratch/66eeece22d3d/SharpLink/test/SharpLink.UnitTests/Runtime/ManualTimeProvider.cs",
+      "sha256": "a5f692806954d156e4ae04539fb58212a9556aefb2825a7119a52f5d9277cb79",
+      "bytes": 7842
+    },
+    {
+      "path": "/workspace/scratch/66eeece22d3d/SharpLink/test/SharpLink.UnitTests/Runtime/GeneratedMoveSharedDeadlineTests.cs",
+      "sha256": "f969b433d33ffd4ee4d3659c24959e0c450442231dbf472d055159363240d5ad",
+      "bytes": 15139
+    },
+    {
+      "path": "/workspace/scratch/66eeece22d3d/SharpLink/test/SharpLink.UnitTests/Runtime/GeneratedMoveReusableWaiterTests.cs",
+      "sha256": "3baa4be011903444fb8ea0eb358b4e4947e77f1aafedd489b138f987e3fe16ac",
+      "bytes": 15395
+    },
+    {
+      "path": "/workspace/scratch/66eeece22d3d/SharpLink/test/SharpLink.UnitTests/Runtime/GeneratedMoveDeadlineRaceTests.cs",
+      "sha256": "9a13a0a5f7bb02e9180d82a0a30dd16531696f3d1588af53b4291f33bdf326dd",
+      "bytes": 3484
+    },
+    {
+      "path": "/workspace/scratch/66eeece22d3d/SharpLink/test/SharpLink.UnitTests/Runtime/GeneratedOutputPhysicalTailTests.cs",
+      "sha256": "30082b8d35a0a7d7e16166e2ba36bfa57a5affc5073a65604b9584cdd7adacb4",
+      "bytes": 4838
+    },
+    {
+      "path": "/workspace/scratch/66eeece22d3d/component-validation/HarnessSupport.cs",
+      "sha256": "80db995096101d9209e9b3096183d0039d57009ff2a15612590cd37e284e70ef",
+      "bytes": 903
+    },
+    {
+      "path": "/workspace/scratch/66eeece22d3d/component-validation/ComponentRunner.cs",
+      "sha256": "b8b78441b40bd2b4828aee1dfa62fdbbd74f7178f51bab1278163af484de5df7",
+      "bytes": 5138
+    }
+  ],
+  "driverSha256": "ef8776a2b4594aeddadb44d7efe5056af7d5f22c270e28419bfd3bb769e9304f",
+  "compiler": {
+    "path": "/workspace/scratch/66eeece22d3d/toolchain/dotnet/sdk/10.0.102/Roslyn/bincore/csc.dll",
+    "sha256": "1179d1c88246e59dddd705e79d43875888deac2a23d729ad9f60b8ea6d40a987"
+  },
+  "referencePack": "Microsoft.NETCore.App.Ref/10.0.2"
+}

@@ -1,0 +1,7 @@
+{
+  "representation": "JSON UTF-8 text envelope; raw bytes preserved, not whitespace-normalized",
+  "sourceFile": "compile.log",
+  "sourceSha256": "3d6ae67ef202dfc7530f5c06c0c9cbead3865e3d3793b9dd8df0d8dd812bf22a",
+  "sourceBytes": 129,
+  "text": "Microsoft (R) Visual C# Compiler version 5.0.0-2.25612.105 (44525024)\nCopyright (C) Microsoft Corporation. All rights reserved.\n\n"
+}

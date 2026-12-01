@@ -1,0 +1,15 @@
+{
+  "name": "stock-release-build",
+  "command": [
+    "/workspace/scratch/66eeece22d3d/toolchain/run-dotnet",
+    "build",
+    "Sharplink.slnx",
+    "-c",
+    "Release",
+    "-m:1",
+    "/nodeReuse:false"
+  ],
+  "cwd": "/workspace/scratch/66eeece22d3d/SharpLink",
+  "startedUtc": "2026-12-01T04:17:18.495217+00:00",
+  "timeoutSeconds": 60
+}
