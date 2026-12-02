@@ -321,9 +321,11 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
     [Test]
     [NotInParallel]
-    public async Task CollectibleContextShouldUnloadAfterFrameworkReferencesAreReleased()
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task CollectibleContextShouldUnloadAfterFrameworkReferencesAreReleased(bool suspendServerInterceptor)
     {
-        var tracked = await LoadInvokeUnregisterAndUnloadAsync();
+        var tracked = await LoadInvokeUnregisterAndUnloadAsync(suspendServerInterceptor);
         for (var attempt = 0; attempt < 20 && tracked.AnyAlive; attempt++)
         {
             GC.Collect();
