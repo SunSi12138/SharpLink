@@ -29,7 +29,7 @@ Generated ABI 与网络协议是独立版本轴：3.0 使用 **Protocol v2 / min
 `SharpLinkCallContext.Current` 和注入参数指向同一快照；嵌套 RPC 仍以父调用剩余预算为上限。
 不要根据测试环境中是否偶然有 interceptor 来决定能否使用 `Current`。
 
-没有声明上下文的静态 Unary 方法，在 singleton 已完成构造、无服务端 interceptor、无认证身份、
+没有声明上下文的静态 Unary 方法，在 singleton 已完成构造、无服务端 interceptor、使用默认异常映射器、无认证身份、
 无 metadata 且当前没有外层 ambient 时，跳过快照和 AsyncLocal 安装。其入站 deadline 和取消检查仍然有效。
 OneWay、流式、动态模块、其他服务生命周期、首次工厂激活和缺少该生成标记的手写 stub 保留完整上下文。
 生成执行器在解码后检查接收时冻结的 deadline；开发期 `prepared-contract-v2` 必须和运行时一起重编为 v3。

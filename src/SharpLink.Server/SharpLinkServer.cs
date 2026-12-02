@@ -198,7 +198,8 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
         var interceptors = Volatile.Read(ref _serverInterceptorGeneration);
         if (interceptors.Count == 0)
         {
-            if (canOmit && metadata is null && connection.AuthenticationContext is null &&
+            if (canOmit && _exceptionMapper is DefaultRpcExceptionMapper && metadata is null &&
+                connection.AuthenticationContext is null &&
                 SharpLinkCallContext.Current is null)
                 return null;
             return connection.GetCallContextSnapshot(deadline, metadata);
