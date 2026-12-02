@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 
 namespace SharpLink.Client;
@@ -14,10 +15,11 @@ internal sealed partial class SharpLinkClient
         CancellationToken cancellationToken)
     {
         var detailMode = control.TelemetryDetailMode;
+        var callerActivity = Activity.Current;
         var scope = SharpLinkTelemetry.StartClientCall(method);
-        TagLifetimeSource(scope, control.LifetimeSource, detailMode);
         try
         {
+            TagLifetimeSource(scope, control.LifetimeSource, detailMode);
             ValueTask<TResponse> invocation;
             if (interceptors.Count != 0)
             {
@@ -40,6 +42,10 @@ internal sealed partial class SharpLinkClient
             scope.Complete(exception);
             throw;
         }
+        finally
+        {
+            scope.RestoreCallerActivity(callerActivity);
+        }
     }
 
     private ValueTask InvokeOneWayWithTelemetryAsync<TRequest, TStreams>(
@@ -53,10 +59,11 @@ internal sealed partial class SharpLinkClient
         where TStreams : struct, IRpcClientStreamWriter
     {
         var detailMode = control.TelemetryDetailMode;
+        var callerActivity = Activity.Current;
         var scope = SharpLinkTelemetry.StartClientCall(method);
-        TagLifetimeSource(scope, control.LifetimeSource, detailMode);
         try
         {
+            TagLifetimeSource(scope, control.LifetimeSource, detailMode);
             ValueTask invocation;
             if (interceptors.Count != 0)
             {
@@ -76,6 +83,10 @@ internal sealed partial class SharpLinkClient
             scope.Complete(exception);
             throw;
         }
+        finally
+        {
+            scope.RestoreCallerActivity(callerActivity);
+        }
     }
 
     private ValueTask<TResponse> InvokeClientStreamingWithTelemetryAsync<TRequest, TResponse, TStreams>(
@@ -90,10 +101,11 @@ internal sealed partial class SharpLinkClient
         where TStreams : struct, IRpcClientStreamWriter
     {
         var detailMode = control.TelemetryDetailMode;
+        var callerActivity = Activity.Current;
         var scope = SharpLinkTelemetry.StartClientCall(method);
-        TagLifetimeSource(scope, control.LifetimeSource, detailMode);
         try
         {
+            TagLifetimeSource(scope, control.LifetimeSource, detailMode);
             ValueTask<TResponse> invocation;
             if (interceptors.Count != 0)
             {
@@ -111,6 +123,10 @@ internal sealed partial class SharpLinkClient
         {
             scope.Complete(exception);
             throw;
+        }
+        finally
+        {
+            scope.RestoreCallerActivity(callerActivity);
         }
     }
 

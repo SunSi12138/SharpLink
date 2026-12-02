@@ -530,6 +530,14 @@ public static class SharpLinkTelemetry
 
         internal readonly bool IsEnabled => _side is not null;
 
+        // The observer's async continuation already captured the RPC activity. Eager invocation
+        // returns a pending result to the original caller; detaching here does not stop the RPC.
+        internal readonly void RestoreCallerActivity(Activity? caller)
+        {
+            if (_activity is not null && !ReferenceEquals(Activity.Current, caller))
+                Activity.Current = caller;
+        }
+
         internal readonly void SetTag(string key, object? value)
         {
             if (_activity?.IsAllDataRequested == true)
