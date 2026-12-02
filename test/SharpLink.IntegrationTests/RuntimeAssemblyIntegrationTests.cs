@@ -8,7 +8,7 @@ namespace SharpLink.IntegrationTests;
 public sealed partial class RuntimeAssemblyIntegrationTests
 {
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static async Task<TrackedWeakReferences> LoadInvokeUnregisterAndUnloadAsync()
+    private static async Task<TrackedWeakReferences> LoadInvokeUnregisterAndUnloadAsync(bool suspendServerInterceptor)
     {
         await using var harness = await DynamicHarness.CreateAsync();
         using var plugin = PluginBundle.Load("dynamic-unload");
@@ -21,10 +21,26 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         payloadType.GetProperty("Label")!.SetValue(payload, "alc-sharppack");
         payloadType.GetProperty("Parent")!.SetValue(payload, payload);
         ((System.Collections.IList)payloadType.GetProperty("Values")!.GetValue(payload)!).Add(7);
-        Ensure(await InvokeValueTaskAsync<int>(
-                proxy, plugin.ContractType, "UsePayloadAsync", payload, CancellationToken.None) == 25,
-            "ALC SharpPack payload call");
+        var hold = suspendServerInterceptor ? new DynamicUnaryResultHold() : null;
+        if (hold is not null)
+            harness.Server.ReplaceInterceptors([hold]);
+        var invocation = InvokeValueTaskAsync<int>(
+            proxy, plugin.ContractType, "UsePayloadAsync", payload, CancellationToken.None);
+        if (hold is not null)
+        {
+            try
+            {
+                await hold.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Ensure(!invocation.IsCompleted, "the old interceptor still owns the pending plugin invocation");
+                harness.Server.ReplaceInterceptors([]);
+            }
+            finally { hold.Release.TrySetResult(); }
+        }
+        Ensure(await invocation == 25, "ALC SharpPack payload call");
         var tracked = CapturePluginRuntimeObjects(harness.Client, plugin.ContractAssembly);
+        if (hold is not null)
+            tracked.Add("RetiredServerInterceptor", hold);
+        hold = null;
         tracked.Add("PreparedGeneratedService", proxy);
         tracked.Add("ContractAssembly", plugin.ContractAssembly);
         tracked.Add("ServiceAssembly", plugin.ServiceAssembly);
