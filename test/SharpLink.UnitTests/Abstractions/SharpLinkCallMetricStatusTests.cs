@@ -77,18 +77,21 @@ public sealed class SharpLinkCallMetricStatusTests
         var observations = new List<Observation>();
         using var meter = CreateCallMetricListener(observations);
         var unobserved = SharpLinkTelemetry.StartClientCall(method);
+        var clientSource = SharpLinkTelemetry.ClientActivitySource;
         var samples = 0;
         var activities = 0;
+        ActivitySamplingResult Sample()
+        {
+            samples++;
+            if (enableMeterInSampler)
+                meter.Start();
+            return ActivitySamplingResult.None;
+        }
         using var listener = new ActivityListener
         {
-            ShouldListenTo = static source => ReferenceEquals(source, SharpLinkTelemetry.ClientActivitySource),
-            Sample = (ref ActivityCreationOptions<ActivityContext> _) =>
-            {
-                samples++;
-                if (enableMeterInSampler)
-                    meter.Start();
-                return ActivitySamplingResult.None;
-            },
+            ShouldListenTo = source => ReferenceEquals(source, clientSource),
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => Sample(),
+            SampleUsingParentId = (ref ActivityCreationOptions<string> _) => Sample(),
             ActivityStarted = _ => activities++
         };
         ActivitySource.AddActivityListener(listener);
@@ -99,7 +102,8 @@ public sealed class SharpLinkCallMetricStatusTests
         call.Complete();
         call.Complete();
 
-        Ensure(samples == 1 && activities == 0, "the actual sampler dropped the activity");
+        Ensure(samples == 1 && activities == 0,
+            $"expected one sampling decision and no activity, observed {samples} decisions and {activities} starts");
         if (enableMeterInSampler)
         {
             Ensure(observations.Count == 5, "the sampler enabled metrics before start was recorded");
