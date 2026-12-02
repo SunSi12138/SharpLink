@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using SharpLink.Abstractions;
 using SharpLink.Client;
 using SharpLink.Runtime;
@@ -178,6 +179,85 @@ public class SharpLinkClientLifetimeTelemetryTests
 
         Ensure(activity.GetTagItem(LifetimeSourceTag) is null,
             "a propagation-only call scope must not collect the lifetime source tag");
+    }
+
+    [Test]
+    [NotInParallel]
+    public async Task PendingObservedUnaryCompletesOnceForSuccessErrorAndCancellation()
+    {
+        var method = Method(908);
+        var stopped = new List<(ActivityStatusCode Status, string? Description)>();
+        using var activities = new ActivityListener
+        {
+            ShouldListenTo = static source => source.Name == "SharpLink.Client",
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            SampleUsingParentId = static (ref ActivityCreationOptions<string> _) => ActivitySamplingResult.AllData,
+            ActivityStopped = activity =>
+            {
+                if (activity.DisplayName == "sharplink.rpc" && Equals(activity.GetTagItem("rpc.sharplink.method_id"), method.MethodId))
+                    stopped.Add((activity.Status, activity.StatusDescription));
+            }
+        };
+        ActivitySource.AddActivityListener(activities);
+        var measurements = new List<string>();
+        using var meter = new MeterListener
+        {
+            InstrumentPublished = static (instrument, observer) =>
+            {
+                if (instrument.Meter.Name == "SharpLink" && instrument.Name is "sharplink.calls.completed" or "sharplink.calls.failed")
+                    observer.EnableMeasurementEvents(instrument);
+            }
+        };
+        meter.SetMeasurementEventCallback<long>((instrument, _, tags, _) =>
+        {
+            foreach (var tag in tags)
+                if (tag.Key == "rpc.sharplink.method_id" && Equals(tag.Value, method.MethodId))
+                    measurements.Add(instrument.Name);
+        });
+
+        var transport = new TestClientTransportFactory(ProtocolV2Capabilities.CancellationReason);
+        await using var client = ClientBuilderTestHelper.Build(transport, builder => builder.UseRequestTimeout());
+        await client.ConnectAsync();
+        var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
+        await VerifyAsync(null);
+        await VerifyAsync(SharpLinkErrorCode.Unavailable);
+        await VerifyAsync(SharpLinkErrorCode.Cancelled);
+
+        async Task VerifyAsync(SharpLinkErrorCode? outcome)
+        {
+            var previous = stopped.Count;
+            using var cancellation = new CancellationTokenSource();
+            var request = default(RpcEmptyRequest);
+            var pending = client.InvokeUnary(method, in request, RpcEmptyRequestCodec.Instance,
+                client.RuntimeContext.Codecs.GetCodec<int>(), metadata: null, cancellation.Token, prepared);
+            var sent = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request).WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(!pending.IsCompleted && stopped.Count == previous, "the response and its observer must really be pending");
+            if (previous == 0)
+                meter.Start(); // Attach after the first logical call starts.
+            var completion = pending.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            if (outcome == SharpLinkErrorCode.Cancelled)
+            {
+                cancellation.Cancel();
+                await SharpLinkClientRetrySharedSupport.EnsureThrows<OperationCanceledException>(completion);
+            }
+            else if (outcome is { } code)
+            {
+                await SharpLinkClientRetrySharedSupport.InjectErrorAsync(transport, sent, code);
+                var error = await SharpLinkClientRetrySharedSupport.EnsureThrows<SharpLinkException>(completion);
+                Ensure(error.Code == code, "the observer must propagate the remote service code");
+            }
+            else
+            {
+                await transport.Connection.InjectInt32ResponseAsync(unchecked((long)sent.RequestId), 73);
+                Ensure(await completion == 73, "the observer must propagate the original typed value");
+            }
+            Ensure(stopped.Count == previous + 1 &&
+                   stopped[previous] == (outcome is null ? ActivityStatusCode.Ok : ActivityStatusCode.Error, outcome?.ToString()),
+                "the logical activity must stop once with the corresponding status before the result is delivered");
+            Ensure(measurements.Count == previous + 1 &&
+                   measurements[previous] == (outcome is null ? "sharplink.calls.completed" : "sharplink.calls.failed"),
+                "the current meter listener must receive exactly one matching terminal measurement");
+        }
     }
 
     private static async Task<string?> CaptureLifetimeSourceAsync(
