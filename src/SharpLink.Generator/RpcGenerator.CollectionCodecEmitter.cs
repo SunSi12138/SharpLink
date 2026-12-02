@@ -198,7 +198,10 @@ public partial class RpcGenerator
             sb.AppendLine("        }");
         }
 
-        sb.AppendLine($"        var items = new {GetArrayCreationType(model.ElementType!, "count")};");
+        if (model.Kind is GeneratedCodecKind.Array or GeneratedCodecKind.Memory or GeneratedCodecKind.ReadOnlyMemory)
+            sb.AppendLine($"        var items = count == 0 ? global::System.Array.Empty<{model.ElementType}>() : new {GetArrayCreationType(model.ElementType!, "count")};");
+        else
+            sb.AppendLine($"        var items = new {GetArrayCreationType(model.ElementType!, "count")};");
         sb.AppendLine("        for (var index = 0; index < count; index++)");
         sb.AppendLine("            items[index] = __elementCodec.Deserialize(RpcGeneratedCodecWire.ReadLengthDelimited(ref reader))!;");
         sb.AppendLine("        RpcGeneratedCodecWire.EnsureFullyConsumed(reader);");

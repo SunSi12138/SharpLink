@@ -12,6 +12,12 @@ Generated ABI 与网络协议是独立版本轴：3.0 使用 **Protocol v2 / min
 
 发布要求验证当前 3.0 包的 Client/Server 互操作及拒绝路径的正确性。历史命名的 `eng/verify-protocol-v2-cross-version.sh` 实际从同一批当前包构建 Client/Server，覆盖双进程 Unary、Client/Server/Duplex Streaming 和 OneWay；它不是 2.0.3 ↔ 3.0 矩阵，不提供跨 major 成功互操作证据。该说明定义验证范围，不宣称任一候选已经通过。
 
+### 生成式 Codec：空集合身份
+
+托管元素的空数组、`Memory<T>` 和 `ReadOnlyMemory<T>` 解码结果可能复用同一空数组。因此，重复解码不保证得到不同的数组引用，空 Memory 之间的 `Equals` 也可能从不等变为相等。不要把空结果作为并发锁、请求身份或唯一字典键；区分调用时应使用显式标识。
+
+空值和保留的 null/default 标记仍可区分；编解码字节、非空结果独占存储和输入校验不变。见[生成式空集合解码](generated-empty-collections.md)。
+
 ## 历史参考：1.1.1 → 2.0
 
 以下 2.0/API 4 说明保留历史迁移背景，不是 3.0 的当前 Generated ABI 或跨 major 兼容承诺；直接升级到 3.0 时以本页开头和 [3.0 Codec 迁移](unsafe-blit-3.0-migration.md) 为准。
