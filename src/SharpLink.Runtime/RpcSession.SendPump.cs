@@ -324,6 +324,9 @@ internal sealed partial class RpcSession
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(flushCleanupFailure).Throw();
         }
 
+        // Only the pump consumes this operation, once, before starting another drain.
+        // Reuse the async frame when a LowLatency progress flush genuinely suspends.
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
         private async ValueTask<bool> DrainProgressQueueAsync(List<OwnedFrame> pending)
         {
             // The drain runs until the progress queue is empty so the service
@@ -370,6 +373,9 @@ internal sealed partial class RpcSession
             SharpLinkTelemetry.RecordSentBytes(offset);
         }
 
+        // Every caller directly awaits once; ownership stays with pending until the
+        // transport await finishes or the pump's terminal drain releases the batch.
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
         private async ValueTask FlushAndReleaseAsync(List<OwnedFrame> pending)
         {
             if (pending.Count == 0)
