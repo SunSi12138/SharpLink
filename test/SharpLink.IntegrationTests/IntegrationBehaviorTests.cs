@@ -749,8 +749,7 @@ public class TestService : ITestService
         int value,
         CancellationToken cancellationToken, SharpLinkCallContextSnapshot? callContext = null)
     {
-        var context = callContext;
-        var tenant = context?.Metadata is { Count: > 0 } metadata
+        var tenant = callContext?.Metadata is { Count: > 0 } metadata
             ? metadata[0].Value
             : "missing";
         const string deadline = "no-deadline";

@@ -1141,11 +1141,10 @@ public sealed class InterceptorTestService : IInterceptorTestService
 
     public ValueTask<string> DescribeAsync(int value, SharpLinkCallContextSnapshot? callContext = null)
     {
-        var context = callContext;
-        var source = context?.Metadata is { Count: > 0 } metadata
+        var source = callContext?.Metadata is { Count: > 0 } metadata
             ? metadata[0].Value
             : "missing";
-        return ValueTask.FromResult($"{value}|{source}|{context?.SessionId}");
+        return ValueTask.FromResult($"{value}|{source}|{callContext?.SessionId}");
     }
 
     public ValueTask<int> DescribeNumberAsync(int value) => ValueTask.FromResult(value + 1);
