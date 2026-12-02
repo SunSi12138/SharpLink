@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Runtime.Loader;
+using System.Threading.Tasks.Sources;
 using System.Collections.Frozen;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -8,7 +9,7 @@ namespace SharpLink.IntegrationTests;
 public sealed partial class RuntimeAssemblyIntegrationTests
 {
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static async Task<TrackedWeakReferences> LoadInvokeUnregisterAndUnloadAsync()
+    private static async Task<TrackedWeakReferences> LoadInvokeUnregisterAndUnloadAsync(bool suspendServerInterceptor)
     {
         await using var harness = await DynamicHarness.CreateAsync();
         using var plugin = PluginBundle.Load("dynamic-unload");
@@ -21,10 +22,29 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         payloadType.GetProperty("Label")!.SetValue(payload, "alc-sharppack");
         payloadType.GetProperty("Parent")!.SetValue(payload, payload);
         ((System.Collections.IList)payloadType.GetProperty("Values")!.GetValue(payload)!).Add(7);
-        Ensure(await InvokeValueTaskAsync<int>(
-                proxy, plugin.ContractType, "UsePayloadAsync", payload, CancellationToken.None) == 25,
-            "ALC SharpPack payload call");
+        var hold = suspendServerInterceptor ? new RegisteredServerInterceptorHold() : null;
+        if (hold is not null)
+            harness.Server.ReplaceInterceptors([hold]);
+        var invocation = InvokeValueTaskAsync<int>(
+            proxy, plugin.ContractType, "UsePayloadAsync", payload, CancellationToken.None);
+        if (hold is not null)
+        {
+            try
+            {
+                await hold.Registered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Ensure(!invocation.IsCompleted, "the old interceptor still owns the pending plugin invocation");
+                harness.Server.ReplaceInterceptors([]);
+            }
+            finally { hold.Release.TrySetResult(); }
+        }
+        Ensure(await invocation == 25, "ALC SharpPack payload call");
         var tracked = CapturePluginRuntimeObjects(harness.Client, plugin.ContractAssembly);
+        if (hold is not null)
+        {
+            Ensure(hold.Consumptions == 1, "the composed server invocation must consume the middleware exactly once");
+            tracked.Add("RetiredServerInterceptor", hold);
+        }
+        hold = null;
         tracked.Add("PreparedGeneratedService", proxy);
         tracked.Add("ContractAssembly", plugin.ContractAssembly);
         tracked.Add("ServiceAssembly", plugin.ServiceAssembly);
@@ -44,6 +64,46 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             TimeSpan.FromSeconds(2))).ReferencesReleased, "ALC client contract release");
         tracked.Add("AssemblyLoadContext", plugin.Unload());
         return tracked;
+    }
+
+    // Return this source directly: its only awaiter is the composed server invocation.
+    private sealed class RegisteredServerInterceptorHold : ISharpLinkServerInterceptor, IValueTaskSource
+    {
+        private ManualResetValueTaskSourceCore<bool> _result = new() { RunContinuationsAsynchronously = true };
+        internal readonly TaskCompletionSource Registered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int Consumptions { get; private set; }
+
+        public ValueTask InvokeAsync(SharpLinkServerInvocationContext context, SharpLinkServerInvocationDelegate next)
+        {
+            _ = ResumeAsync(context, next);
+            return new ValueTask(this, _result.Version);
+        }
+
+        private async Task ResumeAsync(SharpLinkServerInvocationContext context, SharpLinkServerInvocationDelegate next)
+        {
+            try
+            {
+                await Release.Task.WaitAsync(context.CancellationToken).ConfigureAwait(false);
+                await next(context).ConfigureAwait(false);
+                _result.SetResult(true);
+            }
+            catch (Exception exception) { _result.SetException(exception); }
+        }
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+        {
+            _result.OnCompleted(continuation, state, token, flags);
+            Registered.TrySetResult();
+        }
+
+        public ValueTaskSourceStatus GetStatus(short token) => _result.GetStatus(token);
+
+        public void GetResult(short token)
+        {
+            Consumptions++;
+            _result.GetResult(token);
+        }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
