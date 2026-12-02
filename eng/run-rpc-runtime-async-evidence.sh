@@ -13,8 +13,16 @@ source_commit="$(git rev-parse --verify --end-of-options "$1^{commit}")"
 source_tree="$(git rev-parse "$source_commit^{tree}")"
 tool_commit="$(git rev-parse HEAD)"
 output="$(realpath -m -- "$2")"
-[[ "$output" != "$root" && "$output" != "$root/"* && ! -e "$output" ]] ||
-  { echo "Use a new output directory outside the checkout: $output" >&2; exit 2; }
+reject_output() { echo "Use a new output directory outside the checkout: $output" >&2; exit 2; }
+[[ ! -e "$output" ]] || reject_output
+# Compare directory identity rather than spelling (e.g. NTFS case aliases).
+ancestor="$output"
+while :; do
+  [[ ! "$ancestor" -ef "$root" ]] || reject_output
+  parent="$(dirname -- "$ancestor")"
+  [[ "$parent" != "$ancestor" ]] || break
+  ancestor="$parent"
+done
 mode="${3:-}"
 mkdir "$output"
 scratch="$(mktemp -d -- "$output/.build.XXXXXX")"
