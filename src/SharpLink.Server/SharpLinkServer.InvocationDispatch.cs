@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
@@ -534,6 +536,9 @@ internal sealed partial class SharpLinkServer
                 token, callState, requestCancellationMap, connection,
                 callContext, metadata, method, cancellationToken, requestPermit);
 
+    // The outer request or admission continuation consumes this source exactly once.
+    // Only the two server-owned permit carrier types close the state machine.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask AwaitDispatchRpcCoreAsync<TOwner>(
         ValueTask invokeTask,
         RpcSession session,
