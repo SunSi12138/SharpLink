@@ -413,9 +413,7 @@ public static class SharpLinkTelemetry
             }
         }
 
-        RecordCallMetric(StartedCalls, 1, side, method, status: null);
-        RecordCallDelta(ActiveCalls, 1, side, method);
-        return new CallScope(side, method, activity, RequestDuration.Enabled ? Stopwatch.GetTimestamp() : 0);
+        return CallScope.Start(side, method, activity);
     }
 
     private static void Record(Counter<long> instrument, long value, string side)
@@ -454,7 +452,7 @@ public static class SharpLinkTelemetry
         Counter<long> instrument,
         long value,
         string side,
-        RpcMethodDescriptor method,
+        ref CallMetricIds ids,
         SharpLinkErrorCode? status)
     {
         if (!instrument.Enabled)
@@ -462,8 +460,8 @@ public static class SharpLinkTelemetry
         var tags = new TagList
         {
             { "rpc.side", side },
-            { "rpc.sharplink.contract_id", method.ContractId },
-            { "rpc.sharplink.method_id", method.MethodId }
+            { "rpc.sharplink.contract_id", ids.ContractTag },
+            { "rpc.sharplink.method_id", ids.MethodTag }
         };
         if (status is { } code)
             tags.Add("rpc.sharplink.status", GetMetricStatusName(code));
@@ -474,7 +472,7 @@ public static class SharpLinkTelemetry
         UpDownCounter<long> instrument,
         long value,
         string side,
-        RpcMethodDescriptor method)
+        ref CallMetricIds ids)
     {
         if (!instrument.Enabled)
             return;
@@ -482,16 +480,29 @@ public static class SharpLinkTelemetry
             instrument,
             value,
             new KeyValuePair<string, object?>("rpc.side", side),
-            new KeyValuePair<string, object?>("rpc.sharplink.contract_id", method.ContractId),
-            new KeyValuePair<string, object?>("rpc.sharplink.method_id", method.MethodId));
+            new KeyValuePair<string, object?>("rpc.sharplink.contract_id", ids.ContractTag),
+            new KeyValuePair<string, object?>("rpc.sharplink.method_id", ids.MethodTag));
+    }
+
+    // Instruments can be enabled from a sampler or measurement callback, or while a call
+    // is pending. Box on the first enabled measurement, not when the scope is opened.
+    private struct CallMetricIds(RpcMethodDescriptor method)
+    {
+        private readonly long _contractId = method.ContractId;
+        private readonly long _methodId = method.MethodId;
+        private object? _contractTag;
+        private object? _methodTag;
+
+        internal object ContractTag => _contractTag ??= _contractId;
+        internal object MethodTag => _methodTag ??= _methodId;
     }
 
     internal struct CallScope
     {
         private readonly string? _side;
-        private readonly RpcMethodDescriptor _method;
+        private CallMetricIds _ids;
         private readonly Activity? _activity;
-        private readonly long _started;
+        private long _started;
         private bool _completed;
 
         internal CallScope(
@@ -501,10 +512,20 @@ public static class SharpLinkTelemetry
             long started)
         {
             _side = side;
-            _method = method;
+            _ids = new CallMetricIds(method);
             _activity = activity;
             _started = started;
             _completed = false;
+        }
+
+        internal static CallScope Start(string side, RpcMethodDescriptor method, Activity? activity)
+        {
+            var scope = new CallScope(side, method, activity, started: 0);
+            RecordCallMetric(StartedCalls, 1, side, ref scope._ids, status: null);
+            RecordCallDelta(ActiveCalls, 1, side, ref scope._ids);
+            if (RequestDuration.Enabled)
+                scope._started = Stopwatch.GetTimestamp();
+            return scope;
         }
 
         internal readonly bool IsEnabled => _side is not null;
@@ -526,7 +547,7 @@ public static class SharpLinkTelemetry
 
         // Keep the no-observer and already-completed guards small enough to inline.
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private readonly void CompleteEnabled(string side, Exception? exception)
+        private void CompleteEnabled(string side, Exception? exception)
         {
             var status = exception switch
             {
@@ -537,12 +558,12 @@ public static class SharpLinkTelemetry
             };
             if (exception is null)
             {
-                RecordCallMetric(CompletedCalls, 1, side, _method, status: null);
+                RecordCallMetric(CompletedCalls, 1, side, ref _ids, status: null);
                 _activity?.SetStatus(ActivityStatusCode.Ok);
             }
             else
             {
-                RecordCallMetric(FailedCalls, 1, side, _method, status);
+                RecordCallMetric(FailedCalls, 1, side, ref _ids, status);
                 _activity?.SetStatus(ActivityStatusCode.Error, status?.ToString());
                 _activity?.SetTag("error.type", exception.GetType().FullName);
                 if (status == SharpLinkErrorCode.ResourceExhausted)
@@ -552,14 +573,14 @@ public static class SharpLinkTelemetry
                     _activity?.SetTag("rpc.sharplink.resource_exhaustion_reason", reason);
                 }
             }
-            RecordCallDelta(ActiveCalls, -1, side, _method);
+            RecordCallDelta(ActiveCalls, -1, side, ref _ids);
             if (_started != 0 && RequestDuration.Enabled)
             {
                 var tags = new TagList
                 {
                     { "rpc.side", side },
-                    { "rpc.sharplink.contract_id", _method.ContractId },
-                    { "rpc.sharplink.method_id", _method.MethodId },
+                    { "rpc.sharplink.contract_id", _ids.ContractTag },
+                    { "rpc.sharplink.method_id", _ids.MethodTag },
                     { "rpc.sharplink.status", status is { } code ? GetMetricStatusName(code) : "Ok" }
                 };
                 SharpLinkTelemetryObserverIsolation.Record(
