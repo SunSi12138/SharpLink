@@ -395,21 +395,31 @@ public partial class RpcSessionLifecycleTests
 
         await session.StreamManager.DispatchChunkAsync(1, 1, new ReadOnlySequence<byte>(new byte[1]));
         await session.StreamManager.DispatchChunkAsync(2, 1, new ReadOnlySequence<byte>(new byte[1]));
-        await session.FlushSendQueueAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        // Ping follows the updates in the same progress FIFO; an empty normal-queue flush does not.
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        await session.SendPingWithBackpressureAsync(timeout.Token);
 
-        var read = await output.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
-        var frames = read.Buffer;
         var updates = new List<(ulong RequestId, ProtocolV2WindowUpdate Update)>();
-        while (ProtocolV2FrameParser.TryReadFrame(
-                   ref frames,
-                   session.RuntimeContext.Protocol,
-                   out var header,
-                   out var payload))
+        var sawPing = false;
+        while (!sawPing)
         {
-            Ensure(header.Type == ProtocolV2FrameType.WindowUpdate, "flow-control flush must only emit window updates");
-            updates.Add((header.RequestId, ProtocolV2PayloadCodec.ReadWindowUpdate(payload)));
+            var read = await output.Reader.ReadAsync(timeout.Token);
+            var frames = read.Buffer;
+            while (ProtocolV2FrameParser.TryReadFrame(
+                       ref frames, session.RuntimeContext.Protocol, out var header, out var payload))
+            {
+                if (header.Type == ProtocolV2FrameType.Ping)
+                {
+                    Ensure(frames.IsEmpty, "the progress fence must be the last frame");
+                    sawPing = true;
+                    break;
+                }
+                Ensure(header.Type == ProtocolV2FrameType.WindowUpdate, "flow-control flush must only emit window updates");
+                updates.Add((header.RequestId, ProtocolV2PayloadCodec.ReadWindowUpdate(payload)));
+            }
+            output.Reader.AdvanceTo(frames.Start, read.Buffer.End);
+            Ensure(sawPing || !read.IsCompleted, "the output ended before the progress fence");
         }
-        output.Reader.AdvanceTo(read.Buffer.End);
 
         Ensure(updates.Count == 2, "both contributing streams must receive one window update");
         Ensure(updates.Contains((1, new ProtocolV2WindowUpdate(1, 1))), "the first stream credit must be returned");
