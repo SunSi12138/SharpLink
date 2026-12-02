@@ -24,11 +24,13 @@ class ReleaseVersionsTests(unittest.TestCase):
     def test_reserved_unpublished_protocol_and_abi_drafts(self):
         self.verify(4, 6, "increment", reservedDraftVersions=[5])
         self.verify(None, 2, "initial", reservedDraftVersions=[1])
+        self.verify(None, 4, "initial", reservedDraftVersions=[1, 2, 3])
 
     def test_missing_draft_or_attempt_to_reuse_it_fails(self):
         for before, after, policy, drafts in ((4, 6, "increment", []),
                                               (4, 5, "increment", [5]),
                                               (None, 2, "initial", []),
+                                              (None, 4, "initial", [1, 2]),
                                               (None, 1, "initial", [1])):
             with self.subTest(before=before, after=after, policy=policy):
                 with self.assertRaisesRegex(ValueError, "Invalid release calibration"):

@@ -44,7 +44,8 @@ public sealed class CallContextDemandTests
                 throw new InvalidOperationException("the expected mapped failure was missing");
             }
             catch (SharpLinkException failure) when (failure.Code == SharpLinkErrorCode.FailedPrecondition &&
-                                                     failure.Message == "mapped-in-scope") { }
+                                                     failure.Message == "mapped-in-scope")
+            { }
         }
 
         var calls = implementation.ChildCalls;

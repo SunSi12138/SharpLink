@@ -76,20 +76,20 @@
       "path": "src/SharpLink.Abstractions/SharpLinkGeneratedAssemblyManifest.cs",
       "pattern": "AbiIdentity = \"sharplink\\-3\\.0\\-api5\\-prepared\\-contract\\-v(\\d+)\"",
       "published": null,
-      "current": 2,
+      "current": 4,
       "policy": "initial",
-      "reservedDraftVersions": [1],
-      "reason": "First release of the 3.0 prepared-contract ABI family. Reserve its incompatible unpublished suffix v1; release suffix v2 requires rebuilding the generated assemblies."
+      "reservedDraftVersions": [1, 2, 3],
+      "reason": "Reserve the three incompatible 3.0 drafts: v1, v2 (prepared methods), and v3 (call-context demand). v4 adds explicit call values; generated assemblies must be rebuilt."
     },
     {
       "name": "Generator ABI identity",
       "path": "src/SharpLink.Generator/RpcGenerator.ManifestEmitter.cs",
       "pattern": "GeneratedAbiIdentity = \"sharplink\\-3\\.0\\-api5\\-prepared\\-contract\\-v(\\d+)\"",
       "published": null,
-      "current": 2,
+      "current": 4,
       "policy": "initial",
-      "reservedDraftVersions": [1],
-      "reason": "Emit the runtime's initial published identity v2, keeping the incompatible unpublished identity v1 reserved."
+      "reservedDraftVersions": [1, 2, 3],
+      "reason": "Emit the same exact v4 identity as the runtime; do not accept generated assemblies from the reserved drafts."
     },
     {
       "name": "Diagnostic snapshot",
