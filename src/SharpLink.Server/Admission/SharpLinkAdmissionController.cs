@@ -465,7 +465,7 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                     (contract?.SlotCount ?? 0) +
                     (method?.SlotCount ?? 0) +
                     (partitionLease?.Runtime.SlotCount ?? 0);
-        var slots = new AdmissionLimiterSlot[count];
+        var slots = count == 0 ? Array.Empty<AdmissionLimiterSlot>() : new AdmissionLimiterSlot[count];
         count = 0;
         _global?.AppendTo(slots, ref count);
         contract?.AppendTo(slots, ref count);
@@ -772,7 +772,7 @@ internal sealed class AdmissionRequest(
                 out admissionLease,
                 out failedSlot);
 
-        var leases = new RateLimitLease?[slotCount];
+        var leases = slotCount == 0 ? Array.Empty<RateLimitLease?>() : new RateLimitLease?[slotCount];
         var currentSuppliedLimiter = suppliedLimiter;
         var currentSuppliedLease = suppliedLease;
         var suppliedIndex = -1;
