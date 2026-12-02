@@ -17,9 +17,28 @@ public sealed class ClientEagerActivityTests
         for (var i = 0; i < 2; i++)
         {
             InterceptorTestService.ResetDelayedCall();
-            var pending = harness.Service.DelayedAsync();
+            Activity? child = null;
+            var publishedDetach = false;
+            void ObserveChange(object? _, ActivityChangedEventArgs args)
+            {
+                if (ReferenceEquals(args.Previous, parent) && args.Current is { OperationName: "sharplink.rpc", Kind: ActivityKind.Client })
+                    child = args.Current;
+                else if (child is not null && ReferenceEquals(args.Previous, child))
+                    publishedDetach = true;
+            }
+            ValueTask<int> pending;
+            Activity.CurrentChanged += ObserveChange;
             try
             {
+                pending = harness.Service.DelayedAsync();
+            }
+            finally
+            {
+                Activity.CurrentChanged -= ObserveChange;
+            }
+            try
+            {
+                Ensure(child is not null && !publishedDetach, "starting a pending call must not publish an extra Activity.Current change");
                 Ensure(ReferenceEquals(Activity.Current, parent), "starting Unary must restore the caller before returning");
                 await InterceptorTestService.DelayedCallStarted.WaitAsync(Bound);
                 Ensure(!pending.IsCompleted && telemetry.Stops.Count == i, "a held remote result must keep its span open");
@@ -44,6 +63,41 @@ public sealed class ClientEagerActivityTests
             Ensure(ReferenceEquals(Activity.Current, parent), "mapped service errors must return to the same caller");
         }
         telemetry.Verify(3, SharpLinkErrorCode.ResourceExhausted);
+    }
+
+    [Test]
+    public async Task WorkInheritedBeforeParentStopsKeepsItsOriginalContext()
+    {
+        await using var harness = await InterceptorHarness.CreateAsync(requestTimeout: TimeSpan.FromSeconds(30));
+        using var parent = new Activity("request-owner").SetIdFormat(ActivityIdFormat.W3C).Start();
+        using var telemetry = new ClientCompletions(parent);
+        var startWork = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var work = RunInheritedWorkAsync();
+        parent.Stop();
+        startWork.SetResult();
+        await work.WaitAsync(Bound);
+        telemetry.Verify(1);
+
+        async Task RunInheritedWorkAsync()
+        {
+            // This continuation was registered by the owning request before that request ended.
+            await startWork.Task;
+            Ensure(parent.IsStopped && ReferenceEquals(Activity.Current, parent), "work inherited the original request context");
+            InterceptorTestService.ResetDelayedCall();
+            var pending = harness.Service.DelayedAsync();
+            try
+            {
+                Ensure(ReferenceEquals(Activity.Current, parent), "an eager RPC must restore even an already stopped inherited parent");
+                await InterceptorTestService.DelayedCallStarted.WaitAsync(Bound);
+                Ensure(!pending.IsCompleted, "the remote invocation must still own its result");
+            }
+            finally
+            {
+                InterceptorTestService.ReleaseDelayedCall();
+            }
+            Ensure(await pending.AsTask().WaitAsync(Bound) == 42 && ReferenceEquals(Activity.Current, parent),
+                "the nested result must complete under the inherited caller without reactivating it");
+        }
     }
 
     [Test]
