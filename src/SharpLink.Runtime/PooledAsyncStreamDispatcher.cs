@@ -27,8 +27,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
     private BufferSegment _firstSegment = new(16);
     private BufferSegment _consumerSegment;
     private BufferSegment _producerSegment;
-    // Only segment handoff uses this instance-local gate; item delivery remains SPSC.
-    private readonly Lock _freeSegmentsGate = new();
+    // Intrusive free stack: only the SPSC producer removes nodes while a lease is active.
     private BufferSegment? _freeSegments;
     private int _consumerIndex;
     private int _producerIndex;
@@ -1305,26 +1304,34 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
 
     private BufferSegment? TakeFreeSegment()
     {
-        lock (_freeSegmentsGate)
+        // No pop-ABA: the SPSC producer is the sole remover while the lease is
+        // active; all other active callers only publish previously owned nodes.
+        var head = Volatile.Read(ref _freeSegments);
+        while (head is not null)
         {
-            var segment = _freeSegments;
-            if (segment is not null)
+            var observed = Interlocked.CompareExchange(ref _freeSegments, head.FreeNext, head);
+            if (ReferenceEquals(observed, head))
             {
-                _freeSegments = segment.FreeNext;
-                segment.FreeNext = null;
+                head.FreeNext = null;
+                return head;
             }
-            return segment;
+            head = observed;
         }
+        return null;
     }
 
     private void ReturnFreeSegment(BufferSegment segment)
     {
-        // The consumer has advanced past this segment and cleared Next/Published.
-        // No payload, credit callback, or lifecycle cleanup runs under this gate.
-        lock (_freeSegmentsGate)
+        // The returned node belongs to this caller until its publication. Never
+        // dereference the observed head's link: only the remover owns that link.
+        var head = Volatile.Read(ref _freeSegments);
+        while (true)
         {
-            segment.FreeNext = _freeSegments;
-            _freeSegments = segment;
+            segment.FreeNext = head;
+            var observed = Interlocked.CompareExchange(ref _freeSegments, segment, head);
+            if (ReferenceEquals(observed, head))
+                return;
+            head = observed;
         }
     }
 
@@ -1464,7 +1471,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
         if (_totalCapacity > ShrinkThreshold)
         {
             // Return has exclusive ownership after the lease transition and final owner
-            // check above. Unlink discarded segments without taking the handoff gate.
+            // check above. No active producer or returner can touch the free chain.
             while (_freeSegments is { } segment)
             {
                 _freeSegments = segment.FreeNext;

@@ -87,6 +87,18 @@ public partial class RpcGenerator
         sb.AppendLine($"    public RpcHash128 RpcAssemblyHash => new RpcHash128({rpcIdentity.AssemblyHash.High.ToString(InvariantCulture)}UL, {rpcIdentity.AssemblyHash.Low.ToString(InvariantCulture)}UL);");
         sb.AppendLine("    string ISharpLinkGeneratedAssemblyManifest.CompileTimeDescriptor => CompileTimeDescriptor;");
         sb.AppendLine();
+        if (contracts.Any(static contract => contract.Methods.Any(IsPooledUnaryAcknowledgement)))
+        {
+            // One non-generic state machine per assembly, not one pool per contract or method.
+            // Thread-static builder caches must never involve a collectible generated type.
+            sb.AppendLine($"    private static readonly bool __collectibleAckOwner = typeof({manifestTypeName}).IsCollectible;");
+            sb.AppendLine("    private static global::System.Threading.Tasks.ValueTask __AwaitUnaryAcknowledgement(global::System.Threading.Tasks.ValueTask<byte> pending)");
+            sb.AppendLine("        => __collectibleAckOwner ? global::SharpLink.Abstractions.RpcInvocationExtensions.AsVoid(pending) : __AwaitPooledUnaryAcknowledgement(pending);");
+            sb.AppendLine("    [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]");
+            sb.AppendLine("    private static async global::System.Threading.Tasks.ValueTask __AwaitPooledUnaryAcknowledgement(global::System.Threading.Tasks.ValueTask<byte> pending)");
+            sb.AppendLine("        => _ = await pending.ConfigureAwait(false);");
+            sb.AppendLine();
+        }
         AppendContractArtifactFactories(sb, contracts);
         AppendIdentifiedCodecFactory(sb);
         AppendContractManifestArray(sb, contracts);

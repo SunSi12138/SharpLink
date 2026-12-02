@@ -23,14 +23,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-GENERATOR="$ROOT/src/SharpLink.Generator/bin/Release/netstandard2.0/SharpLink.Generator.dll"
-if [[ ! -f "$GENERATOR" ]]; then
-  dotnet build "$ROOT/src/SharpLink.Generator/SharpLink.Generator.csproj" \
-    -c Release \
-    /p:PublishTrimmed=false \
-    /p:TrimMode=partial \
-    -v minimal
-fi
+# Build the analyzer and its current private dependency set, even if an earlier
+# run left the main analyzer DLL behind.
+dotnet build "$ROOT/src/SharpLink.Generator/SharpLink.Generator.csproj" \
+  -c Release \
+  /p:PublishTrimmed=false \
+  /p:TrimMode=partial \
+  -v minimal
 
 mkdir -p "$WORK"
 
@@ -133,10 +132,12 @@ run_trim_mode() {
     <IsPackable>false</IsPackable>
   </PropertyGroup>
 
+  <Import Project="../../../../src/SharpLink.Generator/SharpLink.Generator.AnalyzerDependencies.props" />
+
   <ItemGroup>
     <ProjectReference Include="../../../../src/SharpLink.Abstractions/SharpLink.Abstractions.csproj" />
     <ProjectReference Include="../../../../src/SharpLink.Runtime/SharpLink.Runtime.csproj" />
-    <Analyzer Include="../../../../src/SharpLink.Generator/bin/Release/netstandard2.0/SharpLink.Generator.dll" />
+    <Analyzer Include="../../../../src/SharpLink.Generator/bin/Release/netstandard2.0/SharpLink.Generator.dll;@(_SharpLinkAnalyzerDependencyName->'../../../../src/SharpLink.Generator/bin/Release/netstandard2.0/%(Identity).dll')" />
   </ItemGroup>
 </Project>
 XML

@@ -1,0 +1,195 @@
+{
+  "schemaVersion": 1,
+  "validationKind": "restricted-source-component-harness",
+  "stockTUnitExecution": false,
+  "notice": "Original repository test methods and assertions were compiled directly with small discovery-only attribute stubs. This is not the repository build, TUnit runner, analyzer, integration, TCP, or CI qualification.",
+  "startedUtc": "2026-12-01T04:15:14.5628125+00:00",
+  "completedUtc": "2026-12-01T04:15:14.6020898+00:00",
+  "runtime": {
+    "framework": ".NET 10.0.2",
+    "runtimeVersion": "10.0.2",
+    "os": "Debian GNU/Linux 13 (trixie)",
+    "architecture": "X64",
+    "serverGC": false,
+    "processorCount": 9
+  },
+  "expectedCaseCount": 21,
+  "discoveredCaseCount": 21,
+  "discoveryMatched": true,
+  "passed": 21,
+  "failed": 0,
+  "notRun": 0,
+  "cases": [
+    {
+      "Id": "SharpLink.UnitTests.Runtime.GeneratedMoveDeadlineRaceTests.PendingMovePreservesTerminalArbitrationAndReleasesTimer[0]",
+      "Arguments": [],
+      "Status": "PASS",
+      "Milliseconds": 11.0341,
+      "Exception": null
+    },
+    {
+      "Id": "SharpLink.UnitTests.Runtime.GeneratedMoveSharedDeadlineTests.CompletedSourceMustPrecedeCanceledCallerWithoutOwningTimer[0]",
+      "Arguments": [],
+      "Status": "PASS",
+      "Milliseconds": 1.402,
+      "Exception": null
+    },
+    {
+      "Id": "SharpLink.UnitTests.Runtime.GeneratedMoveSharedDeadlineTests.PreCanceledCallerMustRetainIdentityBeforeTimerCreation[0]",
+      "Arguments": [],
+      "Status": "PASS",
+      "Milliseconds": 0.3601,
+      "Exception": null
+    },
+    {
+      "Id": "SharpLink.UnitTests.Runtime.GeneratedMoveSharedDeadlineTests.MultiplePendingItemsMustShareOneTimerAndTheOriginalDeadline[0]",
+      "Arguments": [],
+      "Status": "PASS",
+      "Milliseconds": 1.7906,
+      "Exception": null
+    },
+    {
+      "Id": "SharpLink.UnitTests.Runtime.GeneratedMoveSharedDeadlineTests.PendingSourceFaultAndCancellationMustRetainTheirIdentity[0]",
+      "Arguments": [
+        false
+      ],
+      "Status": "PASS",
+      "Milliseconds": 1.641,
+      "Exception": null
+    },
+    {
+      "Id": "SharpLink.UnitTests.Runtime.GeneratedMoveSharedDeadlineTests.PendingSourceFaultAndCancellationMustRetainTheirIdentity[1]",
+      "Arguments": [
+        true
+      ],
+      "Status": "PASS",
+      "Milliseconds": 1.4365,
+      "Exception": null
+    },
+    {
+      "Id": "SharpLink.UnitTests.Runtime.GeneratedMoveSharedDeadlineTests.CancellationDuringTimerCreationMustNotMasqueradeAsDeadline[0]",
+      "Arguments": [],
+      "Status": "PASS",
+      "Milliseconds": 0.6775,
+      "Exception": null
+    },
+    {
+      "Id": "SharpLink.UnitTests.Runtime.GeneratedMoveSharedDeadlineTests.CallerCancellationMustNotCompletePhysicalWorkOrDisposeItsTokenSource[0]",
+      "Arguments": [],
+      "Status": "PASS",
+      "Milliseconds": 0.8915,
+      "Exception": null
+    },
+    {
+      "Id": "SharpLink.UnitTests.Runtime.GeneratedMoveSharedDeadlineTests.ExpiredDeadlineMustWinWithoutTimerDispatch[0]",
+      "Arguments": [
+        0
+      ],
+      "Status": "PASS",
+      "Milliseconds": 0.9675,
+      "Exception": null
+    },
+    {
+      "Id": "SharpLink.UnitTests.Runtime.GeneratedMoveSharedDeadlineTests.ExpiredDeadlineMustWinWithoutTimerDispatch[1]",
+      "Arguments": [
+        1
+      ],
+      "Status": "PASS",
+      "Milliseconds": 0.2647,
+      "Exception": null
+    },
+    {
+      "Id": "SharpLink.UnitTests.Runtime.GeneratedMoveSharedDeadlineTests.ExpiredDeadlineMustWinWithoutTimerDispatch[2]",
+      "Arguments": [
+        2
+      ],
+      "Status": "PASS",
+      "Milliseconds": 0.0151,
+      "Exception": null
+    },
+    {
+      "Id": "SharpLink.UnitTests.Runtime.GeneratedMoveSharedDeadlineTests.ExpiredDeadlineMustWinWithoutTimerDispatch[3]",
+      "Arguments": [
+        3
+      ],
+      "Status": "PASS",
+      "Milliseconds": 0.013,
+      "Exception": null
+    },
+    {
+      "Id": "SharpLink.UnitTests.Runtime.GeneratedMoveSharedDeadlineTests.TimerArmMustPreserveTheFrozenDeadline[0]",
+      "Arguments": [
+        true,
+        2
+      ],
+      "Status": "PASS",
+      "Milliseconds": 0.7491,
+      "Exception": null
+    },
+    {
+      "Id": "SharpLink.UnitTests.Runtime.GeneratedMoveSharedDeadlineTests.TimerArmMustPreserveTheFrozenDeadline[1]",
+      "Arguments": [
+        true,
+        5
+      ],
+      "Status": "PASS",
+      "Milliseconds": 0.1469,
+      "Exception": null
+    },
+    {
+      "Id": "SharpLink.UnitTests.Runtime.GeneratedMoveSharedDeadlineTests.TimerArmMustPreserveTheFrozenDeadline[2]",
+      "Arguments": [
+        false,
+        5
+      ],
+      "Status": "PASS",
+      "Milliseconds": 0.0024,
+      "Exception": null
+    },
+    {
+      "Id": "SharpLink.UnitTests.Runtime.GeneratedMoveSharedDeadlineTests.TimerArmMustPreserveTheFrozenDeadline[3]",
+      "Arguments": [
+        false,
+        6
+      ],
+      "Status": "PASS",
+      "Milliseconds": 0.001,
+      "Exception": null
+    },
+    {
+      "Id": "SharpLink.UnitTests.Runtime.GeneratedMoveSharedDeadlineTests.DisposeMustReleaseOnceAndTolerateAnAlreadyCapturedTimerCallback[0]",
+      "Arguments": [],
+      "Status": "PASS",
+      "Milliseconds": 0.973,
+      "Exception": null
+    },
+    {
+      "Id": "SharpLink.UnitTests.Runtime.GeneratedOutputPhysicalTailTests.PhysicalWorkFaultMustStillPrecedeUniqueDisposalAndCtsRelease[0]",
+      "Arguments": [],
+      "Status": "PASS",
+      "Milliseconds": 2.362,
+      "Exception": null
+    },
+    {
+      "Id": "SharpLink.UnitTests.Runtime.GeneratedOutputPhysicalTailTests.CompletedFirstWorkMustNotSealLaterPhysicalDisposal[0]",
+      "Arguments": [],
+      "Status": "PASS",
+      "Milliseconds": 0.9712,
+      "Exception": null
+    },
+    {
+      "Id": "SharpLink.UnitTests.Runtime.GeneratedOutputPhysicalTailTests.DuplicateWorkAliasesMustNotDuplicateReleaseAuthority[0]",
+      "Arguments": [],
+      "Status": "PASS",
+      "Milliseconds": 0.7187,
+      "Exception": null
+    },
+    {
+      "Id": "SharpLink.UnitTests.Runtime.GeneratedOutputPhysicalTailTests.SealMustCloseAdmissionAndRejectASecondOwner[0]",
+      "Arguments": [],
+      "Status": "PASS",
+      "Milliseconds": 1.3176,
+      "Exception": null
+    }
+  ]
+}

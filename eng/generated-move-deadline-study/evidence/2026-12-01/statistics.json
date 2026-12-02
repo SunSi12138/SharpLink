@@ -1,0 +1,207 @@
+[
+  {
+    "profile": "source-32-final",
+    "variants": {
+      "baseline": {
+        "processes": 8,
+        "medianBytesPerItem": 750.0419921875,
+        "minBytesPerItem": 750.00927734375,
+        "maxBytesPerItem": 750.042236328125,
+        "timerCreates": [
+          32768
+        ],
+        "operationsPerProcess": [
+          32768
+        ]
+      },
+      "shared": {
+        "processes": 8,
+        "medianBytesPerItem": 364.292236328125,
+        "minBytesPerItem": 364.259521484375,
+        "maxBytesPerItem": 364.3251953125,
+        "timerCreates": [
+          1024
+        ],
+        "operationsPerProcess": [
+          32768
+        ]
+      },
+      "reusable": {
+        "processes": 6,
+        "medianBytesPerItem": 142.3231201171875,
+        "minBytesPerItem": 142.285888671875,
+        "maxBytesPerItem": 142.363525390625,
+        "timerCreates": [
+          1024
+        ],
+        "operationsPerProcess": [
+          32768
+        ]
+      }
+    }
+  },
+  {
+    "profile": "task-32-final",
+    "variants": {
+      "baseline": {
+        "processes": 4,
+        "medianBytesPerItem": 758.00927734375,
+        "minBytesPerItem": 758.00927734375,
+        "maxBytesPerItem": 758.017822265625,
+        "timerCreates": [
+          32768
+        ],
+        "operationsPerProcess": [
+          32768
+        ]
+      },
+      "shared": {
+        "processes": 2,
+        "medianBytesPerItem": 372.259521484375,
+        "minBytesPerItem": 372.259521484375,
+        "maxBytesPerItem": 372.259521484375,
+        "timerCreates": [
+          1024
+        ],
+        "operationsPerProcess": [
+          32768
+        ]
+      },
+      "reusable": {
+        "processes": 2,
+        "medianBytesPerItem": 158.3680419921875,
+        "minBytesPerItem": 158.349853515625,
+        "maxBytesPerItem": 158.38623046875,
+        "timerCreates": [
+          1024
+        ],
+        "operationsPerProcess": [
+          32768
+        ]
+      }
+    }
+  },
+  {
+    "profile": "source-1-final",
+    "variants": {
+      "baseline": {
+        "processes": 4,
+        "medianBytesPerItem": 936.0582275390625,
+        "minBytesPerItem": 936.0419921875,
+        "maxBytesPerItem": 936.107421875,
+        "timerCreates": [
+          32768
+        ],
+        "operationsPerProcess": [
+          32768
+        ]
+      },
+      "shared": {
+        "processes": 2,
+        "medianBytesPerItem": 936.079833984375,
+        "minBytesPerItem": 936.042236328125,
+        "maxBytesPerItem": 936.117431640625,
+        "timerCreates": [
+          32768
+        ],
+        "operationsPerProcess": [
+          32768
+        ]
+      },
+      "reusable": {
+        "processes": 2,
+        "medianBytesPerItem": 832.2261962890625,
+        "minBytesPerItem": 832.213134765625,
+        "maxBytesPerItem": 832.2392578125,
+        "timerCreates": [
+          32768
+        ],
+        "operationsPerProcess": [
+          32768
+        ]
+      }
+    }
+  },
+  {
+    "profile": "source-512-final",
+    "variants": {
+      "baseline": {
+        "processes": 4,
+        "medianBytesPerItem": 744.400634765625,
+        "minBytesPerItem": 744.38427734375,
+        "maxBytesPerItem": 744.450439453125,
+        "timerCreates": [
+          32768
+        ],
+        "operationsPerProcess": [
+          32768
+        ]
+      },
+      "shared": {
+        "processes": 2,
+        "medianBytesPerItem": 345.275146484375,
+        "minBytesPerItem": 345.275146484375,
+        "maxBytesPerItem": 345.275146484375,
+        "timerCreates": [
+          64
+        ],
+        "operationsPerProcess": [
+          32768
+        ]
+      },
+      "reusable": {
+        "processes": 2,
+        "medianBytesPerItem": 121.435302734375,
+        "minBytesPerItem": 121.423095703125,
+        "maxBytesPerItem": 121.447509765625,
+        "timerCreates": [
+          64
+        ],
+        "operationsPerProcess": [
+          32768
+        ]
+      }
+    }
+  },
+  {
+    "profile": "empty-stream-final",
+    "variants": {
+      "baseline": {
+        "processes": 4,
+        "medianBytesPerItem": null,
+        "minBytesPerItem": null,
+        "maxBytesPerItem": null,
+        "timerCreates": [
+          0
+        ],
+        "operationsPerProcess": [
+          0
+        ]
+      },
+      "shared": {
+        "processes": 2,
+        "medianBytesPerItem": null,
+        "minBytesPerItem": null,
+        "maxBytesPerItem": null,
+        "timerCreates": [
+          0
+        ],
+        "operationsPerProcess": [
+          0
+        ]
+      },
+      "reusable": {
+        "processes": 2,
+        "medianBytesPerItem": null,
+        "minBytesPerItem": null,
+        "maxBytesPerItem": null,
+        "timerCreates": [
+          0
+        ],
+        "operationsPerProcess": [
+          0
+        ]
+      }
+    }
+  }
+]
