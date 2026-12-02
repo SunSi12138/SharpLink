@@ -531,7 +531,7 @@ internal sealed partial class SharpLinkServer
             }
 
             payload = default;
-            if (!dispatchTask.IsCompletedSuccessfully)
+            if (!TryConsumeCompletedDispatch(dispatchTask))
                 await dispatchTask.ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -549,6 +549,18 @@ internal sealed partial class SharpLinkServer
         {
             bindingUse.Dispose();
         }
+    }
+
+    // The usual inline dispatch returns default. A real source can also have completed
+    // before its owner checks it: GetResult returns that frame to its pool.
+    internal static bool TryConsumeCompletedDispatch(ValueTask dispatch)
+    {
+        if (dispatch == ValueTask.CompletedTask)
+            return true;
+        if (!dispatch.IsCompletedSuccessfully)
+            return false;
+        dispatch.GetAwaiter().GetResult();
+        return true;
     }
 
     private async Task AwaitDispatchAsync(ValueTask dispatchTask, long requestId)

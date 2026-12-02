@@ -124,7 +124,7 @@ internal sealed partial class SharpLinkServer
             transferred = true;
             if ((flags & ProtocolV2FrameFlags.Compressed) != 0)
                 retainedPayload.Dispose();
-            if (!dispatchTask.IsCompletedSuccessfully)
+            if (!TryConsumeCompletedDispatch(dispatchTask))
                 await dispatchTask.ConfigureAwait(false);
         }
         finally
