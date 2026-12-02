@@ -16,7 +16,7 @@ public sealed class CallContextDemandTests
             builder.AddInterceptor(new ContextObserver());
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         await using var server = builder.Build();
-        await using var client = SharpClientBuilder.Create().UseTcp("127.0.0.1", port).Build();
+        await using var client = SharpClientBuilder.Create().UseTcp("127.0.0.1", port).UseRequestTimeout().Build();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         await server.StartAsync(guard.Token);
         await client.ConnectAsync(guard.Token);
