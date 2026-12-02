@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkClient
@@ -26,6 +28,10 @@ internal sealed partial class SharpLinkClient
             {
                 invocation = InvokeUnaryWithOptionalRetryAsync(
                     method, request, requestCodec, responseCodec, control, cancellationToken);
+                // Only the result type closes the pooled state machine. A collectible result
+                // must not enter the builder's thread-static cache (dotnet/runtime#134983).
+                if (method.HasResponsePayload && !method.IsIdempotent && !typeof(TResponse).IsCollectible)
+                    return ObservePooledUnaryAsync(invocation, scope);
             }
             return ObserveCallAsync(invocation, scope);
         }
@@ -144,6 +150,24 @@ internal sealed partial class SharpLinkClient
             : InvokeDuplexStreamingCore(
                 method, request, requestCodec, responseCodec, streams, control, cancellationToken);
         return ObserveStream(method, stream, control.LifetimeSource, detailMode);
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private static async ValueTask<T> ObservePooledUnaryAsync<T>(
+        ValueTask<T> invocation,
+        SharpLinkTelemetry.CallScope scope)
+    {
+        try
+        {
+            var result = await invocation.ConfigureAwait(false);
+            scope.Complete();
+            return result;
+        }
+        catch (Exception exception)
+        {
+            scope.Complete(exception);
+            throw;
+        }
     }
 
     private static async ValueTask<T> ObserveCallAsync<T>(
