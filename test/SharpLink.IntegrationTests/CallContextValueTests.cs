@@ -1,19 +1,23 @@
 using System.Reflection;
+using System.Threading.Channels;
 
 namespace SharpLink.IntegrationTests;
 
 public sealed class CallContextValueTests
 {
     [Test]
-    [Arguments(false)]
-    [Arguments(true)]
-    public async Task ExplicitValueSurvivesSuspensionAndCapsPreparedChild(bool middleware)
+    [Arguments(false, false)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task ExplicitValueSurvivesSuspensionAndCapsPreparedChild(bool middleware, bool queued)
     {
         var service = new ValueFactsService { ExpectAmbient = middleware };
         var builder = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .UseAuthenticator(SharpLinkAuthenticator.CreateServer(static (_, _) => ValueTask.FromResult(
                 SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("local-test")))))
             .RequireAuthentication().ReplaceService<IValueFactsService>(service);
+        await using var workers = queued ? new WorkerQueueInterceptor() : null;
+        if (workers is not null) builder.AddInterceptor(workers);
         if (middleware) builder.AddInterceptor(new AmbientObserver());
 
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
@@ -42,7 +46,8 @@ public sealed class CallContextValueTests
         var pending = parent.Service.ParentAsync().AsTask();
         try
         {
-            await service.Entered.Task.WaitAsync(guard.Token);
+            if (await Task.WhenAny(service.Entered.Task, pending).WaitAsync(guard.Token) == pending)
+                await pending; // Surface a pipeline failure instead of timing out at the entry barrier.
             if (pending.IsCompleted) throw new InvalidOperationException("expected genuinely suspended parent");
             if (await other.Service.ReadAsync() != "other") throw new InvalidOperationException("wrong second request metadata");
         }
@@ -59,6 +64,52 @@ public sealed class CallContextValueTests
     }
 
     private static SharpLinkMetadata Label(string label) => new(new KeyValuePair<string, string>("label", label));
+
+    private sealed class WorkerQueueInterceptor : ISharpLinkServerInterceptor, IAsyncDisposable
+    {
+        private sealed record Work(SharpLinkServerInvocationContext Context,
+            SharpLinkServerInvocationDelegate Next, TaskCompletionSource Done);
+
+        private readonly Channel<Work> _queue = Channel.CreateUnbounded<Work>();
+        private readonly Task _workers;
+
+        // Two independently running workers: the parent can stay suspended while another call completes.
+        internal WorkerQueueInterceptor() => _workers = Task.WhenAll(ConsumeAsync(), ConsumeAsync());
+
+        public ValueTask InvokeAsync(SharpLinkServerInvocationContext context, SharpLinkServerInvocationDelegate next)
+        {
+            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!_queue.Writer.TryWrite(new(context, next, done)))
+                throw new InvalidOperationException("test worker queue closed");
+            return new ValueTask(done.Task);
+        }
+
+        private async Task ConsumeAsync()
+        {
+            await foreach (var work in _queue.Reader.ReadAllAsync())
+            {
+                try
+                {
+                    if (SharpLinkCallContext.Current is not null)
+                        throw new InvalidOperationException("worker unexpectedly started with a request scope");
+                    await work.Next(work.Context);
+                    if (SharpLinkCallContext.Current is not null)
+                        throw new InvalidOperationException("middleware scope escaped onto the worker");
+                    work.Done.SetResult();
+                }
+                catch (Exception error)
+                {
+                    work.Done.SetException(error);
+                }
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _queue.Writer.Complete();
+            await _workers;
+        }
+    }
 
     private sealed class AmbientObserver : ISharpLinkServerInterceptor
     {
