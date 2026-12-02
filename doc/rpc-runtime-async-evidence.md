@@ -1,61 +1,47 @@
-# M02: Runtime Async lowering and RPC smoke
+# M02: verify Runtime Async lowering on an ordinary generated RPC
 
-This opt-in evidence tool for [#1001](https://github.com/SunSi12138/SharpLink/issues/1001)
-checks what the compiler emitted and, optionally, runs an ordinary generated TCP smoke. It
-does not enable Runtime Async in the checked-in project defaults, change target frameworks
-or budgets in the product, or claim performance, zero allocation, Trim, or NativeAOT acceptance.
+Use this [#1001](https://github.com/SunSi12138/SharpLink/issues/1001) tool to compare the actual Release DLLs from three JIT builds of one source commit. The optional TCP smoke runs those same DLLs. No shipping project, package, protocol or default compiler setting is changed.
 
-## Run locally
+## Run the three arms
 
-Use a clean evidence-tool checkout and a Linux machine with Bash, Git, Python 3, and
-GNU coreutils. Install the source tree's .NET 10 SDK and the exact .NET 11 SDK in
-[`eng/net11/global.json`](../eng/net11/global.json) side by side. Pass the executable paths,
-not SDK directory paths. The first argument is a source commit; the evidence tool commit can
-be different. This records both so a source baseline can stay pinned.
+Use a clean tool checkout, Git, Bash, Python 3 and GNU coreutils (Git Bash on Windows). For the shipping baseline below, install SDK **11.0.100** plus the .NET 10 and 11 runtimes, and enable local loopback for smoke. Run in the tool checkout and choose a new output directory outside it. Source exports and temporary builds stay under that output directory.
 
 ```bash
-export DOTNET10=/path/to/dotnet10/dotnet DOTNET11=/path/to/dotnet11/dotnet
-source_ref=5263111016aed69737edda921fb103065e635580
-eng/run-rpc-runtime-async-evidence.sh "$source_ref" /tmp/sharplink-m02 --smoke
+source_ref=5237631f068633cc551b9dc04e00745b21f562ad
+eng/run-rpc-runtime-async-evidence.sh "$source_ref" ../1001-m02-results --smoke
 ```
 
-Omit `--smoke` for Release builds and PE checks only. Use `--prepare-only` to check source
-transforms without invoking any SDK. Every invocation requires a new output directory outside
-the checkout. Save it even on failure. Local loopback access is needed only for `--smoke`.
+`DOTNET11` can select an explicit host executable; one host with both runtimes serves all three arms. For example, if WindowsApps provides a Python alias instead of an interpreter, set these in Git Bash before running the command:
 
-| Row | Build |
+```bash
+export DOTNET11='/c/Program Files/dotnet/dotnet.exe'
+export PYTHON="$(cygpath -u "$(py -3 -c 'import sys; print(sys.executable)' | tr -d '\r')")"
+```
+
+Omit `--smoke` for PE verification only. `--prepare-only` checks the source transformations without invoking the SDK or claiming a build. Source and tool commit, profile, per-arm overrides and SDK details are recorded with the results.
+
+| Shipping arm | Same SDK 11.0.100, different application build |
 | --- | --- |
-| `net10` | Unchanged project graph and SDK selection from the source's root `global.json`. |
-| `net11-default` | Temporary retarget; pinned GA SDK 11.0.100, no Runtime Async opt-in. |
-| `net11-feature` | Same retarget and SDK; add `Features=runtime-async=on` for the product and generated-code consumers. |
+| `net10` | Stock net10 benchmark and project-reference assets, net10 JIT. |
+| `net11-default` | Four consumer projects target net11 in the export: Benchmarks, LoadTestBase, DynamicContracts and DynamicServices. Shipping libraries already offer net11; the analyzer stays on netstandard2.0. No feature opt-in. |
+| `net11-feature` | Identical net11 export, generated stub and selected NuGet graph. Only this build passes `M02RuntimeAsync=true`; only its net11 compilations receive `runtime-async=on`. |
 
-All work happens in temporary source exports. The net11 retarget alters four source project
-configuration files only in those exports, keeps the generator on `netstandard2.0`, and uses
-a command-line `WarningsNotAsErrors=NU1510` so NuGet's retarget warning remains visible. The
-script compares the restored package identities of the net11 rows. It does not change package
-references. A retarget alone is not shipping support; .NET 11 GA does not make application
-Runtime Async a non-preview feature ([announcement](https://devblogs.microsoft.com/dotnet/announcing-dotnet-11/)).
+The last two rows isolate the compiler switch. Comparing net10 with stock net11 also changes framework/runtime and selected assets. The tool checks the exact SDK from the source's [net11 pin](../eng/net11/global.json), even in the shipping net10 row; do not describe that row as an SDK 10 build.
 
-## What to inspect
+## Read the evidence
 
-- Check `provenance.txt`, per-row SDK/runtime details, and source override hashes. Baseline
-  SDK selection follows the source's .NET 10 SDK policy and may choose a servicing update;
-  report the actual patch instead of inferring it from the target framework.
-- `lowering.tsv` records TFM-verified DLL digests and MVIDs, then method implementation flags
-  and state machine attributes. It requires 13 known Client, Server, Runtime, Abstractions,
-  and generated-consumer methods. The feature arm must show flag `0x2000` on the 11 ordinary
-  async methods and legacy lowering on both async iterators. The other arms must have legacy
-  lowering throughout. An `AsyncMethodBuilderAttribute` can remain present on a method even
-  when Runtime Async replaces the compiler-generated pooled state machine. A negative control
-  feeds real default net11 DLLs under the feature label and requires rejection.
-- `--smoke` launches a fresh process for each build with that arm's runtime config and
-  verifies it loaded the inspected DLLs. On ordinary loopback TCP it checks eight correct
-  results each for synchronous integer Unary, intentionally delayed integer Unary, and
-  client-streaming. This uses the existing generated benchmark fixture, not a new workload.
-  The delayed handler, reflective host, and small sample are not a controlled allocation setup.
+- **Lowering:** `lowering.tsv` verifies each DLL's TFM, records its MVID/digest and checks method implementation flag `0x2000` alongside state-machine and builder attributes. At the shipping baseline the 15 methods comprise 13 ordinary async methods and two async iterators. Only the 13 ordinary methods should carry the runtime flag in the opt-in arm. Among them are the client telemetry observer, the server's actual suspended response (`AwaitDispatchRpcCoreAsync`, not its synchronous permit-selector wrapper), and composed server middleware. A declared pooling builder attribute is not by itself proof of compiler lowering. Passing stock net11 binaries under the feature label must fail with a lowering mismatch.
+- **Inputs:** the selected package versions, dependency edges and assets are recorded in `packages.tsv`. The two net11 rows must agree on these and on the generated bridge stub. Each row retains the application dependency manifest and runtime configuration.
+- **Behavior:** each fresh smoke process uses that arm's application directory, deps and runtime config. It verifies the runtime major and JIT, checks the loaded product DLL paths, and reports their MVIDs. On one prepared generated TCP connection it requires eight correct results apiece for sync Unary, delayed Unary and client streaming. The fixture disables request timeouts. These 24 calls validate execution, not throughput, allocation, Trim or NativeAOT.
+- **Scope:** methods not present in the source checkout are not lowering evidence. In particular the R6 eager-activity launch methods are not part of the shipping baseline above. A later source containing them needs its own lowering and activity-propagation evidence.
 
-For future measurement, `net10` versus `net11-default` is a bundled TFM/compiler/runtime
-comparison. Compare the two net11 rows to isolate compiler mode, and record separate JIT and
-supported Trim/AOT evidence. The [M01 runner](rpc-allocation-baseline.md) deliberately rejects
-net11; do not change or bypass that gate using this smoke. A later M02 measurement runner
-should reuse M01's forced-pending and physical-drain semantics rather than timing this tool.
+## Reproduce the historical SDK 10 source
+
+The original pre-multitarget source remains selectable:
+
+```bash
+DOTNET10=/path/to/dotnet10/dotnet DOTNET11=/path/to/dotnet11/dotnet \
+  eng/run-rpc-runtime-async-evidence.sh 5263111016aed69737edda921fb103065e635580 /tmp/sharplink-m02-old --smoke
+```
+
+Its net10 row follows its own SDK 10 roll-forward policy. Both net11 rows use the original four-file retarget and exact net11 SDK pin; the feature row excludes the analyzer. The historical checker expects the original 13 methods (11 ordinary and two iterators), including its then-async `AwaitDispatchRpcAsync`. Keep this series separate from the shipping series. For allocation measurement use the [M01 runner](rpc-allocation-baseline.md) within its own supported runtime and qualification gates.
