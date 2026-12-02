@@ -41,12 +41,9 @@ internal sealed partial class SharpLinkClient
         ClientRetryGeneration generation,
         CancellationToken cancellationToken)
     {
-        var settings = generation.Settings;
-        Exception? lastFailure = null;
         var selection = _cluster is null ? null : new EndpointRetrySelectionState();
-        var requiresRetryOutcome = generation.Policy is not null;
         AttemptOutcomeState? outcome = null;
-        for (var attempt = 1; attempt <= settings.MaxAttempts; attempt++)
+        for (var attempt = 1; attempt <= generation.Settings.MaxAttempts; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             EnsureLogicalCallProgress(control);
@@ -54,7 +51,7 @@ internal sealed partial class SharpLinkClient
             {
                 outcome.ResetForRetryAttempt();
             }
-            else if (requiresRetryOutcome || _endpointAdmissionPolicy is not null)
+            else if (generation.Policy is not null || _endpointAdmissionPolicy is not null)
             {
                 outcome = new AttemptOutcomeState(this, method);
             }
@@ -85,15 +82,14 @@ internal sealed partial class SharpLinkClient
                     _ = control.LogicalCall?.TryClaimDeadline();
                 EnsureLogicalCallProgress(control);
 
-                lastFailure = exception;
-                if (attempt == settings.MaxAttempts)
+                if (attempt == generation.Settings.MaxAttempts)
                     throw;
 
                 SharpLinkRetryDecision decision;
                 try
                 {
                     decision = outcome is null
-                        ? EvaluateDefaultRetryDecision(attempt, GetErrorCode(exception), settings)
+                        ? EvaluateDefaultRetryDecision(attempt, GetErrorCode(exception), generation.Settings)
                         : EvaluateRetryDecision(outcome.CreateRetryContext(attempt, exception), generation);
                 }
                 catch
@@ -126,7 +122,7 @@ internal sealed partial class SharpLinkClient
             }
         }
 
-        throw lastFailure ?? new SharpLinkException(SharpLinkErrorCode.Internal, "Retry exhausted without an attempt result.");
+        throw new SharpLinkException(SharpLinkErrorCode.Internal, "Retry exhausted without an attempt result.");
     }
 
     internal static SharpLinkTelemetry.AttemptScope StartClientAttemptTelemetry(
