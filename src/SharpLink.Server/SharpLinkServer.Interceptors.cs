@@ -13,10 +13,11 @@ internal sealed partial class SharpLinkServer
         IRpcByteBufferWriter? output,
         CancellationToken cancellationToken,
         SharpLinkCallContextSnapshot? context,
-        RpcDeadline deadline = default)
+        RpcDeadline deadline = default, SharpLinkMetadata? metadata = null)
     {
         var methodDescriptor = facts.Descriptor;
-        if (context?.Authentication?.IsExpired() == true)
+        var authentication = context is null ? connection.AuthenticationContext : context.Authentication;
+        if (authentication?.IsExpired() == true)
         {
             // A valid connection can outlive its credential. A request already
             // expired here must not resolve a service factory or create a scope.
@@ -50,7 +51,10 @@ internal sealed partial class SharpLinkServer
         if (registration.TryGetStaticSingleton(connection.GeneratedBridge, requestId, out var singleton))
             return InvokeServiceTrackedAsync(execute, singleton, session, connection.GeneratedBridge,
                 requestId, arguments, output, cancellationToken, context, methodDescriptor,
-                context is null ? new RpcGeneratedEntryDeadline(deadline, _runtimeContext.TimeProvider) : default);
+                context is not null ? default : facts.UsesCallContextValue
+                    ? new RpcGeneratedEntryDeadline(new SharpLinkCallContextValue(session.Id, authentication,
+                        metadata, deadline, _runtimeContext.TimeProvider))
+                    : new RpcGeneratedEntryDeadline(deadline, _runtimeContext.TimeProvider));
 
         ArgumentNullException.ThrowIfNull(context);
         // Two-way typed inputs are finished at the invocation boundary for both
@@ -445,7 +449,7 @@ internal sealed partial class SharpLinkServer
         in RpcGeneratedEntryDeadline entryDeadline)
     {
         // The credential can also expire while service acquisition awaits.
-        if (context?.Authentication?.IsExpired() == true)
+        if ((context is null ? entryDeadline.Authentication : context.Authentication)?.IsExpired() == true)
             return ValueTask.FromException(CreateExpiredAuthenticationError());
         var interceptors = (context as SharpLinkServerInvocationContext)?.InterceptorGeneration as ServerInterceptorGeneration;
         if (interceptors is null || interceptors.Count == 0)

@@ -132,13 +132,13 @@ internal sealed partial class SharpLinkServer
         {
             var callContext = CreateCallContextIfNeeded(
                 connection, method, requestId,
-                request.RpcDeadline, request.Metadata, invokeToken, facts.CanOmitCallContext);
+                request.RpcDeadline, request.Metadata, invokeToken, facts.CanOmitCallContext, facts.UsesCallContextValue);
             try
             {
                 using var callContextScope = callContext is null ? default : SharpLinkCallContext.Push(callContext);
                 var invokeTask = InvokeServiceAsync(
                     connection, session, facts, binding, callState, requestId,
-                    request.Arguments, output: null, invokeToken, callContext, request.RpcDeadline);
+                    request.Arguments, output: null, invokeToken, callContext, request.RpcDeadline, request.Metadata);
                 if (!invokeTask.IsCompletedSuccessfully)
                 {
                     callState = EnsureTrackedCallState(
@@ -151,7 +151,7 @@ internal sealed partial class SharpLinkServer
                         callState,
                         requestCancellationMap,
                         connection,
-                        callContext,
+                        callContext, request.Metadata,
                         method,
                         invokeToken,
                         requestOwner);
@@ -217,7 +217,7 @@ internal sealed partial class SharpLinkServer
                         requestId,
                         MapServiceException(
                             exception,
-                            callContext ?? connection.GetCallContextSnapshot(request.RpcDeadline, null),
+                            callContext ?? connection.GetCallContextSnapshot(request.RpcDeadline, request.Metadata),
                             session,
                             method,
                             requestId,
@@ -245,13 +245,13 @@ internal sealed partial class SharpLinkServer
             ProtocolV2FrameType.Response, ProtocolV2FrameFlags.None, unchecked((ulong)requestId));
         var responseCallContext = CreateCallContextIfNeeded(
             connection, method, requestId,
-            request.RpcDeadline, request.Metadata, invokeToken, facts.CanOmitCallContext);
+            request.RpcDeadline, request.Metadata, invokeToken, facts.CanOmitCallContext, facts.UsesCallContextValue);
         try
         {
             using var callContextScope = responseCallContext is null ? default : SharpLinkCallContext.Push(responseCallContext);
             var invokeTask = InvokeServiceAsync(
                 connection, session, facts, binding, callState, requestId,
-                request.Arguments, writer, invokeToken, responseCallContext, request.RpcDeadline);
+                request.Arguments, writer, invokeToken, responseCallContext, request.RpcDeadline, request.Metadata);
             // The generated inline response returns default. A suspended writer may already have
             // finished by this check; consume its source before transferring ownership of the frame.
             if (invokeTask != ValueTask.CompletedTask)
@@ -270,7 +270,7 @@ internal sealed partial class SharpLinkServer
                         callState,
                         requestCancellationMap,
                         connection,
-                        responseCallContext,
+                        responseCallContext, request.Metadata,
                         method,
                         invokeToken,
                         requestOwner);
@@ -365,7 +365,7 @@ internal sealed partial class SharpLinkServer
                     requestId,
                     MapServiceException(
                         exception,
-                        responseCallContext ?? connection.GetCallContextSnapshot(request.RpcDeadline, null),
+                        responseCallContext ?? connection.GetCallContextSnapshot(request.RpcDeadline, request.Metadata),
                         session,
                         method,
                         requestId,

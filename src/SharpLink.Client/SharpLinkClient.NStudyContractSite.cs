@@ -684,17 +684,26 @@ internal sealed partial class SharpLinkClient
             SharpLinkMetadata? metadata, CancellationToken cancellationToken)
             => InvokeUnary(ValidateMethod(method), request, requestCodec, responseCodec, metadata, cancellationToken);
 
+        ValueTask<TResponse> IRpcContractChannel.InvokeChildUnaryAsync<TRequest, TResponse>(RpcMethodDescriptor method,
+            in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
+            in SharpLinkCallContextValue parent, SharpLinkMetadata? metadata, CancellationToken cancellationToken)
+        {
+            if (parent.SessionId is null)
+                throw new ArgumentException("An injected server call context is required.", nameof(parent));
+            return InvokeUnary(ValidateMethod(method), request, requestCodec, responseCodec, metadata, cancellationToken, in parent);
+        }
+
         private ValueTask<TResponse> InvokeUnary<TRequest, TResponse>(RpcMethodDescriptor method,
             in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
-            SharpLinkMetadata? metadata, CancellationToken cancellationToken)
+            SharpLinkMetadata? metadata, CancellationToken cancellationToken, in SharpLinkCallContextValue parent = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var prepared = CaptureSiteForCall(method, RpcMethodKind.Unary);
             return _registration.Module is { } module
                 ? SharpLinkModuleRpcChannel.InvokeUnaryWithModule(_client, module, method, request, requestCodec,
-                    responseCodec, metadata ?? _metadata, cancellationToken, prepared)
+                    responseCodec, metadata ?? _metadata, cancellationToken, prepared, in parent)
                 : _client.InvokeUnary(method, request, requestCodec, responseCodec, metadata ?? _metadata,
-                    cancellationToken, prepared);
+                    cancellationToken, prepared, in parent);
         }
 
         ValueTask IRpcContractChannel.InvokeOneWayAsync<TRequest, TStreams>(RpcMethodDescriptor method, in TRequest request,

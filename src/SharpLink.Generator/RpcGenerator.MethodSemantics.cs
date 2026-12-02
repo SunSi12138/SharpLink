@@ -6,7 +6,9 @@ public partial class RpcGenerator
         => parameter.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat) == "global::System.Threading.CancellationToken";
 
     private static bool IsCallContextParameter(IParameterSymbol parameter)
-        => parameter.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat) == "global::SharpLink.Abstractions.SharpLinkCallContextSnapshot";
+        => parameter.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat) is
+            "global::SharpLink.Abstractions.SharpLinkCallContextSnapshot" or
+            "global::SharpLink.Abstractions.SharpLinkCallContextValue";
 
     private static bool IsControlParameter(IParameterSymbol parameter)
         => IsCancellationTokenParameter(parameter) || IsCallContextParameter(parameter);

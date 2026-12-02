@@ -8,6 +8,26 @@ Runtime 将选中的 `Timeout` 解析为进程本地、基于 monotonic clock �
 
 当服务处理一个已有上游 `TimeBudget` 的 RPC 并继续发起下游 RPC 时，上游剩余 lifetime 是真正的上限：先选择下游方法/Client 的本地 timeout policy，再用父调用的剩余 `TimeBudget` 做 cap。中间 hop 不会重启原始 timeout。到期错误为 `DeadlineExceeded`，调用方显式取消为 `Cancelled`。Client Activity 使用低基数 `rpc.sharplink.lifetime_source` 标识实际 lifetime 来源：`method_timeout`、`client_recommended_timeout`、`client_custom_timeout` 或 `inherited_time_budget`。`demo/Timeout` 和 `demo/Cancel` 展示两种终止路径。
 
+## 显式调用上下文与子调用
+
+例如 `ValueTask<int> Lookup(int id, SharpLinkCallContextValue context = default)`。调用方写
+`service.Lookup(id)`；服务器可直接读取 `context.SessionId`、`context.Authentication` 和
+`context.Metadata`。这些值属于本次调用，可跨 await，也可在返回后保留；不会持有服务、连接或可复用的调用槽。
+传给 proxy 的服务端注入位置只接受默认占位值。
+
+需要从这个方法发起子 Unary 时，预先准备目标 `IRpcContractChannel`，并预先绑定目标方法描述和 codecs。
+每次调用时传入本次父值，不重新 Prepare：
+
+```csharp
+return await childChannel.InvokeChildUnaryAsync(childMethod, request, requestCodec,
+    responseCodec, in context, cancellationToken: cancellationToken);
+```
+
+此参数只限制该次下游调用的 deadline，不复制身份、会话或 metadata。子调用同时受自身超时策略、
+显式父调用和当前 ambient 父调用（如有）约束，以最早期限为准。没有 deadline 的有效父值不新增期限；
+过期父值在发送前返回 `DeadlineExceeded`。如果要让普通类型代理和各流式调用自动继承父期限，应使用
+`SharpLinkCallContextSnapshot? context = null` 保留 ambient 上下文。
+
 ## Metadata
 
 Metadata 随 RPC 传输，不是业务合同参数。在 #999 验证分支，用 `RpcProxyOptions.Metadata` 为某次调用或一组调用选择 metadata。连接就绪后，先准备代理，再通过 `Service` 发起调用：

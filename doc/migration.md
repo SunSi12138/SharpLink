@@ -6,7 +6,7 @@ SharpLink 3.0 是破坏性 major 升级，不承诺与 2.0.3 的源代码、进�
 
 3.0 移除了 `SharpLink.Sdk.dll` 中 20 条旧类型转发。契约类型仍在 `SharpLink.Abstractions.dll`，C# 命名空间（包括 `SharpLink.Sdk`）不变；纯契约项目仍只需引用 `SharpLink.Sdk` 包，它会传递引入 Abstractions。若反射、配置或持久化数据使用了旧的程序集限定名，例如 `SharpLink.Sdk.IService, SharpLink.Sdk`，请改为 `SharpLink.Sdk.IService, SharpLink.Abstractions`。不能重编译且依赖旧程序集身份的插件需继续使用匹配的 2.x 环境。
 
-当前 Generated ABI 是 **API 5**，要求精确 identity `sharplink-3.0-api5-prepared-contract-v3`。契约清单的 JSON 格式仍为 **Manifest 2**，不会随 ABI 升为 5。API 3、API 4，以及使用其他开发期 API 5 identity 的程序集会在 Manifest 构造或发布前被拒绝；不能只比较整数 API 号。手写 locator 应使用当前 `SharpLinkGeneratedManifestVersions` 常量。owner-bound UnsafeBlit 和 standalone generated Codec 的迁移见 [3.0 Codec 迁移](unsafe-blit-3.0-migration.md)。
+当前 Generated ABI 是 **API 5**，要求精确 identity `sharplink-3.0-api5-prepared-contract-v4`。契约清单的 JSON 格式仍为 **Manifest 2**，不会随 ABI 升为 5。API 3、API 4，以及使用其他开发期 API 5 identity 的程序集会在 Manifest 构造或发布前被拒绝；不能只比较整数 API 号。手写 locator 应使用当前 `SharpLinkGeneratedManifestVersions` 常量。owner-bound UnsafeBlit 和 standalone generated Codec 的迁移见 [3.0 Codec 迁移](unsafe-blit-3.0-migration.md)。
 
 Generated ABI 与网络协议是独立版本轴：3.0 使用 **Protocol v2 / minor 6**，兼容下限为 6。旧 minor 在握手阶段拒绝，不把旧 ContractId 当作 3.0 的 Session BindingId。握手仍校验 required capabilities、compression profile 与 frame/window 限制；契约绑定按精确 `RpcAssemblyHash` 校验。不支持的 wire generation 或不匹配的契约不得被当作可执行业务的输入。
 
@@ -32,7 +32,14 @@ Generated ABI 与网络协议是独立版本轴：3.0 使用 **Protocol v2 / min
 没有声明上下文的静态 Unary 方法，在 singleton 已完成构造、无服务端 interceptor、使用默认异常映射器、无认证身份、
 无 metadata 且当前没有外层 ambient 时，跳过快照和 AsyncLocal 安装。其入站 deadline 和取消检查仍然有效。
 OneWay、流式、动态模块、其他服务生命周期、首次工厂激活和缺少该生成标记的手写 stub 保留完整上下文。
-生成执行器在解码后检查接收时冻结的 deadline；开发期 `prepared-contract-v2` 必须和运行时一起重编为 v3。
+生成执行器在解码后检查接收时冻结的 deadline；开发期 `prepared-contract-v2` 和 `v3` 的生成程序集必须和运行时一起重编为 v4。
+
+只需要不可变信息时，改用最后一个参数 `SharpLinkCallContextValue context = default`。
+它同样不参与 wire identity。已激活的静态 Unary singleton 在没有 interceptor、自定义异常映射器或外层调用作用域时，
+直接收到值，不安装 `Current`；即使请求包含认证身份和 metadata 也是如此。
+流式、动态服务、工厂激活和配置了中间件的调用从各自的正常上下文投影同一组事实。两种参数只能选一种。
+显式值不能让已有的 `SharpLinkAuthorization.Require…` 或普通 typed proxy 自动找到父调用；
+依赖这些 ambient 行为时保留 snapshot，或改为[逐次传父调用上限](calls-and-streaming.md#显式调用上下文与子调用)。
 
 ## 历史参考：1.1.1 → 2.0
 

@@ -70,6 +70,7 @@ internal sealed record RpcParameterModel(
     string? StreamItemEnumUnderlyingType,
     Location? Location)
 {
+    internal bool IsCallContextValue => IsCallContext && Type == "global::SharpLink.Abstractions.SharpLinkCallContextValue";
     internal bool IsControl => IsCancellationToken || IsCallContext;
 }
 

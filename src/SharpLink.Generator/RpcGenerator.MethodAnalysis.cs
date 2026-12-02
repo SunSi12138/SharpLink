@@ -34,7 +34,7 @@ public partial class RpcGenerator
             if (!HasValidCallContextParameter(method) || HasContextOverloadCollision(symbol, method))
             {
                 list.Add(new InvalidRpcMethodModel(InvalidRpcMethodKind.ContractMember, method.Name,
-                    "a server-injected SharpLinkCallContextSnapshot must be the last parameter, default to null, and not distinguish overloads on the wire",
+                    "a server-injected call context must be the last parameter, use its default value, and not distinguish overloads on the wire",
                     method.Locations.FirstOrDefault()));
             }
             if (HasByReferenceSignature(method))

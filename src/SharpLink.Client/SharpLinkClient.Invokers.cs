@@ -4,7 +4,8 @@ internal sealed partial class SharpLinkClient
 {
     internal ValueTask<TResponse> InvokeUnary<TRequest, TResponse>(RpcMethodDescriptor method,
         in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
-        SharpLinkMetadata? metadata, CancellationToken cancellationToken, NStudyPreparedSite prepared)
+        SharpLinkMetadata? metadata, CancellationToken cancellationToken, NStudyPreparedSite prepared,
+        in SharpLinkCallContextValue parent = default)
     {
         ArgumentNullException.ThrowIfNull(requestCodec);
         ArgumentNullException.ThrowIfNull(responseCodec);
@@ -12,7 +13,7 @@ internal sealed partial class SharpLinkClient
         RequireNStudyShape(method);
         var interceptors = CaptureInterceptorGenerationForInvocation();
         var control = ResolveCallControlForInvocation(
-            method, metadata, includeClientDefault: true, interceptors) with
+            method, metadata, includeClientDefault: true, interceptors, in parent) with
         { PreparedSite = prepared };
         var telemetryEnabled = SharpLinkTelemetry.ClientCallsEnabled;
         Interlocked.Increment(ref _activeLogicalInvocations);

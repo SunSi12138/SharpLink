@@ -48,6 +48,7 @@ namespace SharpLink.Abstractions
     public interface IRpcContractChannel
     {
         SharpLink.Abstractions.IRpcRuntimeContext RuntimeContext { get; }
+        System.Threading.Tasks.ValueTask<TResponse> InvokeChildUnaryAsync<TRequest, TResponse>(SharpLink.Abstractions.RpcMethodDescriptor method, in TRequest request, SharpLink.Abstractions.IRpcCodec<TRequest> requestCodec, SharpLink.Abstractions.IRpcCodec<TResponse> responseCodec, in SharpLink.Abstractions.SharpLinkCallContextValue parent, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default);
         System.Threading.Tasks.ValueTask<TResponse> InvokeClientStreamingAsync<TRequest, TResponse, TStreams>(SharpLink.Abstractions.RpcMethodDescriptor method, in TRequest request, SharpLink.Abstractions.IRpcCodec<TRequest> requestCodec, SharpLink.Abstractions.IRpcCodec<TResponse> responseCodec, in TStreams streams, SharpLink.Sdk.SharpLinkMetadata? metadata, System.Threading.CancellationToken cancellationToken = default)
             where TStreams :  struct, SharpLink.Abstractions.IRpcClientStreamWriter;
         System.Collections.Generic.IAsyncEnumerable<TResponse> InvokeDuplexStreamingAsync<TRequest, TResponse, TStreams>(SharpLink.Abstractions.RpcMethodDescriptor method, in TRequest request, SharpLink.Abstractions.IRpcCodec<TRequest> requestCodec, SharpLink.Abstractions.IRpcCodec<TResponse> responseCodec, in TStreams streams, SharpLink.Sdk.SharpLinkMetadata? metadata, System.Threading.CancellationToken cancellationToken = default)
@@ -510,14 +511,15 @@ namespace SharpLink.Abstractions
         public static void WriteUnmanaged<T>(System.Buffers.IBufferWriter<byte> writer, in T value)
             where T :  unmanaged { }
     }
+    public readonly struct RpcGeneratedEntryDeadline
+    {
+        public SharpLink.Abstractions.SharpLinkCallContextValue GetCallContextValue() { }
+        public void ThrowIfExpired() { }
+    }
     public readonly struct RpcGeneratedLengthToken : System.IEquatable<SharpLink.Abstractions.RpcGeneratedLengthToken>
     {
         public RpcGeneratedLengthToken(int Offset) { }
         public int Offset { get; init; }
-    }
-    public readonly struct RpcGeneratedEntryDeadline
-    {
-        public void ThrowIfExpired() { }
     }
     public delegate System.Threading.Tasks.ValueTask RpcGeneratedMethodExecutor(object service, SharpLink.Abstractions.IRpcGeneratedServerBridge bridge, in SharpLink.Abstractions.RpcMethodDescriptor method, long requestId, System.Buffers.ReadOnlySequence<byte> arguments, System.Buffers.IBufferWriter<byte>? output, System.Threading.CancellationToken cancellationToken, in SharpLink.Abstractions.RpcGeneratedEntryDeadline entryDeadline = default);
     public readonly struct RpcGeneratedPreparedMethod : System.IEquatable<SharpLink.Abstractions.RpcGeneratedPreparedMethod>
@@ -526,6 +528,7 @@ namespace SharpLink.Abstractions
         public bool CanOmitCallContext { get; init; }
         public SharpLink.Abstractions.RpcMethodDescriptor Descriptor { get; init; }
         public SharpLink.Abstractions.RpcGeneratedMethodExecutor Execute { get; init; }
+        public bool UsesCallContextValue { get; init; }
     }
     public enum RpcGeneratedWireType : byte
     {
@@ -708,6 +711,12 @@ namespace SharpLink.Abstractions
         public SharpLink.Abstractions.SharpLinkAuthenticationContext? Authentication { get; }
         public SharpLink.Sdk.SharpLinkMetadata? Metadata { get; }
         public string SessionId { get; }
+    }
+    public readonly struct SharpLinkCallContextValue
+    {
+        public SharpLink.Abstractions.SharpLinkAuthenticationContext? Authentication { get; }
+        public SharpLink.Sdk.SharpLinkMetadata? Metadata { get; }
+        public string? SessionId { get; }
     }
     public readonly struct SharpLinkCircuitBreakerPolicySnapshot : System.IEquatable<SharpLink.Abstractions.SharpLinkCircuitBreakerPolicySnapshot>
     {
@@ -984,7 +993,7 @@ namespace SharpLink.Abstractions
     }
     public static class SharpLinkGeneratedManifestVersions
     {
-        public const string AbiIdentity = "sharplink-3.0-api5-prepared-contract-v3";
+        public const string AbiIdentity = "sharplink-3.0-api5-prepared-contract-v4";
         public const int Api = 5;
         public const int Protocol = 2;
     }

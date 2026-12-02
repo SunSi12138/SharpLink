@@ -160,7 +160,8 @@ public partial class RpcGenerator
         if (method.Parameters.FirstOrDefault(static p => p.IsCallContext) is { } injected)
         {
             var name = EscapeIdentifier(injected.Name);
-            sb.AppendLine($"        if ({name} is not null) throw new global::System.ArgumentException(\"Call context is supplied by the server.\", nameof({name}));");
+            var supplied = injected.IsCallContextValue ? $"{name}.SessionId" : name;
+            sb.AppendLine($"        if ({supplied} is not null) throw new global::System.ArgumentException(\"Call context is supplied by the server.\", nameof({name}));");
         }
         sb.AppendLine($"        var {requestLocal} = {requestValue};");
         if (streamParameters.Length != 0 || method.IsOneWay)

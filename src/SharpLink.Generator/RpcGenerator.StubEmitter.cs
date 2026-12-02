@@ -183,8 +183,9 @@ public partial class RpcGenerator
         foreach (var method in model.Methods)
         {
             sb.AppendLine($"            case {method.Hash}L:");
-            var demand = GetMethodKind(method) == "Unary" && !method.Parameters.Any(p => p.IsCallContext)
-                ? " { CanOmitCallContext = true }" : "";
+            var demand = GetMethodKind(method) != "Unary" ? "" :
+                method.Parameters.Any(p => p.IsCallContextValue) ? " { CanOmitCallContext = true, UsesCallContextValue = true }" :
+                method.Parameters.Any(p => p.IsCallContext) ? "" : " { CanOmitCallContext = true }";
             sb.AppendLine($"                method = new({GetMethodDescriptorExpression(model, method)}, __Invoke_{GetMethodSuffix(method)}){demand};");
             sb.AppendLine("                return true;");
         }
@@ -286,10 +287,13 @@ public partial class RpcGenerator
             }
 
             sb.AppendLine("                bridge.EnsureUserCodeEntry(requestId);");
-            if (GetMethodKind(method) == "Unary" && !method.Parameters.Any(p => p.IsCallContext))
+            if (GetMethodKind(method) == "Unary" && !method.Parameters.Any(p => p.IsCallContext && !p.IsCallContextValue))
                 sb.AppendLine("                entryDeadline.ThrowIfExpired();");
             foreach (var p in method.Parameters.Where(p => p.IsCallContext))
-                sb.AppendLine($"                arg_{p.Name} = global::SharpLink.Abstractions.SharpLinkCallContext.Current ?? throw new global::System.InvalidOperationException(\"The server did not supply a call context.\");");
+                if (p.IsCallContextValue)
+                    sb.AppendLine($"                arg_{p.Name} = entryDeadline.GetCallContextValue();");
+                else
+                    sb.AppendLine($"                arg_{p.Name} = global::SharpLink.Abstractions.SharpLinkCallContext.Current ?? throw new global::System.InvalidOperationException(\"The server did not supply a call context.\");");
             var callArgs = string.Join(", ", method.Parameters.Select(p => p.IsStream ? $"stream_{p.Name}" : $"arg_{p.Name}"));
             var callLine = $"impl.{EscapeIdentifier(method.Name)}({callArgs})";
 

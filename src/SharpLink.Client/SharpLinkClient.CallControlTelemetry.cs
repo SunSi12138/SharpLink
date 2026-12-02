@@ -12,7 +12,8 @@ internal sealed partial class SharpLinkClient
         RpcMethodDescriptor method,
         SharpLinkMetadata? metadata,
         bool includeClientDefault,
-        ClientInterceptorGeneration interceptors)
+        ClientInterceptorGeneration interceptors,
+        in SharpLinkCallContextValue parent = default)
     {
         ArgumentNullException.ThrowIfNull(interceptors);
         var lifetimeSource = ClientCallLifetimeSource.None;
@@ -24,7 +25,8 @@ internal sealed partial class SharpLinkClient
                 method.HasMethodTimeout,
                 method.MethodTimeout,
                 ref lifetimeSource,
-                allocateSharedLogicalCall: MayObserveSharedLogicalCallAcrossParticipants(method, interceptors));
+                allocateSharedLogicalCall: MayObserveSharedLogicalCallAcrossParticipants(method, interceptors),
+                parent: in parent);
             return CaptureRetryGenerationForInvocation(method, control);
         }
         catch (SharpLinkException exception)

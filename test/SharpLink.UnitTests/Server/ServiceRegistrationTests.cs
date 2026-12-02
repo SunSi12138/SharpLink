@@ -235,7 +235,7 @@ public partial class ServiceRegistrationTests
                     null,
                     CancellationToken.None,
                     new SharpLinkCallContextSnapshot(connection.Session.Id, authentication: null),
-                    default(RpcDeadline)
+                    default(RpcDeadline), null
                 ]) ?? throw new InvalidOperationException("server invocation did not return a ValueTask"));
             }
         }

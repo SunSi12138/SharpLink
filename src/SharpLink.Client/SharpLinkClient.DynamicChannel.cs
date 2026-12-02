@@ -7,14 +7,15 @@ internal static class SharpLinkModuleRpcChannel
     internal static ValueTask<TResponse> InvokeUnaryWithModule<TRequest, TResponse>(SharpLinkClient inner,
         SharpLinkDynamicModule module, RpcMethodDescriptor method, in TRequest request,
         IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec, SharpLinkMetadata? metadata,
-        CancellationToken cancellationToken, SharpLinkClient.NStudyPreparedSite prepared)
+        CancellationToken cancellationToken, SharpLinkClient.NStudyPreparedSite prepared,
+        in SharpLinkCallContextValue parent = default)
     {
         if (!module.TryAcquire(false, out var lease))
             return ValueTask.FromException<TResponse>(Draining());
         var combined = Combine(cancellationToken, module.ForcedCancellation);
         try
         {
-            var call = inner.InvokeUnary(method, request, requestCodec, responseCodec, metadata, combined.Token, prepared);
+            var call = inner.InvokeUnary(method, request, requestCodec, responseCodec, metadata, combined.Token, prepared, in parent);
             if (call.IsCompletedSuccessfully)
             {
                 lease.Dispose();

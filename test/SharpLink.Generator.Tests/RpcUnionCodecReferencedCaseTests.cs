@@ -47,12 +47,12 @@ namespace SharpLink.Abstractions
             support,
             101UL,
             202UL,
-            "sharplink-3.0-api5-prepared-contract-v3");
+            "sharplink-3.0-api5-prepared-contract-v4");
         var secondOwner = CreateReferencedUnionCaseOwner(
             support,
             303UL,
             404UL,
-            "sharplink-3.0-api5-prepared-contract-v3");
+            "sharplink-3.0-api5-prepared-contract-v4");
         var incompatibleOwner = CreateReferencedUnionCaseOwner(
             support,
             101UL,

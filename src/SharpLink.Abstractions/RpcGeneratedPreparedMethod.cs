@@ -6,6 +6,8 @@ public readonly record struct RpcGeneratedPreparedMethod(
 {
     /// <summary>The generated Unary body accepts an explicit entry deadline and requires no ambient snapshot.</summary>
     public bool CanOmitCallContext { get; init; }
+    /// <summary>The generated body reads immutable invocation facts by value.</summary>
+    public bool UsesCallContextValue { get; init; }
 }
 
 /// <summary>Runs an already-selected generated body using the registration's bound Codecs.</summary>
@@ -16,16 +18,30 @@ public delegate ValueTask RpcGeneratedMethodExecutor(object service, IRpcGenerat
 /// <summary>Checks the receiver's frozen deadline at generated user-code entry when no ambient context is installed.</summary>
 public readonly struct RpcGeneratedEntryDeadline
 {
-    private readonly RpcDeadline _deadline;
-    private readonly TimeProvider? _clock;
+    private readonly SharpLinkCallContextValue _value;
 
     internal RpcGeneratedEntryDeadline(RpcDeadline deadline, TimeProvider clock)
-        => (_deadline, _clock) = (deadline, clock);
+        : this(new SharpLinkCallContextValue(null, null, null, deadline, clock)) { }
+
+    internal RpcGeneratedEntryDeadline(in SharpLinkCallContextValue value) => _value = value;
+
+    internal SharpLinkAuthenticationContext? Authentication => _value.Authentication;
+
+    /// <summary>Supplies the value parameter from this invocation, including from the middleware scope when one exists.</summary>
+    public SharpLinkCallContextValue GetCallContextValue()
+    {
+        if (_value.SessionId is not null)
+            return _value;
+        var snapshot = SharpLinkCallContext.Current ??
+            throw new InvalidOperationException("The server did not supply a call context.");
+        return new SharpLinkCallContextValue(snapshot.SessionId, snapshot.Authentication, snapshot.Metadata,
+            snapshot.LocalRpcDeadline, snapshot.DeadlineTimeProvider);
+    }
 
     /// <summary>Throws DeadlineExceeded if decoding consumed the remaining request budget.</summary>
     public void ThrowIfExpired()
     {
-        if (_clock is not null && _deadline.IsExpired(_clock))
+        if (_value.Clock is { } clock && _value.Deadline.IsExpired(clock))
             throw new SharpLinkException(SharpLinkErrorCode.DeadlineExceeded, "Request deadline exceeded.");
     }
 }
