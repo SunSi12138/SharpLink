@@ -56,7 +56,7 @@ Server 不拥有：
 1. Builder 收集 transport/listener、service registration、auth、interceptor、admission 和 Runtime Context 相关配置。
 2. Build 验证并冻结配置，形成稳定的服务 Registry 与实例级 policy。
 3. Run/Start 打开 listener，接受物理连接，并为每条连接建立 Runtime Session 与服务端 connection state。
-4. 每次调用根据生成 Descriptor/Stub 与 Registry 建立 invocation state 和 `SharpLinkCallContext`。
+4. 每次调用根据生成 Descriptor/Stub 与 Registry 建立 invocation state；服务端按方法与中间件需求安装 `SharpLinkCallContext`。
 5. Streaming 的服务实例/Scope 和调用状态保持到整条流真正终止，而不是只保持到方法返回一个 enumerable/stream handle。
 6. Stop/Draining 停止接收新工作，并按 grace 规则等待已接收调用；listener、Session 和其他 framework/transport teardown 可以在有界停止流程中完成。无法协作终止的 invocation 可以晚于 `StopAsync` 返回，仍被这些调用持有的 service graph、Scope 或旧 generation 必须继续保留，并在最后一个 owner 释放后延迟清理。
 

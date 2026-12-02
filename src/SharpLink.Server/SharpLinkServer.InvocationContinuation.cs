@@ -130,15 +130,15 @@ internal sealed partial class SharpLinkServer
 
         if (!hasReturnPayload)
         {
-            var callContext = CreateCallContext(
+            var callContext = CreateCallContextIfNeeded(
                 connection, method, requestId,
-                request.RpcDeadline, request.Metadata, invokeToken);
+                request.RpcDeadline, request.Metadata, invokeToken, facts.CanOmitCallContext);
             try
             {
-                using var callContextScope = SharpLinkCallContext.Push(callContext);
+                using var callContextScope = callContext is null ? default : SharpLinkCallContext.Push(callContext);
                 var invokeTask = InvokeServiceAsync(
                     connection, session, facts, binding, callState, requestId,
-                    request.Arguments, output: null, invokeToken, callContext);
+                    request.Arguments, output: null, invokeToken, callContext, request.RpcDeadline);
                 if (!invokeTask.IsCompletedSuccessfully)
                 {
                     callState = EnsureTrackedCallState(
@@ -217,7 +217,7 @@ internal sealed partial class SharpLinkServer
                         requestId,
                         MapServiceException(
                             exception,
-                            callContext,
+                            callContext ?? connection.GetCallContextSnapshot(request.RpcDeadline, null),
                             session,
                             method,
                             requestId,
@@ -243,15 +243,15 @@ internal sealed partial class SharpLinkServer
         var ownsWriter = true;
         var token = writer.BeginPacket(
             ProtocolV2FrameType.Response, ProtocolV2FrameFlags.None, unchecked((ulong)requestId));
-        var responseCallContext = CreateCallContext(
+        var responseCallContext = CreateCallContextIfNeeded(
             connection, method, requestId,
-            request.RpcDeadline, request.Metadata, invokeToken);
+            request.RpcDeadline, request.Metadata, invokeToken, facts.CanOmitCallContext);
         try
         {
-            using var callContextScope = SharpLinkCallContext.Push(responseCallContext);
+            using var callContextScope = responseCallContext is null ? default : SharpLinkCallContext.Push(responseCallContext);
             var invokeTask = InvokeServiceAsync(
                 connection, session, facts, binding, callState, requestId,
-                request.Arguments, writer, invokeToken, responseCallContext);
+                request.Arguments, writer, invokeToken, responseCallContext, request.RpcDeadline);
             // The generated inline response returns default. A suspended writer may already have
             // finished by this check; consume its source before transferring ownership of the frame.
             if (invokeTask != ValueTask.CompletedTask)
@@ -365,7 +365,7 @@ internal sealed partial class SharpLinkServer
                     requestId,
                     MapServiceException(
                         exception,
-                        responseCallContext,
+                        responseCallContext ?? connection.GetCallContextSnapshot(request.RpcDeadline, null),
                         session,
                         method,
                         requestId,

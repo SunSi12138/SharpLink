@@ -267,7 +267,7 @@ public partial class SharpLinkServerInvocationTests
         }
 
         private static ValueTask Execute(object service, IRpcGeneratedServerBridge bridge, in RpcMethodDescriptor method,
-            long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken)
+            long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)
             => Fail();
 
         private static ValueTask Fail()
@@ -288,7 +288,7 @@ public partial class SharpLinkServerInvocationTests
         }
 
         private static ValueTask Execute(object service, IRpcGeneratedServerBridge bridge, in RpcMethodDescriptor method,
-            long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken)
+            long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)
             => Throw();
 
         private static ValueTask Throw()
@@ -310,7 +310,7 @@ public partial class SharpLinkServerInvocationTests
         }
 
         private ValueTask Execute(object service, IRpcGeneratedServerBridge bridge, in RpcMethodDescriptor method,
-            long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken)
+            long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)
         {
             output!.Write([ResponseByte]);
             return completion?.Invoke() ?? ValueTask.CompletedTask;
@@ -338,7 +338,7 @@ public partial class SharpLinkServerInvocationTests
         }
 
         private ValueTask Execute(object service, IRpcGeneratedServerBridge bridge, in RpcMethodDescriptor method,
-            long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken)
+            long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)
         {
             if (Interlocked.Increment(ref _invocationCount) != 1)
                 return ValueTask.CompletedTask;

@@ -54,7 +54,7 @@ public partial class RpcGenerator
     private static readonly DiagnosticDescriptor ControlParameterOrderRule = new(
         id: "SHARPLINK008",
         title: "Invalid RPC CancellationToken Position",
-        messageFormat: "RPC method '{0}' must place CancellationToken last",
+        messageFormat: "RPC method '{0}' must place CancellationToken last, except for an optional server-injected call context",
         category: "SharpLink.Generator",
         defaultSeverity: DiagnosticSeverity.Error,
         isEnabledByDefault: true);

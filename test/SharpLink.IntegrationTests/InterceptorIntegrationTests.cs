@@ -1080,7 +1080,7 @@ public interface IInterceptorTestService : IService
 {
     [Idempotent]
     [NonCancellable]
-    ValueTask<string> DescribeAsync(int value);
+    ValueTask<string> DescribeAsync(int value, SharpLinkCallContextSnapshot? callContext = null);
     [NonCancellable]
     ValueTask<int> DescribeNumberAsync(int value);
     [NonCancellable]
@@ -1139,9 +1139,9 @@ public sealed class InterceptorTestService : IInterceptorTestService
 
     public static void ReleaseDelayedCall() => Volatile.Read(ref s_delayedCallRelease).TrySetResult(true);
 
-    public ValueTask<string> DescribeAsync(int value)
+    public ValueTask<string> DescribeAsync(int value, SharpLinkCallContextSnapshot? callContext = null)
     {
-        var context = SharpLinkCallContext.Current;
+        var context = callContext;
         var source = context?.Metadata is { Count: > 0 } metadata
             ? metadata[0].Value
             : "missing";

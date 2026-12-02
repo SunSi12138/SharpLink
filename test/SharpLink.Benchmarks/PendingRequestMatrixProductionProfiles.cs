@@ -605,7 +605,7 @@ internal static partial class PendingRequestMatrixEvidenceRunner
 public interface IPendingProductionSaturationRpc : IService
 {
     [NonCancellable]
-    ValueTask<int> QuickAsync(int value);
+    ValueTask<int> QuickAsync(int value, SharpLinkCallContextSnapshot? callContext = null);
 
     ValueTask<int> HoldAsync(int value, CancellationToken cancellationToken = default);
 
@@ -623,9 +623,9 @@ public sealed class PendingProductionSaturationRpcService : IPendingProductionSa
     public int EnteredCount => Volatile.Read(ref _enteredCount);
     public string? LastSessionId => Volatile.Read(ref _lastSessionId);
 
-    public ValueTask<int> QuickAsync(int value)
+    public ValueTask<int> QuickAsync(int value, SharpLinkCallContextSnapshot? callContext = null)
     {
-        Volatile.Write(ref _lastSessionId, SharpLinkCallContext.Current?.SessionId);
+        Volatile.Write(ref _lastSessionId, callContext?.SessionId);
         return ValueTask.FromResult(value);
     }
 

@@ -108,7 +108,7 @@ public interface IStaticCancellationService : IService
     IAsyncEnumerable<int> ReadAsync(CancellationToken cancellationToken);
 
     [NonCancellable]
-    ValueTask<string> GetSessionIdAsync();
+    ValueTask<string> GetSessionIdAsync(SharpLinkCallContextSnapshot? callContext = null);
 }
 
 [RpcService]
@@ -122,8 +122,8 @@ public sealed class StaticCancellationService : IStaticCancellationService
     public IAsyncEnumerable<int> ReadAsync(CancellationToken cancellationToken)
         => new CooperativeStream(this);
 
-    public ValueTask<string> GetSessionIdAsync()
-        => ValueTask.FromResult(SharpLinkCallContext.Current?.SessionId ?? "missing-session");
+    public ValueTask<string> GetSessionIdAsync(SharpLinkCallContextSnapshot? callContext = null)
+        => ValueTask.FromResult(callContext?.SessionId ?? "missing-session");
 
     private sealed class CooperativeStream(StaticCancellationService owner) : IAsyncEnumerable<int>
     {

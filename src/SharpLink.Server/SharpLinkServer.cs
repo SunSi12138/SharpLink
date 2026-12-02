@@ -182,11 +182,27 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
         RpcDeadline deadline,
         SharpLinkMetadata? metadata,
         CancellationToken cancellationToken)
+        => CreateCallContextIfNeeded(connection, method, requestId, deadline, metadata, cancellationToken,
+            canOmit: false)!;
+
+    private SharpLinkCallContextSnapshot? CreateCallContextIfNeeded(
+        ServerConnectionState connection,
+        RpcMethodDescriptor method,
+        long requestId,
+        RpcDeadline deadline,
+        SharpLinkMetadata? metadata,
+        CancellationToken cancellationToken,
+        bool canOmit)
     {
         var session = connection.Session;
         var interceptors = Volatile.Read(ref _serverInterceptorGeneration);
         if (interceptors.Count == 0)
+        {
+            if (canOmit && metadata is null && connection.AuthenticationContext is null &&
+                SharpLinkCallContext.Current is null)
+                return null;
             return connection.GetCallContextSnapshot(deadline, metadata);
+        }
 
         if (method.Kind != RpcMethodKind.OneWay)
         {

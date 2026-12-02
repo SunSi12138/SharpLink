@@ -515,10 +515,15 @@ namespace SharpLink.Abstractions
         public RpcGeneratedLengthToken(int Offset) { }
         public int Offset { get; init; }
     }
-    public delegate System.Threading.Tasks.ValueTask RpcGeneratedMethodExecutor(object service, SharpLink.Abstractions.IRpcGeneratedServerBridge bridge, in SharpLink.Abstractions.RpcMethodDescriptor method, long requestId, System.Buffers.ReadOnlySequence<byte> arguments, System.Buffers.IBufferWriter<byte>? output, System.Threading.CancellationToken cancellationToken);
+    public readonly struct RpcGeneratedEntryDeadline
+    {
+        public void ThrowIfExpired() { }
+    }
+    public delegate System.Threading.Tasks.ValueTask RpcGeneratedMethodExecutor(object service, SharpLink.Abstractions.IRpcGeneratedServerBridge bridge, in SharpLink.Abstractions.RpcMethodDescriptor method, long requestId, System.Buffers.ReadOnlySequence<byte> arguments, System.Buffers.IBufferWriter<byte>? output, System.Threading.CancellationToken cancellationToken, in SharpLink.Abstractions.RpcGeneratedEntryDeadline entryDeadline = default);
     public readonly struct RpcGeneratedPreparedMethod : System.IEquatable<SharpLink.Abstractions.RpcGeneratedPreparedMethod>
     {
         public RpcGeneratedPreparedMethod(SharpLink.Abstractions.RpcMethodDescriptor Descriptor, SharpLink.Abstractions.RpcGeneratedMethodExecutor Execute) { }
+        public bool CanOmitCallContext { get; init; }
         public SharpLink.Abstractions.RpcMethodDescriptor Descriptor { get; init; }
         public SharpLink.Abstractions.RpcGeneratedMethodExecutor Execute { get; init; }
     }
@@ -979,7 +984,7 @@ namespace SharpLink.Abstractions
     }
     public static class SharpLinkGeneratedManifestVersions
     {
-        public const string AbiIdentity = "sharplink-3.0-api5-prepared-contract-v2";
+        public const string AbiIdentity = "sharplink-3.0-api5-prepared-contract-v3";
         public const int Api = 5;
         public const int Protocol = 2;
     }

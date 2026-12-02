@@ -596,7 +596,7 @@ public interface ITestService : IService
     [Sdk.Timeout(2)]
     ValueTask<string> DescribeCallAsync(
         int value,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken, SharpLinkCallContextSnapshot? callContext = null);
     [NonCancellable]
     ValueTask<Person> EchoAsync(Person person);
     [NonCancellable]
@@ -747,9 +747,9 @@ public class TestService : ITestService
 
     public ValueTask<string> DescribeCallAsync(
         int value,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, SharpLinkCallContextSnapshot? callContext = null)
     {
-        var context = SharpLinkCallContext.Current;
+        var context = callContext;
         var tenant = context?.Metadata is { Count: > 0 } metadata
             ? metadata[0].Value
             : "missing";

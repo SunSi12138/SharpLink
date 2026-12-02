@@ -413,7 +413,7 @@ internal sealed partial class SharpLinkServer
         ServerCallCancellationState callState,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         ServerConnectionState connection,
-        SharpLinkCallContextSnapshot callContext,
+        SharpLinkCallContextSnapshot? callContext,
         RpcMethodDescriptor method,
         CancellationToken cancellationToken,
         ServerDispatchPermit requestPermit)
@@ -434,7 +434,7 @@ internal sealed partial class SharpLinkServer
         ServerCallCancellationState callState,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         ServerConnectionState connection,
-        SharpLinkCallContextSnapshot callContext,
+        SharpLinkCallContextSnapshot? callContext,
         RpcMethodDescriptor method,
         CancellationToken cancellationToken,
         TOwner requestPermit)
@@ -487,7 +487,7 @@ internal sealed partial class SharpLinkServer
                     requestId,
                     MapServiceException(
                         e,
-                        callContext,
+                        callContext ?? connection.GetCallContextSnapshot(callState.Deadline, null),
                         session,
                         method,
                         requestId,
@@ -520,7 +520,7 @@ internal sealed partial class SharpLinkServer
         ServerCallCancellationState callState,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         ServerConnectionState connection,
-        SharpLinkCallContextSnapshot callContext,
+        SharpLinkCallContextSnapshot? callContext,
         RpcMethodDescriptor method,
         CancellationToken cancellationToken,
         ServerDispatchPermit requestPermit)
@@ -543,7 +543,7 @@ internal sealed partial class SharpLinkServer
         ServerCallCancellationState callState,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         ServerConnectionState connection,
-        SharpLinkCallContextSnapshot callContext,
+        SharpLinkCallContextSnapshot? callContext,
         RpcMethodDescriptor method,
         CancellationToken cancellationToken,
         TOwner requestPermit)
@@ -615,7 +615,7 @@ internal sealed partial class SharpLinkServer
                     requestId,
                     MapServiceException(
                         e,
-                        callContext,
+                        callContext ?? connection.GetCallContextSnapshot(callState.Deadline, null),
                         session,
                         method,
                         requestId,

@@ -191,7 +191,7 @@ public interface IExtensionFaultService : IService
     ValueTask<int> FailOnceAsync();
 
     [NonCancellable]
-    ValueTask<string> GetSessionIdAsync();
+    ValueTask<string> GetSessionIdAsync(SharpLinkCallContextSnapshot? callContext = null);
 
     [NonCancellable]
     ValueTask<int> ConsumeClientSerializeFaultAsync(ClientSerializeFaultPayload value);
@@ -249,11 +249,11 @@ public sealed class ExtensionFaultService : IExtensionFaultService, IAsyncDispos
             : ValueTask.FromResult(42);
     }
 
-    public ValueTask<string> GetSessionIdAsync()
+    public ValueTask<string> GetSessionIdAsync(SharpLinkCallContextSnapshot? callContext = null)
     {
         Interlocked.Increment(ref _invocations);
         return ValueTask.FromResult(
-            SharpLinkCallContext.Current?.SessionId ?? "missing-session");
+            callContext?.SessionId ?? "missing-session");
     }
 
     public ValueTask<int> ConsumeClientSerializeFaultAsync(ClientSerializeFaultPayload value)

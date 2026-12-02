@@ -157,6 +157,11 @@ public partial class RpcGenerator
 
         sb.AppendLine($"    public {method.DisplayReturnType} {EscapeIdentifier(method.Name)}({parameterList})");
         sb.AppendLine("    {");
+        if (method.Parameters.FirstOrDefault(static p => p.IsCallContext) is { } injected)
+        {
+            var name = EscapeIdentifier(injected.Name);
+            sb.AppendLine($"        if ({name} is not null) throw new global::System.ArgumentException(\"Call context is supplied by the server.\", nameof({name}));");
+        }
         sb.AppendLine($"        var {requestLocal} = {requestValue};");
         if (streamParameters.Length != 0 || method.IsOneWay)
             sb.AppendLine($"        var {streamsLocal} = {streamsValue};");
@@ -456,7 +461,7 @@ public partial class RpcGenerator
 
     private static RpcParameterModel[] GetPayloadParameters(RpcMethodModel method)
         => method.Parameters
-            .Where(static parameter => !parameter.IsStream && !parameter.IsCancellationToken)
+            .Where(static parameter => !parameter.IsStream && !parameter.IsControl)
             .ToArray();
 
     private static RpcParameterModel[] GetStreamParameters(RpcMethodModel method)

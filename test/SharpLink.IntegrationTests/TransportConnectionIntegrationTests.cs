@@ -633,15 +633,15 @@ public interface IConnectionBehaviorService : IService
     ValueTask<int> SlowAsync(int delayMs, CancellationToken cancellationToken = default);
     IAsyncEnumerable<int> SlowRangeAsync(int count, int delayMs, CancellationToken cancellationToken = default);
     [NonCancellable]
-    ValueTask<string> GetAuthenticationSummaryAsync();
+    ValueTask<string> GetAuthenticationSummaryAsync(SharpLinkCallContextSnapshot? callContext = null);
     [NonCancellable]
-    ValueTask<string> GetAuthenticationDetailsAsync();
+    ValueTask<string> GetAuthenticationDetailsAsync(SharpLinkCallContextSnapshot? callContext = null);
     [NonCancellable]
-    ValueTask<int> RequireScopeAsync(string scope);
+    ValueTask<int> RequireScopeAsync(string scope, SharpLinkCallContextSnapshot? callContext = null);
     [NonCancellable]
-    ValueTask<int> RequireTenantAsync(string tenantId);
+    ValueTask<int> RequireTenantAsync(string tenantId, SharpLinkCallContextSnapshot? callContext = null);
     [NonCancellable]
-    ValueTask<int> RequireActiveTokenAsync(long unixSeconds);
+    ValueTask<int> RequireActiveTokenAsync(long unixSeconds, SharpLinkCallContextSnapshot? callContext = null);
 }
 
 [RpcService]
@@ -684,17 +684,17 @@ public sealed class ConnectionBehaviorService : IConnectionBehaviorService
         }
     }
 
-    public ValueTask<string> GetAuthenticationSummaryAsync()
+    public ValueTask<string> GetAuthenticationSummaryAsync(SharpLinkCallContextSnapshot? callContext = null)
     {
-        var context = SharpLinkCallContext.Current?.Authentication;
+        var context = callContext?.Authentication;
         var subject = context?.Subject ?? "<null>";
         var role = context?.GetClaim("role") ?? "<null>";
         return ValueTask.FromResult($"{subject}|{role}");
     }
 
-    public ValueTask<string> GetAuthenticationDetailsAsync()
+    public ValueTask<string> GetAuthenticationDetailsAsync(SharpLinkCallContextSnapshot? callContext = null)
     {
-        var context = SharpLinkCallContext.Current?.Authentication;
+        var context = callContext?.Authentication;
         var tenantId = context?.TenantId ?? "<null>";
         var hasRead = context?.HasScope("rpc.read") ?? false;
         var hasWrite = context?.HasScope("rpc.write") ?? false;
@@ -702,19 +702,19 @@ public sealed class ConnectionBehaviorService : IConnectionBehaviorService
         return ValueTask.FromResult($"{tenantId}|{hasRead}|{hasWrite}|{expiresAt}");
     }
 
-    public ValueTask<int> RequireScopeAsync(string scope)
+    public ValueTask<int> RequireScopeAsync(string scope, SharpLinkCallContextSnapshot? callContext = null)
     {
         SharpLinkAuthorization.RequireScope(scope);
         return ValueTask.FromResult(1);
     }
 
-    public ValueTask<int> RequireTenantAsync(string tenantId)
+    public ValueTask<int> RequireTenantAsync(string tenantId, SharpLinkCallContextSnapshot? callContext = null)
     {
         SharpLinkAuthorization.RequireTenant(tenantId);
         return ValueTask.FromResult(1);
     }
 
-    public ValueTask<int> RequireActiveTokenAsync(long unixSeconds)
+    public ValueTask<int> RequireActiveTokenAsync(long unixSeconds, SharpLinkCallContextSnapshot? callContext = null)
     {
         SharpLinkAuthorization.RequireActiveToken(DateTimeOffset.FromUnixTimeSeconds(unixSeconds));
         return ValueTask.FromResult(1);
