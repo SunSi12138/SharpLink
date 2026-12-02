@@ -7,7 +7,7 @@ it for all five shapes. The historical directory, project and script names are r
 this is not a cross-version matrix and does not establish 2.0.3 ↔ 3.0 compatibility.
 
 SharpLink 3.0 uses Generated API 5 with the exact ABI identity
-`sharplink-3.0-api5-prepared-contract-v2`, independently of Protocol v2 minor and floor 6.
+`sharplink-3.0-api5-prepared-contract-v4`, independently of Protocol v2 minor and floor 6.
 The release boundary requires current-package interoperability
 and correct rejection of incompatible inputs, not successful cross-major interoperability.
 Protocol negotiation, ABI admission and contract-hash rejection have separate focused tests.

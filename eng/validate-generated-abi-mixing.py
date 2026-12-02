@@ -29,7 +29,7 @@ RESTORE_ERROR = re.compile(
 # legacy generated ABI surface. Unrelated CS0246 in fixture source must fail.
 ABI_MEMBER = re.compile(
     r"\b(?:IRpcStub|IRpcGeneratedServerBridge|IRpcChannel|IRpcContractChannel|IRpcCodecProvider|"
-    r"RpcGeneratedPreparedMethod|RpcGeneratedMethodExecutor|"
+    r"RpcGeneratedPreparedMethod|RpcGeneratedMethodExecutor|RpcGeneratedEntryDeadline|"
     r"SharpLinkGeneratedContractDescriptor|SharpLinkGeneratedManifestVersions|"
     r"IRpcGeneratedCodecFactory|ISharpLinkGeneratedAssemblyManifest|"
     r"InvokeUnaryAsync|InvokeOneWayAsync|InvokeClientStreamingAsync|"

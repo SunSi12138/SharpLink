@@ -12,10 +12,12 @@ internal sealed partial class SharpLinkServer
         ReadOnlySequence<byte> arguments,
         IRpcByteBufferWriter? output,
         CancellationToken cancellationToken,
-        SharpLinkCallContextSnapshot context)
+        SharpLinkCallContextSnapshot? context,
+        RpcDeadline deadline = default, SharpLinkMetadata? metadata = null)
     {
         var methodDescriptor = facts.Descriptor;
-        if (context.Authentication?.IsExpired() == true)
+        var authentication = context is null ? connection.AuthenticationContext : context.Authentication;
+        if (authentication?.IsExpired() == true)
         {
             // A valid connection can outlive its credential. A request already
             // expired here must not resolve a service factory or create a scope.
@@ -48,8 +50,13 @@ internal sealed partial class SharpLinkServer
         var execute = registration.GetNStudyExecutor(facts.ExecutorSlot);
         if (registration.TryGetStaticSingleton(connection.GeneratedBridge, requestId, out var singleton))
             return InvokeServiceTrackedAsync(execute, singleton, session, connection.GeneratedBridge,
-                requestId, arguments, output, cancellationToken, context, methodDescriptor);
+                requestId, arguments, output, cancellationToken, context, methodDescriptor,
+                context is not null ? default : facts.UsesCallContextValue
+                    ? new RpcGeneratedEntryDeadline(new SharpLinkCallContextValue(session.Id, authentication,
+                        metadata, deadline, _runtimeContext.TimeProvider))
+                    : new RpcGeneratedEntryDeadline(deadline, _runtimeContext.TimeProvider));
 
+        ArgumentNullException.ThrowIfNull(context);
         // Two-way typed inputs are finished at the invocation boundary for both
         // static and dynamic services. OneWay retains its existing physical join.
         var hasRequestStreams = registration.HasModule && oneWayInput;
@@ -304,8 +311,9 @@ internal sealed partial class SharpLinkServer
         ReadOnlySequence<byte> arguments,
         IRpcByteBufferWriter? output,
         CancellationToken cancellationToken,
-        SharpLinkCallContextSnapshot context,
-        RpcMethodDescriptor methodDescriptor)
+        SharpLinkCallContextSnapshot? context,
+        RpcMethodDescriptor methodDescriptor,
+        in RpcGeneratedEntryDeadline entryDeadline = default)
     {
         var telemetry = StartServerTelemetryCall(methodDescriptor, requestId);
         try
@@ -317,7 +325,7 @@ internal sealed partial class SharpLinkServer
             try
             {
                 invocation = InvokeServiceCoreAsync(execute, service, session, generatedBridge,
-                    requestId, arguments, output, cancellationToken, context, methodDescriptor);
+                    requestId, arguments, output, cancellationToken, context, methodDescriptor, in entryDeadline);
             }
             catch (Exception exception) when (inputOwner is not null)
             {
@@ -436,16 +444,17 @@ internal sealed partial class SharpLinkServer
         ReadOnlySequence<byte> arguments,
         IRpcByteBufferWriter? output,
         CancellationToken cancellationToken,
-        SharpLinkCallContextSnapshot context,
-        in RpcMethodDescriptor method)
+        SharpLinkCallContextSnapshot? context,
+        in RpcMethodDescriptor method,
+        in RpcGeneratedEntryDeadline entryDeadline)
     {
         // The credential can also expire while service acquisition awaits.
-        if (context.Authentication?.IsExpired() == true)
+        if ((context is null ? entryDeadline.Authentication : context.Authentication)?.IsExpired() == true)
             return ValueTask.FromException(CreateExpiredAuthenticationError());
         var interceptors = (context as SharpLinkServerInvocationContext)?.InterceptorGeneration as ServerInterceptorGeneration;
         if (interceptors is null || interceptors.Count == 0)
         {
-            return execute(service, generatedBridge, in method, requestId, arguments, output, cancellationToken);
+            return execute(service, generatedBridge, in method, requestId, arguments, output, cancellationToken, in entryDeadline);
         }
 
         return InvokeInterceptedWithOwnedArgumentsAsync(
@@ -458,7 +467,7 @@ internal sealed partial class SharpLinkServer
             arguments,
             output,
             cancellationToken,
-            (SharpLinkServerInvocationContext)context);
+            (SharpLinkServerInvocationContext)context!);
     }
 
     private static SharpLinkException CreateExpiredAuthenticationError()

@@ -119,6 +119,23 @@ public partial class SharpLinkServerInvocationTests
         }
     }
 
+    [Test]
+    public void ContextFreeEntryDeadlineUsesOriginalReceiverBudget()
+    {
+        var clock = new ManualTimeProvider();
+        var deadline = RpcDeadline.Create(TimeSpan.FromSeconds(30), clock);
+        var guard = new RpcGeneratedEntryDeadline(deadline, clock);
+        clock.Advance(TimeSpan.FromSeconds(29));
+        guard.ThrowIfExpired();
+        clock.Advance(TimeSpan.FromSeconds(1));
+        try
+        {
+            guard.ThrowIfExpired();
+            throw new InvalidOperationException("expired user-code entry was accepted");
+        }
+        catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.DeadlineExceeded) { }
+    }
+
     private static RpcMethodDescriptor PrepareContextDescriptor(ServiceRegistration registration, RpcMethodDescriptor descriptor)
     {
         PreparedServerDispatchFixture.PrepareRegistration(registration, descriptor);
@@ -171,7 +188,7 @@ public partial class SharpLinkServerInvocationTests
         }
 
         private static ValueTask Execute(object service, IRpcGeneratedServerBridge bridge, in RpcMethodDescriptor method,
-            long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken)
+            long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)
             => ValueTask.CompletedTask;
     }
 }

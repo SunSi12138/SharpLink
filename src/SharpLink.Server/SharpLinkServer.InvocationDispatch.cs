@@ -413,18 +413,18 @@ internal sealed partial class SharpLinkServer
         ServerCallCancellationState callState,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         ServerConnectionState connection,
-        SharpLinkCallContextSnapshot callContext,
+        SharpLinkCallContextSnapshot? callContext, SharpLinkMetadata? metadata,
         RpcMethodDescriptor method,
         CancellationToken cancellationToken,
         ServerDispatchPermit requestPermit)
         => requestPermit.HeapOwner is { } heapOwner
             ? AwaitDispatchRpcNoReturnCoreAsync(
                 invokeTask, session, requestId, callState,
-                requestCancellationMap, connection, callContext, method,
+                requestCancellationMap, connection, callContext, metadata, method,
                 cancellationToken, heapOwner)
             : AwaitDispatchRpcNoReturnCoreAsync(
                 invokeTask, session, requestId, callState,
-                requestCancellationMap, connection, callContext, method,
+                requestCancellationMap, connection, callContext, metadata, method,
                 cancellationToken, requestPermit);
 
     private async ValueTask AwaitDispatchRpcNoReturnCoreAsync<TOwner>(
@@ -434,7 +434,7 @@ internal sealed partial class SharpLinkServer
         ServerCallCancellationState callState,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         ServerConnectionState connection,
-        SharpLinkCallContextSnapshot callContext,
+        SharpLinkCallContextSnapshot? callContext, SharpLinkMetadata? metadata,
         RpcMethodDescriptor method,
         CancellationToken cancellationToken,
         TOwner requestPermit)
@@ -487,7 +487,7 @@ internal sealed partial class SharpLinkServer
                     requestId,
                     MapServiceException(
                         e,
-                        callContext,
+                        callContext ?? connection.GetCallContextSnapshot(callState.Deadline, metadata),
                         session,
                         method,
                         requestId,
@@ -520,7 +520,7 @@ internal sealed partial class SharpLinkServer
         ServerCallCancellationState callState,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         ServerConnectionState connection,
-        SharpLinkCallContextSnapshot callContext,
+        SharpLinkCallContextSnapshot? callContext, SharpLinkMetadata? metadata,
         RpcMethodDescriptor method,
         CancellationToken cancellationToken,
         ServerDispatchPermit requestPermit)
@@ -528,11 +528,11 @@ internal sealed partial class SharpLinkServer
             ? AwaitDispatchRpcCoreAsync(
                 invokeTask, session, requestId, writer,
                 token, callState, requestCancellationMap, connection,
-                callContext, method, cancellationToken, heapOwner)
+                callContext, metadata, method, cancellationToken, heapOwner)
             : AwaitDispatchRpcCoreAsync(
                 invokeTask, session, requestId, writer,
                 token, callState, requestCancellationMap, connection,
-                callContext, method, cancellationToken, requestPermit);
+                callContext, metadata, method, cancellationToken, requestPermit);
 
     private async ValueTask AwaitDispatchRpcCoreAsync<TOwner>(
         ValueTask invokeTask,
@@ -543,7 +543,7 @@ internal sealed partial class SharpLinkServer
         ServerCallCancellationState callState,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         ServerConnectionState connection,
-        SharpLinkCallContextSnapshot callContext,
+        SharpLinkCallContextSnapshot? callContext, SharpLinkMetadata? metadata,
         RpcMethodDescriptor method,
         CancellationToken cancellationToken,
         TOwner requestPermit)
@@ -615,7 +615,7 @@ internal sealed partial class SharpLinkServer
                     requestId,
                     MapServiceException(
                         e,
-                        callContext,
+                        callContext ?? connection.GetCallContextSnapshot(callState.Deadline, metadata),
                         session,
                         method,
                         requestId,

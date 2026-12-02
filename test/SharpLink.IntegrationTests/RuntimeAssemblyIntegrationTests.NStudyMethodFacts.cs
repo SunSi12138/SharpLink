@@ -213,11 +213,11 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             method = method with
             {
                 Execute = (object service, IRpcGeneratedServerBridge bridge, in RpcMethodDescriptor facts,
-                    long request, ReadOnlySequence<byte> arguments, IBufferWriter<byte>? output, CancellationToken cancellationToken) =>
+                    long request, ReadOnlySequence<byte> arguments, IBufferWriter<byte>? output, CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline) =>
                 {
                     Ensure(facts == declared, "the generated executor receives the original complete descriptor");
                     count.Executed.AddOrUpdate(methodId, 1, static (_, calls) => calls + 1);
-                    return execute(service, bridge, in facts, request, arguments, output, cancellationToken);
+                    return execute(service, bridge, in facts, request, arguments, output, cancellationToken, in entryDeadline);
                 }
             };
             return true;

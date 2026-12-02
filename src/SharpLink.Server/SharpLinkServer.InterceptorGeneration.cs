@@ -21,10 +21,23 @@ internal sealed partial class SharpLinkServer
             SharpLinkServerInvocationDelegate next = Terminal;
             for (var index = snapshot.Length - 1; index >= 0; index--)
             {
-                var node = new ServerInterceptorNode(snapshot[index], next);
+                var node = new ServerInterceptorNode(snapshot[index], BindContinuation(next));
                 next = node.InvokeAsync;
             }
             return new ServerInterceptorGeneration(snapshot.Length, next);
+        }
+
+        // An interceptor may hand (context, next) to an already-running worker. That worker
+        // has its own ExecutionContext; the explicit argument owns this continuation.
+        private static SharpLinkServerInvocationDelegate BindContinuation(SharpLinkServerInvocationDelegate next)
+            => context => ReferenceEquals(SharpLinkCallContext.Current, context)
+                ? next(context) : ResumeInCallAsync(context, next);
+
+        private static async ValueTask ResumeInCallAsync(
+            SharpLinkServerInvocationContext context, SharpLinkServerInvocationDelegate next)
+        {
+            using var scope = SharpLinkCallContext.Push(context);
+            await next(context).ConfigureAwait(false);
         }
 
         private static async ValueTask InvokeTerminalAsync(SharpLinkServerInvocationContext context)

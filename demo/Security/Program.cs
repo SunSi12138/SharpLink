@@ -45,13 +45,13 @@ finally
 [RpcContract]
 public interface ISecureService : IService
 {
-    ValueTask<string> WhoAmIAsync(CancellationToken cancellationToken);
+    ValueTask<string> WhoAmIAsync(CancellationToken cancellationToken, SharpLinkCallContextSnapshot? callContext = null);
 }
 
 [RpcService]
 public sealed class SecureService : ISecureService
 {
-    public ValueTask<string> WhoAmIAsync(CancellationToken cancellationToken)
+    public ValueTask<string> WhoAmIAsync(CancellationToken cancellationToken, SharpLinkCallContextSnapshot? callContext = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var identity = SharpLinkAuthorization.RequireActiveToken();

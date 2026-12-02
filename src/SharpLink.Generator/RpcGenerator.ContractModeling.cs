@@ -81,19 +81,20 @@ public partial class RpcGenerator
                         isNullableReference,
                         IsNullablePayload(payloadType),
                         isCancellationToken,
+                        IsCallContextParameter(p),
                         GetEnumUnderlyingType(p.Type),
                         pItemType is null ? null : GetEnumUnderlyingType(pItemType),
                         p.Locations.FirstOrDefault());
                 }).ToImmutableArray();
 
                 var paramTypes = m.Parameters
-                    .Where(static parameter => !IsCancellationTokenParameter(parameter))
+                    .Where(static parameter => !IsControlParameter(parameter))
                     .Select(static p => GetTypeName(p.Type))
                     .ToArray();
                 var methodHash = Hashing.GetMethodHash(m.Name, paramTypes);
 
                 var requestSchema = string.Join(";", paramArray
-                    .Where(static parameter => !parameter.IsCancellationToken)
+                    .Where(static parameter => !parameter.IsControl)
                     .Select(static parameter =>
                         $"{parameter.Name}:{parameter.Type}:{(parameter.IsStream ? "stream" : "value")}:{(parameter.PayloadNullable ? "nullable" : "required")}"));
                 var responsePayload = isGenericTask
@@ -143,7 +144,7 @@ public partial class RpcGenerator
             .OrderBy(static method => method.Hash)
             .Select(static method => method.Fingerprint));
         var dependencyTypes = GetContractMethods(symbol)
-            .SelectMany(static method => method.Parameters.Select(static parameter => parameter.Type)
+            .SelectMany(static method => method.Parameters.Where(static parameter => !IsCallContextParameter(parameter)).Select(static parameter => parameter.Type)
                 .Append(method.ReturnType));
         return new RpcInterfaceModel(
             GetGeneratedContractName(symbol),

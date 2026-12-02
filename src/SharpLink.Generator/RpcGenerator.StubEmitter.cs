@@ -103,7 +103,7 @@ public partial class RpcGenerator
                 }
                 else if (parameter is
                 {
-                    IsCancellationToken: false,
+                    IsControl: false,
                     IsBlittable: false
                 })
                 {
@@ -135,7 +135,7 @@ public partial class RpcGenerator
                 }
                 else if (parameter is
                 {
-                    IsCancellationToken: false,
+                    IsControl: false,
                     IsBlittable: false
                 })
                 {
@@ -183,7 +183,10 @@ public partial class RpcGenerator
         foreach (var method in model.Methods)
         {
             sb.AppendLine($"            case {method.Hash}L:");
-            sb.AppendLine($"                method = new({GetMethodDescriptorExpression(model, method)}, __Invoke_{GetMethodSuffix(method)});");
+            var demand = GetMethodKind(method) != "Unary" ? "" :
+                method.Parameters.Any(p => p.IsCallContextValue) ? " { CanOmitCallContext = true, UsesCallContextValue = true }" :
+                method.Parameters.Any(p => p.IsCallContext) ? "" : " { CanOmitCallContext = true }";
+            sb.AppendLine($"                method = new({GetMethodDescriptorExpression(model, method)}, __Invoke_{GetMethodSuffix(method)}){demand};");
             sb.AppendLine("                return true;");
         }
         sb.AppendLine("            default: method = default; return false;");
@@ -198,7 +201,7 @@ public partial class RpcGenerator
     {
         foreach (var method in model.Methods)
         {
-            sb.AppendLine($"    private ValueTask __Invoke_{GetMethodSuffix(method)}(object service, IRpcGeneratedServerBridge bridge, in RpcMethodDescriptor method, long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken)");
+            sb.AppendLine($"    private ValueTask __Invoke_{GetMethodSuffix(method)}(object service, IRpcGeneratedServerBridge bridge, in RpcMethodDescriptor method, long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)");
             sb.AppendLine("    {");
             sb.AppendLine($"                var impl = ({model.FullName})service;");
             sb.AppendLine("                var reader = new SequenceReader<byte>(args);");
@@ -206,11 +209,11 @@ public partial class RpcGenerator
                 .Select(static (parameter, index) => (Parameter: parameter, Index: index))
                 .ToArray();
             var streamParams = indexedParameters.Where(static item => item.Parameter.IsStream).ToArray();
-            var blittableParams = method.Parameters.Where(p => !p.IsStream && p is { IsCancellationToken: false, IsBlittable: true }).ToList();
+            var blittableParams = method.Parameters.Where(p => !p.IsStream && p is { IsControl: false, IsBlittable: true }).ToList();
             var complexParams = indexedParameters.Where(static item =>
                 !item.Parameter.IsStream && item.Parameter is
                 {
-                    IsCancellationToken: false,
+                    IsControl: false,
                     IsBlittable: false
                 }).ToArray();
             var streamId = 1;
@@ -284,6 +287,13 @@ public partial class RpcGenerator
             }
 
             sb.AppendLine("                bridge.EnsureUserCodeEntry(requestId);");
+            if (GetMethodKind(method) == "Unary" && !method.Parameters.Any(p => p.IsCallContext && !p.IsCallContextValue))
+                sb.AppendLine("                entryDeadline.ThrowIfExpired();");
+            foreach (var p in method.Parameters.Where(p => p.IsCallContext))
+                if (p.IsCallContextValue)
+                    sb.AppendLine($"                arg_{p.Name} = entryDeadline.GetCallContextValue();");
+                else
+                    sb.AppendLine($"                arg_{p.Name} = global::SharpLink.Abstractions.SharpLinkCallContext.Current ?? throw new global::System.InvalidOperationException(\"The server did not supply a call context.\");");
             var callArgs = string.Join(", ", method.Parameters.Select(p => p.IsStream ? $"stream_{p.Name}" : $"arg_{p.Name}"));
             var callLine = $"impl.{EscapeIdentifier(method.Name)}({callArgs})";
 
@@ -363,7 +373,7 @@ public partial class RpcGenerator
     {
         var blittableTypes = methods
             .SelectMany(m => m.Parameters)
-            .Where(p => !p.IsStream && p is { IsCancellationToken: false, IsBlittable: true })
+            .Where(p => !p.IsStream && p is { IsControl: false, IsBlittable: true })
             .Select(p => p.Type)
             .Distinct()
             .ToArray();

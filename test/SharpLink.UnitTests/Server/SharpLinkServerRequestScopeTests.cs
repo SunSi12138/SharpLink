@@ -404,7 +404,7 @@ public class SharpLinkServerRequestScopeTests
         }
 
         private ValueTask Execute(object service, IRpcGeneratedServerBridge bridge, in RpcMethodDescriptor method,
-            long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken)
+            long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)
         {
             Interlocked.Increment(ref _invocationCount);
             return _completion is null ? ValueTask.CompletedTask : new ValueTask(_completion.Task);

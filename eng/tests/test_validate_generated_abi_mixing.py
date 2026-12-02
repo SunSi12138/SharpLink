@@ -83,7 +83,7 @@ class AbiMixingValidationTests(unittest.TestCase):
             "build",
             "obj/Release/net10.0/SharpLink.Generator/RpcStub.g.cs(4,3): error CS0246: IRpcStub could not be found",
         ))
-        for member in ("IRpcContractChannel", "RpcGeneratedPreparedMethod", "RpcGeneratedMethodExecutor"):
+        for member in ("IRpcContractChannel", "RpcGeneratedPreparedMethod", "RpcGeneratedMethodExecutor", "RpcGeneratedEntryDeadline"):
             with self.subTest(member=member):
                 self.assertTrue(MOD.is_expected_rejection(
                     "build",

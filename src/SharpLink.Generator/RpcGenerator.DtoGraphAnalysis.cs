@@ -85,7 +85,7 @@ public partial class RpcGenerator
             {
                 foreach (var parameter in method.Parameters)
                 {
-                    if (IsCancellationTokenParameter(parameter))
+                    if (IsControlParameter(parameter))
                         continue;
                     if (IsAsyncEnumerable(parameter.Type, out var streamItem))
                         AddRoot(roots, streamItem!);

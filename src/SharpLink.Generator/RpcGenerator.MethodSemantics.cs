@@ -5,9 +5,23 @@ public partial class RpcGenerator
     private static bool IsCancellationTokenParameter(IParameterSymbol parameter)
         => parameter.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat) == "global::System.Threading.CancellationToken";
 
+    private static bool IsCallContextParameter(IParameterSymbol parameter)
+        => parameter.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat) is
+            "global::SharpLink.Abstractions.SharpLinkCallContextSnapshot" or
+            "global::SharpLink.Abstractions.SharpLinkCallContextValue";
+
+    private static bool IsControlParameter(IParameterSymbol parameter)
+        => IsCancellationTokenParameter(parameter) || IsCallContextParameter(parameter);
+
+    private static bool HasValidCallContextParameter(IMethodSymbol method)
+        => method.Parameters.All(p => !IsCallContextParameter(p) ||
+            p.Ordinal == method.Parameters.Length - 1 && p.HasExplicitDefaultValue && p.ExplicitDefaultValue is null);
+
     private static bool HasValidControlParameterOrder(IMethodSymbol method)
         => !method.Parameters.Any(IsCancellationTokenParameter) ||
-           IsCancellationTokenParameter(method.Parameters[method.Parameters.Length - 1]);
+           IsCancellationTokenParameter(method.Parameters[method.Parameters.Length - 1]) ||
+           method.Parameters.Length >= 2 && IsCallContextParameter(method.Parameters[method.Parameters.Length - 1]) &&
+           IsCancellationTokenParameter(method.Parameters[method.Parameters.Length - 2]);
 
     private static bool InheritsIService(INamedTypeSymbol symbol)
         => symbol.AllInterfaces.Any(IsIService);
@@ -155,7 +169,7 @@ public partial class RpcGenerator
         {
             var leftParameter = left.Parameters[index];
             var rightParameter = right.Parameters[index];
-            if (IsCancellationTokenParameter(leftParameter))
+            if (IsControlParameter(leftParameter))
                 continue;
             if (!string.Equals(leftParameter.Name, rightParameter.Name, StringComparison.Ordinal) ||
                 !SymbolEqualityComparer.IncludeNullability.Equals(leftParameter.Type, rightParameter.Type))

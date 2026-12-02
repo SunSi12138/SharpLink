@@ -263,7 +263,7 @@ public partial class RpcGenerator
                     SourceLocation = method.Location
                 };
                 foreach (var parameter in method.Parameters.Where(static parameter =>
-                             !parameter.IsCancellationToken))
+                             !parameter.IsControl))
                 {
                     var typeName = RemoveGlobalPrefix(parameter.IsStream
                         ? parameter.StreamItemType!

@@ -65,9 +65,14 @@ internal sealed record RpcParameterModel(
     bool IsNullableReference,
     bool PayloadNullable,
     bool IsCancellationToken,
+    bool IsCallContext,
     string? EnumUnderlyingType,
     string? StreamItemEnumUnderlyingType,
-    Location? Location);
+    Location? Location)
+{
+    internal bool IsCallContextValue => IsCallContext && Type == "global::SharpLink.Abstractions.SharpLinkCallContextValue";
+    internal bool IsControl => IsCancellationToken || IsCallContext;
+}
 
 internal readonly record struct InvalidRpcMethodModel(
     InvalidRpcMethodKind Kind,

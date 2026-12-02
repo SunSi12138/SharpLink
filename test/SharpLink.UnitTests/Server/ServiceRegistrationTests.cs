@@ -234,7 +234,8 @@ public partial class ServiceRegistrationTests
                     ReadOnlySequence<byte>.Empty,
                     null,
                     CancellationToken.None,
-                    new SharpLinkCallContextSnapshot(connection.Session.Id, authentication: null)
+                    new SharpLinkCallContextSnapshot(connection.Session.Id, authentication: null),
+                    default(RpcDeadline), null
                 ]) ?? throw new InvalidOperationException("server invocation did not return a ValueTask"));
             }
         }
@@ -796,7 +797,7 @@ public partial class ServiceRegistrationTests
         public long InterfaceHash => 1;
 
         private static ValueTask Execute(object service, IRpcGeneratedServerBridge bridge, in RpcMethodDescriptor method,
-            long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken)
+            long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)
             => ValueTask.CompletedTask;
     }
 }

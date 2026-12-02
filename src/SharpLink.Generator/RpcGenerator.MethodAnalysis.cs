@@ -31,6 +31,12 @@ public partial class RpcGenerator
                     "RPC routes must be instance methods",
                     method.Locations.FirstOrDefault()));
             }
+            if (!HasValidCallContextParameter(method) || HasContextOverloadCollision(symbol, method))
+            {
+                list.Add(new InvalidRpcMethodModel(InvalidRpcMethodKind.ContractMember, method.Name,
+                    "a server-injected call context must be the last parameter, use its default value, and not distinguish overloads on the wire",
+                    method.Locations.FirstOrDefault()));
+            }
             if (HasByReferenceSignature(method))
             {
                 list.Add(new InvalidRpcMethodModel(
@@ -111,19 +117,18 @@ public partial class RpcGenerator
         var list = ImmutableArray.CreateBuilder<InvalidControlParameterOrderModel>();
         foreach (var method in GetContractMethods(symbol))
         {
-            var cancellationIndex = -1;
-            for (var index = 0; index < method.Parameters.Length; index++)
-            {
-                if (IsCancellationTokenParameter(method.Parameters[index]))
-                    cancellationIndex = index;
-            }
-
-            if (cancellationIndex < 0 || cancellationIndex == method.Parameters.Length - 1)
+            if (HasValidControlParameterOrder(method))
                 continue;
             list.Add(new InvalidControlParameterOrderModel(method.Name, method.Locations.FirstOrDefault()));
         }
         return list.ToImmutable();
     }
+
+    private static bool HasContextOverloadCollision(INamedTypeSymbol contract, IMethodSymbol method)
+        => method.Parameters.Any(IsCallContextParameter) && GetContractMethods(contract).Any(other =>
+            other.Name == method.Name && !SymbolEqualityComparer.Default.Equals(other, method) &&
+            other.Parameters.Where(p => !IsControlParameter(p)).Select(p => GetTypeName(p.Type))
+                .SequenceEqual(method.Parameters.Where(p => !IsControlParameter(p)).Select(p => GetTypeName(p.Type))));
 
     private static bool HasInvalidRpcMethodShape(INamedTypeSymbol interfaceSymbol)
     {
@@ -140,7 +145,8 @@ public partial class RpcGenerator
                 ContainsPointerOrFunctionPointer(m.ReturnType) ||
                 m.Parameters.Any(static parameter => ContainsPointerOrFunctionPointer(parameter.Type)) ||
                 m.Parameters.Count(IsCancellationTokenParameter) > 1 ||
-                !HasValidControlParameterOrder(m) ||
+                !HasValidControlParameterOrder(m) || !HasValidCallContextParameter(m) ||
+                HasContextOverloadCollision(interfaceSymbol, m) ||
                 HasInvalidMethodAttributes(m));
     }
 

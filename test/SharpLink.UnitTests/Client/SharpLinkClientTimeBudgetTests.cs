@@ -92,6 +92,41 @@ public class SharpLinkClientTimeBudgetTests
     }
 
     [Test]
+    [Arguments(true, false)]
+    [Arguments(false, false)]
+    [Arguments(true, true)]
+    [Arguments(false, true)]
+    public async Task ExplicitParentUsesEarliestCapAndRejectsExpiredParent(bool sharedClock, bool earlierAmbient)
+    {
+        var childClock = new ManualTimeProvider();
+        var parentClock = sharedClock ? childClock : new ManualTimeProvider();
+        var parent = new SharpLinkCallContextValue("parent", null, null,
+            RpcDeadline.Create(TimeSpan.FromSeconds(6), parentClock), parentClock);
+        parentClock.Advance(TimeSpan.FromSeconds(2));
+        using var scope = SharpLinkCallContext.Push(new SharpLinkCallContextSnapshot("ambient", null,
+            RpcDeadline.Create(TimeSpan.FromSeconds(earlierAmbient ? 1 : 20), childClock), childClock));
+        await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory(), b =>
+        {
+            b.UseTimeProvider(childClock);
+            b.UseRequestTimeout(TimeSpan.FromSeconds(30));
+        });
+        var owner = (SharpLinkClient)client;
+        var method = MethodWithTimeout(TimeSpan.FromSeconds(60));
+        var interceptors = owner.CaptureInterceptorGenerationForInvocation();
+        var control = owner.ResolveCallControlForInvocation(method, null, true, interceptors, in parent);
+        Ensure(control.Deadline.GetRemaining(childClock) == TimeSpan.FromSeconds(earlierAmbient ? 1 : 4),
+            "the explicit cap must limit the child without overwriting a shorter ambient cap");
+
+        parentClock.Advance(TimeSpan.FromSeconds(5));
+        try
+        {
+            owner.ResolveCallControlForInvocation(method, null, true, interceptors, in parent);
+            throw new InvalidOperationException("expired parent was accepted at logical-call creation");
+        }
+        catch (SharpLinkException e) when (e.Code == SharpLinkErrorCode.DeadlineExceeded) { }
+    }
+
+    [Test]
     public async Task InheritedTimeBudgetHandoffDelayShouldNotBeDoubleCounted()
     {
         var timeProvider = new HandoffTimeProvider();

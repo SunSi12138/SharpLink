@@ -23,7 +23,8 @@ internal sealed partial class SharpLinkClient
         bool hasMethodTimeout,
         TimeSpan? methodTimeout,
         ref ClientCallLifetimeSource lifetimeSource,
-        bool allocateSharedLogicalCall = true)
+        bool allocateSharedLogicalCall = true,
+        in SharpLinkCallContextValue parent = default)
     {
         if (methodTimeout is { } configuredMethodTimeout)
             ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(configuredMethodTimeout, TimeSpan.Zero);
@@ -73,64 +74,12 @@ internal sealed partial class SharpLinkClient
         }
 
         var ambientCall = SharpLinkCallContext.Current;
-        if (ambientCall is not null &&
-            ambientCall.LocalRpcDeadline.HasValue &&
-            ambientCall.DeadlineTimeProvider is { } inheritedTimeProvider)
-        {
-            RpcDeadline inheritedDeadline;
-            long comparisonTimestamp;
-            if (ReferenceEquals(inheritedTimeProvider, timeProvider))
-            {
-                // One shared monotonic clock already gives us the exact parent boundary. Preserve
-                // it directly: converting the parent to a remaining duration and re-anchoring that
-                // duration can either double-charge a scheduling gap or extend the parent's hard
-                // cap, depending on which side of the two clock reads the gap lands on.
-                comparisonTimestamp = timeProvider.GetTimestamp();
-                inheritedDeadline = ambientCall.LocalRpcDeadline;
-                if (inheritedDeadline.IsExpired(comparisonTimestamp))
-                {
-                    lifetimeSource = ClientCallLifetimeSource.InheritedTimeBudget;
-                    throw CreateDeadlineExceededException();
-                }
-            }
-            else
-            {
-                // Across genuinely different providers no absolute monotonic timestamp is
-                // transferable. Project the observed parent remaining duration onto the child
-                // clock, but charge child-clock time consumed while obtaining that observation so
-                // the projection can be conservative and can never extend the observed lifetime.
-                var projectionStarted = timeProvider.GetTimestamp();
-                var inheritedRemaining = ambientCall.LocalRpcDeadline.GetRemaining(inheritedTimeProvider);
-                comparisonTimestamp = timeProvider.GetTimestamp();
-                if (inheritedRemaining <= TimeSpan.Zero)
-                {
-                    lifetimeSource = ClientCallLifetimeSource.InheritedTimeBudget;
-                    throw CreateDeadlineExceededException();
-                }
-
-                var projectionElapsed = SharpLinkTime.GetElapsed(
-                    projectionStarted,
-                    comparisonTimestamp,
-                    timeProvider.TimestampFrequency);
-                if (projectionElapsed >= inheritedRemaining)
-                {
-                    lifetimeSource = ClientCallLifetimeSource.InheritedTimeBudget;
-                    throw CreateDeadlineExceededException();
-                }
-                inheritedRemaining -= projectionElapsed;
-                inheritedDeadline = RpcDeadline.Create(
-                    inheritedRemaining,
-                    comparisonTimestamp,
-                    timeProvider.TimestampFrequency);
-            }
-
-            validationTimestamp = comparisonTimestamp;
-            if (!deadline.HasValue || inheritedDeadline.IsEarlierOrEqual(deadline, comparisonTimestamp))
-            {
-                deadline = inheritedDeadline;
-                lifetimeSource = ClientCallLifetimeSource.InheritedTimeBudget;
-            }
-        }
+        if (ambientCall is not null && ambientCall.LocalRpcDeadline.HasValue && ambientCall.DeadlineTimeProvider is { } ambientClock)
+            ApplyParentDeadline(ambientCall.LocalRpcDeadline, ambientClock, timeProvider, ref deadline,
+                ref validationTimestamp, ref lifetimeSource);
+        if (parent.Deadline.HasValue && parent.Clock is { } parentClock)
+            ApplyParentDeadline(parent.Deadline, parentClock, timeProvider, ref deadline,
+                ref validationTimestamp, ref lifetimeSource);
 
         if (deadline.HasValue && deadline.IsExpired(validationTimestamp))
             throw CreateDeadlineExceededException();
@@ -143,6 +92,65 @@ internal sealed partial class SharpLinkClient
             lifetimeSource,
             telemetryDetailMode,
             timeProvider);
+    }
+
+    private static void ApplyParentDeadline(in RpcDeadline parentDeadline, TimeProvider inheritedTimeProvider,
+        TimeProvider timeProvider, ref RpcDeadline deadline, ref long validationTimestamp,
+        ref ClientCallLifetimeSource lifetimeSource)
+    {
+        RpcDeadline inheritedDeadline;
+        long comparisonTimestamp;
+        if (ReferenceEquals(inheritedTimeProvider, timeProvider))
+        {
+            // One shared monotonic clock already gives us the exact parent boundary. Preserve
+            // it directly: converting the parent to a remaining duration and re-anchoring that
+            // duration can either double-charge a scheduling gap or extend the parent's hard
+            // cap, depending on which side of the two clock reads the gap lands on.
+            comparisonTimestamp = timeProvider.GetTimestamp();
+            inheritedDeadline = parentDeadline;
+            if (inheritedDeadline.IsExpired(comparisonTimestamp))
+            {
+                lifetimeSource = ClientCallLifetimeSource.InheritedTimeBudget;
+                throw CreateDeadlineExceededException();
+            }
+        }
+        else
+        {
+            // Across genuinely different providers no absolute monotonic timestamp is
+            // transferable. Project the observed parent remaining duration onto the child
+            // clock, but charge child-clock time consumed while obtaining that observation so
+            // the projection can be conservative and can never extend the observed lifetime.
+            var projectionStarted = timeProvider.GetTimestamp();
+            var inheritedRemaining = parentDeadline.GetRemaining(inheritedTimeProvider);
+            comparisonTimestamp = timeProvider.GetTimestamp();
+            if (inheritedRemaining <= TimeSpan.Zero)
+            {
+                lifetimeSource = ClientCallLifetimeSource.InheritedTimeBudget;
+                throw CreateDeadlineExceededException();
+            }
+
+            var projectionElapsed = SharpLinkTime.GetElapsed(
+                projectionStarted,
+                comparisonTimestamp,
+                timeProvider.TimestampFrequency);
+            if (projectionElapsed >= inheritedRemaining)
+            {
+                lifetimeSource = ClientCallLifetimeSource.InheritedTimeBudget;
+                throw CreateDeadlineExceededException();
+            }
+            inheritedRemaining -= projectionElapsed;
+            inheritedDeadline = RpcDeadline.Create(
+                inheritedRemaining,
+                comparisonTimestamp,
+                timeProvider.TimestampFrequency);
+        }
+
+        validationTimestamp = comparisonTimestamp;
+        if (!deadline.HasValue || inheritedDeadline.IsEarlierOrEqual(deadline, comparisonTimestamp))
+        {
+            deadline = inheritedDeadline;
+            lifetimeSource = ClientCallLifetimeSource.InheritedTimeBudget;
+        }
     }
 
     private async ValueTask DelayForRetryOrAdmissionAsync(

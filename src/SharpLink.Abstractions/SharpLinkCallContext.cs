@@ -5,7 +5,7 @@ public static class SharpLinkCallContext
 {
     private static readonly AsyncLocal<SharpLinkCallContextSnapshot?> SCurrent = new();
 
-    /// <summary>Gets the current call snapshot, or <see langword="null"/> outside server dispatch.</summary>
+    /// <summary>Gets the current call snapshot, or <see langword="null"/> when the method does not request a context or outside server dispatch.</summary>
     public static SharpLinkCallContextSnapshot? Current => SCurrent.Value;
 
     internal static Scope Push(SharpLinkCallContextSnapshot? snapshot)
@@ -17,11 +17,11 @@ public static class SharpLinkCallContext
 
     internal struct Scope(SharpLinkCallContextSnapshot? previous) : IDisposable
     {
-        private int _disposed;
+        private int _active = 1;
 
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            if (Interlocked.Exchange(ref _active, 0) == 0)
                 return;
 
             SCurrent.Value = previous;

@@ -409,7 +409,7 @@ public class SharpLinkServerRequestScopeReviewTests
         }
 
         private ValueTask Execute(object service, IRpcGeneratedServerBridge bridge, in RpcMethodDescriptor method,
-            long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken)
+            long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)
             => InvokeCore(cancellationToken);
 
         private ValueTask InvokeCore(CancellationToken cancellationToken)

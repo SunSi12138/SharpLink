@@ -130,7 +130,8 @@ internal sealed class ServiceRegistration : IAsyncDisposable
             if (!Stub.TryPrepareMethod(declared.MethodId, out var prepared) || prepared.Execute is null ||
                 prepared.Descriptor != method)
                 throw new InvalidOperationException("The private registration needs exact generated method facts.");
-            methods.Add(method.MethodId, new(method, slot));
+            methods.Add(method.MethodId, new(method, slot, !HasModule && Lifetime == SharpLinkServiceLifetime.Singleton &&
+                method.Kind == RpcMethodKind.Unary && prepared.CanOmitCallContext, prepared.UsesCallContextValue));
             executors[slot++] = prepared.Execute;
         }
         _nStudyExecutors = executors;
@@ -138,8 +139,15 @@ internal sealed class ServiceRegistration : IAsyncDisposable
         NStudyContractHash = manifest.RpcAssemblyHash;
     }
 
-    internal bool TryGetNStudyMethod(long method, out NStudyMethodFacts facts) =>
-        _nStudyMethods.TryGetValue(method, out facts);
+    internal bool TryGetNStudyMethod(long method, out NStudyMethodFacts facts)
+    {
+        if (!_nStudyMethods.TryGetValue(method, out facts))
+            return false;
+        // A lazy factory is application code too. Keep its ambient context until it publishes the singleton.
+        if (facts.CanOmitCallContext && Volatile.Read(ref _singleton) is null)
+            facts = facts with { CanOmitCallContext = false };
+        return true;
+    }
 
     // The slot is local to the exact registration which supplied the facts.
     internal RpcGeneratedMethodExecutor GetNStudyExecutor(int slot) => _nStudyExecutors[slot];
