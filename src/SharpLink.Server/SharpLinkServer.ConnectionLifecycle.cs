@@ -57,7 +57,8 @@ internal sealed partial class SharpLinkServer
                 callCancellations,
                 cancellationToken,
                 _runtimeContext.TimeProvider,
-                _maxConcurrentCallsPerConnection);
+                _maxConcurrentCallsPerConnection,
+                plainRequestPermitAdmission: _callAdmission);
             connectionState.MarkSessionLoopStarted();
             connection = null;
             await ReplaceConnectionAsync(connectionState).ConfigureAwait(false);

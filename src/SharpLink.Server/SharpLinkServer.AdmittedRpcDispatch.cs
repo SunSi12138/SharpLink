@@ -90,7 +90,7 @@ internal sealed partial class SharpLinkServer
                 return session.SendRpcErrorWithBackpressureAsync(
                     requestId, rejection, connection.ConnectionToken);
             }
-            var requestOwner = requestPermit;
+            var requestOwner = new ServerDispatchPermit(requestPermit);
 
             if (isCompressed && ShouldUsePersistentDecode(flags, payload))
             {

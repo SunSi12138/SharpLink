@@ -3,14 +3,13 @@ namespace SharpLink.Server;
 internal sealed partial class SharpLinkServer
 {
     private bool TryPrepareCompressedRequestDecode(
-        ServerRequestPermit requestPermit,
+        ServerDispatchPermit requestPermit,
         ServerRetainedCompressedPermit? retainedCompressedPermit,
         ProtocolV2FrameFlags flags,
         ReadOnlySequence<byte> payload,
         out ServerDecodePermit? decodePermit,
         out SharpLinkException? rejection)
     {
-        ArgumentNullException.ThrowIfNull(requestPermit);
 
         var acquired = retainedCompressedPermit is null
             ? requestPermit.TryAcquireDecodePermit(0, out decodePermit)

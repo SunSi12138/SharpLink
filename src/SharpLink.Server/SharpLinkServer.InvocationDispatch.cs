@@ -204,8 +204,12 @@ internal sealed partial class SharpLinkServer
                     requestId, NStudyBindingRetiredError(), connection.ConnectionToken);
             }
 
-            var admission = TryReserveCall(connection, mayDecode: isCompressed, out var requestPermit);
-            if (admission != ServerCallAdmissionResult.Acquired || requestPermit is null)
+            // Reuse only on ordinary, uncompressed unary. Other shapes and admission/decode
+            // paths keep their existing unique heap permit.
+            var reusePlainPermit = !isCompressed && admissionProgram is null && facts.Descriptor.Kind == RpcMethodKind.Unary;
+            var admission = _callAdmission.TryReserveDispatchCall(
+                connection, mayDecode: isCompressed, reusePlainPermit, out var requestOwner);
+            if (admission != ServerCallAdmissionResult.Acquired)
             {
                 if (admittedCallState is not null)
                     ReleasePendingAdmissionState(session, requestCancellationMap, requestId, admittedCallState);
@@ -228,7 +232,6 @@ internal sealed partial class SharpLinkServer
                 return session.SendRpcErrorWithBackpressureAsync(
                     requestId, rejection, connection.ConnectionToken);
             }
-            var requestOwner = requestPermit;
 
             if (isCompressed && ShouldUsePersistentDecode(flags, payload))
             {
@@ -403,7 +406,7 @@ internal sealed partial class SharpLinkServer
         };
     }
 
-    private async ValueTask AwaitDispatchRpcNoReturnAsync(
+    private ValueTask AwaitDispatchRpcNoReturnAsync(
         ValueTask invokeTask,
         RpcSession session,
         long requestId,
@@ -413,7 +416,29 @@ internal sealed partial class SharpLinkServer
         SharpLinkCallContextSnapshot callContext,
         RpcMethodDescriptor method,
         CancellationToken cancellationToken,
-        ServerRequestPermit requestPermit)
+        ServerDispatchPermit requestPermit)
+        => requestPermit.HeapOwner is { } heapOwner
+            ? AwaitDispatchRpcNoReturnCoreAsync(
+                invokeTask, session, requestId, callState,
+                requestCancellationMap, connection, callContext, method,
+                cancellationToken, heapOwner)
+            : AwaitDispatchRpcNoReturnCoreAsync(
+                invokeTask, session, requestId, callState,
+                requestCancellationMap, connection, callContext, method,
+                cancellationToken, requestPermit);
+
+    private async ValueTask AwaitDispatchRpcNoReturnCoreAsync<TOwner>(
+        ValueTask invokeTask,
+        RpcSession session,
+        long requestId,
+        ServerCallCancellationState callState,
+        StripedLongMap<ServerCallCancellationState> requestCancellationMap,
+        ServerConnectionState connection,
+        SharpLinkCallContextSnapshot callContext,
+        RpcMethodDescriptor method,
+        CancellationToken cancellationToken,
+        TOwner requestPermit)
+        where TOwner : IDispatchPermitCarrier
     {
         try
         {
@@ -482,11 +507,11 @@ internal sealed partial class SharpLinkServer
                 requestId,
                 requestCancellationMap,
                 connection,
-                requestPermit);
+                requestPermit.AsDispatchPermit());
         }
     }
 
-    private async ValueTask AwaitDispatchRpcAsync(
+    private ValueTask AwaitDispatchRpcAsync(
         ValueTask invokeTask,
         RpcSession session,
         long requestId,
@@ -498,7 +523,31 @@ internal sealed partial class SharpLinkServer
         SharpLinkCallContextSnapshot callContext,
         RpcMethodDescriptor method,
         CancellationToken cancellationToken,
-        ServerRequestPermit requestPermit)
+        ServerDispatchPermit requestPermit)
+        => requestPermit.HeapOwner is { } heapOwner
+            ? AwaitDispatchRpcCoreAsync(
+                invokeTask, session, requestId, writer,
+                token, callState, requestCancellationMap, connection,
+                callContext, method, cancellationToken, heapOwner)
+            : AwaitDispatchRpcCoreAsync(
+                invokeTask, session, requestId, writer,
+                token, callState, requestCancellationMap, connection,
+                callContext, method, cancellationToken, requestPermit);
+
+    private async ValueTask AwaitDispatchRpcCoreAsync<TOwner>(
+        ValueTask invokeTask,
+        RpcSession session,
+        long requestId,
+        IRpcByteBufferWriter writer,
+        PacketToken token,
+        ServerCallCancellationState callState,
+        StripedLongMap<ServerCallCancellationState> requestCancellationMap,
+        ServerConnectionState connection,
+        SharpLinkCallContextSnapshot callContext,
+        RpcMethodDescriptor method,
+        CancellationToken cancellationToken,
+        TOwner requestPermit)
+        where TOwner : IDispatchPermitCarrier
     {
         var ownsWriter = true;
         try
@@ -586,146 +635,7 @@ internal sealed partial class SharpLinkServer
                 requestId,
                 requestCancellationMap,
                 connection,
-                requestPermit);
+                requestPermit.AsDispatchPermit());
         }
     }
-
-    private void ReleaseDispatchResources(
-        ServerCallCancellationState? callState,
-        long requestId,
-        StripedLongMap<ServerCallCancellationState> requestCancellationMap,
-        ServerConnectionState connection,
-        ServerRequestPermit requestPermit)
-    {
-        _ = connection;
-        if (requestPermit.IsReserved)
-            requestPermit.ReleaseDecodeResources();
-        if (callState is not null)
-        {
-            if (requestPermit.IsActive)
-                requestPermit.TransferDecodedBytesTo(callState);
-            requestCancellationMap.TryRemove(requestId, callState);
-            callState.Dispose();
-        }
-        requestPermit.Dispose();
-    }
-
-    private ValueTask ReleaseDispatchResourcesAfterResponseAsync(
-        ValueTask responseSend,
-        ServerCallCancellationState? callState,
-        long requestId,
-        StripedLongMap<ServerCallCancellationState> requestCancellationMap,
-        ServerConnectionState connection,
-        ServerRequestPermit requestPermit)
-    {
-        if (requestPermit.IsReserved)
-            requestPermit.ReleaseDecodeResources();
-
-        if (responseSend.IsCompletedSuccessfully)
-        {
-            ReleaseDispatchResources(
-                callState,
-                requestId,
-                requestCancellationMap,
-                connection,
-                requestPermit);
-            return ValueTask.CompletedTask;
-        }
-
-        return AwaitResponseAndReleaseDispatchResourcesAsync(
-            responseSend,
-            callState,
-            requestId,
-            requestCancellationMap,
-            connection,
-            requestPermit);
-    }
-
-    private async ValueTask AwaitResponseAndReleaseDispatchResourcesAsync(
-        ValueTask responseSend,
-        ServerCallCancellationState? callState,
-        long requestId,
-        StripedLongMap<ServerCallCancellationState> requestCancellationMap,
-        ServerConnectionState connection,
-        ServerRequestPermit requestPermit)
-    {
-        try
-        {
-            await responseSend.ConfigureAwait(false);
-        }
-        finally
-        {
-            ReleaseDispatchResources(
-                callState,
-                requestId,
-                requestCancellationMap,
-                connection,
-                requestPermit);
-        }
-    }
-
-    private ValueTask CompletePayloadResponseAndReleaseDispatchResourcesAsync(
-        ValueTask responseSend,
-        RpcSession session,
-        ServerCallCancellationState? callState,
-        long requestId,
-        StripedLongMap<ServerCallCancellationState> requestCancellationMap,
-        ServerConnectionState connection,
-        ServerRequestPermit requestPermit)
-    {
-        if (responseSend.IsCompletedSuccessfully)
-        {
-            ReleaseDispatchResources(
-                callState,
-                requestId,
-                requestCancellationMap,
-                connection,
-                requestPermit);
-            return ValueTask.CompletedTask;
-        }
-
-        return AwaitPayloadResponseAndReleaseDispatchResourcesAsync(
-            responseSend,
-            session,
-            callState,
-            requestId,
-            requestCancellationMap,
-            connection,
-            requestPermit);
-    }
-
-    private async ValueTask AwaitPayloadResponseAndReleaseDispatchResourcesAsync(
-        ValueTask responseSend,
-        RpcSession session,
-        ServerCallCancellationState? callState,
-        long requestId,
-        StripedLongMap<ServerCallCancellationState> requestCancellationMap,
-        ServerConnectionState connection,
-        ServerRequestPermit requestPermit)
-    {
-        try
-        {
-            try
-            {
-                await responseSend.ConfigureAwait(false);
-            }
-            catch (SharpLinkCompressionProviderException exception)
-            {
-                await session.SendRpcErrorWithBackpressureAsync(
-                    requestId,
-                    exception,
-                    connection.ConnectionToken).ConfigureAwait(false);
-            }
-        }
-        finally
-        {
-            ReleaseDispatchResources(
-                callState,
-                requestId,
-                requestCancellationMap,
-                connection,
-                requestPermit);
-        }
-    }
-
 }

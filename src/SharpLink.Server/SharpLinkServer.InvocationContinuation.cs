@@ -16,7 +16,7 @@ internal sealed partial class SharpLinkServer
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         CancellationToken serverLoopToken,
         ServerCallCancellationState? callState,
-        ServerRequestPermit requestOwner,
+        ServerDispatchPermit requestOwner,
         IRpcByteBufferWriter? decodedRequestOwner)
     {
         var session = connection.Session;

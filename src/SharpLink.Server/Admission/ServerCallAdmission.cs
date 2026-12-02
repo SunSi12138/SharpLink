@@ -139,6 +139,36 @@ internal sealed class ServerCallAdmission
         }
     }
 
+    internal ServerCallAdmissionResult TryReserveDispatchCall(
+        ServerConnectionState connection,
+        bool mayDecode,
+        bool reusePlainPermit,
+        out ServerDispatchPermit permit)
+    {
+        var result = TryAcquireCall(connection);
+        if (result != ServerCallAdmissionResult.Acquired)
+        {
+            permit = default;
+            return result;
+        }
+
+        try
+        {
+            // The admission is already granted. A busy slot (or a retired one) cannot
+            // change capacity or rejection behavior; just use the original permit.
+            if (!mayDecode && reusePlainPermit && connection.TryRentPlainRequestPermit(this, out permit))
+                return ServerCallAdmissionResult.Acquired;
+
+            permit = new ServerDispatchPermit(new ServerRequestPermit(this, connection, testHooks: null, mayDecode));
+            return ServerCallAdmissionResult.Acquired;
+        }
+        catch
+        {
+            ReleaseCall(connection);
+            throw;
+        }
+    }
+
     internal void ReleaseCall(ServerConnectionState connection)
     {
         ArgumentNullException.ThrowIfNull(connection);
@@ -180,7 +210,7 @@ internal sealed class ServerCallAdmission
 /// A Reserved permit already owns local/global call capacity; activation is only a lifecycle phase
 /// transition, preserving the existing drain-safe accounting until the two-phase lifecycle changes.
 /// </summary>
-internal sealed class ServerRequestPermit : IDisposable
+internal sealed class ServerRequestPermit : IDisposable, IDispatchPermitCarrier
 {
     private const int Reserved = 0;
     private const int Activating = 1;
@@ -208,6 +238,8 @@ internal sealed class ServerRequestPermit : IDisposable
         _connection = connection ?? throw new ArgumentNullException(nameof(connection));
         _testHooks = testHooks;
     }
+
+    ServerDispatchPermit IDispatchPermitCarrier.AsDispatchPermit() => new(this);
 
     internal bool IsReserved => Volatile.Read(ref _state) == Reserved;
 

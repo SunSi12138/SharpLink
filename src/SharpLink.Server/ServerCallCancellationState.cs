@@ -269,9 +269,8 @@ internal sealed class ServerCallCancellationState : IDisposable
         }
     }
 
-    internal bool TryActivateRequest(ServerRequestPermit requestPermit)
+    internal bool TryActivateRequest(ServerDispatchPermit requestPermit)
     {
-        ArgumentNullException.ThrowIfNull(requestPermit);
         Volatile.Read(ref s_beforeRequestActivationForTests)?.Invoke(this);
         lock (_terminalGate)
         {
