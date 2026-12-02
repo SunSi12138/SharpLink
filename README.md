@@ -8,7 +8,7 @@
 [![Nightly Regression](https://github.com/SunSi12138/SharpLink/actions/workflows/nightly.yml/badge.svg)](https://github.com/SunSi12138/SharpLink/actions/workflows/nightly.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-SharpLink 是一个面向 .NET 10 的高性能 RPC 框架。契约、代理、Stub 和 DTO Codec 由 Source Generator 在编译期生成；运行时支持 Unary/Streaming、TLS、deadline、取消、背压、服务发现、韧性、OpenTelemetry 和优雅排空。
+SharpLink 是一个面向 .NET 10 和 .NET 11 的高性能 RPC 框架。契约、代理、Stub 和 DTO Codec 由 Source Generator 在编译期生成；运行时支持 Unary/Streaming、TLS、deadline、取消、背压、服务发现、韧性、OpenTelemetry 和优雅排空。
 
 ## 安装与 package map
 
@@ -20,13 +20,12 @@ SharpLink 是一个面向 .NET 10 的高性能 RPC 框架。契约、代理、St
 | Server | `SharpLink.Server` + `SharpLink.Sdk` | Server runtime，以及当前 Server 编译中的 service/bootstrap 生成 |
 | Client | `SharpLink.Client` + `SharpLink.Sdk` | Client runtime，以及当前 Client 编译中的静态 manifest/bootstrap 生成 |
 | Host/DI（可选） | `SharpLink.Hosting` | `Microsoft.Extensions.Hosting` / DI 集成 |
-| Generation sync（可选） | `SharpLink.GenerationControl` | generation snapshot/query + duplex sync；peer 只能声明状态，本地 provider 决定并执行本端更新 |
 
 `SharpLink.Sdk` 的 NuGet 包会把 `SharpLink.Generator.dll` 放在 `analyzers/dotnet/cs`，所以通常**不要**再单独安装 `SharpLink.Generator`。SDK 传递依赖 `SharpLink.Abstractions`，**不依赖 `SharpLink.Runtime`**；纯 Contracts 项目不需要为了定义 RPC contract 引入完整 Runtime。
 
 ## Quick Start：Contracts → Server → Client
 
-要求：.NET 10 SDK。
+要求：.NET 10 或 .NET 11 SDK。以下例子使用 `net10.0`，使用 .NET 11 时也可将三个项目一起改为 `net11.0`。从源码构建本仓库使用 `global.json` 锁定的 .NET 11 SDK。
 
 从空目录创建三个项目：
 

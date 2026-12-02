@@ -53,9 +53,12 @@ internal readonly struct ServerCallCancellationLease
 internal sealed class ServerCallCancellationState : IDisposable
 {
     private const int MaxRetained = 4096;
-    private static readonly ConcurrentStack<ServerCallCancellationState> Pool = new();
+    private const int ShardCount = 8;
+    private const int ShardMask = ShardCount - 1;
+    private const int ShardCapacity = MaxRetained / ShardCount;
+    private static readonly RetainedShard[] PoolShards =
+        [new(), new(), new(), new(), new(), new(), new(), new()];
     private static Action<ServerCallCancellationState>? s_beforeRequestActivationForTests;
-    private static int s_retainedCount;
     private static long s_nextStreamOwnerId;
 
     private readonly Lock _lifetimeGate = new();
@@ -130,10 +133,7 @@ internal sealed class ServerCallCancellationState : IDisposable
         CancellationToken moduleDrainingToken,
         bool supportsCooperativeCancellation)
     {
-        if (!Pool.TryPop(out var state))
-            state = new ServerCallCancellationState();
-        else
-            Interlocked.Decrement(ref s_retainedCount);
+        var state = TakeRetained() ?? new ServerCallCancellationState();
 
         _ = Interlocked.Increment(ref state._leaseGeneration);
         state.RequestId = requestId;
@@ -454,15 +454,98 @@ internal sealed class ServerCallCancellationState : IDisposable
             executionLease.Dispose();
         }
 
-        while (true)
+        // Pool synchronization never encloses resource cleanup or changes a live lease.
+        Retain(this);
+    }
+
+    private static ServerCallCancellationState? TakeRetained()
+    {
+        var home = Environment.CurrentManagedThreadId & ShardMask;
+        var local = PoolShards[home];
+        lock (local.Gate)
         {
-            var retained = Volatile.Read(ref s_retainedCount);
-            if (retained >= MaxRetained)
-                return;
-            if (Interlocked.CompareExchange(ref s_retainedCount, retained + 1, retained) == retained)
-                break;
+            if (local.Count != 0)
+                return local.PopUnderGate();
         }
-        Pool.Push(this);
+
+        // Observe every other stripe at most once. A busy or transiently empty donor
+        // does not block the caller; an ordinary new-state fallback is still safe.
+        for (var offset = 1; offset < ShardCount; offset++)
+        {
+            var donor = PoolShards[(home + offset) & ShardMask];
+            if (Volatile.Read(ref donor.Count) == 0 || !donor.Gate.TryEnter())
+                continue;
+
+            try
+            {
+                if (donor.Count != 0)
+                    return donor.PopUnderGate();
+            }
+            finally
+            {
+                donor.Gate.Exit();
+            }
+        }
+
+        return null;
+    }
+
+    private static void Retain(ServerCallCancellationState state)
+    {
+        var home = Environment.CurrentManagedThreadId & ShardMask;
+        var local = PoolShards[home];
+        lock (local.Gate)
+        {
+            if (local.Count < ShardCapacity)
+            {
+                local.PushUnderGate(state);
+                return;
+            }
+        }
+
+        // Each stripe caps independently: at most ShardCount*ShardCapacity states
+        // are retained even when different threads return concurrently.
+        for (var offset = 1; offset < ShardCount; offset++)
+        {
+            var spare = PoolShards[(home + offset) & ShardMask];
+            if (Volatile.Read(ref spare.Count) >= ShardCapacity || !spare.Gate.TryEnter())
+                continue;
+
+            try
+            {
+                if (spare.Count < ShardCapacity)
+                {
+                    spare.PushUnderGate(state);
+                    return;
+                }
+            }
+            finally
+            {
+                spare.Gate.Exit();
+            }
+        }
+    }
+
+    private sealed class RetainedShard
+    {
+        internal readonly Lock Gate = new();
+        internal int Count;
+        private ServerCallCancellationState?[]? _items;
+
+        internal ServerCallCancellationState PopUnderGate()
+        {
+            var items = _items!;
+            var index = --Count;
+            var item = items[index]!;
+            items[index] = null;
+            return item;
+        }
+
+        internal void PushUnderGate(ServerCallCancellationState state)
+        {
+            var items = _items ??= new ServerCallCancellationState?[ShardCapacity];
+            items[Count++] = state;
+        }
     }
 
     private void ClearOwnedResources()

@@ -77,6 +77,43 @@ public partial class SharedMemoryTransportConnectionIntegrationTests
         _ = await resumedFlush.WaitAsync(TimeSpan.FromSeconds(2));
     }
 
+    [Test]
+    public async Task SharedMemorySpillShouldFlushWrittenBytesAfterAnUnusedReservation()
+    {
+        const int capacity = 64 * 1024;
+        var (listener, factory, client, server) = await CreateRawPairAsync();
+        await using var listenerScope = listener;
+        await using var factoryScope = factory;
+        await using var clientScope = client;
+        await using var serverScope = server;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        // Keep the ring available for the flush; larger reservations use spill.
+        var firstLength = client.Output.GetMemory(capacity + 1).Length;
+        client.Output.Advance(0);
+        var payload = client.Output.GetMemory(firstLength + 1);
+        payload.Span[0] = 0x25;
+        payload.Span[1] = 0x37;
+        client.Output.Advance(2);
+        Ensure(client.Output.UnflushedBytes == 2, "only committed spill bytes are pending");
+
+        var flush = await client.Output.FlushAsync(timeout.Token);
+        Ensure(!flush.IsCanceled && !flush.IsCompleted && client.Output.UnflushedBytes == 0,
+            "unused reservation does not prevent flush");
+        var read = await server.Input.ReadAsync(timeout.Token);
+        Ensure(read.Buffer.Length == 2 && read.Buffer.FirstSpan[0] == 0x25 && read.Buffer.FirstSpan[1] == 0x37,
+            "only committed spill bytes reach the reader");
+        server.Input.AdvanceTo(read.Buffer.End);
+
+        client.Output.GetSpan(1)[0] = 0x49;
+        client.Output.Advance(1);
+        flush = await client.Output.FlushAsync(timeout.Token);
+        Ensure(!flush.IsCanceled && !flush.IsCompleted, "writer remains usable after draining spill");
+        read = await server.Input.ReadAsync(timeout.Token);
+        Ensure(read.Buffer.Length == 1 && read.Buffer.FirstSpan[0] == 0x49, "subsequent write is delivered");
+        server.Input.AdvanceTo(read.Buffer.End);
+    }
+
     private static int ValidateAndConsumePattern(PipeReader reader, ReadResult read, int offset)
     {
         var length = checked((int)read.Buffer.Length);

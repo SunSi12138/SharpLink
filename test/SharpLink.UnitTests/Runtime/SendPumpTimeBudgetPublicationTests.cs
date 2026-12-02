@@ -56,10 +56,12 @@ public class SendPumpTimeBudgetPublicationTests
     public async Task TimedRequestShouldFollowTheConfiguredBatchLatency()
     {
         var clock = new ManualTimeProvider();
+        var maxLatency = TimeSpan.FromSeconds(30);
+        var provider = new SendPumpTests.TimerArmObservingTimeProvider(clock, maxLatency);
         var input = new Pipe();
         var output = new Pipe();
         using var context = new SharpLinkRuntimeContextBuilder()
-            .UseTimeProvider(clock)
+            .UseTimeProvider(provider)
             .Build(includeGeneratedAssemblyCatalog: false);
         var session = RpcSessionTestFixture.CreateSessionOverTestTransport(
             "time-budget-batch-boundary",
@@ -67,23 +69,25 @@ public class SendPumpTimeBudgetPublicationTests
             output.Writer,
             RpcSessionTestFixture.ClientOptions(
                 context,
-                new RpcSessionFlushOptions(1024 * 1024, TimeSpan.FromSeconds(30))));
+                new RpcSessionFlushOptions(1024 * 1024, maxLatency)));
         var budget = TimeSpan.FromMinutes(1);
         var frame = CreateTimedRequestFrame(budget);
 
         try
         {
+            var pendingRead = output.Reader.ReadAsync().AsTask();
             session.SendPacket(frame);
 
             // A deadline no longer bypasses the configured batch latency: the pump treats every
             // frame the same and publishes at the batch boundary. The budget the caller stamped
             // is what the peer sees, so the wait is deducted end to end by the peer's own clock.
-            var pendingRead = output.Reader.ReadAsync().AsTask();
-            var first = await Task.WhenAny(pendingRead, Task.Delay(TimeSpan.FromMilliseconds(250)));
-            Ensure(!ReferenceEquals(first, pendingRead),
-                "a quiet queue must hold the batch until the configured latency boundary");
-
-            clock.Advance(TimeSpan.FromSeconds(30));
+            await provider.ExpectedTimerArmed.WaitAsync(TimeSpan.FromSeconds(10));
+            Ensure(clock.EarliestTimerTimestamp == maxLatency.Ticks,
+                "the timed request must arm the configured batch latency");
+            clock.Advance(maxLatency - TimeSpan.FromTicks(1));
+            Ensure(!pendingRead.IsCompleted && session.QueuedSendBytes > 0,
+                "a quiet queue must still hold the timed request one tick before the boundary");
+            clock.Advance(TimeSpan.FromTicks(1));
             var read = await pendingRead.WaitAsync(TimeSpan.FromSeconds(2));
             var bytes = read.Buffer.ToArray();
             output.Reader.AdvanceTo(read.Buffer.End);

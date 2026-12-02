@@ -14,6 +14,56 @@ public partial class RpcAnalyzerTests
 {
 
     [Test]
+    public Task OnlyAcknowledgedUnaryValueTaskUsesPooledByteBridge()
+    {
+        const string ackMethod = "    ValueTask __AwaitUnaryAcknowledgement(int __AwaitUnaryAcknowledgement, CancellationToken token);";
+        const string contract = """
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+using SharpLink.Sdk;
+[RpcContract]
+public interface IShapes : IService
+{
+    // ACK_METHOD
+    Task Confirm(CancellationToken token);
+    ValueTask<byte> Echo(CancellationToken token);
+    ValueTask Upload(IAsyncEnumerable<byte> data, CancellationToken token);
+    [Oneway] ValueTask Send(CancellationToken token);
+}
+""";
+        var reference = RealAbstractionsCompilationReference.Create();
+        var source = contract.Replace("    // ACK_METHOD", ackMethod, StringComparison.Ordinal);
+        EnsureGeneratorOutputCompiles(source, reference);
+        var generated = RunGeneratorAndGetSources(source, reference);
+        var proxy = generated.Single(text => text.Contains("private sealed class __Proxy_", StringComparison.Ordinal));
+        var invocations = proxy.Split('\n').Where(static line => line.Contains("return ", StringComparison.Ordinal)).ToArray();
+        Ensure(invocations.Length == 5 &&
+               invocations.Count(line => line.Contains(".__AwaitUnaryAcknowledgement(", StringComparison.Ordinal) &&
+                                        line.Contains(".InvokeUnaryAsync(", StringComparison.Ordinal)) == 1 &&
+               invocations.Count(line => line.Contains(".InvokeUnaryAsync(", StringComparison.Ordinal) &&
+                                        line.Contains(".AsVoid().AsTask()", StringComparison.Ordinal)) == 1 &&
+               invocations.Count(line => line.Contains(".InvokeClientStreamingAsync(", StringComparison.Ordinal) &&
+                                        line.Contains(".AsVoid();", StringComparison.Ordinal)) == 1 &&
+               invocations.Any(line => line.Contains(".InvokeOneWayAsync(", StringComparison.Ordinal) &&
+                                       !line.Contains("AsVoid", StringComparison.Ordinal)) &&
+               invocations.Any(line => line.Contains("return _channel.InvokeUnaryAsync(", StringComparison.Ordinal) &&
+                                       !line.Contains("AsVoid", StringComparison.Ordinal)),
+            "pool only acknowledged unary ValueTask; Task, typed unary, one-way and streaming keep their own bridges");
+
+        var manifest = generated.Single(text => text.Contains("public const string CompileTimeDescriptor", StringComparison.Ordinal));
+        Ensure(CountOccurrences(manifest, "PoolingAsyncValueTaskMethodBuilder") == 1 &&
+               manifest.Contains(".IsCollectible;", StringComparison.Ordinal) &&
+               manifest.Contains("__collectibleAckOwner ? global::SharpLink.Abstractions.RpcInvocationExtensions.AsVoid(pending)", StringComparison.Ordinal),
+            "emit one private pooled state machine, with the ordinary adapter for collectible manifests");
+        var manifestWithoutAck = RunGeneratorAndGetSources(contract, reference)
+            .Single(text => text.Contains("public const string CompileTimeDescriptor", StringComparison.Ordinal));
+        Ensure(!manifestWithoutAck.Contains("PoolingAsyncValueTaskMethodBuilder", StringComparison.Ordinal),
+            "manifests without an eligible acknowledgement must not emit the pooled ACK bridge");
+        return Task.CompletedTask;
+    }
+
+    [Test]
     public Task GeneratedManifestShouldUseContractReceiverAndAbstractionsOnlyServerBridge()
     {
         var source = BuildSource("""

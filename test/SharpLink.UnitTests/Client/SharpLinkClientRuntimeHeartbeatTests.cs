@@ -141,14 +141,21 @@ public sealed class SharpLinkClientRuntimeHeartbeatTests
                 () => provider.EarliestTimerTimestamp == TimeSpan.FromSeconds(10).Ticks,
                 "ten-second heartbeat timer");
             provider.Advance(TimeSpan.FromSeconds(3));
+            var timerCountBeforeUpdate = provider.CreatedTimerCount;
             client.UpdateHeartbeatTimeout(TimeSpan.FromSeconds(20));
 
+            // Updating the timeout replaces the timer even though its due time is unchanged.
+            // Observe the replacement, not the old timer at the same timestamp.
+            await YieldUntilAsync(
+                () => provider.CreatedTimerCount > timerCountBeforeUpdate &&
+                      provider.EarliestTimerTimestamp == TimeSpan.FromSeconds(10).Ticks,
+                "the updated generation must rearm the ten-second heartbeat timer");
             provider.Advance(TimeSpan.FromSeconds(2));
-            _ = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Ping);
+            await ExpectPingAndNextTimerAsync(15);
             provider.Advance(TimeSpan.FromSeconds(5));
-            _ = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Ping);
+            await ExpectPingAndNextTimerAsync(20);
             provider.Advance(TimeSpan.FromSeconds(5));
-            _ = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Ping);
+            await ExpectPingAndNextTimerAsync(25);
             Ensure(connection.State == ClientConnectionState.Ready,
                 "elapsed activity equal to the increased timeout must remain healthy");
 
@@ -164,6 +171,16 @@ public sealed class SharpLinkClientRuntimeHeartbeatTests
         finally
         {
             await client.StopAsync();
+        }
+
+        async Task ExpectPingAndNextTimerAsync(int nextSeconds)
+        {
+            Ensure(await transport.Connection.TryWaitForSentPacket(
+                    ProtocolV2FrameType.Ping, TimeSpan.FromSeconds(2)),
+                $"a Ping must precede the heartbeat timer for t={nextSeconds}s");
+            await YieldUntilAsync(
+                () => provider.EarliestTimerTimestamp == TimeSpan.FromSeconds(nextSeconds).Ticks,
+                $"heartbeat timer for t={nextSeconds}s must be armed before advancing the clock");
         }
     }
 

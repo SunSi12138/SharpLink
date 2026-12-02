@@ -1,0 +1,1 @@
+operations=0; pending=0; timers=0; bytes=49152; B/item=n/a

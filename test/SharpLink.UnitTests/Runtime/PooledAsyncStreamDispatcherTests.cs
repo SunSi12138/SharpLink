@@ -1914,50 +1914,25 @@ public class PooledAsyncStreamDispatcherTests
     }
 
     private static bool IsFreeSegmentStackEmpty(PooledAsyncStreamDispatcher<ReferenceItem> dispatcher)
-    {
-        var freeSegments = GetPrivateField(dispatcher, "_freeSegments");
-        var isEmpty = freeSegments.GetType().GetProperty(
-            "IsEmpty",
-            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public)
-            ?? throw new Exception("cannot find the free-segment stack IsEmpty property");
-        return (bool)(isEmpty.GetValue(freeSegments)
-            ?? throw new Exception("cannot read the free-segment stack IsEmpty property"));
-    }
+        => GetPrivateFieldInfo(dispatcher, "_freeSegments").GetValue(dispatcher) is null;
 
     private static object GetOnlyFreeSegment(PooledAsyncStreamDispatcher<ReferenceItem> dispatcher)
     {
-        var freeSegments = (System.Collections.IEnumerable)GetPrivateField(dispatcher, "_freeSegments");
-        var enumerator = freeSegments.GetEnumerator();
-        try
-        {
-            Ensure(enumerator.MoveNext(), "the test must create a recycled free segment");
-            var segment = enumerator.Current
-                ?? throw new Exception("the free-segment stack returned a null segment");
-            Ensure(!enumerator.MoveNext(), "the test must create exactly one recycled free segment");
-            return segment;
-        }
-        finally
-        {
-            (enumerator as IDisposable)?.Dispose();
-        }
+        var segment = GetPrivateField(dispatcher, "_freeSegments");
+        Ensure(GetPrivateFieldInfo(segment, "FreeNext").GetValue(segment) is null,
+            "the test must create exactly one recycled free segment");
+        return segment;
     }
 
     private static object[] GetFreeSegments(PooledAsyncStreamDispatcher<ReferenceItem> dispatcher)
     {
-        var freeSegments = (System.Collections.IEnumerable)GetPrivateField(dispatcher, "_freeSegments");
         var segments = new List<object>();
-        var enumerator = freeSegments.GetEnumerator();
-        try
+        var segment = GetPrivateFieldInfo(dispatcher, "_freeSegments").GetValue(dispatcher);
+        while (segment is not null)
         {
-            while (enumerator.MoveNext())
-            {
-                segments.Add(enumerator.Current
-                    ?? throw new Exception("the free-segment stack returned a null segment"));
-            }
-        }
-        finally
-        {
-            (enumerator as IDisposable)?.Dispose();
+            Ensure(!segments.Contains(segment), "the free-segment chain contains a cycle");
+            segments.Add(segment);
+            segment = GetPrivateFieldInfo(segment, "FreeNext").GetValue(segment);
         }
         return [.. segments];
     }

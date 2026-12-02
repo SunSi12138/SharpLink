@@ -1,0 +1,313 @@
+{
+  "manifests": [
+    {
+      "label": "baseline",
+      "commit": "cf52cefa70b80a3468e91c86bbd32cd12a1afc09",
+      "tree": "c23f615b8f2721bf1b61de1681d7c22c64b273f6",
+      "symbols": [],
+      "sources": [
+        {
+          "repositoryPath": "src/SharpLink.Abstractions/RpcDeadline.cs",
+          "file": "/workspace/scratch/66eeece22d3d/SharpLink/artifacts/generated-move-deadline-study/source-untimed-control/baseline/RpcDeadline.cs",
+          "sha256": "5648864c5aea72ca269e1f4bba38ae375a3261becbb03cc734021efa2c504001"
+        },
+        {
+          "repositoryPath": "src/SharpLink.Abstractions/SharpLinkTime.cs",
+          "file": "/workspace/scratch/66eeece22d3d/SharpLink/artifacts/generated-move-deadline-study/source-untimed-control/baseline/SharpLinkTime.cs",
+          "sha256": "7a2a7c7f908f152c2b0131772570505dd59dd8bac4a1aef49b9c8158db7f69ed"
+        },
+        {
+          "repositoryPath": "src/SharpLink.Abstractions/SharpLinkTimer.cs",
+          "file": "/workspace/scratch/66eeece22d3d/SharpLink/artifacts/generated-move-deadline-study/source-untimed-control/baseline/SharpLinkTimer.cs",
+          "sha256": "4689fdc8dc2dcf3d8e8029fee6e4e1317a1fc733d480a237f335fb2807028da2"
+        },
+        {
+          "repositoryPath": "src/SharpLink.Abstractions/SharpLinkTimer.GeneratedMove.cs",
+          "file": "/workspace/scratch/66eeece22d3d/SharpLink/artifacts/generated-move-deadline-study/source-untimed-control/baseline/SharpLinkTimer.GeneratedMove.cs",
+          "sha256": "e38a91a05086c4844706e630dbb2f4f13fe87813d421444cda7be68c83273848"
+        }
+      ],
+      "probeSha256": "0decdfbd8f48f7ed9b5b893eef202322bbe12149f3a95c685e64c2a4e0ce9cc4",
+      "sdkRoot": "/workspace/scratch/66eeece22d3d/toolchain/dotnet/sdk/10.0.102",
+      "runtimeVersion": "10.0.2",
+      "fullRepositoryBuild": "NOT_RUN",
+      "generatedTcp": "NOT_RUN"
+    },
+    {
+      "label": "shared",
+      "commit": "9c250ad2ba71f372175af7a247d9b59c8263c36d",
+      "tree": "a3ebb07e667be0f46f6a7ff50dcfa8b639e3378d",
+      "symbols": [
+        "CANDIDATE"
+      ],
+      "sources": [
+        {
+          "repositoryPath": "src/SharpLink.Abstractions/RpcDeadline.cs",
+          "file": "/workspace/scratch/66eeece22d3d/SharpLink/artifacts/generated-move-deadline-study/source-untimed-control/shared/RpcDeadline.cs",
+          "sha256": "5648864c5aea72ca269e1f4bba38ae375a3261becbb03cc734021efa2c504001"
+        },
+        {
+          "repositoryPath": "src/SharpLink.Abstractions/SharpLinkTime.cs",
+          "file": "/workspace/scratch/66eeece22d3d/SharpLink/artifacts/generated-move-deadline-study/source-untimed-control/shared/SharpLinkTime.cs",
+          "sha256": "7a2a7c7f908f152c2b0131772570505dd59dd8bac4a1aef49b9c8158db7f69ed"
+        },
+        {
+          "repositoryPath": "src/SharpLink.Abstractions/SharpLinkTimer.cs",
+          "file": "/workspace/scratch/66eeece22d3d/SharpLink/artifacts/generated-move-deadline-study/source-untimed-control/shared/SharpLinkTimer.cs",
+          "sha256": "4689fdc8dc2dcf3d8e8029fee6e4e1317a1fc733d480a237f335fb2807028da2"
+        },
+        {
+          "repositoryPath": "src/SharpLink.Abstractions/SharpLinkTimer.GeneratedMove.cs",
+          "file": "/workspace/scratch/66eeece22d3d/SharpLink/artifacts/generated-move-deadline-study/source-untimed-control/shared/SharpLinkTimer.GeneratedMove.cs",
+          "sha256": "e38a91a05086c4844706e630dbb2f4f13fe87813d421444cda7be68c83273848"
+        },
+        {
+          "repositoryPath": "src/SharpLink.Abstractions/GeneratedMoveDeadlineScope.cs",
+          "file": "/workspace/scratch/66eeece22d3d/SharpLink/artifacts/generated-move-deadline-study/source-untimed-control/shared/GeneratedMoveDeadlineScope.cs",
+          "sha256": "8330bb9cadbf242d3e209d7ae2a277b3fc981d44c6f1b6b257bb7cea37897549"
+        }
+      ],
+      "probeSha256": "0decdfbd8f48f7ed9b5b893eef202322bbe12149f3a95c685e64c2a4e0ce9cc4",
+      "sdkRoot": "/workspace/scratch/66eeece22d3d/toolchain/dotnet/sdk/10.0.102",
+      "runtimeVersion": "10.0.2",
+      "fullRepositoryBuild": "NOT_RUN",
+      "generatedTcp": "NOT_RUN"
+    },
+    {
+      "label": "reusable",
+      "commit": "515693af65b2b6ffe214e50b3295fc4c77df5814",
+      "tree": "b85ce1e22fc898ba95e5b07a3ed1c2714347daf6",
+      "symbols": [
+        "CANDIDATE",
+        "REUSABLE"
+      ],
+      "sources": [
+        {
+          "repositoryPath": "src/SharpLink.Abstractions/RpcDeadline.cs",
+          "file": "/workspace/scratch/66eeece22d3d/SharpLink/artifacts/generated-move-deadline-study/source-untimed-control/reusable/RpcDeadline.cs",
+          "sha256": "5648864c5aea72ca269e1f4bba38ae375a3261becbb03cc734021efa2c504001"
+        },
+        {
+          "repositoryPath": "src/SharpLink.Abstractions/SharpLinkTime.cs",
+          "file": "/workspace/scratch/66eeece22d3d/SharpLink/artifacts/generated-move-deadline-study/source-untimed-control/reusable/SharpLinkTime.cs",
+          "sha256": "7a2a7c7f908f152c2b0131772570505dd59dd8bac4a1aef49b9c8158db7f69ed"
+        },
+        {
+          "repositoryPath": "src/SharpLink.Abstractions/SharpLinkTimer.cs",
+          "file": "/workspace/scratch/66eeece22d3d/SharpLink/artifacts/generated-move-deadline-study/source-untimed-control/reusable/SharpLinkTimer.cs",
+          "sha256": "4689fdc8dc2dcf3d8e8029fee6e4e1317a1fc733d480a237f335fb2807028da2"
+        },
+        {
+          "repositoryPath": "src/SharpLink.Abstractions/SharpLinkTimer.GeneratedMove.cs",
+          "file": "/workspace/scratch/66eeece22d3d/SharpLink/artifacts/generated-move-deadline-study/source-untimed-control/reusable/SharpLinkTimer.GeneratedMove.cs",
+          "sha256": "e38a91a05086c4844706e630dbb2f4f13fe87813d421444cda7be68c83273848"
+        },
+        {
+          "repositoryPath": "src/SharpLink.Abstractions/GeneratedMoveDeadlineScope.cs",
+          "file": "/workspace/scratch/66eeece22d3d/SharpLink/artifacts/generated-move-deadline-study/source-untimed-control/reusable/GeneratedMoveDeadlineScope.cs",
+          "sha256": "d3f5c6b57a0107f03e730b1fc4ce3f35784e78ff63a1613fb2db1d39f9165da2"
+        }
+      ],
+      "probeSha256": "0decdfbd8f48f7ed9b5b893eef202322bbe12149f3a95c685e64c2a4e0ce9cc4",
+      "sdkRoot": "/workspace/scratch/66eeece22d3d/toolchain/dotnet/sdk/10.0.102",
+      "runtimeVersion": "10.0.2",
+      "fullRepositoryBuild": "NOT_RUN",
+      "generatedTcp": "NOT_RUN"
+    }
+  ],
+  "samples": [
+    {
+      "index": 0,
+      "label": "baseline",
+      "result": {
+        "kind": "source-linked-component-attribution",
+        "scope": "successful generated-MoveNext wait organization; no transport or send",
+        "runtime": ".NET 10.0.2",
+        "os": "Debian GNU/Linux 13 (trixie)",
+        "architecture": "X64",
+        "serverGC": false,
+        "tieredCompilation": false,
+        "streams": 1024,
+        "itemsPerStream": 32,
+        "operations": 32768,
+        "source": "IValueTaskSource<bool>",
+        "pending": true,
+        "timed": false,
+        "actualTimedPendingWaits": 0,
+        "timerCreates": 0,
+        "physicalOperationsRetired": 32768,
+        "sourceGetResultCalls": 32768,
+        "consumerRegistrations": 32768,
+        "allocatedBytes": 1098976,
+        "bytesPerItem": 33.5380859375,
+        "bytesPerStream": 1073.21875,
+        "includes": "all process allocations during the batch, per-stream CTS/scope and lifetime cancellation, physical source/adapters, producer scheduling, and the common post-registration-release awaiter harness",
+        "excluded": "warmup, one-time driver/provider setup, JSON serialization and process startup",
+        "generatedTcp": "NOT_RUN",
+        "throughputAndLatencyQualification": "NOT_RUN",
+        "consumerAdaptation": "The common awaiter releases the producer after continuation registration; its cached Action is not identical to a generated pump's direct IAsyncStateMachineBox await."
+      }
+    },
+    {
+      "index": 1,
+      "label": "shared",
+      "result": {
+        "kind": "source-linked-component-attribution",
+        "scope": "successful generated-MoveNext wait organization; no transport or send",
+        "runtime": ".NET 10.0.2",
+        "os": "Debian GNU/Linux 13 (trixie)",
+        "architecture": "X64",
+        "serverGC": false,
+        "tieredCompilation": false,
+        "streams": 1024,
+        "itemsPerStream": 32,
+        "operations": 32768,
+        "source": "IValueTaskSource<bool>",
+        "pending": true,
+        "timed": false,
+        "actualTimedPendingWaits": 0,
+        "timerCreates": 0,
+        "physicalOperationsRetired": 32768,
+        "sourceGetResultCalls": 32768,
+        "consumerRegistrations": 32768,
+        "allocatedBytes": 1100456,
+        "bytesPerItem": 33.583251953125,
+        "bytesPerStream": 1074.6640625,
+        "includes": "all process allocations during the batch, per-stream CTS/scope and lifetime cancellation, physical source/adapters, producer scheduling, and the common post-registration-release awaiter harness",
+        "excluded": "warmup, one-time driver/provider setup, JSON serialization and process startup",
+        "generatedTcp": "NOT_RUN",
+        "throughputAndLatencyQualification": "NOT_RUN",
+        "consumerAdaptation": "The common awaiter releases the producer after continuation registration; its cached Action is not identical to a generated pump's direct IAsyncStateMachineBox await."
+      }
+    },
+    {
+      "index": 2,
+      "label": "reusable",
+      "result": {
+        "kind": "source-linked-component-attribution",
+        "scope": "successful generated-MoveNext wait organization; no transport or send",
+        "runtime": ".NET 10.0.2",
+        "os": "Debian GNU/Linux 13 (trixie)",
+        "architecture": "X64",
+        "serverGC": false,
+        "tieredCompilation": false,
+        "streams": 1024,
+        "itemsPerStream": 32,
+        "operations": 32768,
+        "source": "IValueTaskSource<bool>",
+        "pending": true,
+        "timed": false,
+        "actualTimedPendingWaits": 0,
+        "timerCreates": 0,
+        "physicalOperationsRetired": 32768,
+        "sourceGetResultCalls": 32768,
+        "consumerRegistrations": 32768,
+        "allocatedBytes": 1099152,
+        "bytesPerItem": 33.54345703125,
+        "bytesPerStream": 1073.390625,
+        "includes": "all process allocations during the batch, per-stream CTS/scope and lifetime cancellation, physical source/adapters, producer scheduling, and the common post-registration-release awaiter harness",
+        "excluded": "warmup, one-time driver/provider setup, JSON serialization and process startup",
+        "generatedTcp": "NOT_RUN",
+        "throughputAndLatencyQualification": "NOT_RUN",
+        "consumerAdaptation": "The common awaiter releases the producer after continuation registration; its cached Action is not identical to a generated pump's direct IAsyncStateMachineBox await."
+      }
+    },
+    {
+      "index": 3,
+      "label": "reusable",
+      "result": {
+        "kind": "source-linked-component-attribution",
+        "scope": "successful generated-MoveNext wait organization; no transport or send",
+        "runtime": ".NET 10.0.2",
+        "os": "Debian GNU/Linux 13 (trixie)",
+        "architecture": "X64",
+        "serverGC": false,
+        "tieredCompilation": false,
+        "streams": 1024,
+        "itemsPerStream": 32,
+        "operations": 32768,
+        "source": "IValueTaskSource<bool>",
+        "pending": true,
+        "timed": false,
+        "actualTimedPendingWaits": 0,
+        "timerCreates": 0,
+        "physicalOperationsRetired": 32768,
+        "sourceGetResultCalls": 32768,
+        "consumerRegistrations": 32768,
+        "allocatedBytes": 1100200,
+        "bytesPerItem": 33.575439453125,
+        "bytesPerStream": 1074.4140625,
+        "includes": "all process allocations during the batch, per-stream CTS/scope and lifetime cancellation, physical source/adapters, producer scheduling, and the common post-registration-release awaiter harness",
+        "excluded": "warmup, one-time driver/provider setup, JSON serialization and process startup",
+        "generatedTcp": "NOT_RUN",
+        "throughputAndLatencyQualification": "NOT_RUN",
+        "consumerAdaptation": "The common awaiter releases the producer after continuation registration; its cached Action is not identical to a generated pump's direct IAsyncStateMachineBox await."
+      }
+    },
+    {
+      "index": 4,
+      "label": "shared",
+      "result": {
+        "kind": "source-linked-component-attribution",
+        "scope": "successful generated-MoveNext wait organization; no transport or send",
+        "runtime": ".NET 10.0.2",
+        "os": "Debian GNU/Linux 13 (trixie)",
+        "architecture": "X64",
+        "serverGC": false,
+        "tieredCompilation": false,
+        "streams": 1024,
+        "itemsPerStream": 32,
+        "operations": 32768,
+        "source": "IValueTaskSource<bool>",
+        "pending": true,
+        "timed": false,
+        "actualTimedPendingWaits": 0,
+        "timerCreates": 0,
+        "physicalOperationsRetired": 32768,
+        "sourceGetResultCalls": 32768,
+        "consumerRegistrations": 32768,
+        "allocatedBytes": 1098040,
+        "bytesPerItem": 33.509521484375,
+        "bytesPerStream": 1072.3046875,
+        "includes": "all process allocations during the batch, per-stream CTS/scope and lifetime cancellation, physical source/adapters, producer scheduling, and the common post-registration-release awaiter harness",
+        "excluded": "warmup, one-time driver/provider setup, JSON serialization and process startup",
+        "generatedTcp": "NOT_RUN",
+        "throughputAndLatencyQualification": "NOT_RUN",
+        "consumerAdaptation": "The common awaiter releases the producer after continuation registration; its cached Action is not identical to a generated pump's direct IAsyncStateMachineBox await."
+      }
+    },
+    {
+      "index": 5,
+      "label": "baseline",
+      "result": {
+        "kind": "source-linked-component-attribution",
+        "scope": "successful generated-MoveNext wait organization; no transport or send",
+        "runtime": ".NET 10.0.2",
+        "os": "Debian GNU/Linux 13 (trixie)",
+        "architecture": "X64",
+        "serverGC": false,
+        "tieredCompilation": false,
+        "streams": 1024,
+        "itemsPerStream": 32,
+        "operations": 32768,
+        "source": "IValueTaskSource<bool>",
+        "pending": true,
+        "timed": false,
+        "actualTimedPendingWaits": 0,
+        "timerCreates": 0,
+        "physicalOperationsRetired": 32768,
+        "sourceGetResultCalls": 32768,
+        "consumerRegistrations": 32768,
+        "allocatedBytes": 1099120,
+        "bytesPerItem": 33.54248046875,
+        "bytesPerStream": 1073.359375,
+        "includes": "all process allocations during the batch, per-stream CTS/scope and lifetime cancellation, physical source/adapters, producer scheduling, and the common post-registration-release awaiter harness",
+        "excluded": "warmup, one-time driver/provider setup, JSON serialization and process startup",
+        "generatedTcp": "NOT_RUN",
+        "throughputAndLatencyQualification": "NOT_RUN",
+        "consumerAdaptation": "The common awaiter releases the producer after continuation registration; its cached Action is not identical to a generated pump's direct IAsyncStateMachineBox await."
+      }
+    }
+  ],
+  "notice": "All-process component attribution only; no subtraction of fixture costs and no TCP/QPS/P99/0GC qualification."
+}

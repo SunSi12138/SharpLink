@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Threading;
+using System.Runtime.CompilerServices;
 
 namespace SharpLink.Abstractions;
 
@@ -514,12 +515,19 @@ public static class SharpLinkTelemetry
                 _activity.SetTag(key, value);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal void Complete(Exception? exception = null)
         {
             if (_side is null || _completed)
                 return;
             _completed = true;
+            CompleteEnabled(_side, exception);
+        }
 
+        // Keep the no-observer and already-completed guards small enough to inline.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private readonly void CompleteEnabled(string side, Exception? exception)
+        {
             var status = exception switch
             {
                 null => (SharpLinkErrorCode?)null,
@@ -529,27 +537,27 @@ public static class SharpLinkTelemetry
             };
             if (exception is null)
             {
-                RecordCallMetric(CompletedCalls, 1, _side, _method, status: null);
+                RecordCallMetric(CompletedCalls, 1, side, _method, status: null);
                 _activity?.SetStatus(ActivityStatusCode.Ok);
             }
             else
             {
-                RecordCallMetric(FailedCalls, 1, _side, _method, status);
+                RecordCallMetric(FailedCalls, 1, side, _method, status);
                 _activity?.SetStatus(ActivityStatusCode.Error, status?.ToString());
                 _activity?.SetTag("error.type", exception.GetType().FullName);
                 if (status == SharpLinkErrorCode.ResourceExhausted)
                 {
                     var reason = SharpLinkResourceExhaustion.GetReason(exception);
-                    RecordResourceExhausted(_side, reason);
+                    RecordResourceExhausted(side, reason);
                     _activity?.SetTag("rpc.sharplink.resource_exhaustion_reason", reason);
                 }
             }
-            RecordCallDelta(ActiveCalls, -1, _side, _method);
+            RecordCallDelta(ActiveCalls, -1, side, _method);
             if (_started != 0 && RequestDuration.Enabled)
             {
                 var tags = new TagList
                 {
-                    { "rpc.side", _side },
+                    { "rpc.side", side },
                     { "rpc.sharplink.contract_id", _method.ContractId },
                     { "rpc.sharplink.method_id", _method.MethodId },
                     { "rpc.sharplink.status", status is { } code ? GetMetricStatusName(code) : "Ok" }
