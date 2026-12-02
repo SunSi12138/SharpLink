@@ -4,7 +4,11 @@ namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkClient
 {
-    private ValueTask<TResponse> InvokeUnaryWithTelemetryAsync<TRequest, TResponse>(
+    // The async builder scopes the synchronous launch to a copy-on-write ExecutionContext.
+    // No launch may await: the caller immediately unwraps its result, the original observed
+    // RPC ValueTask. Its observer retains the RPC context; only the launch context is restored.
+#pragma warning disable CS1998 // Deliberately synchronous async-method entry boundary.
+    private async ValueTask<ValueTask<TResponse>> StartObservedUnary<TRequest, TResponse>(
         RpcMethodDescriptor method,
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
@@ -42,7 +46,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private ValueTask InvokeOneWayWithTelemetryAsync<TRequest, TStreams>(
+    private async ValueTask<ValueTask> StartObservedOneWay<TRequest, TStreams>(
         RpcMethodDescriptor method,
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
@@ -78,7 +82,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private ValueTask<TResponse> InvokeClientStreamingWithTelemetryAsync<TRequest, TResponse, TStreams>(
+    private async ValueTask<ValueTask<TResponse>> StartObservedClientStreaming<TRequest, TResponse, TStreams>(
         RpcMethodDescriptor method,
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
@@ -113,6 +117,8 @@ internal sealed partial class SharpLinkClient
             throw;
         }
     }
+
+#pragma warning restore CS1998
 
     private IAsyncEnumerable<TResponse> InvokeServerStreamingWithTelemetry<TRequest, TResponse>(
         RpcMethodDescriptor method,
