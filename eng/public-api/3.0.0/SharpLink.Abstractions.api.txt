@@ -521,7 +521,7 @@ namespace SharpLink.Abstractions
         public RpcGeneratedLengthToken(int Offset) { }
         public int Offset { get; init; }
     }
-    public delegate System.Threading.Tasks.ValueTask RpcGeneratedMethodExecutor(object service, SharpLink.Abstractions.IRpcGeneratedServerBridge bridge, in SharpLink.Abstractions.RpcMethodDescriptor method, long requestId, System.Buffers.ReadOnlySequence<byte> arguments, System.Buffers.IBufferWriter<byte>? output, System.Threading.CancellationToken cancellationToken, in SharpLink.Abstractions.RpcGeneratedEntryDeadline entryDeadline = default);
+    public delegate System.Threading.Tasks.ValueTask RpcGeneratedMethodExecutor(object service, SharpLink.Abstractions.IRpcGeneratedServerBridge bridge, in SharpLink.Abstractions.RpcMethodDescriptor method, long requestId, System.Buffers.ReadOnlySequence<byte> arguments, System.Buffers.IBufferWriter<byte>? output, System.Threading.CancellationToken cancellationToken, in SharpLink.Abstractions.RpcGeneratedEntryDeadline entryDeadline = null);
     public readonly struct RpcGeneratedPreparedMethod : System.IEquatable<SharpLink.Abstractions.RpcGeneratedPreparedMethod>
     {
         public RpcGeneratedPreparedMethod(SharpLink.Abstractions.RpcMethodDescriptor Descriptor, SharpLink.Abstractions.RpcGeneratedMethodExecutor Execute) { }
