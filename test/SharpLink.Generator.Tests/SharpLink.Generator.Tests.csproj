@@ -11,13 +11,14 @@
   <ItemGroup>
     <PackageReference Include="TUnit" />
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" />
+    <!-- This is an ordinary runtime consumer of the generator, not an analyzer host. -->
+    <PackageReference Include="System.Text.Json" PrivateAssets="all" ExcludeAssets="analyzers" Condition="'$(TargetFramework)' == 'net10.0'" />
     <PackageReference Include="SharpPack" PrivateAssets="all" />
   </ItemGroup>
 
   <ItemGroup>
     <None Update="Fixtures/**/*.txt" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../doc/calls-and-streaming.md" Link="doc-calls-and-streaming.md" CopyToOutputDirectory="PreserveNewest" />
-    <None Include="../../src/SharpLink.Abstractions/Sdk/SharpLinkMetadata.cs" Link="SharpLinkMetadata.source.cs" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

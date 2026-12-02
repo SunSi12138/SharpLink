@@ -24,7 +24,7 @@ TEST = "test/SharpLink.UnitTests/Runtime/GeneratedStreamSnapshotOwnershipTests.c
 BIN = "test/SharpLink.UnitTests/bin/Release/net10.0"
 FOCUSED_FILTER = "/*/*/GeneratedStreamSnapshotOwnershipTests/*"
 FOCUSED_COUNT = 2
-FULL_COUNT = 2255  # 2236 dev cases + 19 Codec publication cases; focused controls unchanged.
+FULL_COUNT = 2362  # Linux candidate suite; focused controls unchanged.
 
 
 def digest(path):
@@ -186,6 +186,10 @@ def main():
                 if reports.exists():
                     shutil.rmtree(reports)  # Prior run's reports are already archived.
                 command = ["dotnet", "test", "--project", PROJECT, "-c", "Release", "--no-build"]
+                # SDK 11 defaults to worktree/TestResults for project-mode runs.
+                # Keep the report location explicit for the fresh-report gate.
+                if arm == "current":
+                    command += ["--results-directory", str(reports)]
                 if focused:
                     command += ["--treenode-filter", FOCUSED_FILTER]
                 code = execute(command, name, work)

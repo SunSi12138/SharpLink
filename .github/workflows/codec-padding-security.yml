@@ -11,7 +11,8 @@ on:
       - 'test/SharpLink.Benchmarks/**'
       - 'Directory.Build.props'
       - 'Directory.Packages.props'
-      - 'global.json'
+      - '.github/actions/setup-dotnet10/**'
+      - 'eng/net10/global.json'
       - 'doc/unsafe-blit-padding-security.md'
       - 'doc/codec-compatibility.md'
       - 'doc/contracts-and-codecs.md'
@@ -49,10 +50,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
-        with:
-          global-json-file: global.json
+      - name: Setup .NET 10 compatibility environment
+        uses: ./.github/actions/setup-dotnet10
 
       - name: Record runtime environment
         run: dotnet --info

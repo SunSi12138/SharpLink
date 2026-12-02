@@ -2,7 +2,9 @@ namespace SharpLink.Generator;
 
 public partial class RpcGenerator
 {
-    private const string GeneratedAbiIdentity = "sharplink-3.0-api5-owner-bound-unsafe-blit-v1";
+    private const int GeneratedManifestApi = 5;
+    private const int GeneratedProtocolVersion = 2;
+    private const string GeneratedAbiIdentity = "sharplink-3.0-api5-prepared-contract-v2";
     private static string GenerateAssemblyManifest(
         ImmutableArray<RpcInterfaceModel?> interfaces,
         ImmutableArray<RpcServiceModel?> services,
@@ -55,7 +57,7 @@ public partial class RpcGenerator
         }
         if (!codecs.IsDefaultOrEmpty)
             sb.AppendLine();
-        sb.AppendLine($"[assembly: SharpLinkGeneratedAssemblyManifestAttribute(typeof(SharpLink.Generated.{manifestTypeName}), 5, 2, \"{EscapeString(ExecutingGeneratorVersion)}\", \"{GeneratedAbiIdentity}\")]");
+        sb.AppendLine($"[assembly: SharpLinkGeneratedAssemblyManifestAttribute(typeof(SharpLink.Generated.{manifestTypeName}), {GeneratedManifestApi}, {GeneratedProtocolVersion}, \"{EscapeString(ExecutingGeneratorVersion)}\", \"{GeneratedAbiIdentity}\")]");
         sb.AppendLine();
         sb.AppendLine("namespace SharpLink.Generated;");
         sb.AppendLine();
@@ -74,9 +76,9 @@ public partial class RpcGenerator
         sb.AppendLine("    public static void Register()");
         sb.AppendLine("        => SharpLinkGeneratedAssemblyCatalog.Register(Instance);");
         sb.AppendLine("    /// <inheritdoc />");
-        sb.AppendLine("    public int ApiVersion => 5;");
+        sb.AppendLine($"    public int ApiVersion => {GeneratedManifestApi};");
         sb.AppendLine("    /// <inheritdoc />");
-        sb.AppendLine("    public int ProtocolVersion => 2;");
+        sb.AppendLine($"    public int ProtocolVersion => {GeneratedProtocolVersion};");
         sb.AppendLine("    /// <inheritdoc />");
         sb.AppendLine($"    public string GeneratorVersion => \"{EscapeString(ExecutingGeneratorVersion)}\";");
         sb.AppendLine("    /// <inheritdoc />");
@@ -85,6 +87,18 @@ public partial class RpcGenerator
         sb.AppendLine($"    public RpcHash128 RpcAssemblyHash => new RpcHash128({rpcIdentity.AssemblyHash.High.ToString(InvariantCulture)}UL, {rpcIdentity.AssemblyHash.Low.ToString(InvariantCulture)}UL);");
         sb.AppendLine("    string ISharpLinkGeneratedAssemblyManifest.CompileTimeDescriptor => CompileTimeDescriptor;");
         sb.AppendLine();
+        if (contracts.Any(static contract => contract.Methods.Any(IsPooledUnaryAcknowledgement)))
+        {
+            // One non-generic state machine per assembly, not one pool per contract or method.
+            // Thread-static builder caches must never involve a collectible generated type.
+            sb.AppendLine($"    private static readonly bool __collectibleAckOwner = typeof({manifestTypeName}).IsCollectible;");
+            sb.AppendLine("    private static global::System.Threading.Tasks.ValueTask __AwaitUnaryAcknowledgement(global::System.Threading.Tasks.ValueTask<byte> pending)");
+            sb.AppendLine("        => __collectibleAckOwner ? global::SharpLink.Abstractions.RpcInvocationExtensions.AsVoid(pending) : __AwaitPooledUnaryAcknowledgement(pending);");
+            sb.AppendLine("    [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]");
+            sb.AppendLine("    private static async global::System.Threading.Tasks.ValueTask __AwaitPooledUnaryAcknowledgement(global::System.Threading.Tasks.ValueTask<byte> pending)");
+            sb.AppendLine("        => _ = await pending.ConfigureAwait(false);");
+            sb.AppendLine();
+        }
         AppendContractArtifactFactories(sb, contracts);
         AppendIdentifiedCodecFactory(sb);
         AppendContractManifestArray(sb, contracts);
@@ -147,7 +161,7 @@ public partial class RpcGenerator
         foreach (var contract in contracts)
         {
             var identity = GetContractArtifactIdentity(contract);
-            sb.AppendLine($"    private static object __CreateProxy_{identity}(IRpcChannel channel, IRpcCodecProvider codecs)");
+            sb.AppendLine($"    private static object __CreateProxy_{identity}(IRpcContractChannel channel, IRpcCodecProvider codecs)");
             sb.AppendLine($"        => new __Proxy_{identity}(channel, codecs);");
             sb.AppendLine();
             sb.AppendLine($"    private static IRpcStub __CreateStub_{identity}(IRpcCodecProvider codecs)");
@@ -198,10 +212,11 @@ public partial class RpcGenerator
                 sb.AppendLine($"                    \"{EscapeString(method.Name)}\",");
                 sb.AppendLine($"                    {method.Hash}L,");
                 sb.AppendLine($"                    RpcMethodKind.{GetMethodKind(method)},");
-                sb.AppendLine($"                    {(method.HasCancellationToken || method.IsStreamReturn || method.Parameters.Any(static parameter => parameter.IsStream) ? "true" : "false")},");
+                sb.AppendLine($"                    {(StubSupportsCancellation(method) ? "true" : "false")},");
                 sb.AppendLine($"                    \"{EscapeString(method.RequestSchema)}\",");
                 sb.AppendLine($"                    \"{EscapeString(method.ResponseSchema)}\",");
-                sb.AppendLine($"                    \"{method.Fingerprint}\"),");
+                sb.AppendLine($"                    \"{method.Fingerprint}\",");
+                sb.AppendLine($"                    {GetMethodDescriptorExpression(contract, method)}),");
             }
             sb.AppendLine("            }),");
             sb.AppendLine($"            static (channel, codecs) => __CreateProxy_{GetContractArtifactIdentity(contract)}(channel, codecs),");

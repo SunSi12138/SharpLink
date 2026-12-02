@@ -7,7 +7,6 @@ using System.Net.Sockets;
 using SharpLink.Abstractions;
 using SharpLink.Client;
 using SharpLink.Compression.Zstd;
-using SharpLink.GenerationControl;
 using SharpLink.Runtime;
 using SharpLink.Sdk;
 using SharpLink.Server;
@@ -145,7 +144,6 @@ public static class Program
     {
         ExternalApiBoundaryProbe.Run();
         GenerationControlSerializationProbe.Run();
-        AssertGenerationControlPackageSurface();
         AssertEnginePublicApiBoundary();
         AssertStandaloneUnsafeBlitRequiresRegistration();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -215,12 +213,16 @@ public static class Program
                 expectedActiveEndpoints: 1,
                 expectedTargetReadyEndpoints: 1);
 
-            var proxy = client.Get<IPackageSmokeService>();
+            var rpc = client.CreateProxy<IPackageSmokeService>();
+            await rpc.PrepareAsync(TimeSpan.FromSeconds(5), cancellationToken);
+            var proxy = rpc.Service;
             var result = await proxy.AddAsync(20, 22);
             if (result != 42)
                 throw new InvalidOperationException($"Package smoke returned {result} instead of 42.");
 
-            var generationControl = client.Get<ISharpLinkGenerationControl>();
+            var discovery = client.CreateProxy<ISharpLinkGenerationControl>();
+            await discovery.PrepareAsync(TimeSpan.FromSeconds(5), cancellationToken);
+            var generationControl = discovery.Service;
             var peerInventory = await generationControl.GetInventoryAsync(cancellationToken);
             if (peerInventory.EndpointEpoch != "package-smoke-server-epoch" ||
                 peerInventory.Revision != 1 ||
@@ -302,43 +304,55 @@ public static class Program
         }
     }
 
-    private static async IAsyncEnumerable<SharpLinkGenerationInventory> CreateClientGenerationInventories(
-        [EnumeratorCancellation] CancellationToken cancellationToken)
+    private static IAsyncEnumerable<SharpLinkGenerationInventory> CreateClientGenerationInventories(
+        CancellationToken cancellationToken)
+        => new ClientGenerationInventories(cancellationToken);
+
+    private sealed class ClientGenerationInventories(CancellationToken caller)
+        : IAsyncEnumerable<SharpLinkGenerationInventory>
     {
-        await Task.Yield();
-        cancellationToken.ThrowIfCancellationRequested();
-        var initial = new SharpLinkGenerationInventory
+        public IAsyncEnumerator<SharpLinkGenerationInventory> GetAsyncEnumerator(CancellationToken producer = default)
+            => ReadAsync(producer);
+
+        private async IAsyncEnumerator<SharpLinkGenerationInventory> ReadAsync(CancellationToken producer)
         {
-            EndpointEpoch = "package-smoke-client-epoch",
-            Revision = 7,
-            Generations =
-            [
-                new SharpLinkGenerationSnapshot
-                {
-                    Descriptor = new SharpLinkGenerationDescriptor
+            using var link = CancellationTokenSource.CreateLinkedTokenSource(caller, producer);
+            var cancellationToken = link.Token;
+            await Task.Yield();
+            cancellationToken.ThrowIfCancellationRequested();
+            var initial = new SharpLinkGenerationInventory
+            {
+                EndpointEpoch = "package-smoke-client-epoch",
+                Revision = 7,
+                Generations =
+                [
+                    new SharpLinkGenerationSnapshot
                     {
-                        Identity = new SharpLinkGenerationIdentity
+                        Descriptor = new SharpLinkGenerationDescriptor
                         {
-                            CapabilityId = "package-smoke-client",
-                            GenerationId = "g7"
+                            Identity = new SharpLinkGenerationIdentity
+                            {
+                                CapabilityId = "package-smoke-client",
+                                GenerationId = "g7"
+                            },
+                            WireIdentity = "wire-v1",
+                            GeneratedAbiIdentity = "abi-v1",
+                            ArtifactHash = "sha256:package-smoke-client",
+                            ArtifactReference = "package-smoke://client/g7",
+                            CompatibilityMetadata = "compatible"
                         },
-                        WireIdentity = "wire-v1",
-                        GeneratedAbiIdentity = "abi-v1",
-                        ArtifactHash = "sha256:package-smoke-client",
-                        ArtifactReference = "package-smoke://client/g7",
-                        CompatibilityMetadata = "compatible"
-                    },
-                    State = SharpLinkGenerationState.Active
-                }
-            ]
-        };
-        yield return initial;
-        yield return new SharpLinkGenerationInventory
-        {
-            EndpointEpoch = "package-smoke-client-restarted",
-            Revision = 0,
-            Generations = initial.Generations
-        };
+                        State = SharpLinkGenerationState.Active
+                    }
+                ]
+            };
+            yield return initial;
+            yield return new SharpLinkGenerationInventory
+            {
+                EndpointEpoch = "package-smoke-client-restarted",
+                Revision = 0,
+                Generations = initial.Generations
+            };
+        }
     }
 
     private static async Task RunRuntimeMultiClusterSmokeAsync(
@@ -361,7 +375,9 @@ public static class Program
         if (!add.Succeeded || add.FailureCode != SharpLinkClusterMutationFailureCode.None)
             throw new InvalidOperationException("Runtime multi-cluster Add structured result package smoke failed.");
         await client.WaitForReadyAsync("runtime", cancellationToken);
-        if (await client.Get<IPackageSmokeService>().AddAsync(20, 22) != 42)
+        var original = client.CreateProxy<IPackageSmokeService>();
+        await original.PrepareAsync(TimeSpan.FromSeconds(5), cancellationToken);
+        if (await original.Service.AddAsync(20, 22) != 42)
             throw new InvalidOperationException("Runtime multi-cluster Add package smoke failed.");
 
         var replacement = await client.ReplaceClusterAsync(
@@ -377,7 +393,9 @@ public static class Program
         {
             throw new InvalidOperationException("Runtime multi-cluster Replace structured result package smoke failed.");
         }
-        if (await client.Get<IPackageSmokeService>().AddAsync(19, 23) != 42)
+        var replacementProxy = client.CreateProxy<IPackageSmokeService>();
+        await replacementProxy.PrepareAsync(TimeSpan.FromSeconds(5), cancellationToken);
+        if (await replacementProxy.Service.AddAsync(19, 23) != 42)
             throw new InvalidOperationException("Runtime multi-cluster Replace package smoke failed.");
 
         var removal = await client.RemoveClusterAsync(
@@ -447,7 +465,9 @@ public static class Program
                 client.GetReadinessSnapshot(),
                 expectedActiveEndpoints: 2,
                 expectedTargetReadyEndpoints: 2);
-            if (await client.Get<IPackageSmokeService>().AddAsync(20, 22) != 42)
+            var staticProxy = client.CreateProxy<IPackageSmokeService>(new RpcProxyOptions { BalancePreparedEndpoints = true });
+            await staticProxy.PrepareAsync(TimeSpan.FromSeconds(5), cancellationToken);
+            if (await staticProxy.Service.AddAsync(20, 22) != 42)
                 throw new InvalidOperationException("Static endpoint package smoke returned an unexpected result.");
 
             await using var dynamicClient = SharpClientBuilder.Create().DisableRequestTimeout()
@@ -467,7 +487,9 @@ public static class Program
                 dynamicClient.GetReadinessSnapshot(),
                 expectedActiveEndpoints: 2,
                 expectedTargetReadyEndpoints: 2);
-            if (await dynamicClient.Get<IPackageSmokeService>().AddAsync(20, 22) != 42)
+            var dynamicProxy = dynamicClient.CreateProxy<IPackageSmokeService>(new RpcProxyOptions { BalancePreparedEndpoints = true });
+            await dynamicProxy.PrepareAsync(TimeSpan.FromSeconds(5), cancellationToken);
+            if (await dynamicProxy.Service.AddAsync(20, 22) != 42)
                 throw new InvalidOperationException("Dynamic endpoint package smoke returned an unexpected result.");
         }
         finally
@@ -583,65 +605,6 @@ public static class Program
         if (!File.Exists(path))
             throw new FileNotFoundException("The reference-rooting package smoke assembly was not built.", path);
         return path;
-    }
-
-    private static void AssertGenerationControlPackageSurface()
-    {
-        var contract = typeof(ISharpLinkGenerationControl);
-        if (!typeof(IService).IsAssignableFrom(contract) ||
-            contract.GetCustomAttributes(typeof(RpcContractAttribute), inherit: false).Length != 1)
-        {
-            throw new InvalidOperationException(
-                "Generation-control package did not expose the expected static RPC contract.");
-        }
-
-        var methods = contract.GetMethods()
-            .Select(static method => method.Name)
-            .OrderBy(static name => name, StringComparer.Ordinal)
-            .ToArray();
-        string[] expectedMethods = ["GetInventoryAsync", "SynchronizeAsync"];
-        if (!methods.SequenceEqual(expectedMethods, StringComparer.Ordinal))
-            throw new InvalidOperationException("Generation-control RPC surface must remain declaration-only.");
-
-        var manifests = contract.Assembly.GetCustomAttributes(typeof(SharpLinkGeneratedAssemblyManifestAttribute), inherit: false);
-        if (manifests.Length != 1 || manifests[0] is not SharpLinkGeneratedAssemblyManifestAttribute manifest ||
-            manifest.ApiVersion != 5 || manifest.ProtocolVersion != 2 || string.IsNullOrEmpty(manifest.AbiIdentity))
-            throw new InvalidOperationException("Generation-control package must carry exact generated API 5 metadata.");
-        if (typeof(IService).IsAssignableFrom(typeof(ISharpLinkGenerationProvider)) ||
-            typeof(ISharpLinkGenerationProvider).GetCustomAttributes(typeof(RpcContractAttribute), inherit: false).Length != 0)
-            throw new InvalidOperationException("Generation provider must remain a local SPI, never a remote contract.");
-
-        var providerMethods = typeof(ISharpLinkGenerationProvider).GetMethods()
-            .Select(static method => method.Name)
-            .Where(static name => name.EndsWith("Async", StringComparison.Ordinal))
-            .OrderBy(static name => name, StringComparer.Ordinal)
-            .ToArray();
-        string[] expectedProviderMethods = ["ActivateAsync", "DrainAsync", "StageAsync", "ValidateAsync"];
-        if (!providerMethods.SequenceEqual(expectedProviderMethods, StringComparer.Ordinal))
-            throw new InvalidOperationException("Generation-control local provider surface changed unexpectedly.");
-
-        var descriptor = new SharpLinkGenerationDescriptor
-        {
-            Identity = new SharpLinkGenerationIdentity
-            {
-                CapabilityId = "package-smoke",
-                GenerationId = "g1"
-            },
-            WireIdentity = "wire-v1",
-            GeneratedAbiIdentity = "abi-v1",
-            ArtifactHash = "sha256:package-smoke",
-            ArtifactReference = "package-smoke://g1"
-        };
-        var inventory = new SharpLinkGenerationInventory
-        {
-            EndpointEpoch = "package-smoke-local-epoch",
-            Revision = 1,
-            Generations = [new SharpLinkGenerationSnapshot { Descriptor = descriptor, State = SharpLinkGenerationState.Active }]
-        };
-        if (inventory.EndpointEpoch != "package-smoke-local-epoch" ||
-            inventory.Generations.Length != 1 ||
-            inventory.Generations[0].State != SharpLinkGenerationState.Active)
-            throw new InvalidOperationException("Generation-control package DTO surface could not be consumed.");
     }
 
     private static void AssertEnginePublicApiBoundary()

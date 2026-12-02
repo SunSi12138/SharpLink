@@ -27,9 +27,21 @@ public static class Program
             return;
         }
         if (args.Length > 0 && string.Equals(
+            args[0], "--rpc-allocation-baseline", StringComparison.Ordinal))
+        {
+            await RpcAllocationBaselineRunner.RunAsync(args[1..]);
+            return;
+        }
+        if (args.Length > 0 && string.Equals(
             args[0], "--allocation-gate", StringComparison.Ordinal))
         {
             await AllocationGateRunner.RunAsync(args[1..]);
+            return;
+        }
+        if (args.Length > 0 && string.Equals(
+            args[0], "--wakeup-late-registration-evidence", StringComparison.Ordinal))
+        {
+            WakeupLateRegistrationEvidenceRunner.Run(args[1..]);
             return;
         }
         if (args.Length > 0 && string.Equals(

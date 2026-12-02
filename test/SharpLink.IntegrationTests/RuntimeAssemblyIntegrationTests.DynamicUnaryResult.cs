@@ -6,9 +6,11 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 {
     [Test]
     [NotInParallel]
-    [Arguments(false)]
-    [Arguments(true)]
-    public async Task AwaitedDynamicUnaryReleasesItsCollectibleResultAssembly(bool sharedMemory)
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task AwaitedDynamicUnaryReleasesItsCollectibleClientAssembly(bool sharedMemory, bool collectibleResult)
     {
         using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         await using var harness = await DynamicHarness.CreateAsync(sharedMemory: sharedMemory);
@@ -19,7 +21,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         {
             var provider = serverContext.LoadFromAssemblyPath(path);
             Ensure(harness.Server.RegisterAssembly(provider).Succeeded, "the listener registers the matching contract");
-            var retired = await RetireCompletedDynamicUnaryAsync(harness, directory, path, budget.Token)
+            var service = provider.GetType("SharpLink.CodecPublicationDrainProvider.DrainService", throwOnError: true)!;
+            var retired = await RetireCompletedDynamicUnaryAsync(
+                    harness, directory, path, service, collectibleResult, budget.Token)
                 .ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
             for (var i = 0; retired.IsAlive && i < 24; i++)
             {
@@ -36,7 +40,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static async Task<WeakReference> RetireCompletedDynamicUnaryAsync(
-        DynamicHarness harness, string directory, string path, CancellationToken ct)
+        DynamicHarness harness, string directory, string path, Type service, bool collectibleResult,
+        CancellationToken ct)
     {
         var clientContext = new PluginLoadContext("dynamic-unary-result-client", directory);
         var hold = new DynamicUnaryResultHold();
@@ -48,23 +53,42 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Ensure(payload.IsCollectible && harness.Client.RegisterAssembly(assembly).Succeeded,
                 "the client registers the actual collectible result type");
             await WaitForRemoteContractManifestAsync(harness.Client, contract);
-            var proxy = GetProxy(harness.Client, contract);
-            harness.Server.ReplaceInterceptors([hold]);
-            var read = (Task<int>)typeof(RuntimeAssemblyIntegrationTests)
-                .GetMethod(nameof(ReadDynamicUnaryEchoAsync), BindingFlags.Static | BindingFlags.NonPublic)!
-                .MakeGenericMethod(payload).Invoke(null, [proxy, contract, Activator.CreateInstance(payload, 37)!, ct])!;
-            await hold.Entered.Task.WaitAsync(ct);
-            Ensure(!read.IsCompleted, "the generated Unary genuinely suspended");
-            hold.Release.TrySetResult();
-            Ensure(await read.WaitAsync(ct) == 37, "the original codec returns the collectible value");
+            var proxy = await PrepareGeneratedServiceAsync(harness.Client, contract);
+            if (collectibleResult)
+            {
+                harness.Server.ReplaceInterceptors([hold]);
+                var read = (Task<int>)typeof(RuntimeAssemblyIntegrationTests)
+                    .GetMethod(nameof(ReadDynamicUnaryEchoAsync), BindingFlags.Static | BindingFlags.NonPublic)!
+                    .MakeGenericMethod(payload).Invoke(null, [proxy, contract, Activator.CreateInstance(payload, 37)!, ct])!;
+                await hold.Entered.Task.WaitAsync(ct);
+                Ensure(!read.IsCompleted, "the generated Unary with a collectible result genuinely suspended");
+                hold.Release.TrySetResult();
+                Ensure(await read.WaitAsync(ct) == 37, "the original codec returns the collectible value");
+            }
+            else
+            {
+                Ensure(!typeof(int).IsCollectible, "the pending scalar result qualifies for pooling");
+                var read = InvokeValueTaskAsync<int>(proxy, contract, "BlockAsync", ct).AsTask();
+                await ((Task)service.GetProperty("Started")!.GetValue(null)!).WaitAsync(ct);
+                Ensure(!read.IsCompleted, "the generated Unary with a scalar result genuinely suspended");
+                service.GetMethod("Release")!.Invoke(null, null);
+                Ensure(await read.WaitAsync(ct) == 7, "the pooled completion returns the scalar result");
+            }
             var retired = await harness.Client.UnregisterAssemblyAsync(assembly, TimeSpan.FromSeconds(5), ct);
             Ensure(retired.ReferencesReleased, "the completed Unary releases its original client module lease");
             return new WeakReference(clientContext);
         }
         finally
         {
-            hold.Release.TrySetResult();
-            harness.Server.ReplaceInterceptors([]);
+            if (collectibleResult)
+            {
+                hold.Release.TrySetResult();
+                harness.Server.ReplaceInterceptors([]);
+            }
+            else
+            {
+                service.GetMethod("Release")!.Invoke(null, null);
+            }
             clientContext.Unload();
         }
     }
