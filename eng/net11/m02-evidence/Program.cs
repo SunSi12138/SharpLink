@@ -12,11 +12,12 @@ const string Iterator = "System.Runtime.CompilerServices.AsyncIteratorStateMachi
 const string Builder = "System.Runtime.CompilerServices.AsyncMethodBuilderAttribute";
 const string TargetFramework = "System.Runtime.Versioning.TargetFrameworkAttribute";
 
-if (args is not [var operation, var directory, var row] ||
+var shipping = args is ["verify", _, _, "--shipping"];
+if ((!shipping && args.Length != 3) || args is not [var operation, var directory, var row, ..] ||
     operation is not ("verify" or "smoke") ||
     row is not ("net10" or "net11-default" or "net11-feature"))
 {
-    Console.Error.WriteLine("Usage: M02Evidence <verify|smoke> <benchmark-output> <net10|net11-default|net11-feature>");
+    Console.Error.WriteLine("Usage: M02Evidence <verify|smoke> <benchmark-output> <net10|net11-default|net11-feature> [--shipping (verify only)]");
     return 2;
 }
 
@@ -45,12 +46,27 @@ catch (Exception exception)
 
 void Verify()
 {
-    Check("SharpLink.Client", ("SharpLinkClient", "AwaitPooledLogicalInvocationAsync", 1, false, true),
+    List<(string, string, int, bool, bool)> client = [
+        ("SharpLinkClient", "AwaitPooledLogicalInvocationAsync", 1, false, true),
         ("SharpLinkModuleRpcChannel", "AwaitAsync", 3, false, false),
-        ("SharpLinkModuleRpcChannel", "EnumerateModuleServerStream", 1, true, false));
+        ("SharpLinkModuleRpcChannel", "EnumerateModuleServerStream", 1, true, false)];
+    if (shipping)
+        client.Add(("SharpLinkClient", "ObservePooledUnaryAsync", 1, false, true));
+    Check("SharpLink.Client", client.ToArray());
     Check("SharpLink.Runtime", ("ReadOwnershipPipeReader", "AwaitReadAsync", 1, false, true));
-    Check("SharpLink.Server", ("SharpLinkServer", "DispatchRequestAsync", 1, false, false),
-        ("SharpLinkServer", "AwaitDispatchRpcAsync", 1, false, false));
+    // In the shipping tree AwaitDispatchRpcAsync is a synchronous permit selector.
+    // The suspended response and composed middleware have separate pooled continuations.
+    if (shipping)
+    {
+        Check("SharpLink.Server", ("SharpLinkServer", "DispatchRequestAsync", 1, false, false),
+            ("SharpLinkServer", "AwaitDispatchRpcCoreAsync", 1, false, true),
+            ("SharpLinkServer", "InvokeComposedServerInterceptorsAsync", 1, false, true));
+    }
+    else
+    {
+        Check("SharpLink.Server", ("SharpLinkServer", "DispatchRequestAsync", 1, false, false),
+            ("SharpLinkServer", "AwaitDispatchRpcAsync", 1, false, false));
+    }
     Check("SharpLink.Abstractions", ("RpcInvocationExtensions", "AsVoid", 1, false, false));
     // Interface hash of IClientBridgeRpc; require exactly its three generated result helpers.
     Check("SharpLink.Benchmarks", ("__Stub_00FD15F4541AF223", "__AwaitValueTaskResultAsync_*", 3, false, false),
@@ -156,7 +172,7 @@ async Task SmokeAsync()
         {
             var loaded = loader.Assemblies.Single(item => item.GetName().Name == assembly);
             Require(loaded.Location == Path.Combine(root, assembly + ".dll"), $"Wrong loaded assembly: {assembly}");
-            Console.WriteLine($"{assembly}\t{loaded.ManifestModule.ModuleVersionId}");
+            Console.WriteLine($"{assembly}\t{loaded.ManifestModule.ModuleVersionId}\t{loaded.Location}");
         }
     }
     finally
