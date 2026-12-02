@@ -6,11 +6,14 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 {
     [Test]
     [NotInParallel]
-    [Arguments(false, false)]
-    [Arguments(false, true)]
-    [Arguments(true, false)]
-    [Arguments(true, true)]
-    public async Task AwaitedDynamicUnaryReleasesItsCollectibleClientAssembly(bool sharedMemory, bool collectibleResult)
+    [Arguments(false, false, false)]
+    [Arguments(false, true, false)]
+    [Arguments(true, false, false)]
+    [Arguments(true, true, false)]
+    [Arguments(false, false, true)]
+    [Arguments(false, true, true)]
+    public async Task AwaitedDynamicUnaryReleasesItsCollectibleClientAssembly(
+        bool sharedMemory, bool collectibleResult, bool observeClient)
     {
         using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         await using var harness = await DynamicHarness.CreateAsync(sharedMemory: sharedMemory);
@@ -23,7 +26,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Ensure(harness.Server.RegisterAssembly(provider).Succeeded, "the listener registers the matching contract");
             var service = provider.GetType("SharpLink.CodecPublicationDrainProvider.DrainService", throwOnError: true)!;
             var retired = await RetireCompletedDynamicUnaryAsync(
-                    harness, directory, path, service, collectibleResult, budget.Token)
+                    harness, directory, path, service, collectibleResult, observeClient, budget.Token)
                 .ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
             for (var i = 0; retired.IsAlive && i < 24; i++)
             {
@@ -41,7 +44,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static async Task<WeakReference> RetireCompletedDynamicUnaryAsync(
         DynamicHarness harness, string directory, string path, Type service, bool collectibleResult,
-        CancellationToken ct)
+        bool observeClient, CancellationToken ct)
     {
         var clientContext = new PluginLoadContext("dynamic-unary-result-client", directory);
         var hold = new DynamicUnaryResultHold();
@@ -54,6 +57,20 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 "the client registers the actual collectible result type");
             await WaitForRemoteContractManifestAsync(harness.Client, contract);
             var proxy = await PrepareGeneratedServiceAsync(harness.Client, contract);
+            var observed = 0;
+            using var listener = new ActivityListener
+            {
+                ShouldListenTo = static source => source.Name == "SharpLink.Client",
+                Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.PropagationData,
+                SampleUsingParentId = static (ref ActivityCreationOptions<string> _) => ActivitySamplingResult.PropagationData,
+                ActivityStopped = activity =>
+                {
+                    if (activity.DisplayName == "sharplink.rpc" && activity.Status == ActivityStatusCode.Ok)
+                        Interlocked.Increment(ref observed);
+                }
+            };
+            if (observeClient)
+                ActivitySource.AddActivityListener(listener);
             if (collectibleResult)
             {
                 harness.Server.ReplaceInterceptors([hold]);
@@ -74,6 +91,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 service.GetMethod("Release")!.Invoke(null, null);
                 Ensure(await read.WaitAsync(ct) == 7, "the pooled completion returns the scalar result");
             }
+            if (observeClient)
+                Ensure(Volatile.Read(ref observed) == 1, "the client must finish observing the pending dynamic result");
             var retired = await harness.Client.UnregisterAssemblyAsync(assembly, TimeSpan.FromSeconds(5), ct);
             Ensure(retired.ReferencesReleased, "the completed Unary releases its original client module lease");
             return new WeakReference(clientContext);
