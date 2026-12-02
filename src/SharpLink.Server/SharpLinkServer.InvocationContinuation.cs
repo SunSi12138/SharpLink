@@ -16,7 +16,7 @@ internal sealed partial class SharpLinkServer
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         CancellationToken serverLoopToken,
         ServerCallCancellationState? callState,
-        ServerRequestPermit requestOwner,
+        ServerDispatchPermit requestOwner,
         IRpcByteBufferWriter? decodedRequestOwner)
     {
         var session = connection.Session;
@@ -252,24 +252,30 @@ internal sealed partial class SharpLinkServer
             var invokeTask = InvokeServiceAsync(
                 connection, session, facts, binding, callState, requestId,
                 request.Arguments, writer, invokeToken, responseCallContext);
-            if (!invokeTask.IsCompletedSuccessfully)
+            // The generated inline response returns default. A suspended writer may already have
+            // finished by this check; consume its source before transferring ownership of the frame.
+            if (invokeTask != ValueTask.CompletedTask)
             {
-                callState = EnsureTrackedCallState(
-                    connection, callState, requestId, request.RpcDeadline,
-                    serverLoopToken, moduleCancellation, requestCancellationMap);
-                return AwaitDispatchRpcAsync(
-                    invokeTask,
-                    session,
-                    requestId,
-                    writer,
-                    token,
-                    callState,
-                    requestCancellationMap,
-                    connection,
-                    responseCallContext,
-                    method,
-                    invokeToken,
-                    requestOwner);
+                if (!invokeTask.IsCompletedSuccessfully)
+                {
+                    callState = EnsureTrackedCallState(
+                        connection, callState, requestId, request.RpcDeadline,
+                        serverLoopToken, moduleCancellation, requestCancellationMap);
+                    return AwaitDispatchRpcAsync(
+                        invokeTask,
+                        session,
+                        requestId,
+                        writer,
+                        token,
+                        callState,
+                        requestCancellationMap,
+                        connection,
+                        responseCallContext,
+                        method,
+                        invokeToken,
+                        requestOwner);
+                }
+                invokeTask.GetAwaiter().GetResult();
             }
             if (responseCallContext is SharpLinkServerInvocationContext
                 {

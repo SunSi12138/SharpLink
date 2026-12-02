@@ -2,7 +2,8 @@
 
 Immediate dispatch retains its own preparation/admission guards. Both paths
 must perform identical resource work after reserving the server call, except
-that the immediate path records early input at pre-decode state creation.
+that the immediate path records early input at pre-decode state creation
+and may reuse the permit for plain unary calls.
 """
 from pathlib import Path
 import re
@@ -20,9 +21,9 @@ def method(source: str, name: str) -> str:
     return source[start:end]
 
 
-def resource_skeleton(source: str, name: str) -> str:
+def resource_skeleton(source: str, name: str, start: str = '            var admission = TryReserveCall') -> str:
     body = method(source, name)
-    return body[body.index('            var admission = TryReserveCall'):]
+    return body[body.index(start):]
 
 
 class AdmittedDispatchParityTests(unittest.TestCase):
@@ -43,8 +44,23 @@ class AdmittedDispatchParityTests(unittest.TestCase):
         immediate = (SERVER / 'SharpLinkServer.InvocationDispatch.cs').read_text()
         admitted = (SERVER / 'SharpLinkServer.AdmittedRpcDispatch.cs').read_text()
         entry = method(immediate, 'DispatchRpcAsync')
-        inline = resource_skeleton(immediate, 'DispatchRpcAsync')
-        queued = resource_skeleton(admitted, 'DispatchAdmittedRpcAsync')
+        inline_reservation = (
+            '            var reusePlainPermit = !isCompressed && admissionProgram is null && facts.Descriptor.Kind == RpcMethodKind.Unary;\n'
+            '            var admission = _callAdmission.TryReserveDispatchCall(\n'
+            '                connection, mayDecode: isCompressed, reusePlainPermit, out var requestOwner);\n'
+            '            if (admission != ServerCallAdmissionResult.Acquired)\n'
+        )
+        queued_reservation = (
+            '            var admission = TryReserveCall(connection, mayDecode: isCompressed, out var requestPermit);\n'
+            '            if (admission != ServerCallAdmissionResult.Acquired || requestPermit is null)\n'
+        )
+        queued_wrap = '            var requestOwner = new ServerDispatchPermit(requestPermit);\n'
+        inline = resource_skeleton(immediate, 'DispatchRpcAsync', inline_reservation)
+        queued = resource_skeleton(admitted, 'DispatchAdmittedRpcAsync', queued_reservation)
+        # Only the reservation API and heap-to-dispatch owner conversion differ.
+        # Still compare the full rejection, decode, dispatch and release skeleton.
+        self.assertEqual(queued.count(queued_wrap), 1)
+        queued = queued.replace(queued_reservation, inline_reservation, 1).replace(queued_wrap, '', 1)
         early_input = ('                    if (facts.Descriptor.HasClientStreams)\n'
                        '                        admittedCallState.SetEarlyInputStreamCount(facts.Descriptor.ClientStreamCount);\n')
         pre_decode = '                    if (!TryPrepareCompressedRequestDecode('

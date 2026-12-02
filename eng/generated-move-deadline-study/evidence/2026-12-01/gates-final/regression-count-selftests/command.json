@@ -1,0 +1,12 @@
+{
+  "name": "regression-count-selftests",
+  "command": [
+    "python3",
+    "-m",
+    "unittest",
+    "eng/tests/test_regression_full_suite_counts.py"
+  ],
+  "cwd": "/workspace/scratch/66eeece22d3d/SharpLink",
+  "startedUtc": "2026-12-01T04:17:15.564847+00:00",
+  "timeoutSeconds": 60
+}

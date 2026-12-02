@@ -295,7 +295,7 @@ public partial class SharpLinkServerInvocationTests
             => throw new InvalidOperationException("handler failed synchronously");
     }
 
-    private sealed class SynchronouslyRespondingStub : IRpcStub
+    private sealed class SynchronouslyRespondingStub(Func<ValueTask>? completion = null) : IRpcStub
     {
         internal const byte ResponseByte = 0x2A;
         public long InterfaceHash => 8;
@@ -309,11 +309,11 @@ public partial class SharpLinkServerInvocationTests
             return methodId == 1;
         }
 
-        private static ValueTask Execute(object service, IRpcGeneratedServerBridge bridge, in RpcMethodDescriptor method,
+        private ValueTask Execute(object service, IRpcGeneratedServerBridge bridge, in RpcMethodDescriptor method,
             long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken)
         {
             output!.Write([ResponseByte]);
-            return ValueTask.CompletedTask;
+            return completion?.Invoke() ?? ValueTask.CompletedTask;
         }
     }
 

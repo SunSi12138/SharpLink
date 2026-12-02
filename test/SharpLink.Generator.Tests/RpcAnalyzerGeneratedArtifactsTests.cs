@@ -56,9 +56,10 @@ public interface IShapes : IService
                manifest.Contains(".IsCollectible;", StringComparison.Ordinal) &&
                manifest.Contains("__collectibleAckOwner ? global::SharpLink.Abstractions.RpcInvocationExtensions.AsVoid(pending)", StringComparison.Ordinal),
             "emit one private pooled state machine, with the ordinary adapter for collectible manifests");
-        Ensure(!RunGeneratorAndGetSources(contract, reference)
-            .Any(text => text.Contains("PoolingAsyncValueTaskMethodBuilder", StringComparison.Ordinal)),
-            "assemblies without an eligible method must not acquire an unused pool");
+        var manifestWithoutAck = RunGeneratorAndGetSources(contract, reference)
+            .Single(text => text.Contains("public const string CompileTimeDescriptor", StringComparison.Ordinal));
+        Ensure(!manifestWithoutAck.Contains("PoolingAsyncValueTaskMethodBuilder", StringComparison.Ordinal),
+            "manifests without an eligible acknowledgement must not emit the pooled ACK bridge");
         return Task.CompletedTask;
     }
 

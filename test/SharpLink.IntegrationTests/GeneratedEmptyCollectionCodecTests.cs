@@ -16,7 +16,11 @@ public sealed class GeneratedEmptyCollectionCodecTests
 
         Ensure(!nullBytes.AsSpan().SequenceEqual(emptyBytes), "null and empty arrays retain distinct wire markers");
         Ensure(arrays.Deserialize(new ReadOnlySequence<byte>(nullBytes)) is null, "null array marker");
-        Ensure(arrays.Deserialize(new ReadOnlySequence<byte>(emptyBytes)) is { Length: 0 }, "empty array marker");
+        var emptyInput = new ReadOnlySequence<byte>(emptyBytes);
+        var emptyArray = arrays.Deserialize(emptyInput);
+        Ensure(emptyArray is { Length: 0 }, "empty array marker");
+        Ensure(ReferenceEquals(emptyArray, arrays.Deserialize(emptyInput)),
+            "independent empty array decodes reuse canonical backing identity");
         Ensure(memories.Deserialize(new ReadOnlySequence<byte>(nullBytes)).Equals(default(Memory<GeneratedEmptyCollectionItem>)),
             "the reserved null marker retains the existing default Memory result");
         Ensure(readOnlyMemories.Deserialize(new ReadOnlySequence<byte>(nullBytes)).Equals(default(ReadOnlyMemory<GeneratedEmptyCollectionItem>)),
@@ -29,6 +33,10 @@ public sealed class GeneratedEmptyCollectionCodecTests
             "the empty Memory marker retains its distinction from the null/default marker");
         Ensure(emptyReadOnlyMemory.IsEmpty && !emptyReadOnlyMemory.Equals(default(ReadOnlyMemory<GeneratedEmptyCollectionItem>)),
             "the empty ReadOnlyMemory marker retains its distinction from the null/default marker");
+        Ensure(emptyMemory.Equals(memories.Deserialize(emptyInput)),
+            "independent empty Memory decodes compare equal");
+        Ensure(emptyReadOnlyMemory.Equals(readOnlyMemories.Deserialize(emptyInput)),
+            "independent empty ReadOnlyMemory decodes compare equal");
         Ensure(MemoryMarshal.TryGetArray<GeneratedEmptyCollectionItem>(
                 emptyMemory, out var memoryArray) && memoryArray.Array is not null,
             "empty Memory remains array-backed");
