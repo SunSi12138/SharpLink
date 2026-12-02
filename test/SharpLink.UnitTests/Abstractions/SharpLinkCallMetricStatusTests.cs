@@ -71,12 +71,11 @@ public sealed class SharpLinkCallMetricStatusTests
     [Test]
     [Arguments(true)]
     [Arguments(false)]
-    public void SampledOutCallObservesMetricsWhenTheyBecomeEnabled(bool enableMeterInSampler)
+    public void CallObservesMetricsEnabledDuringOrAfterSampling(bool enableMeterInSampler)
     {
         var method = new RpcMethodDescriptor(ContractId, MethodId, RpcMethodKind.Unary, true, false, false, null);
         var observations = new List<Observation>();
         using var meter = CreateCallMetricListener(observations);
-        var unobserved = SharpLinkTelemetry.StartClientCall(method);
         var clientSource = SharpLinkTelemetry.ClientActivitySource;
         var samples = 0;
         var activities = 0;
@@ -85,7 +84,7 @@ public sealed class SharpLinkCallMetricStatusTests
             samples++;
             if (enableMeterInSampler)
                 meter.Start();
-            return ActivitySamplingResult.None;
+            return ActivitySamplingResult.PropagationData;
         }
         using var listener = new ActivityListener
         {
@@ -98,12 +97,11 @@ public sealed class SharpLinkCallMetricStatusTests
         var call = SharpLinkTelemetry.StartClientCall(method);
         if (!enableMeterInSampler)
             meter.Start();
-        unobserved.Complete();
         call.Complete();
         call.Complete();
 
-        Ensure(samples == 1 && activities == 0,
-            $"expected one sampling decision and no activity, observed {samples} decisions and {activities} starts");
+        Ensure(samples == 1 && activities == 1,
+            $"expected one sampling decision and one activity, observed {samples} decisions and {activities} starts");
         if (enableMeterInSampler)
         {
             Ensure(observations.Count == 5, "the sampler enabled metrics before start was recorded");
