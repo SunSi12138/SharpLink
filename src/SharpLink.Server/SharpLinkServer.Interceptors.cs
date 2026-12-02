@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
@@ -531,6 +533,8 @@ internal sealed partial class SharpLinkServer
         }
     }
 
+    // The owned-arguments wrapper always awaits this non-generic frame exactly once.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask InvokeComposedServerInterceptorsAsync(
         ServerInterceptorGeneration interceptors,
         RpcGeneratedMethodExecutor execute,
