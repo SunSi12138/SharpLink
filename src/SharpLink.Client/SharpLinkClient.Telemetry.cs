@@ -1,11 +1,14 @@
-using System.Diagnostics;
 using System.Runtime.CompilerServices;
 
 namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkClient
 {
-    private ValueTask<TResponse> InvokeUnaryWithTelemetryAsync<TRequest, TResponse>(
+    // The async builder scopes the synchronous launch to a copy-on-write ExecutionContext.
+    // No launch may await: the caller immediately unwraps its result, the original observed
+    // RPC ValueTask. Its observer retains the RPC context; only the launch context is restored.
+#pragma warning disable CS1998 // Deliberately synchronous async-method entry boundary.
+    private async ValueTask<ValueTask<TResponse>> StartObservedUnary<TRequest, TResponse>(
         RpcMethodDescriptor method,
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
@@ -15,11 +18,10 @@ internal sealed partial class SharpLinkClient
         CancellationToken cancellationToken)
     {
         var detailMode = control.TelemetryDetailMode;
-        var callerActivity = Activity.Current;
         var scope = SharpLinkTelemetry.StartClientCall(method);
+        TagLifetimeSource(scope, control.LifetimeSource, detailMode);
         try
         {
-            TagLifetimeSource(scope, control.LifetimeSource, detailMode);
             ValueTask<TResponse> invocation;
             if (interceptors.Count != 0)
             {
@@ -42,13 +44,9 @@ internal sealed partial class SharpLinkClient
             scope.Complete(exception);
             throw;
         }
-        finally
-        {
-            scope.RestoreCallerActivity(callerActivity);
-        }
     }
 
-    private ValueTask InvokeOneWayWithTelemetryAsync<TRequest, TStreams>(
+    private async ValueTask<ValueTask> StartObservedOneWay<TRequest, TStreams>(
         RpcMethodDescriptor method,
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
@@ -59,11 +57,10 @@ internal sealed partial class SharpLinkClient
         where TStreams : struct, IRpcClientStreamWriter
     {
         var detailMode = control.TelemetryDetailMode;
-        var callerActivity = Activity.Current;
         var scope = SharpLinkTelemetry.StartClientCall(method);
+        TagLifetimeSource(scope, control.LifetimeSource, detailMode);
         try
         {
-            TagLifetimeSource(scope, control.LifetimeSource, detailMode);
             ValueTask invocation;
             if (interceptors.Count != 0)
             {
@@ -83,13 +80,9 @@ internal sealed partial class SharpLinkClient
             scope.Complete(exception);
             throw;
         }
-        finally
-        {
-            scope.RestoreCallerActivity(callerActivity);
-        }
     }
 
-    private ValueTask<TResponse> InvokeClientStreamingWithTelemetryAsync<TRequest, TResponse, TStreams>(
+    private async ValueTask<ValueTask<TResponse>> StartObservedClientStreaming<TRequest, TResponse, TStreams>(
         RpcMethodDescriptor method,
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
@@ -101,11 +94,10 @@ internal sealed partial class SharpLinkClient
         where TStreams : struct, IRpcClientStreamWriter
     {
         var detailMode = control.TelemetryDetailMode;
-        var callerActivity = Activity.Current;
         var scope = SharpLinkTelemetry.StartClientCall(method);
+        TagLifetimeSource(scope, control.LifetimeSource, detailMode);
         try
         {
-            TagLifetimeSource(scope, control.LifetimeSource, detailMode);
             ValueTask<TResponse> invocation;
             if (interceptors.Count != 0)
             {
@@ -124,11 +116,9 @@ internal sealed partial class SharpLinkClient
             scope.Complete(exception);
             throw;
         }
-        finally
-        {
-            scope.RestoreCallerActivity(callerActivity);
-        }
     }
+
+#pragma warning restore CS1998
 
     private IAsyncEnumerable<TResponse> InvokeServerStreamingWithTelemetry<TRequest, TResponse>(
         RpcMethodDescriptor method,

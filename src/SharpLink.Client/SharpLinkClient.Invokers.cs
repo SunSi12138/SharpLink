@@ -26,7 +26,8 @@ internal sealed partial class SharpLinkClient
         {
             ValueTask<TResponse> invocation;
             if (telemetryEnabled)
-                invocation = InvokeUnaryWithTelemetryAsync(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken);
+                invocation = StartObservedUnary(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken)
+                    .GetAwaiter().GetResult();
             else if (interceptors.Count != 0)
                 invocation = InvokeUnaryInterceptedAsync(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken);
             else
@@ -57,7 +58,8 @@ internal sealed partial class SharpLinkClient
         {
             ValueTask invocation;
             if (SharpLinkTelemetry.ClientCallsEnabled)
-                invocation = InvokeOneWayWithTelemetryAsync(method, request, requestCodec, streams, interceptors, control, cancellationToken);
+                invocation = StartObservedOneWay(method, request, requestCodec, streams, interceptors, control, cancellationToken)
+                    .GetAwaiter().GetResult();
             else if (interceptors.Count != 0)
                 invocation = InvokeOneWayInterceptedAsync(method, request, requestCodec, streams, interceptors, control, cancellationToken);
             else
@@ -91,7 +93,8 @@ internal sealed partial class SharpLinkClient
         {
             ValueTask<TResponse> invocation;
             if (SharpLinkTelemetry.ClientCallsEnabled)
-                invocation = InvokeClientStreamingWithTelemetryAsync(method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken);
+                invocation = StartObservedClientStreaming(method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken)
+                    .GetAwaiter().GetResult();
             else if (interceptors.Count != 0)
                 invocation = InvokeClientStreamingInterceptedAsync(method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken);
             else
