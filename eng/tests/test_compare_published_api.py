@@ -139,7 +139,7 @@ class PublishedApiEvidenceTests(unittest.TestCase):
         (self.root / "published/SharpLink.Sdk.forwarders.txt").write_text("Contract -> Old\n", encoding="utf-8")
         (self.root / "candidate/SharpLink.Sdk.forwarders.txt").write_text("Contract -> New\n", encoding="utf-8")
         COMPARE.write_differences(self.root, VERSION)
-        self.assertEqual(len(list((self.root / "diffs").iterdir())), 18)
+        self.assertEqual(len(list((self.root / "diffs").iterdir())), 16)
         api_diff = (self.root / f"diffs/{PACKAGE}.api.txt.diff").read_text(encoding="utf-8")
         self.assertIn("-public class Removed {}", api_diff)
         self.assertIn("+public sealed class Added {}", api_diff)
@@ -148,7 +148,7 @@ class PublishedApiEvidenceTests(unittest.TestCase):
         self.assertIn("+Contract -> New", forwarder_diff)
         self.assertIn("[1 / 1]", (self.root / "README.md").read_text(encoding="utf-8"))
 
-    def test_new_package_inventory_is_required_and_extra_output_is_rejected(self):
+    def test_shipping_package_inventory_is_required_and_extra_output_is_rejected(self):
         for mutation in ("missing-api", "missing-forwarders", "unexpected"):
             with self.subTest(mutation=mutation):
                 output = self.root / mutation
@@ -157,17 +157,17 @@ class PublishedApiEvidenceTests(unittest.TestCase):
                     (output / "SharpLink.Unreviewed.api.txt").write_text("public class Unexpected {}", encoding="utf-8")
                 else:
                     suffix = "api.txt" if mutation == "missing-api" else "forwarders.txt"
-                    (output / f"SharpLink.GenerationControl.{suffix}").unlink()
+                    (output / f"SharpLink.Hosting.{suffix}").unlink()
                 with patch.object(COMPARE.subprocess, "run"), self.assertRaisesRegex(ValueError, "inventory mismatch"):
                     COMPARE.generate_inventory(self.assemblies, output, [], VERSION, self.root / "tool.dll")
 
-    def test_missing_added_candidate_package_fails_before_historical_download(self):
+    def test_missing_shipping_candidate_package_fails_before_historical_download(self):
         tool = self.root / "tool.dll"
         tool.write_bytes(b"tool")
         output = self.root / "report"
 
         for package in COMPARE.PACKAGES:
-            if package != "SharpLink.GenerationControl":
+            if package != "SharpLink.Hosting":
                 (self.root / f"{package}.{VERSION}.nupkg").write_bytes(package_bytes(package, VERSION))
         with patch.object(COMPARE.subprocess, "run") as extractor, \
                 patch.object(COMPARE.urllib.request, "urlopen") as download:
@@ -178,10 +178,15 @@ class PublishedApiEvidenceTests(unittest.TestCase):
         self.assertFalse(output.exists())
 
     def test_added_package_is_validated_and_reported_without_fabricated_history(self):
-        added = "SharpLink.GenerationControl"
+        # Keep exercising the generic added-package case independently of the current release.
+        added = "SharpLink.ExampleNewPackage"
         self.assertEqual(len(COMPARE.PUBLISHED_PACKAGES), 8)
-        self.assertEqual(len(COMPARE.PACKAGES), 9)
-        self.assertNotIn(added, COMPARE.PUBLISHED_PACKAGES)
+        self.assertEqual(len(COMPARE.PACKAGES), 8)
+        self.assertNotIn("SharpLink.GenerationControl", COMPARE.PACKAGES)
+        with patch.object(COMPARE, "PACKAGES", (*COMPARE.PACKAGES, added)):
+            self.check_added_package_is_validated(added)
+
+    def check_added_package_is_validated(self, added):
         tool = self.root / "tool.dll"
         tool.write_bytes(b"tool")
         output = self.root / "report"
@@ -212,7 +217,7 @@ class PublishedApiEvidenceTests(unittest.TestCase):
             COMPARE.compare(self.root, output, VERSION, COMMIT, tool)
 
         self.assertEqual(downloads.call_count, 8)
-        self.assertFalse(any("generationcontrol" in call.args[0] for call in downloads.call_args_list))
+        self.assertFalse(any(added.lower() in call.args[0] for call in downloads.call_args_list))
         self.assertFalse(list((output / "published").glob(f"{added}.*")))
         report = (output / "README.md").read_text(encoding="utf-8")
         self.assertIn(f"| {added} | Added package (no 2.0.3 release) |", report)

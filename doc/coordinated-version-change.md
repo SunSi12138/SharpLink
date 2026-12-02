@@ -52,4 +52,4 @@ var changed = await server.ReplaceAssemblyCoordinatedAsync(
 
 `Defer` 会结束当前尝试；下次需要重新审批。遇到超时、取消、断连或观测中断，按[先核对清单、再恢复或重试](rpc-channel-3.0-migration.md#换代中断后先查清单再重试)处理。发布一旦提交，不因等待被取消而回滚。`ObserveVersionChanges` 可用于观测，但通知可能丢失，`Completed` 也是本端状态；不要用它代替库存与客户端恢复结果。
 
-如果只需要交换应用自定义的部署清单，而非恢复某条已准备的 Core 路由，请用可选的 [GenerationControl](generation-control.md) 方案。
+如果只需要交换应用自定义的部署清单，而非恢复某条已准备的 Core 路由，请在应用中定义独立的 [部署清单 RPC](generation-control.md)，不需要额外的 SharpLink 包。

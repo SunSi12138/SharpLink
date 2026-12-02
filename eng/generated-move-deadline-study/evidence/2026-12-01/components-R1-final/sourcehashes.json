@@ -1,0 +1,791 @@
+{
+  "schemaVersion": 1,
+  "validationKind": "restricted-source-component-harness",
+  "stockTUnitExecution": false,
+  "repositoryRoot": "/workspace/scratch/66eeece22d3d/SharpLink",
+  "repositoryCommit": "07a981fc312c8c9ab4ee0243e12f5f4a8eb387a6",
+  "selectedSourceStatus": "?? eng/generated-move-deadline-study/support/ComponentRunner.cs\n?? eng/generated-move-deadline-study/support/HarnessSupport.cs",
+  "harnessRepositoryRoot": "/workspace/scratch/66eeece22d3d/SharpLink",
+  "harnessRepositoryCommit": "07a981fc312c8c9ab4ee0243e12f5f4a8eb387a6",
+  "harnessSourceStatus": "?? eng/generated-move-deadline-study/support/ComponentRunner.cs\n?? eng/generated-move-deadline-study/support/HarnessSupport.cs\n?? eng/generated-move-deadline-study/validate-components.py",
+  "sources": [
+    {
+      "path": "/workspace/scratch/66eeece22d3d/SharpLink/src/SharpLink.Abstractions/RpcDeadline.cs",
+      "repositoryPath": "src/SharpLink.Abstractions/RpcDeadline.cs",
+      "harnessPath": null,
+      "sha256": "5648864c5aea72ca269e1f4bba38ae375a3261becbb03cc734021efa2c504001",
+      "bytes": 7146
+    },
+    {
+      "path": "/workspace/scratch/66eeece22d3d/SharpLink/src/SharpLink.Abstractions/SharpLinkTime.cs",
+      "repositoryPath": "src/SharpLink.Abstractions/SharpLinkTime.cs",
+      "harnessPath": null,
+      "sha256": "7a2a7c7f908f152c2b0131772570505dd59dd8bac4a1aef49b9c8158db7f69ed",
+      "bytes": 2831
+    },
+    {
+      "path": "/workspace/scratch/66eeece22d3d/SharpLink/src/SharpLink.Abstractions/SharpLinkTimer.cs",
+      "repositoryPath": "src/SharpLink.Abstractions/SharpLinkTimer.cs",
+      "harnessPath": null,
+      "sha256": "4689fdc8dc2dcf3d8e8029fee6e4e1317a1fc733d480a237f335fb2807028da2",
+      "bytes": 14845
+    },
+    {
+      "path": "/workspace/scratch/66eeece22d3d/SharpLink/src/SharpLink.Abstractions/SharpLinkTimer.GeneratedMove.cs",
+      "repositoryPath": "src/SharpLink.Abstractions/SharpLinkTimer.GeneratedMove.cs",
+      "harnessPath": null,
+      "sha256": "e38a91a05086c4844706e630dbb2f4f13fe87813d421444cda7be68c83273848",
+      "bytes": 1586
+    },
+    {
+      "path": "/workspace/scratch/66eeece22d3d/SharpLink/src/SharpLink.Abstractions/GeneratedMoveDeadlineScope.cs",
+      "repositoryPath": "src/SharpLink.Abstractions/GeneratedMoveDeadlineScope.cs",
+      "harnessPath": null,
+      "sha256": "d3f5c6b57a0107f03e730b1fc4ce3f35784e78ff63a1613fb2db1d39f9165da2",
+      "bytes": 10629
+    },
+    {
+      "path": "/workspace/scratch/66eeece22d3d/SharpLink/src/SharpLink.Runtime/GeneratedOutputPhysicalTail.cs",
+      "repositoryPath": "src/SharpLink.Runtime/GeneratedOutputPhysicalTail.cs",
+      "harnessPath": null,
+      "sha256": "e335dde5ef56f80f834ef856841cc53e71ce2e2d54075fc4ef851467a6648bfe",
+      "bytes": 2764
+    },
+    {
+      "path": "/workspace/scratch/66eeece22d3d/SharpLink/test/SharpLink.UnitTests/Runtime/ManualTimeProvider.cs",
+      "repositoryPath": "test/SharpLink.UnitTests/Runtime/ManualTimeProvider.cs",
+      "harnessPath": null,
+      "sha256": "a5f692806954d156e4ae04539fb58212a9556aefb2825a7119a52f5d9277cb79",
+      "bytes": 7842
+    },
+    {
+      "path": "/workspace/scratch/66eeece22d3d/SharpLink/test/SharpLink.UnitTests/Runtime/GeneratedMoveSharedDeadlineTests.cs",
+      "repositoryPath": "test/SharpLink.UnitTests/Runtime/GeneratedMoveSharedDeadlineTests.cs",
+      "harnessPath": null,
+      "sha256": "39f9d04cf6ef368de80db6818de098f3c0b090889f376d59d039d0b681728e5b",
+      "bytes": 15488
+    },
+    {
+      "path": "/workspace/scratch/66eeece22d3d/SharpLink/test/SharpLink.UnitTests/Runtime/GeneratedMoveDeadlineRaceTests.cs",
+      "repositoryPath": "test/SharpLink.UnitTests/Runtime/GeneratedMoveDeadlineRaceTests.cs",
+      "harnessPath": null,
+      "sha256": "9a13a0a5f7bb02e9180d82a0a30dd16531696f3d1588af53b4291f33bdf326dd",
+      "bytes": 3484
+    },
+    {
+      "path": "/workspace/scratch/66eeece22d3d/SharpLink/test/SharpLink.UnitTests/Runtime/GeneratedOutputPhysicalTailTests.cs",
+      "repositoryPath": "test/SharpLink.UnitTests/Runtime/GeneratedOutputPhysicalTailTests.cs",
+      "harnessPath": null,
+      "sha256": "30082b8d35a0a7d7e16166e2ba36bfa57a5affc5073a65604b9584cdd7adacb4",
+      "bytes": 4838
+    },
+    {
+      "path": "/workspace/scratch/66eeece22d3d/SharpLink/test/SharpLink.UnitTests/Runtime/GeneratedMoveReusableWaiterTests.cs",
+      "repositoryPath": "test/SharpLink.UnitTests/Runtime/GeneratedMoveReusableWaiterTests.cs",
+      "harnessPath": null,
+      "sha256": "175232f867d06d337498acabd0eaac0163141a8757c224fbe7986adf670455e9",
+      "bytes": 15884
+    },
+    {
+      "path": "/workspace/scratch/66eeece22d3d/SharpLink/eng/generated-move-deadline-study/support/HarnessSupport.cs",
+      "repositoryPath": "eng/generated-move-deadline-study/support/HarnessSupport.cs",
+      "harnessPath": "support/HarnessSupport.cs",
+      "sha256": "80db995096101d9209e9b3096183d0039d57009ff2a15612590cd37e284e70ef",
+      "bytes": 903
+    },
+    {
+      "path": "/workspace/scratch/66eeece22d3d/SharpLink/eng/generated-move-deadline-study/support/ComponentRunner.cs",
+      "repositoryPath": "eng/generated-move-deadline-study/support/ComponentRunner.cs",
+      "harnessPath": "support/ComponentRunner.cs",
+      "sha256": "b8b78441b40bd2b4828aee1dfa62fdbbd74f7178f51bab1278163af484de5df7",
+      "bytes": 5138
+    }
+  ],
+  "driver": {
+    "path": "/workspace/scratch/66eeece22d3d/SharpLink/eng/generated-move-deadline-study/validate-components.py",
+    "sha256": "6ddaada6f5643b281c0a26e349363e4e6ded2b5ef4599574f8193d71972165de"
+  },
+  "dotnet": {
+    "path": "/workspace/scratch/66eeece22d3d/toolchain/run-dotnet",
+    "sha256": "4f82d5ca0e4ae01af3d5afa814a4fce704e4378d81ba281cec15b04cb0231038"
+  },
+  "sdkRoot": "/workspace/scratch/66eeece22d3d/toolchain/dotnet/sdk/10.0.102",
+  "compiler": {
+    "path": "/workspace/scratch/66eeece22d3d/toolchain/dotnet/sdk/10.0.102/Roslyn/bincore/csc.dll",
+    "sha256": "1179d1c88246e59dddd705e79d43875888deac2a23d729ad9f60b8ea6d40a987"
+  },
+  "referencePack": {
+    "path": "/workspace/scratch/66eeece22d3d/toolchain/dotnet/packs/Microsoft.NETCore.App.Ref/10.0.2/ref/net10.0",
+    "version": "10.0.2",
+    "files": [
+      {
+        "name": "Microsoft.CSharp.dll",
+        "sha256": "3b51a1220ef5881a99a128bf74c98243b262d5d2a9ee4b7e837e6dc60e927af8"
+      },
+      {
+        "name": "Microsoft.VisualBasic.Core.dll",
+        "sha256": "189474fc3f4ec6d5d50075e152da95e1698cb2bfb92cf066e58a325b257a454f"
+      },
+      {
+        "name": "Microsoft.VisualBasic.dll",
+        "sha256": "6341e78a3b80dd2db374294d0b5609134c7b10eb5bcf195a6f946341504be6f1"
+      },
+      {
+        "name": "Microsoft.Win32.Primitives.dll",
+        "sha256": "c5d18cbb974ad73f73e7994cf7a6846a74cb2e658b2982f2b1b53a5e5c95370b"
+      },
+      {
+        "name": "Microsoft.Win32.Registry.dll",
+        "sha256": "6abdfa225b957f4abda3b211bc15d404ce6ef2dce0507593afeb97e6383ec3a5"
+      },
+      {
+        "name": "System.AppContext.dll",
+        "sha256": "9fc44f045842e56da467d57d7c3ed6db10b93f61486b1465e5a921710989428d"
+      },
+      {
+        "name": "System.Buffers.dll",
+        "sha256": "7035fafe551208f457fa08cbb1ad7552e77cb8b7e0eaf15fa1fd579566e5d890"
+      },
+      {
+        "name": "System.Collections.Concurrent.dll",
+        "sha256": "d6e12fca990f8b0e083e041eb9091e4a2f6e8a4a18ee2297e06376e5b98f2bb2"
+      },
+      {
+        "name": "System.Collections.Immutable.dll",
+        "sha256": "a2ff52b10bb1e3178bc506c622d6dd9e4df1adb36ea44cf2aecefcc34b178816"
+      },
+      {
+        "name": "System.Collections.NonGeneric.dll",
+        "sha256": "f38229e9b7f21bb09687659b28fd152c0a553ed849872af5cf9f85db6272b2bd"
+      },
+      {
+        "name": "System.Collections.Specialized.dll",
+        "sha256": "643c86a9a103c94a6b413695d80f01aee4d12383148dcf2f3624abe338a98950"
+      },
+      {
+        "name": "System.Collections.dll",
+        "sha256": "d05b5cecddb5aeee4f70fdf162513b9103c789f2013fab10d0731c93d802a37f"
+      },
+      {
+        "name": "System.ComponentModel.Annotations.dll",
+        "sha256": "17b100ccf8e8f3b92e118c9fa326112b4417f28d454d170bd397326916294c14"
+      },
+      {
+        "name": "System.ComponentModel.DataAnnotations.dll",
+        "sha256": "09746a133de31d0fb8e35db619cc3d41eae808b98e6b3c83fec69b5c5c2bd045"
+      },
+      {
+        "name": "System.ComponentModel.EventBasedAsync.dll",
+        "sha256": "209348c42747783fe3fa221e2261e6ca8fb71298877ee74fe82753b5e6cb6440"
+      },
+      {
+        "name": "System.ComponentModel.Primitives.dll",
+        "sha256": "b28415b86d09d17df8f68e114d2ed775ae80a80388aa98ad0585188417fb3659"
+      },
+      {
+        "name": "System.ComponentModel.TypeConverter.dll",
+        "sha256": "74e136f1871cc36e6a1c82bfff9a3424e4e0ee6d6b4a6fa2495d1c20cbde0c39"
+      },
+      {
+        "name": "System.ComponentModel.dll",
+        "sha256": "9d554e1f099fbc104ff03538b2c53362872de2024874113cdf984200c82bd318"
+      },
+      {
+        "name": "System.Configuration.dll",
+        "sha256": "7874a85be1d5f39741c0f251340936afde2634b70cedee8df7b19607ad6616d8"
+      },
+      {
+        "name": "System.Console.dll",
+        "sha256": "e7d965a6e768f9bfd2f9cbc0b392f70077bad7e0c6bee66ca21e6b244c2617ab"
+      },
+      {
+        "name": "System.Core.dll",
+        "sha256": "31afa17545d04cbf47c6daf394f4a13f30e1e98d4c4113d931da3ac7b4b242bb"
+      },
+      {
+        "name": "System.Data.Common.dll",
+        "sha256": "1bcb58729340019c1dbbb562f3eb3f23896b0eb701dad7236f91a22d54ee570b"
+      },
+      {
+        "name": "System.Data.DataSetExtensions.dll",
+        "sha256": "bf4f362dd22f4118da3496c439a53b9b613d52269cf6e3ff35d1403fa4592188"
+      },
+      {
+        "name": "System.Data.dll",
+        "sha256": "34acbb19461b611384fe2780ccb8d4ab7983f0bf1e0daab02db953b2a05f44ec"
+      },
+      {
+        "name": "System.Diagnostics.Contracts.dll",
+        "sha256": "fc22e290ded224cba950f23c9065e05df8706610f05498aee0e9cc8b7d9a230a"
+      },
+      {
+        "name": "System.Diagnostics.Debug.dll",
+        "sha256": "9c734151de09cd2cbd59c870420f9584cc8a1e02ccffe75ab70ea4b83262765a"
+      },
+      {
+        "name": "System.Diagnostics.DiagnosticSource.dll",
+        "sha256": "c8d1215d4d946643320ac30686e52ccf20da3215ab1a79090b239d0732af5973"
+      },
+      {
+        "name": "System.Diagnostics.FileVersionInfo.dll",
+        "sha256": "5d0cd711396425ba0108c8a3e95565706347a2c74775e10379ae1310234e0501"
+      },
+      {
+        "name": "System.Diagnostics.Process.dll",
+        "sha256": "6645f444df70fc669d8c8f92fbf388c9ceb1c88bf64d0d09cc711f36456155ff"
+      },
+      {
+        "name": "System.Diagnostics.StackTrace.dll",
+        "sha256": "303ecdaffc1919560c4f3d9c4142424544313d5ddc45f958d3341a926ded5adf"
+      },
+      {
+        "name": "System.Diagnostics.TextWriterTraceListener.dll",
+        "sha256": "acec3e9203a3a9dc86ac1a17e89d4d2565ffa6ebb97924fba515a5d5d5a86bec"
+      },
+      {
+        "name": "System.Diagnostics.Tools.dll",
+        "sha256": "8188beca3fc1ca7fd59f3619beb36395cd43cbcf4e88c7d7efbdcc955c7bcc04"
+      },
+      {
+        "name": "System.Diagnostics.TraceSource.dll",
+        "sha256": "2a907670d52fa514a0422189322df92c339eef4246a817a09adfc5c58f3fad1e"
+      },
+      {
+        "name": "System.Diagnostics.Tracing.dll",
+        "sha256": "18d4a251b57d8015fa97db4dc32ffe8e70c5657ccf4e643987017f7103ae8e70"
+      },
+      {
+        "name": "System.Drawing.Primitives.dll",
+        "sha256": "1a7d04536be444bca94cb9ca7542db9cdb0e11565aaa7d797311f16cc1493201"
+      },
+      {
+        "name": "System.Drawing.dll",
+        "sha256": "2ff0873a7fdeb133615ca1bf0aabcb6ec93b318852df05fa299ad60ddc481be5"
+      },
+      {
+        "name": "System.Dynamic.Runtime.dll",
+        "sha256": "487c37657ec436dc10c8f18ccf781f031df4ed7979b3c5e4d7dbb189ffdc453f"
+      },
+      {
+        "name": "System.Formats.Asn1.dll",
+        "sha256": "059a4d9a07f5626ef9521fbb539a3c02fd756f5e6114ad600a7afe884391547f"
+      },
+      {
+        "name": "System.Formats.Tar.dll",
+        "sha256": "48f0d8b46a2244620b4195c7e8281ec77eb4c6f79ca3410a4c442dddfc3ecb7b"
+      },
+      {
+        "name": "System.Globalization.Calendars.dll",
+        "sha256": "d283af15070eee68ba74e5e57116afd693f386dd0f968a229576870dfb0775e6"
+      },
+      {
+        "name": "System.Globalization.Extensions.dll",
+        "sha256": "d82fd8f83cf44b4a81bc9d814deb39a20745d99b87e444b480a7c23e8cce6203"
+      },
+      {
+        "name": "System.Globalization.dll",
+        "sha256": "21a0556aa38e82a3bb5616941569aaa4e017ae3bb5d23f4c1c083f9f1d828385"
+      },
+      {
+        "name": "System.IO.Compression.Brotli.dll",
+        "sha256": "95c355875f72a29881d5a6e872a3c5d615a1dea895fb7830e5fb19ee9fc9d6ec"
+      },
+      {
+        "name": "System.IO.Compression.FileSystem.dll",
+        "sha256": "c855c3df49ae10414c1d6de18b4b516ca4e25a3fefe721db4d181b82cc99027f"
+      },
+      {
+        "name": "System.IO.Compression.ZipFile.dll",
+        "sha256": "ee590e8cc6e972a0f25e990be410856a1e7f8194498943678f2708bcd5d72ad0"
+      },
+      {
+        "name": "System.IO.Compression.dll",
+        "sha256": "cd9cd65829790c31c2f8cb1552fdd890ae06c63ea083a54e57886022a21c6e9d"
+      },
+      {
+        "name": "System.IO.FileSystem.AccessControl.dll",
+        "sha256": "cf7586027aaf1217053f53abfa6dc4c4e467b59c4e78f12facd2a32e7a3d2c9a"
+      },
+      {
+        "name": "System.IO.FileSystem.DriveInfo.dll",
+        "sha256": "6cbfc72532a9c5e32c4edc6713c1c2bcfb5d6e038f0c6c4bcf562d27420f6924"
+      },
+      {
+        "name": "System.IO.FileSystem.Primitives.dll",
+        "sha256": "68bbb490ba6d372016e50719487d38a8f61bc3114967dc173fcb3d5a2c2a4ada"
+      },
+      {
+        "name": "System.IO.FileSystem.Watcher.dll",
+        "sha256": "33da7212bb8532b2f5370ae9376ba05acfd8e765a4871bbdd44363f95cee0955"
+      },
+      {
+        "name": "System.IO.FileSystem.dll",
+        "sha256": "34f8da840d17332eb048e3c04a4d3a94ae774ad8e4bc4685d6a2ca67ca7fdc82"
+      },
+      {
+        "name": "System.IO.IsolatedStorage.dll",
+        "sha256": "0e96e10ce2eedce255ce80da95f23a585beaa0f4735cb374846f6604e6183151"
+      },
+      {
+        "name": "System.IO.MemoryMappedFiles.dll",
+        "sha256": "926fb3d12ea4e2115c5c2712587883c8ea25d73c2419b0b20f87aad4d6782130"
+      },
+      {
+        "name": "System.IO.Pipelines.dll",
+        "sha256": "6ace757e8a44365eb64ac38db9c637793cfc562883089aaaf8c2192276d908d3"
+      },
+      {
+        "name": "System.IO.Pipes.AccessControl.dll",
+        "sha256": "50fd7d470c4e8636966bab84a655655f626e28f3e64bc766acfe452cfb38483b"
+      },
+      {
+        "name": "System.IO.Pipes.dll",
+        "sha256": "3b754ab29292bf137c2b81bd8eb6ea20cd89d92e00a0d81d0ef8d02d6ae65277"
+      },
+      {
+        "name": "System.IO.UnmanagedMemoryStream.dll",
+        "sha256": "e5fc739f20febb04a8b8425bde27705222314277b417d78243c5e8c40eb89443"
+      },
+      {
+        "name": "System.IO.dll",
+        "sha256": "d872ec435997289db13abcbcf75b12711b1ba20c060fdf4957f98b421442ab9e"
+      },
+      {
+        "name": "System.Linq.AsyncEnumerable.dll",
+        "sha256": "82ad3c114bf59711a3ae26f7f0aad24c7da4d7faacc2c1c9ce43be36a788acb8"
+      },
+      {
+        "name": "System.Linq.Expressions.dll",
+        "sha256": "51457fcb601d379d2c7e1c65bb4aa7841d92f2726a1b23f438dccfabb6588277"
+      },
+      {
+        "name": "System.Linq.Parallel.dll",
+        "sha256": "c07fc3d7cab16bfa55a8412c53ae6051dd73f43ae6dd0ca3ddb3d584a708fa8a"
+      },
+      {
+        "name": "System.Linq.Queryable.dll",
+        "sha256": "092d770044fcc0a8711d56605fb0d5bc99f07a17e2c2eec02b802e73361c8734"
+      },
+      {
+        "name": "System.Linq.dll",
+        "sha256": "d6718fe79c9fe9e2e5833e693b1f5310b5a5c7f12be8b19a2ba28d36ae0a469b"
+      },
+      {
+        "name": "System.Memory.dll",
+        "sha256": "0c7549b8048bf4d034136bf846b14b892b60871a1a4f58dd0725e49121795e48"
+      },
+      {
+        "name": "System.Net.Http.Json.dll",
+        "sha256": "d143d6b5d0541b29d6b81d37f37e43da98555b37e8f989b941a4e51898bb7297"
+      },
+      {
+        "name": "System.Net.Http.dll",
+        "sha256": "0c6834c0fab26d09ceed397eab4b37b3e22313005ddeb9300b9b58b976eac092"
+      },
+      {
+        "name": "System.Net.HttpListener.dll",
+        "sha256": "4c5cf699a08ff7c2f460367adc779ed085527a703c3ddbd42a75b8229dca2508"
+      },
+      {
+        "name": "System.Net.Mail.dll",
+        "sha256": "1682bd9e77c5309d6b6ce721de6ece640d609f9ea90036af2fc45cc0781f550f"
+      },
+      {
+        "name": "System.Net.NameResolution.dll",
+        "sha256": "d3e052e55e53ad9cdc5730e6856e2457bf33065eaea8e8ae36282ad77e25d3ea"
+      },
+      {
+        "name": "System.Net.NetworkInformation.dll",
+        "sha256": "6c0359461120f7d360348acac1e675669127a5d9688ee8e028a850ada683e77d"
+      },
+      {
+        "name": "System.Net.Ping.dll",
+        "sha256": "74a13b69ccfc3ab57fd0ea8f07109d6fe3b680a565a5c1907d04e8c02447a139"
+      },
+      {
+        "name": "System.Net.Primitives.dll",
+        "sha256": "472ad3703f3f6407c9975508cc09d7eae2cbf2227518c35f982c61e157836d5e"
+      },
+      {
+        "name": "System.Net.Quic.dll",
+        "sha256": "f53e1671f27df1c4d978254faca89caed12c23c6608ba6aa9feb253d4baa1421"
+      },
+      {
+        "name": "System.Net.Requests.dll",
+        "sha256": "65e2a60a0c0d7773e4158730a79b87bd5e179fada69889eab13b8b058e898dff"
+      },
+      {
+        "name": "System.Net.Security.dll",
+        "sha256": "464a05d0c924b5e492474eac1cf2672cbe96ee822db2f233dd54b8ec8966bd3d"
+      },
+      {
+        "name": "System.Net.ServerSentEvents.dll",
+        "sha256": "26d64fa5e57bf0463e1d4f1d3b80223095e46d2f5f4053eefc6c2ddd54982d5c"
+      },
+      {
+        "name": "System.Net.ServicePoint.dll",
+        "sha256": "8bf4b12437462b746c6e5dc2e8f5370b6578ac853c40a56186fb664a0e68f81e"
+      },
+      {
+        "name": "System.Net.Sockets.dll",
+        "sha256": "4051e01d2cc29037da82397a7c925828e66ed3d47fb13336f7772992307e5435"
+      },
+      {
+        "name": "System.Net.WebClient.dll",
+        "sha256": "963ccb92ecf60bf69ae4520586e29bbf964419f2c03608a895313aa8c1b79a0c"
+      },
+      {
+        "name": "System.Net.WebHeaderCollection.dll",
+        "sha256": "5a02d728f4f07cdd52ab71cb8d6307cf4b303467a51968ef489ceaa17303dd08"
+      },
+      {
+        "name": "System.Net.WebProxy.dll",
+        "sha256": "159e6a9a4b56da28eb5f55cad49e5ecf8f1760a8c2a2d66557608d94a1f13bf3"
+      },
+      {
+        "name": "System.Net.WebSockets.Client.dll",
+        "sha256": "0b4f447ae8ae2629bc8ac5388213877f05b14624a4c2d978634921d5f8ae975b"
+      },
+      {
+        "name": "System.Net.WebSockets.dll",
+        "sha256": "8a589f2bbe693710fa986ec31bf9940c81b8a22a1cbf64093b76f500d48d1eca"
+      },
+      {
+        "name": "System.Net.dll",
+        "sha256": "2dce33569924cf007f0501d7613b7e446f9d22834ac15ffad202773c6f3a5984"
+      },
+      {
+        "name": "System.Numerics.Vectors.dll",
+        "sha256": "c7cdf47ad376d5ce59792ef422d4b9197a48195286914bf1e95d61c57d2942d5"
+      },
+      {
+        "name": "System.Numerics.dll",
+        "sha256": "a2889287297c296b11b842dd2071898200cbfd016bc6292cd408ede20fdf104e"
+      },
+      {
+        "name": "System.ObjectModel.dll",
+        "sha256": "9c451b0899454b87c1acb193792a20abbd29e1429632e114c452ec415396a00b"
+      },
+      {
+        "name": "System.Reflection.DispatchProxy.dll",
+        "sha256": "390fe239b7e257859e5f0b986c44f0f21aa55efc563b32b7a6929de17894782f"
+      },
+      {
+        "name": "System.Reflection.Emit.ILGeneration.dll",
+        "sha256": "2f0e12a58557f586f5a35486c714176a602d2747c68488a661b4dcbcac35b6a9"
+      },
+      {
+        "name": "System.Reflection.Emit.Lightweight.dll",
+        "sha256": "24bc75d99b5b11249b32b21471842679163c3fcf84199330d8eb4c2a6b04af24"
+      },
+      {
+        "name": "System.Reflection.Emit.dll",
+        "sha256": "9ed77e8c37ff8449046b202708b6152c5d7a6a4b208adf495e8e8a35b8253db3"
+      },
+      {
+        "name": "System.Reflection.Extensions.dll",
+        "sha256": "7240afa99f64f09226c81447426b5b484fa645b73173d81f056705c1f123d591"
+      },
+      {
+        "name": "System.Reflection.Metadata.dll",
+        "sha256": "f9e3d817e15b0cd3e08568c8502c97a845161861dd88406cc5ea0e332c390da9"
+      },
+      {
+        "name": "System.Reflection.Primitives.dll",
+        "sha256": "01dfcdb9373cc1e8a55c648cbded13c04d8687d2f33398c1a807d914df94e20d"
+      },
+      {
+        "name": "System.Reflection.TypeExtensions.dll",
+        "sha256": "c31ecadd4ebc5b4917becc5ff72dc3d7754768fc82fcabdb88dada9ca75d54f0"
+      },
+      {
+        "name": "System.Reflection.dll",
+        "sha256": "19d147184f79029241aee4c3e485c242c5abc59f97234e5f6fdd06663fb04f74"
+      },
+      {
+        "name": "System.Resources.Reader.dll",
+        "sha256": "7d26ad12507152e28e179f45d7f95042a232e6d5a76bbdf845a6363c7c8bfc4d"
+      },
+      {
+        "name": "System.Resources.ResourceManager.dll",
+        "sha256": "8f0e2bbe3e7b5fe1e3ef80bb35a135de08c5c90b3bacf689821ef360d4cc620f"
+      },
+      {
+        "name": "System.Resources.Writer.dll",
+        "sha256": "96389b00ce92e9d4710d84cc1a136952741289d399f023e3a4de5c9a1125120b"
+      },
+      {
+        "name": "System.Runtime.CompilerServices.Unsafe.dll",
+        "sha256": "7482a176da9ca41b084b66d6d3a1d08a1e999bae4c090c9e17d79aaf2506b258"
+      },
+      {
+        "name": "System.Runtime.CompilerServices.VisualC.dll",
+        "sha256": "400f3bb5dfd11857a7df3a8a9ec10c0553d8e7b030b5267d207d7e0932105b14"
+      },
+      {
+        "name": "System.Runtime.Extensions.dll",
+        "sha256": "11565d1820b6baf0e3c1b142341b0d8f6e0923373a3638184337bebd18e998dd"
+      },
+      {
+        "name": "System.Runtime.Handles.dll",
+        "sha256": "fb554bec16b6df5aff3b697e8a5db872a37490fd1aecf397229d5dc4aae1b20b"
+      },
+      {
+        "name": "System.Runtime.InteropServices.JavaScript.dll",
+        "sha256": "e0aef4fcb6115bd185d0454b0443a3bb81e88c90293581e7b377a2fd51b34e5f"
+      },
+      {
+        "name": "System.Runtime.InteropServices.RuntimeInformation.dll",
+        "sha256": "9e908d5c39ad153f5eb4f22b01c8b8aa3313bcd7f7a1c0fd73016589cae0cbda"
+      },
+      {
+        "name": "System.Runtime.InteropServices.dll",
+        "sha256": "4db60b2cc6702dbecde2d3b05cf4d5e86e99111bfd10c26ce74d24d551806a17"
+      },
+      {
+        "name": "System.Runtime.Intrinsics.dll",
+        "sha256": "b6f0910aee2c6accd18c3c49d9314f0b51898c3319cea5ab122280295c2c1bc7"
+      },
+      {
+        "name": "System.Runtime.Loader.dll",
+        "sha256": "70be9605bfba12a6925e11651ea5309d6a427dc1b0f00f117c04ca0b8aea0461"
+      },
+      {
+        "name": "System.Runtime.Numerics.dll",
+        "sha256": "1cc814175a8fec91dad1875f83d59a349a3b6903188c93c4db9908f9c67e86a0"
+      },
+      {
+        "name": "System.Runtime.Serialization.Formatters.dll",
+        "sha256": "8612e5fa659609b8ffa27c6f38884e32528e4ae7d1d2171f7efac4551abacf5b"
+      },
+      {
+        "name": "System.Runtime.Serialization.Json.dll",
+        "sha256": "6f95274d9f316756c982eef99028970011a81544e7d84fd3b47fe0248c5c152e"
+      },
+      {
+        "name": "System.Runtime.Serialization.Primitives.dll",
+        "sha256": "b91830b71bb128320864895596b8792f2b1a2373c37cafc2e64427c718a857d5"
+      },
+      {
+        "name": "System.Runtime.Serialization.Xml.dll",
+        "sha256": "315810f1ce298d477ee648c46f73d627ddb0160e5fbc174b67a2fb2c547017b1"
+      },
+      {
+        "name": "System.Runtime.Serialization.dll",
+        "sha256": "69deac55f383314fc67f4d4aa36b975de5cdaeb7da2d74825e463999680072a9"
+      },
+      {
+        "name": "System.Runtime.dll",
+        "sha256": "fd041fdb0e4b2a33c9c89d4435236873298c719f8584a90f339b60d15ea17185"
+      },
+      {
+        "name": "System.Security.AccessControl.dll",
+        "sha256": "0c352112c61995a9cec57410437245e55d63d8b6965e85db536a1bb41adcb3e5"
+      },
+      {
+        "name": "System.Security.Claims.dll",
+        "sha256": "711c18671f4be4101d29c635c3a14294af8069af212525db302a93f7ee100e0c"
+      },
+      {
+        "name": "System.Security.Cryptography.Algorithms.dll",
+        "sha256": "a714d15cf22534ede63a0272d88e5f07aed13c248364aba61b021dad829c831b"
+      },
+      {
+        "name": "System.Security.Cryptography.Cng.dll",
+        "sha256": "e1d73acb43efcc377bf6c076f602ad82fd023e65f213a8f616413b2952c45a25"
+      },
+      {
+        "name": "System.Security.Cryptography.Csp.dll",
+        "sha256": "2db27c07d09d259458a1408072138fa7f18a42599848180d89dd388a40607a1f"
+      },
+      {
+        "name": "System.Security.Cryptography.Encoding.dll",
+        "sha256": "959ee5c8257a4cf748c285fd8c8b6f25822732b14e8e07ee0e8c1c21c8e1a6fd"
+      },
+      {
+        "name": "System.Security.Cryptography.OpenSsl.dll",
+        "sha256": "d436f0ec6b55ea9d2759a012e32c432026db42e512d459a5d26a9d374a9ce6c0"
+      },
+      {
+        "name": "System.Security.Cryptography.Primitives.dll",
+        "sha256": "c24e7cdacac2875726d3146c8135899cf8670ccb7c33daf13ef3c7a1439a1e2a"
+      },
+      {
+        "name": "System.Security.Cryptography.X509Certificates.dll",
+        "sha256": "dd2f2ef45dffcf43cb8ff474b872d8958340211755817380c22f04a95167614a"
+      },
+      {
+        "name": "System.Security.Cryptography.dll",
+        "sha256": "698c55ef59f4b3234e502ef2c59a12effd34b0b4af319860f1e6dcf8b607a6d2"
+      },
+      {
+        "name": "System.Security.Principal.Windows.dll",
+        "sha256": "fd782b8bacc15265215f84ed1341daa7c203e589a909b565fe2228be294c4240"
+      },
+      {
+        "name": "System.Security.Principal.dll",
+        "sha256": "9825e431e7ae6c3dce6e32d18706bb44b87f59bd4b00707ffcc2c6dd7f64d785"
+      },
+      {
+        "name": "System.Security.SecureString.dll",
+        "sha256": "4daa27300834f77fead641bfe0b35af86784637cca94fcbf404539b45b44dd3d"
+      },
+      {
+        "name": "System.Security.dll",
+        "sha256": "9e15f9ff024bc5724a0bb44f83ecdb27410c06db193ab948f99ebc20e7622745"
+      },
+      {
+        "name": "System.ServiceModel.Web.dll",
+        "sha256": "62060d7532c8787fc2e244745cb5bdb3911df0865fcaed80b2439a273d37dca6"
+      },
+      {
+        "name": "System.ServiceProcess.dll",
+        "sha256": "ca6cb536f01fe5b34617e75bd8495de7a7060e86e731f2c30543623bd46a3e5b"
+      },
+      {
+        "name": "System.Text.Encoding.CodePages.dll",
+        "sha256": "87ec7565ef80b875b9989c2e37531f9ebcc6bb8c220fd6249feabf55220b52ca"
+      },
+      {
+        "name": "System.Text.Encoding.Extensions.dll",
+        "sha256": "caaeb11133f063b8253a3475c07f70aa7b9c77dc58732be88437fd0acb71edb8"
+      },
+      {
+        "name": "System.Text.Encoding.dll",
+        "sha256": "b91a2781cb1e29cb89c100abeb23126ad1be9e0ea5e021cf7fc2a6c4b90a5104"
+      },
+      {
+        "name": "System.Text.Encodings.Web.dll",
+        "sha256": "29eda6ea41d540735f5e4389cc2b0c6780e106ed9c308d66b4359b7458cfc660"
+      },
+      {
+        "name": "System.Text.Json.dll",
+        "sha256": "9af2a30b31b47ee394b2f26dd7a2faa87711bb05f03e04be5547d4cc2856cb8d"
+      },
+      {
+        "name": "System.Text.RegularExpressions.dll",
+        "sha256": "0799e9b40989467d95871efb6ff2df2428df1fb90a79b8f12ae75a676d671d11"
+      },
+      {
+        "name": "System.Threading.AccessControl.dll",
+        "sha256": "b93519fcaf75dd4d84b5fd608bc59ee213d1769baa5f39b123ce960d01968957"
+      },
+      {
+        "name": "System.Threading.Channels.dll",
+        "sha256": "06b3da4a47a2df2582b096f66c7b7c0d396c013ebfddf76c5abf3ad66120331d"
+      },
+      {
+        "name": "System.Threading.Overlapped.dll",
+        "sha256": "9ec20c8daa8ec4ef52a55b3dc58231578abe9d6167c7d13785fbedba30aa6be5"
+      },
+      {
+        "name": "System.Threading.Tasks.Dataflow.dll",
+        "sha256": "afcf56b5c808ce68a29cba4dd3cfdb9f3fc4b8db9284b98edf2a4f8df6b14976"
+      },
+      {
+        "name": "System.Threading.Tasks.Extensions.dll",
+        "sha256": "526366fc0c40cd5a09b66a49356faf052e8a0b5fa25aaf8cfac532b051f39da9"
+      },
+      {
+        "name": "System.Threading.Tasks.Parallel.dll",
+        "sha256": "5ca58f26a57c4d0ee24178bc6dfb1cae81c1798fa998cabc5d353475d106000f"
+      },
+      {
+        "name": "System.Threading.Tasks.dll",
+        "sha256": "05b6ca6c60043767b738c10e8b20e850354b03d63a9589d7b5e5c462e05fa242"
+      },
+      {
+        "name": "System.Threading.Thread.dll",
+        "sha256": "36aeb5025ca56551a3a17c4e3b3ce6e84ce675efe6ce2ad93c6400ab83d9c821"
+      },
+      {
+        "name": "System.Threading.ThreadPool.dll",
+        "sha256": "b18baab6a01a55ee6a0721998c9a538342f47785a7eaf7e5e72ed80b801aec4b"
+      },
+      {
+        "name": "System.Threading.Timer.dll",
+        "sha256": "c29a0c1bdec799d9a142810f6fec862b04b2c2f7370ccb8011bbcdb89529208b"
+      },
+      {
+        "name": "System.Threading.dll",
+        "sha256": "32ddb1031ad382ba113b7cc3f305d56903493ad7014eedab2c13fadb42205ee0"
+      },
+      {
+        "name": "System.Transactions.Local.dll",
+        "sha256": "d8a383bcf7a4281766b884049c8a2c159706e05cfea7376e8ad174b698ae13ec"
+      },
+      {
+        "name": "System.Transactions.dll",
+        "sha256": "d44b526e9955333eca874f8fa4c1ea97a91400273ead63761e3e75de3d1a01ea"
+      },
+      {
+        "name": "System.ValueTuple.dll",
+        "sha256": "553b8c814aa7ad863b65c607491bddceab57a21f78b6b5c3f62629a257b76945"
+      },
+      {
+        "name": "System.Web.HttpUtility.dll",
+        "sha256": "aefdf3b80968def9e2490060a68598c09a7c78d159bdf2fd700d59c713a5702d"
+      },
+      {
+        "name": "System.Web.dll",
+        "sha256": "819468b8000060125a355f2ce2596c4bcba20edf471af9c5cbcce4f79070ffaf"
+      },
+      {
+        "name": "System.Windows.dll",
+        "sha256": "3c01124d0d92935ce361dc693ee02ad7e5476663688da42b123d7f7bfce5e459"
+      },
+      {
+        "name": "System.Xml.Linq.dll",
+        "sha256": "b080245e1718b033c724ceca19a59e6b956d14d0311ac96d43a134b58bde3d66"
+      },
+      {
+        "name": "System.Xml.ReaderWriter.dll",
+        "sha256": "00548159c675ce1ff8f828edfd37f01e6cdb8a5e2f57f1a8750ee7017f2c0aa3"
+      },
+      {
+        "name": "System.Xml.Serialization.dll",
+        "sha256": "5659f5c12cc0115d1ada271622ef9eb411453983296117a3e4658878eb33d97b"
+      },
+      {
+        "name": "System.Xml.XDocument.dll",
+        "sha256": "e578665f9cfe27ea4ddd23d1a0408e58af01b4331d5f276207d936edc2957294"
+      },
+      {
+        "name": "System.Xml.XPath.XDocument.dll",
+        "sha256": "bf4f6c41c1c13b24a56542790a4ed1e1dcf8a9913007451f0608082720497a1b"
+      },
+      {
+        "name": "System.Xml.XPath.dll",
+        "sha256": "e42fba28b7644816c7e7bdc65dbf509b39dbc1842405b1efca765201c3f4fe3f"
+      },
+      {
+        "name": "System.Xml.XmlDocument.dll",
+        "sha256": "93fcee4bdd67bc168bd7d66c041057cb904314b3d3f80bf1d54c65a94842b1d7"
+      },
+      {
+        "name": "System.Xml.XmlSerializer.dll",
+        "sha256": "bebda303d5398b1a29095735dfd8ae8a8c3b32e7b3849d49e4b508ddad687c85"
+      },
+      {
+        "name": "System.Xml.dll",
+        "sha256": "2e9cadc2b0363302d846662534c353357e1d03679501c69571957868713934c1"
+      },
+      {
+        "name": "System.dll",
+        "sha256": "640cbf77e25ee0a20cc611820a807501c166c2744089d36440be5f60a039063f"
+      },
+      {
+        "name": "WindowsBase.dll",
+        "sha256": "7c06ad58bc4e9be481d3d289c25305a8899161ebb05e9ff210a55faf46ebbc9f"
+      },
+      {
+        "name": "mscorlib.dll",
+        "sha256": "6bf2b951b18372ea3312d80b4edd6cd9dbd5213ae72c6af9d669db54f570c6dc"
+      },
+      {
+        "name": "netstandard.dll",
+        "sha256": "e6d98c80a78f4ca50a95023314c586427e64508335083c3f170c1e5b33fcb63e"
+      }
+    ]
+  }
+}

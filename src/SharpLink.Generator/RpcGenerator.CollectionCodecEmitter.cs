@@ -189,6 +189,15 @@ public partial class RpcGenerator
             return;
         }
 
+        if (model.Kind == GeneratedCodecKind.ImmutableArray)
+        {
+            sb.AppendLine("        if (count == 0)");
+            sb.AppendLine("        {");
+            sb.AppendLine("            RpcGeneratedCodecWire.EnsureFullyConsumed(reader);");
+            sb.AppendLine($"            return {model.TypeName}.Empty;");
+            sb.AppendLine("        }");
+        }
+
         sb.AppendLine($"        var items = new {GetArrayCreationType(model.ElementType!, "count")};");
         sb.AppendLine("        for (var index = 0; index < count; index++)");
         sb.AppendLine("            items[index] = __elementCodec.Deserialize(RpcGeneratedCodecWire.ReadLengthDelimited(ref reader))!;");
@@ -198,7 +207,8 @@ public partial class RpcGenerator
             GeneratedCodecKind.Array => "items",
             GeneratedCodecKind.Memory => $"new {model.TypeName}(items)",
             GeneratedCodecKind.ReadOnlyMemory => $"new {model.TypeName}(items)",
-            GeneratedCodecKind.ImmutableArray => "ImmutableArray.CreateRange(items)",
+            // The decoder owns the fresh array and never exposes a mutable alias.
+            GeneratedCodecKind.ImmutableArray => "global::System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(items)",
             _ => "items"
         };
         sb.AppendLine($"        return {returnExpression};");

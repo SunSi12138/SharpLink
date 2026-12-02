@@ -1,0 +1,11 @@
+{
+  "command": [
+    "/workspace/scratch/66eeece22d3d/toolchain/run-dotnet",
+    "/workspace/scratch/66eeece22d3d/component-validation/R1-first/ComponentValidation.dll",
+    "/workspace/scratch/66eeece22d3d/component-validation/R1-first/case-results.json",
+    "30"
+  ],
+  "exitCode": 1,
+  "seconds": 0.18103933334350586,
+  "timeout": false
+}

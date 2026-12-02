@@ -1,0 +1,7 @@
+{
+  "representation": "JSON UTF-8 text envelope; raw bytes preserved, not whitespace-normalized",
+  "sourceFile": "run.log",
+  "sourceSha256": "e1f0e3490ed864290c480edeffa61e49cd4955399259b1f1170900dea5243ca6",
+  "sourceBytes": 121,
+  "text": "flags=UseSchedulingContext, FlowExecutionContext\nambient-in-Post=registration\nambient-in-continuation=after-registration\n"
+}

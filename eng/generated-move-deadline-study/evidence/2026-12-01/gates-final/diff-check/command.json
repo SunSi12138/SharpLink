@@ -1,0 +1,12 @@
+{
+  "name": "diff-check",
+  "command": [
+    "git",
+    "diff",
+    "--check",
+    "cf52cefa70b80a3468e91c86bbd32cd12a1afc09"
+  ],
+  "cwd": "/workspace/scratch/66eeece22d3d/SharpLink",
+  "startedUtc": "2026-12-01T04:17:15.566781+00:00",
+  "timeoutSeconds": 60
+}

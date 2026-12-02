@@ -96,6 +96,110 @@ public class SharedMemoryPipelineLifecycleTests
     }
 
     [Test]
+    [Arguments(8)]
+    [Arguments(64)]
+    public async Task ShortSpinShouldStillArmAndReceiveARegularWrite(int spinCount)
+    {
+        await using var harness = await PipelineHarness.CreateAsync();
+        var reader = new SharedMemoryPipeReader(harness.Direction, harness.Control, spinCount);
+        var writer = new SharedMemoryPipeWriter(harness.Direction, harness.PeerControl, spinCount);
+        var read = reader.ReadAsync().AsTask();
+        await Assert.That(read.IsCompleted).IsFalse();
+
+        writer.GetSpan(1)[0] = 42;
+        writer.Advance(1);
+        await writer.FlushAsync();
+
+        var result = await read.WaitAsync(TimeSpan.FromSeconds(2));
+        await Assert.That(result.Buffer.Length).IsEqualTo(1L);
+        await Assert.That(result.Buffer.FirstSpan[0]).IsEqualTo((byte)42);
+        reader.AdvanceTo(result.Buffer.End);
+        reader.Complete();
+        writer.Complete();
+    }
+
+    [Test]
+    [Arguments(8)]
+    [Arguments(64)]
+    public async Task ShortSpinShouldStillResumeAWriterAfterSpaceReturns(int spinCount)
+    {
+        await using var harness = await PipelineHarness.CreateAsync();
+        var reader = new SharedMemoryPipeReader(harness.Direction, harness.Control, spinCount);
+        var writer = new SharedMemoryPipeWriter(harness.Direction, harness.PeerControl, spinCount);
+        var capacity = harness.Direction.Capacity;
+        writer.GetSpan(capacity)[..capacity].Clear();
+        writer.Advance(capacity);
+        await writer.FlushAsync();
+
+        writer.GetSpan(1)[0] = 42;
+        writer.Advance(1);
+        var flush = writer.FlushAsync().AsTask();
+        await Assert.That(flush.IsCompleted).IsFalse();
+        await Assert.That(reader.TryRead(out var full)).IsTrue();
+        await Assert.That(full.Buffer.Length).IsEqualTo((long)capacity);
+        reader.AdvanceTo(full.Buffer.End);
+
+        await flush.WaitAsync(TimeSpan.FromSeconds(2));
+        await Assert.That(reader.TryRead(out var next)).IsTrue();
+        await Assert.That(next.Buffer.Length).IsEqualTo(1L);
+        await Assert.That(next.Buffer.FirstSpan[0]).IsEqualTo((byte)42);
+        reader.AdvanceTo(next.Buffer.End);
+        reader.Complete();
+        writer.Complete();
+    }
+
+    [Test]
+    public async Task ReaderShouldWaitForNewBytesAfterExaminingTheStagedTail()
+    {
+        await using var harness = await PipelineHarness.CreateAsync();
+        var reader = new SharedMemoryPipeReader(harness.Direction, harness.Control, spinCount: 0);
+        var writer = new SharedMemoryPipeWriter(harness.Direction, harness.PeerControl, spinCount: 0);
+        var capacity = harness.Direction.Capacity;
+
+        try
+        {
+            await WriteAsync(capacity, 1);
+            var first = await ReadAsync();
+            reader.AdvanceTo(first.Buffer.Start, first.Buffer.End);
+
+            await WriteAsync(capacity, 2);
+            var firstTwo = await ReadAsync();
+            await Assert.That(firstTwo.Buffer.Length).IsEqualTo(2L * capacity);
+            reader.AdvanceTo(firstTwo.Buffer.GetPosition(capacity), firstTwo.Buffer.End);
+
+            await WriteAsync(capacity, 3);
+            var lastTwo = await ReadAsync();
+            await Assert.That(lastTwo.Buffer.Length).IsEqualTo(2L * capacity);
+            await Assert.That(lastTwo.Buffer.FirstSpan.Length).IsEqualTo(capacity);
+            await Assert.That(lastTwo.Buffer.FirstSpan[0]).IsEqualTo((byte)2);
+            // This releases the current first staging segment, whose running index is nonzero.
+            reader.AdvanceTo(lastTwo.Buffer.GetPosition(capacity), lastTwo.Buffer.End);
+
+            await Assert.That(reader.TryRead(out _)).IsFalse();
+            await WriteAsync(1, 4);
+            var tail = await ReadAsync();
+            await Assert.That(tail.Buffer.Length).IsEqualTo(capacity + 1L);
+            await Assert.That(tail.Buffer.FirstSpan[0]).IsEqualTo((byte)3);
+            await Assert.That(tail.Buffer.Slice(capacity).FirstSpan[0]).IsEqualTo((byte)4);
+            reader.AdvanceTo(tail.Buffer.End);
+        }
+        finally
+        {
+            reader.Complete();
+            writer.Complete();
+        }
+
+        Task<System.IO.Pipelines.ReadResult> ReadAsync() => reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+
+        async Task WriteAsync(int length, byte value)
+        {
+            writer.GetSpan(length)[..length].Fill(value);
+            writer.Advance(length);
+            await writer.FlushAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        }
+    }
+
+    [Test]
     public async Task WriterCompletionShouldJoinAnActiveFlushBeforeReturning()
     {
         await using var harness = await PipelineHarness.CreateAsync();

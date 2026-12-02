@@ -65,8 +65,14 @@ public sealed class SharpLinkMultiClusterPublicLifecycleTests : SharpLinkMultiCl
 
         Ensure(client.LifecycleState == SharpLinkClientLifecycleState.Running,
             "adding a cluster must not change the coordinator lifecycle");
-        Ensure(client.GetClusterRuntimeState("payments") == SharpLinkClusterState.Ready,
-            "runtime-added child should be started before it is published ready");
+        Ensure(GetChildClient(client, "payments").LifecycleState == SharpLinkClientLifecycleState.Running &&
+            client.GetClusterReadiness("payments") == SharpLinkReadinessState.Ready,
+            "runtime-added child must be running and have a usable connection after the readiness wait");
+        // WaitForReadyAsync observes the usable connection; the separate connectivity state
+        // is published after that connection and need not already be visible to this continuation.
+        await WaitForConditionAsync(
+            () => client.GetClusterRuntimeState("payments") == SharpLinkClusterState.Ready,
+            "runtime-added child's connectivity state should converge to Ready");
 
         await client.ReplaceClusterAsync(
             "payments",
