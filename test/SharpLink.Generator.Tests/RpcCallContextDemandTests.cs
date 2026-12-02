@@ -6,7 +6,7 @@ namespace SharpLink.Generator.Tests;
 public partial class RpcAnalyzerTests
 {
     private static string DemandContract(string methods) => BuildSource($$"""
-        namespace SharpLink.Abstractions { public class SharpLinkCallContextSnapshot {} }
+        namespace SharpLink.Abstractions { public class SharpLinkCallContextSnapshot {} public readonly struct SharpLinkCallContextValue {} }
         [SharpLink.Sdk.RpcContract]
         public interface IProbe : SharpLink.Sdk.IService
         {
@@ -37,6 +37,27 @@ public partial class RpcAnalyzerTests
         var handler = ordinaryCode.IndexOf("impl.Echo(", StringComparison.Ordinal);
         Ensure(checkedInput >= 0 && checkedInput < deadlineGate && deadlineGate < handler,
             "a context-free executor must gate user-code entry after decoding");
+    }
+
+    [Test]
+    public void ExplicitCallContextValueDoesNotChangeWireIdentityOrEncodeContext()
+    {
+        const string value = "SharpLink.Abstractions.SharpLinkCallContextValue";
+        var plain = DemandContract("ValueTask<int> Echo(int value, CancellationToken cancel);");
+        var explicitValue = DemandContract($"ValueTask<int> Echo(int value, CancellationToken cancel, {value} context = default);");
+        var a = GetGeneratedManifest(plain);
+        var b = GetGeneratedManifest(explicitValue);
+        Ensure(ExtractGeneratedMethodId(a, "Echo") == ExtractGeneratedMethodId(b, "Echo") &&
+               ExtractGeneratedRpcAssemblyHash(a) == ExtractGeneratedRpcAssemblyHash(b),
+            "value injection must preserve method and assembly wire identities");
+        var generated = string.Join("\n", RunGeneratorAndGetSources(explicitValue));
+        Ensure(generated.Contains("UsesCallContextValue = true", StringComparison.Ordinal) &&
+               generated.Contains("arg_context = entryDeadline.GetCallContextValue();", StringComparison.Ordinal) &&
+               generated.Contains("context.SessionId is not null", StringComparison.Ordinal) &&
+               !generated.Contains($"IRpcCodec<global::{value}>", StringComparison.Ordinal),
+            "the executor receives server facts; the proxy rejects caller-supplied facts without a payload codec");
+        EnsureHasRule(DemandContract($"ValueTask<int> Echo({value} v = default, SharpLink.Abstractions.SharpLinkCallContextSnapshot? c = null);"),
+            "SHARPLINK054");
     }
 
     [Test]
