@@ -459,7 +459,7 @@ internal sealed partial class SharpLinkServer
             return execute(service, generatedBridge, in method, requestId, arguments, output, cancellationToken, in entryDeadline);
         }
 
-        return InvokeInterceptedWithOwnedArgumentsAsync(
+        var launch = StartInterceptedWithOwnedArguments(
             interceptors,
             execute,
             service,
@@ -470,12 +470,17 @@ internal sealed partial class SharpLinkServer
             output,
             cancellationToken,
             (SharpLinkServerInvocationContext)context!);
+
+        // Validation and copying can fail before there is an invocation to observe.
+        return launch.IsCompletedSuccessfully ? launch.Result : new ValueTask(launch.AsTask());
     }
 
     private static SharpLinkException CreateExpiredAuthenticationError()
         => new(SharpLinkErrorCode.AuthenticationExpired, "Authentication token has expired.");
 
-    private async ValueTask InvokeInterceptedWithOwnedArgumentsAsync(
+    // Keep the original synchronous ExecutionContext boundary without capturing dispatch inputs in the pending tail.
+#pragma warning disable CS1998 // This launch must finish synchronously.
+    private async ValueTask<ValueTask> StartInterceptedWithOwnedArguments(
         ServerInterceptorGeneration interceptors,
         RpcGeneratedMethodExecutor execute,
         object service,
@@ -496,27 +501,18 @@ internal sealed partial class SharpLinkServer
                 $"RPC arguments exceed the negotiated {maxArgumentsBytes}-byte frame limit.");
         }
 
-        if (length == 0)
-        {
-            await InvokeComposedServerInterceptorsAsync(
-                interceptors,
-                execute,
-                service,
-                generatedBridge,
-                requestId,
-                ReadOnlySequence<byte>.Empty,
-                output,
-                cancellationToken,
-                context).ConfigureAwait(false);
-            return;
-        }
-
-        var rented = ArrayPool<byte>.Shared.Rent(length);
+        byte[]? rented = null;
         try
         {
-            arguments.CopyTo(rented);
-            var ownedArguments = new ReadOnlySequence<byte>(rented.AsMemory(0, length));
-            await InvokeComposedServerInterceptorsAsync(
+            var ownedArguments = ReadOnlySequence<byte>.Empty;
+            if (length != 0)
+            {
+                rented = ArrayPool<byte>.Shared.Rent(length);
+                arguments.CopyTo(rented);
+                ownedArguments = new ReadOnlySequence<byte>(rented.AsMemory(0, length));
+            }
+
+            var invocation = InvokeComposedServerInterceptorsAsync(
                 interceptors,
                 execute,
                 service,
@@ -525,15 +521,41 @@ internal sealed partial class SharpLinkServer
                 ownedArguments,
                 output,
                 cancellationToken,
-                context).ConfigureAwait(false);
+                context);
+
+            if (invocation.IsCompletedSuccessfully)
+            {
+                invocation.GetAwaiter().GetResult();
+                return default;
+            }
+
+            // The tail now owns both the observation and the buffer, even if it finished during handoff.
+            var tail = CompleteInterceptedArgumentsAsync(invocation, rented);
+            rented = null;
+            return tail;
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(rented, clearArray: true);
+            if (rented is not null)
+                ArrayPool<byte>.Shared.Return(rented, clearArray: true);
+        }
+    }
+#pragma warning restore CS1998
+
+    private static async ValueTask CompleteInterceptedArgumentsAsync(ValueTask invocation, byte[]? rented)
+    {
+        try
+        {
+            await invocation.ConfigureAwait(false);
+        }
+        finally
+        {
+            if (rented is not null)
+                ArrayPool<byte>.Shared.Return(rented, clearArray: true);
         }
     }
 
-    // The owned-arguments wrapper always awaits this non-generic frame exactly once.
+    // The launcher consumes success inline; all other results have a single, unpooled observing tail.
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask InvokeComposedServerInterceptorsAsync(
         ServerInterceptorGeneration interceptors,
