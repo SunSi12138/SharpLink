@@ -50,4 +50,8 @@ Meter 名为 `SharpLink`。核心指标覆盖 calls、duration、pending request
 
 `LogEvents` 为 connection、RPC、stream、transport、server、client 分配稳定数字区间。结构化模板字段保持固定；不要把 token、anonymous-pipe handle 或未经清理的 metadata 写入日志。
 
+使用 Microsoft `LoggerFactory` 时，服务端的请求作用域让业务日志继承 `SessionId` 和 `RequestId`。最低日志级别只控制哪些记录被输出，不控制是否采集作用域；即使成功调用没有输出日志，采集作用域仍有开销。
+
+若某个 `LoggerFactory` 下的日志提供程序都不依赖作用域，可为该工厂设置 `LoggerFilterOptions.CaptureScopes = false`。这会关闭该工厂的所有作用域采集，不只影响 SharpLink；需要按会话或请求关联日志时，请保留采集。
+
 `demo/InterceptorsTelemetry` 注册双端 interceptor 和 ActivityListener，并验证两个调用 activity；`demo/Log` 展示 ILogger 集成。
