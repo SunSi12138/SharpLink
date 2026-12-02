@@ -210,7 +210,7 @@ internal sealed class ServerCallAdmission
 /// A Reserved permit already owns local/global call capacity; activation is only a lifecycle phase
 /// transition, preserving the existing drain-safe accounting until the two-phase lifecycle changes.
 /// </summary>
-internal sealed class ServerRequestPermit : IDisposable
+internal sealed class ServerRequestPermit : IDisposable, IDispatchPermitCarrier
 {
     private const int Reserved = 0;
     private const int Activating = 1;
@@ -238,6 +238,8 @@ internal sealed class ServerRequestPermit : IDisposable
         _connection = connection ?? throw new ArgumentNullException(nameof(connection));
         _testHooks = testHooks;
     }
+
+    ServerDispatchPermit IDispatchPermitCarrier.AsDispatchPermit() => new(this);
 
     internal bool IsReserved => Volatile.Read(ref _state) == Reserved;
 

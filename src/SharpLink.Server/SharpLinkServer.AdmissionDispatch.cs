@@ -207,7 +207,7 @@ internal sealed partial class SharpLinkServer
                 }
                 return ValueTask.CompletedTask;
             }
-            var requestOwner = new ServerDispatchPermit(requestPermit);
+            var requestOwner = requestPermit;
 
             IRpcByteBufferWriter? decodedRequestOwner = null;
             try
@@ -223,7 +223,7 @@ internal sealed partial class SharpLinkServer
                         moduleCancellation,
                         requestCancellationMap);
                     if (!TryPrepareCompressedRequestDecode(
-                            requestOwner,
+                            new ServerDispatchPermit(requestOwner),
                             retainedAdmissionPayload?.RetainedPermit,
                             flags,
                             payload,
@@ -346,7 +346,7 @@ internal sealed partial class SharpLinkServer
 
             if (admittedCallState is not null)
             {
-                if (!admittedCallState.TryActivateRequest(requestOwner))
+                if (!admittedCallState.TryActivateRequest(new ServerDispatchPermit(requestOwner)))
                 {
                     session.ReturnDecodedPayload(decodedRequestOwner);
                     decodedRequestOwner = null;
@@ -706,7 +706,7 @@ internal sealed partial class SharpLinkServer
         long requestId,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         ServerConnectionState connection,
-        ServerDispatchPermit requestPermit)
+        ServerRequestPermit requestPermit)
     {
         _ = connection;
         if (callState is not null)

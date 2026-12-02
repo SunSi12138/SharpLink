@@ -406,7 +406,7 @@ internal sealed partial class SharpLinkServer
         };
     }
 
-    private async ValueTask AwaitDispatchRpcNoReturnAsync(
+    private ValueTask AwaitDispatchRpcNoReturnAsync(
         ValueTask invokeTask,
         RpcSession session,
         long requestId,
@@ -417,6 +417,28 @@ internal sealed partial class SharpLinkServer
         RpcMethodDescriptor method,
         CancellationToken cancellationToken,
         ServerDispatchPermit requestPermit)
+        => requestPermit.HeapOwner is { } heapOwner
+            ? AwaitDispatchRpcNoReturnCoreAsync(
+                invokeTask, session, requestId, callState,
+                requestCancellationMap, connection, callContext, method,
+                cancellationToken, heapOwner)
+            : AwaitDispatchRpcNoReturnCoreAsync(
+                invokeTask, session, requestId, callState,
+                requestCancellationMap, connection, callContext, method,
+                cancellationToken, requestPermit);
+
+    private async ValueTask AwaitDispatchRpcNoReturnCoreAsync<TOwner>(
+        ValueTask invokeTask,
+        RpcSession session,
+        long requestId,
+        ServerCallCancellationState callState,
+        StripedLongMap<ServerCallCancellationState> requestCancellationMap,
+        ServerConnectionState connection,
+        SharpLinkCallContextSnapshot callContext,
+        RpcMethodDescriptor method,
+        CancellationToken cancellationToken,
+        TOwner requestPermit)
+        where TOwner : IDispatchPermitCarrier
     {
         try
         {
@@ -485,11 +507,11 @@ internal sealed partial class SharpLinkServer
                 requestId,
                 requestCancellationMap,
                 connection,
-                requestPermit);
+                requestPermit.AsDispatchPermit());
         }
     }
 
-    private async ValueTask AwaitDispatchRpcAsync(
+    private ValueTask AwaitDispatchRpcAsync(
         ValueTask invokeTask,
         RpcSession session,
         long requestId,
@@ -502,6 +524,30 @@ internal sealed partial class SharpLinkServer
         RpcMethodDescriptor method,
         CancellationToken cancellationToken,
         ServerDispatchPermit requestPermit)
+        => requestPermit.HeapOwner is { } heapOwner
+            ? AwaitDispatchRpcCoreAsync(
+                invokeTask, session, requestId, writer,
+                token, callState, requestCancellationMap, connection,
+                callContext, method, cancellationToken, heapOwner)
+            : AwaitDispatchRpcCoreAsync(
+                invokeTask, session, requestId, writer,
+                token, callState, requestCancellationMap, connection,
+                callContext, method, cancellationToken, requestPermit);
+
+    private async ValueTask AwaitDispatchRpcCoreAsync<TOwner>(
+        ValueTask invokeTask,
+        RpcSession session,
+        long requestId,
+        IRpcByteBufferWriter writer,
+        PacketToken token,
+        ServerCallCancellationState callState,
+        StripedLongMap<ServerCallCancellationState> requestCancellationMap,
+        ServerConnectionState connection,
+        SharpLinkCallContextSnapshot callContext,
+        RpcMethodDescriptor method,
+        CancellationToken cancellationToken,
+        TOwner requestPermit)
+        where TOwner : IDispatchPermitCarrier
     {
         var ownsWriter = true;
         try
@@ -589,7 +635,7 @@ internal sealed partial class SharpLinkServer
                 requestId,
                 requestCancellationMap,
                 connection,
-                requestPermit);
+                requestPermit.AsDispatchPermit());
         }
     }
 
@@ -644,13 +690,29 @@ internal sealed partial class SharpLinkServer
             requestPermit);
     }
 
-    private async ValueTask AwaitResponseAndReleaseDispatchResourcesAsync(
+    private ValueTask AwaitResponseAndReleaseDispatchResourcesAsync(
         ValueTask responseSend,
         ServerCallCancellationState? callState,
         long requestId,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         ServerConnectionState connection,
         ServerDispatchPermit requestPermit)
+        => requestPermit.HeapOwner is { } heapOwner
+            ? AwaitResponseAndReleaseDispatchResourcesCoreAsync(
+                responseSend, callState, requestId, requestCancellationMap,
+                connection, heapOwner)
+            : AwaitResponseAndReleaseDispatchResourcesCoreAsync(
+                responseSend, callState, requestId, requestCancellationMap,
+                connection, requestPermit);
+
+    private async ValueTask AwaitResponseAndReleaseDispatchResourcesCoreAsync<TOwner>(
+        ValueTask responseSend,
+        ServerCallCancellationState? callState,
+        long requestId,
+        StripedLongMap<ServerCallCancellationState> requestCancellationMap,
+        ServerConnectionState connection,
+        TOwner requestPermit)
+        where TOwner : IDispatchPermitCarrier
     {
         try
         {
@@ -663,7 +725,7 @@ internal sealed partial class SharpLinkServer
                 requestId,
                 requestCancellationMap,
                 connection,
-                requestPermit);
+                requestPermit.AsDispatchPermit());
         }
     }
 
@@ -697,7 +759,7 @@ internal sealed partial class SharpLinkServer
             requestPermit);
     }
 
-    private async ValueTask AwaitPayloadResponseAndReleaseDispatchResourcesAsync(
+    private ValueTask AwaitPayloadResponseAndReleaseDispatchResourcesAsync(
         ValueTask responseSend,
         RpcSession session,
         ServerCallCancellationState? callState,
@@ -705,6 +767,23 @@ internal sealed partial class SharpLinkServer
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         ServerConnectionState connection,
         ServerDispatchPermit requestPermit)
+        => requestPermit.HeapOwner is { } heapOwner
+            ? AwaitPayloadResponseAndReleaseDispatchResourcesCoreAsync(
+                responseSend, session, callState, requestId,
+                requestCancellationMap, connection, heapOwner)
+            : AwaitPayloadResponseAndReleaseDispatchResourcesCoreAsync(
+                responseSend, session, callState, requestId,
+                requestCancellationMap, connection, requestPermit);
+
+    private async ValueTask AwaitPayloadResponseAndReleaseDispatchResourcesCoreAsync<TOwner>(
+        ValueTask responseSend,
+        RpcSession session,
+        ServerCallCancellationState? callState,
+        long requestId,
+        StripedLongMap<ServerCallCancellationState> requestCancellationMap,
+        ServerConnectionState connection,
+        TOwner requestPermit)
+        where TOwner : IDispatchPermitCarrier
     {
         try
         {
@@ -727,7 +806,7 @@ internal sealed partial class SharpLinkServer
                 requestId,
                 requestCancellationMap,
                 connection,
-                requestPermit);
+                requestPermit.AsDispatchPermit());
         }
     }
 

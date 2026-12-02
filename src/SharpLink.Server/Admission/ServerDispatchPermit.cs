@@ -5,7 +5,7 @@ namespace SharpLink.Server;
 /// original heap owner; a positive generation identifies a connection-owned plain slot.
 /// Only real admitted handles enter dispatch and its cleanup continuations.
 /// </summary>
-internal readonly struct ServerDispatchPermit
+internal readonly struct ServerDispatchPermit : IDispatchPermitCarrier
 {
     private readonly object _owner;
     private readonly long _generation;
@@ -21,6 +21,10 @@ internal readonly struct ServerDispatchPermit
         _owner = connection;
         _generation = generation;
     }
+
+    internal ServerRequestPermit? HeapOwner => _generation == 0 ? (ServerRequestPermit)_owner : null;
+
+    ServerDispatchPermit IDispatchPermitCarrier.AsDispatchPermit() => this;
 
     internal bool IsReserved => _generation == 0
         ? ((ServerRequestPermit)_owner).IsReserved
@@ -79,4 +83,11 @@ internal readonly struct ServerDispatchPermit
         else
             ((ServerConnectionState)_owner).ReleasePlainRequestPermit(_generation);
     }
+}
+
+// Preserve the size of the original heap owner in suspending code. The tagged
+// connection lease is carried only when its slot was actually used.
+internal interface IDispatchPermitCarrier
+{
+    ServerDispatchPermit AsDispatchPermit();
 }
