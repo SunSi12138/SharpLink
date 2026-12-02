@@ -371,14 +371,17 @@ public partial class SharpLinkServerInvocationTests
         private readonly PipeWriter _output;
         private readonly PreparedServerDispatchFixture _dispatch;
 
-        internal ServerDispatchHarness(IRpcStub stub, PipeWriter output, int maxSendQueueBytes)
+        internal ServerDispatchHarness(IRpcStub stub, PipeWriter output, int maxSendQueueBytes,
+            TimeProvider? timeProvider = null)
         {
             _output = output;
-            Server = (SharpLinkServer)SharpLinkServerBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+            var builder = SharpLinkServerBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
                 .DisableAutomaticServiceRegistration()
                 .UseRuntime(options => options.FlowControl.MaxSendQueueBytes = maxSendQueueBytes)
-                .UseTransport(new IdleListener())
-                .Build();
+                .UseTransport(new IdleListener());
+            if (timeProvider is not null)
+                builder.UseTimeProvider(timeProvider);
+            Server = (SharpLinkServer)builder.Build();
             var runtimeContext = (SharpLinkRuntimeContext)(
                 typeof(SharpLinkServer).GetField(
                     "_runtimeContext",
@@ -420,8 +423,8 @@ public partial class SharpLinkServerInvocationTests
         internal int GlobalActiveCalls
             => (int)GlobalActiveCallsField.GetValue(CallAdmissionField.GetValue(Server))!;
 
-        internal ValueTask Dispatch(long requestId, ProtocolV2FrameFlags flags)
-            => new(_dispatch.Dispatch(requestId, flags));
+        internal ValueTask Dispatch(long requestId, ProtocolV2FrameFlags flags, TimeSpan? timeBudget = null)
+            => new(_dispatch.Dispatch(requestId, flags, timeBudget: timeBudget));
 
         public async ValueTask DisposeAsync()
         {
