@@ -3,7 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics.Metrics;
 using System.Linq;
 using SharpLink.Abstractions;
-using SharpLink.Sdk;
+using SharpLink.Runtime;
 
 namespace SharpLink.Benchmarks;
 
