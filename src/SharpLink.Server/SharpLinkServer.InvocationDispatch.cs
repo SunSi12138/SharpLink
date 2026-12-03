@@ -558,6 +558,7 @@ internal sealed partial class SharpLinkServer
         try
         {
             await invokeTask.ConfigureAwait(false);
+            callState.CompleteDeferredMetrics();
             if (callContext is SharpLinkServerInvocationContext
                 {
                     Status: SharpLinkInvocationStatus.Pending
@@ -579,6 +580,7 @@ internal sealed partial class SharpLinkServer
         }
         catch (OperationCanceledException exception)
         {
+            callState.CompleteDeferredMetrics(exception);
             CompleteFailedRequestStreams(session, requestId, exception);
             if (!ownsWriter)
                 throw;
@@ -599,6 +601,7 @@ internal sealed partial class SharpLinkServer
         }
         catch (Exception e)
         {
+            callState.CompleteDeferredMetrics(e);
             CompleteFailedRequestStreams(session, requestId, e);
             if (!ownsWriter)
             {

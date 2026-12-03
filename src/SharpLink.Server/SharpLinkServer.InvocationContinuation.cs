@@ -246,21 +246,40 @@ internal sealed partial class SharpLinkServer
         var responseCallContext = CreateCallContextIfNeeded(
             connection, method, requestId,
             request.RpcDeadline, request.Metadata, invokeToken, facts.CanOmitCallContext, facts.UsesCallContextValue);
+        var deferredMetrics = default(SharpLinkTelemetry.CallScope);
         try
         {
             using var callContextScope = responseCallContext is null ? default : SharpLinkCallContext.Push(responseCallContext);
-            var invokeTask = InvokeServiceAsync(
+            var invokeTask = InvokeServiceWithMetricsHandoffAsync(
                 connection, session, facts, binding, callState, requestId,
-                request.Arguments, writer, invokeToken, responseCallContext, request.RpcDeadline, request.Metadata);
+                request.Arguments, writer, invokeToken, responseCallContext, out deferredMetrics,
+                allowMetricsHandoff: true, request.RpcDeadline, request.Metadata);
             // The generated inline response returns default. A suspended writer may already have
             // finished by this check; consume its source before transferring ownership of the frame.
             if (invokeTask != ValueTask.CompletedTask)
             {
                 if (!invokeTask.IsCompletedSuccessfully)
                 {
-                    callState = EnsureTrackedCallState(
-                        connection, callState, requestId, request.RpcDeadline,
-                        serverLoopToken, moduleCancellation, requestCancellationMap);
+                    try
+                    {
+                        callState = EnsureTrackedCallState(
+                            connection, callState, requestId, request.RpcDeadline,
+                            serverLoopToken, moduleCancellation, requestCancellationMap);
+                    }
+                    catch
+                    {
+                        // If response ownership cannot be established, retain the old independent
+                        // invocation observer instead of abandoning a transferred metric scope.
+                        if (deferredMetrics.IsEnabled)
+                        {
+                            _ = ObserveServerCallAsync(invokeTask, deferredMetrics);
+                            deferredMetrics = default;
+                        }
+                        throw;
+                    }
+                    // The pending response already owns callState. Retain the metric scope
+                    // there, not in every pooled response state machine (including Meter Off).
+                    callState.AttachDeferredMetrics(ref deferredMetrics);
                     return AwaitDispatchRpcAsync(
                         invokeTask,
                         session,
@@ -277,6 +296,7 @@ internal sealed partial class SharpLinkServer
                 }
                 invokeTask.GetAwaiter().GetResult();
             }
+            CompleteDeferredServerMetrics(ref deferredMetrics);
             if (responseCallContext is SharpLinkServerInvocationContext
                 {
                     Status: SharpLinkInvocationStatus.Pending
@@ -311,6 +331,8 @@ internal sealed partial class SharpLinkServer
         }
         catch (OperationCanceledException exception)
         {
+            CompleteDeferredServerMetrics(ref deferredMetrics, exception);
+            callState?.CompleteDeferredMetrics(exception);
             CompleteFailedRequestStreams(session, requestId, exception);
             if (!ownsWriter)
                 throw;
@@ -339,6 +361,8 @@ internal sealed partial class SharpLinkServer
         }
         catch (Exception exception)
         {
+            CompleteDeferredServerMetrics(ref deferredMetrics, exception);
+            callState?.CompleteDeferredMetrics(exception);
             CompleteFailedRequestStreams(session, requestId, exception);
             if (!ownsWriter)
             {

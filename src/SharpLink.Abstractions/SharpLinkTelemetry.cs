@@ -486,35 +486,8 @@ public static class SharpLinkTelemetry
         }
     }
 
-    // Known wire codes use literal names without boxing or enum metadata lookup.
-    // Keep the original fallback for undefined values and future enum members.
     internal static string GetMetricStatusName(SharpLinkErrorCode code)
-        => code switch
-        {
-            SharpLinkErrorCode.Unknown => nameof(SharpLinkErrorCode.Unknown),
-            SharpLinkErrorCode.RemoteError => nameof(SharpLinkErrorCode.RemoteError),
-            SharpLinkErrorCode.AuthenticationRejected => nameof(SharpLinkErrorCode.AuthenticationRejected),
-            SharpLinkErrorCode.AuthenticationExpired => nameof(SharpLinkErrorCode.AuthenticationExpired),
-            SharpLinkErrorCode.AuthorizationDenied => nameof(SharpLinkErrorCode.AuthorizationDenied),
-            SharpLinkErrorCode.ConnectionClosed => nameof(SharpLinkErrorCode.ConnectionClosed),
-            SharpLinkErrorCode.HeartbeatTimeout => nameof(SharpLinkErrorCode.HeartbeatTimeout),
-            SharpLinkErrorCode.ProtocolViolation => nameof(SharpLinkErrorCode.ProtocolViolation),
-            SharpLinkErrorCode.DataLoss => nameof(SharpLinkErrorCode.DataLoss),
-            SharpLinkErrorCode.ResourceExhausted => nameof(SharpLinkErrorCode.ResourceExhausted),
-            SharpLinkErrorCode.Unavailable => nameof(SharpLinkErrorCode.Unavailable),
-            SharpLinkErrorCode.Cancelled => nameof(SharpLinkErrorCode.Cancelled),
-            SharpLinkErrorCode.InvalidArgument => nameof(SharpLinkErrorCode.InvalidArgument),
-            SharpLinkErrorCode.DeadlineExceeded => nameof(SharpLinkErrorCode.DeadlineExceeded),
-            SharpLinkErrorCode.NotFound => nameof(SharpLinkErrorCode.NotFound),
-            SharpLinkErrorCode.AlreadyExists => nameof(SharpLinkErrorCode.AlreadyExists),
-            SharpLinkErrorCode.PermissionDenied => nameof(SharpLinkErrorCode.PermissionDenied),
-            SharpLinkErrorCode.FailedPrecondition => nameof(SharpLinkErrorCode.FailedPrecondition),
-            SharpLinkErrorCode.Aborted => nameof(SharpLinkErrorCode.Aborted),
-            SharpLinkErrorCode.OutOfRange => nameof(SharpLinkErrorCode.OutOfRange),
-            SharpLinkErrorCode.Unimplemented => nameof(SharpLinkErrorCode.Unimplemented),
-            SharpLinkErrorCode.Internal => nameof(SharpLinkErrorCode.Internal),
-            _ => Enum.GetName(code) ?? code.ToString()
-        };
+        => Enum.GetName(code) ?? code.ToString();
 
     private static void RecordCallMetric(
         Counter<long> instrument,
@@ -599,6 +572,7 @@ public static class SharpLinkTelemetry
         }
 
         internal readonly bool IsEnabled => _side is not null;
+        internal readonly bool HasActivity => _activity is not null;
 
         internal readonly void SetTag(string key, object? value)
         {

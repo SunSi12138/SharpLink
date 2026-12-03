@@ -20,7 +20,25 @@ internal sealed partial class SharpLinkServer
         CancellationToken cancellationToken,
         SharpLinkCallContextSnapshot? context,
         RpcDeadline deadline = default, SharpLinkMetadata? metadata = null)
+        => InvokeServiceWithMetricsHandoffAsync(connection, session, facts, binding, callState, requestId,
+            arguments, output, cancellationToken, context, out _, allowMetricsHandoff: false, deadline, metadata);
+
+    private ValueTask InvokeServiceWithMetricsHandoffAsync(
+        ServerConnectionState connection,
+        RpcSession session,
+        NStudyMethodFacts facts,
+        NStudyServerBindings.Use binding,
+        ServerCallCancellationState? callState,
+        long requestId,
+        ReadOnlySequence<byte> arguments,
+        IRpcByteBufferWriter? output,
+        CancellationToken cancellationToken,
+        SharpLinkCallContextSnapshot? context,
+        out SharpLinkTelemetry.CallScope deferredMetrics,
+        bool allowMetricsHandoff,
+        RpcDeadline deadline = default, SharpLinkMetadata? metadata = null)
     {
+        deferredMetrics = default;
         var methodDescriptor = facts.Descriptor;
         var authentication = context is null ? connection.AuthenticationContext : context.Authentication;
         if (authentication?.IsExpired() == true)
@@ -59,7 +77,9 @@ internal sealed partial class SharpLinkServer
         var invocationMethod = new InvocationMethod(methodDescriptor, registration.GetNStudyMetricIdentity(facts.ExecutorSlot));
         if (registration.TryGetStaticSingleton(connection.GeneratedBridge, requestId, out var singleton))
             return InvokeServiceTrackedAsync(execute, singleton, session, connection.GeneratedBridge,
-                requestId, arguments, output, cancellationToken, context, invocationMethod,
+                requestId, arguments, output, cancellationToken, context, invocationMethod, out deferredMetrics,
+                allowMetricsHandoff && output is not null && methodDescriptor.Kind == RpcMethodKind.Unary &&
+                    context is not SharpLinkServerInvocationContext,
                 context is not null ? default : facts.UsesCallContextValue
                     ? new RpcGeneratedEntryDeadline(new SharpLinkCallContextValue(session.Id, authentication,
                         metadata, deadline, _runtimeContext.TimeProvider))
@@ -90,7 +110,7 @@ internal sealed partial class SharpLinkServer
                     output,
                     cancellationToken,
                     context,
-                    invocationMethod);
+                    invocationMethod, out _);
                 if (!inputDrain.IsEmpty)
                     return CompleteDynamicOneWayInputAsync(invocation, default, inputDrain);
                 return hasRequestStreams ? CompleteDynamicInputAsync(invocation, session, requestId) : invocation;
@@ -239,7 +259,7 @@ internal sealed partial class SharpLinkServer
                 output,
                 cancellationToken,
                 context,
-                method);
+                method, out _);
         }
 
         if (!inputDrain.IsEmpty)
@@ -248,7 +268,7 @@ internal sealed partial class SharpLinkServer
             try
             {
                 invocation = InvokeServiceTrackedAsync(execute, lease.Service, session, generatedBridge,
-                    requestId, arguments, output, cancellationToken, context, method);
+                    requestId, arguments, output, cancellationToken, context, method, out _);
             }
             catch (Exception exception)
             {
@@ -322,8 +342,11 @@ internal sealed partial class SharpLinkServer
         CancellationToken cancellationToken,
         SharpLinkCallContextSnapshot? context,
         InvocationMethod method,
+        out SharpLinkTelemetry.CallScope deferredMetrics,
+        bool allowMetricsHandoff = false,
         in RpcGeneratedEntryDeadline entryDeadline = default)
     {
+        deferredMetrics = default;
         var methodDescriptor = method.Descriptor;
         var telemetry = StartServerTelemetryCall(method.Descriptor, requestId, method.MetricIdentity);
         try
@@ -348,6 +371,14 @@ internal sealed partial class SharpLinkServer
             if (invocation.IsCompletedSuccessfully)
             {
                 telemetry.Complete();
+                return invocation;
+            }
+            // Only a static payload-bearing Unary without an interceptor or Activity can
+            // transfer observation to its existing response continuation. All other shapes
+            // retain their original service/lease/trace completion boundaries.
+            if (allowMetricsHandoff && !telemetry.HasActivity)
+            {
+                deferredMetrics = telemetry;
                 return invocation;
             }
             return ObserveServerCallAsync(invocation, telemetry);
@@ -397,7 +428,7 @@ internal sealed partial class SharpLinkServer
                 output,
                 cancellationToken,
                 context,
-                method).ConfigureAwait(false);
+                method, out _).ConfigureAwait(false);
         }
         catch (Exception exception)
         {
@@ -613,6 +644,24 @@ internal sealed partial class SharpLinkServer
             context.InterceptorTimeProvider = null;
         }
     }
+
+    // The old observer had its own async ExecutionContext boundary. Keep that isolation
+    // when completing a transferred scope: synchronous application Meter callbacks must
+    // not change the context used by response dispatch or exception mapping.
+    internal static void CompleteDeferredServerMetrics(ref SharpLinkTelemetry.CallScope telemetry, Exception? exception = null)
+    {
+        if (!telemetry.IsEnabled)
+            return;
+        var scope = telemetry;
+        telemetry = default;
+        CompleteDeferredServerMetricsInContext(scope, exception).GetAwaiter().GetResult();
+    }
+
+#pragma warning disable CS1998 // Synchronous async entry restores ExecutionContext on exit.
+    private static async ValueTask CompleteDeferredServerMetricsInContext(
+        SharpLinkTelemetry.CallScope telemetry, Exception? exception)
+        => telemetry.Complete(exception);
+#pragma warning restore CS1998
 
     private static async ValueTask ObserveServerCallAsync(
         ValueTask invocation,
