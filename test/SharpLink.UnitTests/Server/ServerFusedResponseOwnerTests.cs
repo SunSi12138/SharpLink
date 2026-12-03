@@ -117,4 +117,92 @@ public partial class SharpLinkServerInvocationTests
         EnsureResponseFrame(output.WrittenMemory, harness.Session.RuntimeContext.Protocol, 744,
             SharpLinkErrorCode.Internal, null);
     }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task FusedOwnerCannotReturnUntilBothPhysicalCleanupAndConsumption(bool cleanupFirst)
+    {
+        var output = new Pipe();
+        await using var harness = new ServerDispatchHarness(new SynchronouslyRespondingStub(), output.Writer, 1024);
+        var state = ServerCallCancellationState.Rent(745, default, TimeProvider.System,
+            CancellationToken.None, CancellationToken.None, supportsCooperativeCancellation: false);
+        var lease = state.CaptureLease(745);
+        state.ArmDetachedResponse();
+        var source = new PayloadCompletionSource();
+        var scope = new CompletionScope();
+        IDisposable? scopeUse = scope;
+        NStudyServerBindings.Use binding = default;
+        var otherRentals = new List<ServerCallCancellationState>();
+        var physicalFinished = false;
+        var registered = false;
+        try
+        {
+            if (!cleanupFirst)
+            {
+                Ensure(lease.TryAcquire(), "an already captured external use owns the original generation");
+                state.Dispose();
+                // ReturnCore remains deferred by the original use.
+                source.Complete();
+            }
+            else
+            {
+                // Inner physical cleanup can win before the outer consumer even registers.
+                state.Dispose();
+                physicalFinished = true;
+                Ensure(state.RequestId == 0, "the original cleanup already ran");
+            }
+
+            state.ObserveDetachedResponse(harness.Server, source.Task, ref binding, ref scopeUse);
+            registered = true;
+            Ensure(scopeUse is null, "scope ownership transferred before registering");
+            if (!cleanupFirst)
+            {
+                await scope.Finished.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Ensure(source.Consumptions == 1 && state.RequestId == 745,
+                    "consumption finished but physical generation is still leased");
+            }
+
+            for (var i = 0; i < 64; i++)
+            {
+                var other = ServerCallCancellationState.Rent(800 + i, default, TimeProvider.System,
+                    CancellationToken.None, CancellationToken.None, supportsCooperativeCancellation: false);
+                otherRentals.Add(other);
+                Ensure(!ReferenceEquals(state, other), "state was reissued while one owner was still live");
+            }
+            if (cleanupFirst)
+            {
+                source.Complete();
+                await scope.Finished.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            else
+            {
+                // The original external user's exit is the other half of the join.
+                physicalFinished = true;
+                lease.ReleaseUse();
+            }
+            Ensure(source.Consumptions == 1, "original response consumed exactly once");
+        }
+        finally
+        {
+            if (registered && cleanupFirst && source.Consumptions == 0)
+            {
+                // The successful test has already published and consumed. On a failed
+                // assertion, release the producer so it cannot strand the detached owner.
+                try { source.Complete(); } catch (InvalidOperationException) { }
+                await scope.Finished.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            if (!physicalFinished)
+                lease.ReleaseUse();
+            foreach (var other in otherRentals)
+                other.Dispose();
+            await output.Reader.CompleteAsync();
+        }
+    }
+
+    private sealed class CompletionScope : IDisposable
+    {
+        internal TaskCompletionSource Finished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public void Dispose() => Finished.TrySetResult();
+    }
 }
