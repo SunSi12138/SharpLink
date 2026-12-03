@@ -141,8 +141,8 @@ public static class SharpLinkTelemetry
     private static readonly Histogram<double> MultiClusterMutationDuration =
         Meter.CreateHistogram<double>("sharplink.client.multicluster.mutation.duration", unit: "ms");
 
-    internal static CallScope StartClientCall(RpcMethodDescriptor method)
-        => StartCall(ClientActivitySource, ActivityKind.Client, "client", method, requestId: 0);
+    internal static CallScope StartClientCall(RpcMethodDescriptor method, RpcMetricIdentity? metricIdentity = null)
+        => StartCall(ClientActivitySource, ActivityKind.Client, "client", method, requestId: 0, metricIdentity);
 
     /// <summary>Starts telemetry for one physical attempt within a logical client call.</summary>
     /// <remarks>
@@ -171,8 +171,8 @@ public static class SharpLinkTelemetry
         return new AttemptScope(activity);
     }
 
-    internal static CallScope StartServerCall(RpcMethodDescriptor method, long requestId)
-        => StartCall(ServerActivitySource, ActivityKind.Server, "server", method, requestId);
+    internal static CallScope StartServerCall(RpcMethodDescriptor method, long requestId, RpcMetricIdentity? metricIdentity = null)
+        => StartCall(ServerActivitySource, ActivityKind.Server, "server", method, requestId, metricIdentity);
 
     internal static bool ClientCallsEnabled =>
         ClientActivitySource.HasListeners() || CallMetricsEnabled;
@@ -390,7 +390,8 @@ public static class SharpLinkTelemetry
         ActivityKind kind,
         string side,
         RpcMethodDescriptor method,
-        long requestId)
+        long requestId,
+        RpcMetricIdentity? metricIdentity)
     {
         if (!source.HasListeners() && !CallMetricsEnabled)
             return default;
@@ -413,7 +414,7 @@ public static class SharpLinkTelemetry
             }
         }
 
-        return CallScope.Start(side, method, activity);
+        return CallScope.Start(side, method, activity, metricIdentity);
     }
 
     private static void Record(Counter<long> instrument, long value, string side)
@@ -484,14 +485,14 @@ public static class SharpLinkTelemetry
             new KeyValuePair<string, object?>("rpc.sharplink.method_id", ids.MethodTag));
     }
 
-    // Instruments can be enabled from a sampler or measurement callback, or while a call
-    // is pending. Box on the first enabled measurement, not when the scope is opened.
-    private struct CallMetricIds(RpcMethodDescriptor method)
+    // Registered calls reuse boxed IDs even if a listener attaches while the call is pending.
+    // Descriptor-only internal callers retain lazy boxing on their first enabled measurement.
+    private struct CallMetricIds(RpcMethodDescriptor method, RpcMetricIdentity? metricIdentity)
     {
         private readonly long _contractId = method.ContractId;
         private readonly long _methodId = method.MethodId;
-        private object? _contractTag;
-        private object? _methodTag;
+        private object? _contractTag = metricIdentity?.ContractTag;
+        private object? _methodTag = metricIdentity?.MethodTag;
 
         internal object ContractTag => _contractTag ??= _contractId;
         internal object MethodTag => _methodTag ??= _methodId;
@@ -509,18 +510,20 @@ public static class SharpLinkTelemetry
             string side,
             RpcMethodDescriptor method,
             Activity? activity,
-            long started)
+            long started,
+            RpcMetricIdentity? metricIdentity = null)
         {
             _side = side;
-            _ids = new CallMetricIds(method);
+            _ids = new CallMetricIds(method, metricIdentity);
             _activity = activity;
             _started = started;
             _completed = false;
         }
 
-        internal static CallScope Start(string side, RpcMethodDescriptor method, Activity? activity)
+        internal static CallScope Start(string side, RpcMethodDescriptor method, Activity? activity,
+            RpcMetricIdentity? metricIdentity = null)
         {
-            var scope = new CallScope(side, method, activity, started: 0);
+            var scope = new CallScope(side, method, activity, started: 0, metricIdentity);
             RecordCallMetric(StartedCalls, 1, side, ref scope._ids, status: null);
             RecordCallDelta(ActiveCalls, 1, side, ref scope._ids);
             if (RequestDuration.Enabled)
@@ -625,4 +628,12 @@ public static class SharpLinkTelemetry
             SharpLinkTelemetryObserverIsolation.DisposeActivity(_activity);
         }
     }
+}
+
+// A registered method owns these two numeric tag objects. Never retain the contract Type,
+// registration, executor or module here: pending telemetry must not root a collectible ALC.
+internal sealed class RpcMetricIdentity(RpcMethodDescriptor method)
+{
+    internal object ContractTag { get; } = method.ContractId;
+    internal object MethodTag { get; } = method.MethodId;
 }

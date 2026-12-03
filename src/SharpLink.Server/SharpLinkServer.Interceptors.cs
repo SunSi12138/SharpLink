@@ -24,7 +24,7 @@ internal sealed partial class SharpLinkServer
             // A valid connection can outlive its credential. A request already
             // expired here must not resolve a service factory or create a scope.
             var error = CreateExpiredAuthenticationError();
-            var rejectedTelemetry = StartServerTelemetryCall(methodDescriptor, requestId);
+            var rejectedTelemetry = StartServerTelemetryCall(facts, requestId);
             rejectedTelemetry.Complete(error);
             return ValueTask.FromException(error);
         }
@@ -35,7 +35,7 @@ internal sealed partial class SharpLinkServer
         if (!binding.TryEnterExecution(isStream, out var registration, out var executionLease))
         {
             var error = NStudyBindingRetiredError();
-            var rejectedTelemetry = StartServerTelemetryCall(methodDescriptor, requestId);
+            var rejectedTelemetry = StartServerTelemetryCall(facts, requestId);
             rejectedTelemetry.Complete(error);
             return ValueTask.FromException(error);
         }
@@ -52,7 +52,7 @@ internal sealed partial class SharpLinkServer
         var execute = registration.GetNStudyExecutor(facts.ExecutorSlot);
         if (registration.TryGetStaticSingleton(connection.GeneratedBridge, requestId, out var singleton))
             return InvokeServiceTrackedAsync(execute, singleton, session, connection.GeneratedBridge,
-                requestId, arguments, output, cancellationToken, context, methodDescriptor,
+                requestId, arguments, output, cancellationToken, context, facts,
                 context is not null ? default : facts.UsesCallContextValue
                     ? new RpcGeneratedEntryDeadline(new SharpLinkCallContextValue(session.Id, authentication,
                         metadata, deadline, _runtimeContext.TimeProvider))
@@ -83,7 +83,7 @@ internal sealed partial class SharpLinkServer
                     output,
                     cancellationToken,
                     context,
-                    methodDescriptor);
+                    facts);
                 if (!inputDrain.IsEmpty)
                     return CompleteDynamicOneWayInputAsync(invocation, default, inputDrain);
                 return hasRequestStreams ? CompleteDynamicInputAsync(invocation, session, requestId) : invocation;
@@ -91,7 +91,7 @@ internal sealed partial class SharpLinkServer
         }
         catch (Exception exception)
         {
-            var failedTelemetry = StartServerTelemetryCall(methodDescriptor, requestId);
+            var failedTelemetry = StartServerTelemetryCall(facts, requestId);
             failedTelemetry.Complete(exception);
             var failed = ValueTask.FromException(exception);
             if (!inputDrain.IsEmpty)
@@ -110,7 +110,7 @@ internal sealed partial class SharpLinkServer
         }
         catch (Exception exception)
         {
-            var failedTelemetry = StartServerTelemetryCall(methodDescriptor, requestId);
+            var failedTelemetry = StartServerTelemetryCall(facts, requestId);
             failedTelemetry.Complete(exception);
             throw;
         }
@@ -142,7 +142,7 @@ internal sealed partial class SharpLinkServer
                 cancellationToken,
                 context,
                 hasRequestStreams,
-                methodDescriptor,
+                facts,
                 inputDrain);
         }
 
@@ -157,7 +157,7 @@ internal sealed partial class SharpLinkServer
             cancellationToken,
             context,
             hasRequestStreams,
-            methodDescriptor,
+            facts,
             inputDrain);
 
     }
@@ -217,7 +217,7 @@ internal sealed partial class SharpLinkServer
         CancellationToken cancellationToken,
         SharpLinkCallContextSnapshot context,
         bool hasRequestStreams,
-        RpcMethodDescriptor methodDescriptor,
+        NStudyMethodFacts facts,
         StreamManager.InputStreamDrain inputDrain)
     {
         if (!lease.RequiresDisposal && !hasRequestStreams && inputDrain.IsEmpty)
@@ -232,7 +232,7 @@ internal sealed partial class SharpLinkServer
                 output,
                 cancellationToken,
                 context,
-                methodDescriptor);
+                facts);
         }
 
         if (!inputDrain.IsEmpty)
@@ -241,7 +241,7 @@ internal sealed partial class SharpLinkServer
             try
             {
                 invocation = InvokeServiceTrackedAsync(execute, lease.Service, session, generatedBridge,
-                    requestId, arguments, output, cancellationToken, context, methodDescriptor);
+                    requestId, arguments, output, cancellationToken, context, facts);
             }
             catch (Exception exception)
             {
@@ -260,7 +260,7 @@ internal sealed partial class SharpLinkServer
             cancellationToken,
             context,
             hasRequestStreams,
-            methodDescriptor);
+            facts);
     }
 
     private async ValueTask InvokeServiceAfterAcquisitionAsync(
@@ -274,7 +274,7 @@ internal sealed partial class SharpLinkServer
         CancellationToken cancellationToken,
         SharpLinkCallContextSnapshot context,
         bool hasRequestStreams,
-        RpcMethodDescriptor methodDescriptor,
+        NStudyMethodFacts facts,
         StreamManager.InputStreamDrain inputDrain)
     {
         ServiceLease lease;
@@ -284,7 +284,7 @@ internal sealed partial class SharpLinkServer
         }
         catch (Exception exception)
         {
-            var failedTelemetry = StartServerTelemetryCall(methodDescriptor, requestId);
+            var failedTelemetry = StartServerTelemetryCall(facts, requestId);
             failedTelemetry.Complete(exception);
             throw;
         }
@@ -300,7 +300,7 @@ internal sealed partial class SharpLinkServer
             cancellationToken,
             context,
             hasRequestStreams,
-            methodDescriptor,
+            facts,
             inputDrain).ConfigureAwait(false);
     }
 
@@ -314,10 +314,11 @@ internal sealed partial class SharpLinkServer
         IRpcByteBufferWriter? output,
         CancellationToken cancellationToken,
         SharpLinkCallContextSnapshot? context,
-        RpcMethodDescriptor methodDescriptor,
+        NStudyMethodFacts facts,
         in RpcGeneratedEntryDeadline entryDeadline = default)
     {
-        var telemetry = StartServerTelemetryCall(methodDescriptor, requestId);
+        var methodDescriptor = facts.Descriptor;
+        var telemetry = StartServerTelemetryCall(facts, requestId);
         try
         {
             var inputOwner = methodDescriptor.Kind is RpcMethodKind.ClientStreaming or RpcMethodKind.DuplexStreaming
@@ -374,7 +375,7 @@ internal sealed partial class SharpLinkServer
         CancellationToken cancellationToken,
         SharpLinkCallContextSnapshot context,
         bool hasRequestStreams,
-        RpcMethodDescriptor methodDescriptor)
+        NStudyMethodFacts facts)
     {
         Exception? terminalException = null;
         try
@@ -389,7 +390,7 @@ internal sealed partial class SharpLinkServer
                 output,
                 cancellationToken,
                 context,
-                methodDescriptor).ConfigureAwait(false);
+                facts).ConfigureAwait(false);
         }
         catch (Exception exception)
         {

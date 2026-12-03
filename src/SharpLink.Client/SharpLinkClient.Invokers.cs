@@ -5,7 +5,7 @@ internal sealed partial class SharpLinkClient
     internal ValueTask<TResponse> InvokeUnary<TRequest, TResponse>(RpcMethodDescriptor method,
         in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
         SharpLinkMetadata? metadata, CancellationToken cancellationToken, NStudyPreparedSite prepared,
-        in SharpLinkCallContextValue parent = default)
+        in SharpLinkCallContextValue parent = default, RpcMetricIdentity? metricIdentity = null)
     {
         ArgumentNullException.ThrowIfNull(requestCodec);
         ArgumentNullException.ThrowIfNull(responseCodec);
@@ -13,7 +13,7 @@ internal sealed partial class SharpLinkClient
         RequireNStudyShape(method);
         var interceptors = CaptureInterceptorGenerationForInvocation();
         var control = ResolveCallControlForInvocation(
-            method, metadata, includeClientDefault: true, interceptors, in parent) with
+            method, metadata, includeClientDefault: true, interceptors, in parent, metricIdentity) with
         { PreparedSite = prepared };
         var telemetryEnabled = SharpLinkTelemetry.ClientCallsEnabled;
         Interlocked.Increment(ref _activeLogicalInvocations);
@@ -26,7 +26,7 @@ internal sealed partial class SharpLinkClient
         {
             ValueTask<TResponse> invocation;
             if (telemetryEnabled)
-                invocation = StartObservedUnary(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken)
+                invocation = StartObservedUnary(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken, metricIdentity)
                     .GetAwaiter().GetResult();
             else if (interceptors.Count != 0)
                 invocation = InvokeUnaryInterceptedAsync(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken);
@@ -43,7 +43,7 @@ internal sealed partial class SharpLinkClient
 
     internal ValueTask InvokeOneWay<TRequest, TStreams>(RpcMethodDescriptor method,
         in TRequest request, IRpcCodec<TRequest> requestCodec, in TStreams streams, SharpLinkMetadata? metadata,
-        CancellationToken cancellationToken, NStudyPreparedSite prepared)
+        CancellationToken cancellationToken, NStudyPreparedSite prepared, RpcMetricIdentity? metricIdentity = null)
         where TStreams : struct, IRpcClientStreamWriter
     {
         ArgumentNullException.ThrowIfNull(requestCodec);
@@ -51,14 +51,14 @@ internal sealed partial class SharpLinkClient
         RequireNStudyShape(method);
         var interceptors = CaptureInterceptorGenerationForInvocation();
         var control = ResolveCallControlForInvocation(
-            method, metadata, includeClientDefault: false, interceptors) with
+            method, metadata, includeClientDefault: false, interceptors, metricIdentity: metricIdentity) with
         { PreparedSite = prepared };
         Interlocked.Increment(ref _activeLogicalInvocations);
         try
         {
             ValueTask invocation;
             if (SharpLinkTelemetry.ClientCallsEnabled)
-                invocation = StartObservedOneWay(method, request, requestCodec, streams, interceptors, control, cancellationToken)
+                invocation = StartObservedOneWay(method, request, requestCodec, streams, interceptors, control, cancellationToken, metricIdentity)
                     .GetAwaiter().GetResult();
             else if (interceptors.Count != 0)
                 invocation = InvokeOneWayInterceptedAsync(method, request, requestCodec, streams, interceptors, control, cancellationToken);
@@ -76,7 +76,7 @@ internal sealed partial class SharpLinkClient
     internal ValueTask<TResponse> InvokeClientStreaming<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
         in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec, in TStreams streams,
         SharpLinkMetadata? metadata, CancellationToken cancellationToken, NStudyPreparedSite prepared,
-        SharpLinkClientStreamModuleLeaseOwner? producerLifetime)
+        SharpLinkClientStreamModuleLeaseOwner? producerLifetime, RpcMetricIdentity? metricIdentity = null)
         where TStreams : struct, IRpcClientStreamWriter
     {
         ArgumentNullException.ThrowIfNull(requestCodec);
@@ -85,7 +85,7 @@ internal sealed partial class SharpLinkClient
         RequireNStudyShape(method);
         var interceptors = CaptureInterceptorGenerationForInvocation();
         var control = ResolveCallControlForInvocation(
-            method, metadata, includeClientDefault: false, interceptors)
+            method, metadata, includeClientDefault: false, interceptors, metricIdentity: metricIdentity)
             with
         { PreparedSite = prepared, InputLifetime = producerLifetime };
         Interlocked.Increment(ref _activeLogicalInvocations);
@@ -93,7 +93,7 @@ internal sealed partial class SharpLinkClient
         {
             ValueTask<TResponse> invocation;
             if (SharpLinkTelemetry.ClientCallsEnabled)
-                invocation = StartObservedClientStreaming(method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken)
+                invocation = StartObservedClientStreaming(method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken, metricIdentity)
                     .GetAwaiter().GetResult();
             else if (interceptors.Count != 0)
                 invocation = InvokeClientStreamingInterceptedAsync(method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken);
@@ -115,7 +115,7 @@ internal sealed partial class SharpLinkClient
         IRpcCodec<TResponse> responseCodec,
         ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, RpcMetricIdentity? metricIdentity = null)
     {
         ArgumentNullException.ThrowIfNull(requestCodec);
         ArgumentNullException.ThrowIfNull(responseCodec);
@@ -127,7 +127,7 @@ internal sealed partial class SharpLinkClient
         {
             IAsyncEnumerable<TResponse> invocation;
             if (SharpLinkTelemetry.ClientCallsEnabled)
-                invocation = InvokeServerStreamingWithTelemetry(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken);
+                invocation = InvokeServerStreamingWithTelemetry(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken, metricIdentity);
             else if (interceptors.Count != 0)
                 invocation = InvokeServerStreamingIntercepted(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken);
             else
@@ -188,7 +188,7 @@ internal sealed partial class SharpLinkClient
         in TStreams streams,
         ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, RpcMetricIdentity? metricIdentity = null)
         where TStreams : struct, IRpcClientStreamWriter
     {
         ArgumentNullException.ThrowIfNull(requestCodec);
@@ -200,7 +200,7 @@ internal sealed partial class SharpLinkClient
         try
         {
             if (SharpLinkTelemetry.ClientCallsEnabled)
-                return InvokeDuplexStreamingWithTelemetry(method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken);
+                return InvokeDuplexStreamingWithTelemetry(method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken, metricIdentity);
             if (interceptors.Count != 0)
                 return InvokeDuplexStreamingIntercepted(method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken);
             return InvokeDuplexStreamingCore(method, request, requestCodec, responseCodec, streams, control, cancellationToken);

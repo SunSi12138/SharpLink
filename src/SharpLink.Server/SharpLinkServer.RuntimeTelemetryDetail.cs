@@ -48,12 +48,13 @@ internal sealed partial class SharpLinkServer : ISharpLinkTelemetryDetailRuntime
     }
 
     private SharpLinkTelemetry.CallScope StartServerTelemetryCall(
-        RpcMethodDescriptor method,
+        NStudyMethodFacts facts,
         long requestId)
     {
         var detail = CaptureTelemetryDetailGeneration().Mode;
         return SharpLinkTelemetry.StartServerCall(
-            method,
-            detail == SharpLinkTelemetryDetailMode.Detailed ? requestId : 0);
+            facts.Descriptor,
+            detail == SharpLinkTelemetryDetailMode.Detailed ? requestId : 0,
+            facts.MetricIdentity);
     }
 }

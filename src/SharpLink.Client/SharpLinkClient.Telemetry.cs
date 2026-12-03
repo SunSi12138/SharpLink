@@ -15,10 +15,11 @@ internal sealed partial class SharpLinkClient
         IRpcCodec<TResponse> responseCodec,
         ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        RpcMetricIdentity? metricIdentity)
     {
         var detailMode = control.TelemetryDetailMode;
-        var scope = SharpLinkTelemetry.StartClientCall(method);
+        var scope = SharpLinkTelemetry.StartClientCall(method, metricIdentity);
         TagLifetimeSource(scope, control.LifetimeSource, detailMode);
         try
         {
@@ -53,11 +54,12 @@ internal sealed partial class SharpLinkClient
         TStreams streams,
         ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        RpcMetricIdentity? metricIdentity)
         where TStreams : struct, IRpcClientStreamWriter
     {
         var detailMode = control.TelemetryDetailMode;
-        var scope = SharpLinkTelemetry.StartClientCall(method);
+        var scope = SharpLinkTelemetry.StartClientCall(method, metricIdentity);
         TagLifetimeSource(scope, control.LifetimeSource, detailMode);
         try
         {
@@ -90,11 +92,12 @@ internal sealed partial class SharpLinkClient
         TStreams streams,
         ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        RpcMetricIdentity? metricIdentity)
         where TStreams : struct, IRpcClientStreamWriter
     {
         var detailMode = control.TelemetryDetailMode;
-        var scope = SharpLinkTelemetry.StartClientCall(method);
+        var scope = SharpLinkTelemetry.StartClientCall(method, metricIdentity);
         TagLifetimeSource(scope, control.LifetimeSource, detailMode);
         try
         {
@@ -127,7 +130,8 @@ internal sealed partial class SharpLinkClient
         IRpcCodec<TResponse> responseCodec,
         ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        RpcMetricIdentity? metricIdentity)
     {
         var detailMode = control.TelemetryDetailMode;
         var stream = interceptors.Count != 0
@@ -135,7 +139,7 @@ internal sealed partial class SharpLinkClient
                 method, request, requestCodec, responseCodec, interceptors, control, cancellationToken)
             : InvokeServerStreamingCore(
                 method, request, requestCodec, responseCodec, control, cancellationToken);
-        return ObserveStream(method, stream, control.LifetimeSource, detailMode);
+        return ObserveStream(method, stream, control.LifetimeSource, detailMode, metricIdentity);
     }
 
     private IAsyncEnumerable<TResponse> InvokeDuplexStreamingWithTelemetry<TRequest, TResponse, TStreams>(
@@ -146,7 +150,8 @@ internal sealed partial class SharpLinkClient
         TStreams streams,
         ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        RpcMetricIdentity? metricIdentity)
         where TStreams : struct, IRpcClientStreamWriter
     {
         var detailMode = control.TelemetryDetailMode;
@@ -155,7 +160,7 @@ internal sealed partial class SharpLinkClient
                 method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken)
             : InvokeDuplexStreamingCore(
                 method, request, requestCodec, responseCodec, streams, control, cancellationToken);
-        return ObserveStream(method, stream, control.LifetimeSource, detailMode);
+        return ObserveStream(method, stream, control.LifetimeSource, detailMode, metricIdentity);
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
@@ -213,18 +218,20 @@ internal sealed partial class SharpLinkClient
         RpcMethodDescriptor method,
         IAsyncEnumerable<T> stream,
         ClientCallLifetimeSource lifetimeSource,
-        SharpLinkTelemetryDetailMode detailMode)
-        => new TelemetryAsyncEnumerable<T>(method, stream, lifetimeSource, detailMode);
+        SharpLinkTelemetryDetailMode detailMode,
+        RpcMetricIdentity? metricIdentity)
+        => new TelemetryAsyncEnumerable<T>(method, stream, lifetimeSource, detailMode, metricIdentity);
 
     private sealed class TelemetryAsyncEnumerable<T>(
         RpcMethodDescriptor method,
         IAsyncEnumerable<T> stream,
         ClientCallLifetimeSource lifetimeSource,
-        SharpLinkTelemetryDetailMode detailMode) : IAsyncEnumerable<T>
+        SharpLinkTelemetryDetailMode detailMode,
+        RpcMetricIdentity? metricIdentity) : IAsyncEnumerable<T>
     {
         public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
         {
-            var scope = SharpLinkTelemetry.StartClientCall(method);
+            var scope = SharpLinkTelemetry.StartClientCall(method, metricIdentity);
             TagLifetimeSource(scope, lifetimeSource, detailMode);
             try
             {
