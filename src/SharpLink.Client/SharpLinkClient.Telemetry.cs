@@ -255,9 +255,10 @@ internal sealed partial class SharpLinkClient
                 var move = enumerator.MoveNextAsync();
                 if (!move.IsCompletedSuccessfully)
                     return AwaitMoveNextAsync(move);
-                if (!move.Result)
+                var hasNext = move.Result;
+                if (!hasNext)
                     Complete();
-                return move;
+                return ValueTask.FromResult(hasNext);
             }
             catch (Exception exception)
             {

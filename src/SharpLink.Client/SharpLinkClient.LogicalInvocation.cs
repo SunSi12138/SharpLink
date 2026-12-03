@@ -87,9 +87,10 @@ internal sealed partial class SharpLinkClient
                     "The logical RPC stream has not been enumerated.")).MoveNextAsync();
                 if (!move.IsCompletedSuccessfully)
                     return AwaitMoveNextAsync(move);
-                if (!move.Result)
+                var hasNext = move.Result;
+                if (!hasNext)
                     Complete();
-                return move;
+                return ValueTask.FromResult(hasNext);
             }
             catch
             {
