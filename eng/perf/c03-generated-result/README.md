@@ -99,3 +99,59 @@ zero measured harness-only ticks. Exact observed types (A -> B counts):
 The sampled object sizes describe individual observed objects, not per-RPC bytes.
 Exact allocation remains nonzero. The next independent experiment targets permit reuse
 without changing the source or the async handler workload.
+
+
+## Review follow-up on the current stack
+
+Parent #1064 is now 22a0eff179b97360debfb91d61f09b09c5ff8553, containing current dev
+2e0d28cc9fd99358ce6bac9807d6fd265c394012. Merged its complete tree without rewriting
+the previously measured product or the old evidence. The original #1065 frozen result
+0a08a24c -> fb2adc73 remains historical and independent. The parent's subsequent
+[hosted direct study](https://github.com/SunSi12138/SharpLink/actions/runs/47151870496/artifacts/15749487906)
+2e0d28c -> 5c53d7c passed pending/sync A/A, AB, BA (505.627 -> 135.408 B/RPC);
+dedicated qualification remains absent. Do not compound percentages or use the
+old child evidence as a direct current-stack result.
+
+Address reviewer findings without a production-source change:
+- Use a dedicated emitted closed long pool for publication identity test. Extract
+  actual registered owner from the input's public continuation registration state,
+  prove it is neither in Slots nor re-rented throughout the blocked publication,
+  enforce the barrier again before release, propagate callback timeout separately,
+  and rent all 64 slots afterwards to prove reuse of the original owner. The other
+  live rentals stay at 63 so the held owner's eventual return cannot legitimately
+  be dropped due to a full cache.
+- Four real generated TCP shutdown scenarios: actual generated result-source
+  registration, explicit detached ready and contextful fallback, connection
+  close and real forced StopAsync. Hold handler result until terminal winner,
+  check original writer/capacity/binding/map live, consume once and drain,
+  inspect actual retained owner and writer state, and parse captured real outbound
+  frames for absence of a late response. The writer checks prove no active
+  lease/duplicate retained reference; no extra shipping return-call counter.
+- Actual server-owned collectible generated stub from the existing dynamic
+  plugin, assert the closed result pool is disabled, complete a genuinely
+  pending server call, unregister both endpoints and verify weak-reference
+  collection of stub/registration/types and ALC.
+- Six real closed generated result pools (3 distinct stubs x int/long) in
+  separate evidence-only benchmark processes; 576 simultaneous pending requests,
+  saturation and drain, 384 expected retained owners at 64 per pool, measure
+  warmed selected owner+delegate and array allocation sizes, exact retained
+  slot census, weak-reference collection and approximate process heap delta.
+  Baseline CLR private pool retention is not reflected. No full process
+  retention bound inferred from six representative pools.
+- Repeat the parent's fixed-order, physical-core-aware host evidence protocol
+  for this exact current parent and candidate: current parent SHA check, identical
+  benchmark/SDK inputs, warmup 32768, fixed measured windows and unchanged gates.
+  Separate diagnostics use fixed A/A, AB, BA fresh-process latency order (sync
+  and pending c1/c8), raw ticks and host/SDK/topology receipts. Hosted remains
+  directional; optional dedicated runner only when provisioned.
+- Trace reader and its driver now reject missing RPC stacks as inconclusive;
+  preserve raw ticks/summary, no change to historic trace validity (both 0 missing).
+- Previous official Extended failed MSB4018 during Debug due to deps.json sharing.
+  Independent same-head Extended-confidence workflow copies all original steps
+  including codec matrix, but serializes restore/build/pack and disables node
+  reuse to isolate the build artifact contention. No global workflow change,
+  test/gate removal or claim that a past official failure was a pass. This is
+  an additional Extended-equivalent run, not a replacement for official CI.
+
+All original failures and links remain above. No automatic merge or declaration
+of complete qualification before actual new receipts/review.
