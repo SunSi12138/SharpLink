@@ -308,6 +308,17 @@ internal sealed partial class SharpLinkServer
                         // payload Unary path selected by DispatchRpcCore.
                         callState.ArmDetachedResponse();
                         handoff.State = callState;
+                        // The old helper captures the pushed invocation context when
+                        // there is one. Keep that path unchanged. Only transfer the
+                        // original handler wait when no distinct snapshot is needed.
+                        if (responseCallContext is null && !ExecutionContext.IsFlowSuppressed())
+                        {
+                            callState.PrepareReadyInvocation(
+                                invokeTask, connection, requestCancellationMap, writer,
+                                token, requestOwner, request.Metadata, method, invokeToken);
+                            handoff.ReadyInvocation = true;
+                            return ValueTask.CompletedTask;
+                        }
                     }
                     return AwaitDispatchRpcAsync(
                         invokeTask,
