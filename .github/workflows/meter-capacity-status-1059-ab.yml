@@ -20,8 +20,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/meter-tags"
           dotnet --info | tee "$RUNNER_TEMP/meter-tags/environment.txt"
           lscpu | tee -a "$RUNNER_TEMP/meter-tags/environment.txt"
-          git worktree add --detach "$RUNNER_TEMP/meter-A" bc81aaa34cda4f8f38de15002eb51dfd0c02a42e
-          git worktree add --detach "$RUNNER_TEMP/meter-B" d248b8b17b4fa2f5d96ac60f07855454be85ddbc
+          git worktree add --detach "$RUNNER_TEMP/meter-A" dd4fafaf16320e867b285195f9b5894eee88b8d1
+          git worktree add --detach "$RUNNER_TEMP/meter-B" cf7c414279fc665509074ab0eb9dbe5aaa316e36
           for v in A B; do
             w="$RUNNER_TEMP/meter-$v"
             cp test/SharpLink.Benchmarks/MeterTagAllocationProbe.cs "$w/test/SharpLink.Benchmarks/MeterTagAllocationProbe.cs"
@@ -43,5 +43,5 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: meter-1059-tag-ab
+          name: meter-1059-tag-ab-v2
           path: ${{ runner.temp }}/meter-tags
