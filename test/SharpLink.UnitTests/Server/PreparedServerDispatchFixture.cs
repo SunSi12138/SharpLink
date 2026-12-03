@@ -12,7 +12,7 @@ internal sealed class PreparedServerDispatchFixture
     private delegate Task RequestEntry(
         SharpLinkServer server, ServerConnectionState connection, long requestId,
         ProtocolV2FrameFlags flags, ReadOnlySequence<byte> payload,
-        StripedLongMap<ServerCallCancellationState> calls, CancellationToken serverLoopToken, int oneWayInputCount);
+        StripedLongMap<ServerCallCancellationState> calls, CancellationToken serverLoopToken, int oneWayInputCount, bool detachResponse);
 
     private delegate ValueTask OneWayEntry(
         SharpLinkServer server, ServerConnectionState connection, long requestId,
@@ -55,20 +55,22 @@ internal sealed class PreparedServerDispatchFixture
     }
 
     internal Task Dispatch(long requestId, ProtocolV2FrameFlags flags = ProtocolV2FrameFlags.None,
-        CancellationToken serverLoopToken = default, TimeSpan? timeBudget = null)
-        => DispatchPreparedPayload(requestId, CreatePayload(timeBudget), flags, serverLoopToken);
+        CancellationToken serverLoopToken = default, TimeSpan? timeBudget = null, bool detachResponse = false)
+        => DispatchPreparedPayload(requestId, CreatePayload(timeBudget), flags, serverLoopToken, detachResponse);
 
     internal Task DispatchPreparedPayload(long requestId, byte[] payload,
-        ProtocolV2FrameFlags flags = ProtocolV2FrameFlags.None, CancellationToken serverLoopToken = default)
+        ProtocolV2FrameFlags flags = ProtocolV2FrameFlags.None, CancellationToken serverLoopToken = default,
+        bool detachResponse = false)
     {
         BinaryPrimitives.WriteInt64LittleEndian(payload, _binding);
         BinaryPrimitives.WriteInt64LittleEndian(payload.AsSpan(sizeof(long)), _methodId);
-        return DispatchRequestPayload(_server, _connection, requestId, flags, new(payload), serverLoopToken);
+        return DispatchRequestPayload(_server, _connection, requestId, flags, new(payload), serverLoopToken, detachResponse);
     }
 
     internal static Task DispatchRequestPayload(SharpLinkServer server, ServerConnectionState connection, long requestId,
-        ProtocolV2FrameFlags flags, ReadOnlySequence<byte> payload, CancellationToken serverLoopToken = default)
-        => SDispatch(server, connection, requestId, flags, payload, connection.CallCancellations, serverLoopToken, 0);
+        ProtocolV2FrameFlags flags, ReadOnlySequence<byte> payload, CancellationToken serverLoopToken = default,
+        bool detachResponse = false)
+        => SDispatch(server, connection, requestId, flags, payload, connection.CallCancellations, serverLoopToken, 0, detachResponse);
 
     // Only the observer controls enter under a caller-managed Request scope. This borrows the
     // real binding for that test and retains it through completion, as the request entry does.

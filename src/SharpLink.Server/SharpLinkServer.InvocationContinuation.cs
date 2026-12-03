@@ -19,6 +19,27 @@ internal sealed partial class SharpLinkServer
         ServerDispatchPermit requestOwner,
         IRpcByteBufferWriter? decodedRequestOwner)
     {
+        DetachedResponseHandoff handoff = default;
+        return ContinueRpcDispatchCore(connection, requestId, flags, request, moduleCancellation,
+            facts, binding, requestCancellationMap, serverLoopToken, callState, requestOwner,
+            decodedRequestOwner, ref handoff);
+    }
+
+    private ValueTask ContinueRpcDispatchCore(
+        ServerConnectionState connection,
+        long requestId,
+        ProtocolV2FrameFlags flags,
+        ServerRequestEnvelope request,
+        CancellationToken moduleCancellation,
+        NStudyMethodFacts facts,
+        NStudyServerBindings.Use binding,
+        StripedLongMap<ServerCallCancellationState> requestCancellationMap,
+        CancellationToken serverLoopToken,
+        ServerCallCancellationState? callState,
+        ServerDispatchPermit requestOwner,
+        IRpcByteBufferWriter? decodedRequestOwner,
+        ref DetachedResponseHandoff handoff)
+    {
         var session = connection.Session;
         var method = facts.Descriptor;
         var isCancellable = (flags & ProtocolV2FrameFlags.Cancellable) != 0;
@@ -280,6 +301,25 @@ internal sealed partial class SharpLinkServer
                     // The pending response already owns callState. Retain the metric scope
                     // there, not in every pooled response state machine (including Meter Off).
                     callState.AttachDeferredMetrics(ref deferredMetrics);
+                    if (handoff.Enabled && !supportsCooperativeCancellation && !invokeTask.IsCompleted)
+                    {
+                        // Arm before the inner response can clean up/return the state.
+                        // This is the ordinary uncompressed, unqueued, non-cooperative
+                        // payload Unary path selected by DispatchRpcCore.
+                        callState.ArmDetachedResponse();
+                        handoff.State = callState;
+                        // The old helper captures the pushed invocation context when
+                        // there is one. Keep that path unchanged. Only transfer the
+                        // original handler wait when no distinct snapshot is needed.
+                        if (responseCallContext is null && ExecutionContext.Capture() is { } readyContext)
+                        {
+                            callState.PrepareReadyInvocation(
+                                invokeTask, connection, requestCancellationMap, writer,
+                                token, requestOwner, request.Metadata, method, invokeToken, readyContext);
+                            handoff.ReadyInvocation = true;
+                            return ValueTask.CompletedTask;
+                        }
+                    }
                     return AwaitDispatchRpcAsync(
                         invokeTask,
                         session,
