@@ -23,7 +23,8 @@ public partial class SharpLinkServerInvocationTests
         var launch = harness.LaunchDetached(requestId, ProtocolV2FrameFlags.HasReturn);
         Ensure(launch.IsCompletedSuccessfully, "detached launch must not wait for pending executor");
         Ensure(source.Consumptions == 0 && harness.GlobalActiveCalls == 1 &&
-               harness.Connection.ActiveCalls == 1, "original physical call remains active");
+               harness.Connection.ActiveCalls == 1 && harness.Connection.NStudyBindings.Snapshot().Users == 1,
+            "original physical call and exact binding remain active");
         var snapshot = logger.Snapshot();
         Ensure(snapshot.BeginCount == 1 && snapshot.DisposeCount == 0,
             "request scope transferred, not prematurely disposed");
@@ -39,7 +40,8 @@ public partial class SharpLinkServerInvocationTests
             "detached request scope must complete after the original result");
         Ensure(source.Consumptions == 1 && harness.GlobalActiveCalls == 0 &&
                harness.Connection.ActiveCalls == 0 &&
-               !harness.Connection.CallCancellations.TryGetValue(requestId, out _),
+               !harness.Connection.CallCancellations.TryGetValue(requestId, out _) &&
+               harness.Connection.NStudyBindings.Snapshot().Users == 0,
             "result consumed once and call resources returned before scope disposal");
         await harness.Session.FlushSendQueueAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         var read = await output.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
@@ -69,14 +71,16 @@ public partial class SharpLinkServerInvocationTests
         Ensure(harness.Connection.CallCancellations.TryGetValue(742, out var state) &&
                state.Reason == ServerCallCancellationReason.DeadlineExceeded,
             "deadline still arbitrated by the original call state");
-        Ensure(harness.GlobalActiveCalls == 1 && logger.Snapshot().DisposeCount == 0,
+        Ensure(harness.GlobalActiveCalls == 1 && logger.Snapshot().DisposeCount == 0 &&
+               harness.Connection.NStudyBindings.Snapshot().Users == 1,
             "deadline does not release physical invocation or request scope");
         source.Complete();
         Ensure(SpinWait.SpinUntil(() => logger.Snapshot().DisposeCount == 1, TimeSpan.FromSeconds(5)),
             "physical completion releases the detached scope");
         Ensure(source.Consumptions == 1 && harness.GlobalActiveCalls == 0 &&
                harness.Connection.ActiveCalls == 0 &&
-               !harness.Connection.CallCancellations.TryGetValue(742, out _),
+               !harness.Connection.CallCancellations.TryGetValue(742, out _) &&
+               harness.Connection.NStudyBindings.Snapshot().Users == 0,
             "original terminal owner and permit released once");
         await harness.Dispatch(743, ProtocolV2FrameFlags.HasReturn);
         await harness.Session.FlushSendQueueAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
@@ -107,12 +111,13 @@ public partial class SharpLinkServerInvocationTests
             state.Reason == ServerCallCancellationReason.Completed, TimeSpan.FromSeconds(5)),
             "response claimed before backpressured send completes");
         Ensure(harness.GlobalActiveCalls == 1 && harness.Connection.ActiveCalls == 1 &&
-               logger.Snapshot().DisposeCount == 0, "permit and scope retained during backpressure");
+               logger.Snapshot().DisposeCount == 0 && harness.Connection.NStudyBindings.Snapshot().Users == 1,
+            "permit, binding and scope retained during backpressure");
         output.ReleaseFlush();
         Ensure(SpinWait.SpinUntil(() => logger.Snapshot().DisposeCount == 1, TimeSpan.FromSeconds(5)),
             "scope returned after backpressure releases");
-        Ensure(source.Consumptions == 1 && harness.GlobalActiveCalls == 0 && harness.Connection.ActiveCalls == 0,
-            "original response releases once");
+        Ensure(source.Consumptions == 1 && harness.GlobalActiveCalls == 0 && harness.Connection.ActiveCalls == 0 &&
+               harness.Connection.NStudyBindings.Snapshot().Users == 0, "original response and binding release once");
         await harness.Session.FlushSendQueueAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         EnsureResponseFrame(output.WrittenMemory, harness.Session.RuntimeContext.Protocol, 744,
             SharpLinkErrorCode.Internal, null);
