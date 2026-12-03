@@ -13,7 +13,7 @@ SharpLink 3.0 是破坏性 major 升级，不承诺与 2.0.3 的源代码、进�
 
 3.0 移除了 `SharpLink.Sdk.dll` 中 20 条旧类型转发。契约类型仍在 `SharpLink.Abstractions.dll`，C# 命名空间（包括 `SharpLink.Sdk`）不变；纯契约项目仍只需引用 `SharpLink.Sdk` 包，它会传递引入 Abstractions。若反射、配置或持久化数据使用了旧的程序集限定名，例如 `SharpLink.Sdk.IService, SharpLink.Sdk`，请改为 `SharpLink.Sdk.IService, SharpLink.Abstractions`。不能重编译且依赖旧程序集身份的插件需继续使用匹配的 2.x 环境。
 
-当前 Generated ABI 是 **API 5**，要求精确 identity `sharplink-3.0-api5-prepared-contract-v4`。契约清单的 JSON 格式仍为 **Manifest 2**，不会随 ABI 升为 5。API 3、API 4，以及使用其他开发期 API 5 identity 的程序集会在 Manifest 构造或发布前被拒绝；不能只比较整数 API 号。手写 locator 应使用当前 `SharpLinkGeneratedManifestVersions` 常量。
+当前 Generated ABI 是 **API 5**，要求精确 identity `sharplink-3.0-api5-prepared-contract-v4`。契约清单的 JSON 格式仍为 **Manifest 2**，不会随 ABI 升为 5。API 3、API 4，以及使用其他开发期 API 5 identity 的程序集会在 Manifest 构造或发布前被拒绝；不能只比较整数 API 号。手写 locator 应使用当前 `SharpLinkGeneratedManifestVersions` 常量。自行实现生成接口的项目见[手写 Manifest 或 Stub 迁移到 API 5](rpc-channel-3.0-migration.md#手写-manifest-或-stub-迁移到-api-5)。
 
 Generated ABI 与网络协议是独立版本轴：3.0 使用 **Protocol v2 / minor 6**，兼容下限为 6。旧 minor 在握手阶段拒绝，不把旧 ContractId 当作 3.0 的 Session BindingId。握手仍校验 required capabilities、compression profile 与 frame/window 限制；契约绑定按精确 `RpcAssemblyHash` 校验。不支持的 wire generation 或不匹配的契约不得被当作可执行业务的输入。
 
