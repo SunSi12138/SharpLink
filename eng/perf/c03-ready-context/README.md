@@ -65,3 +65,44 @@ the real core, explicitly normalize only the exact read-loop handoff gate/call/a
 assert the awaited wrappers pass default/disabled handoff, and retain full remaining skeleton
 comparison. No production change or timing rerun. The stacked experiment remains pinned to
 0a08a24c, the identical production and benchmark ancestor; do not rewrite its in-flight evidence.
+
+
+## Reviewer follow-up (head includes current dev 2e0d28c)
+
+Address the three review threads without claiming completion prematurely.
+
+P1: exact dev 2e0d28cc9fd99358ce6bac9807d6fd265c394012 merged, all benchmark and SDK files
+kept equal. Explicit full SHA required by CLI/manual workflow; review checks it equals fetched
+origin/dev. Prior A/A receipts remain failed. New fixed protocol selects four distinct physical
+cores where exposed, records topology and /proc/stat, and uses 32768 warm-up RPCs per worker
+(instead of 4096) because prior A/A repeatedly drifted between the first and second large window
+despite more measured operations. This is a predeclared warm-up/host change, not selective
+resampling. Keep the existing measured sizes, repeats, A/A and AB/BA thresholds. One attempt on
+hosted is directional only; for formal qualification provision a quiet dedicated Linux x64
+runner labelled sharplink-perf, with four distinct physical cores, exclusive access, fixed SDK/runtime,
+and no parallel workload. On such a host, clean checkout of the review head:
+```sh
+git fetch origin dev:refs/remotes/origin/dev
+python3 eng/perf/c03-ready-context/run.py --baseline 2e0d28cc9fd99358ce6bac9807d6fd265c394012 --review-host dedicated --output /tmp/c03-direct
+```
+No dedicated runner is assumed available; a hosted PASS is not a merge approval. Manual workflow
+uses explicit baseline and optional dedicated input. Never retry an inconclusive protocol until
+an independent change is justified.
+
+P2 lifecycle: eight new cases exercise exact detached ready/fallback path with connection close
+or real force StopAsync and either invocation pending or claimed send blocked by actual queue
+pressure. Hold original external generation; assert single consumption, no late response, original
+binding/scope/map/permit counts, no premature rent and cleared request-specific fields. Preserve
+earlier tests and exact current full-suite count (2401; injected lease-race count 2409).
+
+P2 resident/latency: separate diagnostic worktrees copy identical C03ReviewProbe source and
+instrumentation, not shipping code. Direct warmed construction allocation including two Lock
+objects, separately measure Lock size and derive shallow owner size. Rent 8192 simultaneously,
+verify retained count exactly 4096 and cleared idle state; preserve approximate live GC heap
+before, peak and after. This is a controlled pool saturation experiment, not production heap dump.
+Separate two fixed windows each sync/pending c1/c8 and forced pressure c8, record raw per-call
+Stopwatch ticks, P50/P95/P99/P99.9, process CPU, QPS, sampled active calls and exact M01 handler
+counts/drain. Pressure uses real TCP with a 1-byte server send queue and 1ms delayed server flush;
+requires observed actual pending send producers. Monitoring and latency instrumentation are
+diagnostic, not substituted for the allocation/throughput gate. Compare results before deciding
+whether to split owner fields. Do not claim review completion until data and reviewer agree.
