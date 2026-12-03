@@ -52,7 +52,7 @@ internal static class C03ReviewProbe
         for (var i = 0; i < 32; i++)
         {
             GC.KeepAlive(make());
-            GC.KeepAlive(new Lock());
+            locks[i] = new Lock();
         }
         var ownerBefore = GC.GetAllocatedBytesForCurrentThread();
         for (var i = 0; i < states.Length; i++) states[i] = make();
