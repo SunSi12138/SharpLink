@@ -51,7 +51,11 @@ aggregateSerializedPayload <= max(B, F) + W * F
 
 本地 budget 可以小于或大于 connection window。小于合法 max-frame payload 时，单个合法 oversized item 仍允许作为 sole owner 临时借用预算，避免永久等待；同时 waiter 数由 configured budget、negotiated max-frame payload 和 concurrent-stream limit 内部推导并保持有界。不要为了放宽本地 pre-credit memory admission 去扩大 wire receive window，也不要为了收紧 wire flow control 被迫压低本地 budget。
 
-Connection window 不得小于 stream window。窗口过小会增加 WindowUpdate 和等待，过大会放大每连接在途内存。Send queue 是硬字节边界，满时调用失败而不是无限增长。
+Connection window 不得小于 stream window。窗口过小会增加 WindowUpdate 和等待，过大会放大每连接在途内存。
+
+`MaxSendQueueBytes` 约束**每个 Session 已取得发送额度的编码帧字节数**，包含帧头，从预留计到 flush 或排空归还。部分额度留给 `WindowUpdate` 等协议进度帧；例如 Balanced 默认 8 MiB 中预留 16 KiB。普通请求的发送额度不足时，返回 `ResourceExhausted`（`send_queue_capacity`）。有些发送路径会等待额度，例如服务端响应；等待期间已编码的帧仍占用自己的缓冲区，但不计入这项额度。调低队列值时，要同时看等待响应的数量、缓冲区实际容量以及连接和服务器的调用上限，不能把这项配置当作发送总内存上限。
+
+发送占用归零时，可接纳一个超过额度的协议进度帧；配置低于 32 KiB、不再划出协议预留时，普通帧也有这一单帧例外。帧仍受协议大小上限约束。
 
 `MaxConcurrentCallsPerConnection` 与 `MaxConcurrentCallsPerServer` 是相互独立的硬边界：调用必须同时取得连接槽位和服务器槽位。两者合法范围均为 `1..1,048,576`，在 `Build()` 时验证并复制；已构建的 Client/Server 不受随后修改原 option 的影响。服务器级默认值固定为 65,536，不再根据逻辑 CPU 数量变化，因此异步等待型调用可以按容量证据显式调高，同时仍保留有界保护。
 
