@@ -139,13 +139,14 @@ public partial class SharpLinkServerInvocationTests
         IDisposable? scopeUse = scope;
         NStudyServerBindings.Use binding = default;
         var otherRentals = new List<ServerCallCancellationState>();
-        var physicalFinished = false;
+        var leaseHeld = false;
         var registered = false;
         try
         {
             if (!cleanupFirst)
             {
-                Ensure(lease.TryAcquire(), "an already captured external use owns the original generation");
+                leaseHeld = lease.TryAcquire();
+                Ensure(leaseHeld, "an already captured external use owns the original generation");
                 state.Dispose();
                 // ReturnCore remains deferred by the original use.
                 source.Complete();
@@ -154,7 +155,6 @@ public partial class SharpLinkServerInvocationTests
             {
                 // Inner physical cleanup can win before the outer consumer even registers.
                 state.Dispose();
-                physicalFinished = true;
                 Ensure(state.RequestId == 0, "the original cleanup already ran");
             }
 
@@ -183,7 +183,7 @@ public partial class SharpLinkServerInvocationTests
             else
             {
                 // The original external user's exit is the other half of the join.
-                physicalFinished = true;
+                leaseHeld = false;
                 lease.ReleaseUse();
             }
             Ensure(source.Consumptions == 1, "original response consumed exactly once");
@@ -197,7 +197,7 @@ public partial class SharpLinkServerInvocationTests
                 try { source.Complete(); } catch (InvalidOperationException) { }
                 await scope.Finished.Task.WaitAsync(TimeSpan.FromSeconds(5));
             }
-            if (!physicalFinished)
+            if (leaseHeld)
                 lease.ReleaseUse();
             foreach (var other in otherRentals)
                 other.Dispose();
