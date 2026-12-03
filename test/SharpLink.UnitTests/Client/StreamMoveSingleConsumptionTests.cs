@@ -27,6 +27,14 @@ public sealed class StreamMoveSingleConsumptionTests
         var stream = ObserveStream<int>(null, method, source, ClientCallLifetimeSource.None,
             SharpLinkTelemetryDetailMode.Detailed, new RpcMetricIdentity(method));
         await VerifyMoves(stream, source);
+
+        await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory());
+        var logicalSource = new CompletedMoves();
+        Interlocked.Increment(ref ActiveLogicalInvocations(client));
+        var logical = ObserveLogicalStream(client, method, logicalSource, ClientCallLifetimeSource.None,
+            SharpLinkTelemetryDetailMode.Detailed, new RpcMetricIdentity(method));
+        await VerifyMoves(logical, logicalSource);
+        await Assert.That(((ISharpLinkClientDrainInspector)client).ActiveCallCount).IsEqualTo(0);
     }
 
     private static async Task VerifyMoves(IAsyncEnumerable<int> stream, CompletedMoves source)
@@ -52,6 +60,11 @@ public sealed class StreamMoveSingleConsumptionTests
 
     [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "ObserveStream")]
     private static extern IAsyncEnumerable<T> ObserveStream<T>(SharpLinkClient? declaringType, RpcMethodDescriptor method,
+        IAsyncEnumerable<T> stream, ClientCallLifetimeSource lifetimeSource, SharpLinkTelemetryDetailMode detailMode,
+        RpcMetricIdentity? metricIdentity);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "ObserveLogicalStream")]
+    private static extern IAsyncEnumerable<T> ObserveLogicalStream<T>(SharpLinkClient client, RpcMethodDescriptor method,
         IAsyncEnumerable<T> stream, ClientCallLifetimeSource lifetimeSource, SharpLinkTelemetryDetailMode detailMode,
         RpcMetricIdentity? metricIdentity);
 

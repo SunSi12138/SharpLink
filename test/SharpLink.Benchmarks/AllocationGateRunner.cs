@@ -459,6 +459,7 @@ internal static class AllocationGateRunner
     {
         MeterIdentityAllocationProbe.Run();
         ServerMetricsOwnerProbe.RunAsync().GetAwaiter().GetResult();
+        StreamTelemetryProbe.Run();
 
         if (ComputeBytesPerOperation(0, 100, 100) != 0)
             throw new InvalidOperationException("Zero-allocation self-test failed.");

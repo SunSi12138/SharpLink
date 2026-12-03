@@ -127,8 +127,8 @@ internal sealed partial class SharpLinkClient
         {
             IAsyncEnumerable<TResponse> invocation;
             if (SharpLinkTelemetry.ClientCallsEnabled)
-                invocation = InvokeServerStreamingWithTelemetry(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken, metricIdentity);
-            else if (interceptors.Count != 0)
+                return InvokeServerStreamingWithTelemetry(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken, metricIdentity);
+            if (interceptors.Count != 0)
                 invocation = InvokeServerStreamingIntercepted(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken);
             else
                 invocation = InvokeServerStreamingCore(method, request, requestCodec, responseCodec, control, cancellationToken);

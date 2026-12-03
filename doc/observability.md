@@ -48,6 +48,8 @@ Meter 名为 `SharpLink`。核心指标覆盖 calls、duration、pending request
 
 对于静态 Singleton、无 Server interceptor、带响应的 Unary，如果没有实际创建 Activity 且 Handler 返回的任务尚未成功完成，服务端将 metric scope 交给已有的池化 ServerCallCancellationState；响应派发 continuation 在消费 Handler 结果时完成指标并清除 scope，关闭 Meter 的响应状态机不再包含 scope 字段，而不是额外等待一个 telemetry 异步状态机。终态指标仍先于响应或错误映射，且 Meter 回调的 ExecutionContext 隔离保持不变。Trace、动态服务、流式调用及 Client pending owner 暂时保持原有边界。
 
+Client 的已观测输出流使用一个单次枚举包装对象：ServerStreaming 在同一包装中完成 metric 与逻辑调用所有权，Duplex 仍由外层迭代器释放逻辑调用。消费者提前结束时直接记录 Cancelled 与 consumer_abandoned，不构造仅用于遥测的取消异常；Activity 的状态及 error.type 保持兼容。
+
 ## 日志
 
 `LogEvents` 为 connection、RPC、stream、transport、server、client 分配稳定数字区间。结构化模板字段保持固定；不要把 token、anonymous-pipe handle 或未经清理的 metadata 写入日志。
