@@ -328,14 +328,14 @@ internal sealed partial class SharpLinkServer
                                 case ProtocolV2FrameType.Request:
                                     {
                                         var requestId = unchecked((long)header.RequestId);
-                                        _ = DispatchRequestAsync(
+                                        ObserveDetachedDispatch(DispatchRequestAsync(
                                             connection,
                                             requestId,
                                             header.Flags,
                                             payload,
                                             requestCancellationMap,
                                             ct,
-                                            oneWayInputCount);
+                                            oneWayInputCount));
                                         break;
                                     }
                                 case ProtocolV2FrameType.Cancel:
@@ -436,7 +436,8 @@ internal sealed partial class SharpLinkServer
         }
     }
 
-    private async Task DispatchRequestAsync(
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask DispatchRequestAsync(
         ServerConnectionState connection,
         long requestId,
         ProtocolV2FrameFlags flags,
