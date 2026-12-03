@@ -113,6 +113,7 @@ internal sealed class ServiceRegistration : IAsyncDisposable
     private readonly Guid _nStaticRegistration = Guid.NewGuid();
     private FrozenDictionary<long, NStudyMethodFacts> _nStudyMethods = FrozenDictionary<long, NStudyMethodFacts>.Empty;
     private RpcGeneratedMethodExecutor[] _nStudyExecutors = [];
+    private RpcMetricIdentity[] _nStudyMetricIdentities = [];
     internal RpcHash128 NStudyContractHash { get; private set; }
     internal NStudyTarget NStudyTarget => Module is { } module
         ? new(module.NStudyRegistration, module.NStudyPublication)
@@ -123,6 +124,7 @@ internal sealed class ServiceRegistration : IAsyncDisposable
     {
         var methods = new Dictionary<long, NStudyMethodFacts>(contract.Methods.Count);
         var executors = new RpcGeneratedMethodExecutor[contract.Methods.Count];
+        var metricIdentities = new RpcMetricIdentity[contract.Methods.Count];
         var slot = 0;
         foreach (var declared in contract.Methods)
         {
@@ -132,9 +134,11 @@ internal sealed class ServiceRegistration : IAsyncDisposable
                 throw new InvalidOperationException("The private registration needs exact generated method facts.");
             methods.Add(method.MethodId, new(method, slot, !HasModule && Lifetime == SharpLinkServiceLifetime.Singleton &&
                 method.Kind == RpcMethodKind.Unary && prepared.CanOmitCallContext, prepared.UsesCallContextValue));
+            metricIdentities[slot] = new RpcMetricIdentity(method);
             executors[slot++] = prepared.Execute;
         }
         _nStudyExecutors = executors;
+        _nStudyMetricIdentities = metricIdentities;
         _nStudyMethods = methods.ToFrozenDictionary();
         NStudyContractHash = manifest.RpcAssemblyHash;
     }
@@ -151,6 +155,7 @@ internal sealed class ServiceRegistration : IAsyncDisposable
 
     // The slot is local to the exact registration which supplied the facts.
     internal RpcGeneratedMethodExecutor GetNStudyExecutor(int slot) => _nStudyExecutors[slot];
+    internal RpcMetricIdentity GetNStudyMetricIdentity(int slot) => _nStudyMetricIdentities[slot];
     // One immutable weak identity per dynamic registration. Queued attempts borrow it without
     // allocating a weak handle, and the identity never owns the registration's lifetime.
     private readonly WeakReference<ServiceRegistration>? _queuedWeakIdentity;
