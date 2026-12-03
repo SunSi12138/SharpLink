@@ -277,6 +277,9 @@ internal sealed partial class SharpLinkServer
                         }
                         throw;
                     }
+                    // The pending response already owns callState. Retain the metric scope
+                    // there, not in every pooled response state machine (including Meter Off).
+                    callState.AttachDeferredMetrics(ref deferredMetrics);
                     return AwaitDispatchRpcAsync(
                         invokeTask,
                         session,
@@ -289,8 +292,7 @@ internal sealed partial class SharpLinkServer
                         responseCallContext, request.Metadata,
                         method,
                         invokeToken,
-                        requestOwner,
-                        deferredMetrics);
+                        requestOwner);
                 }
                 invokeTask.GetAwaiter().GetResult();
             }
@@ -330,6 +332,7 @@ internal sealed partial class SharpLinkServer
         catch (OperationCanceledException exception)
         {
             CompleteDeferredServerMetrics(ref deferredMetrics, exception);
+            callState?.CompleteDeferredMetrics(exception);
             CompleteFailedRequestStreams(session, requestId, exception);
             if (!ownsWriter)
                 throw;
@@ -359,6 +362,7 @@ internal sealed partial class SharpLinkServer
         catch (Exception exception)
         {
             CompleteDeferredServerMetrics(ref deferredMetrics, exception);
+            callState?.CompleteDeferredMetrics(exception);
             CompleteFailedRequestStreams(session, requestId, exception);
             if (!ownsWriter)
             {

@@ -525,17 +525,16 @@ internal sealed partial class SharpLinkServer
         SharpLinkCallContextSnapshot? callContext, SharpLinkMetadata? metadata,
         RpcMethodDescriptor method,
         CancellationToken cancellationToken,
-        ServerDispatchPermit requestPermit,
-        SharpLinkTelemetry.CallScope deferredMetrics)
+        ServerDispatchPermit requestPermit)
         => requestPermit.HeapOwner is { } heapOwner
             ? AwaitDispatchRpcCoreAsync(
                 invokeTask, session, requestId, writer,
                 token, callState, requestCancellationMap, connection,
-                callContext, metadata, method, cancellationToken, heapOwner, deferredMetrics)
+                callContext, metadata, method, cancellationToken, heapOwner)
             : AwaitDispatchRpcCoreAsync(
                 invokeTask, session, requestId, writer,
                 token, callState, requestCancellationMap, connection,
-                callContext, metadata, method, cancellationToken, requestPermit, deferredMetrics);
+                callContext, metadata, method, cancellationToken, requestPermit);
 
     // The outer request or admission continuation consumes this source exactly once.
     // Only the two server-owned permit carrier types close the state machine.
@@ -552,15 +551,14 @@ internal sealed partial class SharpLinkServer
         SharpLinkCallContextSnapshot? callContext, SharpLinkMetadata? metadata,
         RpcMethodDescriptor method,
         CancellationToken cancellationToken,
-        TOwner requestPermit,
-        SharpLinkTelemetry.CallScope deferredMetrics)
+        TOwner requestPermit)
         where TOwner : IDispatchPermitCarrier
     {
         var ownsWriter = true;
         try
         {
             await invokeTask.ConfigureAwait(false);
-            CompleteDeferredServerMetrics(ref deferredMetrics);
+            callState.CompleteDeferredMetrics();
             if (callContext is SharpLinkServerInvocationContext
                 {
                     Status: SharpLinkInvocationStatus.Pending
@@ -582,7 +580,7 @@ internal sealed partial class SharpLinkServer
         }
         catch (OperationCanceledException exception)
         {
-            CompleteDeferredServerMetrics(ref deferredMetrics, exception);
+            callState.CompleteDeferredMetrics(exception);
             CompleteFailedRequestStreams(session, requestId, exception);
             if (!ownsWriter)
                 throw;
@@ -603,7 +601,7 @@ internal sealed partial class SharpLinkServer
         }
         catch (Exception e)
         {
-            CompleteDeferredServerMetrics(ref deferredMetrics, e);
+            callState.CompleteDeferredMetrics(e);
             CompleteFailedRequestStreams(session, requestId, e);
             if (!ownsWriter)
             {

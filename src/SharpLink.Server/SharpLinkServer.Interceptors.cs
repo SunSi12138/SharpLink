@@ -648,7 +648,7 @@ internal sealed partial class SharpLinkServer
     // The old observer had its own async ExecutionContext boundary. Keep that isolation
     // when completing a transferred scope: synchronous application Meter callbacks must
     // not change the context used by response dispatch or exception mapping.
-    private static void CompleteDeferredServerMetrics(ref SharpLinkTelemetry.CallScope telemetry, Exception? exception = null)
+    internal static void CompleteDeferredServerMetrics(ref SharpLinkTelemetry.CallScope telemetry, Exception? exception = null)
     {
         if (!telemetry.IsEnabled)
             return;

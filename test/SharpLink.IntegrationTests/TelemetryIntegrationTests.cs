@@ -120,6 +120,9 @@ public class TelemetryIntegrationTests
         var active = 0L;
         var duration = 0;
         var sampled = 0;
+        // TUnit or another process-wide diagnostic observer may subscribe to ActivitySource.
+        // The standalone allocation-gate probe enforces the actual no-Activity branch.
+        var traceListenersPresent = SharpLinkTelemetry.ServerActivitySource.HasListeners();
         using var listener = new MeterListener();
         listener.InstrumentPublished = static (instrument, owner) =>
         {
@@ -208,10 +211,16 @@ public class TelemetryIntegrationTests
                Volatile.Read(ref active) == 0, "failed metric observer cannot skip remaining accounting");
 
         Ensure(await service.DescribeNumberAsync(41) == 42, "connection remains usable");
+        var counts = $"started={Volatile.Read(ref started)}, completed={Volatile.Read(ref completed)}, " +
+            $"failed={Volatile.Read(ref failed)}, active={Volatile.Read(ref active)}, duration={Volatile.Read(ref duration)}, " +
+            $"sampled={Volatile.Read(ref sampled)}, hostTraceListeners={traceListenersPresent}";
+        Console.WriteLine($"[ServerMetricsOwner] {counts}");
         Ensure(Volatile.Read(ref started) == 3 && Volatile.Read(ref completed) == 2 &&
                Volatile.Read(ref failed) == 1 && Volatile.Read(ref active) == 0 &&
-               Volatile.Read(ref duration) == 3 && Volatile.Read(ref sampled) == 0,
-            "metrics-only success, failure and inline completion are exactly once");
+               Volatile.Read(ref duration) == 3,
+            $"success, failure and inline completion are exactly once: {counts}");
+        Ensure(traceListenersPresent || Volatile.Read(ref sampled) == 0,
+            $"without a trace listener no server Activity may be created: {counts}");
     }
 
     private sealed class MetricsCompletionMapper(AsyncLocal<string?> ambient) : IRpcExceptionMapper

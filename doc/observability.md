@@ -46,7 +46,7 @@ Meter 名为 `SharpLink`。核心指标覆盖 calls、duration、pending request
 
 指标只有存在 listener 时才执行记录热路径。部署时通过 OpenTelemetry .NET MeterProvider 订阅 `SharpLink`，通过 TracerProvider 订阅两个 ActivitySource。
 
-对于静态 Singleton、无 Server interceptor、带响应的 Unary，如果没有实际创建 Activity 且 Handler 返回的任务尚未成功完成，服务端将 metric scope 交给现有响应派发 continuation；它在消费 Handler 结果时完成指标，而不是额外等待一个 telemetry 异步状态机。终态指标仍先于响应或错误映射，且 Meter 回调的 ExecutionContext 隔离保持不变。Trace、动态服务、流式调用及 Client pending owner 暂时保持原有边界。
+对于静态 Singleton、无 Server interceptor、带响应的 Unary，如果没有实际创建 Activity 且 Handler 返回的任务尚未成功完成，服务端将 metric scope 交给已有的池化 ServerCallCancellationState；响应派发 continuation 在消费 Handler 结果时完成指标并清除 scope，关闭 Meter 的响应状态机不再包含 scope 字段，而不是额外等待一个 telemetry 异步状态机。终态指标仍先于响应或错误映射，且 Meter 回调的 ExecutionContext 隔离保持不变。Trace、动态服务、流式调用及 Client pending owner 暂时保持原有边界。
 
 ## 日志
 

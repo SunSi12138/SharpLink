@@ -80,6 +80,9 @@ internal sealed class ServerCallCancellationState : IDisposable
     private IRpcByteBufferWriter? _payloadOwner;
     private ServerDecodedBytesPermit? _decodedBytesPermit;
     private ServerGeneratedInputOwner? _generatedInputs;
+    // Only the physical response dispatcher transfers, completes and clears this scope.
+    // Cancellation callbacks and external leases never touch it.
+    private SharpLinkTelemetry.CallScope _deferredMetrics;
     private int _earlyInputStreamCount;
     private TimeProvider? _timeProvider;
 
@@ -206,6 +209,23 @@ internal sealed class ServerCallCancellationState : IDisposable
     }
 
     internal ServerGeneratedInputOwner? TakeGeneratedInputs() => Interlocked.Exchange(ref _generatedInputs, null);
+
+    // Transfer only after EnsureTrackedCallState succeeds and before the single response
+    // continuation is started. No extra lock or reference survives the pooled owner's lease.
+    internal void AttachDeferredMetrics(ref SharpLinkTelemetry.CallScope telemetry)
+    {
+        if (!telemetry.IsEnabled)
+            return;
+        System.Diagnostics.Debug.Assert(!_deferredMetrics.IsEnabled && !telemetry.HasActivity);
+        _deferredMetrics = telemetry;
+        telemetry = default;
+    }
+
+    internal void CompleteDeferredMetrics(Exception? exception = null)
+    {
+        if (_deferredMetrics.IsEnabled)
+            SharpLinkServer.CompleteDeferredServerMetrics(ref _deferredMetrics, exception);
+    }
 
     internal void AttachAdmissionLease(AdmissionLease lease)
     {
@@ -549,6 +569,10 @@ internal sealed class ServerCallCancellationState : IDisposable
 
     private void ClearOwnedResources()
     {
+        // Dispatch completes transferred metrics before releasing its physical owner.
+        // Never invoke Meter callbacks from pool return or a cancellation callback.
+        System.Diagnostics.Debug.Assert(!_deferredMetrics.IsEnabled);
+        _deferredMetrics = default;
         _moduleDrainingRegistration.Dispose();
         _connectionClosedRegistration.Dispose();
         _serverStoppingRegistration.Dispose();
