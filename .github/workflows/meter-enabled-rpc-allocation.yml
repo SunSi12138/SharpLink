@@ -1,0 +1,79 @@
+name: Meter Enabled RPC Allocation
+on:
+  pull_request:
+    paths:
+      - 'test/SharpLink.Benchmarks/RpcAllocationBaseline*.cs'
+      - 'test/SharpLink.Benchmarks/RpcAllocationMeterWitness.cs'
+      - 'test/SharpLink.Benchmarks/AllPushMeterAllocationProbe.cs'
+      - '.github/workflows/meter-enabled-rpc-allocation.yml'
+  workflow_dispatch:
+    inputs:
+      require_zero:
+        description: 'Require exact whole-process zero on Meter On profiles'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+jobs:
+  receipt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [sync-timed, pending-timed, sync-untimed]
+        concurrency: [1, 8]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Build Release and record provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/meter-rpc"
+          git rev-parse HEAD | tee "$RUNNER_TEMP/meter-rpc/provenance.txt"
+          git rev-parse 'HEAD^{tree}' | tee -a "$RUNNER_TEMP/meter-rpc/provenance.txt"
+          dotnet --info | tee -a "$RUNNER_TEMP/meter-rpc/provenance.txt"
+          lscpu | tee -a "$RUNNER_TEMP/meter-rpc/provenance.txt"
+          dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -c Release -m:1 /nodeReuse:false
+          sha256sum test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll >> "$RUNNER_TEMP/meter-rpc/provenance.txt"
+      - name: Measure both observer modes and preserve strict-zero decisions
+        shell: bash
+        env:
+          PROFILE: ${{ matrix.profile }}
+          CONCURRENCY: ${{ matrix.concurrency }}
+          REQUIRE_ZERO: ${{ inputs.require_zero || false }}
+        run: |
+          set -euo pipefail
+          dll=test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll
+          status=0
+          for mode in off on; do
+            extra=()
+            if [[ "$mode" == on && "$REQUIRE_ZERO" == true ]]; then extra=(--require-zero); fi
+            dotnet "$dll" --rpc-allocation-baseline --meter "$mode" --profile "$PROFILE" --concurrency "$CONCURRENCY" \
+              --per-worker 4096 --repeats 3 --output "$RUNNER_TEMP/meter-rpc/$mode.json" "${extra[@]}" || status=1
+          done
+          python3 - "$RUNNER_TEMP/meter-rpc" <<'PY'
+          import json, pathlib, statistics, sys
+          for mode in ("off", "on"):
+              path = pathlib.Path(sys.argv[1]) / f"{mode}.json"
+              data = json.loads(path.read_text())
+              assert data["meterMode"] == mode
+              assert data["receipt"] == "PASS" and all(s["valid"] and s["meterValid"] for s in data["samples"]), path
+              rpc = [s for s in data["samples"] if s["kind"] == "rpc"]
+              for count in sorted({s["completed"] for s in rpc}):
+                  rows = [s for s in rpc if s["completed"] == count]
+                  values = [s["totalBytes"]/s["completed"] for s in rows]
+                  print(json.dumps({"mode":mode,"profile":data["profile"],"concurrency":data["concurrency"],
+                      "calls":count,"samples":len(rows),"medianBPerRpc":statistics.median(values),
+                      "minBPerRpc":min(values),"maxBPerRpc":max(values),
+                      "rawBytes":[s["totalBytes"] for s in rows],"tailBytes":[s["tailBytes"] for s in rows],
+                      "strictZero":data["strictZero"],"meterReceipt":rows[-1]["meterReceipt"]}), flush=True)
+          PY
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: meter-rpc-${{ matrix.profile }}-c${{ matrix.concurrency }}
+          path: ${{ runner.temp }}/meter-rpc

@@ -42,7 +42,10 @@ internal static class RpcAllocationBaselineRunner
                 .ConfigureAwait(false);
             await using var workers = new RpcAllocationBaselineWorkers(fixture.Rpc, options.Concurrency);
             report.PhysicalSession = fixture.PhysicalSession;
-            Measure(options, fixture, workers, report);
+            // Attach after Prepare so every measured call uses the registered identity.
+            using var meter = new RpcAllocationMeterWitness(options.MeterEnabled);
+            report.MeterInstrumentCount = meter.InstrumentCount;
+            Measure(options, fixture, workers, report, meter);
 #endif
         }
         catch (Exception exception)
@@ -67,15 +70,16 @@ internal static class RpcAllocationBaselineRunner
     }
 
     private static void Measure(
-        Options options, RpcAllocationBaselineFixture fixture, RpcAllocationBaselineWorkers workers, Report report)
+        Options options, RpcAllocationBaselineFixture fixture, RpcAllocationBaselineWorkers workers, Report report,
+        RpcAllocationMeterWitness meter)
     {
         // Codegen, thread-pool worker startup, first-touch pools and coordinator signals are cold.
         // Warm each control mode before recording. Do not subtract warm-up or idle values.
-        var warmRpc = MeasureWindow(fixture, workers, WarmupPerWorker, "rpc", options);
-        var warmControl = MeasureWindow(fixture, workers, 128, "harness", options);
+        var warmRpc = MeasureWindow(fixture, workers, WarmupPerWorker, "rpc", options, meter);
+        var warmControl = MeasureWindow(fixture, workers, 128, "harness", options, meter);
         if (!options.TraceOnly)
         {
-            var warmInjection = MeasureWindow(fixture, workers, 128, "injected-tail", options);
+            var warmInjection = MeasureWindow(fixture, workers, 128, "injected-tail", options, meter);
             if (!warmInjection.Valid)
                 throw new InvalidOperationException($"Allocation control did not work in warm-up: {warmInjection}");
         }
@@ -106,7 +110,7 @@ internal static class RpcAllocationBaselineRunner
 
         void Add(string kind, int perWorker)
         {
-            var sample = MeasureWindow(fixture, workers, perWorker, kind, options);
+            var sample = MeasureWindow(fixture, workers, perWorker, kind, options, meter);
             report.Samples.Add(sample);
             if (!sample.Valid)
                 throw new InvalidOperationException($"Invalid {kind} window. See raw samples for counters and errors.");
@@ -115,13 +119,14 @@ internal static class RpcAllocationBaselineRunner
 
     private static Sample MeasureWindow(
         RpcAllocationBaselineFixture fixture, RpcAllocationBaselineWorkers workers,
-        int perWorker, string kind, Options options)
+        int perWorker, string kind, Options options, RpcAllocationMeterWitness meter)
     {
         var rpc = kind == "rpc";
         var inject = kind == "injected-tail";
         var requested = checked(perWorker * options.Concurrency);
         var before = fixture.WaitUntilDrained();
         var counts = fixture.CaptureHandlerCounts();
+        var meterBefore = meter.Capture();
         if (options.TraceOnly)
             TraceMarkers.Log.Boundary(kind, requested, "start");
         var start = GC.GetTotalAllocatedBytes(precise: true);
@@ -142,9 +147,11 @@ internal static class RpcAllocationBaselineRunner
 
         var expectedCalls = rpc ? requested : 0;
         var expectedPending = rpc && options.Profile == "pending-timed" ? requested : 0;
+        var meterReceipt = meter.Capture().Since(meterBefore);
+        var meterValid = meter.IsValidMode() && meterReceipt.Matches(options.MeterEnabled ? expectedCalls : 0);
         return new(kind, requested, result.Completed, result.ClientPendingObserved, actual, before, tail,
-            start, logical, drained, result.Error?.ToString(),
-            before.IsDrained && tail.IsDrained && result.Error is null && result.Completed == requested &&
+            start, logical, drained, result.Error?.ToString(), meterReceipt, meterValid,
+            meterValid && before.IsDrained && tail.IsDrained && result.Error is null && result.Completed == requested &&
             actual.Calls == expectedCalls && actual.Registered == expectedPending &&
             actual.Published == expectedPending && actual.Consumed == expectedPending &&
             start <= logical && logical <= drained &&
@@ -166,7 +173,7 @@ internal static class RpcAllocationBaselineRunner
 
 
     private sealed record Options(string Output, string Profile, int Concurrency,
-        int Repeats, int PerWorker, bool TraceOnly, bool RequireZero)
+        int Repeats, int PerWorker, bool TraceOnly, bool RequireZero, bool MeterEnabled)
     {
         internal static Options Parse(string[] args)
         {
@@ -177,6 +184,7 @@ internal static class RpcAllocationBaselineRunner
             var perWorker = 4096;
             var trace = false;
             var zero = false;
+            var meter = "off";
             for (var i = 0; i < args.Length; i++)
             {
                 string Next() => ++i < args.Length ? args[i] : throw new ArgumentException("Missing option value.");
@@ -189,22 +197,23 @@ internal static class RpcAllocationBaselineRunner
                     case "--per-worker": perWorker = int.Parse(Next(), System.Globalization.CultureInfo.InvariantCulture); break;
                     case "--trace-only": trace = true; break;
                     case "--require-zero": zero = true; break;
+                    case "--meter": meter = Next(); break;
                     default: throw new ArgumentException($"Unknown M01 argument: {args[i]}");
                 }
             }
 
             if (string.IsNullOrWhiteSpace(output) || profile is not ("sync-timed" or "pending-timed" or "sync-untimed") ||
                 concurrency is not (1 or 8) || repeats is < 2 or > 10 ||
-                perWorker is < 128 or > 8192 || (trace && zero))
+                perWorker is < 128 or > 8192 || (trace && zero) || meter is not ("off" or "on"))
                 throw new ArgumentException("Require --output, profile sync-timed/pending-timed/sync-untimed, " +
-                    "concurrency 1 or 8, repeats 2–10, per-worker 128–8192, and only one decision mode.");
-            return new(output, profile, concurrency, repeats, perWorker, trace, zero);
+                    "concurrency 1 or 8, repeats 2–10, per-worker 128–8192, --meter off/on, and only one decision mode.");
+            return new(output, profile, concurrency, repeats, perWorker, trace, zero, meter == "on");
         }
     }
 
     private sealed class Report(Options options)
     {
-        public int SchemaVersion => 1;
+        public int SchemaVersion => 2;
         public string Profile => options.Profile;
         public string Framework => RuntimeInformation.FrameworkDescription;
         public string RuntimePatch => Environment.Version.ToString();
@@ -219,7 +228,12 @@ internal static class RpcAllocationBaselineRunner
         public string Shape => "prepared-generated-unary-int32-int32-to-int32";
         public string RuntimeProfile => "Balanced";
         public string Features => "static registration; no caller cancellation, retry policy, compression, " +
-            "custom admission, interceptors, or listeners for RPC telemetry";
+            "custom admission, interceptors, Activity listeners, or exporters";
+        public string MeterMode => options.MeterEnabled ? "on" : "off";
+        public int MeterInstrumentCount { get; set; }
+        public string MeterObserver => options.MeterEnabled
+            ? "all SharpLink instruments subscribed; allocation-free call measurement witness; no observable polling"
+            : "no enabled SharpLink instruments";
         public string Scope => "process-wide allocation including both peers, reusable workers and runtime";
         public bool CooperativeCancellation => false;
         public int? DeadlineSeconds => options.Profile == "sync-untimed" ? null : 30;
@@ -250,7 +264,7 @@ internal static class RpcAllocationBaselineRunner
     private sealed record Sample(string Kind, int Requested, int Completed, int ClientPendingObserved,
         HandlerCounts HandlerCounts, RpcAllocationBaselineFixture.DrainState Initial,
         RpcAllocationBaselineFixture.DrainState Final, long StartAllocatedBytes, long LogicalAllocatedBytes,
-        long DrainedAllocatedBytes, string? WorkerError, bool Valid)
+        long DrainedAllocatedBytes, string? WorkerError, RpcMeterReceipt MeterReceipt, bool MeterValid, bool Valid)
     {
         public long LogicalBytes => LogicalAllocatedBytes - StartAllocatedBytes;
         public long TailBytes => DrainedAllocatedBytes - LogicalAllocatedBytes;

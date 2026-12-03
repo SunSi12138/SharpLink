@@ -22,3 +22,16 @@ send-pump idle/wake 场景在 setup 中用空 flush marker 启动惰性发送泵
 失败时保留原始报告、准确源码 tree 和 runtime 版本，再比较异常样本的耗时、GC 和调度变化。如仍不能解释，应单独收集 allocation trace 检查实际分配类型和调用栈。trace 会干扰测量；采样事件代表分配区间，不能把事件的整个 allocation amount 都归为该事件显示的单个对象类型。带 trace 的结果用于诊断，不能作为正式预算证书。
 
 定位原因后在准确候选上重新验证。不能通过提高预算、删异常样本、只检查中位数或反复重跑到通过来消除一次尚未解释的失败。
+
+## Meter Enabled 门禁
+
+现有独立 `--allocation-gate-self-test` 增加全量 push instrument 分配门禁。使用真实
+MeterListener，同时启用全部 SharpLink instrument，核对 instrument 清单和每项测量次数。
+预热之后三次原始线程分配增量必须全部为 0；同一负载注入分配的正向对照必须被同一零分配
+谓词拒绝。覆盖成功、预构造失败/取消、传输与 SharedMemory 计数、admission、retry、
+连接和拓扑更新等 push helper。Observable instrument 只核对独立轮询的测量次数，不把轮询
+成本计入 push 证书；既有 capacity/status/identity 测试继续核对具体标签类型与语义。
+
+完整 RPC 使用 [M01 Meter 模式](rpc-allocation-baseline.md)，严格要求真实测量次数与物理
+drain；只有 `--require-zero` 的精确判定通过才能声称该明确 profile 的完整 RPC 零分配。
+当前异步、Streaming、第三方聚合及 exporter 不在全量 push 零分配结论之内。

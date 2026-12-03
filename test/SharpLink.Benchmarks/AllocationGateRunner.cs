@@ -457,6 +457,7 @@ internal static class AllocationGateRunner
 
     private static void RunPolicySelfTests()
     {
+        AllPushMeterAllocationProbe.Run();
         MeterIdentityAllocationProbe.Run();
         ServerMetricsOwnerProbe.RunAsync().GetAwaiter().GetResult();
 
