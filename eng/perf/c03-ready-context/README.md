@@ -57,3 +57,11 @@ cases still run in the evidence workflow. No production/benchmark changes in the
 The failed A/A remains a merge blocker; require an independently justified stable-host
 current-dev comparison. The workflow no longer automatically reruns for count/format-only
 changes; manual dispatch is available for an explicitly approved new qualification.
+
+The subsequent PR Fast attempt [47135507408](https://github.com/SunSi12138/SharpLink/actions/runs/47135507408)
+passed formatting but reached the old admitted-dispatch source parity guard, which extracted
+only the new compatibility wrapper instead of DispatchRpcCore. Update the guard to examine
+the real core, explicitly normalize only the exact read-loop handoff gate/call/argument,
+assert the awaited wrappers pass default/disabled handoff, and retain full remaining skeleton
+comparison. No production change or timing rerun. The stacked experiment remains pinned to
+0a08a24c, the identical production and benchmark ancestor; do not rewrite its in-flight evidence.

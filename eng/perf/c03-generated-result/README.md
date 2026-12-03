@@ -47,3 +47,55 @@ classify compiler-generated frame and new Owner separately. Diagnostic traces do
 qualify exact bytes or timing and can run if A/A is inconclusive after correctness passes.
 
 Draft stacked experiment only. No merge, no strict zero claim, no automatic promotion.
+
+
+## Validated experimental head and review status
+
+Exact measured candidate fb2adc730c2f31570f17d369ccf053c3095c4e9a, parent 0a08a24cb3455cc6969374d59d583c5db899697d.
+[Run 47135868005](https://github.com/SunSi12138/SharpLink/actions/runs/47135868005):
+301 generator, 2393 unit, 3 isolated and 759 integration cases passed (3456 total);
+the pre-existing integration accept-failed unobserved-task warning remains.
+Pending A/A passed; AB and BA each measured 2,097,152 successful RPCs per arm.
+Combined 135.184542 -> 64.117731 B/RPC (saving 71.066811, -52.57%),
+90696.400 -> 92147.051 RPC/s (+1.60%),
+35.347212 -> 34.801931 process CPU us/RPC (-1.54%).
+AB saved 71.645191 B/RPC, QPS +0.39%, CPU -0.60%;
+BA saved 70.488430, QPS +2.82%, CPU -2.46%.
+Sync A/A and both paired guards passed: 0.008883 -> 0.010159 B/RPC,
+QPS -1.18%, CPU +0.47% aggregate. Small observed sync decrease is not proof of exact parity.
+[Raw paired](https://github.com/SunSi12138/SharpLink/actions/runs/47135868005/artifacts/15739699290).
+[Raw traces](https://github.com/SunSi12138/SharpLink/actions/runs/47135868005/artifacts/15738698687).
+
+Official PR API Inventory, packaged Trim/NativeAOT and Package Smoke passed. The first
+[PR Fast run 47135884631](https://github.com/SunSi12138/SharpLink/actions/runs/47135884631)
+failed the inherited pre-fix dispatch source parity guard and the SharedMemory c1 allocation
+stability gate: median 428.856 B/op <=1450 budget, spread 50.906 >50.0 B/op.
+Keep that raw failure ([artifact](https://github.com/SunSi12138/SharpLink/actions/runs/47135884631/artifacts/15739724179)).
+This follow-up merges the parent's test-only parity fix 39089891f31986454a8338459fbb165420140890, updates review evidence
+and does not change shipping sources or measured benchmark inputs. No immediate repetition of
+the custom paired experiment for review-only changes. Official checks on the updated head
+are separate; do not waive the SharedMemory stability failure or raise its budget.
+Parent direct-dev A/A remains inconclusive. Review, independent stability qualification,
+full owner retention/collectibility and latency evidence remain required before merge.
+
+## Residual attribution from the original raw trace
+
+Both arms 655,360 measured RPCs, 30 markers, zero event loss, every tick has a stack,
+zero measured harness-only ticks. Exact observed types (A -> B counts):
+- generated async StateMachineBox (sampled object size 136 B): 634 -> 0;
+- ServerRequestPermit (64 B): 197 -> 204, all at
+  ServerCallAdmission.TryReserveDispatchCall -> DispatchRpcCore. The existing single
+  reusable plain permit slot has a heap fallback on contention; object count/miss rate
+  is not measured by allocation ticks;
+- QueueUserWorkItemCallbackDefaultContext<System.Object> (32 B): 5 -> 198.
+  In A the five are from ObserveReadyInvocation / ManualResetValueTaskSourceCore.OnCompleted.
+  In B, 197 are ThreadPool.UnsafeQueueUserWorkItem -> ManualResetValueTaskSourceCore<int>.SignalCompletion
+  -> RpcAllocationBaselineService.HandlerSlot.Execute; one is the ready-response registration race.
+  The producer uses RunContinuationsAsynchronously=true, and the new public awaiter delegate
+  registration differs from the CLR box-aware scheduling path. This is real measured allocation,
+  not subtractable harness overhead. Preserve the original fixture and measure scheduling
+  alternatives separately; do not label it a universal 32 B/RPC cost.
+- remaining B sample: one System.Object[] (144 B).
+The sampled object sizes describe individual observed objects, not per-RPC bytes.
+Exact allocation remains nonzero. The next independent experiment targets permit reuse
+without changing the source or the async handler workload.

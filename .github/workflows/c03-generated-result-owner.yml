@@ -3,6 +3,11 @@ on:
   push:
     branches:
       - 'experiment/c03-generated-result-owner'
+    paths:
+      - 'src/**'
+      - 'eng/perf/c03-generated-result/run_trace.py'
+      - 'eng/perf/c03-ready-context/run.py'
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
