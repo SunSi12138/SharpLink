@@ -4,8 +4,8 @@
 
 Generator 根据签名生成五类调用：Unary、OneWay、ClientStreaming、ServerStreaming、DuplexStreaming。一个方法可以有多个客户端流参数；每个流在请求内有独立 stream id，共享连接级接收窗口。
 
-- 普通响应：`ValueTask<T>`。
-- 无返回业务值：`ValueTask`。
+- 普通响应：推荐 `ValueTask<T>`，也支持 `Task<T>`。
+- 无返回业务值：推荐 `ValueTask`，也支持 `Task`。见[等待与共享一次调用的结果](calls-and-streaming.md#等待与共享一次调用的结果)。
 - OneWay：标注 `[Oneway]`；本地成功只表示请求已被框架接受，不表示服务端业务完成。
 - 客户端流：一个或多个 `IAsyncEnumerable<T>` 参数。
 - 服务端流：返回 `IAsyncEnumerable<T>`。

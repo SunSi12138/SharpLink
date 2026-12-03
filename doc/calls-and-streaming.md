@@ -1,5 +1,9 @@
 # 调用、流式与取消
 
+## 等待与共享一次调用的结果
+
+普通生成式 RPC 只需等待一次时，优先使用 `ValueTask` 或 `ValueTask<T>`；每次调用返回的 `ValueTask` 只消费一次。只想保留业务值时，保存 `await` 得到的结果即可。若同一次调用要交给多处等待，可以让契约返回 `Task` / `Task<T>`，也可在尚未消费时对该 `ValueTask` 调用一次 `.AsTask()`，再共享转换所得的 `Task`。转换不会再次发起 RPC，但可能产生额外分配。
+
 ## 超时、RpcDeadline 与 TimeBudget
 
 Client 不再隐式选择请求超时 fallback。每个 `SharpClientBuilder` 必须在 Build 前显式三选一：`UseRequestTimeout()` 使用推荐的 30 秒 Unary fallback，`UseRequestTimeout(timeout)` 使用自定义 fallback，`DisableRequestTimeout()` 明确关闭 Client-wide fallback；保持未指定状态会使 Build 失败。这个 Client-wide fallback 只自动应用于普通 Unary 调用；OneWay、ClientStreaming、ServerStreaming 和 Duplex 不自动继承它。流式/OneWay 调用若要携带本地 `TimeBudget`，应使用方法 `[Timeout]`，或继承已有父调用 lifetime。方法 `[Timeout]` 是方法级策略，会覆盖 Client fallback；例如 Client custom fallback 为 30 秒、方法 `[Timeout(120)]` 时，该方法的本地策略为 120 秒，而不是两者取最小值。无参数 `[Timeout]` 继续表示使用 Client fallback，因此 Client 选择 `DisableRequestTimeout()` 时不能凭空产生一个 fallback。
@@ -30,7 +34,7 @@ return await childChannel.InvokeChildUnaryAsync(childMethod, request, requestCod
 
 ## Metadata
 
-Metadata 随 RPC 传输，不是业务合同参数。在 #999 验证分支，用 `RpcProxyOptions.Metadata` 为某次调用或一组调用选择 metadata。连接就绪后，先准备代理，再通过 `Service` 发起调用：
+Metadata 随 RPC 传输，不是业务合同参数。用 `RpcProxyOptions.Metadata` 为使用该代理发起的调用设置 metadata。连接就绪后，先准备代理，再通过 `Service` 发起调用：
 
 ```csharp
 var tenantProxy = client.CreateProxy<IMyService>(new RpcProxyOptions
@@ -49,6 +53,8 @@ Client interceptor 仍可通过 `SharpLinkClientInvocationContext.Metadata` 为�
 ## Streaming
 
 流式 item 逐项编码，受 stream 和 connection 两级字节窗口约束。消费者只有实际取走 item 后才归还 credit；慢消费者因此限制发送方，而不是无限缓冲。每个接收 dispatcher 最多缓存 4096 个元素，此外仍受字节窗口和 frame 上限约束。
+
+普通生成式输出流已交付的 `byte[]` 等业务值由调用方持有，不是接收缓冲区的借用视图。已取到的 `byte[]` 可以在读取下一项或关闭枚举器后继续使用；如果应用把它留在自己的集合里，这部分内存不由流的 credit 限制。
 
 提前停止消费时必须释放异步枚举器。Client 会发送 `ConsumerAbandoned` Cancel，关闭本地 stream、归还已消费 credit，并抑制迟到响应。不要把返回的 `IAsyncEnumerable<T>` 交给多个并发消费者；框架只支持单消费者。
 
