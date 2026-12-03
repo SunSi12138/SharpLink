@@ -1,0 +1,120 @@
+name: C03 Ready Context Isolated Qualification
+on:
+  push:
+    branches:
+      - 'evidence/c03-ready-context-isolated'
+permissions:
+  contents: read
+jobs:
+  semantics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '8'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Unit tests
+        run: dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release
+  isolated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Verify production and measured sources unchanged
+        run: git diff --exit-code 5e37278ff8bb4299debc99ef1d700cfd4fa04c01 -- src test/SharpLink.Benchmarks Directory.Build.props Directory.Packages.props global.json
+      - name: Build exact unit-test assembly
+        run: dotnet build test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release
+      - name: Build isolated console host outside test discovery
+        shell: bash
+        run: |
+          cp -a eng/perf/c03-ready-context/isolated-probe "$RUNNER_TEMP/c03-probe"
+          cp global.json "$RUNNER_TEMP/c03-probe/global.json"
+          dotnet build "$RUNNER_TEMP/c03-probe/IsolatedProbe.csproj" -c Release
+      - name: Execute three independent Activity-Off cases
+        shell: bash
+        run: |
+          evidence="$RUNNER_TEMP/c03-isolated-evidence"
+          mkdir -p "$evidence"
+          unit="$(realpath test/SharpLink.UnitTests/bin/Release/net10.0)"
+          cp "$RUNNER_TEMP/c03-probe/bin/Release/net10.0/IsolatedProbe.dll" "$unit/"
+          sha256sum "$unit/SharpLink.UnitTests.dll" "$unit/SharpLink.Server.dll" "$unit/IsolatedProbe.dll" > "$evidence/sha256.txt"
+          result=0
+          for schedule in registration-race inline async; do
+            if dotnet exec --runtimeconfig "$unit/SharpLink.UnitTests.runtimeconfig.json" --depsfile "$unit/SharpLink.UnitTests.deps.json" "$unit/IsolatedProbe.dll" "$unit/SharpLink.UnitTests.dll" "$schedule" > "$evidence/$schedule.log" 2>&1; then
+              if ! grep -Fxq "PASS isolated $schedule" "$evidence/$schedule.log"; then
+                result=1
+              fi
+            else
+              result=1
+            fi
+            cat "$evidence/$schedule.log"
+          done
+          exit "$result"
+      - name: Upload isolated test receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-isolated-tests-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-isolated-evidence/
+          if-no-files-found: warn
+          retention-days: 14
+  paired:
+    needs: [semantics, isolated]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Validate harness syntax
+        run: python3 -c "import ast,pathlib; ast.parse(pathlib.Path('eng/perf/c03-ready-context/run.py').read_text())"
+      - name: Long-window paired M01 experiment against fused owner
+        run: python3 eng/perf/c03-ready-context/run.py --output "$RUNNER_TEMP/c03-ready-context-paired"
+      - name: Upload raw evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-ready-context-paired-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-ready-context-paired/
+          if-no-files-found: warn
+          retention-days: 14
+  allocation-trace:
+    needs: [semantics, isolated]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Validate harness syntax
+        run: python3 -c "import ast,pathlib; ast.parse(pathlib.Path('eng/perf/c03-ready-context/run_allocation_trace.py').read_text())"
+      - name: Collect marked allocation traces
+        run: python3 eng/perf/c03-ready-context/run_allocation_trace.py --output "$RUNNER_TEMP/c03-ready-context-trace"
+      - name: Upload raw trace evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-ready-context-trace-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-ready-context-trace/
+          if-no-files-found: warn
+          retention-days: 14
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '8'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Integration tests
+        run: dotnet run --project test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj -c Release
