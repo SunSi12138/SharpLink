@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Diagnostics.Tracing;
 using System.Linq;
 using System.Runtime;
@@ -124,6 +125,11 @@ internal static class RpcAllocationBaselineRunner
         var counts = fixture.CaptureHandlerCounts();
         if (options.TraceOnly)
             TraceMarkers.Log.Boundary(kind, requested, "start");
+        // Timing/cpu reads are outside the precise allocation interval. The experiment
+        // copies this identical runner into both source trees before building.
+        using var process = Process.GetCurrentProcess();
+        var cpuStart = process.TotalProcessorTime.Ticks;
+        var wallStart = Stopwatch.GetTimestamp();
         var start = GC.GetTotalAllocatedBytes(precise: true);
         var result = workers.RunWindow(perWorker, rpc);
         var logical = GC.GetTotalAllocatedBytes(precise: true);
@@ -136,6 +142,9 @@ internal static class RpcAllocationBaselineRunner
         }
         var tail = fixture.WaitUntilDrained();
         var drained = GC.GetTotalAllocatedBytes(precise: true);
+        var elapsed = Stopwatch.GetElapsedTime(wallStart);
+        process.Refresh();
+        var cpuTicks = process.TotalProcessorTime.Ticks - cpuStart;
         if (options.TraceOnly)
             TraceMarkers.Log.Boundary(kind, requested, "drained");
         var actual = fixture.CaptureHandlerCounts().Since(counts);
@@ -143,7 +152,7 @@ internal static class RpcAllocationBaselineRunner
         var expectedCalls = rpc ? requested : 0;
         var expectedPending = rpc && options.Profile == "pending-timed" ? requested : 0;
         return new(kind, requested, result.Completed, result.ClientPendingObserved, actual, before, tail,
-            start, logical, drained, result.Error?.ToString(),
+            start, logical, drained, elapsed.TotalSeconds, cpuTicks, result.Error?.ToString(),
             before.IsDrained && tail.IsDrained && result.Error is null && result.Completed == requested &&
             actual.Calls == expectedCalls && actual.Registered == expectedPending &&
             actual.Published == expectedPending && actual.Consumed == expectedPending &&
@@ -250,7 +259,7 @@ internal static class RpcAllocationBaselineRunner
     private sealed record Sample(string Kind, int Requested, int Completed, int ClientPendingObserved,
         HandlerCounts HandlerCounts, RpcAllocationBaselineFixture.DrainState Initial,
         RpcAllocationBaselineFixture.DrainState Final, long StartAllocatedBytes, long LogicalAllocatedBytes,
-        long DrainedAllocatedBytes, string? WorkerError, bool Valid)
+        long DrainedAllocatedBytes, double ElapsedSeconds, long ProcessCpuTicks, string? WorkerError, bool Valid)
     {
         public long LogicalBytes => LogicalAllocatedBytes - StartAllocatedBytes;
         public long TailBytes => DrainedAllocatedBytes - LogicalAllocatedBytes;
