@@ -74,8 +74,11 @@ using var provider = OpenTelemetry.Sdk.CreateMeterProviderBuilder()
 
 实际部署还需配置 reader/exporter。这个 View 丢弃 contract/method 维度，不能替代
 需要方法级排障的默认完整标签；对 duration 应保留 rpc.sharplink.status。
-低基数 View 是否减少生产者热路径分配或 CPU，必须实测。不要为了获得 0 GC
-数字而默认丢弃维度或在库内部重写/延迟指标。
+低基数 View 主要减少 series 的数量和首次初始化成本，不保证降低生产者热路径 CPU。
+初次 32 方法对照中，完整标签与 Rollup 均为稳态 0 B/pair，但 Rollup 的记录耗时中位数
+约为完整标签的 1.97 倍（首次 series 分配 97,792 B 降至 5,408 B）。因此保留完整标签
+作为默认建议；只有确实需要控制基数、且独立实测接受 CPU/维度取舍时才启用 Rollup。
+不要为了获得 0 GC 数字而默认丢弃维度或在库内部重写/延迟指标。
 
 `test/SharpLink.Benchmarks` 提供 opt-in SDK 1.21.0 实验入口（普通构建和生产包
 不引用 OpenTelemetry）：
@@ -92,7 +95,10 @@ done
 逻辑调用观测），区分首次 series 录入、稳态记录、独立 SDK collect/export。
 full 保留默认完整标签；rollup 只保留 side/status，在四个成功调用 instrument 上
 验证聚合值和 series 数。真实 periodic reader 使用一个可阻塞的校验 exporter，
-验证 producer 可在 exporter 尚未释放时完成，并在 flush 后验证累计测量计数。
+验证 producer 可在 exporter 尚未释放时完成，并等待新序号的周期导出批次验证精确累计计数。
+SDK 1.21.0 的并发 Collect/ForceFlush 可能合并到正在结束的旧采集，不能把 Flush 返回
+成功本身作为新快照的证明。测试对阻塞前/后批次分别校验计数及序号，限制等待时间，
+不允许使用旧快照或放宽计数。
 该 exporter 是测试替身，不代表 OTLP 序列化、网络、Collector 或后端的成本。
 只有该明确窗口内原始线程字节为 0 才能声称该 producer 负载零分配；另存全进程
 分配与独立 collection 成本，不做相减归因。参考

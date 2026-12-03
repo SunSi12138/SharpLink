@@ -38,7 +38,9 @@ jobs:
               i=$((i+1))
               DOTNET_TieredCompilation=0 OTEL_SDK_DISABLED=false dotnet "$dll" --otel-meter-evidence "$mode" "$cardinality" | tee "$RUNNER_TEMP/otel-meter/$cardinality-$mode-$i.jsonl"
             done
-            DOTNET_TieredCompilation=0 OTEL_SDK_DISABLED=false dotnet "$dll" --otel-meter-evidence periodic "$cardinality" | tee "$RUNNER_TEMP/otel-meter/$cardinality-periodic.jsonl"
+            for trial in 1 2 3; do
+              DOTNET_TieredCompilation=0 OTEL_SDK_DISABLED=false dotnet "$dll" --otel-meter-evidence periodic "$cardinality" | tee "$RUNNER_TEMP/otel-meter/$cardinality-periodic-$trial.jsonl"
+            done
           done
           python3 eng/otel-meter-evidence/summarize.py "$RUNNER_TEMP/otel-meter"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

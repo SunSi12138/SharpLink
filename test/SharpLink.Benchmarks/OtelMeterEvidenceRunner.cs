@@ -181,8 +181,9 @@ internal static class OtelMeterEvidenceRunner
         using var provider = CreateProvider(reader, rollup: false);
         RequireMode(true);
         Record(cases, PairsPerSample);
-        Require(provider.ForceFlush(10_000), "warm-up export");
-        Verify(exporter.Snapshot, PairsPerSample, cases.Length, rollup: false);
+        // A periodic collection may overlap warm-up. Wait for a complete warm-up
+        // receipt rather than accepting a ForceFlush that joined an older collection.
+        var warmup = WaitForPeriodicWarmup(exporter, blocker, cases.Length);
 
         using var finished = new ManualResetEventSlim();
         RecordSample sample = default;
@@ -198,16 +199,21 @@ internal static class OtelMeterEvidenceRunner
         bool completedWhileBlocked;
         long blockedProcessBytes;
         var producerStarted = false;
+        ExportObservation blocked = default;
         blocker.Arm();
         try
         {
             Require(blocker.Entered.Wait(TimeSpan.FromSeconds(10)), "periodic exporter did not enter");
+            blocked = blocker.Blocked;
+            Require(blocked.Sequence > warmup.Sequence, "blocked export must be a new collection");
+            Verify(blocked.Receipt, PairsPerSample, cases.Length, rollup: false);
             var before = GC.GetTotalAllocatedBytes(precise: true);
             producer.Start();
             producerStarted = true;
             completedWhileBlocked = finished.Wait(TimeSpan.FromSeconds(5));
             blockedProcessBytes = GC.GetTotalAllocatedBytes(precise: true) - before;
-            Require(!blocker.Released.IsSet, "export was released before producer receipt");
+            Require(!blocker.Released.IsSet && !blocker.HoldTimedOut,
+                "export was released or timed out before producer receipt");
         }
         finally
         {
@@ -219,8 +225,13 @@ internal static class OtelMeterEvidenceRunner
         Require(producerError is null, $"producer error: {producerError}");
         Require(completedWhileBlocked, "slow exporter blocked producer");
         Require(blocker.ExportThread != sample.ThreadId, "exporter must run on another thread");
-        Require(provider.ForceFlush(10_000), "final periodic collection");
-        Verify(exporter.Snapshot, 2L * PairsPerSample, cases.Length, rollup: false);
+        Require(!blocker.HoldTimedOut, "blocked export timed out");
+        // OTel 1.21 MetricReader.Collect can fold concurrent requests into an in-flight
+        // collection. Releasing the exporter does not mean that collection has retired.
+        // Do not use ForceFlush as a freshness barrier. The first subsequent completed
+        // periodic batch must include every measurement from both producer phases.
+        var final = WaitForCompletedExport(exporter, blocker, blocked.Sequence, Stopwatch.GetTimestamp());
+        Verify(final.Receipt, 2L * PairsPerSample, cases.Length, rollup: false);
         Console.WriteLine(JsonSerializer.Serialize(new
         {
             kind = "isolation",
@@ -233,8 +244,51 @@ internal static class OtelMeterEvidenceRunner
             blockedProcessBytes,
             pairs = PairsPerSample,
             producerNs = sample.Nanoseconds,
-            receipt = exporter.Snapshot
+            warmupSequence = warmup.Sequence,
+            blockedSequence = blocked.Sequence,
+            finalSequence = final.Sequence,
+            blockedReceipt = blocked.Receipt,
+            receipt = final.Receipt
         }));
+    }
+
+    private static ExportObservation WaitForPeriodicWarmup(CheckingExporter exporter, ExportBlocker blocker, int cardinality)
+    {
+        var started = Stopwatch.GetTimestamp();
+        var sequence = 0L;
+        while (true)
+        {
+            var observed = WaitForCompletedExport(exporter, blocker, sequence, started);
+            var receipt = observed.Receipt;
+            // Only warm-up can legitimately be observed mid-recording. Never accept an
+            // overshoot or invalid tag, and use one shared deadline for all partial batches.
+            Require(receipt.Started <= 2L * PairsPerSample && receipt.Completed <= 2L * PairsPerSample &&
+                receipt.DurationCount <= 2L * PairsPerSample && receipt.InvalidPoints == 0,
+                $"invalid warm-up periodic receipt: {receipt}");
+            if (receipt.Started == 2L * PairsPerSample && receipt.Completed == 2L * PairsPerSample &&
+                receipt.DurationCount == 2L * PairsPerSample)
+            {
+                Verify(receipt, PairsPerSample, cardinality, rollup: false);
+                return observed;
+            }
+            sequence = observed.Sequence;
+        }
+    }
+
+    private static ExportObservation WaitForCompletedExport(CheckingExporter exporter, ExportBlocker blocker,
+        long previousSequence, long started)
+    {
+        var timeout = TimeSpan.FromSeconds(10);
+        while (true)
+        {
+            var observation = exporter.Observation;
+            if (observation.Sequence > previousSequence)
+                return observation;
+
+            var remaining = timeout - Stopwatch.GetElapsedTime(started);
+            if (remaining <= TimeSpan.Zero || !blocker.CompletedExport.WaitOne(remaining))
+                throw new TimeoutException($"No completed periodic export after sequence {previousSequence}; last={observation}");
+        }
     }
 
     private static void RequireMode(bool enabled)
@@ -308,14 +362,18 @@ internal static class OtelMeterEvidenceRunner
     private readonly record struct ExportReceipt(long Started, long Completed, long Active, long DurationCount,
         int StartedPoints, int CompletedPoints, int ActivePoints, int DurationPoints, int InvalidPoints);
 
+    private readonly record struct ExportObservation(long Sequence, ExportReceipt Receipt);
+
     // Inspect SDK-owned Metric/MetricPoint values during Export only. Do not retain them,
     // since the reader may reuse their storage on the next collection.
     private sealed class CheckingExporter(int cardinality, bool rollup, ExportBlocker? blocker = null) : BaseExporter<Metric>
     {
         private readonly Lock _gate = new();
-        private ExportReceipt _snapshot;
+        private long _sequence;
+        private ExportObservation _snapshot;
         internal bool Rollup => rollup;
-        internal ExportReceipt Snapshot
+        internal ExportReceipt Snapshot => Observation.Receipt;
+        internal ExportObservation Observation
         {
             get { lock (_gate) return _snapshot; }
         }
@@ -354,9 +412,15 @@ internal static class OtelMeterEvidenceRunner
                     }
                 }
             }
+            var receipt = new ExportReceipt(started, completed, active, duration,
+                startedPoints, completedPoints, activePoints, durationPoints, invalid);
+            var observation = new ExportObservation(Interlocked.Increment(ref _sequence), receipt);
+            blocker?.HoldOnce(observation);
+            // Publish only after a blocked callback has actually been released. Its
+            // receipt describes the old snapshot and cannot satisfy a newer sequence.
             lock (_gate)
-                _snapshot = new(started, completed, active, duration, startedPoints, completedPoints, activePoints, durationPoints, invalid);
-            blocker?.HoldOnce();
+                _snapshot = observation;
+            blocker?.CompletedExport.Set();
             return ExportResult.Success;
         }
 
@@ -390,25 +454,35 @@ internal static class OtelMeterEvidenceRunner
     private sealed class ExportBlocker : IDisposable
     {
         private int _armed;
+        private int _holdTimedOut;
         internal readonly ManualResetEventSlim Entered = new();
         internal readonly ManualResetEventSlim Released = new();
+        internal readonly AutoResetEvent CompletedExport = new(false);
         internal int ExportThread { get; private set; }
+        internal ExportObservation Blocked { get; private set; }
+        internal bool HoldTimedOut => Volatile.Read(ref _holdTimedOut) != 0;
 
         internal void Arm() => Volatile.Write(ref _armed, 1);
 
-        internal void HoldOnce()
+        internal void HoldOnce(ExportObservation observation)
         {
             if (Interlocked.Exchange(ref _armed, 0) != 1)
                 return;
             ExportThread = Environment.CurrentManagedThreadId;
+            Blocked = observation;
             Entered.Set();
-            Released.Wait(TimeSpan.FromSeconds(15));
+            if (!Released.Wait(TimeSpan.FromSeconds(15)))
+            {
+                Volatile.Write(ref _holdTimedOut, 1);
+                throw new TimeoutException("The periodic exporter was not explicitly released.");
+            }
         }
 
         public void Dispose()
         {
             Entered.Dispose();
             Released.Dispose();
+            CompletedExport.Dispose();
         }
     }
 }
