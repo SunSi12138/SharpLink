@@ -81,8 +81,8 @@ internal static class Program
             _ => throw new ArgumentException(mode)
         };
         int expected = mode switch { "off" or "raw-box" => 0, "counter" => 8, "histogram" => 2, "all" => 10, _ => 1 };
-        const int warmup = 50_000;
-        const int count = 200_000;
+        const int warmup = 300_000;
+        const int count = 2_000_000;
         for (int i = 0; i < warmup; i++) operation();
         for (int sample = 0; sample < 5; sample++)
         {

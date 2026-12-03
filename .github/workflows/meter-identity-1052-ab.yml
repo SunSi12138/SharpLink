@@ -22,7 +22,7 @@ jobs:
           lscpu >> "$RUNNER_TEMP/meter-micro/environment.txt"
           cat "$RUNNER_TEMP/meter-micro/environment.txt"
           git worktree add --detach "$RUNNER_TEMP/meter-A" 4bf4ff94b7e4d6da311b750e494cb9db2cf7b184
-          git worktree add --detach "$RUNNER_TEMP/meter-B" 6f67a31c564b3ea1589758369d7055981ffc3810
+          git worktree add --detach "$RUNNER_TEMP/meter-B" 4b0be9f09b408aed1d89d5de23ae3227636a4aba
           for v in A B; do
             w="$RUNNER_TEMP/meter-$v"
             mkdir -p "$w/test/MeterIdentityProbe"
@@ -36,18 +36,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for mode in off counter histogram all raw-counter-taglist raw-delta-fixed raw-histogram-taglist raw-box; do
+          for mode in off all; do
             i=0
-            for v in A B B A; do
+            for v in A B B A B A A B; do
               i=$((i+1))
-              dotnet "$RUNNER_TEMP/meter-$v/test/MeterIdentityProbe/bin/Release/net10.0/SharpLink.Benchmarks.dll" "$mode" "$v" | tee "$RUNNER_TEMP/meter-micro/$mode-$v-$i.jsonl"
+              DOTNET_TieredCompilation=0 dotnet "$RUNNER_TEMP/meter-$v/test/MeterIdentityProbe/bin/Release/net10.0/SharpLink.Benchmarks.dll" "$mode" "$v" | tee "$RUNNER_TEMP/meter-micro/$mode-$v-$i.jsonl"
             done
           done
           python3 eng/meter-identity-ab/summarize.py micro "$RUNNER_TEMP/meter-micro"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: meter-1052-micro
+          name: meter-1052-micro-long-fixed-tier
           path: ${{ runner.temp }}/meter-micro
   rpc:
     runs-on: ubuntu-latest
@@ -66,7 +66,7 @@ jobs:
           lscpu >> "$RUNNER_TEMP/meter-rpc/environment.txt"
           cat "$RUNNER_TEMP/meter-rpc/environment.txt"
           git worktree add --detach "$RUNNER_TEMP/meter-A" 4bf4ff94b7e4d6da311b750e494cb9db2cf7b184
-          git worktree add --detach "$RUNNER_TEMP/meter-B" 6f67a31c564b3ea1589758369d7055981ffc3810
+          git worktree add --detach "$RUNNER_TEMP/meter-B" 4b0be9f09b408aed1d89d5de23ae3227636a4aba
           for v in A B; do
             w="$RUNNER_TEMP/meter-$v"
             python3 eng/meter-identity-ab/overlay.py "$w"
@@ -81,10 +81,10 @@ jobs:
             profile="${pair%:*}"; c="${pair#*:}"
             for mode in off all; do
               i=0
-              for v in A B B A; do
+              for v in A B B A B A A B; do
                 i=$((i+1))
                 out="$RUNNER_TEMP/meter-rpc/${v}__${mode}__${profile}__${c}__${i}.json"
-                METER_AB_MODE="$mode" dotnet "$RUNNER_TEMP/meter-$v/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" --rpc-allocation-baseline --profile "$profile" --concurrency "$c" --repeats 2 --per-worker 2048 --output "$out"
+                METER_AB_MODE="$mode" dotnet "$RUNNER_TEMP/meter-$v/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" --rpc-allocation-baseline --profile "$profile" --concurrency "$c" --repeats 3 --per-worker 4096 --output "$out"
                 python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(json.dumps([s for s in r["samples"] if s["kind"]=="rpc"]))' "$out"
               done
             done
@@ -93,5 +93,5 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: meter-1052-rpc
+          name: meter-1052-rpc-long
           path: ${{ runner.temp }}/meter-rpc

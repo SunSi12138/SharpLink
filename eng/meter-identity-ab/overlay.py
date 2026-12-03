@@ -9,6 +9,7 @@ def sub(old,new):
         raise RuntimeError(f"Expected one anchor: {old!r}, got {s.count(old)}")
     s=s.replace(old,new)
 sub("using System.Diagnostics.Tracing;", "using System.Diagnostics.Tracing;\nusing System.Diagnostics;\nusing System.Diagnostics.Metrics;\nusing SharpLink.Abstractions;")
+sub("private const int WarmupPerWorker = 4096;", "private const int WarmupPerWorker = 16384;")
 sub("            var profile = options.Profile;", """            var meterMode = Environment.GetEnvironmentVariable("METER_AB_MODE") ?? "off";
             if (meterMode is not ("off" or "all"))
                 throw new InvalidOperationException("Unknown Meter mode");
