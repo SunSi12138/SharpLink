@@ -94,6 +94,112 @@ public class TelemetryIntegrationTests
     }
 
     [Test]
+    public async Task MetricsOnlyCallsShouldReleaseLogicalOwnerAndRestoreCallerContext()
+    {
+        await using var harness = await TelemetryHarness.CreateAsync();
+        var service = await harness.Client.PrepareTestServiceAsync<IInterceptorTestService>();
+        var drain = (ISharpLinkClientDrainInspector)harness.Client;
+        var ambient = new AsyncLocal<string?> { Value = "caller" };
+        var started = 0;
+        var completed = 0;
+        var failed = 0;
+        var active = 0L;
+        var duration = 0;
+        var terminalWithoutOwner = 0;
+
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = static (instrument, owner) =>
+        {
+            if (ReferenceEquals(instrument.Meter, SharpLinkTelemetry.Meter) &&
+                instrument.Name is "sharplink.calls.started" or "sharplink.calls.completed" or
+                    "sharplink.calls.failed" or "sharplink.calls.active" or "sharplink.calls.duration")
+                owner.EnableMeasurementEvents(instrument);
+        };
+        static bool IsClient(ReadOnlySpan<KeyValuePair<string, object?>> tags)
+        {
+            foreach (var tag in tags)
+                if (tag.Key == "rpc.side" && tag.Value is "client")
+                    return true;
+            return false;
+        }
+        listener.SetMeasurementEventCallback<long>((instrument, value, tags, _) =>
+        {
+            if (!IsClient(tags))
+                return;
+            switch (instrument.Name)
+            {
+                case "sharplink.calls.started":
+                    Interlocked.Increment(ref started);
+                    // Meter callbacks are synchronous and application-owned. The launch
+                    // must restore the caller's context even when no span is sampled.
+                    ambient.Value = "listener";
+                    break;
+                case "sharplink.calls.completed":
+                    if (drain.ActiveCallCount != 1)
+                        Interlocked.Increment(ref terminalWithoutOwner);
+                    Interlocked.Increment(ref completed);
+                    break;
+                case "sharplink.calls.failed":
+                    if (drain.ActiveCallCount != 1)
+                        Interlocked.Increment(ref terminalWithoutOwner);
+                    Interlocked.Increment(ref failed);
+                    break;
+                case "sharplink.calls.active":
+                    Interlocked.Add(ref active, value);
+                    break;
+            }
+        });
+        listener.SetMeasurementEventCallback<double>((instrument, _, tags, _) =>
+        {
+            if (instrument.Name == "sharplink.calls.duration" && IsClient(tags))
+                Interlocked.Increment(ref duration);
+        });
+        listener.Start();
+
+        InterceptorTestService.ResetDelayedCall();
+        var delayed = service.DelayedAsync();
+        try
+        {
+            Ensure(ambient.Value == "caller", "metrics launch restores caller ExecutionContext");
+            await InterceptorTestService.DelayedCallStarted.WaitAsync(TimeSpan.FromSeconds(3));
+            Ensure(!delayed.IsCompleted && drain.ActiveCallCount == 1 && Volatile.Read(ref active) == 1,
+                "a suspended call retains one logical owner and active metric");
+        }
+        finally
+        {
+            InterceptorTestService.ReleaseDelayedCall();
+        }
+        Ensure(await delayed == 42, "suspended unary returns the original result");
+        Ensure(drain.ActiveCallCount == 0 && Volatile.Read(ref active) == 0,
+            "suspended success releases logical owner before returning");
+        Ensure(ambient.Value == "caller", "metrics completion restores caller ExecutionContext");
+
+        await CaptureSharpLinkException(service.FailAsync().AsTask());
+        Ensure(drain.ActiveCallCount == 0 && Volatile.Read(ref active) == 0,
+            "failure releases logical owner before returning");
+        await service.NotifyAsync(1);
+        Ensure(drain.ActiveCallCount == 0 && Volatile.Read(ref active) == 0,
+            "OneWay releases logical owner before returning");
+        Ensure(await service.SumStreamAsync(Values(), CancellationToken.None) == 3,
+            "client streaming preserves original result");
+        Ensure(drain.ActiveCallCount == 0 && Volatile.Read(ref active) == 0,
+            "client streaming releases logical owner before returning");
+
+        Ensure(Volatile.Read(ref started) == 4 && Volatile.Read(ref completed) == 3 &&
+            Volatile.Read(ref failed) == 1 && Volatile.Read(ref duration) == 4 &&
+            Volatile.Read(ref terminalWithoutOwner) == 0,
+            "each call records exactly one terminal outcome and duration before releasing its logical owner");
+        Ensure(ambient.Value == "caller", "all metrics-only launches preserve caller context");
+
+        static async IAsyncEnumerable<int> Values()
+        {
+            yield return 1;
+            await Task.Yield();
+            yield return 2;
+        }
+    }
+
+    [Test]
     public async Task RpcShouldPublishActivitiesAndRequiredMetrics()
     {
         var activities = new ConcurrentQueue<ActivitySnapshot>();

@@ -46,6 +46,8 @@ Meter 名为 `SharpLink`。核心指标覆盖 calls、duration、pending request
 
 指标只有存在 listener 时才执行记录热路径。部署时通过 OpenTelemetry .NET MeterProvider 订阅 `SharpLink`，通过 TracerProvider 订阅两个 ActivitySource。
 
+逻辑调用开始时独立判断是否需要创建 Activity。对于没有实际 Activity 的 Client Unary、OneWay 和 ClientStreaming（包括采样器拒绝 Activity 的调用），指标终态与已有逻辑调用计数由同一个完成观察层处理，不再叠加 trace observer 和 logical observer。MeterListener 回调仍然同步执行，启动阶段的 ExecutionContext 隔离仍然保留；开启 trace 的调用保留原有观察层和 Activity 语义。流式输出枚举与服务端悬挂调用的终态所有权在本次改动中保持不变。
+
 ## 日志
 
 `LogEvents` 为 connection、RPC、stream、transport、server、client 分配稳定数字区间。结构化模板字段保持固定；不要把 token、anonymous-pipe handle 或未经清理的 metadata 写入日志。
