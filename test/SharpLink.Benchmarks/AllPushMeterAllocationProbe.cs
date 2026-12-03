@@ -36,11 +36,11 @@ internal static class AllPushMeterAllocationProbe
             ["sharplink.client.connections.active"] = new(0, observable: true),
             ["sharplink.client.connections.retiring"] = new(0, observable: true),
             ["sharplink.connections.reconnects"] = new(1),
-            ["sharplink.calls.started"] = new(4),
+            ["sharplink.calls.started"] = new(5),
             ["sharplink.calls.completed"] = new(2),
-            ["sharplink.calls.failed"] = new(2),
-            ["sharplink.calls.active"] = new(8),
-            ["sharplink.calls.duration"] = new(4, floating: true),
+            ["sharplink.calls.failed"] = new(3),
+            ["sharplink.calls.active"] = new(10),
+            ["sharplink.calls.duration"] = new(5, floating: true),
             ["sharplink.transport.bytes.sent"] = new(1),
             ["sharplink.transport.bytes.received"] = new(1),
             ["sharplink.send.queue.bytes"] = new(2),
@@ -78,17 +78,27 @@ internal static class AllPushMeterAllocationProbe
             ["sharplink.client.multicluster.mutation.duration"] = new(1, floating: true),
         };
         var meter = SharpLinkTelemetry.Meter;
-        var invalidPublication = false;
+        var publicationErrors = new List<string>();
         using var listener = new MeterListener();
         listener.InstrumentPublished = (instrument, owner) =>
         {
             if (!ReferenceEquals(instrument.Meter, meter))
                 return;
-            if (!entries.TryGetValue(instrument.Name, out var entry) || entry.Published || instrument.Enabled ||
-                entry.Observable != instrument.IsObservable ||
-                (entry.Floating ? instrument is not Instrument<double> : instrument is not Instrument<long>))
+            if (!entries.TryGetValue(instrument.Name, out var entry))
             {
-                invalidPublication = true;
+                publicationErrors.Add($"unexpected instrument {instrument.Name} ({instrument.GetType().FullName})");
+                return;
+            }
+
+            // ObservableInstrument<T> derives directly from Instrument, not Instrument<T>.
+            // Keep both the observable/push kind and numeric type checks explicit.
+            var numericTypeMatches = entry.Observable
+                ? (entry.Floating ? instrument is ObservableInstrument<double> : instrument is ObservableInstrument<long>)
+                : (entry.Floating ? instrument is Instrument<double> : instrument is Instrument<long>);
+            if (entry.Published || instrument.Enabled || entry.Observable != instrument.IsObservable || !numericTypeMatches)
+            {
+                publicationErrors.Add($"{instrument.Name}: type={instrument.GetType().FullName}, " +
+                    $"observable={instrument.IsObservable}, enabled={instrument.Enabled}, duplicate={entry.Published}");
                 return;
             }
 
@@ -98,7 +108,10 @@ internal static class AllPushMeterAllocationProbe
         listener.SetMeasurementEventCallback<long>(static (_, _, _, state) => ((Entry)state!).Count++);
         listener.SetMeasurementEventCallback<double>(static (_, _, _, state) => ((Entry)state!).Count++);
         listener.Start();
-        Require(!invalidPublication && entries.Values.All(e => e.Published), "exact instrument census and exclusive subscription");
+        var missing = entries.Where(pair => !pair.Value.Published).Select(pair => pair.Key);
+        Require(publicationErrors.Count == 0 && entries.Values.All(e => e.Published),
+            $"exact instrument census and exclusive subscription; errors=[{string.Join("; ", publicationErrors)}]; " +
+            $"missing=[{string.Join(", ", missing)}]");
         Require(SharpLinkTelemetry.ClientCallsEnabled && SharpLinkTelemetry.ServerCallsEnabled &&
             !SharpLinkTelemetry.ClientActivitySource.HasListeners() && !SharpLinkTelemetry.ServerActivitySource.HasListeners(),
             "all push instruments on, trace off");
@@ -174,6 +187,8 @@ internal static class AllPushMeterAllocationProbe
             client.Complete(Cancellation);
             server = SharpLinkTelemetry.StartServerCall(Method, 2, Identity);
             server.Complete(ResourceFailure);
+            client = SharpLinkTelemetry.StartClientCall(Method, Identity);
+            client.CompleteConsumerAbandoned();
 
             SharpLinkTelemetry.ConnectionOpened("client");
             SharpLinkTelemetry.ConnectionOpened("server");

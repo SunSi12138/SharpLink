@@ -139,7 +139,7 @@ internal sealed partial class SharpLinkClient
                 method, request, requestCodec, responseCodec, interceptors, control, cancellationToken)
             : InvokeServerStreamingCore(
                 method, request, requestCodec, responseCodec, control, cancellationToken);
-        return ObserveStream(method, stream, control.LifetimeSource, detailMode, metricIdentity);
+        return ObserveLogicalStream(method, stream, control.LifetimeSource, detailMode, metricIdentity);
     }
 
     private IAsyncEnumerable<TResponse> InvokeDuplexStreamingWithTelemetry<TRequest, TResponse, TStreams>(
@@ -220,46 +220,62 @@ internal sealed partial class SharpLinkClient
         ClientCallLifetimeSource lifetimeSource,
         SharpLinkTelemetryDetailMode detailMode,
         RpcMetricIdentity? metricIdentity)
-        => new TelemetryAsyncEnumerable<T>(method, stream, lifetimeSource, detailMode, metricIdentity);
+        => new ObservedStream<T>(method, stream, lifetimeSource, detailMode, metricIdentity, logicalOwner: null);
 
-    private sealed class TelemetryAsyncEnumerable<T>(
+    private IAsyncEnumerable<T> ObserveLogicalStream<T>(
         RpcMethodDescriptor method,
         IAsyncEnumerable<T> stream,
         ClientCallLifetimeSource lifetimeSource,
         SharpLinkTelemetryDetailMode detailMode,
-        RpcMetricIdentity? metricIdentity) : IAsyncEnumerable<T>
+        RpcMetricIdentity? metricIdentity)
+        => new ObservedStream<T>(method, stream, lifetimeSource, detailMode, metricIdentity, this);
+
+    // A logical RPC output stream is single-use. Keep enumeration, metric completion and
+    // (for ServerStreaming only) logical ownership in one object. Duplex still releases
+    // its logical count in its existing outer iterator, including module cleanup.
+    private sealed class ObservedStream<T>(
+        RpcMethodDescriptor method,
+        IAsyncEnumerable<T> stream,
+        ClientCallLifetimeSource lifetimeSource,
+        SharpLinkTelemetryDetailMode detailMode,
+        RpcMetricIdentity? metricIdentity,
+        SharpLinkClient? logicalOwner) : IAsyncEnumerable<T>, IAsyncEnumerator<T>
     {
+        private IAsyncEnumerator<T>? _enumerator;
+        private SharpLinkTelemetry.CallScope _scope;
+        private int _enumerated;
+        private int _terminalObserved;
+        private int _logicalCompleted;
+
         public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
         {
-            var scope = SharpLinkTelemetry.StartClientCall(method, metricIdentity);
-            TagLifetimeSource(scope, lifetimeSource, detailMode);
+            if (Interlocked.Exchange(ref _enumerated, 1) != 0)
+                throw new InvalidOperationException("A logical RPC stream can only be enumerated once.");
             try
             {
-                return new TelemetryAsyncEnumerator<T>(
-                    stream.GetAsyncEnumerator(cancellationToken),
-                    scope);
+                // As before, start observation at enumeration, not stream construction.
+                _scope = SharpLinkTelemetry.StartClientCall(method, metricIdentity);
+                TagLifetimeSource(_scope, lifetimeSource, detailMode);
+                _enumerator = stream.GetAsyncEnumerator(cancellationToken);
+                return this;
             }
             catch (Exception exception)
             {
-                scope.Complete(exception);
+                Complete(exception);
                 throw;
             }
         }
-    }
 
-    private sealed class TelemetryAsyncEnumerator<T>(
-        IAsyncEnumerator<T> enumerator,
-        SharpLinkTelemetry.CallScope scope) : IAsyncEnumerator<T>
-    {
-        private int _terminalObserved;
+        private IAsyncEnumerator<T> Enumerator => _enumerator ?? throw new InvalidOperationException(
+            "The logical RPC stream has not been enumerated.");
 
-        public T Current => enumerator.Current;
+        public T Current => Enumerator.Current;
 
         public ValueTask<bool> MoveNextAsync()
         {
             try
             {
-                var move = enumerator.MoveNextAsync();
+                var move = Enumerator.MoveNextAsync();
                 if (!move.IsCompletedSuccessfully)
                     return AwaitMoveNextAsync(move);
                 var hasNext = move.Result;
@@ -276,8 +292,25 @@ internal sealed partial class SharpLinkClient
 
         public ValueTask DisposeAsync()
         {
-            CompleteAbandoned();
-            return enumerator.DisposeAsync();
+            try
+            {
+                if (_enumerator is not null)
+                    CompleteAbandoned();
+                var dispose = _enumerator?.DisposeAsync() ?? ValueTask.CompletedTask;
+
+                // Preserve the original ServerStreaming boundary: abandonment is recorded
+                // before disposal, but logical ownership is released after disposal finishes.
+                // Duplex's outer iterator owns that release, so return its original task.
+                if (logicalOwner is not null && !dispose.IsCompleted)
+                    return AwaitDisposeAsync(dispose);
+                ReleaseLogicalCall();
+                return dispose;
+            }
+            catch
+            {
+                ReleaseLogicalCall();
+                throw;
+            }
         }
 
         private async ValueTask<bool> AwaitMoveNextAsync(ValueTask<bool> move)
@@ -296,10 +329,20 @@ internal sealed partial class SharpLinkClient
             }
         }
 
+        private async ValueTask AwaitDisposeAsync(ValueTask dispose)
+        {
+            try { await dispose.ConfigureAwait(false); }
+            finally { ReleaseLogicalCall(); }
+        }
+
         private void Complete(Exception? exception = null)
         {
-            if (Interlocked.Exchange(ref _terminalObserved, 1) == 0)
-                scope.Complete(exception);
+            try
+            {
+                if (Interlocked.Exchange(ref _terminalObserved, 1) == 0)
+                    _scope.Complete(exception);
+            }
+            finally { ReleaseLogicalCall(); }
         }
 
         private void CompleteAbandoned()
@@ -307,9 +350,14 @@ internal sealed partial class SharpLinkClient
             if (Interlocked.Exchange(ref _terminalObserved, 1) != 0)
                 return;
 
-            scope.Complete(new OperationCanceledException(
-                "The response stream consumer stopped before remote completion."));
+            _scope.CompleteConsumerAbandoned();
             SharpLinkTelemetry.RecordAbandonedCall("client", "consumer_abandoned");
+        }
+
+        private void ReleaseLogicalCall()
+        {
+            if (logicalOwner is not null && Interlocked.Exchange(ref _logicalCompleted, 1) == 0)
+                logicalOwner.ReleaseDirectLogicalInvocation();
         }
     }
 

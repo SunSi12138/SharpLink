@@ -589,6 +589,19 @@ public static class SharpLinkTelemetry
             CompleteEnabled(_side, exception);
         }
 
+        // Consumer abandonment is a telemetry terminal reason, not a thrown exception.
+        // Retain the previous cancellation status and error.type without allocating an exception.
+        internal void CompleteConsumerAbandoned()
+        {
+            if (_side is null || _completed)
+                return;
+            _completed = true;
+            RecordCallMetric(FailedCalls, 1, _side, ref _ids, SharpLinkErrorCode.Cancelled);
+            _activity?.SetStatus(ActivityStatusCode.Error, nameof(SharpLinkErrorCode.Cancelled));
+            _activity?.SetTag("error.type", typeof(OperationCanceledException).FullName);
+            FinishCompletion(_side, SharpLinkErrorCode.Cancelled);
+        }
+
         // Keep the no-observer and already-completed guards small enough to inline.
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void CompleteEnabled(string side, Exception? exception)
@@ -617,6 +630,11 @@ public static class SharpLinkTelemetry
                     _activity?.SetTag("rpc.sharplink.resource_exhaustion_reason", reason);
                 }
             }
+            FinishCompletion(side, status);
+        }
+
+        private void FinishCompletion(string side, SharpLinkErrorCode? status)
+        {
             RecordCallDelta(ActiveCalls, -1, side, ref _ids);
             if (_started != 0 && RequestDuration.Enabled)
             {
