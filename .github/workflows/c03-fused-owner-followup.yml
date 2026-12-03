@@ -1,0 +1,63 @@
+name: C03 Fused Owner Follow-up Evidence
+on:
+  push:
+    branches:
+      - 'evidence/c03-fused-guard-and-allocation'
+permissions:
+  contents: read
+jobs:
+  sync-guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Validate Python syntax
+        run: python3 -c "import ast,pathlib; ast.parse(pathlib.Path('eng/perf/c03-fused-response/run_sync_guard.py').read_text())"
+      - name: Independent synchronous guard
+        run: python3 eng/perf/c03-fused-response/run_sync_guard.py --output "$RUNNER_TEMP/c03-sync-guard"
+      - name: Upload raw guard evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-sync-guard-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-sync-guard/
+          if-no-files-found: warn
+          retention-days: 14
+  allocation-trace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Validate Python syntax
+        run: python3 -c "import ast,pathlib; ast.parse(pathlib.Path('eng/perf/c03-fused-response/run_allocation_trace.py').read_text())"
+      - name: Collect and classify EventPipe allocation traces
+        run: python3 eng/perf/c03-fused-response/run_allocation_trace.py --output "$RUNNER_TEMP/c03-allocation-trace"
+      - name: Upload raw trace evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-allocation-trace-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-allocation-trace/
+          if-no-files-found: warn
+          retention-days: 14
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '8'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Verify exact product and test inputs
+        run: git diff --exit-code 7aa4a5953a2c476c97d236092cc5d162bb132de8 -- src test Directory.Build.props Directory.Packages.props global.json
+      - name: Integration tests
+        run: dotnet run --project test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj -c Release
