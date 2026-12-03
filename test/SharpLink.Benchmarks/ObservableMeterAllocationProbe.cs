@@ -37,11 +37,11 @@ internal static class ObservableMeterAllocationProbe
 
         Console.WriteLine($"[ObservableMeter] mode={args[0]} runtime={Environment.Version} tiered=" +
             $"{Environment.GetEnvironmentVariable("DOTNET_TieredCompilation") ?? "default"}");
-        Run(new List<PollSample>(), requireZero: args[0] == "candidate");
+        Run(new List<PollSample>());
 #endif
     }
 
-    internal static void Run(List<PollSample> samples, bool requireZero = true)
+    internal static void Run(List<PollSample> samples)
     {
         Require(!SharpLinkTelemetry.ClientCallsEnabled && !SharpLinkTelemetry.ServerCallsEnabled,
             "no pre-existing call observers");
@@ -79,7 +79,7 @@ internal static class ObservableMeterAllocationProbe
             }
             PollAndVerify(first);
 
-            // Exception from one measurement callback must release its enumeration.
+            // An exception from one measurement callback must not break later polls.
             var failure = new InvalidOperationException("observable callback probe");
             first.OnActive = () => throw failure;
             first.Reset();
@@ -153,14 +153,13 @@ internal static class ObservableMeterAllocationProbe
         var zero = samples.All(static sample => sample.Bytes == 0);
         Console.WriteLine($"[ObservableMeter] {(zero ? "ZERO" : "NONZERO")} instruments=5 windows={samples.Count} " +
             $"rawBytes=[{string.Join(", ", samples.Select(static sample => sample.Bytes))}]");
-        Require(requireZero ? zero : samples.All(static sample => sample.Bytes > 0),
-            requireZero ? "every observed polling window must be exactly zero" : "baseline scalar polling must allocate in every window");
+        Require(zero, "every observed polling window must be exactly zero");
     }
 
     private static void MeasureWindows(string name, Witness witness, Witness? nested, List<PollSample> samples)
     {
         // Fixed predeclared warm-up includes the exact loop, callback, counter read
-        // and per-thread cache path; it is not extended in response to failures.
+        // and runtime polling path; it is not extended in response to failures.
         witness.Reset();
         nested?.Reset();
         _ = Measure(witness, Rounds, inject: false);
@@ -195,7 +194,7 @@ internal static class ObservableMeterAllocationProbe
                 try
                 {
                     var witness = witnesses[slot];
-                    // Both listeners must have a live enumeration of the same instrument
+                    // Both listeners must be inside a callback for the same instrument
                     // at once. The barrier is only used in this functional receipt.
                     witness.OnActive = () =>
                     {

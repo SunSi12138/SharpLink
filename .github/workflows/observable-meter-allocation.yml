@@ -2,9 +2,11 @@ name: Observable Meter Allocation
 on:
   pull_request:
     paths:
-      - 'src/SharpLink.Abstractions/ObservableLongMeasurement.cs'
       - 'src/SharpLink.Abstractions/SharpLinkTelemetry.cs'
       - 'test/SharpLink.Benchmarks/ObservableMeterAllocationProbe.cs'
+      - 'test/SharpLink.Benchmarks/AllocationGateRunner.cs'
+      - 'test/SharpLink.Benchmarks/Program.cs'
+      - 'eng/observable-meter/summarize.py'
       - '.github/workflows/observable-meter-allocation.yml'
   workflow_dispatch:
 permissions:
@@ -40,7 +42,7 @@ jobs:
           (cd "$RUNNER_TEMP/observable-a" && dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -c Release -m:1 /nodeReuse:false) | tee "$evidence/build-a.log"
           sha256sum test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Abstractions.dll \
             "$RUNNER_TEMP/observable-a/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Abstractions.dll" >> "$evidence/provenance.txt"
-      - name: Default and fixed-tier A/B with exact allocation and semantic receipts
+      - name: Default and fixed-tier baseline and gate-only candidate qualification
         shell: bash
         run: |
           set -euo pipefail

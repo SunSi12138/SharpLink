@@ -68,9 +68,11 @@ groups 进程。分组覆盖 47 个 push instrument 的原始测量次数，细�
 self-test.json 的 `observableMeterSamples`。还校验并发回调重叠、callback 抛错后恢复、
 新订阅读取已有值、计数变化与恢复。注入分配的正向对照单独运行。
 
-新的轮询枚举器为有界线程本地缓存（每线程最多 4 个空闲对象），冷线程、首次初始化或
-更深重入可能分配；这不属于预热后受测路径。不会为了省分配丢失测量，也不共享正在
-枚举的可变对象。第三方 SDK collection/export 仍单独测量。
+初次 A/B（.NET 10.0.15）中，原有标量回调与尝试的可复用枚举器在全部稳态窗口均为
+0 B。固定 Tier 普通轮询的耗时中位数从约 81 ns 增至 287 ns，故撤销生产代码优化，
+保留原有标量回调和独立门禁。复测对原版和仅新增门禁的候选使用同一严格零分配谓词；
+不再假定原版必然分配。结论仅限实测 runtime 与稳态窗口，不包括首次初始化、其他
+runtime、第三方 SDK collection/export。
 
 ```bash
 dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -c Release

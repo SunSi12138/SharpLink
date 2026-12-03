@@ -23,7 +23,9 @@ for jit in ("default", "fixed"):
             assert len(rows) == 12, log
             assert all(r["polls"] == 8192 for r in rows), log
             assert {r["case"] for r in rows} == {"single", "nested", "parallel-a", "parallel-b"}, log
-            assert ("instruments=5 windows=12" in log.read_text()), log
+            assert "instruments=5 windows=12" in log.read_text(), log
+            positive = re.search(r"\[ObservableMeter\] positiveControlBytes=(\d+) rejected=True", log.read_text())
+            assert positive and int(positive[1]) >= 128 * 128, log
             all_rows.extend(rows)
         for case in ("single", "nested", "parallel-a", "parallel-b"):
             rows = [r for r in all_rows if r["case"] == case]
@@ -36,5 +38,6 @@ for jit in ("default", "fixed"):
             print(json.dumps(item), flush=True)
             summary.append(item)
 (root / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-assert all(r["strictZero"] for r in summary if r["arm"] == "candidate")
-assert all(all(b > 0 for b in r["rawBytes"]) for r in summary if r["arm"] == "baseline")
+# Both arms now retain the original scalar polling path. An allocation in either
+# arm is evidence of a failed qualification, not a successful positive control.
+assert all(r["strictZero"] for r in summary)
