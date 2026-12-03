@@ -9,7 +9,7 @@ namespace SharpLink.UnitTests.Server;
 // Transport integration tests separately cover the Bind exchange.
 internal sealed class PreparedServerDispatchFixture
 {
-    private delegate Task RequestEntry(
+    private delegate ValueTask RequestEntry(
         SharpLinkServer server, ServerConnectionState connection, long requestId,
         ProtocolV2FrameFlags flags, ReadOnlySequence<byte> payload,
         StripedLongMap<ServerCallCancellationState> calls, CancellationToken serverLoopToken, int oneWayInputCount);
@@ -68,7 +68,7 @@ internal sealed class PreparedServerDispatchFixture
 
     internal static Task DispatchRequestPayload(SharpLinkServer server, ServerConnectionState connection, long requestId,
         ProtocolV2FrameFlags flags, ReadOnlySequence<byte> payload, CancellationToken serverLoopToken = default)
-        => SDispatch(server, connection, requestId, flags, payload, connection.CallCancellations, serverLoopToken, 0);
+        => SDispatch(server, connection, requestId, flags, payload, connection.CallCancellations, serverLoopToken, 0).AsTask();
 
     // Only the observer controls enter under a caller-managed Request scope. This borrows the
     // real binding for that test and retains it through completion, as the request entry does.
