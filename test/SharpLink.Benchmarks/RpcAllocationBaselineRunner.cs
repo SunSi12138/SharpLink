@@ -204,9 +204,9 @@ internal static class RpcAllocationBaselineRunner
 
             if (string.IsNullOrWhiteSpace(output) || profile is not ("sync-timed" or "pending-timed" or "sync-untimed") ||
                 concurrency is not (1 or 8) || repeats is < 2 or > 10 ||
-                perWorker is < 128 or > 8192 || (trace && zero))
+                perWorker is < 128 or > 32768 || (trace && zero))
                 throw new ArgumentException("Require --output, profile sync-timed/pending-timed/sync-untimed, " +
-                    "concurrency 1 or 8, repeats 2–10, per-worker 128–8192, and only one decision mode.");
+                    "concurrency 1 or 8, repeats 2–10, per-worker 128–32768, and only one decision mode.");
             return new(output, profile, concurrency, repeats, perWorker, trace, zero);
         }
     }
