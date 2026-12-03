@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics.Metrics;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using SharpLink.Abstractions;
 
 namespace SharpLink.Benchmarks;
@@ -189,71 +190,78 @@ internal static partial class AllPushMeterAllocationProbe
     private static void Record(int rounds)
     {
         for (var i = 0; i < rounds; i++)
-        {
-            var client = SharpLinkTelemetry.StartClientCall(Method, Identity);
-            client.Complete();
-            var server = SharpLinkTelemetry.StartServerCall(Method, 1, Identity);
-            server.Complete();
-            client = SharpLinkTelemetry.StartClientCall(Method, Identity);
-            client.Complete(Cancellation);
-            server = SharpLinkTelemetry.StartServerCall(Method, 2, Identity);
-            server.Complete(ResourceFailure);
-            client = SharpLinkTelemetry.StartClientCall(Method, Identity);
-            client.CompleteConsumerAbandoned();
+            RecordRound();
+    }
 
-            SharpLinkTelemetry.ConnectionOpened("client");
-            SharpLinkTelemetry.ConnectionOpened("server");
-            SharpLinkTelemetry.ConnectionClosed("client");
-            SharpLinkTelemetry.ConnectionClosed("server");
-            SharpLinkTelemetry.AddAdmittedConnections(1);
-            SharpLinkTelemetry.AddAdmittedConnections(-1);
-            SharpLinkTelemetry.AddActiveHandshakes(1);
-            SharpLinkTelemetry.AddActiveHandshakes(-1);
-            SharpLinkTelemetry.RecordConnectionRejected("capacity");
-            SharpLinkTelemetry.RecordClientResolverUpdate();
-            SharpLinkTelemetry.RecordClientResolverFailure();
-            SharpLinkTelemetry.ReconnectAttempt();
-            SharpLinkTelemetry.RecordSentBytes(32);
-            SharpLinkTelemetry.RecordReceivedBytes(32);
-            SharpLinkTelemetry.AddSendQueueBytes(32);
-            SharpLinkTelemetry.AddSendQueueBytes(-32);
-            SharpLinkTelemetry.AddPendingRequests(1);
-            SharpLinkTelemetry.AddPendingRequests(-1);
-            SharpLinkTelemetry.AddActiveStreams(1);
-            SharpLinkTelemetry.AddActiveStreams(-1);
-            SharpLinkTelemetry.RecordProtocolFailure("server");
-            SharpLinkTelemetry.RecordAuthenticationFailure("server");
-            SharpLinkTelemetry.RecordAbandonedCall("client", "consumer_abandoned");
-            SharpLinkTelemetry.RecordLateResponseDropped("client");
-            SharpLinkTelemetry.RecordForcedStopCalls(1);
-            SharpLinkTelemetry.RecordSharedMemoryConnection("client", 65536);
-            SharpLinkTelemetry.RecordSharedMemoryConnection("server", 65536);
-            SharpLinkTelemetry.RecordSharedMemorySpillBytes(32, "capacity");
-            SharpLinkTelemetry.RecordSharedMemoryDirectWriteBytes(32);
-            SharpLinkTelemetry.RecordSharedMemorySpillCopyBytes(32);
-            SharpLinkTelemetry.RecordSharedMemoryStagingBytes(32);
-            SharpLinkTelemetry.RecordSharedMemoryStagingCopyBytes(32);
-            SharpLinkTelemetry.RecordSharedMemoryWait("read");
-            SharpLinkTelemetry.RecordSharedMemoryNotificationRequest("read");
-            SharpLinkTelemetry.RecordSharedMemoryNotificationCoalesced("read");
-            SharpLinkTelemetry.RecordSharedMemoryNotification("read");
-            SharpLinkTelemetry.RecordSharedMemoryCursorRefresh("read");
-            SharpLinkTelemetry.AddAdmissionActivePermits(1);
-            SharpLinkTelemetry.AddAdmissionActivePermits(-1);
-            SharpLinkTelemetry.AddAdmissionQueuedCalls(1);
-            SharpLinkTelemetry.AddAdmissionQueuedCalls(-1);
-            SharpLinkTelemetry.RecordAdmissionRejected("server", "capacity");
-            SharpLinkTelemetry.RecordAdmissionQueueDuration(Duration);
-            SharpLinkTelemetry.RecordAdmissionOneWayDropped("server", "capacity");
-            SharpLinkTelemetry.AddAdmissionActivePartitions(1);
-            SharpLinkTelemetry.AddAdmissionActivePartitions(-1);
-            SharpLinkTelemetry.RecordClientAttempt();
-            SharpLinkTelemetry.RecordClientRetry();
-            SharpLinkTelemetry.RecordEndpointAdmissionRejected("capacity");
-            SharpLinkTelemetry.RecordSelectionFailure("unavailable");
-            SharpLinkTelemetry.RecordBreakerOpen();
-            SharpLinkTelemetry.RecordMultiClusterMutation("replace", "success", Duration);
-        }
+    // Keep the full census out of the driver loop's on-thread OSR compilation.
+    // CoreCLR can allocate GC statics and grow its cast cache while importing
+    // the aggregate body, independently of the Meter callbacks it exercises.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void RecordRound()
+    {
+        var client = SharpLinkTelemetry.StartClientCall(Method, Identity);
+        client.Complete();
+        var server = SharpLinkTelemetry.StartServerCall(Method, 1, Identity);
+        server.Complete();
+        client = SharpLinkTelemetry.StartClientCall(Method, Identity);
+        client.Complete(Cancellation);
+        server = SharpLinkTelemetry.StartServerCall(Method, 2, Identity);
+        server.Complete(ResourceFailure);
+        client = SharpLinkTelemetry.StartClientCall(Method, Identity);
+        client.CompleteConsumerAbandoned();
+
+        SharpLinkTelemetry.ConnectionOpened("client");
+        SharpLinkTelemetry.ConnectionOpened("server");
+        SharpLinkTelemetry.ConnectionClosed("client");
+        SharpLinkTelemetry.ConnectionClosed("server");
+        SharpLinkTelemetry.AddAdmittedConnections(1);
+        SharpLinkTelemetry.AddAdmittedConnections(-1);
+        SharpLinkTelemetry.AddActiveHandshakes(1);
+        SharpLinkTelemetry.AddActiveHandshakes(-1);
+        SharpLinkTelemetry.RecordConnectionRejected("capacity");
+        SharpLinkTelemetry.RecordClientResolverUpdate();
+        SharpLinkTelemetry.RecordClientResolverFailure();
+        SharpLinkTelemetry.ReconnectAttempt();
+        SharpLinkTelemetry.RecordSentBytes(32);
+        SharpLinkTelemetry.RecordReceivedBytes(32);
+        SharpLinkTelemetry.AddSendQueueBytes(32);
+        SharpLinkTelemetry.AddSendQueueBytes(-32);
+        SharpLinkTelemetry.AddPendingRequests(1);
+        SharpLinkTelemetry.AddPendingRequests(-1);
+        SharpLinkTelemetry.AddActiveStreams(1);
+        SharpLinkTelemetry.AddActiveStreams(-1);
+        SharpLinkTelemetry.RecordProtocolFailure("server");
+        SharpLinkTelemetry.RecordAuthenticationFailure("server");
+        SharpLinkTelemetry.RecordAbandonedCall("client", "consumer_abandoned");
+        SharpLinkTelemetry.RecordLateResponseDropped("client");
+        SharpLinkTelemetry.RecordForcedStopCalls(1);
+        SharpLinkTelemetry.RecordSharedMemoryConnection("client", 65536);
+        SharpLinkTelemetry.RecordSharedMemoryConnection("server", 65536);
+        SharpLinkTelemetry.RecordSharedMemorySpillBytes(32, "capacity");
+        SharpLinkTelemetry.RecordSharedMemoryDirectWriteBytes(32);
+        SharpLinkTelemetry.RecordSharedMemorySpillCopyBytes(32);
+        SharpLinkTelemetry.RecordSharedMemoryStagingBytes(32);
+        SharpLinkTelemetry.RecordSharedMemoryStagingCopyBytes(32);
+        SharpLinkTelemetry.RecordSharedMemoryWait("read");
+        SharpLinkTelemetry.RecordSharedMemoryNotificationRequest("read");
+        SharpLinkTelemetry.RecordSharedMemoryNotificationCoalesced("read");
+        SharpLinkTelemetry.RecordSharedMemoryNotification("read");
+        SharpLinkTelemetry.RecordSharedMemoryCursorRefresh("read");
+        SharpLinkTelemetry.AddAdmissionActivePermits(1);
+        SharpLinkTelemetry.AddAdmissionActivePermits(-1);
+        SharpLinkTelemetry.AddAdmissionQueuedCalls(1);
+        SharpLinkTelemetry.AddAdmissionQueuedCalls(-1);
+        SharpLinkTelemetry.RecordAdmissionRejected("server", "capacity");
+        SharpLinkTelemetry.RecordAdmissionQueueDuration(Duration);
+        SharpLinkTelemetry.RecordAdmissionOneWayDropped("server", "capacity");
+        SharpLinkTelemetry.AddAdmissionActivePartitions(1);
+        SharpLinkTelemetry.AddAdmissionActivePartitions(-1);
+        SharpLinkTelemetry.RecordClientAttempt();
+        SharpLinkTelemetry.RecordClientRetry();
+        SharpLinkTelemetry.RecordEndpointAdmissionRejected("capacity");
+        SharpLinkTelemetry.RecordSelectionFailure("unavailable");
+        SharpLinkTelemetry.RecordBreakerOpen();
+        SharpLinkTelemetry.RecordMultiClusterMutation("replace", "success", Duration);
     }
 
     private static void Require(bool condition, string detail)
