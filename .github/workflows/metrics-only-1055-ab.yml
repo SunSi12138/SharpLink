@@ -1,0 +1,71 @@
+name: Metrics-only Completion PR 1055 A-B
+on:
+  push:
+    branches: ['evidence/metrics-only-1055-ab']
+permissions:
+  contents: read
+jobs:
+  rpc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Build pinned versions with identical M01 timing and listener overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/meter-rpc"
+          dotnet --info > "$RUNNER_TEMP/meter-rpc/environment.txt"
+          lscpu >> "$RUNNER_TEMP/meter-rpc/environment.txt"
+          cat "$RUNNER_TEMP/meter-rpc/environment.txt"
+          git worktree add --detach "$RUNNER_TEMP/meter-A" 4b0be9f09b408aed1d89d5de23ae3227636a4aba
+          git worktree add --detach "$RUNNER_TEMP/meter-B" 99ca327795a260294e629d9b06e24a938cbec05e
+          for v in A B; do
+            w="$RUNNER_TEMP/meter-$v"
+            python3 eng/metrics-only-ab/overlay.py "$w"
+            (cd "$w"; git rev-parse HEAD; git diff -- test/SharpLink.Benchmarks/RpcAllocationBaselineRunner.cs; dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -c Release -m:1 /nodeReuse:false)
+            sha256sum "$w/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" >> "$RUNNER_TEMP/meter-rpc/environment.txt"
+          done
+      - name: Interleaved M01 measurements (exact process-wide allocation and logical throughput)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pair in sync-timed:1 sync-timed:8 pending-timed:8; do
+            profile="${pair%:*}"; c="${pair#*:}"
+            for mode in off all; do
+              i=0
+              for v in A B B A B A A B; do
+                i=$((i+1))
+                out="$RUNNER_TEMP/meter-rpc/${v}__${mode}__${profile}__${c}__${i}.json"
+                METER_AB_MODE="$mode" dotnet "$RUNNER_TEMP/meter-$v/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" --rpc-allocation-baseline --profile "$profile" --concurrency "$c" --repeats 3 --per-worker 4096 --output "$out"
+                python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(json.dumps([s for s in r["samples"] if s["kind"]=="rpc"]))' "$out"
+              done
+            done
+          done
+          python3 eng/metrics-only-ab/summarize.py rpc "$RUNNER_TEMP/meter-rpc"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: meter-1055-rpc-long
+          path: ${{ runner.temp }}/meter-rpc
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 99ca327795a260294e629d9b06e24a938cbec05e
+      - uses: ./.github/actions/setup-dotnet
+      - name: Build candidate integration tests
+        run: dotnet build test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj -c Release -m:1 /nodeReuse:false
+      - name: Meter and Activity integration regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          dll=test/SharpLink.IntegrationTests/bin/Release/net10.0/SharpLink.IntegrationTests.dll
+          for suite in TelemetryIntegrationTests TelemetryObserverIsolationIntegrationTests; do
+            dotnet "$dll" --treenode-filter "/*/*/$suite/*"
+          done
