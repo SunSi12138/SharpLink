@@ -12,9 +12,9 @@ public partial class SharpLinkServerInvocationTests
 {
     [Test]
     [NotInParallel]
-    [Arguments(true, false, false)]
-    [Arguments(false, false, true)]
-    [Arguments(false, false, false)]
+    // Activity-Off cases execute this same body through the standalone
+    // ready-context probe, outside the test runner and its global listeners.
+    // The in-process suite retains the explicit Activity-wrapped case.
     [Arguments(false, true, false)]
     public async Task ReadyInvocationPreservesBehaviorAcrossCompletionAndContextSchedules(
         bool completeDuringRegistration, bool tracing, bool inlineProducer)
