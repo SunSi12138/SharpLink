@@ -121,7 +121,7 @@ public class SharpLinkClientInterceptorDeadlineTests
             MethodTimeout: TimeSpan.FromSeconds(5));
         var stream = SharpLinkModuleRpcChannel.InvokeServerStreamingDeferred(
             channel, null,
-            method,
+            new SharpLinkClient.RegisteredClientMethod(method),
             in request,
             RpcEmptyRequestCodec.Instance,
             channel.RuntimeContext.Codecs.GetCodec<int>(),

@@ -43,11 +43,12 @@ public sealed class SharpLinkClientStreamingRequestFlagsTests
 
         if (kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming)
         {
+            var registeredMethod = new SharpLinkClient.RegisteredClientMethod(method);
             var response = kind == RpcMethodKind.ServerStreaming
                 ? SharpLinkModuleRpcChannel.InvokeServerStreamingDeferred(
-                    channel, null, method, in request, RpcEmptyRequestCodec.Instance, codec, null, token, prepared)
+                    channel, null, registeredMethod, in request, RpcEmptyRequestCodec.Instance, codec, null, token, prepared)
                 : SharpLinkModuleRpcChannel.InvokeDuplexStreamingDeferred(
-                    channel, null, method, in request, RpcEmptyRequestCodec.Instance, codec, in streams, null, token, prepared);
+                    channel, null, registeredMethod, in request, RpcEmptyRequestCodec.Instance, codec, in streams, null, token, prepared);
             TestSentFrame sent;
             await using (var enumerator = response.GetAsyncEnumerator())
             {
@@ -111,8 +112,9 @@ public sealed class SharpLinkClientStreamingRequestFlagsTests
                 return await channel.InvokeClientStreaming(method, in request, RpcEmptyRequestCodec.Instance,
                     codec, in writer, null, bound.Token, prepared, null);
 
-            var result = SharpLinkModuleRpcChannel.InvokeDuplexStreamingDeferred(channel, null, method,
-                in request, RpcEmptyRequestCodec.Instance, codec, in writer, null, bound.Token, prepared);
+            var result = SharpLinkModuleRpcChannel.InvokeDuplexStreamingDeferred(channel, null,
+                new SharpLinkClient.RegisteredClientMethod(method), in request, RpcEmptyRequestCodec.Instance, codec,
+                in writer, null, bound.Token, prepared);
             await using var items = result.GetAsyncEnumerator();
             return await items.MoveNextAsync() ? items.Current : -1;
         });

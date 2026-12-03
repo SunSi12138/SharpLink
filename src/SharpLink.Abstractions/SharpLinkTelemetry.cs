@@ -635,7 +635,7 @@ public static class SharpLinkTelemetry
 
 // A registered method owns these two numeric tag objects. Never retain the contract Type,
 // registration, executor or module here: pending telemetry must not root a collectible ALC.
-internal sealed class RpcMetricIdentity(RpcMethodDescriptor method)
+internal class RpcMetricIdentity(RpcMethodDescriptor method)
 {
     internal object ContractTag { get; } = method.ContractId;
     internal object MethodTag { get; } = method.MethodId;

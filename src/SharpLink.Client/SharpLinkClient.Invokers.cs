@@ -109,25 +109,26 @@ internal sealed partial class SharpLinkClient
     }
 
     internal IAsyncEnumerable<TResponse> InvokeServerStreamingResolved<TRequest, TResponse>(
-        RpcMethodDescriptor method,
+        RegisteredClientMethod registeredMethod,
         in TRequest request,
         IRpcCodec<TRequest> requestCodec,
         IRpcCodec<TResponse> responseCodec,
         ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
-        CancellationToken cancellationToken = default, RpcMetricIdentity? metricIdentity = null)
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(requestCodec);
         ArgumentNullException.ThrowIfNull(responseCodec);
         ArgumentNullException.ThrowIfNull(interceptors);
         EnsureLogicalCallProgress(control);
+        var method = registeredMethod.Descriptor;
         RequireNStudyShape(method);
         Interlocked.Increment(ref _activeLogicalInvocations);
         try
         {
             IAsyncEnumerable<TResponse> invocation;
             if (SharpLinkTelemetry.ClientCallsEnabled)
-                invocation = InvokeServerStreamingWithTelemetry(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken, metricIdentity);
+                invocation = InvokeServerStreamingWithTelemetry(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken, registeredMethod);
             else if (interceptors.Count != 0)
                 invocation = InvokeServerStreamingIntercepted(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken);
             else
@@ -181,26 +182,27 @@ internal sealed partial class SharpLinkClient
 
     // The deferred enumerator owns logical-call completion after a successful return.
     internal IAsyncEnumerable<TResponse> BeginDuplexStreamingResolved<TRequest, TResponse, TStreams>(
-        RpcMethodDescriptor method,
+        RegisteredClientMethod registeredMethod,
         in TRequest request,
         IRpcCodec<TRequest> requestCodec,
         IRpcCodec<TResponse> responseCodec,
         in TStreams streams,
         ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
-        CancellationToken cancellationToken = default, RpcMetricIdentity? metricIdentity = null)
+        CancellationToken cancellationToken = default)
         where TStreams : struct, IRpcClientStreamWriter
     {
         ArgumentNullException.ThrowIfNull(requestCodec);
         ArgumentNullException.ThrowIfNull(responseCodec);
         ArgumentNullException.ThrowIfNull(interceptors);
         EnsureLogicalCallProgress(control);
+        var method = registeredMethod.Descriptor;
         RequireNStudyShape(method);
         Interlocked.Increment(ref _activeLogicalInvocations);
         try
         {
             if (SharpLinkTelemetry.ClientCallsEnabled)
-                return InvokeDuplexStreamingWithTelemetry(method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken, metricIdentity);
+                return InvokeDuplexStreamingWithTelemetry(method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken, registeredMethod);
             if (interceptors.Count != 0)
                 return InvokeDuplexStreamingIntercepted(method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken);
             return InvokeDuplexStreamingCore(method, request, requestCodec, responseCodec, streams, control, cancellationToken);

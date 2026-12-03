@@ -86,33 +86,33 @@ internal static class SharpLinkModuleRpcChannel
     }
 
     internal static IAsyncEnumerable<TResponse> InvokeServerStreamingDeferred<TRequest, TResponse>(
-        SharpLinkClient inner, SharpLinkDynamicModule? module, RpcMethodDescriptor method,
+        SharpLinkClient inner, SharpLinkDynamicModule? module, SharpLinkClient.RegisteredClientMethod method,
         in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
-        SharpLinkMetadata? metadata, CancellationToken cancellationToken, SharpLinkClient.NStudyPreparedSite prepared, RpcMetricIdentity? metricIdentity = null)
+        SharpLinkMetadata? metadata, CancellationToken cancellationToken, SharpLinkClient.NStudyPreparedSite prepared)
     {
         var interceptors = inner.CaptureInterceptorGenerationForInvocation();
         var control = inner.ResolveCallControlForInvocation(
-            method, metadata, includeClientDefault: false, interceptors, metricIdentity: metricIdentity) with
+            method.Descriptor, metadata, includeClientDefault: false, interceptors, metricIdentity: method) with
         { PreparedSite = prepared };
         return module is null
             ? new StaticServerStreamingInvocation<TRequest, TResponse>(inner, method, request, requestCodec,
-                responseCodec, interceptors, control, cancellationToken, metricIdentity)
+                responseCodec, interceptors, control, cancellationToken)
             : EnumerateModuleServerStream(inner, module, method, request, requestCodec, responseCodec,
-                interceptors, control, cancellationToken, metricIdentity);
+                interceptors, control, cancellationToken);
     }
 
     internal static IAsyncEnumerable<TResponse> InvokeDuplexStreamingDeferred<TRequest, TResponse, TStreams>(
-        SharpLinkClient inner, SharpLinkDynamicModule? module, RpcMethodDescriptor method, in TRequest request,
+        SharpLinkClient inner, SharpLinkDynamicModule? module, SharpLinkClient.RegisteredClientMethod method, in TRequest request,
         IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec, in TStreams streams,
-        SharpLinkMetadata? metadata, CancellationToken cancellationToken, SharpLinkClient.NStudyPreparedSite prepared, RpcMetricIdentity? metricIdentity = null)
+        SharpLinkMetadata? metadata, CancellationToken cancellationToken, SharpLinkClient.NStudyPreparedSite prepared)
         where TStreams : struct, IRpcClientStreamWriter
     {
         var interceptors = inner.CaptureInterceptorGenerationForInvocation();
         var control = inner.ResolveCallControlForInvocation(
-            method, metadata, includeClientDefault: false, interceptors, metricIdentity: metricIdentity) with
+            method.Descriptor, metadata, includeClientDefault: false, interceptors, metricIdentity: method) with
         { PreparedSite = prepared };
         var invocation = new DuplexInvocation<TRequest, TResponse, TStreams>(inner, module,
-            method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken, metricIdentity);
+            method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken);
         return module is null ? invocation : invocation.EnumerateAsync();
     }
 
@@ -155,11 +155,11 @@ internal static class SharpLinkModuleRpcChannel
     }
 
     private sealed class StaticServerStreamingInvocation<TRequest, TResponse>(
-        SharpLinkClient inner, RpcMethodDescriptor method, TRequest request,
+        SharpLinkClient inner, SharpLinkClient.RegisteredClientMethod method, TRequest request,
         IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
         SharpLinkClient.ClientInterceptorGeneration interceptors,
         SharpLinkClient.ResolvedCallControl control,
-        CancellationToken callCancellation, RpcMetricIdentity? metricIdentity) : IAsyncEnumerable<TResponse>
+        CancellationToken callCancellation) : IAsyncEnumerable<TResponse>
     {
         private int _enumerated;
 
@@ -173,21 +173,20 @@ internal static class SharpLinkModuleRpcChannel
         {
             SharpLinkClient.EnsureLogicalCallProgress(control);
             var stream = inner.InvokeServerStreamingResolved(method, request, requestCodec, responseCodec,
-                interceptors, control, callCancellation, metricIdentity);
+                interceptors, control, callCancellation);
             await foreach (var item in stream.WithCancellation(enumerationCancellation).ConfigureAwait(false))
                 yield return item;
         }
     }
 
     private static async IAsyncEnumerable<TResponse> EnumerateModuleServerStream<TRequest, TResponse>(
-        SharpLinkClient inner, SharpLinkDynamicModule module, RpcMethodDescriptor method,
+        SharpLinkClient inner, SharpLinkDynamicModule module, SharpLinkClient.RegisteredClientMethod method,
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
         IRpcCodec<TResponse> responseCodec,
         SharpLinkClient.ClientInterceptorGeneration interceptors,
         SharpLinkClient.ResolvedCallControl control,
         CancellationToken callCancellation,
-        RpcMetricIdentity? metricIdentity,
         [EnumeratorCancellation] CancellationToken enumerationCancellation = default)
     {
         SharpLinkClient.EnsureLogicalCallProgress(control);
@@ -203,7 +202,7 @@ internal static class SharpLinkModuleRpcChannel
             SharpLinkClient.EnsureLogicalCallProgress(control);
             var stream = inner.InvokeServerStreamingResolved(
                 method, request, requestCodec, responseCodec, interceptors,
-                control with { OutputLifetime = lifetime }, combined.Token, metricIdentity);
+                control with { OutputLifetime = lifetime }, combined.Token);
             await foreach (var item in stream.WithCancellation(enumerationCancellation).ConfigureAwait(false))
                 yield return item;
         }
@@ -215,14 +214,14 @@ internal static class SharpLinkModuleRpcChannel
     private sealed class DuplexInvocation<TRequest, TResponse, TStreams>(
         SharpLinkClient inner,
         SharpLinkDynamicModule? module,
-        RpcMethodDescriptor method,
+        SharpLinkClient.RegisteredClientMethod method,
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
         IRpcCodec<TResponse> responseCodec,
         TStreams streams,
         SharpLinkClient.ClientInterceptorGeneration interceptors,
         SharpLinkClient.ResolvedCallControl control,
-        CancellationToken callCancellation, RpcMetricIdentity? metricIdentity) : IAsyncEnumerable<TResponse>
+        CancellationToken callCancellation) : IAsyncEnumerable<TResponse>
         where TStreams : struct, IRpcClientStreamWriter
     {
         private int _enumerated;
@@ -277,7 +276,7 @@ internal static class SharpLinkModuleRpcChannel
                 var stream = inner.BeginDuplexStreamingResolved(
                     method, request, requestCodec, responseCodec, streams, interceptors,
                     module is null ? control : control with { InputLifetime = producerLifetime, OutputLifetime = outputLifetime },
-                    module is null ? callCancellation : combined.Token, metricIdentity);
+                    module is null ? callCancellation : combined.Token);
                 var ownsLogicalCall = true;
                 IAsyncEnumerator<TResponse>? enumerator = null;
                 try

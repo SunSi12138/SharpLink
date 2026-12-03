@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks.Sources;
 using SharpLink.Client;
@@ -24,8 +25,16 @@ public sealed class StreamMoveSingleConsumptionTests
         var source = new CompletedMoves();
         var method = new RpcMethodDescriptor(1, 3, RpcMethodKind.ServerStreaming,
             HasResponsePayload: true, HasClientStreams: false, HasMethodTimeout: false, MethodTimeout: null);
-        var stream = ObserveStream<int>(null, method, source, ClientCallLifetimeSource.None,
-            SharpLinkTelemetryDetailMode.Detailed, new RpcMetricIdentity(method));
+        var registeredMethod = new SharpLinkClient.RegisteredClientMethod(method);
+        var stream = ObserveStream<int>(null, registeredMethod, source, ClientCallLifetimeSource.None,
+            SharpLinkTelemetryDetailMode.Detailed);
+        var fields = stream.GetType().GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        // The observation wrapper must not duplicate the method descriptor or its identity.
+        if (Array.Exists(fields, field => field.FieldType == typeof(RpcMethodDescriptor) || field.FieldType == typeof(RpcMetricIdentity)) ||
+            Array.FindAll(fields, field => field.FieldType == typeof(SharpLinkClient.RegisteredClientMethod)).Length != 1)
+            throw new InvalidOperationException("Telemetry stream must capture only one registered method reference.");
+        if (!ReferenceEquals(Array.Find(fields, field => field.FieldType == typeof(SharpLinkClient.RegisteredClientMethod))!.GetValue(stream), registeredMethod))
+            throw new InvalidOperationException("Telemetry stream must reuse the exact registered method.");
         await VerifyMoves(stream, source);
     }
 
@@ -51,9 +60,9 @@ public sealed class StreamMoveSingleConsumptionTests
     private static extern IAsyncEnumerable<T> CompleteLogicalInvocation<T>(SharpLinkClient client, IAsyncEnumerable<T> invocation);
 
     [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "ObserveStream")]
-    private static extern IAsyncEnumerable<T> ObserveStream<T>(SharpLinkClient? declaringType, RpcMethodDescriptor method,
-        IAsyncEnumerable<T> stream, ClientCallLifetimeSource lifetimeSource, SharpLinkTelemetryDetailMode detailMode,
-        RpcMetricIdentity? metricIdentity);
+    private static extern IAsyncEnumerable<T> ObserveStream<T>(SharpLinkClient? declaringType,
+        SharpLinkClient.RegisteredClientMethod method, IAsyncEnumerable<T> stream,
+        ClientCallLifetimeSource lifetimeSource, SharpLinkTelemetryDetailMode detailMode);
 
     private sealed class CompletedMoves : IAsyncEnumerable<int>, IAsyncEnumerator<int>, IValueTaskSource<bool>
     {

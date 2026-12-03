@@ -182,7 +182,15 @@ internal sealed partial class SharpLinkClient
 
     }
 
-    internal readonly record struct NStudyClientMethodFacts(RpcMethodDescriptor Descriptor, RpcMetricIdentity MetricIdentity);
+    // Output streams capture the immutable registration object rather than copying the
+    // descriptor and identity into each deferred invocation/iterator. Keep the inline
+    // descriptor in the canonical table so Unary does not gain an indirection.
+    internal sealed class RegisteredClientMethod(RpcMethodDescriptor method) : RpcMetricIdentity(method)
+    {
+        internal RpcMethodDescriptor Descriptor { get; } = method;
+    }
+
+    internal readonly record struct NStudyClientMethodFacts(RpcMethodDescriptor Descriptor, RegisteredClientMethod MetricIdentity);
 
     internal sealed class NStudyPreparationCell
     {
@@ -203,7 +211,7 @@ internal sealed partial class SharpLinkClient
             var methods = new Dictionary<long, NStudyClientMethodFacts>(contract.Methods.Count);
             foreach (var method in contract.Methods)
             {
-                if (!methods.TryAdd(method.MethodId, new(method.Invocation, new RpcMetricIdentity(method.Invocation))))
+                if (!methods.TryAdd(method.MethodId, new(method.Invocation, new RegisteredClientMethod(method.Invocation))))
                     throw new NotSupportedException("The private site requires matching generated method facts.");
             }
 
@@ -765,8 +773,8 @@ internal sealed partial class SharpLinkClient
         {
             var method = facts.Descriptor;
             var prepared = CaptureSiteForCall(method, RpcMethodKind.ServerStreaming);
-            return SharpLinkModuleRpcChannel.InvokeServerStreamingDeferred(_client, _registration.Module, method, request,
-                codec, responseCodec, metadata ?? _metadata, ct, prepared, facts.MetricIdentity);
+            return SharpLinkModuleRpcChannel.InvokeServerStreamingDeferred(_client, _registration.Module, facts.MetricIdentity, request,
+                codec, responseCodec, metadata ?? _metadata, ct, prepared);
         }
 
         IAsyncEnumerable<TResponse> IRpcContractChannel.InvokeDuplexStreamingAsync<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
@@ -781,8 +789,8 @@ internal sealed partial class SharpLinkClient
         {
             var method = facts.Descriptor;
             var prepared = CaptureSiteForCall(method, RpcMethodKind.DuplexStreaming);
-            return SharpLinkModuleRpcChannel.InvokeDuplexStreamingDeferred(_client, _registration.Module, method, request,
-                codec, responseCodec, streams, metadata ?? _metadata, ct, prepared, facts.MetricIdentity);
+            return SharpLinkModuleRpcChannel.InvokeDuplexStreamingDeferred(_client, _registration.Module, facts.MetricIdentity, request,
+                codec, responseCodec, streams, metadata ?? _metadata, ct, prepared);
         }
     }
     internal sealed class NStudyContractSite<T> : NStudyContractSite where T : IService

@@ -50,9 +50,19 @@ public class TelemetryIntegrationTests
         Ensure(load.Succeeded, "generated telemetry contract manifest");
         var contract = manifest!.Contracts.Single(item => item.ContractType == typeof(IInterceptorTestService));
         var unary = contract.Methods.Single(item => item.Name == nameof(IInterceptorTestService.DescribeNumberAsync));
+        var serverStream = contract.Methods.Single(item => item.Name == nameof(IInterceptorTestService.FailStreamAsync));
+        var duplex = contract.Methods.Single(item => item.Name == nameof(IInterceptorTestService.FailDuplexAsync));
+        var methodIds = new[] { unary.MethodId, serverStream.MethodId, duplex.MethodId };
         await using var harness = await TelemetryHarness.CreateAsync();
         var service = await harness.Client.PrepareTestServiceAsync<IInterceptorTestService>();
-        // Attach after Prepare: registered identity must also support late subscription.
+        var streams = new[]
+        {
+            service.FailStreamAsync(), service.FailStreamAsync(),
+            service.FailDuplexAsync(Input(), CancellationToken.None),
+            service.FailDuplexAsync(Input(), CancellationToken.None)
+        };
+        // Attach after Prepare and after creating deferred streams. Their first enumeration
+        // must still observe the exact registered identity without capturing another descriptor.
         using var activityListener = new ActivityListener
         {
             ShouldListenTo = static source => source.Name is "SharpLink.Client" or "SharpLink.Server",
@@ -83,7 +93,7 @@ public class TelemetryIntegrationTests
                     methodTag = tag.Value;
             }
             if (side is not null && contractTag is long contractId && contractId == contract.ContractId &&
-                methodTag is long methodId && methodId == unary.MethodId)
+                methodTag is long methodId && methodIds.Contains(methodId))
             {
                 var activity = Activity.Current;
                 observations.Enqueue((side, contractTag, methodTag,
@@ -95,15 +105,29 @@ public class TelemetryIntegrationTests
 
         Ensure(await service.DescribeNumberAsync(4) == 5, "first unary result");
         Ensure(await service.DescribeNumberAsync(5) == 6, "second unary result");
-        foreach (var side in new[] { "client", "server" })
+        foreach (var stream in streams)
         {
-            var calls = observations.Where(item => item.Side == side).ToArray();
-            Ensure(calls.Length == 2, $"{side}: exactly two started measurements with numeric IDs");
+            await using var enumerator = stream.GetAsyncEnumerator();
+            Ensure(await enumerator.MoveNextAsync() && enumerator.Current == 1, "deferred stream item");
+            await CaptureSharpLinkException(enumerator.MoveNextAsync().AsTask());
+        }
+
+        foreach (var side in new[] { "client", "server" })
+        foreach (var methodId in methodIds)
+        {
+            var calls = observations.Where(item => item.Side == side && item.Method is long id && id == methodId).ToArray();
+            Ensure(calls.Length == 2, $"{side}/{methodId}: exactly two started measurements with numeric IDs");
             Ensure(ReferenceEquals(calls[0].Contract, calls[1].Contract) &&
                    ReferenceEquals(calls[0].Method, calls[1].Method),
-                $"{side}: separate calls must reuse their registered numeric tag objects");
+                $"{side}/{methodId}: separate calls must reuse their registered numeric tag objects");
             Ensure(calls.All(item => item.ActivityMatches),
-                $"{side}: the sampled RPC Activities must use that registration's numeric tags");
+                $"{side}/{methodId}: the sampled RPC Activities must use that registration's numeric tags");
+        }
+
+        static async IAsyncEnumerable<int> Input()
+        {
+            yield return 1;
+            await Task.CompletedTask;
         }
     }
 
