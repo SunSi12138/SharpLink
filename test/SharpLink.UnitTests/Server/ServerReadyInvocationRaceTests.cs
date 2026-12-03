@@ -1,5 +1,7 @@
 using Microsoft.Extensions.Logging;
+using SharpLink.Abstractions;
 using SharpLink.Server;
+using System.Diagnostics;
 using System.IO.Pipelines;
 using System.Linq;
 using System.Threading.Tasks.Sources;
@@ -9,8 +11,30 @@ namespace SharpLink.UnitTests.Server;
 public partial class SharpLinkServerInvocationTests
 {
     [Test]
-    public async Task ReadyInvocationCompletionRacingRegistrationConsumesOnceUnderOriginalScope()
+    [NotInParallel]
+    [Arguments(true, false, false)]
+    [Arguments(false, false, true)]
+    [Arguments(false, false, false)]
+    [Arguments(false, true, false)]
+    public async Task ReadyInvocationPreservesBehaviorAcrossCompletionAndContextSchedules(
+        bool completeDuringRegistration, bool tracing, bool inlineProducer)
     {
+        // Activity registration is process-wide. Isolate the no-Activity and
+        // explicit Activity cases, rather than assert compiler/awaiter flags
+        // against a source that might sit behind a telemetry wrapper.
+        var stopped = 0;
+        using var listener = tracing ? new ActivityListener
+        {
+            ShouldListenTo = static source => ReferenceEquals(source, SharpLinkTelemetry.ServerActivitySource),
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            ActivityStopped = _ => Interlocked.Increment(ref stopped)
+        } : null;
+        if (listener is not null)
+            ActivitySource.AddActivityListener(listener);
+        else
+            Ensure(!SharpLinkTelemetry.ServerActivitySource.HasListeners(),
+                "direct-source case requires an isolated Activity-Off process window");
+
         var ambient = new AsyncLocal<int>();
         using var logger = new SharpLinkServerRequestScopeReviewTests.ScopeCaptureLoggerFactory();
         var serviceLogger = logger.CreateLogger("ready-race");
@@ -20,28 +44,50 @@ public partial class SharpLinkServerInvocationTests
             observedAmbient = ambient.Value;
             serviceLogger.LogWarning("ready invocation consumed");
             ambient.Value = 99;
-        });
+        }, completeDuringRegistration, inlineProducer);
         var output = new Pipe();
         await using var harness = new ServerDispatchHarness(
             new SynchronouslyRespondingStub(() => source.Task, canOmitCallContext: true),
             output.Writer, 1024, loggerFactory: logger);
+        source.IsReadyOwner = () => harness.Connection.CallCancellations.TryGetValue(746, out var state) &&
+            state.HasReadyInvocationForDiagnostics;
+
         ambient.Value = 31;
         var launch = harness.LaunchDetached(746, ProtocolV2FrameFlags.HasReturn);
         Ensure(launch.IsCompletedSuccessfully, "read loop must not await the original handler");
+        Ensure(source.RegisteredAfterHandoff == !tracing,
+            $"direct source vs Activity wrapper registration boundary; flags={source.Flags}, tracing={tracing}");
+
+        if (!completeDuringRegistration)
+        {
+            Ensure(source.IsReadyOwner(), "actual ready path is armed before external completion");
+            Ensure(source.Consumptions == 0 && harness.GlobalActiveCalls == 1 &&
+                harness.Connection.NStudyBindings.Snapshot().Users == 1,
+                "source, physical call and binding remain owned");
+        }
+
         ambient.Value = 72;
+        if (!completeDuringRegistration)
+            source.Complete();
+
         Ensure(SpinWait.SpinUntil(() => logger.Snapshot().DisposeCount == 1, TimeSpan.FromSeconds(5)),
-            "registration-race completion must exit original scope");
-        Ensure(source.Registrations == 1 && source.Consumptions == 1, "one registration and one consumption");
-        Ensure(source.Flags == ValueTaskSourceOnCompletedFlags.FlowExecutionContext,
-            "ready owner must register without capturing a scheduler");
+            "completion must exit original scope");
+        Ensure(source.Registrations == 1 && source.Consumptions == 1,
+            $"one registration and consumption; flags={source.Flags}");
+        // No fixed FlowExecutionContext flag contract: the source or its consumer
+        // can carry the context. The externally visible context is what matters.
+        Ensure((source.Flags & ValueTaskSourceOnCompletedFlags.UseSchedulingContext) == 0,
+            $"response continuation must not depend on the caller scheduler; flags={source.Flags}");
         Ensure(observedAmbient == 31 && ambient.Value == 72,
-            "response helper preserves captured context and does not mutate the caller");
+            $"request ambient={observedAmbient}, producer ambient={ambient.Value}; flags={source.Flags}");
         var entry = logger.Logs.Single(log => log.Message == "ready invocation consumed");
-        Ensure(entry.Scopes.Contains("RequestId:746"), "the original request scope survives the registration race");
+        Ensure(entry.Scopes.Count(s => s == "RequestId:746") == 1,
+            "the original request scope survives completion without duplicating");
+        Ensure(!tracing || stopped == 1, "the original server Activity stops exactly once");
         Ensure(harness.GlobalActiveCalls == 0 && harness.Connection.ActiveCalls == 0 &&
                harness.Connection.NStudyBindings.Snapshot().Users == 0 &&
                !harness.Connection.CallCancellations.TryGetValue(746, out _),
-            "racing completion releases all original owners");
+            "completion releases all original owners");
         await harness.Session.FlushSendQueueAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         var read = await output.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         EnsureResponseFrame(read.Buffer, harness.Session.RuntimeContext.Protocol, 746,
@@ -50,23 +96,57 @@ public partial class SharpLinkServerInvocationTests
         await output.Reader.CompleteAsync();
     }
 
-    private sealed class ReadyRegistrationRaceSource(Action consume) : IValueTaskSource
+    [Test]
+    public async Task ReadyInvocationSuppressedContextKeepsOriginalFallback()
     {
-        private ManualResetValueTaskSourceCore<bool> _core = new() { RunContinuationsAsynchronously = true };
+        var source = new PayloadCompletionSource();
+        var output = new Pipe();
+        await using var harness = new ServerDispatchHarness(
+            new SynchronouslyRespondingStub(() => source.Task, canOmitCallContext: true),
+            output.Writer, 1024);
+        using (ExecutionContext.SuppressFlow())
+        {
+            var launch = harness.LaunchDetached(747, ProtocolV2FrameFlags.HasReturn);
+            Ensure(launch.IsCompletedSuccessfully, "detached fallback returns without waiting");
+            Ensure(harness.Connection.CallCancellations.TryGetValue(747, out var state) &&
+                !state.HasReadyInvocationForDiagnostics,
+                "do not launch the explicit-capture path when flow is suppressed");
+        }
+        source.Complete();
+        Ensure(SpinWait.SpinUntil(() => harness.GlobalActiveCalls == 0 &&
+            harness.Connection.ActiveCalls == 0 && harness.Connection.NStudyBindings.Snapshot().Users == 0,
+            TimeSpan.FromSeconds(5)), "fallback releases original owners");
+        Ensure(source.Consumptions == 1 && !harness.Connection.CallCancellations.TryGetValue(747, out _),
+            "fallback consumes exactly once");
+        await harness.Session.FlushSendQueueAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        var read = await output.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        EnsureResponseFrame(read.Buffer, harness.Session.RuntimeContext.Protocol, 747,
+            null, SynchronouslyRespondingStub.ResponseByte);
+        output.Reader.AdvanceTo(read.Buffer.End);
+        await output.Reader.CompleteAsync();
+    }
+
+    private sealed class ReadyRegistrationRaceSource(
+        Action consume, bool completeDuringRegistration, bool inlineProducer) : IValueTaskSource
+    {
+        private ManualResetValueTaskSourceCore<bool> _core = new() { RunContinuationsAsynchronously = !inlineProducer };
         public int Registrations { get; private set; }
         public int Consumptions { get; private set; }
         public ValueTaskSourceOnCompletedFlags Flags { get; private set; }
+        public Func<bool> IsReadyOwner { get; set; } = static () => false;
+        public bool RegisteredAfterHandoff { get; private set; }
         public ValueTask Task => new(this, _core.Version);
         public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
+        public void Complete() => _core.SetResult(true);
 
         public void OnCompleted(Action<object?> continuation, object? state, short token,
             ValueTaskSourceOnCompletedFlags flags)
         {
             Registrations++;
             Flags = flags;
-            // Deliberately publish between the consumer's pending check and the
-            // source's registration, exercising the completion-before-registration race.
-            _core.SetResult(true);
+            RegisteredAfterHandoff = IsReadyOwner();
+            if (completeDuringRegistration)
+                _core.SetResult(true);
             _core.OnCompleted(continuation, state, token, flags);
         }
 
