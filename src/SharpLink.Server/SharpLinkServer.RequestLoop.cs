@@ -539,7 +539,10 @@ internal sealed partial class SharpLinkServer
             {
                 // The inner response owns the physical call. Its existing state now
                 // consumes the result and releases this request's original ownership.
-                detached.ObserveDetachedResponse(this, dispatchTask, ref bindingUse, ref requestScope);
+                if (handoff.ReadyInvocation)
+                    detached.ObserveReadyInvocation(this, ref bindingUse, ref requestScope);
+                else
+                    detached.ObserveDetachedResponse(this, dispatchTask, ref bindingUse, ref requestScope);
                 return;
             }
             if (!TryConsumeCompletedDispatch(dispatchTask))
