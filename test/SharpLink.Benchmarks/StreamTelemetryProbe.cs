@@ -43,7 +43,7 @@ internal static class StreamTelemetryProbe
         Require(!SharpLinkTelemetry.ClientActivitySource.HasListeners() && !SharpLinkTelemetry.ServerActivitySource.HasListeners(),
             "standalone stream probe requires tracing off");
         Require(!requireCandidate || ObserveCombined is not null, "combined observation entry");
-        var client = (SharpLinkClient)SharpClientBuilder.Create().UseTcp("127.0.0.1", 1).Build();
+        var client = (SharpLinkClient)SharpClientBuilder.Create().UseTcp("127.0.0.1", 1).DisableRequestTimeout().Build();
         try
         {
             using var backend = new Moves();
@@ -111,13 +111,15 @@ internal static class StreamTelemetryProbe
             listener.Start();
 
             foreach (var server in new[] { true, false })
-            foreach (var abandon in new[] { false, true })
             {
-                var count = streams;
-                var mode = (server ? "server" : "duplex") + (abandon ? "-abandon" : "-sync");
-                Measure(mode, count, repetitions, false,
-                    () => RunWindow(client, backend, count, 4, server, true, abandon),
-                    Reset, () => ValidCounts(count, abandon ? count : 0, abandon ? count : 0));
+                foreach (var abandon in new[] { false, true })
+                {
+                    var count = streams;
+                    var mode = (server ? "server" : "duplex") + (abandon ? "-abandon" : "-sync");
+                    Measure(mode, count, repetitions, false,
+                        () => RunWindow(client, backend, count, 4, server, true, abandon),
+                        Reset, () => ValidCounts(count, abandon ? count : 0, abandon ? count : 0));
+                }
             }
 
             // Real suspension: the backend publishes only after the observation wrapper

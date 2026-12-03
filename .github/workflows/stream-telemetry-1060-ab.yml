@@ -43,7 +43,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: stream-telemetry-1060-ab
+          name: stream-telemetry-1060-ab-harness-fix
           path: ${{ runner.temp }}/stream-telemetry
   regression:
     runs-on: ubuntu-latest
