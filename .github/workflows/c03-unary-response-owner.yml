@@ -6,7 +6,18 @@ on:
     paths:
       - 'src/**'
       - 'eng/perf/c03-ready-context/run.py'
+      - 'eng/perf/c03-ready-context/review/**'
+      - 'test/SharpLink.UnitTests/Server/ServerFusedResponseOwnerTests.cs'
   workflow_dispatch:
+    inputs:
+      baseline:
+        description: 'Exact fetched current dev SHA (40 hex characters)'
+        required: true
+        type: string
+      dedicated:
+        description: 'Use pre-provisioned quiet sharplink-perf self-hosted runner (do not enable without runner)'
+        default: false
+        type: boolean
 permissions:
   contents: read
 jobs:
@@ -71,8 +82,8 @@ jobs:
           retention-days: 14
   paired:
     needs: [semantics, isolated]
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    runs-on: ${{ fromJSON(inputs.dedicated && '["self-hosted","linux","x64","sharplink-perf"]' || '["ubuntu-latest"]') }}
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -80,14 +91,42 @@ jobs:
       - uses: ./.github/actions/setup-dotnet
       - name: Validate harness syntax
         run: python3 -c "import ast,pathlib; ast.parse(pathlib.Path('eng/perf/c03-ready-context/run.py').read_text())"
-      - name: Long-window paired M01 experiment against current dev
-        run: python3 eng/perf/c03-ready-context/run.py --output "$RUNNER_TEMP/c03-ready-context-paired"
+      - name: Verify explicit current baseline and run once
+        env:
+          BASELINE: ${{ inputs.baseline || '2e0d28cc9fd99358ce6bac9807d6fd265c394012' }}
+          HOST_CLASS: ${{ inputs.dedicated && 'dedicated' || 'hosted' }}
+        run: |
+          git fetch origin dev:refs/remotes/origin/dev
+          python3 eng/perf/c03-ready-context/run.py --baseline "$BASELINE" --review-host "$HOST_CLASS" --output "$RUNNER_TEMP/c03-ready-context-paired"
       - name: Upload raw evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: c03-ready-context-paired-${{ github.sha }}
           path: ${{ runner.temp }}/c03-ready-context-paired/
+          if-no-files-found: warn
+          retention-days: 14
+  residency-latency:
+    needs: [semantics, isolated]
+    runs-on: ${{ fromJSON(inputs.dedicated && '["self-hosted","linux","x64","sharplink-perf"]' || '["ubuntu-latest"]') }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Independent resident pool and latency evidence
+        env:
+          BASELINE: ${{ inputs.baseline || '2e0d28cc9fd99358ce6bac9807d6fd265c394012' }}
+        run: |
+          git fetch origin dev:refs/remotes/origin/dev
+          python3 -B eng/perf/c03-ready-context/review/run.py --baseline "$BASELINE" --output "$RUNNER_TEMP/c03-owner-review"
+      - name: Upload resident and latency receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-owner-review-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-owner-review/
           if-no-files-found: warn
           retention-days: 14
   integration:
