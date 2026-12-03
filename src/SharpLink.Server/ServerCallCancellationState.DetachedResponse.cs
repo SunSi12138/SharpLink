@@ -26,13 +26,24 @@ internal sealed partial class ServerCallCancellationState
         SharpLinkServer server, ValueTask response,
         ref NStudyServerBindings.Use binding, ref IDisposable? requestScope)
     {
-        _detachedServer = server;
+        TransferDetachedOwnership(server, ref binding, ref requestScope);
         _detachedResponse = response;
+        ObserveDetachedCompletion();
+    }
+
+    private void TransferDetachedOwnership(
+        SharpLinkServer server, ref NStudyServerBindings.Use binding, ref IDisposable? requestScope)
+    {
+        _detachedServer = server;
         _detachedBinding = binding;
         _detachedRequestScope = requestScope;
         binding = default;
         requestScope = null;
+    }
 
+    private void ObserveDetachedCompletion()
+    {
+        var response = _detachedResponse;
         if (response.IsCompleted)
         {
             ConsumeDetachedResponse();
@@ -95,6 +106,7 @@ internal sealed partial class SharpLinkServer
     {
         internal bool Enabled = enabled;
         internal ServerCallCancellationState? State;
+        internal bool ReadyInvocation;
     }
 
     internal void CompleteDetachedResponse(ValueTask response, NStudyServerBindings.Use binding, IDisposable? requestScope)
