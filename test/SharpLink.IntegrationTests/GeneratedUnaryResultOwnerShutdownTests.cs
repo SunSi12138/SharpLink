@@ -101,7 +101,7 @@ public sealed partial class GeneratedUnaryResultOwnerTests
             var bytes = new ReadOnlySequence<byte>(listener.Snapshot());
             while (ProtocolV2FrameParser.TryReadFrame(ref bytes, limits, out var header, out _))
                 Require(unchecked((long)header.RequestId) != requestId ||
-                    header.Type is not (ProtocolV2FrameType.Response or ProtocolV2FrameType.Error),
+                    header.Type != ProtocolV2FrameType.Response,
                     "no response frame from the original invocation after shutdown");
             Require(bytes.IsEmpty, "all recorded server output parsed at shutdown");
         }
