@@ -1,0 +1,50 @@
+name: C03 Ready Handler Owner Experiment
+on:
+  push:
+    branches:
+      - 'experiment/c03-ready-handler-owner'
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Validate harness syntax
+        run: python3 -c "import ast,pathlib; ast.parse(pathlib.Path('eng/perf/c03-ready-handler/run.py').read_text())"
+      - name: Run paired M01 experiment against fused owner
+        run: python3 eng/perf/c03-ready-handler/run.py --output "$RUNNER_TEMP/c03-ready-handler-evidence"
+      - name: Upload raw evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-ready-handler-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-ready-handler-evidence/
+          if-no-files-found: warn
+          retention-days: 14
+  semantics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '8'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Unit tests
+        run: dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '8'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Integration tests
+        run: dotnet run --project test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj -c Release
