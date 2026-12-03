@@ -2,7 +2,10 @@ namespace SharpLink.Server;
 
 internal sealed partial class ServerCallCancellationState
 {
+    private static readonly ContextCallback ResumeReadyContext = static state =>
+        ((ServerCallCancellationState)state!).ResumeReadyInvocation();
     private Action? _readyInvocationContinuation;
+    private ExecutionContext? _readyExecutionContext;
     private ServerConnectionState? _readyConnection;
     private StripedLongMap<ServerCallCancellationState>? _readyCancellationMap;
     private IRpcByteBufferWriter? _readyWriter;
@@ -18,9 +21,11 @@ internal sealed partial class ServerCallCancellationState
         ValueTask invocation, ServerConnectionState connection,
         StripedLongMap<ServerCallCancellationState> cancellationMap,
         IRpcByteBufferWriter writer, PacketToken packet, ServerDispatchPermit permit,
-        SharpLinkMetadata? metadata, RpcMethodDescriptor method, CancellationToken invokeToken)
+        SharpLinkMetadata? metadata, RpcMethodDescriptor method, CancellationToken invokeToken,
+        ExecutionContext executionContext)
     {
         _detachedResponse = invocation;
+        _readyExecutionContext = executionContext;
         _readyConnection = connection;
         _readyCancellationMap = cancellationMap;
         _readyWriter = writer;
@@ -40,15 +45,25 @@ internal sealed partial class ServerCallCancellationState
         var invocation = _detachedResponse;
         if (invocation.IsCompleted)
         {
-            ResumeReadyInvocation();
+            ResumeReadyUnderContext();
             return;
         }
 
-        // The selected invocation needs no pushed call-context snapshot. Flow the
-        // request's existing ExecutionContext and do not capture a scheduler.
+        // The owner, not the ValueTask source, carries the request ExecutionContext.
+        // A source may be wrapped by its own async observer. Do not require that
+        // observer's registration flags to match ours. Do not capture a scheduler.
         // A racing callback may finish and return this state; no access afterwards.
-        invocation.ConfigureAwait(false).GetAwaiter().OnCompleted(
-            _readyInvocationContinuation ??= ResumeReadyInvocation);
+        invocation.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(
+            _readyInvocationContinuation ??= ResumeReadyUnderContext);
+    }
+
+    private void ResumeReadyUnderContext()
+    {
+        var context = _readyExecutionContext!;
+        _readyExecutionContext = null;
+        // Run restores the producer's ambient state even when it invokes the
+        // continuation inline. No owner access after the callback may publish it.
+        ExecutionContext.Run(context, ResumeReadyContext, this);
     }
 
     private void ResumeReadyInvocation()
