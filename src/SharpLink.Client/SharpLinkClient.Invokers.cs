@@ -26,9 +26,14 @@ internal sealed partial class SharpLinkClient
         {
             ValueTask<TResponse> invocation;
             if (telemetryEnabled)
-                invocation = StartObservedUnary(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken, metricIdentity)
+            {
+                var observed = StartObservedUnary(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken, metricIdentity)
                     .GetAwaiter().GetResult();
-            else if (interceptors.Count != 0)
+                return observed.OwnsLogicalCompletion
+                    ? observed.Invocation
+                    : CompleteLogicalInvocation(observed.Invocation);
+            }
+            if (interceptors.Count != 0)
                 invocation = InvokeUnaryInterceptedAsync(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken);
             else
                 invocation = InvokeUnaryWithOptionalRetryAsync(method, request, requestCodec, responseCodec, control, cancellationToken);
@@ -58,9 +63,14 @@ internal sealed partial class SharpLinkClient
         {
             ValueTask invocation;
             if (SharpLinkTelemetry.ClientCallsEnabled)
-                invocation = StartObservedOneWay(method, request, requestCodec, streams, interceptors, control, cancellationToken, metricIdentity)
+            {
+                var observed = StartObservedOneWay(method, request, requestCodec, streams, interceptors, control, cancellationToken, metricIdentity)
                     .GetAwaiter().GetResult();
-            else if (interceptors.Count != 0)
+                return observed.OwnsLogicalCompletion
+                    ? observed.Invocation
+                    : CompleteLogicalInvocation(observed.Invocation);
+            }
+            if (interceptors.Count != 0)
                 invocation = InvokeOneWayInterceptedAsync(method, request, requestCodec, streams, interceptors, control, cancellationToken);
             else
                 invocation = InvokeOneWayCoreAsync(method, request, requestCodec, streams, control, cancellationToken);
@@ -93,9 +103,14 @@ internal sealed partial class SharpLinkClient
         {
             ValueTask<TResponse> invocation;
             if (SharpLinkTelemetry.ClientCallsEnabled)
-                invocation = StartObservedClientStreaming(method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken, metricIdentity)
+            {
+                var observed = StartObservedClientStreaming(method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken, metricIdentity)
                     .GetAwaiter().GetResult();
-            else if (interceptors.Count != 0)
+                return observed.OwnsLogicalCompletion
+                    ? observed.Invocation
+                    : CompleteLogicalInvocation(observed.Invocation);
+            }
+            if (interceptors.Count != 0)
                 invocation = InvokeClientStreamingInterceptedAsync(method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken);
             else
                 invocation = InvokeClientStreamingCoreAsync(method, request, requestCodec, responseCodec, streams, control, cancellationToken);

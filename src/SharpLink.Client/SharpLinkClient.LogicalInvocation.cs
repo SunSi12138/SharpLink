@@ -49,6 +49,66 @@ internal sealed partial class SharpLinkClient
         finally { Interlocked.Decrement(ref _activeLogicalInvocations); }
     }
 
+    // No Activity is owned by these tails. Consume the underlying result exactly once,
+    // record the same terminal measurement, then release the logical count before publishing
+    // completion. Do not close a pooled builder over collectible result types.
+    private ValueTask<T> ObserveMetricsAndLogicalInvocation<T>(
+        ValueTask<T> invocation, SharpLinkTelemetry.CallScope scope)
+        => typeof(T).IsCollectible
+            ? AwaitMetricsAndLogicalInvocationAsync(invocation, scope)
+            : AwaitPooledMetricsAndLogicalInvocationAsync(invocation, scope);
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<T> AwaitPooledMetricsAndLogicalInvocationAsync<T>(
+        ValueTask<T> invocation, SharpLinkTelemetry.CallScope scope)
+    {
+        try
+        {
+            var result = await invocation.ConfigureAwait(false);
+            scope.Complete();
+            return result;
+        }
+        catch (Exception exception)
+        {
+            scope.Complete(exception);
+            throw;
+        }
+        finally { ReleaseDirectLogicalInvocation(); }
+    }
+
+    private async ValueTask<T> AwaitMetricsAndLogicalInvocationAsync<T>(
+        ValueTask<T> invocation, SharpLinkTelemetry.CallScope scope)
+    {
+        try
+        {
+            var result = await invocation.ConfigureAwait(false);
+            scope.Complete();
+            return result;
+        }
+        catch (Exception exception)
+        {
+            scope.Complete(exception);
+            throw;
+        }
+        finally { ReleaseDirectLogicalInvocation(); }
+    }
+
+    private async ValueTask ObserveMetricsAndLogicalInvocation(
+        ValueTask invocation, SharpLinkTelemetry.CallScope scope)
+    {
+        try
+        {
+            await invocation.ConfigureAwait(false);
+            scope.Complete();
+        }
+        catch (Exception exception)
+        {
+            scope.Complete(exception);
+            throw;
+        }
+        finally { ReleaseDirectLogicalInvocation(); }
+    }
+
     private IAsyncEnumerable<T> CompleteLogicalInvocation<T>(IAsyncEnumerable<T> invocation)
         => new LogicalInvocationAsyncEnumerable<T>(this, invocation);
 

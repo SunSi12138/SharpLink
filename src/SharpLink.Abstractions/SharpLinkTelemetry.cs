@@ -393,27 +393,38 @@ public static class SharpLinkTelemetry
         long requestId,
         RpcMetricIdentity? metricIdentity)
     {
-        if (!source.HasListeners() && !CallMetricsEnabled)
-            return default;
+        // Select trace creation at the call-start boundary. A Meter listener does not
+        // require Activity creation or trace-only tag enrichment.
+        if (!source.HasListeners())
+            return CallMetricsEnabled ? CallScope.Start(side, method, activity: null, metricIdentity) : default;
 
-        Activity? activity = null;
-        if (source.HasListeners())
+        return StartTracedCall(source, kind, side, method, requestId, metricIdentity);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static CallScope StartTracedCall(
+        ActivitySource source,
+        ActivityKind kind,
+        string side,
+        RpcMethodDescriptor method,
+        long requestId,
+        RpcMetricIdentity? metricIdentity)
+    {
+        var activity = SharpLinkTelemetryObserverIsolation.StartActivity(
+            source,
+            "sharplink.rpc",
+            kind);
+        if (activity is not null && activity.IsAllDataRequested)
         {
-            activity = SharpLinkTelemetryObserverIsolation.StartActivity(
-                source,
-                "sharplink.rpc",
-                kind);
-            if (activity is not null && activity.IsAllDataRequested)
-            {
-                activity.SetTag("rpc.system", "sharplink");
-                activity.SetTag("rpc.sharplink.contract_id", method.ContractId);
-                activity.SetTag("rpc.sharplink.method_id", method.MethodId);
-                activity.SetTag("rpc.sharplink.method_kind", method.Kind.ToString());
-                if (requestId != 0)
-                    activity.SetTag("rpc.sharplink.request_id", requestId);
-            }
+            activity.SetTag("rpc.system", "sharplink");
+            activity.SetTag("rpc.sharplink.contract_id", method.ContractId);
+            activity.SetTag("rpc.sharplink.method_id", method.MethodId);
+            activity.SetTag("rpc.sharplink.method_kind", method.Kind.ToString());
+            if (requestId != 0)
+                activity.SetTag("rpc.sharplink.request_id", requestId);
         }
 
+        // Sampling callbacks can enable instruments even when they decline the Activity.
         return CallScope.Start(side, method, activity, metricIdentity);
     }
 
@@ -532,6 +543,7 @@ public static class SharpLinkTelemetry
         }
 
         internal readonly bool IsEnabled => _side is not null;
+        internal readonly bool HasActivity => _activity is not null;
 
         internal readonly void SetTag(string key, object? value)
         {

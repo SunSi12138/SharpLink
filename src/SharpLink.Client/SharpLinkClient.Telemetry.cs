@@ -5,10 +5,12 @@ namespace SharpLink.Client;
 internal sealed partial class SharpLinkClient
 {
     // The async builder scopes the synchronous launch to a copy-on-write ExecutionContext.
-    // No launch may await: the caller immediately unwraps its result, the original observed
-    // RPC ValueTask. Its observer retains the RPC context; only the launch context is restored.
+    // No launch may await: the caller immediately unwraps its result. The boundary is also
+    // needed without an Activity because application-owned Meter callbacks can mutate ambient
+    // state. Metrics-only completion owns the existing logical count in the same observer;
+    // traced calls retain the separate outer logical observer after the context is restored.
 #pragma warning disable CS1998 // Deliberately synchronous async-method entry boundary.
-    private async ValueTask<ValueTask<TResponse>> StartObservedUnary<TRequest, TResponse>(
+    private async ValueTask<(ValueTask<TResponse> Invocation, bool OwnsLogicalCompletion)> StartObservedUnary<TRequest, TResponse>(
         RpcMethodDescriptor method,
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
@@ -33,12 +35,19 @@ internal sealed partial class SharpLinkClient
             {
                 invocation = InvokeUnaryWithOptionalRetryAsync(
                     method, request, requestCodec, responseCodec, control, cancellationToken);
-                // Only the result type closes the pooled state machine. A collectible result
-                // must not enter the builder's thread-static cache (dotnet/runtime#134983).
-                if (method.HasResponsePayload && !method.IsIdempotent && !typeof(TResponse).IsCollectible)
-                    return ObservePooledUnaryAsync(invocation, scope);
             }
-            return ObserveCallAsync(invocation, scope);
+            if (!scope.IsEnabled)
+                return (invocation, false);
+            if (!scope.HasActivity)
+                return (ObserveMetricsAndLogicalInvocation(invocation, scope), true);
+
+            // Keep the previous trace observer and the outer logical completion boundary.
+            // Only the result type closes the pooled state machine (dotnet/runtime#134983).
+            if (interceptors.Count == 0 && method.HasResponsePayload && !method.IsIdempotent &&
+                !typeof(TResponse).IsCollectible)
+                return (ObservePooledUnaryAsync(invocation, scope), false);
+
+            return (ObserveCallAsync(invocation, scope), false);
         }
         catch (Exception exception)
         {
@@ -47,7 +56,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private async ValueTask<ValueTask> StartObservedOneWay<TRequest, TStreams>(
+    private async ValueTask<(ValueTask Invocation, bool OwnsLogicalCompletion)> StartObservedOneWay<TRequest, TStreams>(
         RpcMethodDescriptor method,
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
@@ -75,7 +84,11 @@ internal sealed partial class SharpLinkClient
                     method,
                     request, requestCodec, streams, control, cancellationToken);
             }
-            return ObserveCallAsync(invocation, scope);
+            if (!scope.IsEnabled)
+                return (invocation, false);
+            if (!scope.HasActivity)
+                return (ObserveMetricsAndLogicalInvocation(invocation, scope), true);
+            return (ObserveCallAsync(invocation, scope), false);
         }
         catch (Exception exception)
         {
@@ -84,7 +97,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private async ValueTask<ValueTask<TResponse>> StartObservedClientStreaming<TRequest, TResponse, TStreams>(
+    private async ValueTask<(ValueTask<TResponse> Invocation, bool OwnsLogicalCompletion)> StartObservedClientStreaming<TRequest, TResponse, TStreams>(
         RpcMethodDescriptor method,
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
@@ -112,7 +125,11 @@ internal sealed partial class SharpLinkClient
                 invocation = InvokeClientStreamingCoreAsync(
                     method, request, requestCodec, responseCodec, streams, control, cancellationToken);
             }
-            return ObserveCallAsync(invocation, scope);
+            if (!scope.IsEnabled)
+                return (invocation, false);
+            if (!scope.HasActivity)
+                return (ObserveMetricsAndLogicalInvocation(invocation, scope), true);
+            return (ObserveCallAsync(invocation, scope), false);
         }
         catch (Exception exception)
         {
@@ -318,7 +335,7 @@ internal sealed partial class SharpLinkClient
         ClientCallLifetimeSource lifetimeSource,
         SharpLinkTelemetryDetailMode detailMode)
     {
-        if (detailMode != SharpLinkTelemetryDetailMode.Detailed)
+        if (!scope.HasActivity || detailMode != SharpLinkTelemetryDetailMode.Detailed)
             return;
 
         var value = lifetimeSource.ToTelemetryValue();
