@@ -123,7 +123,7 @@ internal static class OtelMeterEvidenceRunner
 
     private static MeterProvider CreateProvider(MetricReader reader, bool rollup)
     {
-        var builder = Sdk.CreateMeterProviderBuilder().AddMeter(SharpLinkTelemetry.Meter.Name);
+        var builder = OpenTelemetry.Sdk.CreateMeterProviderBuilder().AddMeter(SharpLinkTelemetry.Meter.Name);
         if (rollup)
         {
             // Explicit deployment tradeoff, never a SharpLink default: retain side/status
