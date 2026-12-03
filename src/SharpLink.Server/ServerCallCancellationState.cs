@@ -50,7 +50,7 @@ internal readonly struct ServerCallCancellationLease
 /// Owns cancellation, deadline timing and terminal-response eligibility for one server invocation.
 /// The first terminal source wins and all later sources become no-ops.
 /// </summary>
-internal sealed class ServerCallCancellationState : IDisposable
+internal sealed partial class ServerCallCancellationState : IDisposable
 {
     private const int MaxRetained = 4096;
     private const int ShardCount = 8;
@@ -152,6 +152,7 @@ internal sealed class ServerCallCancellationState : IDisposable
         state._decodedBytesPermit = null;
         state._disposeRequested = false;
         state._externalUsers = 0;
+        state._detachedResponseGate = 0;
         state._serverStoppingRegistration = default;
         state._connectionClosedRegistration = default;
         state._moduleDrainingRegistration = default;
@@ -473,8 +474,10 @@ internal sealed class ServerCallCancellationState : IDisposable
             executionLease.Dispose();
         }
 
-        // Pool synchronization never encloses resource cleanup or changes a live lease.
-        Retain(this);
+        // The detached response consumes the inner source and releases the binding/scope
+        // after physical cleanup. Do not publish the state to the pool until both exit.
+        // Normal calls still return directly after the original cleanup boundary.
+        RetainAfterPhysicalCleanup();
     }
 
     private static ServerCallCancellationState? TakeRetained()
