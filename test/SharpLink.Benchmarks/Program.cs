@@ -8,6 +8,13 @@ public static class Program
 {
     public static async Task Main(string[] args)
     {
+#if SHARPLINK_OTEL_EVIDENCE
+        if (args.Length > 0 && string.Equals(args[0], "--otel-meter-evidence", StringComparison.Ordinal))
+        {
+            OtelMeterEvidenceRunner.Run(args[1..]);
+            return;
+        }
+#endif
         if (args.Length > 0 && string.Equals(
             args[0], "--zstd-evidence", StringComparison.Ordinal))
         {
@@ -42,6 +49,11 @@ public static class Program
             args[0], "--wakeup-late-registration-evidence", StringComparison.Ordinal))
         {
             WakeupLateRegistrationEvidenceRunner.Run(args[1..]);
+            return;
+        }
+        if (args.Length > 0 && string.Equals(args[0], "--all-push-meter-diagnostic", StringComparison.Ordinal))
+        {
+            AllPushMeterAllocationProbe.RunDiagnostic(args[1..]);
             return;
         }
         if (args.Length > 0 && string.Equals(

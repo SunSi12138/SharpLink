@@ -35,3 +35,27 @@ MeterListener，同时启用全部 SharpLink instrument，核对 instrument 清�
 完整 RPC 使用 [M01 Meter 模式](rpc-allocation-baseline.md)，严格要求真实测量次数与物理
 drain；只有 `--require-zero` 的精确判定通过才能声称该明确 profile 的完整 RPC 零分配。
 当前异步、Streaming、第三方聚合及 exporter 不在全量 push 零分配结论之内。
+
+### Push 门禁的严格失败与归因
+
+全部三个 8,192 轮窗口的原始分配字节保存到 self-test.json 的
+`allPushMeterRawBytes`（也逐项记录在日志）；任意非零结果最终仍为 FAIL，即使
+后续窗口为零。正向注入对照和 Observable 轮询校验不改变原始三窗口判定。
+原负载、预热次数和默认 JIT 配置不变。
+
+独立诊断入口（Release、.NET 10 JIT）：
+
+```bash
+dll=test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll
+dotnet "$dll" --all-push-meter-diagnostic full
+DOTNET_TieredCompilation=0 DOTNET_TieredPGO=0 dotnet "$dll" --all-push-meter-diagnostic full
+dotnet "$dll" --all-push-meter-diagnostic groups
+DOTNET_TieredCompilation=0 DOTNET_TieredPGO=0 dotnet "$dll" --all-push-meter-diagnostic groups
+```
+
+固定诊断矩阵对默认/关闭 Tiered Compilation 分别执行三个新进程 full 负载以及一个独立
+groups 进程。分组覆盖 47 个 push instrument 的原始测量次数，细分到调用终态或 helper；
+另有状态名/Enum 与分配计数器对照。分别保存首次调用、预热、三个稳态窗口、独立新线程的
+首次与后续窗口的原始字节和测量计数校验结果。冷启动分配可以非零，分组与原负载的
+调用/inlining 形态不同，因此分组只用于诊断，不能覆盖 full FAIL。固定 Tier 的结果同样
+不能替代原默认门禁，也不能仅凭差异认定 JIT 是具体分配来源。任何 full 非零都保留失败状态。

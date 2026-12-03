@@ -97,7 +97,7 @@ internal static class AllocationGateRunner
         try
         {
             EnsureReleaseBuild();
-            RunPolicySelfTests();
+            RunPolicySelfTests(report);
             report.Passed = true;
         }
         catch (Exception exception)
@@ -455,9 +455,9 @@ internal static class AllocationGateRunner
         return selected;
     }
 
-    private static void RunPolicySelfTests()
+    private static void RunPolicySelfTests(AllocationGateReport report)
     {
-        AllPushMeterAllocationProbe.Run();
+        AllPushMeterAllocationProbe.Run(report.AllPushMeterRawBytes);
         MeterIdentityAllocationProbe.Run();
         ServerMetricsOwnerProbe.RunAsync().GetAwaiter().GetResult();
         StreamTelemetryProbe.Run();
@@ -664,6 +664,7 @@ internal static class AllocationGateRunner
         public DateTimeOffset StartedAtUtc { get; set; }
         public DateTimeOffset CompletedAtUtc { get; set; }
         public List<AllocationCaseReport> Cases { get; set; } = [];
+        public List<long> AllPushMeterRawBytes { get; } = [];
         public List<string> Errors { get; set; } = [];
     }
 

@@ -4,7 +4,8 @@ on:
     paths:
       - 'test/SharpLink.Benchmarks/RpcAllocationBaseline*.cs'
       - 'test/SharpLink.Benchmarks/RpcAllocationMeterWitness.cs'
-      - 'test/SharpLink.Benchmarks/AllPushMeterAllocationProbe.cs'
+      - 'test/SharpLink.Benchmarks/AllPushMeterAllocationProbe*.cs'
+      - 'test/SharpLink.Benchmarks/AllocationGateRunner.cs'
       - '.github/workflows/meter-enabled-rpc-allocation.yml'
   workflow_dispatch:
     inputs:
@@ -77,3 +78,46 @@ jobs:
         with:
           name: meter-rpc-${{ matrix.profile }}-c${{ matrix.concurrency }}
           path: ${{ runner.temp }}/meter-rpc
+  push-diagnostics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Build Release and record provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/meter-push"
+          git rev-parse HEAD | tee "$RUNNER_TEMP/meter-push/provenance.txt"
+          git rev-parse 'HEAD^{tree}' | tee -a "$RUNNER_TEMP/meter-push/provenance.txt"
+          dotnet --info | tee -a "$RUNNER_TEMP/meter-push/provenance.txt"
+          lscpu | tee -a "$RUNNER_TEMP/meter-push/provenance.txt"
+          dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -c Release -m:1 /nodeReuse:false
+          sha256sum test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll >> "$RUNNER_TEMP/meter-push/provenance.txt"
+      - name: Fixed diagnostic matrix (keep all windows and failures)
+        shell: bash
+        run: |
+          set -euo pipefail
+          dll=test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll
+          status=0
+          for jit in default fixed; do
+            if [[ "$jit" == default ]]; then
+              settings=(env -u DOTNET_TieredCompilation -u DOTNET_TieredPGO -u COMPlus_TieredCompilation -u COMPlus_TieredPGO)
+            else
+              settings=(env -u COMPlus_TieredCompilation -u COMPlus_TieredPGO DOTNET_TieredCompilation=0 DOTNET_TieredPGO=0)
+            fi
+            # Predetermined three fresh processes, not retry-until-green. Any nonzero
+            # full-window sample retains a failing exit status, even if others pass.
+            for trial in 1 2 3; do
+              "${settings[@]}" dotnet "$dll" --all-push-meter-diagnostic full 2>&1 | tee "$RUNNER_TEMP/meter-push/$jit-full-$trial.log" || status=1
+            done
+            # Separate process so the helper diagnosis does not pre-warm the strict gate.
+            "${settings[@]}" dotnet "$dll" --all-push-meter-diagnostic groups 2>&1 | tee "$RUNNER_TEMP/meter-push/$jit-groups.log" || status=1
+          done
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: meter-push-diagnostics
+          path: ${{ runner.temp }}/meter-push

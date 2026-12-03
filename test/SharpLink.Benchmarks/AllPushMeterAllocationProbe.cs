@@ -8,7 +8,7 @@ namespace SharpLink.Benchmarks;
 
 // Strict push-Meter emission gate. The census makes a newly added instrument require
 // an explicit exercised case; no unobserved or silently disabled instrument can pass.
-internal static class AllPushMeterAllocationProbe
+internal static partial class AllPushMeterAllocationProbe
 {
     private static readonly RpcMethodDescriptor Method = new(0x12345678, 0x76543210, RpcMethodKind.Unary,
         HasResponsePayload: true, HasClientStreams: false, HasMethodTimeout: false, MethodTimeout: null);
@@ -17,8 +17,9 @@ internal static class AllPushMeterAllocationProbe
     private static readonly Exception Cancellation = new OperationCanceledException("preallocated");
     private static readonly TimeSpan Duration = TimeSpan.FromMilliseconds(1);
 
-    internal static void Run()
+    internal static void Run(List<long>? rawSamples = null, bool groupedDiagnostics = false)
     {
+        rawSamples ??= new List<long>(3);
         Require(!SharpLinkTelemetry.ClientCallsEnabled && !SharpLinkTelemetry.ServerCallsEnabled,
             "requires no pre-existing RPC observers");
 
@@ -116,6 +117,12 @@ internal static class AllPushMeterAllocationProbe
             !SharpLinkTelemetry.ClientActivitySource.HasListeners() && !SharpLinkTelemetry.ServerActivitySource.HasListeners(),
             "all push instruments on, trace off");
 
+        if (groupedDiagnostics)
+        {
+            RunGroupedDiagnostics(entries);
+            return;
+        }
+
         const int rounds = 8192;
         Record(rounds);
         Verify(rounds, poll: false);
@@ -126,9 +133,9 @@ internal static class AllPushMeterAllocationProbe
         {
             Reset();
             var bytes = Measure(rounds, inject: false);
-            Verify(rounds, poll: false);
+            rawSamples.Add(bytes);
             Console.WriteLine($"[AllPushMeter] sample={i} instruments={pushCount} rounds={rounds} bytes={bytes}");
-            Require(IsZero(bytes), $"push sample {i} allocated {bytes} bytes");
+            Verify(rounds, poll: false);
         }
 
         // Same workload and exact predicate, with a positive control. Count and receipt
@@ -145,7 +152,11 @@ internal static class AllPushMeterAllocationProbe
         Reset();
         listener.RecordObservableInstruments();
         Verify(0, poll: true);
-        Console.WriteLine($"[AllPushMeter] PASS push={pushCount} observable={observableCount} (poll excluded from allocation window)");
+        // Do not discard any raw window or promote a later zero to a pass.
+        var passed = rawSamples.Count == 3 && rawSamples.All(IsZero);
+        Console.WriteLine($"[AllPushMeter] {(passed ? "PASS" : "FAIL")} push={pushCount} observable={observableCount} " +
+            $"rawBytes=[{string.Join(", ", rawSamples)}] (poll excluded from allocation window)");
+        Require(passed, $"all three push windows must be exactly zero; rawBytes=[{string.Join(", ", rawSamples)}]");
 
         void Reset()
         {
