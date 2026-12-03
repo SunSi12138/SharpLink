@@ -19,6 +19,14 @@ Generated ABI 与网络协议是独立版本轴：3.0 使用 **Protocol v2 / min
 
 发布要求验证当前 3.0 包的 Client/Server 互操作及拒绝路径的正确性。历史命名的 `eng/verify-protocol-v2-cross-version.sh` 实际从同一批当前包构建 Client/Server，覆盖双进程 Unary、Client/Server/Duplex Streaming 和 OneWay；它不是 2.0.3 ↔ 3.0 矩阵，不提供跨 major 成功互操作证据。该说明定义验证范围，不宣称任一候选已经通过。
 
+### 自定义客户端与测试替身：把业务契约注入应用
+
+2.x 的测试客户端可以用 `Get<T>()` 直接返回业务替身。3.0 的 `ISharpLinkClient` 和 `ISharpLinkMultiClusterClient` 默认在 `CreateProxy<T>()` 抛出 `NotSupportedException`。`RpcProxy<T>` 没有公开构造器，本地契约句柄也由框架签发；不能把已有的 `T` 包装成已准备的代理。
+
+业务代码改为接收契约接口（例如 `IOrders`）或应用自己的门面。生产启动时调用 `var proxy = client.CreateProxy<IOrders>();`，连接就绪后执行 `await proxy.PrepareAsync(timeout, cancellationToken);`，再注入 `proxy.Service`；单元测试直接注入实现 `IOrders` 的替身。
+
+如果保留客户端包装器，它可以把 `CreateProxy<T>(options)` 原样转发给内层框架客户端并返回该代理，调用方仍须准备它。版本清单与换代协调是另一条边界：`GetLocalVersionInventory()`、`JoinVersionChangeAsync(...)` 等扩展方法要求接收者是内建客户端。需要这些能力时，由应用门面显式在真实内层客户端上调用。
+
 ### 生成式 Codec：空集合身份
 
 托管元素的空数组、`Memory<T>` 和 `ReadOnlyMemory<T>` 解码结果可能复用同一空数组。因此，重复解码不保证得到不同的数组引用，空 Memory 之间的 `Equals` 也可能从不等变为相等。不要把空结果作为并发锁、请求身份或唯一字典键；区分调用时应使用显式标识。
