@@ -110,6 +110,7 @@ internal sealed class RpcAllocationBaselineFixture : IAsyncDisposable
             _server.PendingCallAdmissionsForDiagnostics,
             _serverConnection.ActiveCalls,
             _serverConnection.CallCancellations.Count,
+            _serverConnection.NStudyBindings.Snapshot().Users,
             _serverConnection.Session.QueuedSendBytes,
             _serverConnection.Session.HasPendingSendPumpIdleWait);
     }
@@ -142,12 +143,13 @@ internal sealed class RpcAllocationBaselineFixture : IAsyncDisposable
     internal readonly record struct DrainState(
         bool SameConnection, int LogicalCalls, int PendingCalls, int ClientReservations,
         long ClientSendBytes, bool ClientSendIdle, int GlobalServerCalls, int PendingServerAdmissions,
-        int ServerConnectionCalls, int ServerCancellations, long ServerSendBytes, bool ServerSendIdle)
+        int ServerConnectionCalls, int ServerCancellations, int ServerBindingUsers,
+        long ServerSendBytes, bool ServerSendIdle)
     {
         internal bool IsDrained => SameConnection && LogicalCalls == 0 && PendingCalls == 0 &&
             ClientReservations == 0 && ClientSendBytes == 0 && ClientSendIdle &&
             GlobalServerCalls == 0 && PendingServerAdmissions == 0 && ServerConnectionCalls == 0 &&
-            ServerCancellations == 0 && ServerSendBytes == 0 && ServerSendIdle;
+            ServerCancellations == 0 && ServerBindingUsers == 0 && ServerSendBytes == 0 && ServerSendIdle;
     }
 }
 
