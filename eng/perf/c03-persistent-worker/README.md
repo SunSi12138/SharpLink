@@ -51,3 +51,64 @@ fails, reject or isolate a new hypothesis; do not merge this draft.
 
 Parent #1064 review follow-up is independent, not part of this experimental comparison.
 Reconcile the stack after review; no automatic merge.
+
+
+## R2: direct rearm of a neutral-context state machine (independent hypothesis)
+
+R1 at 09e3589a0b43356f2b3c62240305f252bd1b1b2e [47153168328](https://github.com/SunSi12138/SharpLink/actions/runs/47153168328)
+was **STOP_AB**: 32.288738 -> 0.620548 B/RPC, QPS -3.021236%, CPU/RPC +3.378495%.
+A/A and all 3458 correctness tests passed, but both timing thresholds failed, so no BA
+or sync candidate receipt exists. Trace 198 -> 4 queued work-item ticks, total 201 -> 5.
+[Raw failure](https://github.com/SunSi12138/SharpLink/actions/runs/47153168328/artifacts/15749399999)
+and [trace](https://github.com/SunSi12138/SharpLink/actions/runs/47153168328/artifacts/15749692789)
+remain immutable; no rounding, waiver or repeat of the old candidate.
+
+R2 changes only the generated private owner mechanism. R1 needed two state-machine
+advances per RPC (wake and handler completion), a separate wake source, additional
+synchronization, and request/neutral context restores. Try removing the park/wake
+await entirely. A stable reference-type IAsyncStateMachine directly re-arms the
+actual configured ValueTask awaiter using public AsyncTaskMethodBuilder.Start and
+AwaitUnsafeOnCompleted. One box may remain live for the owner's lifetime, not one
+logical Task per RPC; its Task is never exposed to callers. The public builder may
+recognize the actual awaiter and use its optimized scheduling path. This is an
+experiment in explicit builder usage, not a guarantee of the CLR implementation.
+No private CLR APIs, reflection, UnsafeAccessor or private field assumptions in product.
+
+Capture the neutral context once per eligible closed owner type on an unflowed
+ThreadPool callback. Only when the current captured context is the exact neutral
+snapshot may the long-lived builder register. Reference identity is just a conservative
+optimization hint: missing or differing context uses the earlier #1065 cached
+delegate path, with explicit context restoration and no request context captured
+by the long-lived builder. The builder Start boundary restores synchronous caller
+ambient changes; neutral completion relies on normal builder context restoration.
+Non-neutral requests may retain the 32 B queue-wrapper cost rather than risk
+capturing a request in a long-lived runtime object. Suppressed-flow, already completed,
+collectible and ineligible shapes keep existing fallbacks. No global thread-local
+request cache or per-request background thread.
+
+The rental is not published to its consumer before registration returns. The
+completion callback clears all request fields before signaling output; return
+requires original publication and consumer exits. The completed callback does
+no further owner work after the return boundary. The private builder is neither
+reset nor completed on ordinary reuse and always carries neutral context. If the
+bounded 64-slot pool cannot retain the owner, end the private builder lifetime.
+This avoids retaining excess live builder tasks under async diagnostics. Runtime
+version, debugger behavior, NativeAOT and resident/latency cost remain review risks;
+no shipping acceptance based solely on this experiment.
+
+Tests retain all original forced-pending, completion race, error, context, and
+weak-reference assertions. A unique closed long result pool on an unflowed thread
+explicitly observes the initialized neutral snapshot and armed generated builder.
+It verifies same owner/builder/registration state on successive neutral calls,
+interleaves non-neutral context, checks that request objects can be collected,
+exercises asynchronous and registration-race completion, and forces one neutral
+publication to remain active while 96 other owners are rented and consumed.
+No assertion that arbitrary CLR continuation flags must equal previous flags.
+Only generated owner fields are reflected for tests, not CLR private fields.
+
+Compare R2 to exactly the same validated #1066 parent
+127802583e70c0ed44dba53de54f3f3f30838d2f using the **unchanged** paired script, input
+fixture, thresholds, runtime configuration, windows and first-stop rule. Separate
+allocation-stack diagnostics categorize persistent frames and queue wrappers.
+The original R1 evidence does not qualify R2. Correctness must pass before either
+experiment. Non-neutral workload costs and retention are separate review obligations.
