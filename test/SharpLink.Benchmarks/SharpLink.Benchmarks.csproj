@@ -5,7 +5,16 @@
     <EmitCompilerGeneratedFiles>true</EmitCompilerGeneratedFiles>
     <CompilerGeneratedFilesOutputPath>$(BaseIntermediateOutputPath)Generated</CompilerGeneratedFilesOutputPath>
     <DefineConstants Condition="'$(Configuration)' == 'Release'">$(DefineConstants);SHARPLINK_RELEASE_BUILD</DefineConstants>
+    <DefineConstants Condition="'$(SharpLinkOtelEvidence)' == 'true'">$(DefineConstants);SHARPLINK_OTEL_EVIDENCE</DefineConstants>
   </PropertyGroup>
+
+  <ItemGroup Condition="'$(SharpLinkOtelEvidence)' == 'true'">
+    <PackageReference Include="OpenTelemetry" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(SharpLinkOtelEvidence)' != 'true'">
+    <Compile Remove="OtelMeterEvidenceRunner.cs" />
+  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\SharpLink.Abstractions\SharpLink.Abstractions.csproj" />
