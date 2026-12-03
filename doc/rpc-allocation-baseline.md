@@ -10,7 +10,7 @@ Use a clean checkout, the SDK in `global.json`, and a quiet Linux x64 machine. R
 in a fresh process. This initial matrix uses .NET 10 JIT, Balanced runtime profile, one prepared
 physical TCP loopback Session, and static generated non-idempotent Unary with two `int` arguments
 and one `int` result. Neither peer enables a retry policy, custom admission, compression,
-interceptors, caller cancellation, or telemetry listeners. The regular server capacity permit
+interceptors, caller cancellation, or Activity listeners. Meter is off by default. The regular server capacity permit
 still applies. There is no allocating payload object or per-call workload delegate.
 
 ```bash
@@ -18,6 +18,33 @@ eng/run-rpc-allocation-baseline.sh /tmp/m01-sync-timed --profile sync-timed
 eng/run-rpc-allocation-baseline.sh /tmp/m01-pending-timed --profile pending-timed
 eng/run-rpc-allocation-baseline.sh /tmp/m01-sync-untimed --profile sync-untimed
 ```
+
+### Meter-enabled receipt and strict zero
+
+Run the same physical and logical workload with the real SharpLink Meter enabled:
+
+```bash
+eng/run-rpc-allocation-baseline.sh /tmp/m01-meter-sync --profile sync-timed --meter on --concurrency 8
+eng/run-rpc-allocation-baseline.sh /tmp/m01-meter-zero --profile sync-timed --meter on --concurrency 8 --require-zero
+```
+
+The listener attaches after Prepare and subscribes to every instrument of the exact SharpLink
+Meter instance. Its callback uses preallocated counters and validates successful call metrics
+on each peer (started/completed, both active deltas, duration), the registered numeric tag
+values and reference identities, one physical attempt per logical RPC, and no unexpected
+failure/retry/abandonment. All non-call instruments are enabled; observable instruments
+are not polled. No exporter, aggregation provider or Activity listener is installed. The
+schema-v2 report identifies Meter mode and preserves per-window meter receipts. Meter Off
+requires the same sources to be disabled and zero witnessed call measurements. Invalid
+counts or tags invalidate the receipt even if raw allocation is zero.
+
+The existing exact whole-process zero predicate applies unchanged to either mode.
+The automated matrix checks receipts; the strict opt-in `--require-zero` returns failure
+for both FAIL and INCONCLUSIVE, without subtracting harness or Meter Off bytes. The
+separate all-push allocation gate enforces zero raw bytes for warmed metric emission,
+not for the entire RPC. Do not turn a nonzero pending or synchronous RPC baseline into a
+zero-allocation claim. Compare timing only with a separately controlled performance study:
+the witness itself adds synchronous callback work.
 
 Timed profiles use the client builder's recommended 30-second deadline; untimed explicitly
 disables it. `--concurrency 1` is a separate comparison, not part of a c8 result. Default counts

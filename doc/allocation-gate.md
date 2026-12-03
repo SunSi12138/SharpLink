@@ -22,3 +22,40 @@ send-pump idle/wake 场景在 setup 中用空 flush marker 启动惰性发送泵
 失败时保留原始报告、准确源码 tree 和 runtime 版本，再比较异常样本的耗时、GC 和调度变化。如仍不能解释，应单独收集 allocation trace 检查实际分配类型和调用栈。trace 会干扰测量；采样事件代表分配区间，不能把事件的整个 allocation amount 都归为该事件显示的单个对象类型。带 trace 的结果用于诊断，不能作为正式预算证书。
 
 定位原因后在准确候选上重新验证。不能通过提高预算、删异常样本、只检查中位数或反复重跑到通过来消除一次尚未解释的失败。
+
+## Meter Enabled 门禁
+
+现有独立 `--allocation-gate-self-test` 增加全量 push instrument 分配门禁。使用真实
+MeterListener，同时启用全部 SharpLink instrument，核对 instrument 清单和每项测量次数。
+预热之后三次原始线程分配增量必须全部为 0；同一负载注入分配的正向对照必须被同一零分配
+谓词拒绝。覆盖成功、预构造失败/取消、传输与 SharedMemory 计数、admission、retry、
+连接和拓扑更新等 push helper。Observable instrument 只核对独立轮询的测量次数，不把轮询
+成本计入 push 证书；既有 capacity/status/identity 测试继续核对具体标签类型与语义。
+
+完整 RPC 使用 [M01 Meter 模式](rpc-allocation-baseline.md)，严格要求真实测量次数与物理
+drain；只有 `--require-zero` 的精确判定通过才能声称该明确 profile 的完整 RPC 零分配。
+当前异步、Streaming、第三方聚合及 exporter 不在全量 push 零分配结论之内。
+
+### Push 门禁的严格失败与归因
+
+全部三个 8,192 轮窗口的原始分配字节保存到 self-test.json 的
+`allPushMeterRawBytes`（也逐项记录在日志）；任意非零结果最终仍为 FAIL，即使
+后续窗口为零。正向注入对照和 Observable 轮询校验不改变原始三窗口判定。
+原负载、预热次数和默认 JIT 配置不变。
+
+独立诊断入口（Release、.NET 10 JIT）：
+
+```bash
+dll=test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll
+dotnet "$dll" --all-push-meter-diagnostic full
+DOTNET_TieredCompilation=0 DOTNET_TieredPGO=0 dotnet "$dll" --all-push-meter-diagnostic full
+dotnet "$dll" --all-push-meter-diagnostic groups
+DOTNET_TieredCompilation=0 DOTNET_TieredPGO=0 dotnet "$dll" --all-push-meter-diagnostic groups
+```
+
+固定诊断矩阵对默认/关闭 Tiered Compilation 分别执行三个新进程 full 负载以及一个独立
+groups 进程。分组覆盖 47 个 push instrument 的原始测量次数，细分到调用终态或 helper；
+另有状态名/Enum 与分配计数器对照。分别保存首次调用、预热、三个稳态窗口、独立新线程的
+首次与后续窗口的原始字节和测量计数校验结果。冷启动分配可以非零，分组与原负载的
+调用/inlining 形态不同，因此分组只用于诊断，不能覆盖 full FAIL。固定 Tier 的结果同样
+不能替代原默认门禁，也不能仅凭差异认定 JIT 是具体分配来源。任何 full 非零都保留失败状态。
