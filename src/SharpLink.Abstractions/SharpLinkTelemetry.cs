@@ -331,12 +331,49 @@ public static class SharpLinkTelemetry
     }
 
     internal static void RecordSharedMemoryConnection(string side, int capacity)
-        => SharpLinkTelemetryObserverIsolation.Add(
+    {
+        // Do not box or initialize the capacity cache before the listener guard.
+        if (!SharedMemoryConnections.Enabled)
+            return;
+
+        SharpLinkTelemetryObserverIsolation.Add(
             SharedMemoryConnections,
             1,
             new KeyValuePair<string, object?>("rpc.side", side),
-            new KeyValuePair<string, object?>("sharplink.shared_memory.capacity", capacity),
+            new KeyValuePair<string, object?>("sharplink.shared_memory.capacity", SharedMemoryCapacityTags.Get(capacity)),
             new KeyValuePair<string, object?>("sharplink.shared_memory.notification_backend", "named-pipe-control"));
+    }
+
+    private static class SharedMemoryCapacityTags
+    {
+        // SharedMemoryTransportOptions validates the 13 powers of two from 64 KiB to
+        // 256 MiB. Keep this cache bounded, and preserve the int tag for any other input.
+        private const int MinShift = 16;
+        private const int MaxShift = 28;
+        private static readonly object[] Boxes = CreateBoxes();
+
+        // Do not mark this type beforefieldinit: initialization is listener-driven.
+        static SharedMemoryCapacityTags() { }
+
+        internal static object Get(int capacity)
+        {
+            if (capacity >= (1 << MinShift) && capacity <= (1 << MaxShift) &&
+                System.Numerics.BitOperations.IsPow2(capacity))
+            {
+                return Boxes[System.Numerics.BitOperations.Log2((uint)capacity) - MinShift];
+            }
+
+            return capacity;
+        }
+
+        private static object[] CreateBoxes()
+        {
+            var boxes = new object[MaxShift - MinShift + 1];
+            for (var i = 0; i < boxes.Length; i++)
+                boxes[i] = 1 << (MinShift + i);
+            return boxes;
+        }
+    }
 
     internal static void RecordSharedMemoryDirectWriteBytes(long bytes)
         => RecordPositive(SharedMemoryDirectWriteBytes, bytes);
@@ -571,7 +608,7 @@ public static class SharpLinkTelemetry
             else
             {
                 RecordCallMetric(FailedCalls, 1, side, ref _ids, status);
-                _activity?.SetStatus(ActivityStatusCode.Error, status?.ToString());
+                _activity?.SetStatus(ActivityStatusCode.Error, GetMetricStatusName(status.GetValueOrDefault()));
                 _activity?.SetTag("error.type", exception.GetType().FullName);
                 if (status == SharpLinkErrorCode.ResourceExhausted)
                 {
@@ -611,23 +648,24 @@ public static class SharpLinkTelemetry
 
         internal void Complete(Exception? exception = null)
         {
-            if (_completed)
+            // A declined or absent Activity has no terminal status to format.
+            if (_completed || _activity is null)
                 return;
             _completed = true;
             if (exception is null)
             {
-                _activity?.SetStatus(ActivityStatusCode.Ok);
+                _activity.SetStatus(ActivityStatusCode.Ok);
             }
             else
             {
                 var status = exception switch
                 {
-                    SharpLinkException sharpLinkException => sharpLinkException.Code.ToString(),
-                    OperationCanceledException => SharpLinkErrorCode.Cancelled.ToString(),
-                    _ => SharpLinkErrorCode.Internal.ToString()
+                    SharpLinkException sharpLinkException => sharpLinkException.Code,
+                    OperationCanceledException => SharpLinkErrorCode.Cancelled,
+                    _ => SharpLinkErrorCode.Internal
                 };
-                _activity?.SetStatus(ActivityStatusCode.Error, status);
-                _activity?.SetTag("error.type", exception.GetType().FullName);
+                _activity.SetStatus(ActivityStatusCode.Error, GetMetricStatusName(status));
+                _activity.SetTag("error.type", exception.GetType().FullName);
             }
             SharpLinkTelemetryObserverIsolation.DisposeActivity(_activity);
         }

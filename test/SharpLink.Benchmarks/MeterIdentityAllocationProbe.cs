@@ -20,6 +20,8 @@ internal static class MeterIdentityAllocationProbe
         if (SharpLinkTelemetry.ServerCallsEnabled)
             throw new InvalidOperationException("Rejection lookup requires call metrics and tracing to be disabled before the probe.");
 
+        MeterTagAllocationProbe.Run();
+
         using var listener = new MeterListener();
         listener.InstrumentPublished = static (instrument, owner) =>
         {
