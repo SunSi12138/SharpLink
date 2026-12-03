@@ -24,7 +24,8 @@ public sealed class StreamMoveSingleConsumptionTests
         var source = new CompletedMoves();
         var method = new RpcMethodDescriptor(1, 3, RpcMethodKind.ServerStreaming,
             HasResponsePayload: true, HasClientStreams: false, HasMethodTimeout: false, MethodTimeout: null);
-        var stream = ObserveStream<int>(null, method, source, ClientCallLifetimeSource.None, SharpLinkTelemetryDetailMode.Detailed);
+        var stream = ObserveStream<int>(null, method, source, ClientCallLifetimeSource.None,
+            SharpLinkTelemetryDetailMode.Detailed, new RpcMetricIdentity(method));
         await VerifyMoves(stream, source);
     }
 
@@ -51,7 +52,8 @@ public sealed class StreamMoveSingleConsumptionTests
 
     [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "ObserveStream")]
     private static extern IAsyncEnumerable<T> ObserveStream<T>(SharpLinkClient? declaringType, RpcMethodDescriptor method,
-        IAsyncEnumerable<T> stream, ClientCallLifetimeSource lifetimeSource, SharpLinkTelemetryDetailMode detailMode);
+        IAsyncEnumerable<T> stream, ClientCallLifetimeSource lifetimeSource, SharpLinkTelemetryDetailMode detailMode,
+        RpcMetricIdentity? metricIdentity);
 
     private sealed class CompletedMoves : IAsyncEnumerable<int>, IAsyncEnumerator<int>, IValueTaskSource<bool>
     {

@@ -457,6 +457,8 @@ internal static class AllocationGateRunner
 
     private static void RunPolicySelfTests()
     {
+        MeterIdentityAllocationProbe.Run();
+
         if (ComputeBytesPerOperation(0, 100, 100) != 0)
             throw new InvalidOperationException("Zero-allocation self-test failed.");
 

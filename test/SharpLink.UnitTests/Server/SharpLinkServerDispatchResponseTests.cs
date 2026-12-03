@@ -35,6 +35,12 @@ public partial class SharpLinkServerInvocationTests
             ?? throw new Exception("cannot find leased invocation path");
         Ensure(new ThrowingStub().TryPrepareMethod(1, out var prepared), "the fixture exposes its executor");
 
+        // The invocation entry now carries its registered numeric metric identity.
+        var invocationMethod = Activator.CreateInstance(method.GetParameters()[^1].ParameterType,
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, binder: null,
+            args: [prepared.Descriptor, new RpcMetricIdentity(prepared.Descriptor)], culture: null)
+            ?? throw new Exception("cannot construct the registered invocation method");
+
         Exception failure;
         try
         {
@@ -50,7 +56,7 @@ public partial class SharpLinkServerInvocationTests
                 CancellationToken.None,
                 new SharpLinkCallContextSnapshot(session.Id, authentication: null),
                 false,
-                prepared.Descriptor
+                invocationMethod
             ])!;
             await invocation;
             throw new Exception("expected leased invocation failure");
