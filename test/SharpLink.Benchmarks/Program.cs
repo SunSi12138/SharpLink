@@ -56,6 +56,11 @@ public static class Program
             AllPushMeterAllocationProbe.RunDiagnostic(args[1..]);
             return;
         }
+        if (args.Length > 0 && string.Equals(args[0], "--observable-meter-evidence", StringComparison.Ordinal))
+        {
+            ObservableMeterAllocationProbe.RunEvidence(args[1..]);
+            return;
+        }
         if (args.Length > 0 && string.Equals(
             args[0], "--allocation-gate-self-test", StringComparison.Ordinal))
         {

@@ -104,6 +104,15 @@ SDK 1.21.0 的并发 Collect/ForceFlush 可能合并到正在结束的旧采集�
 分配与独立 collection 成本，不做相减归因。参考
 [OTel .NET SDK View 配置](https://github.com/open-telemetry/opentelemetry-dotnet/blob/core-1.21.0/docs/metrics/customizing-the-sdk/README.md)。
 
+### Observable Meter
+
+五个 endpoint/connection 累积 ObservableUpDownCounter 保持原有无标签 long
+标量回调。实际 .NET 10.0.15 的 MeterListener 轮询对照中，原实现已在普通、回调重入
+和独立线程并发的预热后窗口实现 0 B；自定义复用枚举器未减少分配且增加 CPU 开销，
+因此不采用。独立分配门禁核对全部五项的读数、类型、unit、空标签和次数，并保留
+并发、重入、异常恢复与延迟订阅的验证。零分配结论仅限实测 runtime 与稳态轮询窗口，
+不包括首次初始化、其他 runtime 或 SDK collection/export。
+
 ## 日志
 
 `LogEvents` 为 connection、RPC、stream、transport、server、client 分配稳定数字区间。结构化模板字段保持固定；不要把 token、anonymous-pipe handle 或未经清理的 metadata 写入日志。
