@@ -1,0 +1,41 @@
+name: Stream Method Capture A-B
+
+on:
+  push:
+    branches: [experiment/stream-method-capture-ab]
+
+permissions:
+  contents: read
+
+jobs:
+  local-probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Build isolated source-layout probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          lscpu
+          dotnet --info
+          d="$RUNNER_TEMP/stream-method-capture"
+          mkdir -p "$d"
+          cp eng/stream-method-capture-ab/Program.cs "$d/"
+          python3 - "$d" <<'PY'
+          import sys
+          from pathlib import Path
+          out = Path(sys.argv[1])
+          descriptor = Path("src/SharpLink.Abstractions/IRpcChannel.cs").read_text(encoding="utf-8-sig")
+          descriptor = descriptor.split("/// <summary>Represents a generated request with no business fields.</summary>")[0]
+          identity = Path("src/SharpLink.Abstractions/SharpLinkTelemetry.cs").read_text(encoding="utf-8-sig")
+          identity = identity[identity.index("internal sealed class RpcMetricIdentity("):].replace("internal sealed class RpcMetricIdentity", "internal class RpcMetricIdentity", 1)
+          (out / "ProductionTypes.cs").write_text("using System;\n" + descriptor + "\n" + identity)
+          (out / "Probe.csproj").write_text('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><Nullable>enable</Nullable><Optimize>true</Optimize></PropertyGroup></Project>')
+          PY
+          dotnet build "$d/Probe.csproj" -c Release
+      - name: Run A-B with fixed optimized JIT tier
+        shell: bash
+        run: |
+          DOTNET_TieredCompilation=0 dotnet "$RUNNER_TEMP/stream-method-capture/bin/Release/net10.0/Probe.dll"
