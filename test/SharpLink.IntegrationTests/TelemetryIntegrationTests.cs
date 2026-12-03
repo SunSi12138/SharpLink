@@ -23,6 +23,35 @@ public class TelemetryIntegrationTests
                     static pair => pair.Value?.ToString())))
         };
         ActivitySource.AddActivityListener(activityListener);
+        var measurements = new ConcurrentQueue<(string Name, double Value, string? Status)>();
+        using var meter = new MeterListener();
+        meter.InstrumentPublished = static (instrument, owner) =>
+        {
+            if (ReferenceEquals(instrument.Meter, SharpLinkTelemetry.Meter) &&
+                instrument.Name is "sharplink.calls.started" or "sharplink.calls.completed" or
+                    "sharplink.calls.failed" or "sharplink.calls.active" or "sharplink.calls.duration" or
+                    "sharplink.calls.abandoned")
+                owner.EnableMeasurementEvents(instrument);
+        };
+        void Observe(Instrument instrument, double value, ReadOnlySpan<KeyValuePair<string, object?>> tags)
+        {
+            string? side = null;
+            string? status = null;
+            foreach (var tag in tags)
+            {
+                if (tag.Key == "rpc.side")
+                    side = tag.Value as string;
+                else if (tag.Key == "rpc.sharplink.status")
+                    status = tag.Value as string;
+                else if (tag.Key == "rpc.sharplink.termination_reason")
+                    status = tag.Value as string;
+            }
+            if (side == "client")
+                measurements.Enqueue((instrument.Name, value, status));
+        }
+        meter.SetMeasurementEventCallback<long>((instrument, value, tags, _) => Observe(instrument, value, tags));
+        meter.SetMeasurementEventCallback<double>((instrument, value, tags, _) => Observe(instrument, value, tags));
+        meter.Start();
 
         await using var harness = await TelemetryHarness.CreateAsync();
         var service = await harness.Client.PrepareTestServiceAsync<IInterceptorTestService>();
@@ -41,6 +70,15 @@ public class TelemetryIntegrationTests
         Ensure(streamingActivity.Tags.TryGetValue("error.type", out var errorType) &&
                errorType == typeof(OperationCanceledException).FullName,
             "consumer-abandoned Client stream activity should retain cancellation identity");
+        Ensure(measurements.Count(x => x.Name == "sharplink.calls.started") == 1 &&
+               measurements.Count(x => x.Name == "sharplink.calls.failed" && x.Status == "Cancelled") == 1 &&
+               measurements.Count(x => x.Name == "sharplink.calls.duration" && x.Status == "Cancelled") == 1 &&
+               measurements.Count(x => x.Name == "sharplink.calls.abandoned" && x.Status == "consumer_abandoned") == 1 &&
+               measurements.All(x => x.Name != "sharplink.calls.completed") &&
+               measurements.Where(x => x.Name == "sharplink.calls.active").Sum(x => x.Value) == 0,
+            "consumer abandonment retains exact cancellation, duration, active and abandoned metrics");
+        Ensure(((ISharpLinkClientDrainInspector)harness.Client).ActiveCallCount == 0,
+            "early ServerStreaming disposal releases logical ownership");
     }
 
     [Test]
