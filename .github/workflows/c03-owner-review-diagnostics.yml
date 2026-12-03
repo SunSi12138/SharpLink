@@ -1,0 +1,44 @@
+name: C03 Response Owner Review Diagnostics
+on:
+  push:
+    branches:
+      - 'perf/c03-unary-response-owner'
+    paths:
+      - 'eng/perf/c03-ready-context/review/**'
+      - '.github/workflows/c03-owner-review-diagnostics.yml'
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: 'Exact current dev SHA'
+        required: true
+        type: string
+      dedicated:
+        description: 'Use pre-provisioned quiet sharplink-perf runner only when available'
+        default: false
+        type: boolean
+permissions:
+  contents: read
+jobs:
+  residency-latency:
+    runs-on: ${{ fromJSON(inputs.dedicated && '["self-hosted","linux","x64","sharplink-perf"]' || '["ubuntu-latest"]') }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Independent resident pool and latency evidence
+        env:
+          BASELINE: ${{ inputs.baseline || '2e0d28cc9fd99358ce6bac9807d6fd265c394012' }}
+          HOST_CLASS: ${{ inputs.dedicated && 'dedicated' || 'hosted' }}
+        run: |
+          git fetch origin dev:refs/remotes/origin/dev
+          python3 -B eng/perf/c03-ready-context/review/run.py --baseline "$BASELINE" --host-class "$HOST_CLASS" --output "$RUNNER_TEMP/c03-owner-review"
+      - name: Upload resident and latency receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-owner-review-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-owner-review/
+          if-no-files-found: warn
+          retention-days: 14

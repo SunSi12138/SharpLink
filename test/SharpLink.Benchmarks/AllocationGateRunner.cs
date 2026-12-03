@@ -458,6 +458,7 @@ internal static class AllocationGateRunner
     private static void RunPolicySelfTests(AllocationGateReport report)
     {
         AllPushMeterAllocationProbe.Run(report.AllPushMeterRawBytes);
+        ObservableMeterAllocationProbe.Run(report.ObservableMeterSamples);
         MeterIdentityAllocationProbe.Run();
         ServerMetricsOwnerProbe.RunAsync().GetAwaiter().GetResult();
         StreamTelemetryProbe.Run();
@@ -665,6 +666,7 @@ internal static class AllocationGateRunner
         public DateTimeOffset CompletedAtUtc { get; set; }
         public List<AllocationCaseReport> Cases { get; set; } = [];
         public List<long> AllPushMeterRawBytes { get; } = [];
+        public List<ObservableMeterAllocationProbe.PollSample> ObservableMeterSamples { get; } = [];
         public List<string> Errors { get; set; } = [];
     }
 
