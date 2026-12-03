@@ -1,3 +1,4 @@
+using System.Linq;
 using System.IO.Pipelines;
 using System.Net;
 using System.Reflection;
@@ -232,49 +233,70 @@ public class ServerRequestPermitTests
     [Test]
     public async Task PlainDispatchSlotShouldFallbackAndIgnoreStaleAliasesAcrossReuse()
     {
-        await using var server = CreateDispatchPermitServer();
-        await using var session = CreateSession("plain-dispatch-slot");
-        var (connection, admission) = CreateDispatchPermitConnection(server, session);
+        const int slots = 16;
+        await using var server = CreateDispatchPermitServer(slots + 1);
+        await using var session = CreateSession("plain-dispatch-slots");
+        var (connection, admission) = CreateDispatchPermitConnection(server, session, slots + 1);
+        var acquired = new List<ServerDispatchPermit>();
         try
         {
-            var first = ReservePlainDispatch(admission, connection);
-            Ensure(UsesPlainSlot(first) && first.IsReserved, "first call must use the reusable slot");
-            first.Activate();
+            for (var index = 0; index < slots; index++)
+            {
+                var permit = ReservePlainDispatch(admission, connection);
+                acquired.Add(permit);
+                Ensure(UsesPlainSlot(permit) && permit.IsReserved, "each concurrent call uses a distinct reusable slot");
+                permit.Activate();
+            }
+            Ensure(acquired.All(permit => permit.IsActive), "all reusable slots remain active independently");
 
             var fallback = ReservePlainDispatch(admission, connection);
-            Ensure(!UsesPlainSlot(fallback) && fallback.IsReserved, "a busy slot uses the original heap permit");
+            acquired.Add(fallback);
+            Ensure(!UsesPlainSlot(fallback) && fallback.IsReserved, "full slot cache uses original heap permit");
             fallback.Activate();
             var rejection = admission.TryReserveDispatchCall(connection, false, true, out _);
             Ensure(rejection == ServerCallAdmissionResult.PerConnectionCapacityExhausted,
-                "slot fallback must not add or replace capacity semantics");
-            Ensure(server.ActiveCallCountForDiagnostics == 2 && connection.ActiveCalls == 2, "both permits counted");
+                "cache fallback must not change the capacity limit");
+            Ensure(server.ActiveCallCountForDiagnostics == slots + 1 && connection.ActiveCalls == slots + 1,
+                "all permits counted");
 
-            first.Dispose();
-            var next = ReservePlainDispatch(admission, connection);
-            Ensure(UsesPlainSlot(next) && next.IsReserved, "released slot must be usable again");
-            Ensure(!first.IsReserved && !first.IsActive, "old alias observes only its own generation");
-            first.ReleaseDecodeResources();
-            first.Dispose();
-            try
+            foreach (var index in new[] { 0, 8, slots - 1 })
             {
-                first.Activate();
-                throw new Exception("stale activation must fail");
-            }
-            catch (ObjectDisposedException) { }
+                var stale = acquired[index];
+                await Task.Run(stale.Dispose);
+                var next = ReservePlainDispatch(admission, connection);
+                acquired.Add(next);
+                Ensure(UsesPlainSlot(next) && next.IsReserved, "released slot reused across threads");
+                Ensure(!stale.IsReserved && !stale.IsActive, "old alias observes only its own generation");
+                stale.ReleaseDecodeResources();
+                stale.Dispose();
+                try
+                {
+                    stale.Activate();
+                    throw new Exception("stale activation must fail");
+                }
+                catch (ObjectDisposedException) { }
 
-            Ensure(next.IsReserved && connection.ActiveCalls == 2, "old alias must not mutate the next generation");
-            Ensure(!next.TryAcquireDecodePermit(0, out var decodePermit) && decodePermit is null,
-                "reusable plain slot must never acquire decode resources");
-            next.Activate();
-            fallback.Dispose();
-            fallback.Dispose();
-            next.Dispose();
-            next.Dispose();
+                Ensure(next.IsReserved && connection.ActiveCalls == slots + 1,
+                    "stale alias cannot mutate a newer generation");
+                Ensure(!next.TryAcquireDecodePermit(0, out var decodePermit) && decodePermit is null,
+                    "reusable slot must never acquire decode resources");
+                next.Activate();
+            }
+
+            // Race duplicate releases of each old/new lease on other workers.
+            // Each valid rental owns exactly one local and one global increment.
+            await Task.WhenAll(acquired.Select(permit => Task.Run(() =>
+            {
+                permit.Dispose();
+                permit.Dispose();
+            })));
             Ensure(server.ActiveCallCountForDiagnostics == 0 && connection.ActiveCalls == 0,
-                "both the slot and heap fallback release exactly once");
+                "all slots and heap fallback released exactly once");
         }
         finally
         {
+            foreach (var permit in acquired)
+                permit.Dispose();
             SetServerState(server, 3);
             await connection.CloseAsync();
             await connection.ServiceCleanupTask;
@@ -310,9 +332,13 @@ public class ServerRequestPermitTests
             ])!;
             Ensure(!pending.IsCompleted && connection.ActiveCalls == 1 && slot.IsActive,
                 "a pending response still owns the active slot and capacity");
-            var fallback = ReservePlainDispatch(admission, connection);
-            Ensure(!UsesPlainSlot(fallback), "the pending owner cannot be reused");
-            fallback.Dispose();
+            var other = ReservePlainDispatch(admission, connection);
+            Ensure(UsesPlainSlot(other) && slot.IsActive && other.IsReserved,
+                "pending response retains its own slot while another call uses a distinct slot");
+            Ensure(admission.TryReserveDispatchCall(connection, false, true, out _) ==
+                ServerCallAdmissionResult.PerConnectionCapacityExhausted, "capacity remains two despite larger cache");
+            other.Dispose();
+            Ensure(slot.IsActive && connection.ActiveCalls == 1, "other release cannot free the pending slot");
 
             SetServerState(server, 3);
             InvokeTrySignalCallsDrained(server);
@@ -337,21 +363,22 @@ public class ServerRequestPermitTests
         }
     }
 
-    private static SharpLinkServer CreateDispatchPermitServer()
+    private static SharpLinkServer CreateDispatchPermitServer(int capacity = 2)
         => (SharpLinkServer)SharpLinkServerBuilder.Create()
             .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .DisableAutomaticServiceRegistration()
             .UseRuntime(options =>
             {
-                options.FlowControl.MaxConcurrentCallsPerConnection = 2;
-                options.FlowControl.MaxConcurrentCallsPerServer = 2;
+                options.FlowControl.MaxConcurrentCallsPerConnection = capacity;
+                options.FlowControl.MaxConcurrentCallsPerServer = capacity;
             })
             .UseTransport(new IdleListener())
             .Build();
 
     private static (ServerConnectionState Connection, ServerCallAdmission Admission) CreateDispatchPermitConnection(
         SharpLinkServer server,
-        RpcSession session)
+        RpcSession session,
+        int capacity = 2)
     {
         var admissionField = typeof(SharpLinkServer).GetField(
             "_callAdmission", BindingFlags.Instance | BindingFlags.NonPublic)
@@ -363,7 +390,7 @@ public class ServerRequestPermitTests
             new StripedLongMap<ServerCallCancellationState>(),
             CancellationToken.None,
             TimeProvider.System,
-            maxConcurrentCalls: 2,
+            maxConcurrentCalls: capacity,
             plainRequestPermitAdmission: admission);
         Ensure(connection.MarkReady(null), "connection ready");
         SetServerState(server, 2);
