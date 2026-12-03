@@ -8,6 +8,16 @@
 
 手写的类型化调用使用 `GetLocalContract<T>()` 和 `CreateContractChannel(...)`。在此契约通道上准备并调用；用该通道的 `RuntimeContext` 解析对应生成程序集的 Codec。不要把应用代理或通道转换成框架内部使用的 `IRpcClientStreamSink`。
 
+## 手写 Manifest 或 Stub 迁移到 API 5
+
+使用 SDK 生成代理和 Stub 的项目只需重新生成。只有自行实现这些接口，才需要同步调整以下三处：
+
+1. **Manifest：让代理绑定契约，让方法携带完整描述符。** `SharpLinkGeneratedContractDescriptor` 第六项 `ProxyFactory` 现在是 `Func<IRpcContractChannel, IRpcCodecProvider, object>`；用传入的契约通道构造代理，第七项 `StubFactory` 不变。`SharpLinkGeneratedMethodDescriptor` 保留原七项，再传第八项 `RpcMethodDescriptor Invocation`。这是该方法实际用于调用的描述符，参数名是 `Invocation` 而非 `Facts`。见[当前 Manifest 声明](../src/SharpLink.Abstractions/SharpLinkGeneratedAssemblyManifest.cs)。
+2. **Stub：在注册时交付描述符和执行委托。** 保留 `InterfaceHash`，用 [`TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)`](../src/SharpLink.Abstractions/IRpcStub.cs) 替代旧的四个 `Invoke*`、`SupportsCancellation` 和 `TryGetMethodDescriptor`。已知方法返回 `true`，其 `Descriptor` 必须与 Manifest 的 `Invocation` 相等，且 `Execute` 指向该方法的执行体；未知 ID 置 `method = default` 并返回 `false`。服务端在[注册时校验这对值](../src/SharpLink.Server/ServiceRegistration.cs)，不是在首次请求时再解析。
+3. **输出流：传本次已选方法。** [`PumpOutboundStreamAsync<T>`](../src/SharpLink.Abstractions/IRpcGeneratedServerBridge.cs) 将原来的 `payloadNullable, contractId, methodId` 三个参数换成一个**按值传入**的 `RpcMethodDescriptor method`；保留原 `requestId, streamId, stream, codec` 和末尾的 `cancellationToken`。入站 `CreateInboundStream<T>` 不作这项替换。
+
+手写执行体使用注册绑定的 Codec。照[当前 Stub 生成代码](../src/SharpLink.Generator/RpcGenerator.StubEmitter.cs)，解码后、调用业务前先执行 `bridge.EnsureUserCodeEntry(requestId)`；接受显式入口期限的 Unary 随即用 `entryDeadline.ThrowIfExpired()` 检查原期限，不重新计时。沿用调用传入的取消令牌。普通手写 Stub 保持 [`CanOmitCallContext` 和 `UsesCallContextValue`](../src/SharpLink.Abstractions/RpcGeneratedPreparedMethod.cs) 的默认值 `false`，保留完整调用上下文。
+
 ## 换代中断后，先查清单再重试
 
 手动审批期间连接若被滚动刷新，`JoinVersionChangeAsync` 可能抛出错误码为 `Unavailable` 的 `SharpLinkException`，即使应用没有取消。取消或断线不等于对方拒绝，也不能据此判断服务端是否已经发布。服务端的 `ActivationSent` 只表示发出了激活消息；客户端的 `Resumed` 才表示它已准备好新路由。
