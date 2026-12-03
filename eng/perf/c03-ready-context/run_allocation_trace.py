@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 
 BASELINE = "7aa4a5953a2c476c97d236092cc5d162bb132de8"
-PRODUCT_CANDIDATE = "a4cba777d05845a0bbbad26339106cfad0f9684c"
+PRODUCT_CANDIDATE = "cf0e0d085676bdc63581c29c5792c4e85c9e50ae"
 TRACE_TOOL_VERSION = "10.0.750501"
 HARNESS = (
     Path("test/SharpLink.Benchmarks/RpcAllocationBaselineRunner.cs"),
