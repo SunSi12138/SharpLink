@@ -109,7 +109,9 @@ Profile 为相关资源提供默认值；显式配置优先。`MaxPreCreditSeria
 
 ## Buffer 与 state store
 
-Writer pool 默认 initial 1 KiB、最多 512 个 idle writer、最大保留 64 KiB；配置的最坏保留预算不得超过 64 MiB。大 payload writer 不回池。
+每个 runtime context 的 writer 池默认初始容量为 1 KiB，最多保留 512 个空闲 writer。归还时按底层数组的实际长度判断，而不是按本次写入的字节数：超过 `MaxRetainedCapacityBytes`（默认 64 KiB）的数组会交回 `ArrayPool<byte>.Shared`。池有空位时仍可保留 writer 对象，下次租用时再按该次租约所需的初始容量取数组。
+
+默认情况下，一个 context 的空闲 writer 最多持有 512 × 64 KiB = 32 MiB 的数组容量。自定义配置须满足 `MaxPooledWriters × MaxRetainedCapacityBytes ≤ 64 MiB`。该预算不包括活跃 writer、对象开销或共享数组池保留的内存，也不是进程 RSS 上限。
 
 State store 默认 32 stripes、每 stripe initial 8；stripe 必须是最大 1024 的 2 次幂，总 initial entry 不超过 1,048,576。提高 stripe 只在真实争用证据下进行。
 
