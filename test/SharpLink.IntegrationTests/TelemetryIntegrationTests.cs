@@ -108,6 +108,126 @@ public class TelemetryIntegrationTests
     }
 
     [Test]
+    public async Task PendingServerMetricsShouldCompleteBeforeResponseAndIsolateCallbacks()
+    {
+        var ambient = new AsyncLocal<string?>();
+        var mapper = new MetricsCompletionMapper(ambient);
+        await using var harness = await InterceptorHarness.CreateAsync(exceptionMapper: mapper);
+        var service = harness.Service;
+        var started = 0;
+        var completed = 0;
+        var failed = 0;
+        var active = 0L;
+        var duration = 0;
+        var sampled = 0;
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = static (instrument, owner) =>
+        {
+            if (ReferenceEquals(instrument.Meter, SharpLinkTelemetry.Meter) &&
+                instrument.Name is "sharplink.calls.started" or "sharplink.calls.completed" or
+                    "sharplink.calls.failed" or "sharplink.calls.active" or "sharplink.calls.duration")
+                owner.EnableMeasurementEvents(instrument);
+        };
+        static bool IsServer(ReadOnlySpan<KeyValuePair<string, object?>> tags)
+        {
+            foreach (var tag in tags)
+                if (tag.Key == "rpc.side" && tag.Value is "server")
+                    return true;
+            return false;
+        }
+        listener.SetMeasurementEventCallback<long>((instrument, value, tags, _) =>
+        {
+            if (!IsServer(tags))
+                return;
+            switch (instrument.Name)
+            {
+                case "sharplink.calls.started":
+                    if (Activity.Current?.Source.Name == "SharpLink.Server")
+                        Interlocked.Increment(ref sampled);
+                    Interlocked.Increment(ref started);
+                    break;
+                case "sharplink.calls.completed":
+                    Interlocked.Increment(ref completed);
+                    break;
+                case "sharplink.calls.failed":
+                    Interlocked.Increment(ref failed);
+                    ambient.Value = "meter callback";
+                    throw new InvalidOperationException("injected Meter callback failure");
+                case "sharplink.calls.active":
+                    Interlocked.Add(ref active, value);
+                    break;
+            }
+        });
+        listener.SetMeasurementEventCallback<double>((instrument, _, tags, _) =>
+        {
+            if (instrument.Name == "sharplink.calls.duration" && IsServer(tags))
+                Interlocked.Increment(ref duration);
+        });
+        listener.Start();
+
+        InterceptorTestService.ResetDelayedCall();
+        var success = service.DelayedAsync().AsTask();
+        try
+        {
+            await InterceptorTestService.DelayedCallStarted.WaitAsync(TimeSpan.FromSeconds(3));
+            Ensure(!success.IsCompleted && Volatile.Read(ref active) == 1 && Volatile.Read(ref completed) == 0,
+                "pending handler owns one active metric until its result");
+        }
+        finally
+        {
+            InterceptorTestService.ReleaseDelayedCall();
+        }
+        Ensure(await success.WaitAsync(TimeSpan.FromSeconds(3)) == 42, "pending result");
+        Ensure(Volatile.Read(ref completed) == 1 && Volatile.Read(ref active) == 0 &&
+               Volatile.Read(ref duration) == 1, "server completion metrics precede the response");
+
+        InterceptorTestService.ResetDelayedCall();
+        var failure = service.DelayedAsync().AsTask();
+        try
+        {
+            await InterceptorTestService.DelayedCallStarted.WaitAsync(TimeSpan.FromSeconds(3));
+            Ensure(!failure.IsCompleted && Volatile.Read(ref active) == 1 && Volatile.Read(ref failed) == 0,
+                "pending fault has not yet completed metrics");
+        }
+        finally
+        {
+            InterceptorTestService.FailDelayedCall();
+        }
+        try
+        {
+            await failure.WaitAsync(TimeSpan.FromSeconds(3));
+            throw new Exception("expected mapped pending service failure");
+        }
+        catch (SharpLinkException error)
+        {
+            Ensure(error.Code == SharpLinkErrorCode.FailedPrecondition, "original mapped service failure");
+        }
+        Ensure(mapper.Calls == 1 && !mapper.SawMeterContext,
+            "completion callback must not leak its ExecutionContext into exception mapping");
+        Ensure(Volatile.Read(ref failed) == 1 && Volatile.Read(ref duration) == 2 &&
+               Volatile.Read(ref active) == 0, "failed metric observer cannot skip remaining accounting");
+
+        Ensure(await service.DescribeNumberAsync(41) == 42, "connection remains usable");
+        Ensure(Volatile.Read(ref started) == 3 && Volatile.Read(ref completed) == 2 &&
+               Volatile.Read(ref failed) == 1 && Volatile.Read(ref active) == 0 &&
+               Volatile.Read(ref duration) == 3 && Volatile.Read(ref sampled) == 0,
+            "metrics-only success, failure and inline completion are exactly once");
+    }
+
+    private sealed class MetricsCompletionMapper(AsyncLocal<string?> ambient) : IRpcExceptionMapper
+    {
+        internal int Calls { get; private set; }
+        internal bool SawMeterContext { get; private set; }
+
+        public SharpLinkException Map(Exception exception, SharpLinkServerInvocationContext context)
+        {
+            Calls++;
+            SawMeterContext = ambient.Value == "meter callback";
+            return new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "mapped pending failure", exception);
+        }
+    }
+
+    [Test]
     public async Task RpcShouldPublishActivitiesAndRequiredMetrics()
     {
         var activities = new ConcurrentQueue<ActivitySnapshot>();

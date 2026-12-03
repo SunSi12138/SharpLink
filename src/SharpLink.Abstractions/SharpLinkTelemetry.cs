@@ -535,6 +535,7 @@ public static class SharpLinkTelemetry
         }
 
         internal readonly bool IsEnabled => _side is not null;
+        internal readonly bool HasActivity => _activity is not null;
 
         internal readonly void SetTag(string key, object? value)
         {
