@@ -104,6 +104,14 @@ SDK 1.21.0 的并发 Collect/ForceFlush 可能合并到正在结束的旧采集�
 分配与独立 collection 成本，不做相减归因。参考
 [OTel .NET SDK View 配置](https://github.com/open-telemetry/opentelemetry-dotnet/blob/core-1.21.0/docs/metrics/customizing-the-sdk/README.md)。
 
+### Observable Meter
+
+五个 endpoint/connection 累积 ObservableUpDownCounter 继续发布原有无标签 long
+快照。使用 enumerable 回调和有界线程本地单值枚举器缓存，避免 .NET scalar 回调
+每次轮询构造数组及枚举器。每次枚举读取当前计数，租用期间不复用该枚举器，因此
+并发 listener、回调重入和异常退出仍保持独立快照。冷线程与超出缓存深度的重入可以
+分配；零分配声明仅限实际通过独立门禁的稳态轮询窗口，不包括 SDK collection/export。
+
 ## 日志
 
 `LogEvents` 为 connection、RPC、stream、transport、server、client 分配稳定数字区间。结构化模板字段保持固定；不要把 token、anonymous-pipe handle 或未经清理的 metadata 写入日志。

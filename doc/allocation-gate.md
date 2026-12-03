@@ -29,8 +29,7 @@ send-pump idle/wake 场景在 setup 中用空 flush marker 启动惰性发送泵
 MeterListener，同时启用全部 SharpLink instrument，核对 instrument 清单和每项测量次数。
 预热之后三次原始线程分配增量必须全部为 0；同一负载注入分配的正向对照必须被同一零分配
 谓词拒绝。覆盖成功、预构造失败/取消、传输与 SharedMemory 计数、admission、retry、
-连接和拓扑更新等 push helper。Observable instrument 只核对独立轮询的测量次数，不把轮询
-成本计入 push 证书；既有 capacity/status/identity 测试继续核对具体标签类型与语义。
+连接和拓扑更新等 push helper。Observable instrument 的轮询成本不计入 push 证书；既有 capacity/status/identity 测试继续核对具体标签类型与语义。
 
 完整 RPC 使用 [M01 Meter 模式](rpc-allocation-baseline.md)，严格要求真实测量次数与物理
 drain；只有 `--require-zero` 的精确判定通过才能声称该明确 profile 的完整 RPC 零分配。
@@ -59,3 +58,23 @@ groups 进程。分组覆盖 47 个 push instrument 的原始测量次数，细�
 首次与后续窗口的原始字节和测量计数校验结果。冷启动分配可以非零，分组与原负载的
 调用/inlining 形态不同，因此分组只用于诊断，不能覆盖 full FAIL。固定 Tier 的结果同样
 不能替代原默认门禁，也不能仅凭差异认定 JIT 是具体分配来源。任何 full 非零都保留失败状态。
+
+### Observable Meter 独立门禁
+
+5 个无标签 ObservableUpDownCounter<long> 保留原名称、unit、累积值和 late subscription
+语义。使用真实 MeterListener.RecordObservableInstruments 测量全部五项的轮询，校验每次
+测量的值、空标签及次数。普通轮询、回调重入轮询以及两个线程的独立 listener 各执行
+固定预热和三个 8192 轮窗口；所有原始线程分配增量必须严格为 0，保存在
+self-test.json 的 `observableMeterSamples`。还校验并发回调重叠、callback 抛错后恢复、
+新订阅读取已有值、计数变化与恢复。注入分配的正向对照单独运行。
+
+新的轮询枚举器为有界线程本地缓存（每线程最多 4 个空闲对象），冷线程、首次初始化或
+更深重入可能分配；这不属于预热后受测路径。不会为了省分配丢失测量，也不共享正在
+枚举的可变对象。第三方 SDK collection/export 仍单独测量。
+
+```bash
+dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -c Release
+dll=test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll
+dotnet "$dll" --observable-meter-evidence candidate
+DOTNET_TieredCompilation=0 DOTNET_TieredPGO=0 dotnet "$dll" --observable-meter-evidence candidate
+```

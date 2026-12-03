@@ -32,17 +32,17 @@ public static class SharpLinkTelemetry
     private static readonly ObservableUpDownCounter<long> ClientActiveEndpoints =
         Meter.CreateObservableUpDownCounter(
             "sharplink.client.endpoints.active",
-            static () => Volatile.Read(ref _clientActiveEndpointCount),
+            new ObservableLongMeasurement(static () => Volatile.Read(ref _clientActiveEndpointCount)).Observe,
             unit: "{endpoint}");
     private static readonly ObservableUpDownCounter<long> ClientReadyEndpoints =
         Meter.CreateObservableUpDownCounter(
             "sharplink.client.endpoints.ready",
-            static () => Volatile.Read(ref _clientReadyEndpointCount),
+            new ObservableLongMeasurement(static () => Volatile.Read(ref _clientReadyEndpointCount)).Observe,
             unit: "{endpoint}");
     private static readonly ObservableUpDownCounter<long> ClientDrainingEndpoints =
         Meter.CreateObservableUpDownCounter(
             "sharplink.client.endpoints.draining",
-            static () => Volatile.Read(ref _clientDrainingEndpointCount),
+            new ObservableLongMeasurement(static () => Volatile.Read(ref _clientDrainingEndpointCount)).Observe,
             unit: "{endpoint}");
     private static readonly Counter<long> ClientResolverUpdates =
         Meter.CreateCounter<long>("sharplink.client.resolver.updates", unit: "{update}");
@@ -51,12 +51,12 @@ public static class SharpLinkTelemetry
     private static readonly ObservableUpDownCounter<long> ClientActiveConnections =
         Meter.CreateObservableUpDownCounter(
             "sharplink.client.connections.active",
-            static () => Volatile.Read(ref _clientActiveConnectionCount),
+            new ObservableLongMeasurement(static () => Volatile.Read(ref _clientActiveConnectionCount)).Observe,
             unit: "{connection}");
     private static readonly ObservableUpDownCounter<long> ClientRetiringConnections =
         Meter.CreateObservableUpDownCounter(
             "sharplink.client.connections.retiring",
-            static () => Volatile.Read(ref _clientRetiringConnectionCount),
+            new ObservableLongMeasurement(static () => Volatile.Read(ref _clientRetiringConnectionCount)).Observe,
             unit: "{connection}");
     private static readonly Counter<long> Reconnects =
         Meter.CreateCounter<long>("sharplink.connections.reconnects", unit: "{attempt}");
