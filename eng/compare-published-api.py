@@ -17,7 +17,10 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
-PACKAGES = runpy.run_path(str(ROOT / "eng/verify-public-api.py"))["PACKAGES"]
+reviewed = runpy.run_path(str(ROOT / "eng/verify-public-api.py"))
+PACKAGES = reviewed["PACKAGES"]
+CANDIDATE_FRAMEWORKS = tuple(reviewed["FRAMEWORKS"])
+COMPARISON_FRAMEWORK = "net10.0"  # The only shipping target in the published 2.0.3 packages.
 # This is the released 2.0.3 inventory, not the evolving candidate package list.
 PUBLISHED_PACKAGES = (
     "SharpLink.Abstractions", "SharpLink.Runtime", "SharpLink.Client", "SharpLink.Server",
@@ -31,8 +34,8 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def extract_package(path, package, version, assemblies, source, expected_commit=None):
-    """Validate identities and an unambiguous shipping DLL before extracting any bytes."""
+def extract_package(path, package, version, assemblies, source, *, frameworks, expected_commit=None):
+    """Validate the full shipping layout, then extract only the historical comparison target."""
     data = path.read_bytes()  # Missing input must fail, never reuse an old inventory.
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         names = archive.namelist()
@@ -50,21 +53,26 @@ def extract_package(path, package, version, assemblies, source, expected_commit=
         commit = repository.get("commit") if repository is not None else None
         if expected_commit is not None and commit != expected_commit:
             raise ValueError(f"{path}: repository commit {commit} != {expected_commit}")
-        expected = f"lib/net10.0/{package}.dll"
-        # Reject duplicates, case variants, alternate TFM/ref copies and unexpected
-        # shipping DLLs. The SDK's separate analyzer DLL is deliberately out of scope.
+        expected = [f"lib/{tfm}/{package}.dll" for tfm in frameworks]
+        # Compare complete lists, not sets: even a duplicate of an expected entry is invalid.
+        # The SDK's analyzer DLLs are not shipping assemblies.
         shipping_dlls = [name for name in names
                          if name.lower().startswith(("lib/", "ref/", "runtimes/"))
                          and name.lower().endswith(".dll")]
-        if shipping_dlls != [expected]:
-            raise ValueError(f"{path}: expected exactly one shipping DLL {expected}; found {shipping_dlls}")
-        dll = archive.read(expected)
+        if sorted(shipping_dlls) != sorted(expected):
+            raise ValueError(f"{path}: expected exactly these shipping DLLs: {expected}; found {shipping_dlls}")
+        compared = f"lib/{COMPARISON_FRAMEWORK}/{package}.dll"
+        dll = archive.read(compared)
+        additional = {name: sha256(archive.read(name)) for name in expected if name != compared}
     (assemblies / f"{package}.dll").write_bytes(dll)
-    return {
+    record = {
         "id": package, "version": version, "source": source,
         "package_sha256": sha256(data), "repository_commit": commit,
-        "assembly_path": expected, "assembly_sha256": sha256(dll),
+        "assembly_path": compared, "assembly_sha256": sha256(dll),
     }
+    if additional:
+        record["additional_shipping_assembly_sha256"] = additional
+    return record
 
 
 def generate_inventory(assemblies, output, records, version, tool, expected_commit=None, packages=PACKAGES):
@@ -95,7 +103,9 @@ def write_differences(output, current_version):
     lines = ["# Published 2.0.3 → candidate " + current_version + " API evidence", "",
              "These are textual public/protected API and ExportedType forwarding differences,",
              "not a semantic compatibility verdict or approval of breaking changes.",
-             "The reviewed 3.0 baseline is neither read nor modified.", "",
+             "Only net10.0 has a published counterpart. Other candidate target DLLs are validated",
+             "as package assets, not diffed against 2.0.3. The separate verify-public-api gate checks",
+             "each candidate target against the reviewed 3.0 API and SDK forwarder inventory.", "",
              "| Assembly | Package status | API removed / added lines | Forwarders removed / added lines |",
              "| --- | --- | ---: | ---: |"]
     for package in sorted(set(PUBLISHED_PACKAGES) | set(PACKAGES)):
@@ -155,6 +165,7 @@ def compare(packages, output, current_version, current_commit, tool):
             assemblies.mkdir()
             records = []
             package_set = PUBLISHED_PACKAGES if label == "published" else PACKAGES
+            frameworks = (COMPARISON_FRAMEWORK,) if label == "published" else CANDIDATE_FRAMEWORKS
             for package in package_set:
                 if label == "published":
                     filename = f"{package.lower()}.{version}.nupkg"
@@ -167,8 +178,8 @@ def compare(packages, output, current_version, current_commit, tool):
                 else:
                     path = (packages / f"{package}.{version}.nupkg").resolve()
                     source = path.as_uri()
-                record = extract_package(path, package, version, assemblies, source,
-                                         current_commit if label == "candidate" else None)
+                record = extract_package(path, package, version, assemblies, source, frameworks=frameworks,
+                                         expected_commit=current_commit if label == "candidate" else None)
                 records.append(record)
             generate_inventory(assemblies, report / label, records, version, tool,
                                current_commit if label == "candidate" else None, packages=package_set)

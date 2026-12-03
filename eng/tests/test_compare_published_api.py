@@ -24,7 +24,11 @@ def package_bytes(package, version):
         archive.writestr(f"{package}.nuspec", '<package xmlns="urn:nuget"><metadata>'
                          f'<id>{package}</id><version>{version}</version><repository commit="{COMMIT}" />'
                          '</metadata></package>')
-        archive.writestr(f"lib/net10.0/{package}.dll", package.encode())
+        targets = ["net10.0"] if version == COMPARE.PUBLISHED_VERSION else ["net11.0", "net10.0"]
+        for tfm in targets:
+            archive.writestr(f"lib/{tfm}/{package}.dll", f"{package}:{tfm}".encode())
+        if package == "SharpLink.Sdk":
+            archive.writestr("analyzers/dotnet/cs/SharpLink.Generator.dll", b"analyzer")
     return data.getvalue()
 
 
@@ -38,27 +42,31 @@ class PublishedApiEvidenceTests(unittest.TestCase):
         self.package = self.root / f"{PACKAGE}.{VERSION}.nupkg"
 
     def write_package(self, package=PACKAGE, version=VERSION, commit=COMMIT, dlls=None):
-        expected = f"lib/net10.0/{PACKAGE}.dll"
+        expected = [f"lib/net11.0/{PACKAGE}.dll", f"lib/net10.0/{PACKAGE}.dll"]
         with warnings.catch_warnings(), ZipFile(self.package, "w") as archive:
             warnings.simplefilter("ignore", UserWarning)  # Deliberately duplicate ZIP entries.
             archive.writestr(f"{PACKAGE}.nuspec", '<package xmlns="urn:nuget"><metadata>'
                              f'<id>{package}</id><version>{version}</version><repository commit="{commit}" />'
                              '</metadata></package>')
-            for name in ([expected] if dlls is None else dlls):
-                archive.writestr(name, b"assembly bytes")
+            for name in (expected if dlls is None else dlls):
+                archive.writestr(name, name.encode())
 
     def extract(self):
         return COMPARE.extract_package(self.package, PACKAGE, VERSION, self.assemblies,
-                                       self.package.as_uri(), COMMIT)
+                                       self.package.as_uri(), frameworks=COMPARE.CANDIDATE_FRAMEWORKS, expected_commit=COMMIT)
 
     def test_actual_bytes_and_source_are_recorded(self):
         self.write_package()
         result = self.extract()
         self.assertEqual(result["package_sha256"], COMPARE.sha256(self.package.read_bytes()))
-        self.assertEqual(result["assembly_sha256"], COMPARE.sha256(b"assembly bytes"))
+        compared = f"lib/net10.0/{PACKAGE}.dll"
+        additional = f"lib/net11.0/{PACKAGE}.dll"
+        self.assertEqual(result["assembly_path"], compared)
+        self.assertEqual(result["assembly_sha256"], COMPARE.sha256(compared.encode()))
+        self.assertEqual(result["additional_shipping_assembly_sha256"], {additional: COMPARE.sha256(additional.encode())})
         self.assertEqual(result["source"], self.package.as_uri())
         self.assertEqual((result["id"], result["version"], result["repository_commit"]), (PACKAGE, VERSION, COMMIT))
-        self.assertEqual((self.assemblies / f"{PACKAGE}.dll").read_bytes(), b"assembly bytes")
+        self.assertEqual((self.assemblies / f"{PACKAGE}.dll").read_bytes(), compared.encode())
 
     def test_missing_package_fails(self):
         with self.assertRaises(FileNotFoundError):
@@ -79,14 +87,24 @@ class PublishedApiEvidenceTests(unittest.TestCase):
             self.extract()
 
     def test_missing_duplicate_or_ambiguous_shipping_dll_fails(self):
-        dll = f"lib/net10.0/{PACKAGE}.dll"
-        for entries in ([], [dll, dll], [dll, dll.upper()], [dll, f"ref/net10.0/{PACKAGE}.dll"],
-                        [dll, "lib/net10.0/Other.dll"], [f"lib/net9.0/{PACKAGE}.dll"]):
+        net10, net11 = (f"lib/{tfm}/{PACKAGE}.dll" for tfm in ("net10.0", "net11.0"))
+        valid = [net10, net11]
+        for entries in ([], [net10], [net11], [net10, net11.upper()],
+                        valid + [net10], valid + [net11], valid + [net10.upper()],
+                        valid + [f"ref/net10.0/{PACKAGE}.dll"], valid + ["lib/net10.0/Other.dll"],
+                        valid + [f"lib/net9.0/{PACKAGE}.dll"], valid + ["runtimes/win-x64/native/Other.dll"]):
             with self.subTest(entries=entries):
                 self.write_package(dlls=entries)
-                with self.assertRaisesRegex(ValueError, "exactly one shipping DLL"):
+                with self.assertRaisesRegex(ValueError, "shipping DLLs"):
                     self.extract()
                 self.assertEqual(list(self.assemblies.iterdir()), [])
+
+    def test_published_package_rejects_extra_target(self):
+        self.write_package(version=COMPARE.PUBLISHED_VERSION)
+        with self.assertRaisesRegex(ValueError, "shipping DLLs"):
+            COMPARE.extract_package(self.package, PACKAGE, COMPARE.PUBLISHED_VERSION, self.assemblies,
+                                    "official package", frameworks=(COMPARE.COMPARISON_FRAMEWORK,))
+        self.assertEqual(list(self.assemblies.iterdir()), [])
 
     def test_missing_or_duplicate_nuspec_fails(self):
         for duplicate in (False, True):
@@ -229,12 +247,13 @@ class PublishedApiEvidenceTests(unittest.TestCase):
         provenance = json.loads((output / "provenance.json").read_text(encoding="utf-8"))
         self.assertEqual(provenance["package_sets"]["added"], [added])
         self.assertEqual(len(provenance["packages"]["published"]), 8)
+        self.assertTrue(all("additional_shipping_assembly_sha256" not in r for r in provenance["packages"]["published"]))
         self.assertEqual(len(provenance["packages"]["candidate"]), 9)
         record = next(item for item in provenance["packages"]["candidate"] if item["id"] == added)
         self.assertEqual(record["repository_commit"], COMMIT)
         self.assertEqual(record["source"], (self.root / f"{added}.{VERSION}.nupkg").resolve().as_uri())
         self.assertEqual(record["package_sha256"], COMPARE.sha256((self.root / f"{added}.{VERSION}.nupkg").read_bytes()))
-        self.assertEqual(record["assembly_sha256"], COMPARE.sha256(added.encode()))
+        self.assertEqual(record["assembly_sha256"], COMPARE.sha256(f"{added}:net10.0".encode()))
         self.assertEqual(set(record["inventory_sha256"]), {"api.txt", "forwarders.txt"})
 
     def test_existing_output_is_never_overwritten(self):
