@@ -24,7 +24,8 @@ internal static class ObservableMeterAllocationProbe
     ];
     private static readonly int[] Offsets = [3, 5, 7, 11, 13];
 
-    internal sealed record PollSample(string Case, int Index, int Polls, int ThreadId, long Bytes, double NanosecondsPerPoll);
+    internal sealed record PollSample(string Case, int Index, int Polls, int ThreadId, long Bytes,
+        double NanosecondsPerPoll, long StartTimestamp, long EndTimestamp);
 
     internal static void RunEvidence(string[] args)
     {
@@ -104,8 +105,9 @@ internal static class ObservableMeterAllocationProbe
             first.Reset();
             var positive = Measure(first, 128, inject: true);
             first.Verify(128);
-            Console.WriteLine($"[ObservableMeter] positiveControlBytes={positive.Bytes} rejected={positive.Bytes != 0}");
-            Require(positive.Bytes >= 128L * 128, "allocation injection not detected");
+            var rejected = !IsZeroAllocation(positive.Bytes);
+            Console.WriteLine($"[ObservableMeter] positiveControlBytes={positive.Bytes} rejected={rejected}");
+            Require(positive.Bytes >= 128L * 128 && rejected, "injected allocation must fail the exact zero predicate");
 
             // Reenter from inside the first instrument's measurement callback. Change
             // its value for the inner poll, and restore it before the outer poll resumes.
@@ -150,18 +152,20 @@ internal static class ObservableMeterAllocationProbe
         }
 
         Require(samples.Count == 12, "all single/nested/concurrent windows must be retained");
-        var zero = samples.All(static sample => sample.Bytes == 0);
+        var zero = samples.All(static sample => IsZeroAllocation(sample.Bytes));
         Console.WriteLine($"[ObservableMeter] {(zero ? "ZERO" : "NONZERO")} instruments=5 windows={samples.Count} " +
             $"rawBytes=[{string.Join(", ", samples.Select(static sample => sample.Bytes))}]");
         Require(zero, "every observed polling window must be exactly zero");
     }
 
-    private static void MeasureWindows(string name, Witness witness, Witness? nested, List<PollSample> samples)
+    private static void MeasureWindows(string name, Witness witness, Witness? nested, List<PollSample> samples,
+        Barrier? windowStart = null)
     {
         // Fixed predeclared warm-up includes the exact loop, callback, counter read
         // and runtime polling path; it is not extended in response to failures.
         witness.Reset();
         nested?.Reset();
+        SynchronizeWindow(windowStart);
         _ = Measure(witness, Rounds, inject: false);
         witness.Verify(Rounds);
         nested?.Verify(Rounds);
@@ -169,10 +173,12 @@ internal static class ObservableMeterAllocationProbe
         {
             witness.Reset();
             nested?.Reset();
+            SynchronizeWindow(windowStart);
             var measurement = Measure(witness, Rounds, inject: false);
-            samples.Add(new(name, i, Rounds, Environment.CurrentManagedThreadId, measurement.Bytes, measurement.Nanoseconds / Rounds));
+            samples.Add(new(name, i, Rounds, Environment.CurrentManagedThreadId, measurement.Bytes,
+                measurement.Nanoseconds / Rounds, measurement.StartTimestamp, measurement.EndTimestamp));
             Console.WriteLine(FormattableString.Invariant(
-                $"[ObservableMeter] case={name} sample={i} polls={Rounds} thread={Environment.CurrentManagedThreadId} bytes={measurement.Bytes} nsPerPoll={measurement.Nanoseconds / Rounds:F3}"));
+                $"[ObservableMeter] case={name} sample={i} polls={Rounds} thread={Environment.CurrentManagedThreadId} bytes={measurement.Bytes} nsPerPoll={measurement.Nanoseconds / Rounds:F3} start={measurement.StartTimestamp} end={measurement.EndTimestamp}"));
             witness.Verify(Rounds);
             nested?.Verify(Rounds);
         }
@@ -181,7 +187,7 @@ internal static class ObservableMeterAllocationProbe
     private static void MeasureConcurrent(Witness first, Witness second, List<PollSample> samples)
     {
         using var overlap = new Barrier(2);
-        using var ready = new Barrier(2);
+        using var windowStart = new Barrier(2);
         var results = new[] { new List<PollSample>(3), new List<PollSample>(3) };
         var errors = new Exception?[2];
         var witnesses = new[] { first, second };
@@ -208,8 +214,7 @@ internal static class ObservableMeterAllocationProbe
                     {
                         witness.OnActive = null;
                     }
-                    Require(ready.SignalAndWait(TimeSpan.FromSeconds(10)), "concurrent polling start");
-                    MeasureWindows(slot == 0 ? "parallel-a" : "parallel-b", witness, null, results[slot]);
+                    MeasureWindows(slot == 0 ? "parallel-a" : "parallel-b", witness, null, results[slot], windowStart);
                 }
                 catch (Exception error)
                 {
@@ -230,16 +235,39 @@ internal static class ObservableMeterAllocationProbe
         foreach (var error in errors)
             if (error is not null)
                 throw new InvalidOperationException("Concurrent Observable Meter receipt failed.", error);
+
+        // The paired timestamp intervals must actually overlap. A common start
+        // barrier alone cannot establish this if one worker is descheduled.
+        // This proves window overlap, not overlap of every individual callback.
+        Require(results[0].Count == 3 && results[1].Count == 3, "complete parallel sample sets");
+        for (var i = 0; i < 3; i++)
+        {
+            var a = results[0][i];
+            var b = results[1][i];
+            Require(a.Index == i && b.Index == i && a.ThreadId != b.ThreadId &&
+                Math.Max(a.StartTimestamp, b.StartTimestamp) < Math.Min(a.EndTimestamp, b.EndTimestamp),
+                $"parallel sample {i} did not overlap: a=[{a.StartTimestamp}, {a.EndTimestamp}], b=[{b.StartTimestamp}, {b.EndTimestamp}]");
+        }
     }
 
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static (long Bytes, double Nanoseconds) Measure(Witness witness, int rounds, bool inject)
+    private static void SynchronizeWindow(Barrier? windowStart)
     {
-        var start = Stopwatch.GetTimestamp();
+        if (windowStart is not null)
+            Require(windowStart.SignalAndWait(TimeSpan.FromSeconds(10)), "parallel window start");
+    }
+
+    private static bool IsZeroAllocation(long bytes) => bytes == 0;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (long Bytes, double Nanoseconds, long StartTimestamp, long EndTimestamp) Measure(
+        Witness witness, int rounds, bool inject)
+    {
         var before = GC.GetAllocatedBytesForCurrentThread();
+        var start = Stopwatch.GetTimestamp();
         PollLoop(witness, rounds, inject);
+        var end = Stopwatch.GetTimestamp();
         var bytes = GC.GetAllocatedBytesForCurrentThread() - before;
-        return (bytes, Stopwatch.GetElapsedTime(start).TotalNanoseconds);
+        return (bytes, Stopwatch.GetElapsedTime(start, end).TotalNanoseconds, start, end);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]

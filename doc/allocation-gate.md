@@ -66,13 +66,23 @@ groups 进程。分组覆盖 47 个 push instrument 的原始测量次数，细�
 测量的值、空标签及次数。普通轮询、回调重入轮询以及两个线程的独立 listener 各执行
 固定预热和三个 8192 轮窗口；所有原始线程分配增量必须严格为 0，保存在
 self-test.json 的 `observableMeterSamples`。还校验并发回调重叠、callback 抛错后恢复、
-新订阅读取已有值、计数变化与恢复。注入分配的正向对照单独运行。
+新订阅读取已有值、计数变化与恢复。注入分配的正向对照单独运行，并复用正式零分配谓词。
+并行线程每个正式窗口前同步，在原始分配计量区间内记录共同单调时钟的起止时间；
+每对窗口必须实际重叠且线程不同。同步、日志及校验均在计量区间外。窗口重叠不是
+每次 callback 同时执行的证明。日志解析器逐进程核对四种 case × 三个 sample 的
+完整且唯一集合、线程身份、时间边界、正向对照与最终原始字节 receipt。
 
 初次 A/B（.NET 10.0.15）中，原有标量回调与尝试的可复用枚举器在全部稳态窗口均为
 0 B。固定 Tier 普通轮询的耗时中位数从约 81 ns 增至 287 ns，故撤销生产代码优化，
 保留原有标量回调和独立门禁。复测对原版和仅新增门禁的候选使用同一严格零分配谓词；
 不再假定原版必然分配。结论仅限实测 runtime 与稳态窗口，不包括首次初始化、其他
 runtime、第三方 SDK collection/export。
+
+长期 `Observable Meter Allocation / qualification` 在每个 PR 上运行，不使用路径过滤，
+对当前候选分别执行默认 JIT、关闭 Tiered Compilation 的两个独立进程。它不依赖历史
+源码与新版 probe 的兼容性。PR Fast 仍执行默认配置的完整分配 self-test，含 push 与
+observable 等现有门禁。固定历史 SHA 的 ABBA 实验只在手动 workflow_dispatch 选择
+`historical_ab` 时附加执行，不作为日常候选门禁。
 
 ```bash
 dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -c Release
