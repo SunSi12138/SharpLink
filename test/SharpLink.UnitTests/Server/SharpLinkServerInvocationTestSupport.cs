@@ -372,7 +372,7 @@ public partial class SharpLinkServerInvocationTests
         private readonly PreparedServerDispatchFixture _dispatch;
 
         internal ServerDispatchHarness(IRpcStub stub, PipeWriter output, int maxSendQueueBytes,
-            TimeProvider? timeProvider = null)
+            TimeProvider? timeProvider = null, ILoggerFactory? loggerFactory = null)
         {
             _output = output;
             var builder = SharpLinkServerBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
@@ -381,6 +381,8 @@ public partial class SharpLinkServerInvocationTests
                 .UseTransport(new IdleListener());
             if (timeProvider is not null)
                 builder.UseTimeProvider(timeProvider);
+            if (loggerFactory is not null)
+                builder.UseLoggerFactory(loggerFactory);
             Server = (SharpLinkServer)builder.Build();
             var runtimeContext = (SharpLinkRuntimeContext)(
                 typeof(SharpLinkServer).GetField(
@@ -425,6 +427,9 @@ public partial class SharpLinkServerInvocationTests
 
         internal ValueTask Dispatch(long requestId, ProtocolV2FrameFlags flags, TimeSpan? timeBudget = null)
             => new(_dispatch.Dispatch(requestId, flags, timeBudget: timeBudget));
+
+        internal Task LaunchDetached(long requestId, ProtocolV2FrameFlags flags, TimeSpan? timeBudget = null)
+            => _dispatch.Dispatch(requestId, flags, timeBudget: timeBudget, detachResponse: true);
 
         public async ValueTask DisposeAsync()
         {
