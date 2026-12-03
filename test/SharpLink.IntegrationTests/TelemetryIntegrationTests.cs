@@ -53,7 +53,14 @@ public class TelemetryIntegrationTests
         await using var harness = await TelemetryHarness.CreateAsync();
         var service = await harness.Client.PrepareTestServiceAsync<IInterceptorTestService>();
         // Attach after Prepare: registered identity must also support late subscription.
-        var observations = new ConcurrentQueue<(string Side, object Contract, object Method)>();
+        using var activityListener = new ActivityListener
+        {
+            ShouldListenTo = static source => source.Name is "SharpLink.Client" or "SharpLink.Server",
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            SampleUsingParentId = static (ref ActivityCreationOptions<string> _) => ActivitySamplingResult.AllDataAndRecorded
+        };
+        ActivitySource.AddActivityListener(activityListener);
+        var observations = new ConcurrentQueue<(string Side, object Contract, object Method, bool ActivityMatches)>();
         using var listener = new MeterListener();
         listener.InstrumentPublished = static (instrument, owner) =>
         {
@@ -77,7 +84,12 @@ public class TelemetryIntegrationTests
             }
             if (side is not null && contractTag is long contractId && contractId == contract.ContractId &&
                 methodTag is long methodId && methodId == unary.MethodId)
-                observations.Enqueue((side, contractTag, methodTag));
+            {
+                var activity = Activity.Current;
+                observations.Enqueue((side, contractTag, methodTag,
+                    ReferenceEquals(contractTag, activity?.GetTagItem("rpc.sharplink.contract_id")) &&
+                    ReferenceEquals(methodTag, activity?.GetTagItem("rpc.sharplink.method_id"))));
+            }
         });
         listener.Start();
 
@@ -90,6 +102,8 @@ public class TelemetryIntegrationTests
             Ensure(ReferenceEquals(calls[0].Contract, calls[1].Contract) &&
                    ReferenceEquals(calls[0].Method, calls[1].Method),
                 $"{side}: separate calls must reuse their registered numeric tag objects");
+            Ensure(calls.All(item => item.ActivityMatches),
+                $"{side}: the sampled RPC Activities must use that registration's numeric tags");
         }
     }
 

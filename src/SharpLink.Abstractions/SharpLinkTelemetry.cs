@@ -409,8 +409,8 @@ public static class SharpLinkTelemetry
             if (activity is not null && activity.IsAllDataRequested)
             {
                 activity.SetTag("rpc.system", "sharplink");
-                activity.SetTag("rpc.sharplink.contract_id", method.ContractId);
-                activity.SetTag("rpc.sharplink.method_id", method.MethodId);
+                activity.SetTag("rpc.sharplink.contract_id", metricIdentity?.ContractTag ?? (object)method.ContractId);
+                activity.SetTag("rpc.sharplink.method_id", metricIdentity?.MethodTag ?? (object)method.MethodId);
                 activity.SetTag("rpc.sharplink.method_kind", method.Kind.ToString());
                 if (requestId != 0)
                     activity.SetTag("rpc.sharplink.request_id", requestId);

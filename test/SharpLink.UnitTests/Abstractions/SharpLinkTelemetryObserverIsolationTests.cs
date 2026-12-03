@@ -222,12 +222,13 @@ public sealed class SharpLinkTelemetryObserverIsolationTests
         ActivitySource.AddActivityListener(parentListener);
         using var parent = parentSource.StartActivity("parent");
 
+        // A source notifies listeners from its constructor, before its static property is assigned.
+        var clientSource = SharpLinkTelemetry.ClientActivitySource;
+        var serverSource = SharpLinkTelemetry.ServerActivitySource;
         var stopped = 0;
         using var listener = new ActivityListener
         {
-            ShouldListenTo = static source =>
-                ReferenceEquals(source, SharpLinkTelemetry.ClientActivitySource) ||
-                ReferenceEquals(source, SharpLinkTelemetry.ServerActivitySource),
+            ShouldListenTo = source => ReferenceEquals(source, clientSource) || ReferenceEquals(source, serverSource),
             Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
             SampleUsingParentId = static (ref ActivityCreationOptions<string> _) => ActivitySamplingResult.AllDataAndRecorded,
             ActivityStopped = _ =>
@@ -241,6 +242,9 @@ public sealed class SharpLinkTelemetryObserverIsolationTests
         var logical = SharpLinkTelemetry.StartClientCall(Method);
         Ensure(!ReferenceEquals(Activity.Current, parent),
             "logical activity should become ambient before completion");
+        Ensure(Activity.Current?.GetTagItem("rpc.sharplink.contract_id") is long contractId && contractId == Method.ContractId &&
+               Activity.Current?.GetTagItem("rpc.sharplink.method_id") is long methodId && methodId == Method.MethodId,
+            "a descriptor-only call must still tag its Activity with both numeric IDs");
         logical.Complete();
         Ensure(stopped == 1, "logical ActivityStopped callback should be exercised");
         EnsureCurrent(parent, "logical stopped callback failure must restore ambient parent");
