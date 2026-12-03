@@ -3,6 +3,10 @@ on:
   push:
     branches:
       - 'perf/c03-unary-response-owner'
+    paths:
+      - 'src/**'
+      - 'eng/perf/c03-ready-context/run.py'
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:

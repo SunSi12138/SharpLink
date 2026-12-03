@@ -40,3 +40,20 @@ temporary worktrees only, with the same fixed long-window A/A, AB, BA gates (8 B
 Hosted timing and enumerated drain are directional; strict physical tail, stable dedicated host,
 latency/retention, Trim/AOT and official CI remain review/merge requirements.
 No auto-merge. The generated result experiment is a separate stacked branch, not part of this PR.
+
+## Direct current-dev attempt and review-CI hygiene
+
+[Run 47134109175](https://github.com/SunSi12138/SharpLink/actions/runs/47134109175)
+passed full unit, isolated and integration jobs. The paired job stopped before candidate
+measurement: current-dev A/A long-window allocation range 503.847824–521.516174 B/RPC
+(span 17.668350 > 8). Keep that result INCONCLUSIVE; no immediate retry of this protocol.
+[Raw receipts](https://github.com/SunSi12138/SharpLink/actions/runs/47134109175/artifacts/15737517891).
+Official API Inventory, CodeQL, packaged Trim/NativeAOT and PR Package Smoke passed.
+PR Fast reported a test-only formatting error and three historical regression jobs reported
+complete-suite census mismatches (2393 vs 2380; injected 2401 vs 2388). Update the exact
+expected current counts (13 new in-process cases) without changing old/focused control
+counts or the strict all-pass predicate, and fix the formatting. Three separate isolated
+cases still run in the evidence workflow. No production/benchmark changes in the follow-up.
+The failed A/A remains a merge blocker; require an independently justified stable-host
+current-dev comparison. The workflow no longer automatically reruns for count/format-only
+changes; manual dispatch is available for an explicitly approved new qualification.
