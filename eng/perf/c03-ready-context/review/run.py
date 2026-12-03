@@ -47,7 +47,7 @@ def main():
                 program.write_text(c)
                 fixture = directory / FIXTURE
                 c = fixture.read_text()
-                c = edit_once(c, "    internal Guid PhysicalSession => _serverConnection.NStudyPhysicalIdentity;", "    internal Guid PhysicalSession => _serverConnection.NStudyPhysicalIdentity;\n    internal RpcSession ReviewServerSession => _serverConnection.Session;")
+                c = edit_once(c, "    internal Guid PhysicalSession => _serverConnection.NStudyPhysicalIdentity;", "    internal Guid PhysicalSession => _serverConnection.NStudyPhysicalIdentity;\n    internal global::SharpLink.Runtime.RpcSession ReviewServerSession => _serverConnection.Session;")
                 c = edit_once(c, "        var serverBuilder = SharpLinkServerBuilder.Create()\n            .UseTcp(0, IPAddress.Loopback)\n            .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20));", "        var serverBuilder = SharpLinkServerBuilder.Create();\n        if (C03ReviewProbe.Backpressure)\n            serverBuilder.UseTransport(new C03ReviewProbe.PressureListener())\n                .UseRuntime(options => options.FlowControl.MaxSendQueueBytes = 1);\n        else\n            serverBuilder.UseTcp(0, IPAddress.Loopback);\n        serverBuilder.UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20));")
                 fixture.write_text(c)
                 arm = out / label

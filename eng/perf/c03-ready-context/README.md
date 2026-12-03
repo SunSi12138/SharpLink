@@ -106,3 +106,5 @@ counts/drain. Pressure uses real TCP with a 1-byte server send queue and 1ms del
 requires observed actual pending send producers. Monitoring and latency instrumentation are
 diagnostic, not substituted for the allocation/throughput gate. Compare results before deciding
 whether to split owner fields. Do not claim review completion until data and reviewer agree.
+
+The first review diagnostic job [144416720187](https://github.com/SunSi12138/SharpLink/actions/runs/47151870496/job/144416720187) failed compiling the temporary fixture because RpcSession was not namespace-qualified. Retain [raw failure](https://github.com/SunSi12138/SharpLink/actions/runs/47151870496/artifacts/15750870162). Correct only the overlay and isolate diagnostics into a separate workflow, so diagnostic repairs do not repeat the in-progress paired protocol. Unit and isolated cases passed in that original run. No shipping-source changes.
