@@ -5,15 +5,15 @@ namespace SharpLink.IntegrationTests;
 
 // Exercise the actual emitted private helper, not a copied implementation.
 // The TCP M01 experiment separately proves the production route uses it.
-public sealed class GeneratedUnaryResultOwnerTests
+public sealed partial class GeneratedUnaryResultOwnerTests
 {
     private delegate ValueTask WriteResult<T>(ValueTask<T> task, IRpcCodec<T> codec,
         IBufferWriter<byte> output, bool responseNullable);
 
-    private static WriteResult<T> Bind<T>()
+    private static WriteResult<T> Bind<T>(Type? contractType = null)
     {
         using var context = new SharpLinkRuntimeContextBuilder().Build();
-        var contractType = typeof(ICallContextDemandService);
+        contractType ??= typeof(ICallContextDemandService);
         var locator = contractType.Assembly.GetCustomAttribute<SharpLinkGeneratedAssemblyManifestAttribute>()!;
         var manifest = (ISharpLinkGeneratedAssemblyManifest)Activator.CreateInstance(locator.ManifestType)!;
         var contract = manifest.Contracts.Single(c => c.ContractType == contractType);
@@ -81,16 +81,21 @@ public sealed class GeneratedUnaryResultOwnerTests
     }
 
     [Test]
+    [NotInParallel]
     public async Task GeneratedOwnerDoesNotReuseBeforeInlinePublicationExits()
     {
-        var write = Bind<int>();
-        var ambient = new AsyncLocal<int>();
-        var first = new Input<int>();
+        // Use a dedicated actual generated stub/closed TResult pool, not the int
+        // pool shared by the other tests. Keep one free slot for the held owner.
+        var write = Bind<long>(typeof(IGeneratedOwnerPublicationService));
+        var first = new Input<long>();
         var firstWriter = new ArrayBufferWriter<byte>();
-        var firstCodec = new IntCodec(ambient, false);
+        var firstCodec = new LongCodec();
         var pending = write(first.ValueTask, firstCodec, firstWriter, false);
+        var firstOwner = first.RegisteredOwner;
+        var slots = SlotsOf(firstOwner);
         var awaiter = pending.ConfigureAwait(false).GetAwaiter();
         var consumed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var publicationExited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var allowPublicationExit = new ManualResetEventSlim();
         awaiter.UnsafeOnCompleted(() =>
         {
@@ -98,29 +103,43 @@ public sealed class GeneratedUnaryResultOwnerTests
             {
                 awaiter.GetResult();
                 consumed.TrySetResult();
-                if (!allowPublicationExit.Wait(TimeSpan.FromSeconds(10)))
+                if (!allowPublicationExit.Wait(TimeSpan.FromSeconds(30)))
                     throw new TimeoutException("test did not release producer");
+                publicationExited.TrySetResult();
             }
-            catch (Exception e) { consumed.TrySetException(e); }
+            catch (Exception error)
+            {
+                consumed.TrySetException(error);
+                publicationExited.TrySetException(error);
+            }
         });
         var publisher = Task.Run(() => first.Complete(1));
+        void StillPublishing()
+        {
+            Require(!allowPublicationExit.IsSet && !publisher.IsCompleted && !publicationExited.Task.IsCompleted,
+                "the original publication barrier must still be held");
+            Require(!slots.Cast<object?>().Any(item => ReferenceEquals(item, firstOwner)),
+                "the original owner must not be retained before publication exits");
+        }
+
         try
         {
             await consumed.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            Require(!publisher.IsCompleted, "consumer exited GetResult while producer is still publishing");
-            // More than the retained capacity, with all input owners live at once.
-            // Their completions are consumed in reverse on another thread.
+            StillPublishing();
             for (var batch = 0; batch < 3; batch++)
             {
-                const int count = 96;
-                var inputs = new Input<int>[count];
+                const int count = 63;
+                var inputs = new Input<long>[count];
                 var writers = new ArrayBufferWriter<byte>[count];
                 var completions = new Task[count];
                 for (var i = 0; i < count; i++)
                 {
-                    inputs[i] = new Input<int>();
+                    inputs[i] = new Input<long>();
                     writers[i] = new ArrayBufferWriter<byte>();
-                    completions[i] = write(inputs[i].ValueTask, new IntCodec(ambient, false), writers[i], false).AsTask();
+                    completions[i] = write(inputs[i].ValueTask, new LongCodec(), writers[i], false).AsTask();
+                    Require(!ReferenceEquals(inputs[i].RegisteredOwner, firstOwner),
+                        "an in-flight publication must never be rented by another RPC");
+                    StillPublishing();
                 }
                 await Task.Run(() =>
                 {
@@ -128,19 +147,54 @@ public sealed class GeneratedUnaryResultOwnerTests
                         inputs[i].Complete(1000 + i);
                 }).WaitAsync(TimeSpan.FromSeconds(5));
                 await Task.WhenAll(completions).WaitAsync(TimeSpan.FromSeconds(5));
+                StillPublishing();
                 for (var i = 0; i < count; i++)
                     Require(inputs[i].Registrations == 1 && inputs[i].Consumptions == 1 &&
-                        BinaryPrimitives.ReadInt32LittleEndian(writers[i].WrittenSpan) == 1000 + i,
-                        "concurrent result must never access another request's codec or writer");
+                        BinaryPrimitives.ReadInt64LittleEndian(writers[i].WrittenSpan) == 1000 + i,
+                        "other generated owners complete independently");
             }
             Require(first.Consumptions == 1 && firstCodec.Calls == 1 &&
-                BinaryPrimitives.ReadInt32LittleEndian(firstWriter.WrittenSpan) == 1, "first result untouched");
+                BinaryPrimitives.ReadInt64LittleEndian(firstWriter.WrittenSpan) == 1, "first result untouched");
         }
         finally
         {
             allowPublicationExit.Set();
             await publisher.WaitAsync(TimeSpan.FromSeconds(5));
+            // A timed-out callback fails even if it already signaled consumption.
+            await publicationExited.Task.WaitAsync(TimeSpan.FromSeconds(5));
         }
+        Require(slots.Cast<object?>().Count(item => ReferenceEquals(item, firstOwner)) == 1,
+            "original owner becomes retained only after publication exits");
+        var reused = new Input<long>[64];
+        var done = new Task[reused.Length];
+        var owners = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        for (var i = 0; i < reused.Length; i++)
+        {
+            reused[i] = new Input<long>();
+            done[i] = write(reused[i].ValueTask, new LongCodec(), new ArrayBufferWriter<byte>(), false).AsTask();
+            Require(owners.Add(reused[i].RegisteredOwner), "no duplicate owner rental");
+        }
+        Require(owners.Contains(firstOwner), "the exact previously blocked owner is reusable after both exits");
+        for (var i = 0; i < reused.Length; i++)
+            reused[i].Complete(i);
+        await Task.WhenAll(done).WaitAsync(TimeSpan.FromSeconds(5));
+        Require(reused.All(source => source.Registrations == 1 && source.Consumptions == 1),
+            "all re-rented sources consumed once");
+    }
+
+    private static Array SlotsOf(object owner)
+        => (Array)owner.GetType().GetField("Slots", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
+
+    private sealed class LongCodec : IRpcCodec<long>
+    {
+        public int Calls { get; private set; }
+        public void Serialize(in long value, IBufferWriter<byte> output)
+        {
+            Calls++;
+            BinaryPrimitives.WriteInt64LittleEndian(output.GetSpan(sizeof(long)), value);
+            output.Advance(sizeof(long));
+        }
+        public long Deserialize(in ReadOnlySequence<byte> buffer) => throw new NotSupportedException();
     }
 
     [Test]
@@ -174,12 +228,17 @@ public sealed class GeneratedUnaryResultOwnerTests
         if (!condition) throw new InvalidOperationException(detail);
     }
 
-    private sealed class Input<T>(bool completeDuringRegistration = false) : IValueTaskSource<T>
+    internal sealed class Input<T>(bool completeDuringRegistration = false) : IValueTaskSource<T>
     {
         private ManualResetValueTaskSourceCore<T> _core;
         public ValueTask<T> ValueTask => new(this, _core.Version);
         public int Registrations { get; private set; }
         public int Consumptions { get; private set; }
+        public object? RegistrationState { get; private set; }
+        public TaskCompletionSource Registered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public object RegisteredOwner => RegistrationState is Action { Target: { } owner } &&
+            owner.GetType().Name.StartsWith("Owner", StringComparison.Ordinal)
+            ? owner : throw new InvalidOperationException("actual generated private owner was not registered");
         public void Complete(T value) => _core.SetResult(value);
         public void Fail(Exception error) => _core.SetException(error);
         public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
@@ -191,8 +250,10 @@ public sealed class GeneratedUnaryResultOwnerTests
         public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
         {
             Registrations++;
+            RegistrationState = state;
             if (completeDuringRegistration) _core.SetResult(default!);
             _core.OnCompleted(continuation, state, token, flags);
+            Registered.TrySetResult();
         }
     }
 
@@ -218,4 +279,18 @@ public sealed class GeneratedUnaryResultOwnerTests
         public void Serialize(in string value, IBufferWriter<byte> output) => Calls++;
         public string? Deserialize(in ReadOnlySequence<byte> buffer) => throw new NotSupportedException();
     }
+}
+
+// Dedicated generated pool identity, independent of all existing result tests.
+[RpcContract]
+public interface IGeneratedOwnerPublicationService : IService
+{
+    [NonCancellable]
+    ValueTask<long> ValueAsync();
+}
+
+[RpcService]
+public sealed class GeneratedOwnerPublicationService : IGeneratedOwnerPublicationService
+{
+    public ValueTask<long> ValueAsync() => ValueTask.FromResult(7L);
 }
