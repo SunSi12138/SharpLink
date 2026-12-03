@@ -43,3 +43,19 @@ sub("        public long LogicalBytes =>", """        public long TimestampFrequ
         public double AllocatedBytesPerOperation => (double)TotalBytes / Completed;
         public long LogicalBytes =>""")
 p.write_text(s)
+
+# This diagnostic is built identically in each evidence checkout, outside measurement windows.
+program=root/"test/SharpLink.Benchmarks/Program.cs"
+source=program.read_text()
+anchor="        if (args.Length > 0 && string.Equals(\n"
+if anchor not in source:
+    raise RuntimeError("Program entry anchor missing")
+source=source.replace(anchor, """        if (args.Length == 1 && args[0] == "--server-metrics-owner-layout")
+        {
+            ServerMetricsOwnerLayoutProbe.Run();
+            return;
+        }
+""" + anchor, 1)
+program.write_text(source)
+(root/"test/SharpLink.Benchmarks/ServerMetricsOwnerLayoutProbe.cs").write_text(
+    (Path(__file__).parent/"LayoutProbe.cs").read_text())

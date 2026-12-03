@@ -22,12 +22,13 @@ jobs:
           lscpu >> "$RUNNER_TEMP/meter-rpc/environment.txt"
           cat "$RUNNER_TEMP/meter-rpc/environment.txt"
           git worktree add --detach "$RUNNER_TEMP/meter-A" bc81aaa34cda4f8f38de15002eb51dfd0c02a42e
-          git worktree add --detach "$RUNNER_TEMP/meter-B" e7e9b1aeaa706e18ac840c741b476c9294529ff9
+          git worktree add --detach "$RUNNER_TEMP/meter-B" dfa53591ef4a4d4a6ef9a1b86e3226691817e82c
           for v in A B; do
             w="$RUNNER_TEMP/meter-$v"
             python3 eng/server-metrics-owner-ab/overlay.py "$w"
             (cd "$w"; git rev-parse HEAD; git diff -- test/SharpLink.Benchmarks/RpcAllocationBaselineRunner.cs; dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -c Release -m:1 /nodeReuse:false)
             sha256sum "$w/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" >> "$RUNNER_TEMP/meter-rpc/environment.txt"
+            dotnet "$w/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" --server-metrics-owner-layout | tee "$RUNNER_TEMP/meter-rpc/layout-$v.txt"
           done
       - name: Interleaved M01 measurements (exact process-wide allocation and logical throughput)
         shell: bash
@@ -49,7 +50,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: meter-1058-rpc-long
+          name: meter-1058-rpc-owner-v2
           path: ${{ runner.temp }}/meter-rpc
   regression:
     runs-on: ubuntu-latest
@@ -57,7 +58,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: e7e9b1aeaa706e18ac840c741b476c9294529ff9
+          ref: dfa53591ef4a4d4a6ef9a1b86e3226691817e82c
       - uses: ./.github/actions/setup-dotnet
       - name: Build candidate integration tests
         run: dotnet build test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj -c Release -m:1 /nodeReuse:false
@@ -69,3 +70,47 @@ jobs:
           for suite in TelemetryIntegrationTests TelemetryObserverIsolationIntegrationTests; do
             dotnet "$dll" --treenode-filter "/*/*/$suite/*"
           done
+      - name: Standalone Meter owner gate without trace listeners
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -c Release -m:1 /nodeReuse:false
+          dotnet test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll --allocation-gate-self-test --output "$RUNNER_TEMP/owner-self-test.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: meter-1058-owner-self-test
+          path: ${{ runner.temp }}/owner-self-test.json
+  original-failure-diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e7e9b1aeaa706e18ac840c741b476c9294529ff9
+      - uses: ./.github/actions/setup-dotnet
+      - name: Replay original test with count diagnostics only
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("test/SharpLink.IntegrationTests/TelemetryIntegrationTests.cs")
+          s=p.read_text()
+          old='"metrics-only success, failure and inline completion are exactly once"'
+          assert s.count(old)==1
+          s=s.replace(old, '$"metrics-only success, failure and inline completion are exactly once: started={started}, completed={completed}, failed={failed}, active={active}, duration={duration}, sampled={sampled}, traceListeners={SharpLinkTelemetry.ServerActivitySource.HasListeners()}"')
+          p.write_text(s)
+          PY
+          git diff -- test/SharpLink.IntegrationTests/TelemetryIntegrationTests.cs
+          dotnet build test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj -c Release -m:1 /nodeReuse:false
+          set +e
+          dotnet test/SharpLink.IntegrationTests/bin/Release/net10.0/SharpLink.IntegrationTests.dll --treenode-filter "/*/*/TelemetryIntegrationTests/*" 2>&1 | tee "$RUNNER_TEMP/original-test.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "Original replay exit=$rc (diagnostic only; current candidate has a separate gate)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: meter-1058-original-failure-diagnostic
+          path: ${{ runner.temp }}/original-test.log
