@@ -339,6 +339,67 @@ public sealed class GeneratedUnaryResultOwnerTests
         var weak = Call(12, marker);
         marker = null!;
         _ = Call(13, null);
+
+        // Force the actual neutral builder's completion publication to remain
+        // on the producer's stack after its consumer has already exited GetResult.
+        // Rent other neutral owners while that join is incomplete.
+        var blocked = new Input<long>();
+        var blockedWriter = new ArrayBufferWriter<byte>();
+        var blockedCodec = new LongContextCodec(ambient, null);
+        var blockedResult = write(blocked.ValueTask, blockedCodec, blockedWriter, false);
+        blocked.Registered.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+        var awaiter = blockedResult.ConfigureAwait(false).GetAwaiter();
+        var consumed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        awaiter.UnsafeOnCompleted(() =>
+        {
+            try
+            {
+                awaiter.GetResult();
+                consumed.TrySetResult();
+                if (!release.Wait(TimeSpan.FromSeconds(10)))
+                    throw new TimeoutException("neutral publication was not released");
+            }
+            catch (Exception exception) { consumed.TrySetException(exception); }
+        });
+        var publisher = Task.Run(() => blocked.Complete(21));
+        try
+        {
+            consumed.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            Require(!publisher.IsCompleted, "neutral publication still owns its state");
+            var inputs = new Input<long>[96];
+            var completions = new Task[inputs.Length];
+            var writers = new ArrayBufferWriter<byte>[inputs.Length];
+            var codecs = new LongContextCodec[inputs.Length];
+            for (var i = 0; i < inputs.Length; i++)
+            {
+                inputs[i] = new Input<long>();
+                writers[i] = new ArrayBufferWriter<byte>();
+                codecs[i] = new LongContextCodec(ambient, null);
+                completions[i] = write(inputs[i].ValueTask, codecs[i], writers[i], false).AsTask();
+                Require(inputs[i].Registrations == 1 &&
+                    !ReferenceEquals(inputs[i].RegistrationState, blocked.RegistrationState),
+                    "neutral registration cannot re-rent an owner whose publication has not exited");
+            }
+            for (var i = inputs.Length - 1; i >= 0; i--)
+                inputs[i].Complete(1000 + i);
+            Task.WhenAll(completions).WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            for (var i = 0; i < inputs.Length; i++)
+                Require(inputs[i].Consumptions == 1 && codecs[i].Calls == 1 &&
+                    BinaryPrimitives.ReadInt64LittleEndian(writers[i].WrittenSpan) == 1000 + i,
+                    "concurrent neutral result owners remain distinct");
+            Require(((Array)slotsField.GetValue(null)!).Cast<object?>().Count(item => item is not null) <= 64,
+                "bounded neutral owner retention");
+        }
+        finally
+        {
+            release.Set();
+            publisher.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+        }
+        Require(blocked.Consumptions == 1 && blockedCodec.Calls == 1 &&
+            BinaryPrimitives.ReadInt64LittleEndian(blockedWriter.WrittenSpan) == 21,
+            "blocked neutral result remains untouched");
+
         _ = Call(14, null, queued: true);
         _ = Call(15, null, race: true);
         return [markerReference, .. weak];
