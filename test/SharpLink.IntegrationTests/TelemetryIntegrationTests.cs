@@ -44,6 +44,56 @@ public class TelemetryIntegrationTests
     }
 
     [Test]
+    public async Task PreparedRpcShouldReuseNumericMetricIdentityAcrossCalls()
+    {
+        var load = SharpLinkAssemblyManifestLoader.TryLoad(typeof(IInterceptorTestService).Assembly, out var manifest);
+        Ensure(load.Succeeded, "generated telemetry contract manifest");
+        var contract = manifest!.Contracts.Single(item => item.ContractType == typeof(IInterceptorTestService));
+        var unary = contract.Methods.Single(item => item.Name == nameof(IInterceptorTestService.DescribeNumberAsync));
+        await using var harness = await TelemetryHarness.CreateAsync();
+        var service = await harness.Client.PrepareTestServiceAsync<IInterceptorTestService>();
+        // Attach after Prepare: registered identity must also support late subscription.
+        var observations = new ConcurrentQueue<(string Side, object Contract, object Method)>();
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = static (instrument, owner) =>
+        {
+            if (ReferenceEquals(instrument.Meter, SharpLinkTelemetry.Meter) &&
+                instrument.Name == "sharplink.calls.started")
+                owner.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<long>((_, _, tags, _) =>
+        {
+            string? side = null;
+            object? contractTag = null;
+            object? methodTag = null;
+            foreach (var tag in tags)
+            {
+                if (tag.Key == "rpc.side")
+                    side = tag.Value as string;
+                else if (tag.Key == "rpc.sharplink.contract_id")
+                    contractTag = tag.Value;
+                else if (tag.Key == "rpc.sharplink.method_id")
+                    methodTag = tag.Value;
+            }
+            if (side is not null && contractTag is long contractId && contractId == contract.ContractId &&
+                methodTag is long methodId && methodId == unary.MethodId)
+                observations.Enqueue((side, contractTag, methodTag));
+        });
+        listener.Start();
+
+        Ensure(await service.DescribeNumberAsync(4) == 5, "first unary result");
+        Ensure(await service.DescribeNumberAsync(5) == 6, "second unary result");
+        foreach (var side in new[] { "client", "server" })
+        {
+            var calls = observations.Where(item => item.Side == side).ToArray();
+            Ensure(calls.Length == 2, $"{side}: exactly two started measurements with numeric IDs");
+            Ensure(ReferenceEquals(calls[0].Contract, calls[1].Contract) &&
+                   ReferenceEquals(calls[0].Method, calls[1].Method),
+                $"{side}: separate calls must reuse their registered numeric tag objects");
+        }
+    }
+
+    [Test]
     public async Task RpcShouldPublishActivitiesAndRequiredMetrics()
     {
         var activities = new ConcurrentQueue<ActivitySnapshot>();

@@ -357,6 +357,24 @@ internal sealed class NStudyServerBindings
         return false;
     }
 
+    private RpcMetricIdentity? GetMetricIdentity(long bindingId, int executorSlot)
+    {
+        // Unobserved rejections do not need to resolve the borrowed binding. StartServerCall
+        // checks again, so a listener racing this check can still observe descriptor-only tags.
+        if (!SharpLinkTelemetry.ServerCallsEnabled)
+            return null;
+
+        // Only used for rejection telemetry before execution entry. A live Use pins
+        // this exact incarnation, even after retirement. Do not revive or enter it.
+        lock (_gate)
+        {
+            if (TryFind(bindingId, out var index) && _slots![index].Users != 0 &&
+                _slots[index].Service.TryGetService(out var registration))
+                return registration.GetNStudyMetricIdentity(executorSlot);
+        }
+        return null;
+    }
+
     private void Return(long bindingId)
     {
         lock (_gate)
@@ -428,6 +446,7 @@ internal sealed class NStudyServerBindings
     internal readonly struct Use(NStudyServerBindings owner, long bindingId) : IDisposable
     {
         internal bool CanPrepareDispatch() => owner?.CanPrepareDispatch(bindingId) == true;
+        internal RpcMetricIdentity? GetMetricIdentity(int executorSlot) => owner?.GetMetricIdentity(bindingId, executorSlot);
         internal bool TryEnterExecution(bool isStream, out ServiceRegistration registration,
             out SharpLinkDynamicModuleLease lease)
         {

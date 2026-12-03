@@ -182,10 +182,12 @@ internal sealed partial class SharpLinkClient
 
     }
 
+    internal readonly record struct NStudyClientMethodFacts(RpcMethodDescriptor Descriptor, RpcMetricIdentity MetricIdentity);
+
     internal sealed class NStudyPreparationCell
     {
         private NStudyContractPreparation? _state;
-        private FrozenDictionary<long, RpcMethodDescriptor>? _methods;
+        private FrozenDictionary<long, NStudyClientMethodFacts>? _methods;
 
         internal NStudyContractPreparation Get() => LazyInitializer.EnsureInitialized(ref _state);
 
@@ -193,15 +195,15 @@ internal sealed partial class SharpLinkClient
         internal void InheritResumeReceipts(NStudyPreparationCell previous)
             => _state = Volatile.Read(ref previous._state)?.CreateDormantResumeLineage();
 
-        internal FrozenDictionary<long, RpcMethodDescriptor> GetMethods(SharpLinkGeneratedContractDescriptor contract)
+        internal FrozenDictionary<long, NStudyClientMethodFacts> GetMethods(SharpLinkGeneratedContractDescriptor contract)
             => Volatile.Read(ref _methods) ?? PublishMethods(contract);
 
-        private FrozenDictionary<long, RpcMethodDescriptor> PublishMethods(SharpLinkGeneratedContractDescriptor contract)
+        private FrozenDictionary<long, NStudyClientMethodFacts> PublishMethods(SharpLinkGeneratedContractDescriptor contract)
         {
-            var methods = new Dictionary<long, RpcMethodDescriptor>(contract.Methods.Count);
+            var methods = new Dictionary<long, NStudyClientMethodFacts>(contract.Methods.Count);
             foreach (var method in contract.Methods)
             {
-                if (!methods.TryAdd(method.MethodId, method.Invocation))
+                if (!methods.TryAdd(method.MethodId, new(method.Invocation, new RpcMetricIdentity(method.Invocation))))
                     throw new NotSupportedException("The private site requires matching generated method facts.");
             }
 
@@ -326,7 +328,7 @@ internal sealed partial class SharpLinkClient
         private readonly SharpLinkMetadata? _metadata;
         private readonly NStudyContractPreparation _preparation;
         private readonly bool _balancePreparedEndpoints;
-        private readonly FrozenDictionary<long, RpcMethodDescriptor> _methods;
+        private readonly FrozenDictionary<long, NStudyClientMethodFacts> _methods;
 
         internal NStudyContractSite(SharpLinkClient client, ClientProxyRegistration registration,
             SharpLinkMetadata? metadata, NStudyContractPreparation preparation, bool balancePreparedEndpoints = false)
@@ -657,14 +659,14 @@ internal sealed partial class SharpLinkClient
 
         internal ManualUnary BindUnary(long methodId) => new(this, FindMethod(methodId, RpcMethodKind.Unary));
 
-        private RpcMethodDescriptor FindMethod(long methodId, RpcMethodKind kind)
+        private NStudyClientMethodFacts FindMethod(long methodId, RpcMethodKind kind)
         {
-            if (_methods.TryGetValue(methodId, out var method) && method.Kind == kind)
+            if (_methods.TryGetValue(methodId, out var method) && method.Descriptor.Kind == kind)
                 return method;
             throw new ArgumentOutOfRangeException(nameof(methodId), $"No such local generated {kind} method.");
         }
 
-        internal sealed class ManualUnary(NStudyContractSite site, RpcMethodDescriptor method)
+        internal sealed class ManualUnary(NStudyContractSite site, NStudyClientMethodFacts method)
         {
             internal ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(in TRequest request,
                 IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
@@ -672,9 +674,9 @@ internal sealed partial class SharpLinkClient
                 => site.InvokeUnary(method, request, requestCodec, responseCodec, metadata, cancellationToken);
         }
 
-        private RpcMethodDescriptor ValidateMethod(RpcMethodDescriptor method)
+        private NStudyClientMethodFacts ValidateMethod(RpcMethodDescriptor method)
         {
-            if (!_methods.TryGetValue(method.MethodId, out var canonical) || canonical != method)
+            if (!_methods.TryGetValue(method.MethodId, out var canonical) || canonical.Descriptor != method)
                 throw new ArgumentException("The method does not match the local contract's generated declaration.", nameof(method));
             return canonical;
         }
@@ -693,33 +695,35 @@ internal sealed partial class SharpLinkClient
             return InvokeUnary(ValidateMethod(method), request, requestCodec, responseCodec, metadata, cancellationToken, in parent);
         }
 
-        private ValueTask<TResponse> InvokeUnary<TRequest, TResponse>(RpcMethodDescriptor method,
+        private ValueTask<TResponse> InvokeUnary<TRequest, TResponse>(NStudyClientMethodFacts facts,
             in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
             SharpLinkMetadata? metadata, CancellationToken cancellationToken, in SharpLinkCallContextValue parent = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            var method = facts.Descriptor;
             var prepared = CaptureSiteForCall(method, RpcMethodKind.Unary);
             return _registration.Module is { } module
                 ? SharpLinkModuleRpcChannel.InvokeUnaryWithModule(_client, module, method, request, requestCodec,
-                    responseCodec, metadata ?? _metadata, cancellationToken, prepared, in parent)
+                    responseCodec, metadata ?? _metadata, cancellationToken, prepared, in parent, facts.MetricIdentity)
                 : _client.InvokeUnary(method, request, requestCodec, responseCodec, metadata ?? _metadata,
-                    cancellationToken, prepared, in parent);
+                    cancellationToken, prepared, in parent, facts.MetricIdentity);
         }
 
         ValueTask IRpcContractChannel.InvokeOneWayAsync<TRequest, TStreams>(RpcMethodDescriptor method, in TRequest request,
             IRpcCodec<TRequest> codec, in TStreams streams, SharpLinkMetadata? metadata, CancellationToken ct)
             => InvokeOneWay(ValidateMethod(method), request, codec, streams, metadata, ct);
 
-        private ValueTask InvokeOneWay<TRequest, TStreams>(RpcMethodDescriptor method, in TRequest request,
+        private ValueTask InvokeOneWay<TRequest, TStreams>(NStudyClientMethodFacts facts, in TRequest request,
             IRpcCodec<TRequest> codec, in TStreams streams, SharpLinkMetadata? metadata, CancellationToken ct)
             where TStreams : struct, IRpcClientStreamWriter
         {
             ct.ThrowIfCancellationRequested();
+            var method = facts.Descriptor;
             var prepared = CaptureSiteForCall(method, RpcMethodKind.OneWay);
             return _registration.Module is { } module
                 ? SharpLinkModuleRpcChannel.InvokeOneWayWithModule(_client, module, method, request, codec, streams,
-                    metadata ?? _metadata, ct, prepared)
-                : _client.InvokeOneWay(method, request, codec, streams, metadata ?? _metadata, ct, prepared);
+                    metadata ?? _metadata, ct, prepared, facts.MetricIdentity)
+                : _client.InvokeOneWay(method, request, codec, streams, metadata ?? _metadata, ct, prepared, facts.MetricIdentity);
         }
 
         private NStudyPreparedSite CaptureSiteForCall(RpcMethodDescriptor method, RpcMethodKind kind)
@@ -735,18 +739,19 @@ internal sealed partial class SharpLinkClient
             SharpLinkMetadata? metadata, CancellationToken ct)
             => InvokeClientStream(ValidateMethod(method), request, codec, responseCodec, streams, metadata, ct);
 
-        private ValueTask<TResponse> InvokeClientStream<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
+        private ValueTask<TResponse> InvokeClientStream<TRequest, TResponse, TStreams>(NStudyClientMethodFacts facts,
             in TRequest request, IRpcCodec<TRequest> codec, IRpcCodec<TResponse> responseCodec, in TStreams streams,
             SharpLinkMetadata? metadata, CancellationToken ct)
             where TStreams : struct, IRpcClientStreamWriter
         {
             ct.ThrowIfCancellationRequested();
+            var method = facts.Descriptor;
             var prepared = CaptureSiteForCall(method, RpcMethodKind.ClientStreaming);
             return _registration.Module is { } module
                 ? SharpLinkModuleRpcChannel.InvokeClientStreamingWithModule(_client, module, method, request, codec,
-                    responseCodec, streams, metadata ?? _metadata, ct, prepared)
+                    responseCodec, streams, metadata ?? _metadata, ct, prepared, facts.MetricIdentity)
                 : _client.InvokeClientStreaming(method, request, codec, responseCodec, streams, metadata ?? _metadata,
-                    ct, prepared, null);
+                    ct, prepared, null, facts.MetricIdentity);
         }
 
         IAsyncEnumerable<TResponse> IRpcContractChannel.InvokeServerStreamingAsync<TRequest, TResponse>(RpcMethodDescriptor method,
@@ -754,13 +759,14 @@ internal sealed partial class SharpLinkClient
             SharpLinkMetadata? metadata, CancellationToken ct)
             => InvokeServerStream(ValidateMethod(method), request, codec, responseCodec, metadata, ct);
 
-        private IAsyncEnumerable<TResponse> InvokeServerStream<TRequest, TResponse>(RpcMethodDescriptor method,
+        private IAsyncEnumerable<TResponse> InvokeServerStream<TRequest, TResponse>(NStudyClientMethodFacts facts,
             in TRequest request, IRpcCodec<TRequest> codec, IRpcCodec<TResponse> responseCodec,
             SharpLinkMetadata? metadata, CancellationToken ct)
         {
+            var method = facts.Descriptor;
             var prepared = CaptureSiteForCall(method, RpcMethodKind.ServerStreaming);
             return SharpLinkModuleRpcChannel.InvokeServerStreamingDeferred(_client, _registration.Module, method, request,
-                codec, responseCodec, metadata ?? _metadata, ct, prepared);
+                codec, responseCodec, metadata ?? _metadata, ct, prepared, facts.MetricIdentity);
         }
 
         IAsyncEnumerable<TResponse> IRpcContractChannel.InvokeDuplexStreamingAsync<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
@@ -768,14 +774,15 @@ internal sealed partial class SharpLinkClient
             SharpLinkMetadata? metadata, CancellationToken ct)
             => InvokeDuplex(ValidateMethod(method), request, codec, responseCodec, streams, metadata, ct);
 
-        private IAsyncEnumerable<TResponse> InvokeDuplex<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
+        private IAsyncEnumerable<TResponse> InvokeDuplex<TRequest, TResponse, TStreams>(NStudyClientMethodFacts facts,
             in TRequest request, IRpcCodec<TRequest> codec, IRpcCodec<TResponse> responseCodec, in TStreams streams,
             SharpLinkMetadata? metadata, CancellationToken ct)
             where TStreams : struct, IRpcClientStreamWriter
         {
+            var method = facts.Descriptor;
             var prepared = CaptureSiteForCall(method, RpcMethodKind.DuplexStreaming);
             return SharpLinkModuleRpcChannel.InvokeDuplexStreamingDeferred(_client, _registration.Module, method, request,
-                codec, responseCodec, streams, metadata ?? _metadata, ct, prepared);
+                codec, responseCodec, streams, metadata ?? _metadata, ct, prepared, facts.MetricIdentity);
         }
     }
     internal sealed class NStudyContractSite<T> : NStudyContractSite where T : IService

@@ -13,7 +13,7 @@ internal sealed partial class SharpLinkClient
         SharpLinkMetadata? metadata,
         bool includeClientDefault,
         ClientInterceptorGeneration interceptors,
-        in SharpLinkCallContextValue parent = default)
+        in SharpLinkCallContextValue parent = default, RpcMetricIdentity? metricIdentity = null)
     {
         ArgumentNullException.ThrowIfNull(interceptors);
         var lifetimeSource = ClientCallLifetimeSource.None;
@@ -34,7 +34,7 @@ internal sealed partial class SharpLinkClient
             if (SharpLinkTelemetry.ClientCallsEnabled)
             {
                 var detailMode = CaptureTelemetryDetailGeneration().Mode;
-                var scope = SharpLinkTelemetry.StartClientCall(method);
+                var scope = SharpLinkTelemetry.StartClientCall(method, metricIdentity);
                 TagLifetimeSource(scope, lifetimeSource, detailMode);
                 scope.Complete(exception);
             }

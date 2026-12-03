@@ -4,6 +4,10 @@ namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
 {
+    // Created only at invocation entry, after the scalar dispatch/admission facts
+    // have crossed the queue and the exact registration has admitted execution.
+    private readonly record struct InvocationMethod(RpcMethodDescriptor Descriptor, RpcMetricIdentity MetricIdentity);
+
     private ValueTask InvokeServiceAsync(
         ServerConnectionState connection,
         RpcSession session,
@@ -24,7 +28,8 @@ internal sealed partial class SharpLinkServer
             // A valid connection can outlive its credential. A request already
             // expired here must not resolve a service factory or create a scope.
             var error = CreateExpiredAuthenticationError();
-            var rejectedTelemetry = StartServerTelemetryCall(methodDescriptor, requestId);
+            var rejectedTelemetry = StartServerTelemetryCall(
+                methodDescriptor, requestId, binding.GetMetricIdentity(facts.ExecutorSlot));
             rejectedTelemetry.Complete(error);
             return ValueTask.FromException(error);
         }
@@ -35,7 +40,8 @@ internal sealed partial class SharpLinkServer
         if (!binding.TryEnterExecution(isStream, out var registration, out var executionLease))
         {
             var error = NStudyBindingRetiredError();
-            var rejectedTelemetry = StartServerTelemetryCall(methodDescriptor, requestId);
+            var rejectedTelemetry = StartServerTelemetryCall(
+                methodDescriptor, requestId, binding.GetMetricIdentity(facts.ExecutorSlot));
             rejectedTelemetry.Complete(error);
             return ValueTask.FromException(error);
         }
@@ -50,9 +56,10 @@ internal sealed partial class SharpLinkServer
         }
 
         var execute = registration.GetNStudyExecutor(facts.ExecutorSlot);
+        var invocationMethod = new InvocationMethod(methodDescriptor, registration.GetNStudyMetricIdentity(facts.ExecutorSlot));
         if (registration.TryGetStaticSingleton(connection.GeneratedBridge, requestId, out var singleton))
             return InvokeServiceTrackedAsync(execute, singleton, session, connection.GeneratedBridge,
-                requestId, arguments, output, cancellationToken, context, methodDescriptor,
+                requestId, arguments, output, cancellationToken, context, invocationMethod,
                 context is not null ? default : facts.UsesCallContextValue
                     ? new RpcGeneratedEntryDeadline(new SharpLinkCallContextValue(session.Id, authentication,
                         metadata, deadline, _runtimeContext.TimeProvider))
@@ -83,7 +90,7 @@ internal sealed partial class SharpLinkServer
                     output,
                     cancellationToken,
                     context,
-                    methodDescriptor);
+                    invocationMethod);
                 if (!inputDrain.IsEmpty)
                     return CompleteDynamicOneWayInputAsync(invocation, default, inputDrain);
                 return hasRequestStreams ? CompleteDynamicInputAsync(invocation, session, requestId) : invocation;
@@ -91,7 +98,7 @@ internal sealed partial class SharpLinkServer
         }
         catch (Exception exception)
         {
-            var failedTelemetry = StartServerTelemetryCall(methodDescriptor, requestId);
+            var failedTelemetry = StartServerTelemetryCall(methodDescriptor, requestId, invocationMethod.MetricIdentity);
             failedTelemetry.Complete(exception);
             var failed = ValueTask.FromException(exception);
             if (!inputDrain.IsEmpty)
@@ -110,7 +117,7 @@ internal sealed partial class SharpLinkServer
         }
         catch (Exception exception)
         {
-            var failedTelemetry = StartServerTelemetryCall(methodDescriptor, requestId);
+            var failedTelemetry = StartServerTelemetryCall(methodDescriptor, requestId, invocationMethod.MetricIdentity);
             failedTelemetry.Complete(exception);
             throw;
         }
@@ -142,7 +149,7 @@ internal sealed partial class SharpLinkServer
                 cancellationToken,
                 context,
                 hasRequestStreams,
-                methodDescriptor,
+                invocationMethod,
                 inputDrain);
         }
 
@@ -157,7 +164,7 @@ internal sealed partial class SharpLinkServer
             cancellationToken,
             context,
             hasRequestStreams,
-            methodDescriptor,
+            invocationMethod,
             inputDrain);
 
     }
@@ -217,7 +224,7 @@ internal sealed partial class SharpLinkServer
         CancellationToken cancellationToken,
         SharpLinkCallContextSnapshot context,
         bool hasRequestStreams,
-        RpcMethodDescriptor methodDescriptor,
+        InvocationMethod method,
         StreamManager.InputStreamDrain inputDrain)
     {
         if (!lease.RequiresDisposal && !hasRequestStreams && inputDrain.IsEmpty)
@@ -232,7 +239,7 @@ internal sealed partial class SharpLinkServer
                 output,
                 cancellationToken,
                 context,
-                methodDescriptor);
+                method);
         }
 
         if (!inputDrain.IsEmpty)
@@ -241,7 +248,7 @@ internal sealed partial class SharpLinkServer
             try
             {
                 invocation = InvokeServiceTrackedAsync(execute, lease.Service, session, generatedBridge,
-                    requestId, arguments, output, cancellationToken, context, methodDescriptor);
+                    requestId, arguments, output, cancellationToken, context, method);
             }
             catch (Exception exception)
             {
@@ -260,7 +267,7 @@ internal sealed partial class SharpLinkServer
             cancellationToken,
             context,
             hasRequestStreams,
-            methodDescriptor);
+            method);
     }
 
     private async ValueTask InvokeServiceAfterAcquisitionAsync(
@@ -274,7 +281,7 @@ internal sealed partial class SharpLinkServer
         CancellationToken cancellationToken,
         SharpLinkCallContextSnapshot context,
         bool hasRequestStreams,
-        RpcMethodDescriptor methodDescriptor,
+        InvocationMethod method,
         StreamManager.InputStreamDrain inputDrain)
     {
         ServiceLease lease;
@@ -284,7 +291,7 @@ internal sealed partial class SharpLinkServer
         }
         catch (Exception exception)
         {
-            var failedTelemetry = StartServerTelemetryCall(methodDescriptor, requestId);
+            var failedTelemetry = StartServerTelemetryCall(method.Descriptor, requestId, method.MetricIdentity);
             failedTelemetry.Complete(exception);
             throw;
         }
@@ -300,7 +307,7 @@ internal sealed partial class SharpLinkServer
             cancellationToken,
             context,
             hasRequestStreams,
-            methodDescriptor,
+            method,
             inputDrain).ConfigureAwait(false);
     }
 
@@ -314,10 +321,11 @@ internal sealed partial class SharpLinkServer
         IRpcByteBufferWriter? output,
         CancellationToken cancellationToken,
         SharpLinkCallContextSnapshot? context,
-        RpcMethodDescriptor methodDescriptor,
+        InvocationMethod method,
         in RpcGeneratedEntryDeadline entryDeadline = default)
     {
-        var telemetry = StartServerTelemetryCall(methodDescriptor, requestId);
+        var methodDescriptor = method.Descriptor;
+        var telemetry = StartServerTelemetryCall(method.Descriptor, requestId, method.MetricIdentity);
         try
         {
             var inputOwner = methodDescriptor.Kind is RpcMethodKind.ClientStreaming or RpcMethodKind.DuplexStreaming
@@ -374,7 +382,7 @@ internal sealed partial class SharpLinkServer
         CancellationToken cancellationToken,
         SharpLinkCallContextSnapshot context,
         bool hasRequestStreams,
-        RpcMethodDescriptor methodDescriptor)
+        InvocationMethod method)
     {
         Exception? terminalException = null;
         try
@@ -389,7 +397,7 @@ internal sealed partial class SharpLinkServer
                 output,
                 cancellationToken,
                 context,
-                methodDescriptor).ConfigureAwait(false);
+                method).ConfigureAwait(false);
         }
         catch (Exception exception)
         {
