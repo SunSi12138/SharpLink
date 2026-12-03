@@ -311,11 +311,11 @@ internal sealed partial class SharpLinkServer
                         // The old helper captures the pushed invocation context when
                         // there is one. Keep that path unchanged. Only transfer the
                         // original handler wait when no distinct snapshot is needed.
-                        if (responseCallContext is null && !ExecutionContext.IsFlowSuppressed())
+                        if (responseCallContext is null && ExecutionContext.Capture() is { } readyContext)
                         {
                             callState.PrepareReadyInvocation(
                                 invokeTask, connection, requestCancellationMap, writer,
-                                token, requestOwner, request.Metadata, method, invokeToken);
+                                token, requestOwner, request.Metadata, method, invokeToken, readyContext);
                             handoff.ReadyInvocation = true;
                             return ValueTask.CompletedTask;
                         }
