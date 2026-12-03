@@ -1,0 +1,66 @@
+name: Stream Telemetry PR 1060 A-B
+on:
+  push:
+    branches: ['evidence/stream-telemetry-1060-ab']
+permissions:
+  contents: read
+jobs:
+  wrappers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Build pinned stock and candidate with identical wrapper probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/stream-telemetry"
+          dotnet --info | tee "$RUNNER_TEMP/stream-telemetry/environment.txt"
+          lscpu | tee -a "$RUNNER_TEMP/stream-telemetry/environment.txt"
+          git worktree add --detach "$RUNNER_TEMP/stream-A" dd4fafaf16320e867b285195f9b5894eee88b8d1
+          git worktree add --detach "$RUNNER_TEMP/stream-B" 000fa0a5aa2bc10741844ffaa4e01d02469cc7ca
+          for v in A B; do
+            w="$RUNNER_TEMP/stream-$v"
+            cp test/SharpLink.Benchmarks/StreamTelemetryProbe.cs "$w/test/SharpLink.Benchmarks/StreamTelemetryProbe.cs"
+            python3 eng/stream-telemetry-ab/overlay.py "$w"
+            (cd "$w"; git rev-parse HEAD; dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -c Release -m:1 /nodeReuse:false)
+            sha256sum "$w/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" "$w/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Client.dll" >> "$RUNNER_TEMP/stream-telemetry/environment.txt"
+          done
+      - name: Interleaved fixed-tier wrapper measurements
+        shell: bash
+        run: |
+          set -euo pipefail
+          i=0
+          for v in A B B A B A A B; do
+            i=$((i+1))
+            strict=false; if [[ "$v" == B ]]; then strict=true; fi
+            DOTNET_TieredCompilation=0 dotnet "$RUNNER_TEMP/stream-$v/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" --stream-telemetry-ab "$strict" | tee "$RUNNER_TEMP/stream-telemetry/$v-$i.log"
+          done
+          python3 eng/stream-telemetry-ab/summarize.py "$RUNNER_TEMP/stream-telemetry"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: stream-telemetry-1060-ab
+          path: ${{ runner.temp }}/stream-telemetry
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 000fa0a5aa2bc10741844ffaa4e01d02469cc7ca
+      - uses: ./.github/actions/setup-dotnet
+      - name: Build and run focused regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet build test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release -m:1 /nodeReuse:false
+          dotnet test/SharpLink.UnitTests/bin/Release/net10.0/SharpLink.UnitTests.dll --treenode-filter "/*/*/StreamMoveSingleConsumptionTests/*"
+          dotnet build test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj -c Release -m:1 /nodeReuse:false
+          dll=test/SharpLink.IntegrationTests/bin/Release/net10.0/SharpLink.IntegrationTests.dll
+          for suite in TelemetryIntegrationTests TelemetryObserverIsolationIntegrationTests StaticServerStreamCancellationTests; do
+            dotnet "$dll" --treenode-filter "/*/*/$suite/*"
+          done
