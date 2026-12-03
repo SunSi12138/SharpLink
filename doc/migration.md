@@ -4,13 +4,28 @@
 
 SharpLink 3.0 是破坏性 major 升级，不承诺与 2.0.3 的源代码、进程内二进制或跨版本 Client/Server 互操作兼容。同一进程内的 SharpLink 包须统一为匹配的 3.0 版本；删除旧 `bin/obj` 和缓存生成源码，重新生成、构建并部署全部契约、服务和插件程序集。原有 `Get` / `GetWithMetadata` 调用改用准备过的代理；相关输入流取消写法见 [3.0 调用与输入流迁移](rpc-channel-3.0-migration.md)。
 
+**从 2.x 迁移启动配置时，先改这四处：**
+
+- **Builder 子类**：`SharpClientBuilder`、`SharpLinkServerBuilder` 已是 `sealed`。把子类中的配置改成接收 Builder 的方法或扩展方法；需要持有状态时，用组合代替继承。Server 的扩展接口 `ISharpLinkServerBuilder` 保留。
+- **Server 监听地址**：普通 TCP 改用 `server.UseTcp(port, IPAddress.Parse(ip))`；TLS 改用 `server.UseTcp(port, tlsOptions, IPAddress.Parse(ip))`。原有 backlog 和 TLS 握手超时可照传。Client 的 `UseTcp(ip, port, …)` 仍接受字符串。
+- **日志**：应用显式调用 `UseLoggerFactory`；若使用 Host 默认日志，则交给 Hosting，不再调用 `UseLoggerFactoryIfUnset`。见[多集群与 Host 的优先级](3.0-builder-logger-migration.md)。
+- **自定义序列化**：移除 Server 的 `UseSerializer` 和独立 RuntimeContext Builder 的 `AddCodec` / `UseCodecResolver`。RPC 契约改用编译期 `[RpcCodec(typeof(MyCodec))]` 或 Codec/Adapter 策略绑定并重新生成；仅在应用内独立序列化时，可直接持有和使用自己的 `IRpcCodec<T>`。见[生成式 Codec 与 UnsafeBlit 迁移](unsafe-blit-3.0-migration.md)。
+
 3.0 移除了 `SharpLink.Sdk.dll` 中 20 条旧类型转发。契约类型仍在 `SharpLink.Abstractions.dll`，C# 命名空间（包括 `SharpLink.Sdk`）不变；纯契约项目仍只需引用 `SharpLink.Sdk` 包，它会传递引入 Abstractions。若反射、配置或持久化数据使用了旧的程序集限定名，例如 `SharpLink.Sdk.IService, SharpLink.Sdk`，请改为 `SharpLink.Sdk.IService, SharpLink.Abstractions`。不能重编译且依赖旧程序集身份的插件需继续使用匹配的 2.x 环境。
 
-当前 Generated ABI 是 **API 5**，要求精确 identity `sharplink-3.0-api5-prepared-contract-v4`。契约清单的 JSON 格式仍为 **Manifest 2**，不会随 ABI 升为 5。API 3、API 4，以及使用其他开发期 API 5 identity 的程序集会在 Manifest 构造或发布前被拒绝；不能只比较整数 API 号。手写 locator 应使用当前 `SharpLinkGeneratedManifestVersions` 常量。owner-bound UnsafeBlit 和 standalone generated Codec 的迁移见 [3.0 Codec 迁移](unsafe-blit-3.0-migration.md)。
+当前 Generated ABI 是 **API 5**，要求精确 identity `sharplink-3.0-api5-prepared-contract-v4`。契约清单的 JSON 格式仍为 **Manifest 2**，不会随 ABI 升为 5。API 3、API 4，以及使用其他开发期 API 5 identity 的程序集会在 Manifest 构造或发布前被拒绝；不能只比较整数 API 号。手写 locator 应使用当前 `SharpLinkGeneratedManifestVersions` 常量。
 
 Generated ABI 与网络协议是独立版本轴：3.0 使用 **Protocol v2 / minor 6**，兼容下限为 6。旧 minor 在握手阶段拒绝，不把旧 ContractId 当作 3.0 的 Session BindingId。握手仍校验 required capabilities、compression profile 与 frame/window 限制；契约绑定按精确 `RpcAssemblyHash` 校验。不支持的 wire generation 或不匹配的契约不得被当作可执行业务的输入。
 
 发布要求验证当前 3.0 包的 Client/Server 互操作及拒绝路径的正确性。历史命名的 `eng/verify-protocol-v2-cross-version.sh` 实际从同一批当前包构建 Client/Server，覆盖双进程 Unary、Client/Server/Duplex Streaming 和 OneWay；它不是 2.0.3 ↔ 3.0 矩阵，不提供跨 major 成功互操作证据。该说明定义验证范围，不宣称任一候选已经通过。
+
+### 自定义客户端与测试替身：把业务契约注入应用
+
+2.x 的测试客户端可以用 `Get<T>()` 直接返回业务替身。3.0 的 `ISharpLinkClient` 和 `ISharpLinkMultiClusterClient` 默认在 `CreateProxy<T>()` 抛出 `NotSupportedException`。`RpcProxy<T>` 没有公开构造器，本地契约句柄也由框架签发；不能把已有的 `T` 包装成已准备的代理。
+
+业务代码改为接收契约接口（例如 `IOrders`）或应用自己的门面。生产启动时调用 `var proxy = client.CreateProxy<IOrders>();`，连接就绪后执行 `await proxy.PrepareAsync(timeout, cancellationToken);`，再注入 `proxy.Service`；单元测试直接注入实现 `IOrders` 的替身。
+
+如果保留客户端包装器，它可以把 `CreateProxy<T>(options)` 原样转发给内层框架客户端并返回该代理，调用方仍须准备它。版本清单与换代协调是另一条边界：`GetLocalVersionInventory()`、`JoinVersionChangeAsync(...)` 等扩展方法要求接收者是内建客户端。需要这些能力时，由应用门面显式在真实内层客户端上调用。
 
 ### 生成式 Codec：空集合身份
 
@@ -267,7 +282,7 @@ Catalog 保留弱引用不代表应用引用已经释放。详见 [边界 ADR](a
 
 ## 当前 3.0 升级清单
 
-1. 统一 SDK、Generator、Abstractions、Runtime、Client、Server、Hosting 和 serializer adapter 为匹配的 3.0；同一进程不混装旧 major。
+1. 统一 SDK（含 Generator）、Abstractions、Runtime、Client、Server、Hosting 和 serializer adapter 为匹配的 3.0；同一进程不混装旧 major。
 2. 清理所有契约、服务和插件项目的旧 `bin/obj`，重新生成 API 5，并核对当前 owner-bound ABI identity；把 Generator diagnostics 当错误处理。
 3. 为每个 Client 和 MultiCluster builder 显式选择 `UseRequestTimeout()`、`UseRequestTimeout(timeout)` 或 `DisableRequestTimeout()`；不要依赖旧的隐式 30 秒 fallback。
 4. 为所有没有 token 的 RPC 显式确认 `[NonCancellable]` 是否合理。
