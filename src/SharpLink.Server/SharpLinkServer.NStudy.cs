@@ -359,6 +359,11 @@ internal sealed class NStudyServerBindings
 
     private RpcMetricIdentity? GetMetricIdentity(long bindingId, int executorSlot)
     {
+        // Unobserved rejections do not need to resolve the borrowed binding. StartServerCall
+        // checks again, so a listener racing this check can still observe descriptor-only tags.
+        if (!SharpLinkTelemetry.ServerCallsEnabled)
+            return null;
+
         // Only used for rejection telemetry before execution entry. A live Use pins
         // this exact incarnation, even after retirement. Do not revive or enter it.
         lock (_gate)
