@@ -43,6 +43,7 @@ public sealed class GeneratedUnaryResultOwnerTests
         var observed = completion.AsTask();
         if (!race)
         {
+            await input.Registered.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Require(!observed.IsCompleted, "handler truly suspended");
             await Task.Run(() =>
             {
@@ -103,6 +104,7 @@ public sealed class GeneratedUnaryResultOwnerTests
             }
             catch (Exception e) { consumed.TrySetException(e); }
         });
+        await first.Registered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         var publisher = Task.Run(() => first.Complete(1));
         try
         {
@@ -122,6 +124,7 @@ public sealed class GeneratedUnaryResultOwnerTests
                     writers[i] = new ArrayBufferWriter<byte>();
                     completions[i] = write(inputs[i].ValueTask, new IntCodec(ambient, false), writers[i], false).AsTask();
                 }
+                await Task.WhenAll(inputs.Select(input => input.Registered.Task)).WaitAsync(TimeSpan.FromSeconds(5));
                 await Task.Run(() =>
                 {
                     for (var i = count - 1; i >= 0; i--)
@@ -151,6 +154,7 @@ public sealed class GeneratedUnaryResultOwnerTests
         var writer = new ArrayBufferWriter<byte>();
         var codec = new StringCodec();
         var completion = write(input.ValueTask, codec, writer, false).AsTask();
+        await input.Registered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         input.Complete(null!);
         try
         {
@@ -164,9 +168,90 @@ public sealed class GeneratedUnaryResultOwnerTests
         using (ExecutionContext.SuppressFlow())
             pending = write(next.ValueTask, codec, writer, true);
         var finished = pending.AsTask();
+        await next.Registered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         next.Complete(null!);
         await finished.WaitAsync(TimeSpan.FromSeconds(5));
         Require(next.Consumptions == 1 && codec.Calls == 1, "nullable response accepted under suppressed flow");
+    }
+
+    [Test]
+    public async Task PersistentOwnerConsumesCompletionRacingColdStartWithoutLosingResult()
+    {
+        var write = Bind<int>();
+        var ambient = new AsyncLocal<int>();
+        for (var i = 0; i < 128; i++)
+        {
+            var source = new Input<int>();
+            var writer = new ArrayBufferWriter<byte>();
+            var codec = new IntCodec(ambient, false);
+            ambient.Value = i + 1;
+            var pending = write(source.ValueTask, codec, writer, false);
+            ambient.Value = -1;
+            // A cold worker may not yet have registered. A valid source can
+            // already be ready when the actual compiler await begins.
+            source.Complete(i);
+            await pending.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Require(source.Registrations is 0 or 1 && source.Consumptions == 1 &&
+                codec.Calls == 1 && codec.SeenAmbient == i + 1 &&
+                BinaryPrimitives.ReadInt32LittleEndian(writer.WrittenSpan) == i && ambient.Value == -1,
+                "registration timing may differ; consumption/context/result must be correct");
+        }
+    }
+
+    [Test]
+    public async Task PersistentParkedWorkerDoesNotRetainRequestContextCodecOrWriter()
+    {
+        var write = Bind<int>();
+        var references = new List<WeakReference>();
+        // Run outside this test's async state machine so its locals cannot
+        // accidentally keep the objects alive through the verification GCs.
+        await Task.Run(() =>
+        {
+            for (var i = 0; i < 128; i++)
+                references.AddRange(CompleteWithUniqueContext(write, i));
+        }).WaitAsync(TimeSpan.FromSeconds(30));
+        for (var i = 0; i < 5 && references.Any(r => r.IsAlive); i++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            await Task.Yield();
+        }
+        Require(references.All(r => !r.IsAlive),
+            $"parked workers retained {references.Count(r => r.IsAlive)} of {references.Count} request references");
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference[] CompleteWithUniqueContext(WriteResult<int> write, int value)
+    {
+        var ambient = new AsyncLocal<object?>();
+        var marker = new object();
+        ambient.Value = marker;
+        var source = new Input<int>();
+        var writer = new ArrayBufferWriter<byte>();
+        var codec = new ReferenceContextCodec(ambient, marker);
+        var references = new WeakReference[] { new(marker), new(codec), new(writer), new(source) };
+        var completion = write(source.ValueTask, codec, writer, false).AsTask();
+        ambient.Value = null;
+        source.Registered.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+        source.Complete(value);
+        completion.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+        Require(ambient.Value is null && codec.Calls == 1 && source.Consumptions == 1 &&
+            BinaryPrimitives.ReadInt32LittleEndian(writer.WrittenSpan) == value, "context and result");
+        return references;
+    }
+
+    private sealed class ReferenceContextCodec(AsyncLocal<object?> ambient, object expected) : IRpcCodec<int>
+    {
+        public int Calls { get; private set; }
+        public void Serialize(in int value, IBufferWriter<byte> output)
+        {
+            Require(ReferenceEquals(ambient.Value, expected), "unique request context must reach serialization");
+            Calls++;
+            BinaryPrimitives.WriteInt32LittleEndian(output.GetSpan(sizeof(int)), value);
+            output.Advance(sizeof(int));
+        }
+        public int Deserialize(in ReadOnlySequence<byte> buffer) => throw new NotSupportedException();
     }
 
     private static void Require(bool condition, string detail)
@@ -180,6 +265,7 @@ public sealed class GeneratedUnaryResultOwnerTests
         public ValueTask<T> ValueTask => new(this, _core.Version);
         public int Registrations { get; private set; }
         public int Consumptions { get; private set; }
+        public TaskCompletionSource Registered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public void Complete(T value) => _core.SetResult(value);
         public void Fail(Exception error) => _core.SetException(error);
         public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
@@ -193,6 +279,7 @@ public sealed class GeneratedUnaryResultOwnerTests
             Registrations++;
             if (completeDuringRegistration) _core.SetResult(default!);
             _core.OnCompleted(continuation, state, token, flags);
+            Registered.TrySetResult();
         }
     }
 

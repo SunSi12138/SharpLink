@@ -36,7 +36,10 @@ public partial class RpcAnalyzerTests
                stub.Contains("!typeof(__UnaryResultPool<TResult>).IsCollectible", StringComparison.Ordinal) &&
                stub.Contains("ManualResetValueTaskSourceCore<bool>", StringComparison.Ordinal) &&
                stub.Contains("SlotsPerShard = 8", StringComparison.Ordinal) &&
-               stub.Contains("ExecutionContext.Run(context, CompleteContext, this)", StringComparison.Ordinal) &&
+               stub.Contains("ExecutionContext.Restore(_context!)", StringComparison.Ordinal) &&
+               stub.Contains("ExecutionContext.Restore(neutral)", StringComparison.Ordinal) &&
+               stub.Contains("var result = await _task.ConfigureAwait(false);", StringComparison.Ordinal) &&
+               stub.Contains("await _wake.WaitAsync().ConfigureAwait(false);", StringComparison.Ordinal) &&
                stub.Contains("Interlocked.Or(ref _lifetime, ProducerExited) == ConsumerExited", StringComparison.Ordinal) &&
                stub.Contains("Interlocked.Or(ref _lifetime, ConsumerExited) == ProducerExited", StringComparison.Ordinal),
             "use one bounded private result owner per stub/result type, with explicit context and publication/consumption join; preserve collectible fallback");
