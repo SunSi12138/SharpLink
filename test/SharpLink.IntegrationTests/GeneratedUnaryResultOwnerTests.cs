@@ -175,7 +175,7 @@ public sealed class GeneratedUnaryResultOwnerTests
     }
 
     [Test]
-    public async Task PersistentOwnerConsumesCompletionRacingColdStartWithoutLosingResult()
+    public async Task PersistentOwnerConsumesImmediateCompletionWithoutLosingResult()
     {
         var write = Bind<int>();
         var ambient = new AsyncLocal<int>();
@@ -187,8 +187,8 @@ public sealed class GeneratedUnaryResultOwnerTests
             ambient.Value = i + 1;
             var pending = write(source.ValueTask, codec, writer, false);
             ambient.Value = -1;
-            // A cold worker may not yet have registered. A valid source can
-            // already be ready when the actual compiler await begins.
+            // Completion may race registration or immediately follow it.
+            // Only the input's single consumption is externally required.
             source.Complete(i);
             await pending.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
             Require(source.Registrations is 0 or 1 && source.Consumptions == 1 &&
@@ -199,7 +199,7 @@ public sealed class GeneratedUnaryResultOwnerTests
     }
 
     [Test]
-    public async Task PersistentParkedWorkerDoesNotRetainRequestContextCodecOrWriter()
+    public async Task PersistentOwnerDoesNotRetainRequestContextCodecOrWriter()
     {
         var write = Bind<int>();
         var references = new List<WeakReference>();
@@ -218,7 +218,7 @@ public sealed class GeneratedUnaryResultOwnerTests
             await Task.Yield();
         }
         Require(references.All(r => !r.IsAlive),
-            $"parked workers retained {references.Count(r => r.IsAlive)} of {references.Count} request references");
+            $"retained owners kept {references.Count(r => r.IsAlive)} of {references.Count} request references");
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -241,6 +241,123 @@ public sealed class GeneratedUnaryResultOwnerTests
         return references;
     }
 
+    [Test]
+    public async Task NeutralOwnerRearmsSameBuilderWithoutRetainingNonNeutralRequests()
+    {
+        // A unique closed result type avoids interference from other tests or the
+        // real contract's int RPCs. A plain unflowed thread supplies actual neutral EC.
+        var write = Bind<long>();
+        var finished = new TaskCompletionSource<WeakReference[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            try { finished.TrySetResult(ExerciseNeutralAndFallback(write)); }
+            catch (Exception exception) { finished.TrySetException(exception); }
+        }) { IsBackground = true };
+        using (ExecutionContext.SuppressFlow())
+            thread.Start();
+        var references = await finished.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        Require(thread.Join(TimeSpan.FromSeconds(5)), "neutral probe thread exited");
+        for (var i = 0; i < 5 && references.Any(r => r.IsAlive); i++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            await Task.Yield();
+        }
+        Require(references.All(r => !r.IsAlive),
+            "a retained neutral builder must not keep non-neutral request context or resources alive");
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference[] ExerciseNeutralAndFallback(WriteResult<long> write)
+    {
+        var ownerType = write.Method.DeclaringType!.GetNestedType("Owner", BindingFlags.NonPublic)!;
+        if (ownerType.ContainsGenericParameters)
+            ownerType = ownerType.MakeGenericType(typeof(long));
+        var neutralField = ownerType.GetField("s_neutralContext", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var slotsField = ownerType.GetField("Slots", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var builderField = ownerType.GetField("_builder", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var armedField = ownerType.GetField("_builderArmed", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var neutral = ExecutionContext.Capture();
+        Require(neutral is not null && SpinWait.SpinUntil(
+            () => ReferenceEquals(neutralField.GetValue(null), neutral), TimeSpan.FromSeconds(5)),
+            "unflowed neutral snapshot initialized and matched; do not silently test fallback");
+
+        var ambient = new AsyncLocal<object?>();
+        var producer = new object();
+        object? registrationState = null;
+        object? retainedOwner = null;
+        Task? persistentBuilder = null;
+
+        WeakReference[] Call(long value, object? request, bool race = false, bool queued = false)
+        {
+            ambient.Value = request;
+            var source = new Input<long>(race, queued);
+            var codec = new LongContextCodec(ambient, request);
+            var writer = new ArrayBufferWriter<byte>();
+            var references = new[] { new WeakReference(codec), new WeakReference(writer), new WeakReference(source) };
+            var output = write(source.ValueTask, codec, writer, false).AsTask();
+            source.Registered.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            ambient.Value = producer;
+            if (!race)
+                source.Complete(value);
+            output.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            Require(ReferenceEquals(ambient.Value, producer), "completion must restore producer ambient");
+            ambient.Value = null;
+            Require(source.Registrations == 1 && source.Consumptions == 1 && codec.Calls == 1 &&
+                BinaryPrimitives.ReadInt64LittleEndian(writer.WrittenSpan) == (race ? 0 : value),
+                "single original registration/consumption, exact serialization");
+            // Inline sources have completed publication before Complete returns.
+            // Inspect only our generated owner's fields, not private CLR internals.
+            if (!race && !queued)
+            {
+                var owner = ((Array)slotsField.GetValue(null)!).Cast<object?>().Single(item => item is not null)!;
+                Require((bool)armedField.GetValue(owner)!, "actual neutral builder route was armed");
+                var builder = ((AsyncTaskMethodBuilder)builderField.GetValue(owner)!).Task;
+                if (retainedOwner is null)
+                {
+                    retainedOwner = owner;
+                    persistentBuilder = builder;
+                    registrationState = source.RegistrationState;
+                    Require(registrationState is not null, "actual input registration state");
+                }
+                else
+                {
+                    Require(ReferenceEquals(owner, retainedOwner) && ReferenceEquals(builder, persistentBuilder),
+                        "same owner and private builder reused, including after fallback");
+                    if (request is null)
+                        Require(ReferenceEquals(source.RegistrationState, registrationState),
+                            "neutral registration reuses original continuation state");
+                }
+            }
+            return references;
+        }
+
+        _ = Call(11, null);
+        var marker = new object();
+        var markerReference = new WeakReference(marker);
+        var weak = Call(12, marker);
+        marker = null!;
+        _ = Call(13, null);
+        _ = Call(14, null, queued: true);
+        _ = Call(15, null, race: true);
+        return [markerReference, .. weak];
+    }
+
+    private sealed class LongContextCodec(AsyncLocal<object?> ambient, object? expected) : IRpcCodec<long>
+    {
+        public int Calls { get; private set; }
+        public void Serialize(in long value, IBufferWriter<byte> output)
+        {
+            Require(ReferenceEquals(ambient.Value, expected), "serialization runs in original request context");
+            ambient.Value = new object();
+            Calls++;
+            BinaryPrimitives.WriteInt64LittleEndian(output.GetSpan(sizeof(long)), value);
+            output.Advance(sizeof(long));
+        }
+        public long Deserialize(in ReadOnlySequence<byte> buffer) => throw new NotSupportedException();
+    }
+
     private sealed class ReferenceContextCodec(AsyncLocal<object?> ambient, object expected) : IRpcCodec<int>
     {
         public int Calls { get; private set; }
@@ -259,12 +376,13 @@ public sealed class GeneratedUnaryResultOwnerTests
         if (!condition) throw new InvalidOperationException(detail);
     }
 
-    private sealed class Input<T>(bool completeDuringRegistration = false) : IValueTaskSource<T>
+    private sealed class Input<T>(bool completeDuringRegistration = false, bool asyncContinuations = false) : IValueTaskSource<T>
     {
-        private ManualResetValueTaskSourceCore<T> _core;
+        private ManualResetValueTaskSourceCore<T> _core = new() { RunContinuationsAsynchronously = asyncContinuations };
         public ValueTask<T> ValueTask => new(this, _core.Version);
         public int Registrations { get; private set; }
         public int Consumptions { get; private set; }
+        public object? RegistrationState { get; private set; }
         public TaskCompletionSource Registered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public void Complete(T value) => _core.SetResult(value);
         public void Fail(Exception error) => _core.SetException(error);
@@ -277,6 +395,7 @@ public sealed class GeneratedUnaryResultOwnerTests
         public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
         {
             Registrations++;
+            RegistrationState = state;
             if (completeDuringRegistration) _core.SetResult(default!);
             _core.OnCompleted(continuation, state, token, flags);
             Registered.TrySetResult();

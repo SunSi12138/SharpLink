@@ -151,7 +151,7 @@ static string Categorize(string type, List<string> frames)
         if (type.Contains("AwaitDispatchRpcCoreAsync", StringComparison.Ordinal))
             return "inner-response-state-machine";
         if (type.Contains("__UnaryResultPool", StringComparison.Ordinal))
-            return type.Contains("WorkAsync", StringComparison.Ordinal) ? "persistent-unary-worker-frame" : "generated-unary-state-machine";
+            return type.Contains("WorkAsync", StringComparison.Ordinal) || type.Contains("Owner", StringComparison.Ordinal) ? "persistent-unary-worker-frame" : "generated-unary-state-machine";
     }
     if (type.Contains("__UnaryResultPool", StringComparison.Ordinal) && type.Contains("Owner", StringComparison.Ordinal))
         return "generated-unary-owner";
