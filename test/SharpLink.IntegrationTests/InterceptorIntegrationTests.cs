@@ -1139,6 +1139,9 @@ public sealed class InterceptorTestService : IInterceptorTestService
 
     public static void ReleaseDelayedCall() => Volatile.Read(ref s_delayedCallRelease).TrySetResult(true);
 
+    public static void FailDelayedCall()
+        => Volatile.Read(ref s_delayedCallRelease).TrySetException(new InvalidOperationException("delayed service failure"));
+
     public ValueTask<string> DescribeAsync(int value, SharpLinkCallContextSnapshot? callContext = null)
     {
         var source = callContext?.Metadata is { Count: > 0 } metadata
