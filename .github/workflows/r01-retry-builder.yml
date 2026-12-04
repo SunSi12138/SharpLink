@@ -3,6 +3,11 @@ on:
   push:
     branches:
       - 'experiment/r01-retry-builder-reuse'
+    paths-ignore:
+      - 'eng/perf/r01-retry-builder/README.md'
+      - 'eng/perf/r01-retry-builder/diagnostics/**'
+      - '.github/workflows/r01-retry-builder-diagnostics.yml'
+      - '.github/workflows/r01-retry-builder.yml'
   workflow_dispatch:
 permissions:
   contents: read

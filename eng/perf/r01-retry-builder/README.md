@@ -175,3 +175,85 @@ Record the tail/retention acceptance criteria with the maintainer before
 collection, not after seeing data. Report inconclusive or regressed cells
 explicitly. No measurement, tail gate, SDK/AOT qualification or zero-byte claim
 is implied by the follow-up. Keep draft and do not merge.
+
+## R2 follow-up immutable results (dad45a1, dev 06c83d9e)
+
+[Run 47282837308](https://github.com/SunSi12138/SharpLink/actions/runs/47282837308):
+all nine regular PR workflows passed, 2405 unit + 773 integration passed
+with the expanded real generated collectible RPC regression (same census).
+Retry Meter Off and On both passed pending/sync A/A, AB and BA. Completed
+job logs (B/RPC; candidate QPS and CPU change):
+
+| Profile | Direction | A -> B | QPS | CPU |
+|---|---|---:|---:|---:|
+| [Off pending](https://github.com/SunSi12138/SharpLink/actions/runs/47282837308/job/144874448047) | AB | 344.038345 -> 0.038441 | +2.46% | -1.62% |
+| Off pending | BA | 344.024834 -> 0.023415 | +1.21% | -0.68% |
+| Off sync | AB | 344.003536 -> 0.005455 | +2.67% | -0.30% |
+| Off sync | BA | 344.003971 -> 0.005173 | +4.87% | -2.29% |
+| [On pending](https://github.com/SunSi12138/SharpLink/actions/runs/47282837308/job/144874448088) | AB | 536.023445 -> 0.026283 | +1.37% | -1.30% |
+| On pending | BA | 536.025600 -> 0.022816 | +1.39% | -3.45% |
+| On sync | AB | 536.003410 -> 0.019024 | +2.05% | +0.63% |
+| On sync | BA | 536.004631 -> 0.006710 | +2.09% | -1.57% |
+
+Plain Off and idempotent-disabled On guards passed. **New failure:
+[idempotent-disabled Off pending AB](https://github.com/SunSi12138/SharpLink/actions/runs/47282837308/job/144874447961)
+STOP_AB**. A/A CPU +1.33%, QPS -0.73%; AB 0.038570 -> 0.030888 B/RPC,
+QPS 157017.44 -> 154625.95 (-1.52%), CPU 20.324065 -> 21.232963 us (+4.47%).
+No BA or sync in that job. Keep failure; neither waive nor attribute to
+host noise without evidence. All strict-zero receipts FAIL. Off trace
+2190 baseline retry-loop ticks -> zero candidate retry-loop ticks + one
+cancellation-state tick; On baseline 3193 retry-loop + 172 observer ticks
++ one harness tick -> one candidate Lock tick. Both valid 655360 RPC/arm,
+30 markers, no loss or missing measured stacks. Job-log observations,
+not independent ZIP inspection. Hosted directional evidence only.
+
+### Guard attribution and benchmark dependency correction
+
+The disabled path returns before the new retry builder, but executes the
+extra RetryGeneration.Enabled condition in the direct invocation entry;
+JIT/code layout/inlining effects are possible. One failed AB cannot
+identify the cause. No product change justified yet. Also dad45a1 changed
+DynamicContracts/DynamicServices, which are transitive benchmark build
+inputs, even though M01 does not use their dynamic RPCs. The prior
+direct-file identity check did not cover them. Preserve all receipts but
+use the **original R2 product commit 1e845e3ed2058865f17b90cf026584c66fb543d3**
+for the next independently preregistered product comparison, identical src
+to dad45a1, with unchanged benchmark dependency sources. Run the existing
+dedicated paired command at that detached commit and record the distinction
+from the integration-test head. Do not pool data or change thresholds.
+
+### Executable independent diagnostics (not M01 qualification)
+
+`diagnostics/run_diagnostics.py` compares frozen dev to original R2 and
+requires the current checkout to contain identical product src. It validates
+transitive benchmark inputs and overlays both detached worktrees identically.
+No shipping or original M01 measurement source is changed. Full diagnostic
+runs use A/A, AB, BA fixed order, two equal 131072 RPC/worker windows after
+32768 warmup/worker. Tail samples every 16th logical call, preallocated per
+worker, preserves raw monotonic ticks and nearest-rank p50/p95/p99/p99.9/max
+per window. Heap uses separate processes, snapshots at startup, warmup,
+after each window, after two full GCs and fixed idle, keeping both peers
+and workers alive. Full heap mode requires externally installed pinned
+dotnet-dump and captures startup/post-GC dumps, raw SOS heap/type statistics,
+and deterministic first-eight instance gcroot samples; not complete
+dominator analysis. JIT mode separately captures InvokeUnary disassembly;
+no timing conclusions from instrumentation. Meter-on checks exact attempt
+and terminal receipts; Meter-off has completion, handler and drain witnesses
+but no independent attempt metric.
+
+Examples, new output directories on preregistered host:
+
+```bash
+python3 eng/perf/r01-retry-builder/diagnostics/run_diagnostics.py --kind tail --mode retry --meter off --profile pending-timed --concurrency 8 --output /tmp/r01-tail-off-pending-c8
+python3 eng/perf/r01-retry-builder/diagnostics/run_diagnostics.py --kind heap --mode retry --meter on --profile pending-timed --concurrency 8 --dump-tool /absolute/path/dotnet-dump --output /tmp/r01-heap-on-pending-c8
+python3 eng/perf/r01-retry-builder/diagnostics/run_diagnostics.py --kind jit --mode idempotent-off --meter off --profile pending-timed --concurrency 8 --output /tmp/r01-jit-disabled
+```
+
+Repeat the preregistered tail/heap matrix for c1/c8, both shapes and Meter
+modes, never select favorable runs. Many-closed-type soak and full dominator
+analysis still open. Hosted diagnostic smoke uses small A/B workloads,
+numeric snapshots only (no heap dump); cannot resolve guard failure or
+establish tail/retention acceptance. Diagnostic-only changes trigger
+separate smoke, not repeated hosted qualification; workflow-only edits
+to original experiment require explicit dispatch. Keep draft; no change
+to product code or numerical gates.
