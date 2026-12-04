@@ -184,6 +184,14 @@ static string Categorize(string type, List<string> frames)
         return "deadline-when-any";
     if (type.Contains("StateMachineBox", StringComparison.Ordinal))
     {
+        if (type.Contains("UnaryInterceptorState", StringComparison.Ordinal))
+        {
+            if (type.Contains("InvokePooledTerminalAsync", StringComparison.Ordinal))
+                return "pooled-unary-terminal";
+            if (type.Contains("InvokeTerminalAsync", StringComparison.Ordinal) ||
+                type.Contains("InvokeOrdinaryTerminalAsync", StringComparison.Ordinal))
+                return "ordinary-unary-terminal";
+        }
         if (type.Contains("RunTypedChainAsync", StringComparison.Ordinal))
             return "ordinary-typed-chain";
         if (type.Contains("RunPooledTypedChainAsync", StringComparison.Ordinal))

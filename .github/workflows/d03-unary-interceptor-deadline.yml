@@ -47,16 +47,16 @@ jobs:
             comparison: dev
           - mode: interceptor
             meter: 'off'
-            baseline: 03b5e708eca5929350ab1cda24096db8ecc25822
-            comparison: r5
+            baseline: 295fd4ee85b7c027a0b10f6e97366e3cd2cde0c5
+            comparison: r6
           - mode: interceptor
             meter: 'on'
-            baseline: 03b5e708eca5929350ab1cda24096db8ecc25822
-            comparison: r5
+            baseline: 295fd4ee85b7c027a0b10f6e97366e3cd2cde0c5
+            comparison: r6
           - mode: source-interceptor
             meter: 'off'
-            baseline: 03b5e708eca5929350ab1cda24096db8ecc25822
-            comparison: r5
+            baseline: 295fd4ee85b7c027a0b10f6e97366e3cd2cde0c5
+            comparison: r6
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

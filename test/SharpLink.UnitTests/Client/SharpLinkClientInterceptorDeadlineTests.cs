@@ -182,6 +182,9 @@ public partial class SharpLinkClientInterceptorDeadlineTests
 
         await transport.Connection.InjectInt32ResponseAsync(unchecked((long)sent.Header.RequestId), 42);
         Ensure(await invocation == 42, "intercepted response");
+
+        await VerifyPooledUnaryTerminalAsync(directReturn: true);
+        await VerifyPooledUnaryTerminalAsync(directReturn: false);
     }
 
     private static async Task VerifyPendingShortCircuitsAsync(bool systemClock)

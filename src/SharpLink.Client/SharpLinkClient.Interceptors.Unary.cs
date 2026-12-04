@@ -56,7 +56,40 @@ internal sealed partial class SharpLinkClient
                 throw new InvalidCastException("A non-nullable intercepted RPC response was null.");
         }
 
-        protected override async ValueTask<SharpLinkClientInvocationResult> InvokeTerminalAsync(
+        protected override ValueTask<SharpLinkClientInvocationResult> InvokeTerminalAsync(
+            SharpLinkClientInvocationContext context)
+            // The public next delegate already requires one invocation and one
+            // await or direct return. A discarded result is not returned to
+            // the runtime builder cache; a conforming chain consumes it once.
+            // Neither collectible generic type may close the pooled frame.
+            => CanPoolUnaryInterceptorChain<TRequest, TResponse>(Deadline, Client._runtimeContext.TimeProvider)
+                ? InvokePooledTerminalAsync(context)
+                : InvokeOrdinaryTerminalAsync(context);
+
+        private async ValueTask<SharpLinkClientInvocationResult> InvokeOrdinaryTerminalAsync(
+            SharpLinkClientInvocationContext context)
+        {
+            try
+            {
+                var control = GetTerminalControl(context);
+                var response = await Client.InvokeUnaryWithOptionalRetryAsync(
+                    _method, _request, _requestCodec, _responseCodec, control, context.CancellationToken).ConfigureAwait(false);
+                MarkTerminalSucceeded(context);
+                return new SharpLinkClientInvocationResult(response);
+            }
+            catch (Exception exception)
+            {
+                MarkTerminalFailed(context, exception);
+                throw;
+            }
+            finally
+            {
+                MarkTerminalElapsed(context);
+            }
+        }
+
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        private async ValueTask<SharpLinkClientInvocationResult> InvokePooledTerminalAsync(
             SharpLinkClientInvocationContext context)
         {
             try
