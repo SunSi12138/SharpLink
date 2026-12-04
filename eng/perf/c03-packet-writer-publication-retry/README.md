@@ -78,3 +78,35 @@ must not be added together. Mean B/RPC remains a raw non-regression and
 strict-zero witness, not the main evidence of a rare-site optimization.
 The original exact site gate is unchanged: no reproduced positive misses
 or no net construction/byte saving means inconclusive.
+
+## Prepare integration readiness repair
+
+Run 47294891508 failed the compound Prepare assertion in
+RuntimeDynamicResolverRequiresExactPreparationAndPreservesEndpointAdmission.
+The old test waited for slot Ready (which guarantees at least one Ready
+connection) and server registry counts, but asserted two client selector
+options. The server's active connection count can become visible before
+the second client's readiness/selection snapshot is published. This is a
+real missing precondition; the old compound assertion did not identify
+which of its clauses actually failed, so this is not a proven attribution
+of that historical failure.
+
+Keep the original slot wait and server counts, explicitly await the
+captured runtime child's WaitForReadinessAsync(2), and require the exact
+two endpoints/two connections. Capture and report every original Prepare
+assertion component; keep synchronous repeat Prepare, one selector call,
+two options, no admissions and exact peer binding counts. Also await
+published one-endpoint topology after resolver retirement, while retaining
+the original server-side condition. No fixed sleep or relaxed assertions.
+The fixture uses the existing private GetSlot via test-only reflection;
+shipping source and public API remain unchanged.
+
+Separate focused correctness job uses this identical fixture in disposable
+worktrees of the exact merged base and candidate. Build once per arm and
+run the single exact integration test twelve times per arm in a fixed
+alternating order, with no retry-until-pass. Require exit zero, one passed
+test and no failed/skipped tests each time; preserve all logs and receipts.
+This checks repaired fixture behavior independently of writer changes,
+not whether the historical compound failure can be reproduced. Keep the
+full integration suite as a mandatory gate. Both focused and full tests
+must pass before allocation/performance jobs start.
