@@ -274,3 +274,49 @@ identical A/B hashes, plus a quantile self-test. The preflight is not a
 build or measurement; independent smoke must still compile and run.
 No product or M01 qualification change. Do not rerun the original hosted
 qualification just to replace its failed receipt.
+
+## R3 candidate: direct dispatch and retry kickoff code layout
+
+The [R2 diagnostic smoke](https://github.com/SunSi12138/SharpLink/actions/runs/47289004013)
+at d1c5984 passed all four cells and all three actual-source overlay preflights.
+These are instrumented smoke, not qualification: c8 pending 32768 completed
+RPCs/window, 2048 latency samples/window. P99 in both measured windows:
+Off 163.755 -> 156.674 and 150.074 -> 139.533 us; On 136.616 -> 130.146
+and 131.810 -> 128.189 us. On window 0 P99.9 242.551 -> 287.194 us
+(+18.4%); do not generalize short-window tails. Disabled JIT smoke CPU/RPC
+33.094971 -> 34.087280 and 32.931488 -> 34.403534 us, +3.00% and +4.47%.
+Instrumentation, host and order effects are not isolated; this supports
+investigating the direct disabled route, not a causal performance conclusion.
+
+R3 product-only commit [da52f519](https://github.com/SunSi12138/SharpLink/commit/da52f519f49b8a8688fc42b7232aff9752622b69)
+is based on original R2 1e845e3e; its only increment changes Invokers, Retry
+and an existing unit regression. The retry loop body and builder, attempt,
+deadline, generation, telemetry observer and dynamic module semantics are
+unchanged. Share the existing selection rule in GetEnabledUnaryRetryGeneration.
+Direct calls now select the generation once in a dedicated dispatcher and
+complete the ordinary one-attempt result with the original completion logic.
+Enabled retry always consumes the internal pooled result via its own helper,
+including completed-before-handoff; collectible result uses ordinary await.
+The common invocation entry no longer repeats the retry generation/prepared
+predicate after dispatch. NoInlining explicitly keeps the direct dispatcher,
+retry-only handoff and compiler-generated retry kickoff separate. The extra
+enabled-retry call and possibly different disabled-path JIT/copy cost are
+trade-offs to measure, not presumed improvements. Existing generation test
+adds disabled->enabled->disabled while calls are in flight, asserts exact
+terminal ownership, and preserves the test discovery census.
+
+The PR head merges this product-only commit with existing ALC tests and
+diagnostics; do not force-push. Qualification workflow correctness runs
+on the PR head. Paired and trace jobs verify identical product src and
+unchanged benchmark/transitive inputs against frozen dev, then run the
+original R2 experiment scripts from the detached product-only commit.
+Independent smoke uses the same pinned R3 candidate, not the ALC-modified
+integration checkout. This is a new product hypothesis with unchanged
+original A/A, AB, BA gates and strict-zero predicates; historical R1/R2
+failures remain. Compare actual fresh paired Retry Off/On and guards,
+inspect JIT output for both dispatchers/entry and exact byte sizes;
+avoid cross-job CPU subtraction or inferring a gain solely from JIT code
+size. No qualification result until exact candidate CI and review. Full
+dedicated-host preregistration must now explicitly name R3 product-only
+SHA and separate PR correctness SHA; full tail/retention, dump roots and
+many-closed-type soak remain outstanding. Keep draft.

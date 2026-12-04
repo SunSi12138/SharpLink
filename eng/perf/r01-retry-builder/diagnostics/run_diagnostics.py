@@ -19,7 +19,7 @@ import run_paired as paired
 
 BASELINE = paired.BASELINE
 # The later ALC regression changed two transitive benchmark build dependencies.
-PRODUCT = "1e845e3ed2058865f17b90cf026584c66fb543d3"
+PRODUCT = "da52f519f49b8a8688fc42b7232aff9752622b69"
 WORKERS = Path("test/SharpLink.Benchmarks/RpcAllocationBaselineWorkers.cs")
 PROGRAM = Path("test/SharpLink.Benchmarks/Program.cs")
 NEW = Path("test/SharpLink.Benchmarks/R01DiagnosticsRunner.cs")
@@ -227,7 +227,7 @@ def main():
     root = Path(paired.git(Path.cwd(), "rev-parse", "--show-toplevel"))
     head = paired.git(root, "rev-parse", "HEAD")
     if paired.git(root, "status", "--porcelain") or paired.git(root, "diff", "--name-only", PRODUCT, head, "--", "src"):
-        raise RuntimeError("clean diagnostic checkout with exact R2 product required")
+        raise RuntimeError("clean diagnostic checkout with exact pinned product required")
     if paired.git(root, "diff", "--name-only", BASELINE, PRODUCT, "--", *INPUTS):
         raise RuntimeError("frozen benchmark or transitive dependency inputs changed")
     if paired.git(root, "diff", "--name-only", BASELINE, PRODUCT, "--", "src").splitlines() != paired.PRODUCT_FILES:

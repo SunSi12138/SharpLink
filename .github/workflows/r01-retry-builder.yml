@@ -11,6 +11,8 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  R01_PRODUCT_COMMIT: 'da52f519f49b8a8688fc42b7232aff9752622b69'
 jobs:
   correctness:
     runs-on: ubuntu-latest
@@ -50,6 +52,13 @@ jobs:
       - uses: ./.github/actions/setup-dotnet
       - name: Validate experiment scripts
         run: python3 -c "import ast,pathlib; [ast.parse(p.read_text()) for p in pathlib.Path('eng/perf/r01-retry-builder').glob('*.py')]"
+      - name: Pin product-only candidate and verify benchmark inputs
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$R01_PRODUCT_COMMIT" HEAD
+          git diff --exit-code "$R01_PRODUCT_COMMIT" HEAD -- src
+          git diff --exit-code 06c83d9e34a377cb9bf6572cdf484b1c036fba44 "$R01_PRODUCT_COMMIT" -- test/SharpLink.Benchmarks test/SharpLink.DynamicContracts test/SharpLink.DynamicServices test/SharpLink.LoadTestBase test/SharpLink.UnitTests/TestOnlyCodecBuilderExtensions.cs test/SharpLink.UnitTests/TestOnlyRpcSessionSendExtensions.cs global.json Directory.Build.props Directory.Build.targets Directory.Packages.props
+          git checkout --detach "$R01_PRODUCT_COMMIT"
       - name: Same-host paired M01
         run: |
           python3 eng/perf/r01-retry-builder/run_paired.py --baseline 06c83d9e34a377cb9bf6572cdf484b1c036fba44 --review-host hosted --mode "${{ matrix.mode }}" --meter "${{ matrix.meter }}" --output "$RUNNER_TEMP/r01-paired"
@@ -74,6 +83,13 @@ jobs:
         with:
           fetch-depth: 0
       - uses: ./.github/actions/setup-dotnet
+      - name: Pin product-only candidate and verify benchmark inputs
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$R01_PRODUCT_COMMIT" HEAD
+          git diff --exit-code "$R01_PRODUCT_COMMIT" HEAD -- src
+          git diff --exit-code 06c83d9e34a377cb9bf6572cdf484b1c036fba44 "$R01_PRODUCT_COMMIT" -- test/SharpLink.Benchmarks test/SharpLink.DynamicContracts test/SharpLink.DynamicServices test/SharpLink.LoadTestBase test/SharpLink.UnitTests/TestOnlyCodecBuilderExtensions.cs test/SharpLink.UnitTests/TestOnlyRpcSessionSendExtensions.cs global.json Directory.Build.props Directory.Build.targets Directory.Packages.props
+          git checkout --detach "$R01_PRODUCT_COMMIT"
       - name: Separate marked allocation diagnostics
         run: python3 eng/perf/r01-retry-builder/run_trace.py --meter "${{ matrix.meter }}" --output "$RUNNER_TEMP/r01-trace"
       - name: Upload raw trace evidence

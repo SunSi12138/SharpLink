@@ -2,6 +2,19 @@ namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkClient
 {
+    // One selection rule for direct, observed and intercepted terminals. Preserve
+    // the captured generation; an unprepared invocation cannot acquire a binding
+    // by retrying.
+    private ClientRetryGeneration? GetEnabledUnaryRetryGeneration(
+        RpcMethodDescriptor method, in ResolvedCallControl control)
+    {
+        if (!method.IsIdempotent || ReferenceEquals(control.SiteForDispatch, NStudyPreparedSite.Unprepared))
+            return null;
+
+        var generation = control.RetryGeneration ?? CaptureRetryGeneration();
+        return generation.Enabled ? generation : null;
+    }
+
     private ValueTask<TResponse> InvokeUnaryWithOptionalRetryAsync<TRequest, TResponse>(
         RpcMethodDescriptor method,
         TRequest request,
@@ -10,28 +23,54 @@ internal sealed partial class SharpLinkClient
         ResolvedCallControl control,
         CancellationToken cancellationToken)
     {
-        // This helper is reached through the unary invocation pipeline, including
-        // telemetry and interceptor terminals. Generated unary calls use Unary descriptors.
-        // An invocation created without a binding cannot acquire one by retrying.
-        if (!method.IsIdempotent || ReferenceEquals(control.SiteForDispatch, NStudyPreparedSite.Unprepared))
-        {
-            return InvokeUnaryCoreAsync(
-                method,
-                request, requestCodec, responseCodec, control, cancellationToken);
-        }
-
-        var generation = control.RetryGeneration ?? CaptureRetryGeneration();
-        if (!generation.Enabled)
-        {
-            return InvokeUnaryCoreAsync(
-                method,
-                request, requestCodec, responseCodec, control, cancellationToken);
-        }
-
-        return InvokeUnaryWithRetryAsync(
-            method, request, requestCodec, responseCodec, control, generation, cancellationToken);
+        var generation = GetEnabledUnaryRetryGeneration(method, in control);
+        return generation is null
+            ? InvokeUnaryCoreAsync(method, request, requestCodec, responseCodec, control, cancellationToken)
+            : InvokeUnaryWithRetryAsync(method, request, requestCodec, responseCodec, control, generation, cancellationToken);
     }
 
+    // The direct path owns logical completion. Keep its dispatch out of the
+    // common entry's JIT body, with the same one-attempt completion as dev.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private ValueTask<TResponse> InvokeDirectUnaryWithOptionalRetryAsync<TRequest, TResponse>(
+        RpcMethodDescriptor method,
+        TRequest request,
+        IRpcCodec<TRequest> requestCodec,
+        IRpcCodec<TResponse> responseCodec,
+        ResolvedCallControl control,
+        CancellationToken cancellationToken)
+    {
+        var generation = GetEnabledUnaryRetryGeneration(method, in control);
+        return generation is null
+            ? CompleteLogicalInvocation(InvokeUnaryCoreAsync(
+                method, request, requestCodec, responseCodec, control, cancellationToken))
+            : InvokeDirectUnaryRetryAndCompleteAsync(
+                method, request, requestCodec, responseCodec, control, generation, cancellationToken);
+    }
+
+    // Only enabled retry returns an internal pooled loop result that must always
+    // be consumed, even if completion won before handoff. Keep this special
+    // handoff outside the one-attempt dispatcher and keep logical release once.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private ValueTask<TResponse> InvokeDirectUnaryRetryAndCompleteAsync<TRequest, TResponse>(
+        RpcMethodDescriptor method,
+        TRequest request,
+        IRpcCodec<TRequest> requestCodec,
+        IRpcCodec<TResponse> responseCodec,
+        ResolvedCallControl control,
+        ClientRetryGeneration generation,
+        CancellationToken cancellationToken)
+    {
+        var invocation = InvokeUnaryWithRetryAsync(
+            method, request, requestCodec, responseCodec, control, generation, cancellationToken);
+        return typeof(TResponse).IsCollectible
+            ? AwaitLogicalInvocationAsync(invocation)
+            : AwaitPooledLogicalInvocationAsync(invocation);
+    }
+
+    // Do not inline the compiler-generated conditional-builder kickoff into
+    // the dispatchers. The extra call affects enabled retry only.
+    [MethodImpl(MethodImplOptions.NoInlining)]
     [AsyncMethodBuilder(typeof(RetryValueTaskMethodBuilder<>))]
     private async ValueTask<TResponse> InvokeUnaryWithRetryAsync<TRequest, TResponse>(
         RpcMethodDescriptor method,
