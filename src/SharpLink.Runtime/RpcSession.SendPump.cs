@@ -199,12 +199,12 @@ internal sealed partial class RpcSession
                         if (Volatile.Read(ref _stopped) != 0)
                             break;
 
-                        // Arm the reusable wakeup signal and always await it. WaitAsync
+                        // Arm the reusable wakeup signal and always await it. WaitForPumpAsync
                         // consumes any signal that arrived before the arm was published,
                         // so a frame written between the empty-queue check above and the
                         // arm cannot leave the await hanging, and the arm never has to be
                         // abandoned. Idle wakeups allocate nothing.
-                        var wakeup = _wakeup.WaitAsync();
+                        var wakeup = _wakeup.WaitForPumpAsync();
                         await wakeup.ConfigureAwait(false);
                         continue;
                     }
