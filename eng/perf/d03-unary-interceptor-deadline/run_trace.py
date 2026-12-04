@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 
 import run_paired as paired
-BASELINE = paired.R2_BASELINE
+BASELINE = paired.R3_BASELINE
 paired.MODE = "interceptor"
 from run_paired import overlay
 TRACE_TOOL_VERSION = "10.0.750501"
@@ -51,7 +51,7 @@ def main():
     head = git(root, "rev-parse", "HEAD")
     if git(root, "status", "--porcelain") or git(root, "merge-base", BASELINE, head) != BASELINE:
         raise RuntimeError("trace requires clean stacked candidate")
-    if git(root, "diff", "--name-only", BASELINE, "--", "src").splitlines() != paired.R1_PRODUCT_FILES:
+    if git(root, "diff", "--name-only", BASELINE, "--", "src").splitlines() != paired.R3_PRODUCT_FILES:
         raise RuntimeError("unexpected stacked product change")
     paired.check_benchmark_inputs(root, BASELINE, head)
     env = dict(os.environ, DOTNET_TieredCompilation="0", DOTNET_CLI_TELEMETRY_OPTOUT="1")
@@ -158,8 +158,8 @@ def main():
                         "DIAGNOSTIC_VALID_NOT_EXACT_BYTES", "DIAGNOSTIC_VALID_NO_RPC_TICKS"):
                     raise RuntimeError(f"{label} trace is incomplete; see persisted summary") from reader_error
                 if label == "A" and not any(
-                        t["category"] == "direct-deadline-rendezvous" for t in result["types"]):
-                    raise RuntimeError("R2 baseline did not observe the one-shot deadline owner")
+                        t["category"] == "per-call-deadline-timer" for t in result["types"]):
+                    raise RuntimeError("R3 baseline did not observe an attributed per-call deadline timer")
                 if any(t["category"] in ("value-task-as-task", "deadline-wait-proxy",
                                          "deadline-when-any", "absolute-deadline-signal")
                        for t in result["types"]):

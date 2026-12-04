@@ -53,6 +53,9 @@ public class SharpLinkClientInterceptorDeadlineTests
         await VerifyRacePoolAsync();
         await VerifyDeferredTimerDisposalAsync();
         VerifyRacePoolCapacity();
+        await VerifySharedDeadlineSchedulerAsync();
+        await VerifyStaleSharedDeadlineNotificationAsync();
+        await VerifySharedSchedulerOverflowAsync();
     }
 
     [Test]
@@ -506,6 +509,188 @@ public class SharpLinkClientInterceptorDeadlineTests
             owner.WaitForReadyAsync().GetAwaiter().GetResult();
             Ensure(owner.TryClaim(out _), "completed source claim");
             return owner;
+        }
+    }
+
+    private static async Task VerifySharedDeadlineSchedulerAsync()
+    {
+        var clock = new SchedulerTestProvider();
+        using var scheduler = new UnaryInterceptorDeadlineScheduler(clock, shardCount: 1);
+        var pool = new UnaryInterceptorDeadlineRace.RetainedPool(clock, scheduler);
+        var ambient = new AsyncLocal<object?> { Value = new object() };
+        var expectedAmbient = ambient.Value;
+
+        var firstSource = new PendingShortCircuitInterceptor(sourceBacked: true);
+        var secondSource = new PendingShortCircuitInterceptor(sourceBacked: true);
+        var first = pool.Rent(firstSource.CreateInvocation(), RpcDeadline.Create(TimeSpan.FromSeconds(5), clock));
+        var second = pool.Rent(secondSource.CreateInvocation(), RpcDeadline.Create(TimeSpan.FromSeconds(2), clock));
+        var firstReady = first.WaitForReadyAsync().AsTask();
+        var secondReady = second.WaitForReadyAsync().AsTask();
+        Ensure(!firstReady.IsCompleted && !secondReady.IsCompleted && clock.CreatedTimerCount == 1,
+            "two concurrent waits share one lazily created timer");
+        Ensure(clock.TimerCreatedWithFlowSuppressed && !ExecutionContext.IsFlowSuppressed() &&
+            ReferenceEquals(ambient.Value, expectedAmbient),
+            "shared timer creation must not capture the first call's ambient context");
+
+        clock.Advance(TimeSpan.FromSeconds(2));
+        await secondReady.WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(!second.TryClaim(out _) && !firstReady.IsCompleted,
+            "an earlier inserted deadline must rearm the shared timer without expiring the later source");
+        second.Dispose();
+        Ensure(secondSource.Consumptions == 0,
+            "a shared timer does not consume the abandoned physical source");
+        secondSource.Publish(1, new InvalidOperationException("late shared deadline fault"), default);
+        await secondSource.Consumed.WaitAsync(TimeSpan.FromSeconds(5));
+
+        clock.Advance(TimeSpan.FromSeconds(3));
+        await firstReady.WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(!first.TryClaim(out _), "the later registered deadline is still delivered");
+        first.Dispose();
+        firstSource.Publish(0, new InvalidOperationException(), default);
+        await firstSource.Consumed.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // No timer callback is run when the original source becomes terminal
+        // exactly at its deadline. The logical claim still uses absolute time.
+        var boundarySource = new PendingShortCircuitInterceptor(sourceBacked: true);
+        var boundary = pool.Rent(boundarySource.CreateInvocation(), RpcDeadline.Create(TimeSpan.FromSeconds(2), clock));
+        var boundaryReady = boundary.WaitForReadyAsync().AsTask();
+        clock.AdvanceWithoutRunningTimers(TimeSpan.FromSeconds(2));
+        boundarySource.Publish(1, new InvalidOperationException("boundary fault"), default);
+        await boundaryReady.WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(!boundary.TryClaim(out _), "source fault cannot replace an expired absolute deadline");
+        boundary.Dispose();
+
+        var followingSource = new PendingShortCircuitInterceptor(sourceBacked: true);
+        var following = pool.Rent(followingSource.CreateInvocation(), RpcDeadline.Create(TimeSpan.FromSeconds(5), clock));
+        var followingReady = following.WaitForReadyAsync().AsTask();
+        followingSource.Publish(0, new InvalidOperationException(), default, value: 101);
+        await followingReady.WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(following.TryClaim(out var result) && result.GetValue<int>() == 101,
+            "a source that succeeds before its deadline remains authoritative");
+        following.Dispose();
+        Ensure(firstSource.Consumptions == 1 && secondSource.Consumptions == 1 &&
+            boundarySource.Consumptions == 1 && followingSource.Consumptions == 1,
+            "each shared-scheduler source has exactly one physical consumer");
+        Ensure(clock.CreatedTimerCount == 1 && clock.ActiveTimerCount == 1,
+            "all drained waits retain just the single shard timer");
+        scheduler.Dispose();
+        Ensure(clock.ActiveTimerCount == 0, "a drained test scheduler releases its timer");
+    }
+
+    private static async Task VerifyStaleSharedDeadlineNotificationAsync()
+    {
+        var clock = new ManualTimeProvider();
+        using var scheduler = new UnaryInterceptorDeadlineScheduler(clock, shardCount: 1);
+        var pool = new UnaryInterceptorDeadlineRace.RetainedPool(clock, scheduler);
+        var firstSource = new PendingShortCircuitInterceptor(sourceBacked: true);
+        var first = pool.Rent(firstSource.CreateInvocation(), RpcDeadline.Create(TimeSpan.FromSeconds(5), clock));
+        var firstReady = first.WaitForReadyAsync().AsTask();
+        firstSource.Publish(0, new InvalidOperationException(), default, value: 103);
+        await firstReady.WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(first.TryClaim(out var firstResult) && firstResult.GetValue<int>() == 103,
+            "claim the old lease successfully before its deadline");
+
+        var popped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseNotification = new ManualResetEventSlim();
+        scheduler.BeforeNotifyForTests = () =>
+        {
+            popped.TrySetResult();
+            if (!releaseNotification.Wait(TimeSpan.FromSeconds(10)))
+                throw new TimeoutException("shared deadline notification was not released");
+        };
+        var scan = LongRunningTestWorker.Run(() => clock.Advance(TimeSpan.FromSeconds(5)));
+        try
+        {
+            await popped.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            first.Dispose();
+            var nextSource = new PendingShortCircuitInterceptor(sourceBacked: true);
+            var next = pool.Rent(nextSource.CreateInvocation(), RpcDeadline.Create(TimeSpan.FromSeconds(10), clock));
+            Ensure(ReferenceEquals(first, next), "force the old owner to be rented before notification delivery");
+            var nextReady = next.WaitForReadyAsync().AsTask();
+            Ensure(!nextReady.IsCompleted, "the new lease must really be pending");
+
+            releaseNotification.Set();
+            await scan.WaitAsync(TimeSpan.FromSeconds(5));
+            scheduler.BeforeNotifyForTests = null;
+            Ensure(!nextReady.IsCompleted,
+                "the popped old deadline notification must fail the new lease version check");
+            clock.Advance(TimeSpan.FromSeconds(5));
+            Ensure(!nextReady.IsCompleted, "the new absolute deadline is still in the future");
+            nextSource.Publish(0, new InvalidOperationException(), default, value: 107);
+            await nextReady.WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(next.TryClaim(out var result) && result.GetValue<int>() == 107 &&
+                nextSource.Consumptions == 1 && firstSource.Consumptions == 1,
+                "the reused owner accepts only its new physical result");
+            next.Dispose();
+        }
+        finally
+        {
+            releaseNotification.Set();
+            await LongRunningTestWorker.JoinAsync(scan, TimeSpan.FromSeconds(5));
+            scheduler.BeforeNotifyForTests = null;
+        }
+    }
+
+    private static async Task VerifySharedSchedulerOverflowAsync()
+    {
+        var clock = new ManualTimeProvider();
+        using var scheduler = new UnaryInterceptorDeadlineScheduler(clock, shardCount: 1);
+        var pool = new UnaryInterceptorDeadlineRace.RetainedPool(clock, scheduler);
+        var count = UnaryInterceptorDeadlineScheduler.ShardCapacity + 1;
+        var owners = new UnaryInterceptorDeadlineRace[count];
+        var sources = new PendingShortCircuitInterceptor[count];
+        var ready = new Task[count];
+        for (var i = 0; i < count; i++)
+        {
+            var source = sources[i] = new PendingShortCircuitInterceptor(sourceBacked: true);
+            owners[i] = pool.Rent(source.CreateInvocation(),
+                RpcDeadline.Create(TimeSpan.FromSeconds(i == count - 1 ? 1 : 10), clock));
+            ready[i] = owners[i].WaitForReadyAsync().AsTask();
+            Ensure(!ready[i].IsCompleted, "every overflow fixture source must initially be pending");
+        }
+
+        Ensure(clock.CreatedTimerCount == 2,
+            "a full shard uses one additional independent R3 timer, not an unbounded shared table");
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await ready[^1].WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(!owners[^1].TryClaim(out _) && sources[^1].Consumptions == 0,
+            "overflow keeps independent exact deadline and physical consumption semantics");
+        owners[^1].Dispose();
+        sources[^1].Publish(1, new InvalidOperationException("overflow late fault"), default);
+        await sources[^1].Consumed.WaitAsync(TimeSpan.FromSeconds(5));
+
+        for (var i = 0; i < count - 1; i++)
+        {
+            Ensure(!ready[i].IsCompleted, "overflow expiry must not complete shared registrations");
+            sources[i].Publish(0, new InvalidOperationException(), default, value: i);
+            await ready[i].WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(owners[i].TryClaim(out var value) && value.GetValue<int>() == i &&
+                sources[i].Consumptions == 1, "shared slot preserves the individual source result");
+            owners[i].Dispose();
+        }
+        Ensure(clock.ActiveTimerCount == 1, "the overflow timer is disposed and the shared timer remains");
+        scheduler.Dispose();
+        Ensure(clock.ActiveTimerCount == 0, "the drained shared timer is released");
+    }
+
+    private sealed class SchedulerTestProvider : TimeProvider
+    {
+        private readonly ManualTimeProvider _clock = new();
+
+        internal bool TimerCreatedWithFlowSuppressed { get; private set; }
+        internal int CreatedTimerCount => _clock.CreatedTimerCount;
+        internal int ActiveTimerCount => _clock.ActiveTimerCount;
+        internal void Advance(TimeSpan elapsed) => _clock.Advance(elapsed);
+        internal void AdvanceWithoutRunningTimers(TimeSpan elapsed) => _clock.AdvanceWithoutRunningTimers(elapsed);
+        public override long TimestampFrequency => _clock.TimestampFrequency;
+        public override long GetTimestamp() => _clock.GetTimestamp();
+        public override DateTimeOffset GetUtcNow() => _clock.GetUtcNow();
+        public override TimeZoneInfo LocalTimeZone => _clock.LocalTimeZone;
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            TimerCreatedWithFlowSuppressed = ExecutionContext.IsFlowSuppressed();
+            return _clock.CreateTimer(callback, state, dueTime, period);
         }
     }
 

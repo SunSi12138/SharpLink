@@ -40,6 +40,21 @@ public class SharpLinkTimerArmRaceTests
         Ensure(directProvider.ActiveTimerCount == 0 && !directSource.Task.IsCompleted,
             "logical completion disposes only the timer, not the physical source");
         directSource.SetResult(default);
+
+        var sharedProvider = new AdvancingOnFirstTimerTimeProvider(TimeSpan.FromSeconds(5));
+        using var scheduler = new UnaryInterceptorDeadlineScheduler(sharedProvider, shardCount: 1);
+        var pool = new UnaryInterceptorDeadlineRace.RetainedPool(sharedProvider, scheduler);
+        var sharedSource = new TaskCompletionSource<SharpLinkClientInvocationResult>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var shared = pool.Rent(new(sharedSource.Task), RpcDeadline.Create(TimeSpan.FromSeconds(5), sharedProvider));
+        await shared.WaitForReadyAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        Ensure(!shared.TryClaim(out _), "shared timer creation must recheck the frozen deadline");
+        shared.Dispose();
+        Ensure(sharedProvider.ActiveTimerCount == 1 && !sharedSource.Task.IsCompleted,
+            "logical expiry unregisters the source while retaining the shared timer");
+        sharedSource.SetResult(default);
+        scheduler.Dispose();
+        Ensure(sharedProvider.ActiveTimerCount == 0, "drained shared timer is disposed once");
     }
 
     [Test]
@@ -108,6 +123,20 @@ public class SharpLinkTimerArmRaceTests
         Ensure(directProvider.ActiveTimerCount == 0 && !directSource.Task.IsCompleted,
             "the direct race must detach its timer without completing the source");
         directSource.SetResult(default);
+
+        var sharedProvider = new AdvancingOnFirstTimerTimeProvider(TimeSpan.FromSeconds(2));
+        using var scheduler = new UnaryInterceptorDeadlineScheduler(sharedProvider, shardCount: 1);
+        var pool = new UnaryInterceptorDeadlineRace.RetainedPool(sharedProvider, scheduler);
+        var sharedSource = new TaskCompletionSource<SharpLinkClientInvocationResult>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var shared = pool.Rent(new(sharedSource.Task), RpcDeadline.Create(TimeSpan.FromSeconds(5), sharedProvider));
+        var sharedReady = shared.WaitForReadyAsync().AsTask();
+        sharedProvider.Advance(TimeSpan.FromSeconds(3));
+        await sharedReady.WaitAsync(TimeSpan.FromSeconds(2));
+        Ensure(!shared.TryClaim(out _), "shared timer rearm uses the original remaining budget");
+        shared.Dispose();
+        Ensure(!sharedSource.Task.IsCompleted, "shared timer must not complete the physical source");
+        sharedSource.SetResult(default);
     }
 
     private static async Task<Exception?> CaptureFailureAsync(Task task)

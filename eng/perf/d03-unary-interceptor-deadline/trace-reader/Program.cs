@@ -163,6 +163,17 @@ static string Categorize(string type, List<string> frames)
         return "deadline-linked-cts";
     if (deadlineWait && type.Contains("CancellationPromise", StringComparison.Ordinal))
         return "deadline-wait-proxy";
+    if (type.Contains("TimerQueueTimer", StringComparison.Ordinal) ||
+        type.Contains("SystemTimeProviderTimer", StringComparison.Ordinal))
+    {
+        if (frames.Any(f => f.Contains("UnaryInterceptorDeadlineScheduler", StringComparison.Ordinal)))
+            return "shared-deadline-shard-timer";
+        if (frames.Any(f => f.Contains("UnaryInterceptorDeadlineRace", StringComparison.Ordinal) ||
+                            f.Contains("AwaitSystemUnaryDeadlineAsync", StringComparison.Ordinal)))
+            return "per-call-deadline-timer";
+    }
+    if (type.Contains("UnaryInterceptorDeadlineScheduler", StringComparison.Ordinal))
+        return "shared-deadline-scheduler-stock";
     if (type.Contains("UnaryInterceptorDeadlineRace", StringComparison.Ordinal))
         return "direct-deadline-rendezvous";
     if (type.Contains("AbsoluteDeadlineSignal", StringComparison.Ordinal))

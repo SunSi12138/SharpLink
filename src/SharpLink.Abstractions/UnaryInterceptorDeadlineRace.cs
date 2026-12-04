@@ -7,16 +7,21 @@ namespace SharpLink.Abstractions;
 // An owner for the pending timed Client Unary interceptor only. The original
 // ValueTask has one physical consumer: OnSourceCompleted. Logical readiness
 // does not cancel or consume the source. Only a successful logical claim with
-// a consumed source and a synchronously drained timer may reuse this owner.
+// a consumed source and detached deadline registration may reuse this owner.
+// Overflow uses the R3 per-call timer and requires synchronous timer drain.
 // Expiry, source faults and incomplete timer disposal are one-shot fallbacks.
 internal sealed class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSource
 {
-    private static readonly RetainedPool SharedPool = new(TimeProvider.System);
+    private static readonly RetainedPool SharedPool = new(TimeProvider.System,
+        new UnaryInterceptorDeadlineScheduler(TimeProvider.System));
 
     private RpcDeadline _deadline;
     private readonly TimeProvider _timeProvider;
     private readonly RetainedPool? _pool;
+    private readonly UnaryInterceptorDeadlineScheduler? _scheduler;
     private readonly Lock _gate = new();
+    private UnaryInterceptorDeadlineScheduler.Registration _registration;
+    private ulong _leaseVersion;
     private Action? _sourceContinuation;
     private ConfiguredValueTaskAwaitable<SharpLinkClientInvocationResult>.ConfiguredValueTaskAwaiter _source;
     private ManualResetValueTaskSourceCore<bool> _readiness = new()
@@ -45,6 +50,7 @@ internal sealed class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSour
     {
         _timeProvider = timeProvider;
         _pool = pool;
+        _scheduler = pool?.Scheduler;
     }
 
     internal static UnaryInterceptorDeadlineRace Rent(
@@ -53,15 +59,20 @@ internal sealed class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSour
 
     private void Initialize(ValueTask<SharpLinkClientInvocationResult> invocation, RpcDeadline deadline)
     {
-        // A pool slot is removed with an interlocked exchange. Its previous
-        // source and timer have no further owner accesses after publication.
-        // The previous Dispose already cleared/reset the readiness core.
-        _source = invocation.ConfigureAwait(false).GetAwaiter();
-        _deadline = deadline;
-        _sourceCompleted = false;
-        _ready = false;
-        _closed = false;
-        _successfulClaim = false;
+        // A popped shared registration may still deliver an old notification.
+        // Advance its version and open the new lease under the same gate
+        // used by NotifySharedDeadline. Source and fallback timer callbacks
+        // still obey the R3 physical-quiescence rule.
+        lock (_gate)
+        {
+            _leaseVersion = unchecked(_leaseVersion + 1);
+            _source = invocation.ConfigureAwait(false).GetAwaiter();
+            _deadline = deadline;
+            _sourceCompleted = false;
+            _ready = false;
+            _closed = false;
+            _successfulClaim = false;
+        }
     }
 
     internal ValueTask WaitForReadyAsync()
@@ -81,6 +92,13 @@ internal sealed class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSour
             {
                 if (_deadline.IsExpired(_timeProvider))
                     PublishReadinessUnderGate();
+                else if (_scheduler is not null &&
+                    _scheduler.TryRegister(this, _deadline, _leaseVersion, out _registration))
+                {
+                    // Preserve immediate expiry during timer registration.
+                    if (_deadline.IsExpired(_timeProvider))
+                        PublishReadinessUnderGate();
+                }
                 else
                 {
                     _timer = _timeProvider.CreateTimer(
@@ -117,6 +135,17 @@ internal sealed class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSour
         }
         // This gate is the source callback's last owner access. A successful
         // consumer may dispose and rent the owner immediately after it exits.
+    }
+
+    internal void NotifySharedDeadline(ulong lease)
+    {
+        lock (_gate)
+        {
+            if (!_closed && lease == _leaseVersion && !_ready)
+                PublishReadinessUnderGate();
+        }
+        // The notification's lease is its only authority; it may have been
+        // popped before an earlier successful owner was returned and reused.
     }
 
     private void OnTimer()
@@ -178,6 +207,7 @@ internal sealed class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSour
     public void Dispose()
     {
         ITimer? timer;
+        UnaryInterceptorDeadlineScheduler.Registration registration;
         RetainedPool? pool;
         lock (_gate)
         {
@@ -190,6 +220,8 @@ internal sealed class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSour
             pool = _successfulClaim && _sourceCompleted ? _pool : null;
             timer = _timer;
             _timer = null;
+            registration = _registration;
+            _registration = default;
             _result = default;
             _failure = null;
             _deadline = default;
@@ -198,6 +230,10 @@ internal sealed class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSour
             // and detach the completed logical continuation even on timeout.
             _readiness.Reset();
         }
+
+        // Unregister before pool publication; a scanner that already popped
+        // this entry can only notify the closed lease or fail its version check.
+        registration.Unregister(this);
 
         if (pool is null)
         {
@@ -236,9 +272,11 @@ internal sealed class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSour
 
     // A fixed array is a bounded retention policy, not a limit on concurrency.
     // No queue nodes, thread-static caches, or lock-held pool callbacks.
-    internal sealed class RetainedPool(TimeProvider timeProvider)
+    internal sealed class RetainedPool(TimeProvider timeProvider,
+        UnaryInterceptorDeadlineScheduler? scheduler = null)
     {
         internal const int Capacity = 64;
+        internal UnaryInterceptorDeadlineScheduler? Scheduler { get; } = scheduler;
         private readonly UnaryInterceptorDeadlineRace?[] _items = new UnaryInterceptorDeadlineRace?[Capacity];
 
         internal UnaryInterceptorDeadlineRace Rent(

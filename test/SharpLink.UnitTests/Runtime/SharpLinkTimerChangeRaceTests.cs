@@ -58,6 +58,25 @@ public class SharpLinkTimerChangeRaceTests
             cleanup.Cancel();
             await ObserveAsync(wait);
         }
+
+        var sharedProvider = new AdvancingOnChangeTimeProvider(TimeSpan.FromSeconds(5), changeNumber: 2);
+        using var scheduler = new UnaryInterceptorDeadlineScheduler(sharedProvider, shardCount: 1);
+        var pool = new UnaryInterceptorDeadlineRace.RetainedPool(sharedProvider, scheduler);
+        var sharedSource = new TaskCompletionSource<SharpLinkClientInvocationResult>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var sharedDeadline = RpcDeadline.Create(SharpLinkTimer.MaximumDelay + TimeSpan.FromSeconds(5), sharedProvider);
+        var shared = pool.Rent(new(sharedSource.Task), sharedDeadline);
+        var sharedReady = shared.WaitForReadyAsync().AsTask();
+        Ensure(!sharedReady.IsCompleted, "shared first timer slice must leave the source pending");
+        sharedProvider.FireAfterAdvancingWithoutTimers(SharpLinkTimer.MaximumDelay);
+        await sharedReady.WaitAsync(TimeSpan.FromSeconds(2));
+        Ensure(!shared.TryClaim(out _), "shared rearm crossing expiry must complete without another clock advance");
+        shared.Dispose();
+        Ensure(!sharedSource.Task.IsCompleted && sharedProvider.ActiveTimerCount == 1,
+            "chunk rearm cannot complete the physical source or dispose the shared timer");
+        sharedSource.SetResult(default);
+        scheduler.Dispose();
+        Ensure(sharedProvider.DisposeCount == 1, "the scheduler owns exactly one timer");
     }
 
     [Test]
