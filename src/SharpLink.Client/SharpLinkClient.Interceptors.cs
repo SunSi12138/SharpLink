@@ -2,17 +2,6 @@ namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkClient
 {
-    private ValueTask<TResponse> InvokeUnaryInterceptedAsync<TRequest, TResponse>(
-        RpcMethodDescriptor method,
-        TRequest request,
-        IRpcCodec<TRequest> requestCodec,
-        IRpcCodec<TResponse> responseCodec,
-        ClientInterceptorGeneration interceptors,
-        ResolvedCallControl control,
-        CancellationToken cancellationToken)
-        => new UnaryInterceptorState<TRequest, TResponse>(
-            this, method, request, requestCodec, responseCodec, interceptors, control, cancellationToken).InvokeTypedAsync();
-
     private ValueTask InvokeOneWayInterceptedAsync<TRequest, TStreams>(
         RpcMethodDescriptor method,
         TRequest request,
@@ -149,6 +138,32 @@ internal sealed partial class SharpLinkClient
             }
         }
 
+        // The same async entry/body preserves the ExecutionContext scope and
+        // status/elapsed finally. The outer logical/telemetry observer consumes
+        // this result even if it completed before the caller saw suspension.
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        protected async ValueTask<TResult> RunPooledTypedChainAsync<TResult>()
+        {
+            _started = _client._runtimeContext.TimeProvider.GetTimestamp();
+            try
+            {
+                var result = await AwaitInvocationWithinFrozenDeadlineAsync(
+                    _interceptors.Entry(_context)).ConfigureAwait(false);
+                ValidateResult(result);
+                MarkChainSucceeded(_context);
+                return result.GetValue<TResult>();
+            }
+            catch (Exception exception)
+            {
+                MarkTerminalFailed(_context, exception);
+                throw;
+            }
+            finally
+            {
+                MarkTerminalElapsed(_context);
+            }
+        }
+
         protected void MarkChainSucceeded(SharpLinkClientInvocationContext context)
         {
             if (context.Status == SharpLinkInvocationStatus.Pending)
@@ -176,7 +191,43 @@ internal sealed partial class SharpLinkClient
             }
         }
 
-        private async ValueTask<SharpLinkClientInvocationResult> AwaitInvocationWithinFrozenDeadlineAsync(
+        // Dispatch before starting an async state machine. Keep the original
+        // R1 frame for untimed calls, custom providers and other RPC shapes:
+        // they must not pay for the direct owner's field or extra awaiter.
+        private ValueTask<SharpLinkClientInvocationResult> AwaitInvocationWithinFrozenDeadlineAsync(
+            ValueTask<SharpLinkClientInvocationResult> invocation)
+        {
+            if (_control.Deadline.HasValue && _context.Method.Kind == RpcMethodKind.Unary &&
+                ReferenceEquals(_client._runtimeContext.TimeProvider, TimeProvider.System))
+                return AwaitSystemUnaryDeadlineAsync(invocation);
+
+            return AwaitTaskInvocationWithinFrozenDeadlineAsync(invocation);
+        }
+
+        // This fixed, non-generic frame is consumed exactly once by the
+        // framework's chain runner, even when its public result is abandoned.
+        // Neither a collectible request nor response type closes its builder
+        // cache. Keep the original async ExecutionContext and finally boundary.
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        private async ValueTask<SharpLinkClientInvocationResult> AwaitSystemUnaryDeadlineAsync(
+            ValueTask<SharpLinkClientInvocationResult> invocation)
+        {
+            if (invocation.IsCompletedSuccessfully)
+            {
+                var result = invocation.Result;
+                ThrowIfFrozenDeadlineExpired();
+                return result;
+            }
+
+            using var race = UnaryInterceptorDeadlineRace.Rent(invocation, _control.Deadline);
+            await race.WaitForReadyAsync().ConfigureAwait(false);
+            if (race.TryClaim(out var claimed))
+                return claimed;
+            _control.LogicalCall?.TryClaimDeadline();
+            throw CreateDeadlineExceededException();
+        }
+
+        private async ValueTask<SharpLinkClientInvocationResult> AwaitTaskInvocationWithinFrozenDeadlineAsync(
             ValueTask<SharpLinkClientInvocationResult> invocation)
         {
             if (!_control.Deadline.HasValue)
@@ -189,11 +240,16 @@ internal sealed partial class SharpLinkClient
             }
 
             var invocationTask = invocation.AsTask();
-            if (!await SharpLinkTimer.WaitAsync(
-                    invocationTask,
-                    _control.Deadline,
-                    _client._runtimeContext.TimeProvider,
-                    CancellationToken.None).ConfigureAwait(false))
+            // Only Unary takes the specialized wait in this experiment. Keep
+            // AsTask as the single physical receipt, including late fault
+            // observation after logical expiry. Other RPC shapes are unchanged.
+            var wait = _context.Method.Kind == RpcMethodKind.Unary
+                ? SharpLinkTimer.WaitForUnaryInterceptorDeadlineAsync(
+                    invocationTask, _control.Deadline, _client._runtimeContext.TimeProvider)
+                : SharpLinkTimer.WaitAsync(
+                    invocationTask, _control.Deadline, _client._runtimeContext.TimeProvider,
+                    CancellationToken.None);
+            if (!await wait.ConfigureAwait(false))
             {
                 _control.LogicalCall?.TryClaimDeadline();
                 _ = ObserveAbandonedInvocationAsync(invocationTask);
@@ -301,63 +357,6 @@ internal sealed partial class SharpLinkClient
         private static bool IsCancellationException(Exception exception)
             => exception is OperationCanceledException or
                SharpLinkException { Code: SharpLinkErrorCode.Cancelled };
-    }
-
-    private sealed class UnaryInterceptorState<TRequest, TResponse> : ClientInterceptorState
-    {
-        private readonly RpcMethodDescriptor _method;
-        private readonly TRequest _request;
-        private readonly IRpcCodec<TRequest> _requestCodec;
-        private readonly IRpcCodec<TResponse> _responseCodec;
-
-        public UnaryInterceptorState(
-            SharpLinkClient client,
-            RpcMethodDescriptor method,
-            TRequest request,
-            IRpcCodec<TRequest> requestCodec,
-            IRpcCodec<TResponse> responseCodec,
-            ClientInterceptorGeneration interceptors,
-            ResolvedCallControl control,
-            CancellationToken cancellationToken)
-            : base(client, method, request, interceptors, control, cancellationToken)
-        {
-            _method = method;
-            _request = request;
-            _requestCodec = requestCodec;
-            _responseCodec = responseCodec;
-        }
-
-        public ValueTask<TResponse> InvokeTypedAsync()
-            => RunTypedChainAsync<TResponse>();
-
-        protected override void ValidateResult(SharpLinkClientInvocationResult result)
-        {
-            var value = result.GetValue<TResponse>();
-            if (!Context.Method.ResponseNullable && default(TResponse) is null && value is null)
-                throw new InvalidCastException("A non-nullable intercepted RPC response was null.");
-        }
-
-        protected override async ValueTask<SharpLinkClientInvocationResult> InvokeTerminalAsync(
-            SharpLinkClientInvocationContext context)
-        {
-            try
-            {
-                var control = GetTerminalControl(context);
-                var response = await Client.InvokeUnaryWithOptionalRetryAsync(
-                    _method, _request, _requestCodec, _responseCodec, control, context.CancellationToken).ConfigureAwait(false);
-                MarkTerminalSucceeded(context);
-                return new SharpLinkClientInvocationResult(response);
-            }
-            catch (Exception exception)
-            {
-                MarkTerminalFailed(context, exception);
-                throw;
-            }
-            finally
-            {
-                MarkTerminalElapsed(context);
-            }
-        }
     }
 
     private sealed class OneWayInterceptorState<TRequest, TStreams> : ClientInterceptorState

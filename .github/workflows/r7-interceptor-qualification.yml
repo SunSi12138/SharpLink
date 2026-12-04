@@ -1,0 +1,140 @@
+name: R7 Interceptor Qualification
+on:
+  push:
+    branches:
+      - 'experiment/d03-unary-interceptor-deadline'
+    paths:
+      - 'eng/perf/d03-unary-interceptor-deadline/qualification/**'
+      - '.github/workflows/r7-interceptor-qualification.yml'
+  workflow_dispatch:
+    inputs:
+      dedicated:
+        description: 'Use existing provisioned quiet sharplink-perf runners (not automatically provisioned)'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  correctness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '8'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Check frozen product and scripts
+        run: |
+          test -z "$(git diff --name-only 1f981276cfd5c96004e381ba0c3872a88cc2fd18 HEAD -- src)"
+          python3 -c "import ast,pathlib; [ast.parse(p.read_text()) for p in pathlib.Path('eng/perf/d03-unary-interceptor-deadline/qualification').glob('*.py')]"
+      - name: All Unit tests, including forced System timer overflow and concurrent pool returns
+        run: |
+          mkdir -p "${RUNNER_TEMP}/r7-correctness"
+          dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release | tee "${RUNNER_TEMP}/r7-correctness/unit.log"
+      - name: All Integration tests, including real timed intercepted collectible plugin unload
+        run: |
+          dotnet run --project test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj -c Release | tee "${RUNNER_TEMP}/r7-correctness/integration.log"
+      - name: Upload correctness receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: r7-correctness-${{ github.sha }}
+          path: ${{ runner.temp }}/r7-correctness/
+          if-no-files-found: warn
+          retention-days: 30
+  snapshot-diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Fixed full-suite repeats and independently marked allocation traces
+        run: python3 eng/perf/d03-unary-interceptor-deadline/qualification/run_snapshot_diagnostic.py --output "$RUNNER_TEMP/r7-snapshot"
+      - name: Upload every diagnostic receipt including failures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: r7-snapshot-diagnostic-${{ github.sha }}
+          path: ${{ runner.temp }}/r7-snapshot/
+          if-no-files-found: warn
+          retention-days: 30
+  pool-census:
+    needs: correctness
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Exact owner hit/miss/overflow counts and drained heap type sizes (instrumented)
+        run: python3 eng/perf/d03-unary-interceptor-deadline/qualification/run_pool_census.py --output "$RUNNER_TEMP/r7-pool"
+      - name: Upload raw pool census and heap dumps
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: r7-pool-census-${{ github.sha }}
+          path: ${{ runner.temp }}/r7-pool/
+          if-no-files-found: warn
+          retention-days: 30
+  cross-runtime-matrix:
+    needs: correctness
+    runs-on: ${{ fromJSON(inputs.dedicated && '["self-hosted","linux","x64","sharplink-perf"]' || '["ubuntu-latest"]') }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        framework: [net10.0, net11.0]
+        runtime: [jit, aot]
+        transport: [tcp, sharedmemory]
+        concurrency: [1, 8, 32, 128]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Verify available build tools
+        run: |
+          dotnet --info
+          if [ "${{ matrix.runtime }}" = aot ]; then clang --version; fi
+      - name: Fixed matrix with exact allocation and separate latency / heap windows
+        env:
+          HOST_CLASS: ${{ inputs.dedicated && 'dedicated' || 'hosted' }}
+        run: |
+          python3 eng/perf/d03-unary-interceptor-deadline/qualification/run_matrix.py \
+            --framework "${{ matrix.framework }}" --runtime "${{ matrix.runtime }}" \
+            --transport "${{ matrix.transport }}" --concurrency "${{ matrix.concurrency }}" \
+            --host "$HOST_CLASS" --output "$RUNNER_TEMP/r7-matrix"
+      - name: Upload complete cell evidence, raw timing ticks and failures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: r7-matrix-${{ matrix.framework }}-${{ matrix.runtime }}-${{ matrix.transport }}-c${{ matrix.concurrency }}-${{ github.sha }}
+          path: ${{ runner.temp }}/r7-matrix/
+          if-no-files-found: warn
+          retention-days: 30
+  review:
+    if: always()
+    needs: [correctness, snapshot-diagnostic, pool-census, cross-runtime-matrix]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report independent lane results, never auto-approve adoption
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json,os
+          results=json.loads(os.environ["RESULTS"])
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write("## R7 independent qualification lanes\n\n")
+              for name, data in results.items():
+                  f.write(f"- {name}: {data['result']}\n")
+              f.write("\nHistorical failures, snapshot root cause, retained heap review, and dedicated-host availability remain separate adoption decisions.\n")
+          raise SystemExit(0 if all(v["result"] == "success" for v in results.values()) else 1)
+          PY
