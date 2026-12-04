@@ -308,7 +308,10 @@ public sealed partial class GeneratedUnaryResultOwnerTests
         {
             try { finished.TrySetResult(ExerciseNeutralAndFallback(write)); }
             catch (Exception exception) { finished.TrySetException(exception); }
-        }) { IsBackground = true };
+        })
+        {
+            IsBackground = true
+        };
         using (ExecutionContext.SuppressFlow())
             thread.Start();
         var references = await finished.Task.WaitAsync(TimeSpan.FromSeconds(30));
