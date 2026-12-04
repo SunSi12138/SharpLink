@@ -55,7 +55,7 @@ def reg(expr, pending, completed):
     return f"{PROBE}.Register({expr}, {PROBE}.Site.{pending}, {PROBE}.Site.{completed})"
 
 def wrap(statement, site, indent):
-    return f"{indent}using (var probe = {scope(site)})\n{indent}    {statement}"
+    return f"{indent}using (var probe{site} = {scope(site)})\n{indent}    {statement}"
 
 def common(directory):
     # Same long-window parser bound and binding-drain witness on both arms.
@@ -149,7 +149,7 @@ def instrument(d):
         ("        return read.IsCompletedSuccessfully\n            ? read\n            : AwaitReadAsync(read);",
          f"""        if (read.IsCompletedSuccessfully)
             return read;
-        using var probe = {scope('ReadAwaitStart')};
+        using var probeReadAwaitStart = {scope('ReadAwaitStart')};
         return AwaitReadAsync(read);"""),
     ])
     edit(d, "src/SharpLink.Runtime/BufferWriterPool.cs", [

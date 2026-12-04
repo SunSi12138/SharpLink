@@ -87,3 +87,16 @@ no undocumented synthesized properties. Preserve constructor arguments and JSON
 property names. No CS1591 suppression, global build policy change, product change,
 measurement-site change, calibration weakening or workload/threshold change.
 The original exact R2 SHA and all four modes/three profiles remain frozen.
+
+
+## Diagnostic overlay scope correction
+
+[47244778569](https://github.com/SunSi12138/SharpLink/actions/runs/47244778569)
+compiled the documented Abstractions probe successfully, but the generated
+TransportConnection overlay failed CS0136: a nested using declaration named
+probe collided with a later enclosing ReadAwaitStart using declaration.
+No measurement was executed. Preserve [raw failure](https://github.com/SunSi12138/SharpLink/actions/runs/47244778569/artifacts/15793426616).
+Name the short scoped local by its site, and give the ReadAwaitStart
+declaration its own name. This changes only diagnostic local identifiers;
+no measured boundary, source/continuation behavior, calibration, matrix
+or threshold changes. Frozen R2 remains dec6b2e7.
