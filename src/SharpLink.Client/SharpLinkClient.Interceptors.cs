@@ -194,8 +194,7 @@ internal sealed partial class SharpLinkClient
             if (_context.Method.Kind == RpcMethodKind.Unary &&
                 ReferenceEquals(_client._runtimeContext.TimeProvider, TimeProvider.System))
             {
-                using var race = new UnaryInterceptorDeadlineRace(
-                    invocation, _control.Deadline, _client._runtimeContext.TimeProvider);
+                using var race = UnaryInterceptorDeadlineRace.Rent(invocation, _control.Deadline);
                 await race.WaitForReadyAsync().ConfigureAwait(false);
                 if (race.TryClaim(out var result))
                     return result;

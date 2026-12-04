@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 
 import run_paired as paired
-BASELINE = paired.BASELINE
+BASELINE = paired.R2_BASELINE
 paired.MODE = "interceptor"
 from run_paired import overlay
 TRACE_TOOL_VERSION = "10.0.750501"
@@ -51,7 +51,7 @@ def main():
     head = git(root, "rev-parse", "HEAD")
     if git(root, "status", "--porcelain") or git(root, "merge-base", BASELINE, head) != BASELINE:
         raise RuntimeError("trace requires clean stacked candidate")
-    if git(root, "diff", "--name-only", BASELINE, "--", "src").splitlines() != paired.PRODUCT_FILES:
+    if git(root, "diff", "--name-only", BASELINE, "--", "src").splitlines() != paired.R1_PRODUCT_FILES:
         raise RuntimeError("unexpected stacked product change")
     paired.check_benchmark_inputs(root, BASELINE, head)
     env = dict(os.environ, DOTNET_TieredCompilation="0", DOTNET_CLI_TELEMETRY_OPTOUT="1")
@@ -157,11 +157,13 @@ def main():
                 if reader_error is not None or result["rpcTicksWithoutStack"] != 0 or result["status"] not in (
                         "DIAGNOSTIC_VALID_NOT_EXACT_BYTES", "DIAGNOSTIC_VALID_NO_RPC_TICKS"):
                     raise RuntimeError(f"{label} trace is incomplete; see persisted summary") from reader_error
-                if label == "A" and not any(t["category"] in ("deadline-linked-cts", "deadline-wait-proxy") for t in result["types"]):
-                    raise RuntimeError("baseline did not observe the targeted deadline waiter allocations")
-                if label == "A" and args.mode == "source-interceptor" and not any(
-                        t["category"] == "value-task-as-task" for t in result["types"]):
-                    raise RuntimeError("source-backed bridge was not observed in baseline; no bridge attribution")
+                if label == "A" and not any(
+                        t["category"] == "direct-deadline-rendezvous" for t in result["types"]):
+                    raise RuntimeError("R2 baseline did not observe the one-shot deadline owner")
+                if any(t["category"] in ("value-task-as-task", "deadline-wait-proxy",
+                                         "deadline-when-any", "absolute-deadline-signal")
+                       for t in result["types"]):
+                    raise RuntimeError("the System clock direct rendezvous regressed to the older wait path")
             report["status"] = "DIAGNOSTIC_VALID_NOT_EXACT_BYTES"
             save()
             return 0

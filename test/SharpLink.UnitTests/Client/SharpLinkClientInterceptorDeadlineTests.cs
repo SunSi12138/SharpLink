@@ -49,6 +49,9 @@ public class SharpLinkClientInterceptorDeadlineTests
         await VerifyPendingShortCircuitsAsync(systemClock: false);
         await VerifyPendingShortCircuitsAsync(systemClock: true);
         await VerifyDirectRaceBoundaryAsync();
+        await VerifyRacePoolAsync();
+        await VerifyDeferredTimerDisposalAsync();
+        VerifyRacePoolCapacity();
     }
 
     [Test]
@@ -293,6 +296,212 @@ public class SharpLinkClientInterceptorDeadlineTests
         }
     }
 
+    private static async Task VerifyRacePoolAsync()
+    {
+        var clock = new ManualTimeProvider();
+        var pool = new UnaryInterceptorDeadlineRace.RetainedPool(clock);
+        var firstSource = new PendingShortCircuitInterceptor(sourceBacked: true);
+        var first = pool.Rent(firstSource.CreateInvocation(), RpcDeadline.Create(TimeSpan.FromSeconds(5), clock));
+        var firstReady = first.WaitForReadyAsync();
+        Ensure(!firstReady.IsCompleted, "the original source must suspend");
+        firstSource.Publish(0, new InvalidOperationException(), default, value: 71);
+        await firstReady.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(first.TryClaim(out var firstResult) && firstResult.GetValue<int>() == 71,
+            "the first physical result must be consumed before successful claim");
+        first.Dispose();
+        Ensure(firstSource.Consumptions == 1 && clock.ActiveTimerCount == 0,
+            "successful return drains the original source and timer");
+
+        var lateSource = new PendingShortCircuitInterceptor(sourceBacked: true);
+        var late = pool.Rent(lateSource.CreateInvocation(), RpcDeadline.Create(TimeSpan.FromSeconds(10), clock));
+        Ensure(ReferenceEquals(first, late), "a successfully drained owner should be reused");
+        var lateReady = late.WaitForReadyAsync();
+        clock.Advance(TimeSpan.FromSeconds(5));
+        Ensure(!lateReady.IsCompleted, "the previous deadline must not complete a new lease");
+        clock.Advance(TimeSpan.FromSeconds(5));
+        await lateReady.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(!late.TryClaim(out _) && lateSource.Consumptions == 0,
+            "deadline completes logically without consuming the pending source");
+        late.Dispose();
+
+        var nextSource = new PendingShortCircuitInterceptor(sourceBacked: true);
+        var next = pool.Rent(nextSource.CreateInvocation(), RpcDeadline.Create(TimeSpan.FromSeconds(5), clock));
+        Ensure(!ReferenceEquals(late, next), "an expired owner with pending source must not be retained");
+        var nextReady = next.WaitForReadyAsync();
+        lateSource.Publish(1, new InvalidOperationException("late fault"), default);
+        await lateSource.Consumed.WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(lateSource.Consumptions == 1 && !nextReady.IsCompleted,
+            "late source fault is consumed once and cannot complete the next owner");
+        nextSource.Publish(0, new InvalidOperationException(), default, value: 79);
+        await nextReady.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(next.TryClaim(out var nextResult) && nextResult.GetValue<int>() == 79,
+            "a subsequent lease receives only its own source result");
+        next.Dispose();
+
+        // Error and cancellation claims are not eligible for retention.
+        foreach (var outcome in new[] { 1, 2 })
+        {
+            var failingPool = new UnaryInterceptorDeadlineRace.RetainedPool(clock);
+            using var cancellation = new CancellationTokenSource();
+            cancellation.Cancel();
+            var expected = new InvalidOperationException("source failure");
+            var failingSource = new PendingShortCircuitInterceptor(sourceBacked: true);
+            var failed = failingPool.Rent(failingSource.CreateInvocation(),
+                RpcDeadline.Create(TimeSpan.FromSeconds(5), clock));
+            var ready = failed.WaitForReadyAsync();
+            failingSource.Publish(outcome, expected, cancellation.Token);
+            await ready.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Exception? error = null;
+            try { _ = failed.TryClaim(out _); }
+            catch (Exception exception) { error = exception; }
+            Ensure(outcome == 1 ? ReferenceEquals(error, expected) :
+                error is OperationCanceledException canceled && canceled.CancellationToken == cancellation.Token,
+                "a source failure or cancellation preserves original identity");
+            failed.Dispose();
+            var following = failingPool.Rent(new ValueTask<SharpLinkClientInvocationResult>(
+                new SharpLinkClientInvocationResult(81)), RpcDeadline.Create(TimeSpan.FromSeconds(5), clock));
+            Ensure(!ReferenceEquals(failed, following), "error and cancellation owners are one-shot");
+            await following.WaitForReadyAsync();
+            Ensure(following.TryClaim(out var value) && value.GetValue<int>() == 81,
+                "a following call does not inherit the previous error");
+            following.Dispose();
+        }
+        Ensure(clock.ActiveTimerCount == 0, "all previous timer owners are disposed");
+    }
+
+    private static async Task VerifyDeferredTimerDisposalAsync()
+    {
+        // Simulate the System timer's DisposeAsync returning an incomplete
+        // quiescence receipt because a callback is already queued. The first
+        // owner must remain permanently excluded from the pool.
+        var clock = new DeferredDisposalProvider();
+        var pool = new UnaryInterceptorDeadlineRace.RetainedPool(clock);
+        var source = new PendingShortCircuitInterceptor(sourceBacked: true);
+        var first = pool.Rent(source.CreateInvocation(), RpcDeadline.Create(TimeSpan.FromSeconds(5), clock));
+        var ready = first.WaitForReadyAsync();
+        var oldTimer = clock.FirstTimer ?? throw new InvalidOperationException("expected armed timer");
+        source.Publish(0, new InvalidOperationException(), default);
+        await ready.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(first.TryClaim(out _), "source wins while the timer has an outstanding callback receipt");
+
+        var release = LongRunningTestWorker.Run(first.Dispose);
+        try
+        {
+            await release.WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(oldTimer.AsyncDisposeCalls == 1 && !oldTimer.DisposalCompleted,
+                "Dispose must not wait for an outstanding timer callback");
+
+            var nextSource = new PendingShortCircuitInterceptor(sourceBacked: true);
+            var next = pool.Rent(nextSource.CreateInvocation(), RpcDeadline.Create(TimeSpan.FromSeconds(10), clock));
+            Ensure(!ReferenceEquals(first, next), "an incompletely disposed timer owner cannot be reused");
+            var nextReady = next.WaitForReadyAsync();
+
+            oldTimer.FireQueuedCallback();
+            oldTimer.CompleteDisposal();
+            Ensure(!nextReady.IsCompleted, "the queued old timer must not publish a new lease");
+            nextSource.Publish(0, new InvalidOperationException(), default, value: 83);
+            await nextReady.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(next.TryClaim(out var value) && value.GetValue<int>() == 83,
+                "next lease receives its own result after delayed timer cleanup");
+            next.Dispose();
+
+            var following = pool.Rent(new ValueTask<SharpLinkClientInvocationResult>(
+                new SharpLinkClientInvocationResult(89)), RpcDeadline.Create(TimeSpan.FromSeconds(5), clock));
+            Ensure(ReferenceEquals(next, following),
+                "only synchronously quiesced successful owners are retained");
+            await following.WaitForReadyAsync();
+            Ensure(following.TryClaim(out _), "retained owner can be used again");
+            following.Dispose();
+        }
+        finally
+        {
+            oldTimer.CompleteDisposal();
+            await LongRunningTestWorker.JoinAsync(release, TimeSpan.FromSeconds(5));
+        }
+        Ensure(clock.ActiveTimerCount == 0, "deferred and ordinary timers are both disposed");
+    }
+
+    private static void VerifyRacePoolCapacity()
+    {
+        var clock = new ManualTimeProvider();
+        var pool = new UnaryInterceptorDeadlineRace.RetainedPool(clock);
+        var count = UnaryInterceptorDeadlineRace.RetainedPool.Capacity + 1;
+        var first = new UnaryInterceptorDeadlineRace[count];
+        var second = new UnaryInterceptorDeadlineRace[count];
+        for (var i = 0; i < count; i++)
+            first[i] = RentCompleted();
+        var initial = new HashSet<UnaryInterceptorDeadlineRace>(first);
+        Ensure(initial.Count == count, "concurrent rentals must be distinct");
+        foreach (var owner in first)
+            owner.Dispose();
+
+        var reused = 0;
+        for (var i = 0; i < count; i++)
+        {
+            second[i] = RentCompleted();
+            if (initial.Contains(second[i]))
+                reused++;
+        }
+        Ensure(reused == UnaryInterceptorDeadlineRace.RetainedPool.Capacity &&
+            new HashSet<UnaryInterceptorDeadlineRace>(second).Count == count,
+            "retention is capped and overflow remains independently usable");
+        foreach (var owner in second)
+            owner.Dispose();
+
+        UnaryInterceptorDeadlineRace RentCompleted()
+        {
+            var owner = pool.Rent(new ValueTask<SharpLinkClientInvocationResult>(
+                new SharpLinkClientInvocationResult(97)), RpcDeadline.Create(TimeSpan.FromSeconds(5), clock));
+            owner.WaitForReadyAsync().GetAwaiter().GetResult();
+            Ensure(owner.TryClaim(out _), "completed source claim");
+            return owner;
+        }
+    }
+
+    private sealed class DeferredDisposalProvider : TimeProvider
+    {
+        private readonly ManualTimeProvider _clock = new();
+
+        internal DeferredTimer? FirstTimer { get; private set; }
+        internal int ActiveTimerCount => _clock.ActiveTimerCount;
+        public override long TimestampFrequency => _clock.TimestampFrequency;
+        public override long GetTimestamp() => _clock.GetTimestamp();
+        public override DateTimeOffset GetUtcNow() => _clock.GetUtcNow();
+        public override TimeZoneInfo LocalTimeZone => _clock.LocalTimeZone;
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = new DeferredTimer(_clock.CreateTimer(callback, state, dueTime, period),
+                callback, state, FirstTimer is null);
+            FirstTimer ??= timer;
+            return timer;
+        }
+
+        internal sealed class DeferredTimer(ITimer inner, TimerCallback callback, object? state, bool defer) : ITimer
+        {
+            private readonly TaskCompletionSource _disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            private int _asyncDisposeCalls;
+
+            internal int AsyncDisposeCalls => Volatile.Read(ref _asyncDisposeCalls);
+            internal bool DisposalCompleted => _disposed.Task.IsCompleted;
+            internal void FireQueuedCallback() => callback(state);
+            internal void CompleteDisposal() => _disposed.TrySetResult();
+
+            public bool Change(TimeSpan dueTime, TimeSpan period) => inner.Change(dueTime, period);
+            public void Dispose() => inner.Dispose();
+
+            public ValueTask DisposeAsync()
+            {
+                Interlocked.Increment(ref _asyncDisposeCalls);
+                inner.Dispose();
+                if (defer)
+                    return new ValueTask(_disposed.Task);
+                CompleteDisposal();
+                return ValueTask.CompletedTask;
+            }
+        }
+    }
+
     private sealed class PendingShortCircuitInterceptor(bool sourceBacked) :
         ISharpLinkClientInterceptor, IValueTaskSource<SharpLinkClientInvocationResult>
     {
@@ -321,17 +530,17 @@ public class SharpLinkClientInterceptorDeadlineTests
         internal ValueTask<SharpLinkClientInvocationResult> CreateInvocation()
             => sourceBacked ? new(this, _source.Version) : new(_task.Task);
 
-        internal void Publish(int outcome, Exception fault, CancellationToken token)
+        internal void Publish(int outcome, Exception fault, CancellationToken token, int value = 73)
         {
             if (Interlocked.Exchange(ref _published, 1) != 0)
                 throw new InvalidOperationException("source already published");
-            var value = new SharpLinkClientInvocationResult(73);
+            var result = new SharpLinkClientInvocationResult(value);
             if (sourceBacked)
             {
-                if (outcome == 0) _source.SetResult(value);
+                if (outcome == 0) _source.SetResult(result);
                 else _source.SetException(outcome == 1 ? fault : new OperationCanceledException(token));
             }
-            else if (outcome == 0) _task.SetResult(value);
+            else if (outcome == 0) _task.SetResult(result);
             else if (outcome == 1) _task.SetException(fault);
             else _task.SetCanceled(token);
         }

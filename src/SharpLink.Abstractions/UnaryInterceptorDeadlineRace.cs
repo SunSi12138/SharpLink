@@ -4,16 +4,20 @@ using System.Threading.Tasks.Sources;
 
 namespace SharpLink.Abstractions;
 
-// A one-shot owner for the pending timed Client Unary interceptor only. The
-// original ValueTask has one physical consumer: OnSourceCompleted. Logical
-// readiness is a separate notification; it does not cancel or consume the
-// source. Keep this owner unpooled until physical callback/retention evidence
-// justifies reuse. The production caller selects the system TimeProvider.
+// An owner for the pending timed Client Unary interceptor only. The original
+// ValueTask has one physical consumer: OnSourceCompleted. Logical readiness
+// does not cancel or consume the source. Only a successful logical claim with
+// a consumed source and a synchronously drained timer may reuse this owner.
+// Expiry, source faults and incomplete timer disposal are one-shot fallbacks.
 internal sealed class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSource
 {
-    private readonly RpcDeadline _deadline;
+    private static readonly RetainedPool SharedPool = new(TimeProvider.System);
+
+    private RpcDeadline _deadline;
     private readonly TimeProvider _timeProvider;
+    private readonly RetainedPool? _pool;
     private readonly Lock _gate = new();
+    private Action? _sourceContinuation;
     private ConfiguredValueTaskAwaitable<SharpLinkClientInvocationResult>.ConfiguredValueTaskAwaiter _source;
     private ManualResetValueTaskSourceCore<bool> _readiness = new()
     {
@@ -25,15 +29,39 @@ internal sealed class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSour
     private bool _sourceCompleted;
     private bool _ready;
     private bool _closed;
+    private bool _successfulClaim;
 
+    // The one-shot constructor remains available for controlled provider tests.
     internal UnaryInterceptorDeadlineRace(
         ValueTask<SharpLinkClientInvocationResult> invocation,
         RpcDeadline deadline,
         TimeProvider timeProvider)
+        : this(timeProvider, null)
     {
+        Initialize(invocation, deadline);
+    }
+
+    private UnaryInterceptorDeadlineRace(TimeProvider timeProvider, RetainedPool? pool)
+    {
+        _timeProvider = timeProvider;
+        _pool = pool;
+    }
+
+    internal static UnaryInterceptorDeadlineRace Rent(
+        ValueTask<SharpLinkClientInvocationResult> invocation, RpcDeadline deadline)
+        => SharedPool.Rent(invocation, deadline);
+
+    private void Initialize(ValueTask<SharpLinkClientInvocationResult> invocation, RpcDeadline deadline)
+    {
+        // A pool slot is removed with an interlocked exchange. Its previous
+        // source and timer have no further owner accesses after publication.
+        // The previous Dispose already cleared/reset the readiness core.
         _source = invocation.ConfigureAwait(false).GetAwaiter();
         _deadline = deadline;
-        _timeProvider = timeProvider;
+        _sourceCompleted = false;
+        _ready = false;
+        _closed = false;
+        _successfulClaim = false;
     }
 
     internal ValueTask WaitForReadyAsync()
@@ -45,7 +73,7 @@ internal sealed class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSour
         if (source.IsCompleted)
             OnSourceCompleted();
         else
-            source.UnsafeOnCompleted(OnSourceCompleted);
+            source.UnsafeOnCompleted(_sourceContinuation ??= OnSourceCompleted);
 
         lock (_gate)
         {
@@ -87,6 +115,8 @@ internal sealed class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSour
             _sourceCompleted = true;
             PublishReadinessUnderGate();
         }
+        // This gate is the source callback's last owner access. A successful
+        // consumer may dispose and rent the owner immediately after it exits.
     }
 
     private void OnTimer()
@@ -138,6 +168,7 @@ internal sealed class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSour
 
             result = _result;
             failure = _failure;
+            _successfulClaim = failure is null;
         }
         if (failure is not null)
             ExceptionDispatchInfo.Throw(failure);
@@ -147,24 +178,103 @@ internal sealed class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSour
     public void Dispose()
     {
         ITimer? timer;
+        RetainedPool? pool;
         lock (_gate)
         {
             if (_closed)
                 return;
             _closed = true;
+            // A successful claim proves physical source consumption, and the
+            // source callback has released this same gate at its last access.
+            // In particular, never retain a deadline loser or an error path.
+            pool = _successfulClaim && _sourceCompleted ? _pool : null;
             timer = _timer;
             _timer = null;
             _result = default;
             _failure = null;
+            _deadline = default;
             // Dispose follows readiness consumption (or a failed start before
-            // it was handed out). All core accesses are serialized under the
-            // gate, so a late physical source cannot retain the completed
-            // logical continuation through the core's stored state.
+            // it was handed out). Serialize core reset with all core accesses,
+            // and detach the completed logical continuation even on timeout.
             _readiness.Reset();
         }
-        // A queued timer may still enter the closed owner. Never recycle
-        // this instance. Dispose outside the gate to avoid joining a callback.
-        timer?.Dispose();
+
+        if (pool is null)
+        {
+            // A queued timer may still enter this permanently closed owner.
+            // Do not wait for it or return this instance to a pool.
+            timer?.Dispose();
+            return;
+        }
+
+        if (timer is not null)
+        {
+            // Dispose() alone does not exclude already queued timer callbacks.
+            // The System timer's DisposeAsync completion is the quiescence
+            // receipt. Keep only the synchronous-success case, and never make
+            // a successful logical invocation wait for physical timer cleanup.
+            var disposal = timer.DisposeAsync();
+            if (!disposal.IsCompletedSuccessfully)
+            {
+                _ = ObserveTimerDisposalAsync(disposal);
+                return; // Permanently discard, even after deferred disposal.
+            }
+            disposal.GetAwaiter().GetResult();
+        }
+
+        pool.Return(this);
+        // No owner access after publication: another call may already rent it.
+    }
+
+    private static async Task ObserveTimerDisposalAsync(ValueTask disposal)
+    {
+        // The production pool uses TimeProvider.System only. Observe any
+        // deferred cleanup receipt without keeping or reusing its old owner.
+        try { await disposal.ConfigureAwait(false); }
+        catch { }
+    }
+
+    // A fixed array is a bounded retention policy, not a limit on concurrency.
+    // No queue nodes, thread-static caches, or lock-held pool callbacks.
+    internal sealed class RetainedPool(TimeProvider timeProvider)
+    {
+        internal const int Capacity = 64;
+        private readonly UnaryInterceptorDeadlineRace?[] _items = new UnaryInterceptorDeadlineRace?[Capacity];
+
+        internal UnaryInterceptorDeadlineRace Rent(
+            ValueTask<SharpLinkClientInvocationResult> invocation, RpcDeadline deadline)
+        {
+            var home = Environment.CurrentManagedThreadId & (Capacity - 1);
+            for (var offset = 0; offset < Capacity; offset++)
+            {
+                ref var slot = ref _items[(home + offset) & (Capacity - 1)];
+                if (Volatile.Read(ref slot) is null)
+                    continue;
+                var race = Interlocked.Exchange(ref slot, null);
+                if (race is not null)
+                {
+                    race.Initialize(invocation, deadline);
+                    return race;
+                }
+            }
+
+            var created = new UnaryInterceptorDeadlineRace(timeProvider, this);
+            created.Initialize(invocation, deadline);
+            return created;
+        }
+
+        internal void Return(UnaryInterceptorDeadlineRace race)
+        {
+            var home = Environment.CurrentManagedThreadId & (Capacity - 1);
+            for (var offset = 0; offset < Capacity; offset++)
+            {
+                ref var slot = ref _items[(home + offset) & (Capacity - 1)];
+                if (Volatile.Read(ref slot) is null &&
+                    Interlocked.CompareExchange(ref slot, race, null) is null)
+                    return;
+            }
+            // Full: allow the extra owner to be collected.
+        }
     }
 
     ValueTaskSourceStatus IValueTaskSource.GetStatus(short token)
