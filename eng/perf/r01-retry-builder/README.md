@@ -257,3 +257,20 @@ establish tail/retention acceptance. Diagnostic-only changes trigger
 separate smoke, not repeated hosted qualification; workflow-only edits
 to original experiment require explicit dispatch. Keep draft; no change
 to product code or numerical gates.
+
+### Diagnostic smoke correction (e634e28 historical failure)
+
+[Run 47286027486](https://github.com/SunSi12138/SharpLink/actions/runs/47286027486)
+failed in all four smoke cells before compilation or RPC execution:
+the diagnostic overlay expected a single-line allocation-gate condition
+but both frozen Program.cs files use a multiline condition.
+No latency, heap or JIT result was produced. Keep the failed run and
+artifacts. Anchor the new diagnostic dispatch to the unique Main
+declaration instead; retain strict edit_once checking. Add an executable
+preflight that reads the exact frozen Git blobs, applies the real
+diagnostic overlay in retry, idempotent-off and plain modes, checks the
+expected file set, command insertion, contract/policy selection and
+identical A/B hashes, plus a quantile self-test. The preflight is not a
+build or measurement; independent smoke must still compile and run.
+No product or M01 qualification change. Do not rerun the original hosted
+qualification just to replace its failed receipt.

@@ -42,11 +42,12 @@ def save(path, value):
 def overlay(root):
     paired.overlay(root, review_warmup=True)
     p = root / PROGRAM
-    p.write_text(paired.edit_once(p.read_text(),
-        '        if (args.Length > 0 && string.Equals(args[0], "--allocation-gate", StringComparison.Ordinal))',
-        '        if (args.Length > 0 && args[0] == "--r01-diagnostics")\n'
-        '        {\n            await R01DiagnosticsRunner.RunAsync(args[1..]);\n            return;\n        }\n'
-        '        if (args.Length > 0 && string.Equals(args[0], "--allocation-gate", StringComparison.Ordinal))'))
+    # Anchor to the unique Main declaration, not the formatting of an
+    # unrelated command's multiline string.Equals condition.
+    main = "    public static async Task Main(string[] args)\n    {"
+    p.write_text(paired.edit_once(p.read_text(), main,
+        main + '\n        if (args.Length > 0 && args[0] == "--r01-diagnostics")\n'
+        '        {\n            await R01DiagnosticsRunner.RunAsync(args[1..]);\n            return;\n        }'))
     p = root / WORKERS
     c = p.read_text()
     for old, new in (

@@ -34,8 +34,10 @@ jobs:
         with:
           fetch-depth: 0
       - uses: ./.github/actions/setup-dotnet
-      - name: Validate diagnostic driver
-        run: python3 -c "import ast,pathlib; ast.parse(pathlib.Path('eng/perf/r01-retry-builder/diagnostics/run_diagnostics.py').read_text())"
+      - name: Validate diagnostic driver syntax
+        run: python3 -c "import ast,pathlib; [ast.parse(p.read_text()) for p in pathlib.Path('eng/perf/r01-retry-builder/diagnostics').glob('*.py')]"
+      - name: Preflight actual frozen A/B overlays in every mode
+        run: python3 -B eng/perf/r01-retry-builder/diagnostics/test_overlay.py
       - name: Independent A/B diagnostic smoke only
         run: |
           python3 eng/perf/r01-retry-builder/diagnostics/run_diagnostics.py --smoke --kind "${{ matrix.kind }}" --mode "${{ matrix.mode }}" --meter "${{ matrix.meter }}" --profile pending-timed --concurrency 8 --output "$RUNNER_TEMP/r01-diagnostics"
