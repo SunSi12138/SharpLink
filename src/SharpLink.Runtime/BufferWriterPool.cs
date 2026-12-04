@@ -38,13 +38,40 @@ public sealed class SharpLinkBufferWriterPool : IRpcBufferWriterPool, IDisposabl
     {
         var pool = Volatile.Read(ref _pool);
         ObjectDisposedException.ThrowIf(pool is null, this);
-        if (!pool.TryDequeue(out var writer))
+        if (!pool.TryDequeue(out var writer) &&
+            (writer = TryDequeueAfterCountedReturn(pool, ref _pooledCount)) is null)
             writer = PooledByteBufferWriter.CreateInactive();
         else
             Interlocked.Decrement(ref _pooledCount);
 
         writer.Activate(Math.Min(_initialCapacity, maxWrittenBytes), maxWrittenBytes);
         return writer;
+    }
+
+    // A returning owner reserves its count before publishing to the queue.
+    // An empty dequeue with a positive count can therefore be transient (or a
+    // different renter may already own the counted writer). Retry only this
+    // ambiguous case; genuine empty pools and successful rents stay unchanged.
+    internal static PooledByteBufferWriter? TryDequeueAfterCountedReturn(
+        ConcurrentQueue<PooledByteBufferWriter> pool, ref int pooledCount,
+        Action? beforeRetry = null)
+    {
+        if (Volatile.Read(ref pooledCount) <= 0)
+            return null;
+
+        // Optional test seam runs only on this miss path. No new lock or wait
+        // for another owner's progress; bound the additional spin/dequeue work.
+        beforeRetry?.Invoke();
+        for (var spins = 16; spins <= 128; spins <<= 1)
+        {
+            Thread.SpinWait(spins);
+            if (pool.TryDequeue(out var writer))
+                return writer;
+            if (Volatile.Read(ref pooledCount) <= 0)
+                break;
+        }
+
+        return null;
     }
 
     /// <inheritdoc />
