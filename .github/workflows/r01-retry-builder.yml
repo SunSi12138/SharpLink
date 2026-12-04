@@ -1,0 +1,81 @@
+name: R01 Retry Builder Experiment
+on:
+  push:
+    branches:
+      - 'experiment/r01-retry-builder-reuse'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  correctness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '8'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Full unit suite including retry and collectible builder selection
+        run: dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release
+      - name: Full integration suite
+        run: dotnet run --project test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj -c Release
+  paired:
+    needs: correctness
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: retry
+            meter: 'off'
+          - mode: retry
+            meter: 'on'
+          - mode: idempotent-off
+            meter: 'off'
+          - mode: idempotent-off
+            meter: 'on'
+          - mode: plain
+            meter: 'off'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Validate experiment scripts
+        run: python3 -c "import ast,pathlib; [ast.parse(p.read_text()) for p in pathlib.Path('eng/perf/r01-retry-builder').glob('*.py')]"
+      - name: Same-host paired M01
+        run: |
+          python3 eng/perf/r01-retry-builder/run_paired.py --baseline 06c83d9e34a377cb9bf6572cdf484b1c036fba44 --review-host hosted --mode "${{ matrix.mode }}" --meter "${{ matrix.meter }}" --output "$RUNNER_TEMP/r01-paired"
+      - name: Upload all raw receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: r01-paired-${{ matrix.mode }}-${{ matrix.meter }}-${{ github.sha }}
+          path: ${{ runner.temp }}/r01-paired/
+          if-no-files-found: warn
+          retention-days: 14
+  allocation-trace:
+    needs: correctness
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        meter: ['off', 'on']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Separate marked allocation diagnostics
+        run: python3 eng/perf/r01-retry-builder/run_trace.py --meter "${{ matrix.meter }}" --output "$RUNNER_TEMP/r01-trace"
+      - name: Upload raw trace evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: r01-trace-${{ matrix.meter }}-${{ github.sha }}
+          path: ${{ runner.temp }}/r01-trace/
+          if-no-files-found: warn
+          retention-days: 14

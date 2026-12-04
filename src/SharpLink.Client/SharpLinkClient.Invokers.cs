@@ -17,9 +17,12 @@ internal sealed partial class SharpLinkClient
         { PreparedSite = prepared };
         var telemetryEnabled = SharpLinkTelemetry.ClientCallsEnabled;
         Interlocked.Increment(ref _activeLogicalInvocations);
-        // A bare one-attempt Unary has no logical work after its pending result. Keep that
-        // result's asynchronous scheduling and release its logical count at completion.
-        if (!telemetryEnabled && interceptors.Count == 0 && _endpointAdmissionPolicy is null && !method.IsIdempotent)
+        // A bare one-attempt Unary releases its logical count with the pending result.
+        // A prepared idempotent call can use that path with its captured disabled generation.
+        if (!telemetryEnabled && interceptors.Count == 0 && _endpointAdmissionPolicy is null &&
+            (!method.IsIdempotent ||
+             (control.RetryGeneration is { Enabled: false } &&
+              !ReferenceEquals(control.SiteForDispatch, NStudyPreparedSite.Unprepared))))
             return InvokeUnaryCoreAsync(method, request, requestCodec, responseCodec, control, cancellationToken,
                 completeLogicalWithResult: true);
         try
@@ -30,8 +33,11 @@ internal sealed partial class SharpLinkClient
                     .GetAwaiter().GetResult();
             else if (interceptors.Count != 0)
                 invocation = InvokeUnaryInterceptedAsync(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken);
+            else if (GetEnabledUnaryRetryGeneration(in method, in control) is { } generation)
+                return InvokeDirectUnaryRetryAndCompleteAsync(
+                    in method, in request, requestCodec, responseCodec, in control, generation, cancellationToken);
             else
-                invocation = InvokeUnaryWithOptionalRetryAsync(method, request, requestCodec, responseCodec, control, cancellationToken);
+                invocation = InvokeUnaryCoreAsync(method, request, requestCodec, responseCodec, control, cancellationToken);
             return CompleteLogicalInvocation(invocation);
         }
         catch

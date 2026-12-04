@@ -38,6 +38,69 @@ public sealed class SharpLinkClientRuntimeRetryPolicyTests
             ProtocolV2FrameType.Request,
             TimeSpan.FromMilliseconds(100)),
             "later logical call must not retry under the new generation");
+
+        // Exercise direct disabled -> enabled -> disabled publication without
+        // changing discovery census. The already-started disabled call must
+        // not pick up the newly enabled generation or enter the pooled loop.
+        client.DisableRetry();
+        var disabled = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared).AsTask();
+        var disabledFirst = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
+        client.UpdateRetryPolicy(RetryOptions(2, TimeSpan.Zero));
+        await InjectErrorAsync(transport, disabledFirst, SharpLinkErrorCode.Unavailable);
+        var disabledError = await EnsureThrows<SharpLinkException>(disabled);
+        Ensure(disabledError.Code == SharpLinkErrorCode.Unavailable, "captured disabled call fails once");
+        Ensure(!await transport.Connection.TryWaitForSentPacket(
+            ProtocolV2FrameType.Request, TimeSpan.FromMilliseconds(100)), "captured disabled call does not retry");
+        Ensure(((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0 &&
+               client.ActiveClientCallCount == 0, "disabled call releases logical and physical ownership");
+
+        var enabled = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared).AsTask();
+        var enabledFirst = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
+        client.DisableRetry();
+        await InjectErrorAsync(transport, enabledFirst, SharpLinkErrorCode.Unavailable);
+        var enabledSecond = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
+        await transport.Connection.InjectInt32ResponseAsync(unchecked((long)enabledSecond.RequestId));
+        Ensure(await enabled == 0, "captured enabled call retries after disable");
+        Ensure(((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0 &&
+               client.ActiveClientCallCount == 0, "enabled call releases both owners");
+
+        var finalDisabled = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared).AsTask();
+        var finalRequest = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
+        await transport.Connection.InjectInt32ResponseAsync(unchecked((long)finalRequest.RequestId));
+        Ensure(await finalDisabled == 0, "future disabled call succeeds directly");
+        Ensure(((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0 &&
+               client.ActiveClientCallCount == 0, "final disabled call releases both owners");
+
+        // Do not consume a completed public disabled result until another
+        // enabled invocation has completed. Switching generations must not
+        // release that public value back into a pool prematurely.
+        var lateDisabled = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared);
+        var lateRequest = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
+        Ensure(!lateDisabled.IsCompleted, "disabled call is genuinely pending");
+        await transport.Connection.InjectInt32ResponseAsync(unchecked((long)lateRequest.RequestId), 17);
+        Ensure(System.Threading.SpinWait.SpinUntil(
+            () => lateDisabled.IsCompleted && ((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0 &&
+                  client.ActiveClientCallCount == 0, TimeSpan.FromSeconds(5)),
+            "disabled completion releases both owners before public consumption");
+
+        client.UpdateRetryPolicy(RetryOptions(2, TimeSpan.Zero));
+        var following = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared).AsTask();
+        var followingRequest = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
+        await transport.Connection.InjectInt32ResponseAsync(unchecked((long)followingRequest.RequestId), 23);
+        Ensure(await following == 23, "following enabled call returns its own result");
+        Ensure(await lateDisabled == 17, "deferred disabled public result remains valid");
+        Ensure(((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0 &&
+               client.ActiveClientCallCount == 0, "both generations release ownership");
+
+        client.DisableRetry();
+        using var cancellation = new CancellationTokenSource();
+        var canceledDisabled = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(
+            client, prepared, cancellationToken: cancellation.Token).AsTask();
+        _ = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
+        cancellation.Cancel();
+        _ = await EnsureThrows<OperationCanceledException>(canceledDisabled);
+        Ensure(((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0 &&
+               client.ActiveClientCallCount == 0, "canceling a pending disabled call releases both owners");
     }
 
     [Test]
