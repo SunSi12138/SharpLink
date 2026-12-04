@@ -32,6 +32,7 @@ internal sealed partial class SharpLinkClient
             method, request, requestCodec, responseCodec, control, generation, cancellationToken);
     }
 
+    [AsyncMethodBuilder(typeof(RetryValueTaskMethodBuilder<>))]
     private async ValueTask<TResponse> InvokeUnaryWithRetryAsync<TRequest, TResponse>(
         RpcMethodDescriptor method,
         TRequest request,
