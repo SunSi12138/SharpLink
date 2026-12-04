@@ -1,0 +1,76 @@
+name: C03 Packet Writer Publication Retry Experiment
+on:
+  push:
+    branches:
+      - experiment/c03-packet-writer-publication-retry
+    paths:
+      - 'src/**'
+      - 'test/SharpLink.UnitTests/Runtime/BufferWriterPoolTests.cs'
+      - 'eng/perf/c03-packet-writer-publication-retry/**'
+      - 'eng/tests/test_regression_full_suite_counts.py'
+      - '.github/workflows/c03-packet-writer-publication-retry.yml'
+  workflow_dispatch:
+    inputs:
+      dedicated:
+        description: 'Use pre-provisioned quiet sharplink-perf runner only when available'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  semantics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '8'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Verify exact regression suite census
+        run: python3 eng/tests/test_regression_full_suite_counts.py
+      - name: Validate frozen measurement driver
+        run: |
+          python3 -B eng/perf/c03-callstate-pool-contended-retry/test_stability.py
+          python3 -B eng/perf/c03-packet-writer-publication-retry/test_driver.py
+      - name: Full unit suite including writer publication races
+        run: dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '8'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Full integration suite
+        run: dotnet run --project test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj -c Release
+  compare:
+    needs: [semantics, integration]
+    runs-on: ${{ fromJSON(inputs.dedicated && '["self-hosted","linux","x64","sharplink-perf"]' || '["ubuntu-latest"]') }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [pending-timed, sync-timed]
+        mode: [paired, census]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Frozen writer publication experiment
+        env:
+          PROFILE: ${{ matrix.profile }}
+          MODE: ${{ matrix.mode }}
+          HOST_CLASS: ${{ inputs.dedicated && 'dedicated' || 'hosted' }}
+        run: python3 -B eng/perf/c03-packet-writer-publication-retry/run.py --mode "$MODE" --profile "$PROFILE" --host "$HOST_CLASS" --output "$RUNNER_TEMP/c03-writer-publication"
+      - name: Preserve all receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-writer-publication-${{ matrix.profile }}-${{ matrix.mode }}-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-writer-publication/
+          if-no-files-found: warn
+          retention-days: 14

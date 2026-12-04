@@ -1,0 +1,58 @@
+# C03 packet-writer counted publication retry
+
+Frozen base: merged #1073 dev bd38fe250ac9d94fdf5bbf0ed81f0d2b81877077.
+Previous exact census [47263597468](https://github.com/SunSi12138/SharpLink/actions/runs/47263597468)
+observed actual 40 B packet-writer shell creation and 1,048 B activation
+scopes during RPCs. #1073 removed most call-state misses; [47284997471](https://github.com/SunSi12138/SharpLink/actions/runs/47284997471)
+still has occasional allocations, including a 32,024 B unassigned window.
+The latter is not attributed to the writer pool. The cause of writer shell
+creation is not yet proven: it may be genuine concurrent demand, not a race.
+
+Candidate: only after a failed first dequeue, inspect the existing retained
+count. A positive count can represent a return reservation before queue
+publication, or a previously dequeued writer before the count decrement.
+Bound added work to four nonblocking dequeue attempts separated by 16/32/64/128
+spin iterations; stop when count becomes nonpositive. No new lock, prewarming,
+capacity, buffer retention, disposal semantics or ownership change. The count
+remains consumed once by RentCore on successful borrowing. A real empty pool
+or still-unavailable writer falls back to original allocation. Bounded added
+iterations do not prove a wall-clock latency bound (the existing queue
+implementation can itself wait for an in-flight slot publisher). Test seam
+is optional on the slow path only.
+
+## Qualification
+
+Both pending and sync c8 use the already validated #1073 deferred-injection
+overlay and exact raw-zero predicate: 32768 RPC warmup per worker, four
+repetitions of 65536 and 262144 calls per worker, 10,485,760 measured RPCs
+per arm, all raw windows and controls retained. No production benchmark
+changes, subtraction, preallocation or modified prior gates.
+
+Two independent modes:
+- Raw A/A, AB, BA: unchanged A/A spread limits .040 pending / .004 sync and
+  3% QPS/CPU limits. Because the target is a rare ~1KB site, require raw
+  non-regression in both long and all-window B/RPC: increase <= max(.001,
+  absolute corresponding A/A mean difference). Require actual targeted
+  site savings separately, not a whole-process saving smaller than noise.
+  A raw pass alone never demonstrates allocation improvement.
+- Site census: AB/BA with the same window schedule. Identical rare-event
+  instrumentation records positive/empty count at initial miss, actual new
+  shell and activation extents, and candidate recovery counts. No added
+  counter or GC query on successful first dequeue. These observations are
+  not an atomic inventory and scopes perturb timing; recovered events prove
+  the retry returned an object after an initial miss but not that all earlier
+  observed misses were avoidable. Record controls and warmup separately,
+  compare measured RPC windows only, and preserve raw strict-zero decisions.
+  For a site pass in both orders require a reproduced baseline positive-count
+  miss, actual candidate recovery after positive observation, fewer positive
+  misses, fewer total newly constructed writers and fewer total new-writer
+  bytes. No target reproduction or net saving means inconclusive, not pass.
+  Existing-writer activation/growth and other allocation sites are not
+  claimed eliminated.
+
+Hosted performance is directional, no dedicated-host or latency-tail
+qualification. Three deterministic isolated queue tests cover publication
+after initial miss, true empty and stale positive count. All historical
+exact census counts are updated. No auto-merge. If the targeted causal
+hypothesis is not supported, retain evidence and do not keep the production
+change solely because another site reduced raw bytes.
