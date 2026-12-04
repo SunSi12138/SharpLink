@@ -20,8 +20,12 @@ from run_paired import git, run, digest, edit_once, aa, aa_ok, ab, TIMING_BAND
 
 BASE = "bd38fe250ac9d94fdf5bbf0ed81f0d2b81877077"
 PRODUCT = Path("src/SharpLink.Runtime/BufferWriterPool.cs")
+WRITER = Path("src/SharpLink.Runtime/PooledByteBufferWriter.cs")
 COUNTERS = ("newPositive", "newEmpty", "recoveredPositive", "recoveredEmpty",
-            "newShellBytes", "newActivationBytes")
+            "newShellBytes", "newActivationBytes",
+            "newShellAllocatingScopes", "newActivationAllocatingScopes",
+            "activationRentCalls", "activationRentAllocatingScopes", "activationRentBytes", "activationRent1048Scopes",
+            "growthRentCalls", "growthRentAllocatingScopes", "growthRentBytes", "growthRent1048Scopes")
 TOTAL_INCREASE = 0.001
 ORDERS = (("AB-A", "A"), ("AB-B", "B"), ("BA-B", "B"), ("BA-A", "A"))
 
@@ -31,13 +35,24 @@ def instrument(root, candidate):
     c = p.read_text()
     c = edit_once(c, "    private int _pooledCount;",
                   """    private int _pooledCount;
-    private static long s_newPositive, s_newEmpty, s_recoveredPositive, s_recoveredEmpty;
+    private static long s_newPositive, s_newEmpty;
+    // The baseline has no retry branch. Explicit initialization avoids CS0649
+    // without suppressing diagnostics or introducing artificial recoveries.
+    private static long s_recoveredPositive = 0, s_recoveredEmpty = 0;
     private static long s_newShellBytes, s_newActivationBytes;
+    private static long s_newShellAllocatingScopes, s_newActivationAllocatingScopes;
 
-    internal static long[] CaptureWriterCensus() => [
-        Volatile.Read(ref s_newPositive), Volatile.Read(ref s_newEmpty),
-        Volatile.Read(ref s_recoveredPositive), Volatile.Read(ref s_recoveredEmpty),
-        Volatile.Read(ref s_newShellBytes), Volatile.Read(ref s_newActivationBytes)];""")
+    internal static long[] CaptureWriterCensus()
+    {
+        long[] values = [
+            Volatile.Read(ref s_newPositive), Volatile.Read(ref s_newEmpty),
+            Volatile.Read(ref s_recoveredPositive), Volatile.Read(ref s_recoveredEmpty),
+            Volatile.Read(ref s_newShellBytes), Volatile.Read(ref s_newActivationBytes),
+            Volatile.Read(ref s_newShellAllocatingScopes), Volatile.Read(ref s_newActivationAllocatingScopes),
+            0, 0, 0, 0, 0, 0, 0, 0];
+        PooledByteBufferWriter.CaptureBufferCensus(values);
+        return values;
+    }""")
     old = ("""        if (!pool.TryDequeue(out var writer) &&
             (writer = TryDequeueAfterCountedReturn(pool, ref _pooledCount)) is null)
             writer = PooledByteBufferWriter.CreateInactive();""" if candidate else
@@ -85,8 +100,59 @@ def instrument(root, candidate):
             Interlocked.Increment(ref s_newEmpty);
         Interlocked.Add(ref s_newShellBytes, shell);
         Interlocked.Add(ref s_newActivationBytes, activation);
+        if (shell > 0)
+            Interlocked.Increment(ref s_newShellAllocatingScopes);
+        if (activation > 0)
+            Interlocked.Increment(ref s_newActivationAllocatingScopes);
         return writer;"""
     p.write_text(edit_once(c, old, replacement))
+    # Count actual ArrayPool.Rent extents only when a backing array is needed.
+    # New-writer Activate extents above include these nested extents; never sum
+    # the two as disjoint byte totals. No counter is added to retained-buffer hits.
+    p = root / WRITER
+    c = p.read_text()
+    c = edit_once(c, "    private byte[]? _buffer;", """    private byte[]? _buffer;
+    private static long s_activationRentCalls, s_activationRentAllocatingScopes;
+    private static long s_activationRentBytes, s_activationRent1048Scopes;
+    private static long s_growthRentCalls, s_growthRentAllocatingScopes;
+    private static long s_growthRentBytes, s_growthRent1048Scopes;
+
+    internal static void CaptureBufferCensus(long[] values)
+    {
+        values[8] = Volatile.Read(ref s_activationRentCalls);
+        values[9] = Volatile.Read(ref s_activationRentAllocatingScopes);
+        values[10] = Volatile.Read(ref s_activationRentBytes);
+        values[11] = Volatile.Read(ref s_activationRent1048Scopes);
+        values[12] = Volatile.Read(ref s_growthRentCalls);
+        values[13] = Volatile.Read(ref s_growthRentAllocatingScopes);
+        values[14] = Volatile.Read(ref s_growthRentBytes);
+        values[15] = Volatile.Read(ref s_growthRent1048Scopes);
+    }""")
+    c = edit_once(c, "                _buffer = ArrayPool<byte>.Shared.Rent(initialCapacity);",
+                  """                var beforeRent = GC.GetAllocatedBytesForCurrentThread();
+                _buffer = ArrayPool<byte>.Shared.Rent(initialCapacity);
+                var rentBytes = GC.GetAllocatedBytesForCurrentThread() - beforeRent;
+                Interlocked.Increment(ref s_activationRentCalls);
+                if (rentBytes > 0)
+                {
+                    Interlocked.Increment(ref s_activationRentAllocatingScopes);
+                    Interlocked.Add(ref s_activationRentBytes, rentBytes);
+                    if (rentBytes == 1048)
+                        Interlocked.Increment(ref s_activationRent1048Scopes);
+                }""")
+    c = edit_once(c, "        var replacement = ArrayPool<byte>.Shared.Rent(newCapacity);",
+                  """        var beforeRent = GC.GetAllocatedBytesForCurrentThread();
+        var replacement = ArrayPool<byte>.Shared.Rent(newCapacity);
+        var rentBytes = GC.GetAllocatedBytesForCurrentThread() - beforeRent;
+        Interlocked.Increment(ref s_growthRentCalls);
+        if (rentBytes > 0)
+        {
+            Interlocked.Increment(ref s_growthRentAllocatingScopes);
+            Interlocked.Add(ref s_growthRentBytes, rentBytes);
+            if (rentBytes == 1048)
+                Interlocked.Increment(ref s_growthRent1048Scopes);
+        }""")
+    p.write_text(c)
     runner = root / stable.RUNNER
     c = runner.read_text()
     for old, new in (
@@ -135,8 +201,13 @@ def census_summary(raw, pending):
             for s in raw["warmupSamples"]]
     rpc = [r for r in rows if r["kind"] == "rpc"]
     totals = {k: sum(r["delta"][k] for r in rpc) for k in rpc[0]["delta"]}
+    count_keys = [k for k in totals if not k.endswith("Bytes")]
     return {"rpcOperations": common["allRpcOperations"], "rawBytes": common["allRpcBytes"],
-            "counts": totals, "rawStrictZero": common["strictZero"],
+            "counts": totals,
+            "eventsPerMillionRpc": {k: totals[k] * 1_000_000 / common["allRpcOperations"] for k in count_keys},
+            "rpcWindowsWithRawAllocation": sum(r["rawBytes"] > 0 for r in rpc),
+            "rpcWindowCount": len(rpc),
+            "rawStrictZero": common["strictZero"],
             "warmup": warm, "windows": rows,
             "outsideRpcCounts": {k: sum(r["delta"][k] for r in rows if r["kind"] != "rpc")
                                  for k in totals}}
@@ -240,13 +311,18 @@ def main():
                 expected = {str(f) for f in stable.HARNESS_FILES}
                 if args.mode == "census":
                     instrument(d, arm == "B")
-                    expected.add(str(PRODUCT))
+                    expected.update((str(PRODUCT), str(WRITER)))
                 if set(git(d, "diff", "--name-only").splitlines()) != expected:
                     raise RuntimeError("unexpected temporary overlay")
                 patch = out / f"{arm}.diff"
                 patch.write_text(git(d, "diff") + "\n")
-                run(["dotnet", "build", str(stable.PROJECT), "-c", "Release", "-m:1", "/nodeReuse:false"],
-                    d, out / f"{arm}-build.log", env)
+                build_log = out / f"{arm}-build.log"
+                try:
+                    run(["dotnet", "build", str(stable.PROJECT), "-c", "Release", "-m:1", "/nodeReuse:false"],
+                        d, build_log, env)
+                except subprocess.CalledProcessError:
+                    print(build_log.read_text()[-20000:], flush=True)
+                    raise
                 report["builds"][arm] = {"patchSha256": digest(patch),
                     "harness": {str(f): digest(d / f) for f in stable.HARNESS_FILES},
                     "binaries": {f.name: digest(f) for f in (d / stable.BIN).glob("SharpLink*.dll")}}

@@ -56,3 +56,25 @@ after initial miss, true empty and stale positive count. All historical
 exact census counts are updated. No auto-merge. If the targeted causal
 hypothesis is not supported, retain evidence and do not keep the production
 change solely because another site reduced raw bytes.
+
+## Census repair and event-first reporting
+
+The initial census jobs in run 47291712645 failed compiling the baseline
+overlay (CS0649: both recovery counters are never assigned in A). Explicitly
+initialize them to zero; do not disable warnings. Print build errors in CI
+and preserve the full original build log. No change to shipping source,
+tests, workload, thresholds, comparison orders or target pass rule.
+
+In addition to exact writer construction and recovery counts, report
+new-shell/activation allocating-scope counts, all actual backing-array rent
+calls at activation and growth, positive-allocation rent scopes, their
+bytes and the exactly-1048-byte subset. Count only on rare actual rent
+branches, not on every reused writer. Record absolute counts and event
+rates per million measured RPCs, each window and warmup/control counts
+separately. A positive current-thread allocation scope is an occurrence,
+not an exact count of every managed object inside ArrayPool. New-writer
+activation includes its nested buffer-rent extent, so these byte totals
+must not be added together. Mean B/RPC remains a raw non-regression and
+strict-zero witness, not the main evidence of a rare-site optimization.
+The original exact site gate is unchanged: no reproduced positive misses
+or no net construction/byte saving means inconclusive.
