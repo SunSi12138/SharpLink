@@ -41,7 +41,7 @@ public partial class RpcGenerator
                         codec.Serialize(result!, output);
                     }
 
-                    private sealed class Owner : global::System.Threading.Tasks.Sources.IValueTaskSource, IAsyncStateMachine
+                    private sealed class Owner : global::System.Threading.Tasks.Sources.IValueTaskSource, IAsyncStateMachine, IThreadPoolWorkItem
                     {
                         private const int Shards = 8;
                         private const int SlotsPerShard = 8;
@@ -49,6 +49,8 @@ public partial class RpcGenerator
                         private const int ConsumerExited = 2;
                         private static readonly Owner?[] Slots = new Owner?[Shards * SlotsPerShard];
                         private static readonly ContextCallback CompleteContext = static state => ((Owner)state!).Complete();
+                        private static readonly Action<object?> OutputCompleted = static _ =>
+                            throw new InvalidOperationException("Completion sentinel cannot be invoked.");
                         // Obtain a genuinely unflowed context using a public API. Reference
                         // identity is an optimization hint, not a correctness requirement.
                         private static ExecutionContext? s_neutralContext;
@@ -57,6 +59,8 @@ public partial class RpcGenerator
                         private bool _registering;
                         private bool _builderArmed;
                         private global::System.Threading.Tasks.Sources.ManualResetValueTaskSourceCore<bool> _completion;
+                        private Action<object?>? _outputContinuation;
+                        private object? _outputContinuationState;
                         private ValueTask<TResult> _task;
                         private IRpcCodec<TResult>? _codec;
                         private IBufferWriter<byte>? _output;
@@ -184,6 +188,17 @@ public partial class RpcGenerator
                                     _completion.SetResult(true);
                                 else
                                     _completion.SetException(failure);
+
+                                // Core still owns token validation, status and failure,
+                                // and all context/scheduler-aware continuations. Publish
+                                // the context-free continuation through our own rendezvous.
+                                var continuation = Interlocked.Exchange(ref _outputContinuation, OutputCompleted);
+                                if (continuation is not null)
+                                {
+                                    var state = _outputContinuationState;
+                                    _outputContinuationState = null;
+                                    continuation(state);
+                                }
                             }
                             finally
                             {
@@ -214,7 +229,55 @@ public partial class RpcGenerator
                         void global::System.Threading.Tasks.Sources.IValueTaskSource.OnCompleted(
                             Action<object?> continuation, object? state, short token,
                             global::System.Threading.Tasks.Sources.ValueTaskSourceOnCompletedFlags flags)
-                            => _completion.OnCompleted(continuation, state, token, flags);
+                        {
+                            // Preserve the CLR contract for requested scheduling or
+                            // ExecutionContext flow. The generated server's configured
+                            // unsafe awaits use None and need neither.
+                            if (flags != global::System.Threading.Tasks.Sources.ValueTaskSourceOnCompletedFlags.None)
+                            {
+                                _completion.OnCompleted(continuation, state, token, flags);
+                                return;
+                            }
+
+                            ArgumentNullException.ThrowIfNull(continuation);
+                            _ = _completion.GetStatus(token); // validate the original version
+                            var previous = Volatile.Read(ref _outputContinuation);
+                            if (previous is not null && !ReferenceEquals(previous, OutputCompleted))
+                                throw new InvalidOperationException("Unary result already has a continuation.");
+
+                            // Publish state before the delegate. Exchange on completion
+                            // either claims this registered continuation or publishes the
+                            // completed sentinel. Only one side can dispatch it.
+                            _outputContinuationState = state;
+                            if (previous is null)
+                            {
+                                previous = Interlocked.CompareExchange(ref _outputContinuation, continuation, null);
+                                if (previous is null)
+                                    return;
+                            }
+                            if (!ReferenceEquals(previous, OutputCompleted))
+                                throw new InvalidOperationException("Unary result already has a continuation.");
+
+                            // Late registrations must remain asynchronous even if the
+                            // result is ready. Use the owner as the actual work item,
+                            // matching the core's local-queue preference, without a
+                            // fresh delegate wrapper or a new per-rental object.
+                            _outputContinuation = continuation;
+                            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: true);
+                            // The queued consumer may return and re-rent this owner.
+                            // No access after queue publication.
+                        }
+
+                        void IThreadPoolWorkItem.Execute()
+                        {
+                            var continuation = _outputContinuation!;
+                            var state = _outputContinuationState;
+                            _outputContinuation = OutputCompleted;
+                            _outputContinuationState = null;
+                            continuation(state);
+                            // GetResult may already have returned/re-rented the owner.
+                            // Never touch fields after invoking the late continuation.
+                        }
 
                         private void Return()
                         {
@@ -222,6 +285,8 @@ public partial class RpcGenerator
                             // both publication and consumption exit. The neutral box
                             // never stores a per-request context.
                             _completion.Reset();
+                            _outputContinuation = null;
+                            _outputContinuationState = null;
                             var home = _home;
                             for (var i = 0; i < Slots.Length; i++)
                             {
