@@ -57,6 +57,13 @@ public interface IDynamicPluginService : IService
     ValueTask<int> BlockSynchronously();
 
     ValueTask<int> UsePayloadAsync(DynamicPayload payload, CancellationToken cancellationToken);
+
+    // R01: exercise both collectible-request/ordinary-result and collectible-result closures.
+    [Idempotent]
+    ValueTask<int> RetryPayloadValueAsync(DynamicPayload payload, CancellationToken cancellationToken);
+
+    [Idempotent]
+    ValueTask<DynamicPayload> RetryPayloadEchoAsync(DynamicPayload payload, CancellationToken cancellationToken);
 }
 
 [RpcContract]

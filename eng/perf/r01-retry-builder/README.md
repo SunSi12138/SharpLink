@@ -70,3 +70,108 @@ Private experiment trace reader now distinguishes zero sampled RPC events from m
 Fresh current-dev R2 A/A, AB, BA use original thresholds, windows and warmup. Add retry-disabled Meter-on guard, retain original guard profiles. R1 failures remain immutable, no repeat to erase failure. Old command/base above refers to R1; R2 command:
 `python3 eng/perf/r01-retry-builder/run_paired.py --baseline 06c83d9e34a377cb9bf6572cdf484b1c036fba44 --mode retry --meter on --review-host hosted --output /tmp/r02-paired`
 All R2 results pending; no performance/strict-zero claim. Actual ALC unload, retention, tail latency and independent review remain open. Do not merge.
+
+## R2 immutable review results (1e845e3e, dev 06c83d9e)
+
+[Review 6184451596](https://github.com/SunSi12138/SharpLink/pull/1072#pullrequestreview-6184451596) and
+[run 47277578763](https://github.com/SunSi12138/SharpLink/actions/runs/47277578763):
+2405 unit + 773 integration passed; nine ordinary workflows passed. No confirmed
+P0/P1 code defect. Meter Off pending A/A QPS 52307.60 -> 50064.48 (-4.288%),
+CPU/RPC -2.685%, allocation 344.030117 / 344.030949 B/RPC: INCONCLUSIVE_AA.
+No candidate AB/BA or sync windows; this is baseline repeatability failure, not
+a candidate regression. Meter On pending AB 536.023281 -> 0.028885 B/RPC,
+QPS +3.15%, CPU -4.69%; BA 536.017906 -> 0.024967, QPS +1.31%, CPU -2.34%.
+Sync AB 536.015217 -> 0.006950, QPS +4.34%, CPU -1.32%; BA
+536.004192 -> 0.018505, QPS +2.34%, CPU -3.48%. Guards passed.
+All strict-zero receipts FAIL. Off trace 2189 baseline retry-box ticks -> zero
+candidate retry-box ticks (one cancellation-state tick); On trace 3221 retry-box
++ 145 observer ticks -> zero candidate RPC ticks, with stackful warmup.
+655360 RPC/arm, 30 markers, zero loss/missing measured stacks. Diagnostic only.
+These are review-reported results, not a new independent raw artifact inspection.
+R1 and R2 failures remain immutable.
+
+## R2 follow-up: qualification-only changes
+
+No change to the four product files, retry generation, builder, observer, M01
+overlays, test discovery census, or numerical gates. Extend the existing
+collectible TCP regression with test-only idempotent generated methods for a
+collectible request / ordinary int result and a collectible request / collectible
+response. Each uses prepared generated proxies, forced pending responses, a
+first-attempt Unavailable followed by success, and a subsequent first-attempt
+success. Exercise direct, Meter-only, real Activity, client-intercepted, and
+Meter + interceptor paths in separate collectible contexts. Check physical
+attempts, terminal consumption, observer/interceptor witnesses, unregister/drain,
+and weak-reference collection while the client/server remain alive, without
+clearing pools. The new test is unqualified until the exact-head integration
+suite passes; no unload claim from source alone.
+
+### Independent dedicated-host preregistration (not executed)
+
+Before any measurements, record a new immutable run ID, exact candidate commit
+(parent R2 1e845e3ed2058865f17b90cf026584c66fb543d3 with identical product
+files), frozen baseline 06c83d9e34a377cb9bf6572cdf484b1c036fba44, runner
+identity, SDK/runtime, OS, physical cores and CPU quota, governor/power policy,
+exclusive reservation and background load. Commit or otherwise publish this
+registration before launching the first A/A; do not select the host based on
+benchmark results. Use an exclusive Linux host with at least four distinct
+physical cores, no other jobs/SMT sibling load, fixed power policy and no
+concurrent measurements. Keep a clean detached checkout. No automatic repeat
+after A/A failure, no changed thresholds or cross-job subtraction. A new
+run must be independently preregistered, retain all old receipts and explain
+what changed before data are collected.
+
+Use the existing driver with --review-host dedicated. Fixed order at c8:
+retry/off, retry/on, idempotent-off/off, idempotent-off/on, plain/off. Run each
+once, sequentially, in its own new directory, preserving all exit codes, raw
+receipts and logs, including failed or incomplete runs. Repeat the same fixed
+matrix at c1 as a separate predeclared guard; never replace c8 with c1.
+
+```bash
+# Set to the published registration's new empty artifact directory (outside git).
+: "${R01_RECEIPT_ROOT:?set to preregistered absolute output root}"
+: "${R01_CANDIDATE:?set to preregistered full candidate SHA}"
+test "$(git rev-parse HEAD)" = "$R01_CANDIDATE" || exit 2
+test -z "$(git status --porcelain)" || exit 2
+git diff --quiet 1e845e3ed2058865f17b90cf026584c66fb543d3 HEAD -- src || exit 2
+mkdir "$R01_RECEIPT_ROOT" || exit 2
+for concurrency in 8 1; do
+  for pair in retry:off retry:on idempotent-off:off idempotent-off:on plain:off; do
+    mode="${pair%:*}"; meter="${pair#*:}"
+    name="c${concurrency}-${mode}-${meter}"
+    rc=0
+    python3 eng/perf/r01-retry-builder/run_paired.py \
+      --baseline 06c83d9e34a377cb9bf6572cdf484b1c036fba44 \
+      --review-host dedicated --concurrency "$concurrency" \
+      --mode "$mode" --meter "$meter" --output "$R01_RECEIPT_ROOT/$name" \
+      >"$R01_RECEIPT_ROOT/$name.log" 2>&1 || rc=$?
+    printf '%s %s\n' "$name" "$rc" >>"$R01_RECEIPT_ROOT/exit-codes.txt"
+  done
+done
+```
+
+Original gates apply independently to every profile: A/A timing +/-3%,
+retry allocation spread <=8 B/RPC, >24 B/RPC saved in each AB/BA, guard spread
+<=0.25 B/RPC, increase <=0.05 B/RPC, candidate QPS >=97%, CPU <=103%.
+Driver stops the affected profile sequence on failure; continuation to a
+different preregistered matrix cell is not a retry or a waiver. Hosted push
+receipts remain directional and cannot substitute for this run.
+
+### Retained heap and tail diagnostics still required
+
+On the same preregistered host, use independent fresh processes and equal
+A/A, AB, BA workloads (never instrument the qualifying allocation windows).
+At c1/c8, both Meter modes and sync/pending, record bounded per-worker
+monotonic latency samples (count, p50/p95/p99/p99.9/max; identical sample
+schedule), exact completed/attempt counts, error/drain witnesses, and full
+GC/heap snapshots after startup, warmup, fixed sustained RPC volume, physical
+drain, and two full collections. Keep workers alive during post-drain snapshots
+so thread-static cache costs are visible. Compare retained retry state-machine
+box count/shallow size and dominators/roots (thread-local cache versus shared
+pool, collectible type roots), aggregate managed live bytes, committed GC heap,
+RSS and GC pauses; retain raw snapshots and quantify cache cost per active
+worker/type separately from transient allocations. Include a many-closed-type
+soak, repeatable idle observation, and real collectible generated RPC tests.
+Record the tail/retention acceptance criteria with the maintainer before
+collection, not after seeing data. Report inconclusive or regressed cells
+explicitly. No measurement, tail gate, SDK/AOT qualification or zero-byte claim
+is implied by the follow-up. Keep draft and do not merge.
