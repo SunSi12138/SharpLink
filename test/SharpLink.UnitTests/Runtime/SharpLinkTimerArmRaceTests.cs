@@ -19,6 +19,15 @@ public class SharpLinkTimerArmRaceTests
             "an absolute deadline that expires while its relative timeout is armed must win immediately");
         Ensure(provider.ActiveTimerCount == 0,
             "the stale relative timeout must be canceled after post-arm deadline arbitration");
+
+        var unaryProvider = new AdvancingOnFirstTimerTimeProvider(TimeSpan.FromSeconds(5));
+        var unarySource = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var unaryDeadline = RpcDeadline.Create(TimeSpan.FromSeconds(5), unaryProvider);
+        Ensure(!await SharpLinkTimer.WaitForUnaryInterceptorDeadlineAsync(
+                unarySource.Task, unaryDeadline, unaryProvider).AsTask().WaitAsync(TimeSpan.FromSeconds(2)),
+            "specialized Unary wait must recheck absolute deadline after timer creation");
+        Ensure(unaryProvider.ActiveTimerCount == 0 && !unarySource.Task.IsCompleted,
+            "specialized timer is disposed without completing the source");
     }
 
     [Test]
@@ -63,6 +72,16 @@ public class SharpLinkTimerArmRaceTests
             "the owned timeout must be rebased to the remaining absolute deadline after timer creation");
         Ensure(provider.ActiveTimerCount == 0,
             "the absolute-deadline timer must be disposed after the deadline wins");
+
+        var unaryProvider = new AdvancingOnFirstTimerTimeProvider(TimeSpan.FromSeconds(2));
+        var unarySource = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var unaryDeadline = RpcDeadline.Create(TimeSpan.FromSeconds(5), unaryProvider);
+        var unaryWait = SharpLinkTimer.WaitForUnaryInterceptorDeadlineAsync(
+            unarySource.Task, unaryDeadline, unaryProvider).AsTask();
+        unaryProvider.Advance(TimeSpan.FromSeconds(3));
+        Ensure(!await unaryWait.WaitAsync(TimeSpan.FromSeconds(2)) &&
+            unaryProvider.ActiveTimerCount == 0 && !unarySource.Task.IsCompleted,
+            "specialized wait uses remaining budget after disarmed timer creation");
     }
 
     private static async Task<Exception?> CaptureFailureAsync(Task task)

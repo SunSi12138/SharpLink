@@ -73,6 +73,16 @@ public class SharpLinkTimerChangeRaceTests
         Ensure(provider.CallbackCount == 1, "the test must invoke the callback during Change");
         Ensure(provider.ActiveTimerCount == 0, "the timer must be disposed after both completion attempts");
         Ensure(provider.DisposeCount == 1, "only the waiter owns disposal");
+
+        var unaryProvider = new AdvancingOnChangeTimeProvider(TimeSpan.FromSeconds(5), fireDuringChange: true);
+        var unarySource = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var unaryDeadline = RpcDeadline.Create(TimeSpan.FromSeconds(5), unaryProvider);
+        Ensure(!await SharpLinkTimer.WaitForUnaryInterceptorDeadlineAsync(
+            unarySource.Task, unaryDeadline, unaryProvider),
+            "specialized wait preserves expiry during timer Change");
+        Ensure(unaryProvider.CallbackCount == 1 && unaryProvider.ActiveTimerCount == 0 &&
+            unaryProvider.DisposeCount == 1 && !unarySource.Task.IsCompleted,
+            "specialized wait preserves a single timer owner and leaves physical source untouched");
     }
 
     [Test]
@@ -106,6 +116,17 @@ public class SharpLinkTimerChangeRaceTests
         Ensure(await wait.WaitAsync(TimeSpan.FromSeconds(2)), "a source completed before expiry must still win");
         Ensure(provider.ActiveTimerCount == 0 && provider.DisposeCount == 1,
             "normal source completion must dispose the owned timer exactly once");
+
+        var unaryProvider = new AdvancingOnChangeTimeProvider(TimeSpan.Zero);
+        var unarySource = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var unaryDeadline = RpcDeadline.Create(TimeSpan.FromSeconds(5), unaryProvider);
+        var unaryWait = SharpLinkTimer.WaitForUnaryInterceptorDeadlineAsync(
+            unarySource.Task, unaryDeadline, unaryProvider).AsTask();
+        unarySource.SetResult();
+        Ensure(await unaryWait.WaitAsync(TimeSpan.FromSeconds(2)),
+            "specialized wait preserves source success before deadline");
+        Ensure(unaryProvider.ActiveTimerCount == 0 && unaryProvider.DisposeCount == 1,
+            "specialized wait disposes the owned timer exactly once");
     }
 
     private static async Task<Exception?> ObserveAsync(Task task)

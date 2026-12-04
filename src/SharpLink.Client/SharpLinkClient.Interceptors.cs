@@ -189,11 +189,16 @@ internal sealed partial class SharpLinkClient
             }
 
             var invocationTask = invocation.AsTask();
-            if (!await SharpLinkTimer.WaitAsync(
-                    invocationTask,
-                    _control.Deadline,
-                    _client._runtimeContext.TimeProvider,
-                    CancellationToken.None).ConfigureAwait(false))
+            // Only Unary takes the specialized wait in this experiment. Keep
+            // AsTask as the single physical receipt, including late fault
+            // observation after logical expiry. Other RPC shapes are unchanged.
+            var wait = _context.Method.Kind == RpcMethodKind.Unary
+                ? SharpLinkTimer.WaitForUnaryInterceptorDeadlineAsync(
+                    invocationTask, _control.Deadline, _client._runtimeContext.TimeProvider)
+                : SharpLinkTimer.WaitAsync(
+                    invocationTask, _control.Deadline, _client._runtimeContext.TimeProvider,
+                    CancellationToken.None);
+            if (!await wait.ConfigureAwait(false))
             {
                 _control.LogicalCall?.TryClaimDeadline();
                 _ = ObserveAbandonedInvocationAsync(invocationTask);
