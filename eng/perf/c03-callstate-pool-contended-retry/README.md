@@ -61,3 +61,59 @@ Keep all receipts, exact source overlays and build hashes. Full unit and
 integration suites and four historical regression workflows retain exact
 test counts. No changes to WakeupSignal, measurement mode, cached delegate
 implementation, or public API. No auto-merge.
+
+## Predeclared stability follow-up (unchanged candidate)
+
+Previous protocol runs:
+- [47277108642](https://github.com/SunSi12138/SharpLink/actions/runs/47277108642):
+  pending and sync A/A inconclusive; pending AB QPS -5.18%; site saving supported.
+- [47280861149](https://github.com/SunSi12138/SharpLink/actions/runs/47280861149):
+  pending and sync A/A inconclusive; pending AB CPU/RPC +3.12%; site saving
+  reproduced. All regular CI passed.
+
+Do not erase, relabel or combine either inconclusive run into a pass.
+Freeze the previous candidate 4f5dff3432b7824bc8959ce21807f1e7a1689000
+and require identical src and test tree IDs. The base is still merged #1070
+06c83d9e34a377cb9bf6572cdf484b1c036fba44.
+
+New experiment `run_stability.py`: same M01 fixture, concurrency 8, fresh
+processes AA1/AA2/AB-A/AB-B/BA-B/BA-A, same fixed 32768-per-worker
+RPC warmup and 128-per-worker harness warmup. Double the original window
+sizes to 65536 and 262144 per worker, four repetitions of both sizes, for
+10,485,760 measured RPCs per arm. Every harness/RPC pair precedes **all**
+injected-tail operations (including injection warmup). Then run the original
+injection warmup and one identical positive-control window for each measured
+size and repetition. No force-GC, added sleep, adaptive warmup, rerun-until-pass,
+outlier removal, subtraction, or zero rounding. No worker timeout change.
+
+Motivation: the previous boundary study
+[47267920708](https://github.com/SunSi12138/SharpLink/actions/runs/47267920708)
+showed lower observed allocation after deferring injection controls, but
+cannot isolate causal GC effects from host variation. Longer windows reduce
+the rate impact of a fixed startup/window cost; a real allocation is still
+in the raw numerator. This follow-up changes schedule and size together,
+so it cannot identify their individual effects. Keep warmup raw bytes
+separate and record all measured windows including the first. A/A still
+uses **every** long-window rate, not a trimmed mean; the long-window
+aggregation follows the original driver. Also report aggregate and
+per-window raw allocations across both sizes.
+
+Import the unchanged original threshold functions, timing boundary,
+physical drain overlay and long-window collector. Preserve the original
+strict-zero predicate byte-for-byte and independently recompute it from
+all raw measured RPC, harness and injection windows. Record ordinals,
+GC generation counters and thread-pool snapshots outside the allocation
+interval, raw warmup receipts, per-arm host CPU/load/pressure snapshots,
+binary and overlay hashes. Explicitly validate the full sequence,
+physical counters and positive controls. The original driver remains
+available for explicit legacy-protocol dispatch. The independent site
+census remains unchanged.
+
+Gates are **unchanged**: A/A spread <= .040 pending or .004 sync, A/A
+QPS/CPU within 3%; pending savings > max(.001, A/A mean difference),
+sync increase <= max(.001, A/A mean difference), candidate QPS >=97%
+and CPU/RPC <=103% in both orders. An inconclusive A/A or failing pair
+remains a failed experiment; preserve all arms and their raw receipts.
+Hosted success is directional only; there is still no dedicated-host
+qualification or separate tail-latency proof. No modification of the
+shipping benchmark or production implementation.

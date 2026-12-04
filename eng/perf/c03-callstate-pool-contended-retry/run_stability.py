@@ -37,6 +37,8 @@ def overlay(directory, review_warmup=True):
     end = c.index("    private sealed record Options(", start)
     predicate = c[start:end]
     changes = (
+        ("        // Warm each control mode before recording. Do not subtract warm-up or idle values.",
+         "        // Warm RPC and harness before recording; defer injection warmup until all RPC windows finish."),
         ("perWorker is < 128 or > 32768", "perWorker is < 128 or > 65536"),
         ("per-worker 128–32768", "per-worker 128–65536"),
         ("    private const int InjectedBytesPerControlOperation = 512;",
@@ -106,6 +108,14 @@ def overlay(directory, review_warmup=True):
     runner.write_text(c)
 
 
+def is_drained(d):
+    return (d["sameConnection"] and d["clientSendIdle"] and d["serverSendIdle"]
+            and all(d[key] == 0 for key in (
+                "logicalCalls", "pendingCalls", "clientReservations", "clientSendBytes",
+                "globalServerCalls", "pendingServerAdmissions", "serverConnectionCalls",
+                "serverCancellations", "serverBindingUsers", "serverSendBytes")))
+
+
 def validate_window(s, pending):
     n = s["requested"]
     rpc = s["kind"] == "rpc"
@@ -116,7 +126,7 @@ def validate_window(s, pending):
             or s["workerError"] is not None or counts["calls"] != expected
             or any(counts[key] != suspended for key in ("registered", "published", "consumed"))
             or s["initial"]["serverBindingUsers"] or s["final"]["serverBindingUsers"]
-            or not s["initial"]["isDrained"] or not s["final"]["isDrained"]):
+            or not is_drained(s["initial"]) or not is_drained(s["final"])):
         raise RuntimeError("invalid exact physical/handler receipt")
     a, b, c = (s[key] for key in ("startAllocatedBytes", "logicalAllocatedBytes", "drainedAllocatedBytes"))
     if not 0 <= a <= b <= c or (b-a, c-b, c-a) != (s["logicalBytes"], s["tailBytes"], s["totalBytes"]):
