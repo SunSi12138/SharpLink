@@ -1,0 +1,96 @@
+name: C03 CallState Pool Contended Retry Experiment
+on:
+  push:
+    branches:
+      - experiment/c03-callstate-pool-contended-retry
+    paths:
+      - 'src/**'
+      - 'test/SharpLink.UnitTests/Server/ServerCallCancellationStateTests.cs'
+      - 'eng/perf/c03-callstate-pool-contended-retry/**'
+      - 'eng/send-credit-lease-race/run.py'
+      - 'eng/generated-stream-snapshot-regression/run.py'
+      - 'eng/send-credit-terminal-regression/run.py'
+      - 'eng/hosting-registration-regression/run.py'
+      - 'eng/tests/test_regression_full_suite_counts.py'
+      - '.github/workflows/c03-callstate-pool-contended-retry.yml'
+  workflow_dispatch:
+    inputs:
+      dedicated:
+        description: 'Use a pre-provisioned quiet sharplink-perf runner only when available'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  semantics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '8'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Verify exact regression suite census
+        run: python3 eng/tests/test_regression_full_suite_counts.py
+      - name: Full unit suite including contended donor races
+        run: dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '8'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Full integration suite
+        run: dotnet run --project test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj -c Release
+  paired:
+    needs: [semantics, integration]
+    runs-on: ${{ fromJSON(inputs.dedicated && '["self-hosted","linux","x64","sharplink-perf"]' || '["ubuntu-latest"]') }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [pending-timed, sync-timed]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Validate paired driver
+        run: python3 -c "import ast,pathlib; ast.parse(pathlib.Path('eng/perf/c03-callstate-pool-contended-retry/run_paired.py').read_text())"
+      - name: Frozen paired M01 against exact 1070 head
+        env:
+          PROFILE: ${{ matrix.profile }}
+          HOST_CLASS: ${{ inputs.dedicated && 'dedicated' || 'hosted' }}
+        run: python3 eng/perf/c03-callstate-pool-contended-retry/run_paired.py --baseline adc5989291e375170e6ddcad0619d401ff6493c4 --profile "$PROFILE" --review-host "$HOST_CLASS" --output "$RUNNER_TEMP/c03-callstate-retry"
+      - name: Preserve all comparison receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-callstate-retry-${{ matrix.profile }}-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-callstate-retry/
+          if-no-files-found: warn
+          retention-days: 14
+
+  site-census:
+    needs: [semantics, integration]
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Measure actual new call states and delegate creation
+        run: python3 -B eng/perf/c03-callstate-pool-contended-retry/run_census.py --output "$RUNNER_TEMP/c03-callstate-census"
+      - name: Preserve diagnostic-only receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-callstate-census-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-callstate-census/
+          if-no-files-found: warn
+          retention-days: 14
