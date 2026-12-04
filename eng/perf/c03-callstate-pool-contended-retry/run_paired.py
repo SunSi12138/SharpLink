@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""C03 contended call-state donor retry qualification on exact #1070 head.
+"""C03 contended call-state donor retry qualification on exact merged #1070 dev.
 All fixed-order arms are preserved, including noisy/inconclusive comparisons.
 Hosted evidence is directional, never strict-zero or release qualification.
 """
@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import tempfile
 
-BASELINE = "adc5989291e375170e6ddcad0619d401ff6493c4"
+BASELINE = "06c83d9e34a377cb9bf6572cdf484b1c036fba44"
 PENDING_REPEATS = 4
 SYNC_REPEATS = 4
 PER_WORKER = 32768
@@ -165,7 +165,7 @@ def main():
         raise RuntimeError("baseline must be an explicit full SHA")
     baseline_sha = git(root, "rev-parse", args.baseline)
     if baseline_sha != BASELINE:
-        raise RuntimeError("experiment requires the exact frozen #1070 reviewed head")
+        raise RuntimeError("experiment requires the exact frozen merged #1070 dev")
     if not git(root, "merge-base", baseline_sha, "HEAD") == baseline_sha:
         raise RuntimeError("baseline must be an ancestor of the candidate")
     if set(git(root, "diff", "--name-only", baseline_sha, "HEAD", "--", "src").splitlines()) != {

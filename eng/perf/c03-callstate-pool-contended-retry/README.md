@@ -1,10 +1,12 @@
 # C03 call-state pool contended donor retry
 
-Frozen parent: #1070 head adc5989291e375170e6ddcad0619d401ff6493c4.
-This is a stacked experiment while #1070 remains unmerged. Only the call-state
-pool rent path is changed relative to that reviewed candidate. Retarget after
-parent merge and verify the exact product/test blobs before claiming current-dev
-qualification.
+Frozen parent: actual merged #1070 dev 06c83d9e34a377cb9bf6572cdf484b1c036fba44.
+The experiment was prepared while #1070 was open. Its eleven changed blobs were
+verified identical to reviewed head adc5989291e375170e6ddcad0619d401ff6493c4; the merged
+commit changes exactly the same eleven paths against #1068. This branch now
+includes the merged dev as an ancestor. The earlier stacked run is preserved:
+https://github.com/SunSi12138/SharpLink/actions/runs/47276967862 .
+Only the call-state pool rent path changes against actual merged dev.
 
 Evidence: [deep census](https://github.com/SunSi12138/SharpLink/actions/runs/47263597468)
 and [pool plateau](https://github.com/SunSi12138/SharpLink/actions/runs/47267920708).

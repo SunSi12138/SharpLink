@@ -65,7 +65,7 @@ jobs:
         env:
           PROFILE: ${{ matrix.profile }}
           HOST_CLASS: ${{ inputs.dedicated && 'dedicated' || 'hosted' }}
-        run: python3 eng/perf/c03-callstate-pool-contended-retry/run_paired.py --baseline adc5989291e375170e6ddcad0619d401ff6493c4 --profile "$PROFILE" --review-host "$HOST_CLASS" --output "$RUNNER_TEMP/c03-callstate-retry"
+        run: python3 eng/perf/c03-callstate-pool-contended-retry/run_paired.py --baseline 06c83d9e34a377cb9bf6572cdf484b1c036fba44 --profile "$PROFILE" --review-host "$HOST_CLASS" --output "$RUNNER_TEMP/c03-callstate-retry"
       - name: Preserve all comparison receipts
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
