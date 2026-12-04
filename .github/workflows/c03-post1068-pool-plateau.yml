@@ -1,0 +1,39 @@
+name: C03 Post-1068 Pool Plateau and Boundary Census
+on:
+  push:
+    branches:
+      - evidence/c03-post1068-pool-plateau
+    paths:
+      - 'eng/perf/c03-post1068-pool-plateau/**'
+      - '.github/workflows/c03-post1068-pool-plateau.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  census:
+    name: census (${{ matrix.job }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [pool-plateau, boundary-pending-c8, boundary-pending-c1, boundary-sync-c8]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Validate diagnostic driver
+        run: python3 -c "import ast,pathlib; ast.parse(pathlib.Path('eng/perf/c03-post1068-pool-plateau/run.py').read_text())"
+      - name: Run frozen pool lifetime or allocation boundary experiment
+        env:
+          JOB: ${{ matrix.job }}
+        run: python3 -B eng/perf/c03-post1068-pool-plateau/run.py --job "$JOB" --output "$RUNNER_TEMP/c03-post1068-pool-plateau"
+      - name: Preserve raw receipts, patches and diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-post1068-pool-${{ matrix.job }}-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-post1068-pool-plateau/
+          if-no-files-found: warn
+          retention-days: 14
