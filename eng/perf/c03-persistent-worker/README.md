@@ -147,3 +147,78 @@ qualification are required for this new combination; historical evidence is
 not relabeled. Hosted remains directional, dedicated optional. Resident and
 latency compatibility review still open, no merge. The independent residual
 allocation probe stays pinned to the historical measured R2 SHA.
+
+
+## Current-dev qualification and review follow-up
+
+Current exact comparison [47249141338](https://github.com/SunSi12138/SharpLink/actions/runs/47249141338):
+`0299c0e8ef9eaae5e4ae3ffb7d5dd536731daba5` -> `6e3985bab5ebccad86db0e3ea711ab310832778a`.
+All correctness, trace and paired jobs passed. Pending 32.285606 -> 0.528975 B/RPC
+(-98.36%), QPS -0.5123%, CPU/RPC -0.5273%; sync 0.015251 -> 0.014631 B/RPC,
+QPS -0.1471%, CPU +0.0720%. Both pending/sync A/A and AB/BA passed unchanged
+gates. Raw zero did not pass (one sync control inconclusive).
+[Paired receipt](https://github.com/SunSi12138/SharpLink/actions/runs/47249141338/artifacts/15802320448).
+[Trace](https://github.com/SunSi12138/SharpLink/actions/runs/47249141338/artifacts/15797696059):
+655360 RPCs per arm, no missing stacks or lost events; 200 -> 4 queued callback
+ticks, total 201 -> 5. All four candidate callback ticks are specifically
+ObserveReadyInvocation -> ManualResetValueTaskSourceCore<bool>.OnCompleted.
+One candidate 4120 B ServerCallCancellationState[] at Retain. Exact raw trace
+total B 459560 bytes (0.701233 B/RPC); samples not an exact census.
+
+Reviewer follow-up: fix the test initializer whitespace flagged in
+[PR Fast](https://github.com/SunSi12138/SharpLink/actions/runs/47249181829/job/144760294104).
+Keep shipping emitter and benchmark inputs identical. Add neutral uint closed-pool
+test with actual original registration state equal to the retained public builder
+Task; fault, cancel, codec exception followed by normal successful reuse, and
+pending Task-backed ValueTask success/fault/cancel. Check source single consumption,
+exact errors, output, original ambient restoration, request field clearing and
+weak reference collection. The actual Task-backed input has no public GetResult
+count; test exact input ownership, result/error and codec invocation instead.
+
+Independent compatibility executable uses public generated catalog, prepared
+method and bridge; no private CLR reflection or copied owner. Builds .NET 10
+and 11 JIT Release/Debug with TPL EventSource off/on, and publishes NativeAOT
+for both. Real generated invocation and custom pending IValueTaskSource,
+success/fault/cancel/output writer failure, Task-backed success, repeated
+actual registration Task identity, 96 live owners, 32 overflow Task completions,
+64 retained; under TPL verify operation begin once per builder and end once
+only for overflow. Record runtime patch, dynamic code and Debugger.IsAttached.
+Debug build/TPL tracing is not actual debugger attachment; attached-debugger
+coverage remains a separate manual requirement. Do not claim broad future
+runtime support from these specific targets.
+
+Six closed pool evidence (three stubs x two result types) separately compares
+both arms of actual generated helpers, cold and warm live heap, 576 simultaneous
+pending neutral requests, 384 retained, 192 candidate overflow builder completions,
+then 384 non-neutral and 384 neutral rentals. Check all retained builder Tasks
+incomplete, cached fallback delegates, cleared fields, request and overflow
+Task weak reference collection, constructor+slot-array bytes and individual
+start-byte receipts including cold neutral builder setup. Approximate process
+live heap snapshots include diagnostic metadata; selected constructor bytes
+exclude the new lazily created builder and fallback delegate. Do not infer
+exact full graph size or a global process retention cap. Separate sync/pending
+c1/c8 raw latency A/A, AB, BA, actual affinity, runtime/SDK provenance, fixed
+windows. Hosted directional; dedicated optional only if provisioned.
+
+The review-only workflow runs fresh integration, compatibility and resident/
+latency evidence without repeating the completed throughput/trace protocol
+when no shipping or benchmark inputs changed. Official CI still required.
+No waiver or automatic merge.
+
+Independent exact-site diagnostics [47249422937](https://github.com/SunSi12138/SharpLink/actions/runs/47249422937/artifacts/15799285110),
+historical measured R2, no production changes: pending c8 2621440 RPCs,
+unmodified 1641648 bytes (0.626239 B/RPC), instrumented-off 2756544 bytes
+(1.051538), scoped 2504432 bytes (0.955365), exact scoped 2397600 bytes
+(95.73%), unassigned 106832. GeneratedOutputRegisterPending 38375 exactly
+32-byte scopes (1228000 bytes), GeneratedOutputRegisterCompleted 32815
+exactly 32-byte scopes (1050080 bytes). Combined 71190 allocating scopes,
+2278080 bytes (90.96% of scoped process total, 0.869019 B/RPC). No exclusive
+ReadyRegister bytes because the nested source registration owns that charge.
+Wake idle registration 1274 x32 bytes, 40768; TCP output GetSpan 41424 bytes.
+Array event arm separately observed six 4096-element SendClientGetSpan
+pool-exhausted events and eight packet-writer rent pool-exhausted events.
+C1 scoped 18454 x32 generated output registrations, 590528 bytes of 620584
+total, consistent mechanism; C1 strict zero inconclusive. All windows scoped
+consistent and zero open scopes at close. Scope instrumentation changes race
+frequencies (see disabled control), so do not project shares onto unmodified
+runs or subtract the listener overhead. Preserve all raw receipts.

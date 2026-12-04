@@ -7,8 +7,7 @@ on:
       - 'src/**'
       - 'eng/perf/c03-persistent-worker/run_trace.py'
       - 'eng/perf/c03-ready-context/run.py'
-      - '.github/workflows/c03-persistent-unary-worker.yml'
-      - 'test/SharpLink.IntegrationTests/GeneratedUnary*Owner*Tests.cs'
+      # Review-only changes run c03-persistent-worker-review.yml, not another paired trial.
   workflow_dispatch:
     inputs:
       dedicated:
