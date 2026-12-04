@@ -182,11 +182,11 @@ def instrument(d):
         ("                                if (failure is null)\n                                    _completion.SetResult(true);",
          f"                                using var probe = {scope('GeneratedOutputPublish')};\n                                if (failure is null)\n                                    _completion.SetResult(true);"),
         ("                                _completion.OnCompleted(continuation, state, token, flags);",
-         f"                                using var probe = {scope('GeneratedContextRegister')};\n"
+         f"                                using var probeContext = {scope('GeneratedContextRegister')};\n"
          "                                _completion.OnCompleted(continuation, state, token, flags);"),
         ("                            _ = _completion.GetStatus(token); // validate the original version",
          "                            var observedStatus = _completion.GetStatus(token); // validate the original version\n"
-         f"                            using var probe = {reg('observedStatus != global::System.Threading.Tasks.Sources.ValueTaskSourceStatus.Pending', 'GeneratedOutputRegisterPending', 'GeneratedOutputRegisterCompleted')};"),
+         f"                            using var probeOutput = {reg('observedStatus != global::System.Threading.Tasks.Sources.ValueTaskSourceStatus.Pending', 'GeneratedOutputRegisterPending', 'GeneratedOutputRegisterCompleted')};"),
         ("                            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: true);",
          wrap("ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: true);", "GeneratedOutputQueue", "                            ")),
     ])
