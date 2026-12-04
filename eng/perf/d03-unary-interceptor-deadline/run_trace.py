@@ -53,8 +53,7 @@ def main():
         raise RuntimeError("trace requires clean stacked candidate")
     if git(root, "diff", "--name-only", BASELINE, "--", "src").splitlines() != paired.PRODUCT_FILES:
         raise RuntimeError("unexpected stacked product change")
-    if git(root, "diff", "--name-only", BASELINE, "--", "test/SharpLink.Benchmarks", "Directory.Build.props", "Directory.Packages.props", "global.json"):
-        raise RuntimeError("benchmark inputs changed")
+    paired.check_benchmark_inputs(root, BASELINE, head)
     env = dict(os.environ, DOTNET_TieredCompilation="0", DOTNET_CLI_TELEMETRY_OPTOUT="1")
     report = {"status": "INCOMPLETE", "baseline": BASELINE,
               "candidate": head, "productCandidate": head,
@@ -84,14 +83,17 @@ def main():
         subprocess.run(["git", "worktree", "add", "--detach", str(baseline), BASELINE], cwd=root, check=True)
         try:
             subprocess.run(["git", "worktree", "add", "--detach", str(candidate), head], cwd=root, check=True)
+            normalization = paired.normalize_benchmark_inputs(baseline, candidate, out)
+            report["benchmarkNormalization"] = normalization
             if any(digest(baseline / f) != digest(candidate / f) for f in HARNESS):
                 raise RuntimeError("measurement input differs")
             for label, directory in (("A", baseline), ("B", candidate)):
                 overlay(directory, review_warmup=True)
-                if set(git(directory, "diff", "--name-only").splitlines()) != {str(f) for f in HARNESS}:
+                expected_paths = paired.expected_overlay_paths(label, normalization)
+                if set(git(directory, "diff", "--name-only").splitlines()) != expected_paths:
                     raise RuntimeError("unexpected source modification")
                 (out / f"harness-{label}.diff").write_text(
-                    git(directory, "diff", "--", *(str(f) for f in HARNESS)) + "\n")
+                    git(directory, "diff", "--", *sorted(expected_paths)) + "\n")
             if any(digest(baseline / f) != digest(candidate / f) for f in HARNESS):
                 raise RuntimeError("measurement overlay differs")
             report["overlaySha256"] = {str(f): digest(candidate / f) for f in HARNESS}

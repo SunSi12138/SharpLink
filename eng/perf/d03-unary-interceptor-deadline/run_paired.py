@@ -32,6 +32,7 @@ PER_WORKER = 32768
 RUNNER = Path("test/SharpLink.Benchmarks/RpcAllocationBaselineRunner.cs")
 FIXTURE = Path("test/SharpLink.Benchmarks/RpcAllocationBaselineFixture.cs")
 HARNESS_FILES = (RUNNER, FIXTURE)
+OBSERVABLE_PROBE = Path("test/SharpLink.Benchmarks/ObservableMeterAllocationProbe.cs")
 PROJECT = Path("test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj")
 BIN = Path("test/SharpLink.Benchmarks/bin/Release/net10.0")
 DLL = BIN / "SharpLink.Benchmarks.dll"
@@ -53,6 +54,46 @@ def run(cmd, cwd, log, env=None):
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def check_benchmark_inputs(root, baseline_sha, head):
+    # The only permitted non-product change is the unrelated Observable Meter
+    # qualification probe. The M01 driver never invokes that probe. Restore its
+    # pinned baseline bytes in B before building either comparison binary.
+    changed = set(git(root, "diff", "--name-only", baseline_sha, head, "--",
+                      "test/SharpLink.Benchmarks", "global.json",
+                      "Directory.Build.props", "Directory.Packages.props").splitlines())
+    if changed - {str(OBSERVABLE_PROBE)}:
+        raise RuntimeError("unexpected benchmark or SDK input change: " + repr(sorted(changed)))
+
+
+def normalize_benchmark_inputs(baseline, candidate, out):
+    a, b = baseline / OBSERVABLE_PROBE, candidate / OBSERVABLE_PROBE
+    receipt = {"path": str(OBSERVABLE_PROBE), "baselineSha256": digest(a),
+               "candidateOriginalSha256": digest(b), "restoredInCandidate": digest(a) != digest(b)}
+    if receipt["restoredInCandidate"]:
+        shutil.copyfile(a, b)
+    if digest(a) != digest(b):
+        raise RuntimeError("Observable probe normalization failed")
+    receipt["measurementSha256"] = digest(b)
+    (out / "benchmark-normalization.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    # Confirm the complete tracked benchmark and build inputs match, not just
+    # the normalized file. This check precedes the common M01 overlays.
+    files = git(baseline, "ls-files", "test/SharpLink.Benchmarks", "global.json",
+                "Directory.Build.props", "Directory.Packages.props").splitlines()
+    if files != git(candidate, "ls-files", "test/SharpLink.Benchmarks", "global.json",
+                    "Directory.Build.props", "Directory.Packages.props").splitlines():
+        raise RuntimeError("benchmark/build input census differs")
+    if any(digest(baseline / f) != digest(candidate / f) for f in files):
+        raise RuntimeError("benchmark/build input bytes differ after normalization")
+    return receipt
+
+
+def expected_overlay_paths(label, normalization):
+    paths = {str(f) for f in HARNESS_FILES}
+    if label == "B" and normalization["restoredInCandidate"]:
+        paths.add(str(OBSERVABLE_PROBE))
+    return paths
 
 
 def collect(report, pending):
@@ -233,9 +274,7 @@ def main():
     head = git(root, "rev-parse", "HEAD")
     if git(root, "status", "--porcelain"):
         raise RuntimeError("candidate checkout must be clean")
-    if args.review_host and git(root, "diff", "--name-only", baseline_sha, head, "--",
-            "test/SharpLink.Benchmarks", "global.json", "Directory.Build.props", "Directory.Packages.props"):
-        raise RuntimeError("review requires identical baseline/candidate benchmark and SDK inputs")
+    check_benchmark_inputs(root, baseline_sha, head)
     env = dict(os.environ, DOTNET_TieredCompilation="0", DOTNET_CLI_TELEMETRY_OPTOUT="1")
     report = {"baseline": baseline_sha, "candidate": head, "runnerSha256": digest(root / RUNNER), "fixtureSha256": digest(root / FIXTURE),
               "mode": MODE, "meter": METER, "concurrency": args.concurrency, "perWorker": PER_WORKER, "pendingRepeats": PENDING_REPEATS, "syncRepeats": SYNC_REPEATS,
@@ -290,14 +329,17 @@ def main():
         subprocess.run(["git", "worktree", "add", "--detach", str(baseline), baseline_sha], cwd=root, check=True)
         try:
             subprocess.run(["git", "worktree", "add", "--detach", str(candidate), head], cwd=root, check=True)
+            normalization = normalize_benchmark_inputs(baseline, candidate, out)
+            report["benchmarkNormalization"] = normalization
             if any(digest(baseline / f) != digest(candidate / f) for f in HARNESS_FILES):
                 raise RuntimeError("benchmark inputs must be identical before overlay")
             roots = {"A": baseline, "B": candidate}
             for label, directory in roots.items():
                 overlay(directory, review_warmup=bool(args.review_host))
-                if set(git(directory, "diff", "--name-only").splitlines()) != {str(f) for f in HARNESS_FILES}:
+                expected_paths = expected_overlay_paths(label, normalization)
+                if set(git(directory, "diff", "--name-only").splitlines()) != expected_paths:
                     raise RuntimeError("unexpected harness overlay files")
-                (out / f"harness-{label}.diff").write_text(git(directory, "diff", "--", *(str(f) for f in HARNESS_FILES)) + "\n")
+                (out / f"harness-{label}.diff").write_text(git(directory, "diff", "--", *sorted(expected_paths)) + "\n")
             if any(digest(baseline / f) != digest(candidate / f) for f in HARNESS_FILES):
                 raise RuntimeError("measurement overlays differ")
             report["overlaySha256"] = {str(f): digest(candidate / f) for f in HARNESS_FILES}
