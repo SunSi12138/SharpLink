@@ -14,8 +14,14 @@ import subprocess
 import tempfile
 
 BASELINE = "06c83d9e34a377cb9bf6572cdf484b1c036fba44"
+R1_BASELINE = "4f2b1b8475a7d5b7136088fd26773f6263ad5b33"
 PRODUCT_FILES = sorted([
     "src/SharpLink.Abstractions/SharpLinkTimer.cs",
+    "src/SharpLink.Abstractions/UnaryInterceptorDeadlineRace.cs",
+    "src/SharpLink.Client/SharpLinkClient.Interceptors.cs",
+])
+R1_PRODUCT_FILES = sorted([
+    "src/SharpLink.Abstractions/UnaryInterceptorDeadlineRace.cs",
     "src/SharpLink.Client/SharpLinkClient.Interceptors.cs",
 ])
 MODE = "interceptor"
@@ -56,7 +62,7 @@ def collect(report, pending):
     if not samples or not all(s["valid"] and s["meterValid"] for s in samples):
         raise RuntimeError("invalid or missing raw windows")
     for s in samples:
-        expected_hits = s["requested"] if MODE == "interceptor" and s["kind"] == "rpc" else 0
+        expected_hits = s["requested"] if MODE != "plain" and s["kind"] == "rpc" else 0
         if s["interceptorCalls"] != expected_hits:
             raise RuntimeError("actual interceptor entry count mismatch")
     rpc = [s for s in samples if s["kind"] == "rpc"]
@@ -163,24 +169,35 @@ def overlay(directory, review_warmup=False):
     c = edit_once(c, "        (_client, _server, Rpc, _service) = (client, server, rpc, service);", "        (_client, _server, Rpc, _service) = (client, server, rpc, service);\n        _interceptor = interceptor;")
     c = edit_once(c, "        if (timed)\n            clientBuilder.UseRequestTimeout();",
                   "        DeadlineProbeInterceptor? interceptor = " +
-                  ("new DeadlineProbeInterceptor();\n" if MODE == "interceptor" else "null;\n") +
+                  ("new DeadlineProbeInterceptor();\n" if MODE != "plain" else "null;\n") +
                   "        if (interceptor is not null)\n            clientBuilder.AddInterceptor(interceptor);\n" +
                   "        if (timed)\n            clientBuilder.UseRequestTimeout();")
     c = edit_once(c, "            return new(client, server, rpc, service);", "            return new(client, server, rpc, service, interceptor);")
     c = edit_once(c, "    internal HandlerCounts CaptureHandlerCounts() => _service.GetCounts();", "    internal HandlerCounts CaptureHandlerCounts() => _service.GetCounts();\n\n    internal int CaptureInterceptorCalls() => _interceptor?.Calls ?? 0;\n\n    private sealed class DeadlineProbeInterceptor : ISharpLinkClientInterceptor\n    {\n        private int _calls;\n        internal int Calls => Volatile.Read(ref _calls);\n\n        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(\n            SharpLinkClientInvocationContext context, SharpLinkClientInvocationDelegate next)\n        {\n            Interlocked.Increment(ref _calls);\n            return next(context);\n        }\n    }")
+    if MODE == "source-interceptor":
+        # The same real next(context) pipeline, wrapped in a private source-backed
+        # ValueTask on suspension. Both worktrees receive the identical overlay.
+        c = edit_once(c,
+                      "            return next(context);\n        }\n    }",
+                      "            return AwaitNextAsync(next(context));\n        }\n\n"
+                      "        [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]\n"
+                      "        private static async ValueTask<SharpLinkClientInvocationResult> AwaitNextAsync(\n"
+                      "            ValueTask<SharpLinkClientInvocationResult> invocation) => await invocation.ConfigureAwait(false);\n"
+                      "    }")
     fixture.write_text(c)
     c = runner.read_text()
     c = edit_once(c, "        var counts = fixture.CaptureHandlerCounts();", "        var counts = fixture.CaptureHandlerCounts();\n        var interceptorBefore = fixture.CaptureInterceptorCalls();")
     c = edit_once(c, "        var expectedCalls = rpc ? requested : 0;", "        var expectedCalls = rpc ? requested : 0;\n        var interceptorCalls = fixture.CaptureInterceptorCalls() - interceptorBefore;")
     c = edit_once(c, "        return new(kind, requested, result.Completed, result.ClientPendingObserved, actual, before, tail,", "        return new(kind, requested, result.Completed, result.ClientPendingObserved, interceptorCalls, actual, before, tail,")
     c = edit_once(c, "            actual.Calls == expectedCalls && actual.Registered == expectedPending &&",
-                  "            interceptorCalls == " + ("expectedCalls" if MODE == "interceptor" else "0") + " &&\n" +
+                  "            interceptorCalls == " + ("expectedCalls" if MODE != "plain" else "0") + " &&\n" +
                   "            actual.Calls == expectedCalls && actual.Registered == expectedPending &&")
     c = edit_once(c, "    private sealed record Sample(string Kind, int Requested, int Completed, int ClientPendingObserved,", "    private sealed record Sample(string Kind, int Requested, int Completed, int ClientPendingObserved, int InterceptorCalls,")
     c = edit_once(c, "        public string Features => \"static registration; no caller cancellation, retry policy, compression, \" +\n            \"custom admission, interceptors, Activity listeners, or exporters\";",
                   '        public string InterceptorExperimentMode => "' + MODE + '";\n'
                   '        public string Features => "prepared static generated Unary; ' +
-                  ('one counted direct client interceptor; ' if MODE == "interceptor" else 'no interceptors; ') +
+                  ('one counted pooled source-backed client interceptor; ' if MODE == "source-interceptor" else
+                   'one counted direct client interceptor; ' if MODE == "interceptor" else 'no interceptors; ') +
                   'no caller cancellation, retry, compression, custom admission, Activity listeners or exporters";')
     runner.write_text(c)
 
@@ -193,22 +210,23 @@ def main():
     parser.add_argument("--baseline", required=True, help="Explicit pinned comparison commit SHA")
     parser.add_argument("--review-host", choices=("hosted", "dedicated"),
                         help="New review protocol; hosted receipts are directional only")
-    parser.add_argument("--mode", choices=("interceptor", "plain"), required=True)
+    parser.add_argument("--mode", choices=("interceptor", "source-interceptor", "plain"), required=True)
     parser.add_argument("--meter", choices=("off", "on"), default="off")
     args = parser.parse_args()
     MODE, METER = args.mode, args.meter
-    if MODE == "interceptor":
+    if MODE != "plain":
         ALLOCATION_NOISE, MINIMUM_SAVING, SYNC_ALLOCATION_INCREASE = 8.0, 24.0, 8.0
     root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel"))
     import re
     if not re.fullmatch(r"[0-9a-f]{40}", args.baseline):
         raise RuntimeError("baseline must be an explicit full SHA")
     baseline_sha = git(root, "rev-parse", args.baseline)
-    if baseline_sha != BASELINE:
-        raise RuntimeError("D03 requires the exact frozen merged #1070 dev")
+    if baseline_sha not in (BASELINE, R1_BASELINE):
+        raise RuntimeError("D03 R2 requires exact frozen dev or exact R1")
+    expected_product_files = PRODUCT_FILES if baseline_sha == BASELINE else R1_PRODUCT_FILES
     if not git(root, "merge-base", baseline_sha, "HEAD") == baseline_sha:
         raise RuntimeError("baseline must be an ancestor of the candidate")
-    if git(root, "diff", "--name-only", baseline_sha, "HEAD", "--", "src").splitlines() != PRODUCT_FILES:
+    if git(root, "diff", "--name-only", baseline_sha, "HEAD", "--", "src").splitlines() != expected_product_files:
         raise RuntimeError("unexpected product change")
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -293,10 +311,10 @@ def main():
                     raise RuntimeError("server binary missing")
             save()
 
-            profiles = ("pending-timed", "sync-timed", "sync-untimed") if MODE == "interceptor" else ("pending-timed", "sync-timed")
+            profiles = ("pending-timed", "sync-timed", "sync-untimed") if MODE != "plain" else ("pending-timed", "sync-timed")
             for profile in profiles:
                 pending = profile == "pending-timed"
-                target = MODE == "interceptor" and profile != "sync-untimed"
+                target = MODE != "plain" and profile != "sync-untimed"
                 repeats = PENDING_REPEATS if pending else SYNC_REPEATS
                 record = {"profile": profile, "status": "INCOMPLETE", "windows": {}}
                 report["profiles"].append(record)

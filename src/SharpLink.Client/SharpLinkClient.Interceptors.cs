@@ -188,10 +188,24 @@ internal sealed partial class SharpLinkClient
                 return result;
             }
 
+            // The direct source rendezvous is deliberately limited to the system
+            // clock. Custom providers retain the earlier Task-based race and
+            // their existing provider callback/arm semantics.
+            if (_context.Method.Kind == RpcMethodKind.Unary &&
+                ReferenceEquals(_client._runtimeContext.TimeProvider, TimeProvider.System))
+            {
+                using var race = new UnaryInterceptorDeadlineRace(
+                    invocation, _control.Deadline, _client._runtimeContext.TimeProvider);
+                await race.WaitForReadyAsync().ConfigureAwait(false);
+                if (race.TryClaim(out var result))
+                    return result;
+                _control.LogicalCall?.TryClaimDeadline();
+                throw CreateDeadlineExceededException();
+            }
+
             var invocationTask = invocation.AsTask();
-            // Only Unary takes the specialized wait in this experiment. Keep
-            // AsTask as the single physical receipt, including late fault
-            // observation after logical expiry. Other RPC shapes are unchanged.
+            // The custom-provider Unary path retains the R1 specialized Task
+            // wait; other RPC shapes retain the original general wait.
             var wait = _context.Method.Kind == RpcMethodKind.Unary
                 ? SharpLinkTimer.WaitForUnaryInterceptorDeadlineAsync(
                     invocationTask, _control.Deadline, _client._runtimeContext.TimeProvider)

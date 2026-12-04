@@ -46,7 +46,9 @@ public class SharpLinkClientInterceptorDeadlineTests
                 ProtocolV2FrameType.Request, TimeSpan.FromMilliseconds(25)),
             "a short-circuit path must not emit a request");
 
-        await VerifyPendingShortCircuitsAsync();
+        await VerifyPendingShortCircuitsAsync(systemClock: false);
+        await VerifyPendingShortCircuitsAsync(systemClock: true);
+        await VerifyDirectRaceBoundaryAsync();
     }
 
     [Test]
@@ -173,80 +175,120 @@ public class SharpLinkClientInterceptorDeadlineTests
         Ensure(await invocation == 42, "intercepted response");
     }
 
-    private static async Task VerifyPendingShortCircuitsAsync()
+    private static async Task VerifyPendingShortCircuitsAsync(bool systemClock)
     {
-        // Both Task-backed and single-consumption ValueTaskSource-backed short
-        // circuits. Test source success/fault/cancel before the deadline, after
-        // the real timer wins, and exactly at the clock boundary without a timer tick.
+        // Keep the custom-provider regression, and exercise the actual system
+        // clock production route with both Task and source-backed invocations.
+        // The deterministic exact-boundary tests also exercise the direct owner.
+        var schedules = systemClock ? new[] { 0, 1 } : new[] { 0, 1, 2 };
         foreach (var sourceBacked in new[] { false, true })
-        foreach (var schedule in new[] { 0, 1, 2 })
-        foreach (var outcome in new[] { 0, 1, 2 })
         {
-            var clock = new ManualTimeProvider();
-            var transport = new TestClientTransportFactory();
-            var interceptor = new PendingShortCircuitInterceptor(sourceBacked);
-            using var cancellation = new CancellationTokenSource();
-            var expectedError = new InvalidOperationException("interceptor source fault");
-            await using var client = ClientBuilderTestHelper.Build(transport, builder =>
+            foreach (var schedule in schedules)
             {
-                builder.UseTimeProvider(clock);
-                builder.UseRequestTimeout(TimeSpan.FromSeconds(5));
-                builder.AddInterceptor(interceptor);
-            });
-            var invocation = InvokeUnary(client, SharpLinkClient.NStudyPreparedSite.Unprepared).AsTask();
-            var published = false;
-            try
-            {
-                Ensure(!invocation.IsCompleted && interceptor.Calls == 1,
-                    "the short-circuit source must actually be pending");
-                if (schedule == 1)
+                foreach (var outcome in new[] { 0, 1, 2 })
                 {
-                    clock.Advance(TimeSpan.FromSeconds(5));
-                    var timeout = await CaptureSharpLinkException(invocation.WaitAsync(TimeSpan.FromSeconds(5)));
-                    Ensure(timeout.Code == SharpLinkErrorCode.DeadlineExceeded,
-                        "the logical deadline must finish while the source is still pending");
-                    Ensure(!interceptor.IsPublished && interceptor.Consumptions == 0,
-                        "deadline must not cancel or consume the physical source prematurely");
+                    var clock = new ManualTimeProvider();
+                    var transport = new TestClientTransportFactory();
+                    var interceptor = new PendingShortCircuitInterceptor(sourceBacked);
+                    using var cancellation = new CancellationTokenSource();
+                    var expectedError = new InvalidOperationException("interceptor source fault");
+                    await using var client = ClientBuilderTestHelper.Build(transport, builder =>
+                    {
+                        builder.UseTimeProvider(systemClock ? TimeProvider.System : clock);
+                        builder.UseRequestTimeout(systemClock
+                            ? TimeSpan.FromSeconds(schedule == 1 ? 2 : 30)
+                            : TimeSpan.FromSeconds(5));
+                        builder.AddInterceptor(interceptor);
+                    });
+                    var invocation = InvokeUnary(client, SharpLinkClient.NStudyPreparedSite.Unprepared).AsTask();
+                    var published = false;
+                    try
+                    {
+                        Ensure(interceptor.Calls == 1 && !interceptor.IsPublished,
+                            "the short-circuit source must actually be pending");
+                        if (!systemClock || schedule != 1)
+                            Ensure(!invocation.IsCompleted, "the logical invocation must initially be pending");
+
+                        if (schedule == 1)
+                        {
+                            if (!systemClock)
+                                clock.Advance(TimeSpan.FromSeconds(5));
+                            var timeout = await CaptureSharpLinkException(invocation.WaitAsync(TimeSpan.FromSeconds(10)));
+                            Ensure(timeout.Code == SharpLinkErrorCode.DeadlineExceeded,
+                                "the logical deadline must finish while the source is still pending");
+                            Ensure(!interceptor.IsPublished && interceptor.Consumptions == 0,
+                                "deadline must not cancel or consume the physical source prematurely");
+                        }
+                        else if (schedule == 2)
+                            clock.AdvanceWithoutRunningTimers(TimeSpan.FromSeconds(5));
+
+                        if (outcome == 2)
+                            cancellation.Cancel();
+                        interceptor.Publish(outcome, expectedError, cancellation.Token);
+                        published = true;
+
+                        int? value = null;
+                        Exception? error = null;
+                        try { value = await invocation.WaitAsync(TimeSpan.FromSeconds(5)); }
+                        catch (Exception exception) { error = exception; }
+                        if (schedule != 0)
+                            Ensure(error is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded },
+                                "late source outcome must not replace the frozen deadline");
+                        else if (outcome == 0)
+                            Ensure(value == 73 && error is null, "source success before deadline");
+                        else if (outcome == 1)
+                            Ensure(ReferenceEquals(error, expectedError), "source fault identity before deadline");
+                        else
+                            Ensure(error is OperationCanceledException canceled &&
+                                canceled.CancellationToken == cancellation.Token,
+                                "source cancellation must preserve its original token");
+
+                        if (sourceBacked)
+                        {
+                            await interceptor.Consumed.WaitAsync(TimeSpan.FromSeconds(5));
+                            Ensure(interceptor.Consumptions == 1,
+                                "source-backed invocation has exactly one physical result consumer");
+                        }
+                        Ensure(((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0,
+                            "logical invocation count is balanced");
+                        Ensure(client.State == SharpLinkConnectionState.Created,
+                            "short circuit must not create a transport connection");
+                    }
+                    finally
+                    {
+                        if (!published)
+                            interceptor.Publish(0, expectedError, default);
+                    }
                 }
-                else if (schedule == 2)
-                    clock.AdvanceWithoutRunningTimers(TimeSpan.FromSeconds(5));
+            }
+        }
+    }
 
-                if (outcome == 2)
-                    cancellation.Cancel();
-                interceptor.Publish(outcome, expectedError, cancellation.Token);
-                published = true;
-
-                int? value = null;
-                Exception? error = null;
-                try { value = await invocation.WaitAsync(TimeSpan.FromSeconds(5)); }
-                catch (Exception exception) { error = exception; }
-                if (schedule != 0)
-                    Ensure(error is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded },
-                        "late source outcome must not replace the frozen deadline");
-                else if (outcome == 0)
-                    Ensure(value == 73 && error is null, "source success before deadline");
-                else if (outcome == 1)
-                    Ensure(ReferenceEquals(error, expectedError), "source fault identity before deadline");
-                else
-                    Ensure(error is OperationCanceledException canceled &&
-                        canceled.CancellationToken == cancellation.Token,
-                        "source cancellation must preserve its original token");
-
+    private static async Task VerifyDirectRaceBoundaryAsync()
+    {
+        foreach (var sourceBacked in new[] { false, true })
+        {
+            foreach (var outcome in new[] { 0, 1, 2 })
+            {
+                var clock = new ManualTimeProvider();
+                var interceptor = new PendingShortCircuitInterceptor(sourceBacked);
+                using var cancellation = new CancellationTokenSource();
+                using var race = new UnaryInterceptorDeadlineRace(
+                    interceptor.CreateInvocation(), RpcDeadline.Create(TimeSpan.FromSeconds(5), clock), clock);
+                var ready = race.WaitForReadyAsync().AsTask();
+                Ensure(!ready.IsCompleted, "the direct owner is waiting for the source or timer");
+                clock.AdvanceWithoutRunningTimers(TimeSpan.FromSeconds(5));
+                cancellation.Cancel();
+                interceptor.Publish(outcome, new InvalidOperationException("exact-boundary fault"), cancellation.Token);
+                await ready.WaitAsync(TimeSpan.FromSeconds(5));
+                Ensure(!race.TryClaim(out _), "the absolute deadline wins even before its timer callback");
+                race.Dispose();
+                Ensure(clock.ActiveTimerCount == 0, "the direct owner releases its timer");
                 if (sourceBacked)
                 {
                     await interceptor.Consumed.WaitAsync(TimeSpan.FromSeconds(5));
-                    Ensure(interceptor.Consumptions == 1,
-                        "source-backed invocation has exactly one physical result consumer");
+                    Ensure(interceptor.Consumptions == 1, "the direct owner consumes its original source once");
                 }
-                Ensure(((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0,
-                    "logical invocation count is balanced");
-                Ensure(client.State == SharpLinkConnectionState.Created,
-                    "short circuit must not create a transport connection");
-            }
-            finally
-            {
-                if (!published)
-                    interceptor.Publish(0, expectedError, default);
             }
         }
     }
@@ -273,8 +315,11 @@ public class SharpLinkClientInterceptorDeadlineTests
             SharpLinkClientInvocationContext context, SharpLinkClientInvocationDelegate next)
         {
             Interlocked.Increment(ref _calls);
-            return sourceBacked ? new(this, _source.Version) : new(_task.Task);
+            return CreateInvocation();
         }
+
+        internal ValueTask<SharpLinkClientInvocationResult> CreateInvocation()
+            => sourceBacked ? new(this, _source.Version) : new(_task.Task);
 
         internal void Publish(int outcome, Exception fault, CancellationToken token)
         {

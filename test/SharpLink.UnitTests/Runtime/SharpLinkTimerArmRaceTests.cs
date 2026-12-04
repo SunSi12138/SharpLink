@@ -28,6 +28,18 @@ public class SharpLinkTimerArmRaceTests
             "specialized Unary wait must recheck absolute deadline after timer creation");
         Ensure(unaryProvider.ActiveTimerCount == 0 && !unarySource.Task.IsCompleted,
             "specialized timer is disposed without completing the source");
+
+        var directProvider = new AdvancingOnFirstTimerTimeProvider(TimeSpan.FromSeconds(5));
+        var directSource = new TaskCompletionSource<SharpLinkClientInvocationResult>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var directDeadline = RpcDeadline.Create(TimeSpan.FromSeconds(5), directProvider);
+        using var race = new UnaryInterceptorDeadlineRace(new(directSource.Task), directDeadline, directProvider);
+        await race.WaitForReadyAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        Ensure(!race.TryClaim(out _), "the direct race must recheck absolute expiry after timer creation");
+        race.Dispose();
+        Ensure(directProvider.ActiveTimerCount == 0 && !directSource.Task.IsCompleted,
+            "logical completion disposes only the timer, not the physical source");
+        directSource.SetResult(default);
     }
 
     [Test]
@@ -82,6 +94,20 @@ public class SharpLinkTimerArmRaceTests
         Ensure(!await unaryWait.WaitAsync(TimeSpan.FromSeconds(2)) &&
             unaryProvider.ActiveTimerCount == 0 && !unarySource.Task.IsCompleted,
             "specialized wait uses remaining budget after disarmed timer creation");
+
+        var directProvider = new AdvancingOnFirstTimerTimeProvider(TimeSpan.FromSeconds(2));
+        var directSource = new TaskCompletionSource<SharpLinkClientInvocationResult>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var directDeadline = RpcDeadline.Create(TimeSpan.FromSeconds(5), directProvider);
+        using var race = new UnaryInterceptorDeadlineRace(new(directSource.Task), directDeadline, directProvider);
+        var ready = race.WaitForReadyAsync().AsTask();
+        directProvider.Advance(TimeSpan.FromSeconds(3));
+        await ready.WaitAsync(TimeSpan.FromSeconds(2));
+        Ensure(!race.TryClaim(out _), "the direct race uses the remaining frozen budget");
+        race.Dispose();
+        Ensure(directProvider.ActiveTimerCount == 0 && !directSource.Task.IsCompleted,
+            "the direct race must detach its timer without completing the source");
+        directSource.SetResult(default);
     }
 
     private static async Task<Exception?> CaptureFailureAsync(Task task)

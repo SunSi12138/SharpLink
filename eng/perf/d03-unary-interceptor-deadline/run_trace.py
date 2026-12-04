@@ -41,8 +41,10 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--output", required=True, type=Path)
     p.add_argument("--meter", choices=("off", "on"), required=True)
+    p.add_argument("--mode", choices=("interceptor", "source-interceptor"), default="interceptor")
     args = p.parse_args()
     paired.METER = args.meter
+    paired.MODE = args.mode
     root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel"))
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -132,7 +134,7 @@ def main():
                 arm_record["receiptSha256"] = digest(receipt)
                 actual = json.loads(receipt.read_text())
                 if (actual["receipt"] != "PASS" or not actual["traceOnly"] or not actual["runtimePatch"].startswith("10.")
-                        or actual["interceptorExperimentMode"] != "interceptor" or actual["meterMode"] != args.meter):
+                        or actual["interceptorExperimentMode"] != args.mode or actual["meterMode"] != args.meter):
                     raise RuntimeError(f"{label} trace child did not produce a .NET 10 valid receipt")
                 reader_error = None
                 try:
@@ -155,6 +157,9 @@ def main():
                     raise RuntimeError(f"{label} trace is incomplete; see persisted summary") from reader_error
                 if label == "A" and not any(t["category"] in ("deadline-linked-cts", "deadline-wait-proxy") for t in result["types"]):
                     raise RuntimeError("baseline did not observe the targeted deadline waiter allocations")
+                if label == "A" and args.mode == "source-interceptor" and not any(
+                        t["category"] == "value-task-as-task" for t in result["types"]):
+                    raise RuntimeError("source-backed bridge was not observed in baseline; no bridge attribution")
             report["status"] = "DIAGNOSTIC_VALID_NOT_EXACT_BYTES"
             save()
             return 0

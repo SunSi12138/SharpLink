@@ -24,3 +24,31 @@ Release .NET 10 JIT, c8, 32,768 warmup RPCs per worker, two fixed long windows o
 `python3 eng/perf/d03-unary-interceptor-deadline/run_paired.py --baseline 06c83d9e34a377cb9bf6572cdf484b1c036fba44 --review-host hosted --mode interceptor --meter off --output /tmp/d03-paired`
 
 No automatic merge. Keep #1071 D03/CI01 open until the remaining bridge/ownership work and full evidence are resolved.
+
+
+## R1 immutable result — 4f2b1b84, dev 06c83d9e
+
+[Original workflow 47282102580](https://github.com/SunSi12138/SharpLink/actions/runs/47282102580). All 2405 Unit and 773 Integration tests passed; both allocation traces passed, with 655360 real RPCs/arm, complete markers and zero lost events or missing RPC stacks. Linked CTS and cancellable Task proxy no longer appeared in candidate samples. This is allocation-site evidence, not exact-byte attribution.
+
+- [Meter Off](https://github.com/SunSi12138/SharpLink/actions/runs/47282102580/job/144872345089): pending AB 1776.016239 -> 1456.024441 B/RPC, QPS +3.42%, CPU -2.74%; BA 1776.017746 -> 1456.024326, QPS +1.38%, CPU -1.85%. Both passed. Sync A/A QPS +3.07% exceeds 3%; stopped before sync AB/BA.
+- [Meter On](https://github.com/SunSi12138/SharpLink/actions/runs/47282102580/job/144872345090): pending AB 1968.027626 -> 1648.023281 B/RPC; BA 1968.022789 -> 1648.005711. Both passed allocation/CPU/QPS. Sync AB 1967.993259 -> 1647.995033 B/RPC, QPS -3.93%; STOP_AB, no BA or untimed comparison.
+- [Plain guard](https://github.com/SunSi12138/SharpLink/actions/runs/47282102580/job/144872345066): pending directions passed; sync A/A QPS -3.34%; no sync AB/BA.
+- [PR Fast](https://github.com/SunSi12138/SharpLink/actions/runs/47282141910): test nested foreach indentation failed formatting; allocation gate c1 range 410.272..460.634 B/op, median 432.022, spread 50.362 > 50. Preserve both failures; no evidence the spread is caused by interceptor changes. All other allocation budgets passed; 47 Push / 5 Observable instruments raw zero. Other official PR workflows passed.
+
+R1 therefore remains unqualified for adoption. About 320 B/RPC savings in both pending profiles justify the next **distinct** candidate, not relabeling or rerunning R1 to select a pass.
+
+## R2 — direct ValueTask rendezvous with an unpooled owner
+
+Keep actual dev 06c83d9e and R1 as explicitly pinned independent comparisons. No new public API, no retry changes. For pending timed Client Unary only, select a one-shot UnaryInterceptorDeadlineRace when the actual provider is TimeProvider.System. Preserve R1 specialized Task wait for custom providers and original behavior for other RPC shapes, untimed and already-successful operations.
+
+The direct owner registers exactly one original configured ValueTask awaiter, consumes its result/fault/cancellation even after logical expiry, and publishes neutral readiness through ManualResetValueTaskSourceCore. The logical consumer rechecks the frozen deadline before claiming source outcome. The owner retains its one timer and disarms/disposes it, serializes publication and logical disposal, detaches the stored readiness continuation after consumption, clears the source awaiter on its callback, and ignores queued timer callbacks after closure. No pooled owner reuse or timer recycling. This is intended to remove AsTask bridging (where the underlying source actually needs a bridge), separate AbsoluteDeadlineSignal/TCS/Task, Task.WhenAny and specialized timer async wait state machine on the System route. It introduces its own owner/gate/callback; exact net savings and scheduling costs require measurement. A direct Task-backed pass-through need not allocate AsTask in the baseline; don't attribute its savings to a missing bridge.
+
+Fix original formatting by using explicitly braced nested loops. Keep original 18 custom-clock logical races, add real System clock cases (Task/source-backed, success/fault/cancel before deadline and late physical publication after real expiry), six deterministic direct-owner exact-boundary source outcomes, and controlled CreateTimer/Change/normal disposal tests. Discovery counts unchanged. These tests are not claimed passed until CI receipts. Actual retained heap and tail latency remain open; do not pool the owner until physical callback exit and bounded retention are demonstrated.
+
+R2 workflow:
+- Fresh dev -> R2 pair for original direct interceptor Meter Off/On and ordinary Unary guard; same predeclared thresholds and original receipt predicates.
+- Independent R1 -> R2 pair for direct interceptor and a real next(context) pooled source-backed fixture, Meter Off. The source-backed fixture is identical in both arms; its added pooled async helper is a measurement overlay, not shipping code. Source-backed baseline trace must actually observe ValueTaskSourceAsTask before asserting bridge attribution.
+- Separate trace arms for direct Meter Off/On and pooled source-backed Meter Off. Allocation samples never replace untraced exact windows.
+- Preserve R1 raw artifacts, all failures, prior gates, exact raw-zero predicate and actual per-window handler/interceptor/physical-drain witnesses. No automatic merge; full final qualification remains open.
+
+New R2 evidence pending. No local .NET build or performance measurement.

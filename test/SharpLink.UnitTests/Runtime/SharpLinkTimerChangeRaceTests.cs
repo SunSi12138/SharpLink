@@ -83,6 +83,19 @@ public class SharpLinkTimerChangeRaceTests
         Ensure(unaryProvider.CallbackCount == 1 && unaryProvider.ActiveTimerCount == 0 &&
             unaryProvider.DisposeCount == 1 && !unarySource.Task.IsCompleted,
             "specialized wait preserves a single timer owner and leaves physical source untouched");
+
+        var directProvider = new AdvancingOnChangeTimeProvider(TimeSpan.FromSeconds(5), fireDuringChange: true);
+        var directSource = new TaskCompletionSource<SharpLinkClientInvocationResult>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var directDeadline = RpcDeadline.Create(TimeSpan.FromSeconds(5), directProvider);
+        using var race = new UnaryInterceptorDeadlineRace(new(directSource.Task), directDeadline, directProvider);
+        await race.WaitForReadyAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        Ensure(!race.TryClaim(out _), "the direct race must let absolute expiry win during timer Change");
+        race.Dispose();
+        Ensure(directProvider.CallbackCount == 1 && directProvider.ActiveTimerCount == 0 &&
+            directProvider.DisposeCount == 1 && !directSource.Task.IsCompleted,
+            "callback and post-arm expiry must share one timer owner");
+        directSource.SetResult(default);
     }
 
     [Test]
@@ -127,6 +140,20 @@ public class SharpLinkTimerChangeRaceTests
             "specialized wait preserves source success before deadline");
         Ensure(unaryProvider.ActiveTimerCount == 0 && unaryProvider.DisposeCount == 1,
             "specialized wait disposes the owned timer exactly once");
+
+        var directProvider = new AdvancingOnChangeTimeProvider(TimeSpan.Zero);
+        var directSource = new TaskCompletionSource<SharpLinkClientInvocationResult>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var directDeadline = RpcDeadline.Create(TimeSpan.FromSeconds(5), directProvider);
+        using var race = new UnaryInterceptorDeadlineRace(new(directSource.Task), directDeadline, directProvider);
+        var ready = race.WaitForReadyAsync().AsTask();
+        directSource.SetResult(new SharpLinkClientInvocationResult(73));
+        await ready.WaitAsync(TimeSpan.FromSeconds(2));
+        Ensure(race.TryClaim(out var result) && result.GetValue<int>() == 73,
+            "the direct owner preserves the original successful source result");
+        race.Dispose();
+        Ensure(directProvider.ActiveTimerCount == 0 && directProvider.DisposeCount == 1,
+            "the direct owner disposes its timer once on source success");
     }
 
     private static async Task<Exception?> ObserveAsync(Task task)

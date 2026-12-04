@@ -15,7 +15,7 @@ if (root.GetProperty("receipt").GetString() != "PASS" ||
     !root.GetProperty("traceOnly").GetBoolean() ||
     root.GetProperty("profile").GetString() != "pending-timed" ||
     root.GetProperty("meterMode").GetString() is not ("off" or "on") ||
-    root.GetProperty("interceptorExperimentMode").GetString() != "interceptor")
+    root.GetProperty("interceptorExperimentMode").GetString() is not ("interceptor" or "source-interceptor"))
     throw new InvalidOperationException("Trace-only M01 correctness receipt is not valid.");
 
 var requestedWindows = root.GetProperty("samples").EnumerateArray().Select(s =>
@@ -163,6 +163,8 @@ static string Categorize(string type, List<string> frames)
         return "deadline-linked-cts";
     if (deadlineWait && type.Contains("CancellationPromise", StringComparison.Ordinal))
         return "deadline-wait-proxy";
+    if (type.Contains("UnaryInterceptorDeadlineRace", StringComparison.Ordinal))
+        return "direct-deadline-rendezvous";
     if (type.Contains("AbsoluteDeadlineSignal", StringComparison.Ordinal))
         return "absolute-deadline-signal";
     if (type.Contains("ValueTaskSourceAsTask", StringComparison.Ordinal))
