@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Diagnostics;
 using System.Diagnostics.Tracing;
 using System.Runtime.CompilerServices;
@@ -43,6 +44,7 @@ public static class C03AllocationProbe
     private static long s_gate = Closed;
     private static int s_nextWindow;
     private static bool s_enabled;
+    private static byte[]? s_calibrationEscape;
     [ThreadStatic] private static int t_window;
     [ThreadStatic] private static int t_site;
     [ThreadStatic] private static long t_children;
@@ -197,26 +199,26 @@ public static class C03AllocationProbe
         var warm = BeginWindow();
         using (Enter(Site.CalibrateParent))
         {
-            GC.KeepAlive(new byte[128]);
+            Volatile.Write(ref s_calibrationEscape, new byte[128]);
             using (Enter(Site.CalibrateChild))
-                GC.KeepAlive(new byte[512]);
+                Volatile.Write(ref s_calibrationEscape, new byte[512]);
         }
         Probe(false);
         Probe(true);
         _ = CloseWindow(warm);
         _ = Snapshot(warm, 0);
         var childBefore = GC.GetAllocatedBytesForCurrentThread();
-        GC.KeepAlive(new byte[512]);
+        Volatile.Write(ref s_calibrationEscape, new byte[512]);
         var expectedChild = GC.GetAllocatedBytesForCurrentThread() - childBefore;
         var parentBefore = GC.GetAllocatedBytesForCurrentThread();
-        GC.KeepAlive(new byte[128]);
+        Volatile.Write(ref s_calibrationEscape, new byte[128]);
         var expectedParent = GC.GetAllocatedBytesForCurrentThread() - parentBefore;
         var measured = BeginWindow();
         using (Enter(Site.CalibrateParent))
         {
-            GC.KeepAlive(new byte[128]);
+            Volatile.Write(ref s_calibrationEscape, new byte[128]);
             using (Enter(Site.CalibrateChild))
-                GC.KeepAlive(new byte[512]);
+                Volatile.Write(ref s_calibrationEscape, new byte[512]);
         }
         for (var i = 0; i < 64; i++)
         {
@@ -226,13 +228,28 @@ public static class C03AllocationProbe
         var result = Snapshot(measured, CloseWindow(measured));
         var parent = result.Sites[(int)Site.CalibrateParent];
         var child = result.Sites[(int)Site.CalibrateChild];
-        if (parent.ExclusiveBytes != expectedParent || child.ExclusiveBytes != expectedChild ||
+        Volatile.Write(ref s_calibrationEscape, null);
+        if (expectedParent <= 0 || expectedChild <= 0 ||
+            parent.ExclusiveBytes != expectedParent || child.ExclusiveBytes != expectedChild ||
             parent.InclusiveBytes != expectedParent + expectedChild ||
             parent.Calls != 1 || child.Calls != 1 ||
             result.Sites[(int)Site.CalibrateEarly].Calls != 64 ||
             result.Sites[(int)Site.CalibrateLate].Calls != 64)
             throw new InvalidOperationException("Scoped allocation calibration failed.");
         s_enabled = enable;
+        return result;
+    }
+
+    public static Window CalibrateArrayEvents()
+    {
+        var pool = ArrayPool<byte>.Create(maxArrayLength: 4096, maxArraysPerBucket: 1);
+        var warm = BeginWindow();
+        byte[] first;
+        using (Enter(Site.ArrayPoolOutside)) first = pool.Rent(4096);
+        var result = Snapshot(warm, CloseWindow(warm));
+        pool.Return(first);
+        if (result.Sites[(int)Site.ArrayPoolOutside].Array4096Events != 1)
+            throw new InvalidOperationException("Expected one exact ArrayPool allocation event from fresh private pool.");
         return result;
     }
 
@@ -250,8 +267,9 @@ public static class C03AllocationProbe
         protected override void OnEventWritten(EventWrittenEventArgs data)
         {
             if (data.EventId != 2 || data.Payload is not { Count: 5 } p ||
-                p[1] is not int length || p[4] is not int reason)
+                p[1] is not int length)
                 return;
+            var reason = p[4] switch { int value => value, Enum value => Convert.ToInt32(value), _ => -1 };
             if (t_window == 0)
             {
                 using var outside = Enter(Site.ArrayPoolOutside);
