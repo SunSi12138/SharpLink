@@ -222,3 +222,14 @@ total, consistent mechanism; C1 strict zero inconclusive. All windows scoped
 consistent and zero open scopes at close. Scope instrumentation changes race
 frequencies (see disabled control), so do not project shares onto unmodified
 runs or subtract the listener overhead. Preserve all raw receipts.
+
+
+Initial review workflow [47251607229](https://github.com/SunSi12138/SharpLink/actions/runs/47251607229):
+all four JIT jobs passed, each with TPL Off and On (net10.0 runtime 10.0.15,
+net11.0 runtime 11.0.0; Release and Debug). Each actual generated-stub process
+reported 258 bridge entries, 32 completed overflow builders and 64 retained;
+TPL On had 97 operation starts and 32 operation ends, with per-builder ID assertions
+passing. Debugger was not attached. NativeAOT and residency jobs failed before
+checkout/build due to a misspelled upload-artifact commit (missing character).
+Correct only those two workflow action pins to the existing valid repository pin.
+Preserve the first receipts and startup failures. No runtime/fixture changes.
