@@ -2,6 +2,7 @@
 """ReadStart type evidence, on exact merged #1073; no shipping source changes."""
 import argparse
 import collections
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -11,9 +12,14 @@ import tempfile
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "c03-post1073-residual-ownership"))
-import run as ownership
-from run import BASE, POOL, WRITER, TRANSPORT, RUNTIME_PROJECT, PROBE, REPEATS, stable, git, run, digest, edit, edit_once
+PRIOR_DRIVER = HERE.parent / "c03-post1073-residual-ownership" / "run.py"
+spec = importlib.util.spec_from_file_location("c03_ownership_driver", PRIOR_DRIVER)
+if spec is None or spec.loader is None:
+    raise RuntimeError("cannot load the pinned ownership driver")
+ownership = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = ownership
+spec.loader.exec_module(ownership)
+from c03_ownership_driver import BASE, POOL, WRITER, TRANSPORT, RUNTIME_PROJECT, PROBE, REPEATS, stable, git, run, digest, edit
 
 IDENTITY = Path("src/SharpLink.Runtime/C03ReadIdentity.cs")
 CALIBRATION = Path("test/SharpLink.Benchmarks/C03ReadStartCalibration.cs")
