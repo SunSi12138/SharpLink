@@ -93,3 +93,30 @@ or from a distant stack frame. A trace failure remains preserved.
 4. Call-state residual growth and unassigned bytes remain subsequent
    diagnostic work if not covered here. No automatic qualification,
    subtraction, production preallocation, optimization, or merge.
+
+## Diagnostic-only repair after run 47348160008
+
+The first census jobs stopped before the measurement on a test-only wrong
+module attribute (`evidence.FIXTURE` instead of `evidence.stable.FIXTURE`).
+Correct the reference; preserve both source-anchor tests and all eight
+census arms, unchanged workload and exact accounting.
+
+The original two traces did run 20,971,520 RPCs each, with 102/102 markers
+and zero lost events. Each recorded two sampled warmup RPC allocations
+but no sampled measured RPC allocation. Archived trace-only receipt totals
+(including marker costs, NOT qualifying allocation evidence): pending
+15,032 B and sync 12,552 B. Both original trace jobs correctly remained
+inconclusive for allocation-type attribution. Preserve their artifacts
+and decisions at the original commit and run.
+
+Distinguish trace acquisition integrity from attribution coverage in the
+new reader. Require complete markers, no loss, no measured RPC tick
+without a stack, and a positive sampler witness (a real warmup or measured
+RPC allocation tick with a stack). A complete trace with a working sampler
+but zero measured ticks is explicitly `TRACE_COMPLETE_NO_MEASURED_TICKS`.
+That permits the diagnostic acquisition task to finish successfully, but
+leaves type attribution unresolved. Missing markers, lost events, missing
+measured stacks or absent sampler witness still fail. Record raw trace
+bytes separately without subtracting trace overhead. The exact counts
+in the independent census remain the primary evidence; no change to the
+strict-zero predicate, product, workload, or production performance gates.

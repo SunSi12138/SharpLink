@@ -53,7 +53,7 @@ class ResidualEvidenceTests(unittest.TestCase):
                 self.assertIn("RecordNew(observation, shell, activation)", pool)
                 self.assertEqual("C03BeginLease(_c03)" in pool, inventory)
                 self.assertEqual("C03EndLease(null)" in writer, inventory)
-                self.assertIn("CaptureC03Residual", (target / evidence.FIXTURE).read_text())
+                self.assertIn("CaptureC03Residual", (target / evidence.stable.FIXTURE).read_text())
                 self.assertIn("ReadAwaitStart", (target / evidence.TRANSPORT).read_text())
 
     def test_trace_reader_supports_both_profiles(self):
@@ -66,6 +66,25 @@ class ResidualEvidenceTests(unittest.TestCase):
             self.assertIn('is not ("pending-timed" or "sync-timed")', text)
             self.assertIn("transport-read-stack", text)
             self.assertIn("(pending ? expected : 0)", text)
+            self.assertIn("TRACE_COMPLETE_NO_MEASURED_TICKS", text)
+            self.assertIn("&& samplerObserved;", text)
+            self.assertNotIn("&& rpc.Length != 0", text)
+
+    def test_trace_receipt_distinguishes_no_samples_from_invalid_collection(self):
+        good = dict(status="DIAGNOSTIC_VALID_NOT_EXACT_BYTES",
+                    measuredRpcOperations=run_trace.REPEATS * evidence.stable.PER_WORKER * 5 * 8,
+                    eventsLost=0, rpcTicksWithoutStack=0, markerComplete=True,
+                    samplerObserved=True, rpcTicks=1, warmupRpcTicks=2,
+                    warmupRpcTicksWithStack=2)
+        self.assertEqual(run_trace.validate_trace_summary(good), "DIAGNOSTIC_VALID_NOT_EXACT_BYTES")
+        no_ticks = dict(good, status="TRACE_COMPLETE_NO_MEASURED_TICKS", rpcTicks=0)
+        self.assertEqual(run_trace.validate_trace_summary(no_ticks), "TRACE_COMPLETE_NO_MEASURED_TICKS")
+        for changes in (dict(eventsLost=1), dict(rpcTicksWithoutStack=1),
+                        dict(markerComplete=False), dict(samplerObserved=False),
+                        dict(measuredRpcOperations=0), dict(warmupRpcTicksWithStack=0),
+                        dict(status="DIAGNOSTIC_VALID_NOT_EXACT_BYTES")):
+            with self.subTest(changes=changes), self.assertRaises(RuntimeError):
+                run_trace.validate_trace_summary(dict(no_ticks, **changes))
 
 
 if __name__ == "__main__":

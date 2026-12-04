@@ -37,7 +37,41 @@ def configure_reader(reader):
                         f.Contains("PooledByteBufferWriter", StringComparison.Ordinal)))
         return "packet-writer-stack";
     // The allocated type is stronger evidence than a distant caller on the stack.''')
+    # A complete low-allocation trace may have no sampled measured RPC
+    # allocation. Retain that outcome separately from collection corruption,
+    # and require a real allocation stack in warmup or measurement as a
+    # positive witness that the sampler was actually active.
+    text = edit_once(text,
+                     "bool valid = markerComplete && log.EventsLost == 0 && rpc.Length != 0 && rpcTicksWithoutStack == 0;",
+                     """var warmupRpc = ticks.Where(t => windows[t.WindowIndex].Warmup &&
+    windows[t.WindowIndex].Kind == "rpc").ToArray();
+var warmupRpcTicksWithStack = warmupRpc.Count(t => t.Frames.Length != 0);
+var samplerObserved = warmupRpcTicksWithStack != 0 || rpc.Any(t => t.Frames.Length != 0);
+bool valid = markerComplete && log.EventsLost == 0 && rpcTicksWithoutStack == 0 && samplerObserved;""")
+    text = edit_once(text, 'Status = valid ? "DIAGNOSTIC_VALID_NOT_EXACT_BYTES" : "INCONCLUSIVE",',
+                     '''Status = !valid ? "INCONCLUSIVE" : rpc.Length == 0
+        ? "TRACE_COMPLETE_NO_MEASURED_TICKS" : "DIAGNOSTIC_VALID_NOT_EXACT_BYTES",
+    SamplerObserved = samplerObserved,
+    WarmupRpcTicks = warmupRpc.Length,
+    WarmupRpcTicksWithStack = warmupRpcTicksWithStack,''')
     p.write_text(text)
+
+
+def validate_trace_summary(summary):
+    expected = REPEATS * stable.PER_WORKER * 5 * 8
+    status = summary["status"]
+    ticks = summary["rpcTicks"]
+    warm = summary["warmupRpcTicks"]
+    warm_stacks = summary["warmupRpcTicksWithStack"]
+    if (summary["measuredRpcOperations"] != expected or summary["eventsLost"] != 0
+            or summary["rpcTicksWithoutStack"] != 0 or not summary["markerComplete"]
+            or not summary["samplerObserved"] or ticks < 0 or not 0 <= warm_stacks <= warm
+            or (ticks == 0 and warm_stacks == 0)):
+        raise RuntimeError("invalid sampled trace receipt")
+    required = "TRACE_COMPLETE_NO_MEASURED_TICKS" if ticks == 0 else "DIAGNOSTIC_VALID_NOT_EXACT_BYTES"
+    if status != required:
+        raise RuntimeError("inconsistent sampled trace status")
+    return status
 
 
 def main():
@@ -113,16 +147,36 @@ def main():
                 print((out / "reader.log").read_text(errors="replace")[-20000:], flush=True)
                 raise
             summary = json.loads((out / "summary.json").read_text())
-            if (summary["measuredRpcOperations"] != REPEATS * stable.PER_WORKER * 5 * 8
-                    or summary["eventsLost"] or summary["rpcTicksWithoutStack"] or not summary["markerComplete"]):
-                raise RuntimeError("invalid sampled trace receipt")
+            status = validate_trace_summary(summary)
+            raw = json.loads(receipt.read_text())
+            if raw["receipt"] != "PASS" or raw["strictZero"] != "NOT_QUALIFYING_TRACE":
+                raise RuntimeError("trace-only raw receipt is not valid")
+            rpc_windows = [sample for sample in raw["samples"] if sample["kind"] == "rpc"]
+            if (len(rpc_windows) != REPEATS * 2
+                    or sum(sample["requested"] for sample in rpc_windows) != summary["measuredRpcOperations"]):
+                raise RuntimeError("raw trace window count mismatch")
+            # These bytes include trace markers and are never qualification
+            # bytes. Do not subtract even a known trace marker cost.
+            raw_trace_bytes = {
+                "classification": "TRACE_ONLY_NOT_QUALIFYING",
+                "rawRpcBytes": sum(sample["totalBytes"] for sample in rpc_windows),
+                "rawRpcBytesPerWindow": [sample["totalBytes"] for sample in rpc_windows],
+                "rawHarnessBytes": sum(sample["totalBytes"] for sample in raw["samples"]
+                                       if sample["kind"] == "harness"),
+                "strictZero": raw["strictZero"],
+            }
+            (out / "raw-trace-bytes.json").write_text(json.dumps(raw_trace_bytes, indent=2) + "\n")
             windows = {w["index"]: w for w in summary["windows"]}
             ticks = [t for t in json.loads((out / "ticks.json").read_text())
                      if not windows[t["windowIndex"]]["warmup"] and windows[t["windowIndex"]]["kind"] == "rpc"]
+            if len(ticks) != summary["rpcTicks"]:
+                raise RuntimeError("sampled tick list does not reconcile with summary")
             focused = [t for t in ticks if t["category"] in ("transport-read-stack", "packet-writer-stack",
                                                             "call-state-object-or-retained-array")]
             print("TraceSummary", json.dumps(summary), flush=True)
+            print("RawTraceBytes", json.dumps(raw_trace_bytes), flush=True)
             print("FocusedTypesAndStacks", json.dumps(focused), flush=True)
+            print("TraceCoverage", status, flush=True)
             print("ReadTypeEvidence", "SAMPLED_STACK_PRESENT" if any(
                 t["category"] == "transport-read-stack" for t in focused)
                 else "UNRESOLVED_NO_SAMPLED_READ_STACK", flush=True)
