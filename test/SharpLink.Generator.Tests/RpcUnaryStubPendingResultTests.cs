@@ -33,8 +33,13 @@ public partial class RpcAnalyzerTests
         Ensure(CountOccurrences(stub, "if (__UnaryResultPool<int>.Enabled)") == 2 &&
                CountOccurrences(stub, "__UnaryResultPool<int>.WriteAsync(") == 2 &&
                CountOccurrences(stub, "PoolingAsyncValueTaskMethodBuilder") == 1 &&
-               stub.Contains("!typeof(__UnaryResultPool<TResult>).IsCollectible", StringComparison.Ordinal),
-            "use one private helper for typed unary ValueTask responses already using a bound interface codec; preserve the collectible fallback");
+               stub.Contains("!typeof(__UnaryResultPool<TResult>).IsCollectible", StringComparison.Ordinal) &&
+               stub.Contains("ManualResetValueTaskSourceCore<bool>", StringComparison.Ordinal) &&
+               stub.Contains("SlotsPerShard = 8", StringComparison.Ordinal) &&
+               stub.Contains("ExecutionContext.Run(context, CompleteContext, this)", StringComparison.Ordinal) &&
+               stub.Contains("Interlocked.Or(ref _lifetime, ProducerExited) == ConsumerExited", StringComparison.Ordinal) &&
+               stub.Contains("Interlocked.Or(ref _lifetime, ConsumerExited) == ProducerExited", StringComparison.Ordinal),
+            "use one bounded private result owner per stub/result type, with explicit context and publication/consumption join; preserve collectible fallback");
         const string sync = "if (pending.IsCompletedSuccessfully)";
         var firstSync = stub.IndexOf(sync, StringComparison.Ordinal);
         var firstResult = stub.IndexOf("var result = pending.Result;", StringComparison.Ordinal);
