@@ -3,9 +3,7 @@ on:
   push:
     branches:
       - 'evidence/c03-residual-allocation'
-    paths:
-      - 'eng/perf/c03-residual-allocation/**'
-      - '.github/workflows/c03-residual-allocation.yml'
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
