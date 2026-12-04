@@ -481,22 +481,34 @@ internal sealed partial class ServerCallCancellationState : IDisposable
     }
 
     private static ServerCallCancellationState? TakeRetained()
+        => TakeRetained(PoolShards, Environment.CurrentManagedThreadId & ShardMask);
+
+    // The explicit shard set lets race tests exercise this same lookup against an
+    // isolated pool. The optional test seam is reached only outside shard gates.
+    internal static ServerCallCancellationState? TakeRetained(
+        RetainedShard[] shards, int home, Action? beforeContendedRetry = null)
     {
-        var home = Environment.CurrentManagedThreadId & ShardMask;
-        var local = PoolShards[home];
+        var local = shards[home];
         lock (local.Gate)
         {
             if (local.Count != 0)
                 return local.PopUnderGate();
         }
 
-        // Observe every other stripe at most once. A busy or transiently empty donor
-        // does not block the caller; an ordinary new-state fallback is still safe.
+        // Preserve the nonblocking donor fast path. Distinguish a nonempty
+        // observation whose lock was busy from a donor observed empty.
+        var contended = 0;
         for (var offset = 1; offset < ShardCount; offset++)
         {
-            var donor = PoolShards[(home + offset) & ShardMask];
-            if (Volatile.Read(ref donor.Count) == 0 || !donor.Gate.TryEnter())
+            var index = (home + offset) & ShardMask;
+            var donor = shards[index];
+            if (Volatile.Read(ref donor.Count) == 0)
                 continue;
+            if (!donor.Gate.TryEnter())
+            {
+                contended |= 1 << index;
+                continue;
+            }
 
             try
             {
@@ -509,6 +521,27 @@ internal sealed partial class ServerCallCancellationState : IDisposable
             }
         }
 
+        if (contended == 0)
+            return null;
+
+        // Only a failed complete scan with observed contention pays this cost.
+        // Recheck each previously busy donor at most once under its gate.
+        // Never nest gates, retry indefinitely, or wait on an empty observation.
+        beforeContendedRetry?.Invoke();
+        for (var offset = 1; offset < ShardCount; offset++)
+        {
+            var index = (home + offset) & ShardMask;
+            if ((contended & (1 << index)) == 0)
+                continue;
+            var donor = shards[index];
+            lock (donor.Gate)
+            {
+                if (donor.Count != 0)
+                    return donor.PopUnderGate();
+            }
+        }
+
+        // The pool may really have become empty while the donor scan raced.
         return null;
     }
 
@@ -548,7 +581,7 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         }
     }
 
-    private sealed class RetainedShard
+    internal sealed class RetainedShard
     {
         internal readonly Lock Gate = new();
         internal int Count;

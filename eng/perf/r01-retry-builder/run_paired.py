@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import tempfile
 
-BASELINE = "06c83d9e34a377cb9bf6572cdf484b1c036fba44"
+BASELINE = "bd38fe250ac9d94fdf5bbf0ed81f0d2b81877077"
 PRODUCT_FILES = sorted([
     "src/SharpLink.Client/RetryValueTaskMethodBuilder.cs",
     "src/SharpLink.Client/SharpLinkClient.Invokers.cs",

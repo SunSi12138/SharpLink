@@ -400,3 +400,18 @@ tail/heap qualification remain open. Do not merge.
 Product `9d36a0433591a71e236c64e509b6f94e8fe22da8` adds one prepared idempotent Unary case to the existing one-attempt completion path. The captured retry generation must be disabled and the invocation must have no telemetry, client interceptor, or endpoint admission policy. Its pending operation owns logical completion through the existing terminal path. The generation regression exercises cancellation and drain alongside policy transitions and deferred consumption, with the same discovery census.
 
 Local Release verification passed 37 focused unit cases and two collectible generated RPC integration cases. The R4 local receipts, CPU failures and A/A results are retained. The frozen Dev, benchmark inputs, thresholds and A/A → AB → BA stopping order apply to the new candidate. R5 performance qualification is pending.
+
+### R5 requalification on Dev bd38fe25
+
+Dev `bd38fe250ac9d94fdf5bbf0ed81f0d2b81877077` includes #1073's server cancellation-state pool change.
+The product-only revision `62180a231df9b200c89cfef7d658baa5cc869efb` carries the same R5 client changes on
+that Dev. This PR head adds the integration coverage and uses the same `src`
+tree as the product-only revision. The existing experiment scripts pin both
+revisions and check benchmark input identity. Earlier receipts stay attached
+to their original commits.
+
+The local TCP run separates Client and Server across CCDs and runs c8 and c1
+serially. The c8 Retry Meter On sync-timed profile uses two 2,097,152-RPC long
+windows per arm, following the preregistered R5 retest. Other local profiles,
+hosted profiles, collection controls and acceptance thresholds keep their
+existing settings. This update starts a new qualification run.
