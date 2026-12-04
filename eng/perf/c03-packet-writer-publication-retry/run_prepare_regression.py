@@ -67,9 +67,8 @@ def main():
     head = git(root, "rev-parse", "HEAD")
     if git(root, "status", "--porcelain") or git(root, "merge-base", BASE, head) != BASE:
         raise RuntimeError("expected clean candidate on pinned merged #1073")
-    if git(root, "diff", "--name-only", BASE, head, "--", "src").splitlines() != [
-            "src/SharpLink.Runtime/BufferWriterPool.cs"]:
-        raise RuntimeError("unexpected production changes")
+    if git(root, "rev-parse", f"{BASE}:src") != git(root, "rev-parse", f"{head}:src"):
+        raise RuntimeError("the repaired fixture must not change shipping source")
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     fixture = (root / FIXTURE).read_bytes()

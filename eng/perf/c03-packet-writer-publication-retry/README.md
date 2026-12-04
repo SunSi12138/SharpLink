@@ -1,3 +1,59 @@
+# C03 packet writer publication retry — rejected experiment (archived)
+
+**Decision: withdraw the production change.** On exact frozen merged #1073 dev
+`bd38fe250ac9d94fdf5bbf0ed81f0d2b81877077`, the final experiment
+[47303952059](https://github.com/SunSi12138/SharpLink/actions/runs/47303952059)
+used 10,485,760 measured RPCs per arm. In the independent instrumented census:
+
+| Profile/order | A new writers | B new writers | A/B positive-count misses | B recovered |
+|---|---:|---:|---:|---:|
+| pending AB | 3 | 4 | 0/0 | 0 |
+| pending BA | 3 | 3 | 0/0 | 0 |
+| sync AB | 2 | 5 | 0/0 | 0 |
+| sync BA | 4 | 5 | 0/0 | 0 |
+
+All 29 writer creations observed across 83,886,080 measured RPCs were
+zero-count observations, with 40 B shell and 1,048 B activation extents.
+No growth rent allocations; no evidence of the targeted positive-count
+publication race. Both census decisions INCONCLUSIVE_TARGET_NOT_REPRODUCED.
+Pending raw non-regression passed, sync STOP_PAIRED (AB long-window
+increase 0.0031681 B/RPC, all-window increase 0.0024307 B/RPC). Raw strict
+zero failed. No causal attribution of unrelated process bytes.
+
+The original executable experiment and tests are preserved at pinned
+commit `54187998c6588ceca5faba97684c398b952f4f84`. Check out that commit
+to reproduce the historical paired/census scripts. They intentionally
+reject this restored product tree; do not reinterpret them as active
+qualification of the reverted branch. The original driver and driver tests
+are retained here as archival diagnostic code, not invoked by current CI.
+Earlier failed/inconclusive runs 47291712645 and 47294891508 are retained.
+
+## Retained integration repair
+
+The same final run passed all ordinary workflows, 2411/2411 unit tests
+(with the three rejected retry tests), 773/773 integration tests and
+12/12 focused repetitions on each base/candidate. Retain the explicit
+two-endpoint client readiness barrier, exact original Prepare assertions,
+failure counts and published retirement barrier. The old failure's precise
+clause was not logged, but the missing precondition was real.
+
+Restore the buffer pool, its three experiment-only tests, and the four
+historical exact suite count scripts plus meta-test to the exact base blobs.
+Run ordinary correctness checks and focused 12/12 + 12/12 checks on the
+repaired test against identical shipping source; the old rejected
+performance gates are no longer active on this test-only PR. No new
+production allocation or performance claim.
+
+## Follow-up
+
+Investigate actual writer peak demand and returned/retained/outstanding
+ownership, and the observed 216 B ReadStart scope, on the merged base
+in a separate diagnostic-only branch. No preallocation, exclusion or
+measurement-mode change until the cause is supported.
+
+<details>
+<summary>Original preregistration and repair history (archived)</summary>
+
 # C03 packet-writer counted publication retry
 
 Frozen base: merged #1073 dev bd38fe250ac9d94fdf5bbf0ed81f0d2b81877077.
@@ -110,3 +166,5 @@ This checks repaired fixture behavior independently of writer changes,
 not whether the historical compound failure can be reproduced. Keep the
 full integration suite as a mandatory gate. Both focused and full tests
 must pass before allocation/performance jobs start.
+
+</details>

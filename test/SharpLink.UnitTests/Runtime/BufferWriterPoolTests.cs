@@ -1,6 +1,3 @@
-using System.Collections.Concurrent;
-using System.Threading;
-
 namespace SharpLink.UnitTests.Runtime;
 
 public class BufferWriterPoolTests
@@ -140,43 +137,6 @@ public class BufferWriterPoolTests
         reused.Advance(64);
         Ensure(reused.WrittenCount == 64, "a later unbounded lease must not inherit the prior limit");
         pool.Return(reused);
-    }
-
-    [Test]
-    public void CountedReturnPublishedAfterInitialMissCanBeBorrowed()
-    {
-        var queue = new ConcurrentQueue<PooledByteBufferWriter>();
-        var reserved = 1;
-        var writer = PooledByteBufferWriter.CreateInactive();
-        Ensure(!queue.TryDequeue(out _), "the count reservation is not yet visible as a writer");
-        var recovered = SharpLinkBufferWriterPool.TryDequeueAfterCountedReturn(
-            queue, ref reserved, () => queue.Enqueue(writer));
-        Ensure(ReferenceEquals(writer, recovered), "reuse a returning writer instead of creating another");
-        Ensure(queue.IsEmpty && reserved == 1, "only RentCore consumes the count reservation");
-    }
-
-    [Test]
-    public void TrulyEmptyPoolDoesNotEnterThePublicationRetry()
-    {
-        var queue = new ConcurrentQueue<PooledByteBufferWriter>();
-        var reserved = 0;
-        var result = SharpLinkBufferWriterPool.TryDequeueAfterCountedReturn(
-            queue, ref reserved, static () => throw new Exception("an empty pool must not spin"));
-        Ensure(result is null, "a real empty pool must still allocate through the existing fallback");
-    }
-
-    [Test]
-    public void CountedButUnavailableWriterDoesNotCauseUnboundedRetry()
-    {
-        var queue = new ConcurrentQueue<PooledByteBufferWriter>();
-        var reserved = 1;
-        var retries = 0;
-        var worker = LongRunningTestWorker.Run(() =>
-            SharpLinkBufferWriterPool.TryDequeueAfterCountedReturn(
-                queue, ref reserved, () => Interlocked.Increment(ref retries)));
-        Ensure(worker.Wait(TimeSpan.FromSeconds(5)), "a stale positive count must not stall a renter");
-        Ensure(worker.GetAwaiter().GetResult() is null && retries == 1 && reserved == 1,
-            "a retry miss must preserve the count and fall back to allocation");
     }
 
     private static SharpLinkBufferWriterPool CreatePool(Action<BufferWriterPoolOptions> configure)
