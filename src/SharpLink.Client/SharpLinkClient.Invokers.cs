@@ -31,19 +31,7 @@ internal sealed partial class SharpLinkClient
             else if (interceptors.Count != 0)
                 invocation = InvokeUnaryInterceptedAsync(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken);
             else
-            {
-                invocation = InvokeUnaryWithOptionalRetryAsync(method, request, requestCodec, responseCodec, control, cancellationToken);
-                // The retry loop can now return a pooled source. Consume that
-                // internal result even if completion wins before this handoff.
-                // Telemetry and interceptor terminals already await the loop.
-                if (control.RetryGeneration is { Enabled: true } &&
-                    !ReferenceEquals(control.SiteForDispatch, NStudyPreparedSite.Unprepared))
-                {
-                    return typeof(TResponse).IsCollectible
-                        ? AwaitLogicalInvocationAsync(invocation)
-                        : AwaitPooledLogicalInvocationAsync(invocation);
-                }
-            }
+                return InvokeDirectUnaryWithOptionalRetryAsync(method, request, requestCodec, responseCodec, control, cancellationToken);
             return CompleteLogicalInvocation(invocation);
         }
         catch
