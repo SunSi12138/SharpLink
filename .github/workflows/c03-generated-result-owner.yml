@@ -1,13 +1,19 @@
-name: C03 Stacked Generated Result Owner Experiment
+name: C03 Generated Result Owner Review Qualification
 on:
   push:
     branches:
       - 'experiment/c03-generated-result-owner'
     paths:
       - 'src/**'
-      - 'eng/perf/c03-generated-result/run_trace.py'
-      - 'eng/perf/c03-ready-context/run.py'
+      - 'eng/perf/c03-generated-result/**'
+      - 'test/SharpLink.IntegrationTests/GeneratedUnary*Owner*Tests.cs'
+      - '.github/workflows/c03-generated-result-owner.yml'
   workflow_dispatch:
+    inputs:
+      dedicated:
+        description: 'Use a provisioned quiet sharplink-perf runner only when available'
+        default: false
+        type: boolean
 permissions:
   contents: read
 jobs:
@@ -83,17 +89,21 @@ jobs:
         run: dotnet run --project test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj -c Release
   paired:
     needs: [semantics, isolated, integration]
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    runs-on: ${{ fromJSON(inputs.dedicated && '["self-hosted","linux","x64","sharplink-perf"]' || '["ubuntu-latest"]') }}
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
       - uses: ./.github/actions/setup-dotnet
       - name: Validate harness syntax
-        run: python3 -c "import ast,pathlib; ast.parse(pathlib.Path('eng/perf/c03-ready-context/run.py').read_text())"
-      - name: Paired long-window M01 against pinned PR 1064 parent
-        run: python3 eng/perf/c03-ready-context/run.py --baseline 0a08a24cb3455cc6969374d59d583c5db899697d --output "$RUNNER_TEMP/c03-generated-paired"
+        run: python3 -c "import ast,pathlib; ast.parse(pathlib.Path('eng/perf/c03-generated-result/run_paired.py').read_text())"
+      - name: Paired long-window M01 against current PR 1064 parent
+        env:
+          HOST_CLASS: ${{ inputs.dedicated && 'dedicated' || 'hosted' }}
+        run: |
+          git fetch origin perf/c03-unary-response-owner:refs/remotes/origin/perf/c03-unary-response-owner
+          python3 eng/perf/c03-generated-result/run_paired.py --baseline 22a0eff179b97360debfb91d61f09b09c5ff8553 --review-host "$HOST_CLASS" --output "$RUNNER_TEMP/c03-generated-paired"
       - name: Upload raw paired evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -121,5 +131,28 @@ jobs:
         with:
           name: c03-generated-trace-${{ github.sha }}
           path: ${{ runner.temp }}/c03-generated-trace/
+          if-no-files-found: warn
+          retention-days: 14
+  residency-latency:
+    needs: [semantics, isolated, integration, paired]
+    runs-on: ${{ fromJSON(inputs.dedicated && '["self-hosted","linux","x64","sharplink-perf"]' || '["ubuntu-latest"]') }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Multi-stub retained heap and reverse-order latency evidence
+        env:
+          HOST_CLASS: ${{ inputs.dedicated && 'dedicated' || 'hosted' }}
+        run: |
+          git fetch origin perf/c03-unary-response-owner:refs/remotes/origin/perf/c03-unary-response-owner
+          python3 -B eng/perf/c03-generated-result/review/run.py --baseline 22a0eff179b97360debfb91d61f09b09c5ff8553 --host-class "$HOST_CLASS" --output "$RUNNER_TEMP/c03-generated-owner-review"
+      - name: Upload raw residency and latency evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-generated-owner-review-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-generated-owner-review/
           if-no-files-found: warn
           retention-days: 14

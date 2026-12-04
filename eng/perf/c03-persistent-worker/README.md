@@ -112,3 +112,38 @@ fixture, thresholds, runtime configuration, windows and first-stop rule. Separat
 allocation-stack diagnostics categorize persistent frames and queue wrappers.
 The original R1 evidence does not qualify R2. Correctness must pass before either
 experiment. Non-neutral workload costs and retention are separate review obligations.
+
+
+## Reconciliation after #1066 merge
+
+Historical R2 [47157189660](https://github.com/SunSi12138/SharpLink/actions/runs/47157189660)
+is frozen at 127802583e70c0ed44dba53de54f3f3f30838d2f -> dec6b2e7a4365ce734669da08930131e4240a3a3: pending 32.341213 -> 0.628305 B/RPC
+(-98.0573%), QPS -0.0703%, CPU +0.4191%, both AB/BA and sync guard passed.
+Trace 199 -> 2 queued continuation ticks, total 200 -> 3, zero loss/missing stacks.
+All correctness jobs passed (762 integration). [Paired](https://github.com/SunSi12138/SharpLink/actions/runs/47157189660/artifacts/15752267058),
+[trace](https://github.com/SunSi12138/SharpLink/actions/runs/47157189660/artifacts/15752705926).
+R1 STOP_AB and R2 strict-zero FAIL remain unchanged.
+
+#1064, #1065 and #1066 are now merged; target exact dev 0299c0e8ef9eaae5e4ae3ffb7d5dd536731daba5. Construct a
+two-parent merge from the current dev tree plus only the R2 increment. The
+original generator source and shape test baseline blobs are identical in
+old parent and current dev, so preserve the exact historical R2 emitter/shape
+test blobs. Reconcile the overlapping helper test without discarding the
+merged #1065 reviewer coverage: dedicated publication pool identity, blocked
+publisher timeout, exact post-exit reuse, real TCP shutdown and collectible
+ALC unload. Explicitly select a non-neutral context in the old delegate-path
+identity test; separately check actual neutral builder identity, publication
+barrier and overflow completion. In real TCP shutdown tests prewarm the exact
+dedicated pool, then identify the live owner using actual registration state
+(delegate Target or generated owner's public builder Task); no CLR private
+reflection. Keep all existing ready/contextful physical resource and no-late-
+response assertions. Retain original new R2 tests for context collection and
+completion races. No shipping source change from validated R2.
+
+Use current dev's existing review-host runner with explicit fetched dev SHA,
+32768 warmup, unchanged measured windows and A/A, AB, BA, sync thresholds.
+Fail closed on missing RPC allocation stacks. Fresh official CI and exact-dev
+qualification are required for this new combination; historical evidence is
+not relabeled. Hosted remains directional, dedicated optional. Resident and
+latency compatibility review still open, no merge. The independent residual
+allocation probe stays pinned to the historical measured R2 SHA.

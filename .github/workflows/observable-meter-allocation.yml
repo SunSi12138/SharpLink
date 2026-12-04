@@ -1,0 +1,116 @@
+name: Observable Meter Allocation
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      historical_ab:
+        description: 'Also run the optional pinned historical ABBA experiment'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  qualification:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Receipt parser regression tests
+        run: python3 -m unittest discover -s eng/observable-meter -p 'test_*.py' -v
+      - name: Build current candidate and record provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/observable-meter"
+          mkdir -p "$evidence"
+          git rev-parse HEAD > "$evidence/provenance.txt"
+          git rev-parse 'HEAD^{tree}' >> "$evidence/provenance.txt"
+          dotnet --info >> "$evidence/provenance.txt"
+          lscpu >> "$evidence/provenance.txt"
+          dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -c Release -m:1 /nodeReuse:false | tee "$evidence/build.log"
+          sha256sum test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Abstractions.dll \
+            test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll >> "$evidence/provenance.txt"
+      - name: Strict zero qualification under default and fixed-tier JIT
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/observable-meter"
+          dll=test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll
+          status=0
+          for jit in default fixed; do
+            if [[ "$jit" == default ]]; then
+              settings=(env -u DOTNET_TieredCompilation -u DOTNET_TieredPGO -u COMPlus_TieredCompilation -u COMPlus_TieredPGO)
+            else
+              settings=(env -u COMPlus_TieredCompilation -u COMPlus_TieredPGO DOTNET_TieredCompilation=0 DOTNET_TieredPGO=0)
+            fi
+            for trial in 1 2; do
+              "${settings[@]}" dotnet "$dll" --observable-meter-evidence candidate 2>&1 | tee "$evidence/$jit-candidate-$trial.log" || status=1
+            done
+          done
+          python3 eng/observable-meter/summarize.py "$evidence" qualification || status=1
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: observable-meter-allocation
+          path: ${{ runner.temp }}/observable-meter
+  historical-ab:
+    if: github.event_name == 'workflow_dispatch' && inputs.historical_ab
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      BASELINE: 5c93d56d990312d5b2e5853164ca4b97596a8cc0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Build exact baseline and candidate with identical probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/observable-meter"
+          mkdir -p "$evidence"
+          git fetch --no-tags --depth=1 origin "$BASELINE"
+          git worktree add --detach "$RUNNER_TEMP/observable-a" "$BASELINE"
+          echo "baseline=$BASELINE" > "$evidence/provenance.txt"
+          echo "baselineTree=$(git -C "$RUNNER_TEMP/observable-a" rev-parse 'HEAD^{tree}')" >> "$evidence/provenance.txt"
+          echo "candidate=$(git rev-parse HEAD)" >> "$evidence/provenance.txt"
+          echo "candidateTree=$(git rev-parse 'HEAD^{tree}')" >> "$evidence/provenance.txt"
+          dotnet --info >> "$evidence/provenance.txt"
+          lscpu >> "$evidence/provenance.txt"
+          for file in Program.cs ObservableMeterAllocationProbe.cs; do
+            cp "test/SharpLink.Benchmarks/$file" "$RUNNER_TEMP/observable-a/test/SharpLink.Benchmarks/$file"
+            sha256sum "test/SharpLink.Benchmarks/$file" >> "$evidence/provenance.txt"
+          done
+          dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -c Release -m:1 /nodeReuse:false | tee "$evidence/build-b.log"
+          (cd "$RUNNER_TEMP/observable-a" && dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -c Release -m:1 /nodeReuse:false) | tee "$evidence/build-a.log"
+          sha256sum test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Abstractions.dll \
+            "$RUNNER_TEMP/observable-a/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Abstractions.dll" >> "$evidence/provenance.txt"
+      - name: Default and fixed-tier baseline and gate-only candidate qualification
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/observable-meter"
+          dll=test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll
+          status=0
+          for jit in default fixed; do
+            if [[ "$jit" == default ]]; then
+              settings=(env -u DOTNET_TieredCompilation -u DOTNET_TieredPGO -u COMPlus_TieredCompilation -u COMPlus_TieredPGO)
+            else
+              settings=(env -u COMPlus_TieredCompilation -u COMPlus_TieredPGO DOTNET_TieredCompilation=0 DOTNET_TieredPGO=0)
+            fi
+            trial=0
+            for mode in baseline candidate candidate baseline; do
+              trial=$((trial+1))
+              binary="$dll"
+              if [[ "$mode" == baseline ]]; then binary="$RUNNER_TEMP/observable-a/$dll"; fi
+              "${settings[@]}" dotnet "$binary" --observable-meter-evidence "$mode" 2>&1 | tee "$evidence/$jit-$mode-$trial.log" || status=1
+            done
+          done
+          python3 eng/observable-meter/summarize.py "$evidence" historical-ab || status=1
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: observable-meter-historical-ab
+          path: ${{ runner.temp }}/observable-meter

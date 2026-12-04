@@ -55,3 +55,29 @@ No selecting favorable windows or repeat-until-pass. Separate marked EventPipe t
 report actual types plus original full stacks, identify permit and queued continuation separately.
 No changes to the handler producer, generated result owner, workload, timing, or budgets.
 This is an experimental draft, not merge qualification or exact-zero proof.
+
+
+## Post-merge stack reconciliation
+
+Historical independent evidence is frozen: ad13131fa8eb2530d6e64492635f4a9e81913f8a -> 127802583e70c0ed44dba53de54f3f3f30838d2f,
+[47142968826](https://github.com/SunSi12138/SharpLink/actions/runs/47142968826) passed
+64.784063 -> 32.333364 B/RPC (-50.09%), QPS +1.46%, CPU/RPC -1.02%, both AB/BA and
+sync guard, 3456/3456 correctness cases. Trace: 200 -> 0 permit ticks, candidate
+201 queued continuation ticks. [Paired](https://github.com/SunSi12138/SharpLink/actions/runs/47142968826/artifacts/15745588373)
+and [trace](https://github.com/SunSi12138/SharpLink/actions/runs/47142968826/artifacts/15743624006).
+
+#1064 and #1065 have since been squash-merged. PR #1066 now targets dev 65430a7e3b40b5767117bb88d35dbb2b9419a675.
+The old ancestry includes overlapping ancestor changes, causing merge conflicts.
+Resolve by a two-parent merge whose tree starts at the exact current dev and
+reapplies only the seven original #1066 incremental files. The original parent
+and merged dev have byte-identical pre-optimization permit source and permit tests;
+reuse the exact previously measured candidate source/test blobs. Keep all new
+dev and #1065 review tests, workflow changes and original commit history (no force push).
+Update only this experiment's baseline and trace validity guard (missing RPC stack
+=> INCONCLUSIVE, matching the merged #1065 reviewer requirement). Verify dev ancestry,
+only one shipping source changed, identical benchmark/SDK inputs. Requalify against
+the actual merged dev with the existing predeclared hosted/dedicated protocol,
+32768 warmup operations per worker, unchanged long-window A/A, AB, BA and sync gates.
+This is a new combination, not a rerun of the historical result. Hosted is directional.
+Do not merge automatically or infer zero allocation. #1067 and the residual
+attribution branch preserve their own historical pinned inputs until separately reconciled.

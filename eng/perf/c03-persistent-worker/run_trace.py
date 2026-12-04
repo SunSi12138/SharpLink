@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import tempfile
 
-BASELINE = "127802583e70c0ed44dba53de54f3f3f30838d2f"
+BASELINE = "0299c0e8ef9eaae5e4ae3ffb7d5dd536731daba5"
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "c03-ready-context"))
 from run import overlay
@@ -133,7 +133,7 @@ def main():
                     raise RuntimeError(f"{label} trace child did not produce a .NET 10 valid receipt")
                 run(["dotnet", reader_dll, raw, receipt, arm], directory, arm / "reader.log", env)
                 result = json.loads((arm / "summary.json").read_text())
-                if result["status"] != "DIAGNOSTIC_VALID_NOT_EXACT_BYTES":
+                if result["status"] != "DIAGNOSTIC_VALID_NOT_EXACT_BYTES" or result["rpcTicksWithoutStack"] != 0:
                     raise RuntimeError(f"{label} trace is incomplete")
                 arm_record["status"] = result["status"]
                 arm_record["summary"] = result

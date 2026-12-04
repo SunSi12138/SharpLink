@@ -429,8 +429,16 @@ public partial class SharpLinkServerInvocationTests
         internal ValueTask Dispatch(long requestId, ProtocolV2FrameFlags flags, TimeSpan? timeBudget = null)
             => new(_dispatch.Dispatch(requestId, flags, timeBudget: timeBudget));
 
-        internal Task LaunchDetached(long requestId, ProtocolV2FrameFlags flags, TimeSpan? timeBudget = null)
-            => _dispatch.Dispatch(requestId, flags, timeBudget: timeBudget, detachResponse: true);
+        internal Task LaunchDetached(long requestId, ProtocolV2FrameFlags flags, TimeSpan? timeBudget = null,
+            CancellationToken serverLoopToken = default)
+            => _dispatch.Dispatch(requestId, flags, serverLoopToken, timeBudget, detachResponse: true);
+
+        internal void RegisterConnectionForStop()
+        {
+            var registry = (ServerConnectionRegistry)typeof(SharpLinkServer).GetField(
+                "_connectionRegistry", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(Server)!;
+            Ensure(registry.TryAdd(Session.Id, Connection), "connection registered for real StopAsync");
+        }
 
         public async ValueTask DisposeAsync()
         {
