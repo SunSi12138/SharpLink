@@ -68,3 +68,22 @@ if scoped bytes exceed raw process total, mark accounting inconclusive. No retry
 no gate change or claimed latency/CPU/strict-zero improvement from instrumentation.
 No modifications to #1064-#1067, no PR merge, no private CLR APIs. Any later optimization
 must be evaluated without this instrumentation against the original workload.
+
+
+## Diagnostic build correction (2026-12-04)
+
+The first two workflow runs [47242020730](https://github.com/SunSi12138/SharpLink/actions/runs/47242020730)
+and [47242172913](https://github.com/SunSi12138/SharpLink/actions/runs/47242172913) stopped
+before any RPC measurement while compiling the temporary Abstractions probe: CS1591,
+missing XML documentation for its cross-assembly diagnostic API (81 errors).
+Retain both original failure receipts ([1](https://github.com/SunSi12138/SharpLink/actions/runs/47242020730/artifacts/15791213656),
+[2](https://github.com/SunSi12138/SharpLink/actions/runs/47242172913/artifacts/15791838228)).
+The second push was a workflow-trigger correction before the first build result was available;
+neither run produced allocation evidence.
+
+Document every public diagnostic type/member/enum site. Express cold receipt DTOs as
+explicit documented read-only properties instead of positional records, so there are
+no undocumented synthesized properties. Preserve constructor arguments and JSON
+property names. No CS1591 suppression, global build policy change, product change,
+measurement-site change, calibration weakening or workload/threshold change.
+The original exact R2 SHA and all four modes/three profiles remain frozen.

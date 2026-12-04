@@ -12,22 +12,96 @@ namespace SharpLink.Abstractions;
 // Every scope encloses synchronous code only, preserves actual awaiter identity,
 // and records exclusive current-thread allocated bytes after subtracting measured
 // nested scopes. Unscoped process bytes remain unassigned.
+/// <summary>Evidence-only, synchronous allocation-scope census shared by the temporary diagnostic assemblies.</summary>
 public static class C03AllocationProbe
 {
+    /// <summary>Distinct instrumented code sites; each has independent window counters.</summary>
     public enum Site
     {
-        ReadyAlreadyComplete, ReadyRegister, ReadyCachedDelegateMiss,
-        DetachedRegister, GeneratedNeutralBuilderRegister, GeneratedFallbackRegister,
-        GeneratedOwnerMiss, GeneratedOutputRegisterPending, GeneratedOutputRegisterCompleted,
-        GeneratedOutputPublish, HandlerRegister, HandlerPublish,
-        WakeIdleArm, WakeTimedArm, WakeIdleRegisterPending, WakeIdleRegisterCompleted,
-        WakeTimedRegisterPending, WakeTimedRegisterCompleted, WakeContextRegisterPending,
-        WakeContextRegisterCompleted, WakeSignalPublish, WakeLatchedPublish, WakeDeadlinePublish,
-        SendClientGetSpan, SendServerGetSpan, SendClientFlushStart, SendServerFlushStart,
-        SendClientAdvance, SendServerAdvance, ReadStart, ReadAdvance, ReadAwaitStart,
-        PacketWriterRent, PacketWriterReturn, ClientRegisterPending, ClientRegisterCompleted,
-        ClientPublish, ArrayPoolOutside,
-        CalibrateParent, CalibrateChild, CalibrateEarly, CalibrateLate
+        /// <summary>Ready invocation already completed before registration.</summary>
+        ReadyAlreadyComplete,
+        /// <summary>Ready invocation continuation registration.</summary>
+        ReadyRegister,
+        /// <summary>Creation of the ready invocation cached delegate.</summary>
+        ReadyCachedDelegateMiss,
+        /// <summary>Detached response continuation registration.</summary>
+        DetachedRegister,
+        /// <summary>Generated owner neutral builder registration.</summary>
+        GeneratedNeutralBuilderRegister,
+        /// <summary>Generated owner delegate fallback registration.</summary>
+        GeneratedFallbackRegister,
+        /// <summary>Generated owner creation on a pool miss.</summary>
+        GeneratedOwnerMiss,
+        /// <summary>Generated output registration observed pending.</summary>
+        GeneratedOutputRegisterPending,
+        /// <summary>Generated output registration observed completed.</summary>
+        GeneratedOutputRegisterCompleted,
+        /// <summary>Generated output source publication.</summary>
+        GeneratedOutputPublish,
+        /// <summary>Original handler source registration.</summary>
+        HandlerRegister,
+        /// <summary>Original handler source publication.</summary>
+        HandlerPublish,
+        /// <summary>Idle wake signal arming.</summary>
+        WakeIdleArm,
+        /// <summary>Timed wake signal arming.</summary>
+        WakeTimedArm,
+        /// <summary>Idle wake registration observed pending.</summary>
+        WakeIdleRegisterPending,
+        /// <summary>Idle wake registration observed completed.</summary>
+        WakeIdleRegisterCompleted,
+        /// <summary>Timed wake registration observed pending.</summary>
+        WakeTimedRegisterPending,
+        /// <summary>Timed wake registration observed completed.</summary>
+        WakeTimedRegisterCompleted,
+        /// <summary>Context-bearing wake registration observed pending.</summary>
+        WakeContextRegisterPending,
+        /// <summary>Context-bearing wake registration observed completed.</summary>
+        WakeContextRegisterCompleted,
+        /// <summary>Wake publication on the direct signal path.</summary>
+        WakeSignalPublish,
+        /// <summary>Wake publication on the latched signal path.</summary>
+        WakeLatchedPublish,
+        /// <summary>Wake publication by the deadline.</summary>
+        WakeDeadlinePublish,
+        /// <summary>Client transport output span acquisition.</summary>
+        SendClientGetSpan,
+        /// <summary>Server transport output span acquisition.</summary>
+        SendServerGetSpan,
+        /// <summary>Client transport flush initiation.</summary>
+        SendClientFlushStart,
+        /// <summary>Server transport flush initiation.</summary>
+        SendServerFlushStart,
+        /// <summary>Client transport output advance.</summary>
+        SendClientAdvance,
+        /// <summary>Server transport output advance.</summary>
+        SendServerAdvance,
+        /// <summary>Transport read initiation.</summary>
+        ReadStart,
+        /// <summary>Transport input advancement.</summary>
+        ReadAdvance,
+        /// <summary>Transport read helper initiation.</summary>
+        ReadAwaitStart,
+        /// <summary>RPC packet writer rental.</summary>
+        PacketWriterRent,
+        /// <summary>RPC packet writer return.</summary>
+        PacketWriterReturn,
+        /// <summary>Client result source registration observed pending.</summary>
+        ClientRegisterPending,
+        /// <summary>Client result source registration observed completed.</summary>
+        ClientRegisterCompleted,
+        /// <summary>Client result source publication.</summary>
+        ClientPublish,
+        /// <summary>ArrayPool allocation event outside an instrumented site.</summary>
+        ArrayPoolOutside,
+        /// <summary>Parent scope in nested-byte calibration.</summary>
+        CalibrateParent,
+        /// <summary>Child scope in nested-byte calibration.</summary>
+        CalibrateChild,
+        /// <summary>Early source registration calibration.</summary>
+        CalibrateEarly,
+        /// <summary>Late source registration calibration.</summary>
+        CalibrateLate,
     }
 
     private const int Windows = 64;
@@ -51,9 +125,11 @@ public static class C03AllocationProbe
 
     // Source-only pre-status observations are hints, not a claim that the
     // completion sentinel cannot win after GetStatus and before OnCompleted.
+    /// <summary>Enters a registration site selected from the observed source status.</summary>
     public static Scope Register(bool complete, Site pending, Site completed)
         => Enter(complete ? completed : pending);
 
+    /// <summary>Opens a synchronous current-thread allocation scope, or an inactive scope outside a window.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Scope Enter(Site site)
     {
@@ -78,6 +154,7 @@ public static class C03AllocationProbe
         }
     }
 
+    /// <summary>Stack-disciplined scope recording inclusive and nested-exclusive allocated bytes.</summary>
     public readonly struct Scope : IDisposable
     {
         private readonly int _window, _site, _parentWindow, _parentSite;
@@ -86,6 +163,7 @@ public static class C03AllocationProbe
             => (_window, _site, _parentWindow, _parentSite, _parentChildren, _start) =
                 (window, site, parentWindow, parentSite, parentChildren, start);
 
+        /// <summary>Closes the scope on its original thread and publishes its counters.</summary>
         public void Dispose()
         {
             if (_window == 0)
@@ -114,11 +192,13 @@ public static class C03AllocationProbe
         }
     }
 
+    /// <summary>Records a branch occurrence with an empty synchronous scope.</summary>
     public static void Note(Site site)
     {
         using var probe = Enter(site);
     }
 
+    /// <summary>Opens the next fixed measurement window, or returns zero when disabled.</summary>
     public static int BeginWindow()
     {
         if (!s_enabled)
@@ -132,6 +212,7 @@ public static class C03AllocationProbe
         return window;
     }
 
+    /// <summary>Closes entry, joins active scopes and returns the count in flight at closure.</summary>
     public static long CloseWindow(int window)
     {
         if (window == 0)
@@ -151,14 +232,106 @@ public static class C03AllocationProbe
         return inFlight;
     }
 
-    public sealed record Row(string Site, long Calls, long InclusiveBytes, long ExclusiveBytes,
-        long AllocatingScopes, long Exactly32ByteScopes, long Exactly64ByteScopes, long Exactly4120ByteScopes,
-        long OtherAllocatingScopes, long OtherExclusiveBytes, long ArrayAllocatedEvents,
-        long ArrayAllocatedElements, long Array4096Events, long ArrayPooledEvents,
-        long ArrayOverMaximumEvents, long ArrayPoolExhaustedEvents, long ArrayOtherReasonEvents);
-    public sealed record Window(int Id, long OpenScopesAtClose, Row[] Sites);
+    /// <summary>Immutable counters for one allocation site.</summary>
+    public sealed class Row
+    {
+        /// <summary>Creates a cold, immutable diagnostic receipt.</summary>
+        public Row(string site, long calls, long inclusiveBytes, long exclusiveBytes, long allocatingScopes, long exactly32ByteScopes, long exactly64ByteScopes, long exactly4120ByteScopes, long otherAllocatingScopes, long otherExclusiveBytes, long arrayAllocatedEvents, long arrayAllocatedElements, long array4096Events, long arrayPooledEvents, long arrayOverMaximumEvents, long arrayPoolExhaustedEvents, long arrayOtherReasonEvents)
+        {
+            Site = site;
+            Calls = calls;
+            InclusiveBytes = inclusiveBytes;
+            ExclusiveBytes = exclusiveBytes;
+            AllocatingScopes = allocatingScopes;
+            Exactly32ByteScopes = exactly32ByteScopes;
+            Exactly64ByteScopes = exactly64ByteScopes;
+            Exactly4120ByteScopes = exactly4120ByteScopes;
+            OtherAllocatingScopes = otherAllocatingScopes;
+            OtherExclusiveBytes = otherExclusiveBytes;
+            ArrayAllocatedEvents = arrayAllocatedEvents;
+            ArrayAllocatedElements = arrayAllocatedElements;
+            Array4096Events = array4096Events;
+            ArrayPooledEvents = arrayPooledEvents;
+            ArrayOverMaximumEvents = arrayOverMaximumEvents;
+            ArrayPoolExhaustedEvents = arrayPoolExhaustedEvents;
+            ArrayOtherReasonEvents = arrayOtherReasonEvents;
+        }
+
+        /// <summary>Instrumented site name.</summary>
+        public string Site { get; }
+
+        /// <summary>Number of closed scopes.</summary>
+        public long Calls { get; }
+
+        /// <summary>Current-thread bytes including nested scopes.</summary>
+        public long InclusiveBytes { get; }
+
+        /// <summary>Current-thread bytes excluding measured nested scopes.</summary>
+        public long ExclusiveBytes { get; }
+
+        /// <summary>Number of scopes with positive exclusive bytes.</summary>
+        public long AllocatingScopes { get; }
+
+        /// <summary>Number of scopes with exactly 32 exclusive bytes.</summary>
+        public long Exactly32ByteScopes { get; }
+
+        /// <summary>Number of scopes with exactly 64 exclusive bytes.</summary>
+        public long Exactly64ByteScopes { get; }
+
+        /// <summary>Number of scopes with exactly 4120 exclusive bytes.</summary>
+        public long Exactly4120ByteScopes { get; }
+
+        /// <summary>Number of positive scopes outside the explicit size buckets.</summary>
+        public long OtherAllocatingScopes { get; }
+
+        /// <summary>Exclusive bytes outside the explicit size buckets.</summary>
+        public long OtherExclusiveBytes { get; }
+
+        /// <summary>Observed ArrayPool BufferAllocated events.</summary>
+        public long ArrayAllocatedEvents { get; }
+
+        /// <summary>Total element count reported by ArrayPool allocation events.</summary>
+        public long ArrayAllocatedElements { get; }
+
+        /// <summary>ArrayPool allocation events reporting 4096 elements.</summary>
+        public long Array4096Events { get; }
+
+        /// <summary>Allocation events with the pooled-buffer reason.</summary>
+        public long ArrayPooledEvents { get; }
+
+        /// <summary>Allocation events with the over-maximum-size reason.</summary>
+        public long ArrayOverMaximumEvents { get; }
+
+        /// <summary>Allocation events with the pool-exhausted reason.</summary>
+        public long ArrayPoolExhaustedEvents { get; }
+
+        /// <summary>Allocation events with other or unknown reasons.</summary>
+        public long ArrayOtherReasonEvents { get; }
+    }
+
+    /// <summary>Immutable counters for one closed measurement window.</summary>
+    public sealed class Window
+    {
+        /// <summary>Creates a cold, immutable diagnostic receipt.</summary>
+        public Window(int id, long openScopesAtClose, Row[] sites)
+        {
+            Id = id;
+            OpenScopesAtClose = openScopesAtClose;
+            Sites = sites;
+        }
+
+        /// <summary>Window identifier; zero indicates instrumentation disabled.</summary>
+        public int Id { get; }
+
+        /// <summary>Number of active scopes when window entry was closed.</summary>
+        public long OpenScopesAtClose { get; }
+
+        /// <summary>Independent counter rows for every instrumented site.</summary>
+        public Row[] Sites { get; }
+    }
 
     // Called after the process-wide drained-byte snapshot, never in the counted interval.
+    /// <summary>Copies a closed window's counters after the process-byte snapshot.</summary>
     public static Window Snapshot(int window, long openAtClose)
     {
         if (window == 0)
@@ -178,6 +351,7 @@ public static class C03AllocationProbe
     // Run before creating the fixture. This validates nested allocation accounting
     // and the local CLR's real early/late registration byte signature. The static
     // callback and wait handle are created before counting.
+    /// <summary>Warms and validates nested byte accounting and actual CLR registration signatures before the fixture.</summary>
     public static Window InitializeAndCalibrate(bool enable)
     {
         s_enabled = true;
@@ -240,6 +414,7 @@ public static class C03AllocationProbe
         return result;
     }
 
+    /// <summary>Validates one observed allocation from a fresh private byte-array pool.</summary>
     public static Window CalibrateArrayEvents()
     {
         var pool = ArrayPool<byte>.Create(maxArrayLength: 4096, maxArraysPerBucket: 1);
@@ -256,14 +431,17 @@ public static class C03AllocationProbe
     // Separate arm only: synchronous ArrayPool BufferAllocated events are not
     // sampled. EventListener/runtime overhead is deliberately NOT subtracted.
     // The length is the provider's element count, not inferred allocated bytes.
+    /// <summary>Records synchronous ArrayPool allocation events in the separate event-only diagnostic arm.</summary>
     public sealed class ArrayListener : EventListener
     {
+        /// <inheritdoc/>
         protected override void OnEventSourceCreated(EventSource source)
         {
             if (source.Name == "System.Buffers.ArrayPoolEventSource")
                 EnableEvents(source, EventLevel.Informational);
         }
 
+        /// <inheritdoc/>
         protected override void OnEventWritten(EventWrittenEventArgs data)
         {
             if (data.EventId != 2 || data.Payload is not { Count: 5 } p ||
