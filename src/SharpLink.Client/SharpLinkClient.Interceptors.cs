@@ -2,6 +2,14 @@ namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkClient
 {
+    // The pooled generic frame is deliberately limited to the existing System
+    // timed Unary experiment. Neither collectible request nor result types enter
+    // this path. The caller must select an internal consuming continuation.
+    internal static bool CanPoolUnaryInterceptorChain<TRequest, TResponse>(
+        RpcDeadline deadline, TimeProvider timeProvider)
+        => deadline.HasValue && ReferenceEquals(timeProvider, TimeProvider.System) &&
+            !typeof(TRequest).IsCollectible && !typeof(TResponse).IsCollectible;
+
     private ValueTask<TResponse> InvokeUnaryInterceptedAsync<TRequest, TResponse>(
         RpcMethodDescriptor method,
         TRequest request,
@@ -9,9 +17,10 @@ internal sealed partial class SharpLinkClient
         IRpcCodec<TResponse> responseCodec,
         ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool poolChain)
         => new UnaryInterceptorState<TRequest, TResponse>(
-            this, method, request, requestCodec, responseCodec, interceptors, control, cancellationToken).InvokeTypedAsync();
+            this, method, request, requestCodec, responseCodec, interceptors, control, cancellationToken).InvokeTypedAsync(poolChain);
 
     private ValueTask InvokeOneWayInterceptedAsync<TRequest, TStreams>(
         RpcMethodDescriptor method,
@@ -128,6 +137,32 @@ internal sealed partial class SharpLinkClient
         }
 
         protected async ValueTask<TResult> RunTypedChainAsync<TResult>()
+        {
+            _started = _client._runtimeContext.TimeProvider.GetTimestamp();
+            try
+            {
+                var result = await AwaitInvocationWithinFrozenDeadlineAsync(
+                    _interceptors.Entry(_context)).ConfigureAwait(false);
+                ValidateResult(result);
+                MarkChainSucceeded(_context);
+                return result.GetValue<TResult>();
+            }
+            catch (Exception exception)
+            {
+                MarkTerminalFailed(_context, exception);
+                throw;
+            }
+            finally
+            {
+                MarkTerminalElapsed(_context);
+            }
+        }
+
+        // The same async entry/body preserves the ExecutionContext scope and
+        // status/elapsed finally. The outer logical/telemetry observer consumes
+        // this result even if it completed before the caller saw suspension.
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        protected async ValueTask<TResult> RunPooledTypedChainAsync<TResult>()
         {
             _started = _client._runtimeContext.TimeProvider.GetTimestamp();
             try
@@ -368,8 +403,8 @@ internal sealed partial class SharpLinkClient
             _responseCodec = responseCodec;
         }
 
-        public ValueTask<TResponse> InvokeTypedAsync()
-            => RunTypedChainAsync<TResponse>();
+        public ValueTask<TResponse> InvokeTypedAsync(bool poolChain)
+            => poolChain ? RunPooledTypedChainAsync<TResponse>() : RunTypedChainAsync<TResponse>();
 
         protected override void ValidateResult(SharpLinkClientInvocationResult result)
         {

@@ -1,6 +1,8 @@
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks.Sources;
@@ -57,6 +59,7 @@ public class SharpLinkClientInterceptorDeadlineTests
         await VerifyStaleSharedDeadlineNotificationAsync();
         await VerifySharedSchedulerOverflowAsync();
         await VerifyPooledDeadlineObserverAsync();
+        await VerifyTypedChainPoolingBoundariesAsync();
     }
 
     [Test]
@@ -807,6 +810,140 @@ public class SharpLinkClientInterceptorDeadlineTests
         }
         Ensure(inspector.ActiveCallCount == 0 && client.State == SharpLinkConnectionState.Created,
             "all logical calls drain without a physical connection");
+    }
+
+    private static async Task VerifyTypedChainPoolingBoundariesAsync()
+    {
+        var clock = TimeProvider.System;
+        var deadline = RpcDeadline.Create(TimeSpan.FromSeconds(30), clock);
+        Ensure(SharpLinkClient.CanPoolUnaryInterceptorChain<RpcEmptyRequest, int>(deadline, clock),
+            "noncollectible timed System Unary is eligible for the pooled typed chain");
+        var customClock = new ManualTimeProvider();
+        Ensure(!SharpLinkClient.CanPoolUnaryInterceptorChain<RpcEmptyRequest, int>(default, clock) &&
+            !SharpLinkClient.CanPoolUnaryInterceptorChain<RpcEmptyRequest, int>(
+                RpcDeadline.Create(TimeSpan.FromSeconds(30), customClock), customClock),
+            "untimed and custom-clock paths stay on the ordinary builder");
+
+        // An actual collectible response and request type must select the
+        // fallback; a suspended local RPC verifies the response path without
+        // creating a transport or registering a codec in a global cache.
+        var assembly = AssemblyBuilder.DefineDynamicAssembly(
+            new AssemblyName("SharpLink.TypedChain.CollectibleProbe"), AssemblyBuilderAccess.RunAndCollect);
+        var type = assembly.DefineDynamicModule("Probe")
+            .DefineType("CollectibleResponse", TypeAttributes.Public | TypeAttributes.Class)
+            .CreateType()!;
+        Ensure(type.IsCollectible, "the probe must use an actual collectible type");
+        var probe = typeof(SharpLinkClientInterceptorDeadlineTests).GetMethod(
+            nameof(VerifyCollectibleTypedChainAsync), BindingFlags.NonPublic | BindingFlags.Static)!;
+        await (Task)probe.MakeGenericMethod(type).Invoke(null, null)!;
+
+        var interceptor = new CompletedTypedChainInterceptor();
+        var transport = new TestClientTransportFactory();
+        await using var client = ClientBuilderTestHelper.Build(transport, builder =>
+        {
+            builder.UseTimeProvider(TimeProvider.System);
+            builder.UseRequestTimeout(TimeSpan.FromSeconds(30));
+            builder.AddInterceptor(interceptor);
+        });
+        var inspector = (ISharpLinkClientDrainInspector)client;
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        var fault = new InvalidOperationException("completed typed chain fault");
+        // Exercise success, completed failure and completed cancellation before
+        // the internal consumer is selected. Every logical count must drain
+        // even while the public ValueTask is deliberately left unconsumed.
+        var results = new ValueTask<int>[6];
+        for (var i = 0; i < results.Length; i++)
+        {
+            interceptor.Outcome = i % 3 == 0
+                ? ValueTask.FromResult(new SharpLinkClientInvocationResult(201 + i))
+                : i % 3 == 1
+                    ? ValueTask.FromException<SharpLinkClientInvocationResult>(fault)
+                    : ValueTask.FromCanceled<SharpLinkClientInvocationResult>(cancellation.Token);
+            results[i] = InvokeUnary(client, SharpLinkClient.NStudyPreparedSite.Unprepared);
+            Ensure(results[i].IsCompleted && inspector.ActiveCallCount == 0,
+                "an already terminal chain must complete logical ownership before public consumption");
+        }
+
+        for (var i = results.Length - 1; i >= 0; i--)
+        {
+            Exception? error = null;
+            int? value = null;
+            try { value = await results[i].ConfigureAwait(false); }
+            catch (Exception exception) { error = exception; }
+            Ensure((i % 3) switch
+            {
+                0 => error is null && value == 201 + i,
+                1 => ReferenceEquals(error, fault),
+                _ => error is OperationCanceledException canceled &&
+                    canceled.CancellationToken == cancellation.Token,
+            }, "the completed chain preserves its exact outcome after other calls");
+        }
+        Ensure(interceptor.Calls == results.Length && inspector.ActiveCallCount == 0 &&
+            client.State == SharpLinkConnectionState.Created, "completed short circuits drain once");
+    }
+
+    private static async Task VerifyCollectibleTypedChainAsync<T>()
+    {
+        var clock = TimeProvider.System;
+        var deadline = RpcDeadline.Create(TimeSpan.FromSeconds(30), clock);
+        Ensure(typeof(T).IsCollectible &&
+            !SharpLinkClient.CanPoolUnaryInterceptorChain<RpcEmptyRequest, T>(deadline, clock) &&
+            !SharpLinkClient.CanPoolUnaryInterceptorChain<T, int>(deadline, clock),
+            "collectible request and response types must both select the ordinary builder");
+        var source = new TaskCompletionSource<SharpLinkClientInvocationResult>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var interceptor = new CompletedTypedChainInterceptor
+        {
+            Outcome = new ValueTask<SharpLinkClientInvocationResult>(source.Task),
+        };
+        var transport = new TestClientTransportFactory();
+        await using var client = ClientBuilderTestHelper.Build(transport, builder =>
+        {
+            builder.UseTimeProvider(clock);
+            builder.UseRequestTimeout(TimeSpan.FromSeconds(30));
+            builder.AddInterceptor(interceptor);
+        });
+        var request = default(RpcEmptyRequest);
+        var expected = Activator.CreateInstance<T>();
+        var invocation = client.InvokeUnary(SMethod, in request, RpcEmptyRequestCodec.Instance,
+            new ShortCircuitCodec<T>(), metadata: null, cancellationToken: default,
+            SharpLinkClient.NStudyPreparedSite.Unprepared);
+        try
+        {
+            Ensure(!invocation.IsCompleted && interceptor.Calls == 1,
+                "the collectible typed chain must actually suspend");
+        }
+        finally
+        {
+            source.TrySetResult(new SharpLinkClientInvocationResult(expected));
+        }
+        var value = await invocation.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(ReferenceEquals(value, expected) && ((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0 &&
+            client.State == SharpLinkConnectionState.Created,
+            "the collectible fallback returns its original response and drains without transport");
+    }
+
+    private sealed class ShortCircuitCodec<T> : IRpcCodec<T>
+    {
+        public void Serialize(in T value, IBufferWriter<byte> buffer)
+            => throw new InvalidOperationException("short circuit must not serialize");
+
+        public T? Deserialize(in ReadOnlySequence<byte> buffer)
+            => throw new InvalidOperationException("short circuit must not deserialize");
+    }
+
+    private sealed class CompletedTypedChainInterceptor : ISharpLinkClientInterceptor
+    {
+        internal ValueTask<SharpLinkClientInvocationResult> Outcome;
+        internal int Calls;
+
+        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
+            SharpLinkClientInvocationContext context, SharpLinkClientInvocationDelegate next)
+        {
+            Calls++;
+            return Outcome;
+        }
     }
 
     private sealed class ObserverSequenceInterceptor(AsyncLocal<string?> ambient) : ISharpLinkClientInterceptor

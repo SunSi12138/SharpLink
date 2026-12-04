@@ -27,7 +27,10 @@ internal sealed partial class SharpLinkClient
             if (interceptors.Count != 0)
             {
                 invocation = InvokeUnaryInterceptedAsync(
-                    method, request, requestCodec, responseCodec, interceptors, control, cancellationToken);
+                    method, request, requestCodec, responseCodec, interceptors, control, cancellationToken,
+                    CanPoolUnaryInterceptorChain<TRequest, TResponse>(control.Deadline, _runtimeContext.TimeProvider));
+                // ObserveCallAsync below always consumes the inner result, even
+                // if it has already completed or the public caller abandons it.
             }
             else
             {

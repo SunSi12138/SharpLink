@@ -184,6 +184,10 @@ static string Categorize(string type, List<string> frames)
         return "deadline-when-any";
     if (type.Contains("StateMachineBox", StringComparison.Ordinal))
     {
+        if (type.Contains("RunTypedChainAsync", StringComparison.Ordinal))
+            return "ordinary-typed-chain";
+        if (type.Contains("RunPooledTypedChainAsync", StringComparison.Ordinal))
+            return "pooled-typed-chain";
         if (type.Contains("AwaitSystemUnaryDeadlineAsync", StringComparison.Ordinal))
             return type.Contains("AsyncStateMachineBox", StringComparison.Ordinal)
                 ? "ordinary-system-deadline-observer" : "pooled-system-deadline-observer";
