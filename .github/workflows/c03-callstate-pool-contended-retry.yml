@@ -6,6 +6,7 @@ on:
     paths:
       - 'src/**'
       - 'test/SharpLink.UnitTests/Server/ServerCallCancellationStateTests.cs'
+      - 'test/SharpLink.UnitTests/Server/ServerCallCancellationStateContendedPoolTests.cs'
       - 'eng/perf/c03-callstate-pool-contended-retry/**'
       - 'eng/send-credit-lease-race/run.py'
       - 'eng/generated-stream-snapshot-regression/run.py'
@@ -61,7 +62,7 @@ jobs:
       - uses: ./.github/actions/setup-dotnet
       - name: Validate paired driver
         run: python3 -c "import ast,pathlib; ast.parse(pathlib.Path('eng/perf/c03-callstate-pool-contended-retry/run_paired.py').read_text())"
-      - name: Frozen paired M01 against exact 1070 head
+      - name: Frozen paired M01 against merged 1070 dev
         env:
           PROFILE: ${{ matrix.profile }}
           HOST_CLASS: ${{ inputs.dedicated && 'dedicated' || 'hosted' }}
