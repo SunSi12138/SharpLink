@@ -19,7 +19,7 @@ import run_paired as paired
 
 BASELINE = paired.BASELINE
 # The later ALC regression changed two transitive benchmark build dependencies.
-PRODUCT = "da52f519f49b8a8688fc42b7232aff9752622b69"
+PRODUCT = "8f5d4aaf8c48e94b071b7a6b857cafefc7512bed"
 WORKERS = Path("test/SharpLink.Benchmarks/RpcAllocationBaselineWorkers.cs")
 PROGRAM = Path("test/SharpLink.Benchmarks/Program.cs")
 NEW = Path("test/SharpLink.Benchmarks/R01DiagnosticsRunner.cs")
@@ -144,7 +144,8 @@ def child_run(directory, arm_dir, args, env, dump_tool):
     arm_dir.mkdir()
     e = dict(env, R01_DIAGNOSTIC_KIND=args.kind, R01_HEAP_DUMP="1" if dump_tool else "0")
     if args.kind == "jit":
-        e.update(DOTNET_JitDisasm="*InvokeUnary*", DOTNET_JitStdOutFile=str(arm_dir / "jit.txt"))
+        # Include direct handoff and selector names, which *InvokeUnary* missed.
+        e.update(DOTNET_JitDisasm="*Unary*", DOTNET_JitStdOutFile=str(arm_dir / "jit.txt"))
     cmd = ["dotnet", str(paired.DLL), "--r01-diagnostics", args.profile,
            str(args.concurrency), args.meter, str(4096 if args.smoke else 131072), str(arm_dir)]
     with (arm_dir / "child.log").open("w") as stream:

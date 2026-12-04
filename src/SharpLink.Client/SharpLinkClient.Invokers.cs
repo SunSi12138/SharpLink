@@ -30,8 +30,11 @@ internal sealed partial class SharpLinkClient
                     .GetAwaiter().GetResult();
             else if (interceptors.Count != 0)
                 invocation = InvokeUnaryInterceptedAsync(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken);
+            else if (GetEnabledUnaryRetryGeneration(in method, in control) is { } generation)
+                return InvokeDirectUnaryRetryAndCompleteAsync(
+                    in method, in request, requestCodec, responseCodec, in control, generation, cancellationToken);
             else
-                return InvokeDirectUnaryWithOptionalRetryAsync(method, request, requestCodec, responseCodec, control, cancellationToken);
+                invocation = InvokeUnaryCoreAsync(method, request, requestCodec, responseCodec, control, cancellationToken);
             return CompleteLogicalInvocation(invocation);
         }
         catch

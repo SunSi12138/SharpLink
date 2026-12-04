@@ -320,3 +320,76 @@ size. No qualification result until exact candidate CI and review. Full
 dedicated-host preregistration must now explicitly name R3 product-only
 SHA and separate PR correctness SHA; full tail/retention, dump roots and
 many-closed-type soak remain outstanding. Keep draft.
+
+## R3 immutable results and R4 candidate
+
+[Run 47290390953](https://github.com/SunSi12138/SharpLink/actions/runs/47290390953)
+(PR head 7e4f350, product-only da52f519, frozen dev 06c83d9e):
+2405 unit and 773 integration passed, including collectible generated RPC
+and runtime generation transitions. The enabled Retry Off and On modes
+passed A/A, AB and BA in both handler shapes:
+
+| Profile | Direction | A -> B B/RPC | QPS | CPU |
+|---|---|---:|---:|---:|
+| [Off pending](https://github.com/SunSi12138/SharpLink/actions/runs/47290390953/job/144899291938) | AB | 344.027351 -> 0.023289 | +1.49% | -0.56% |
+| Off pending | BA | 344.047382 -> 0.033371 | +2.64% | -3.28% |
+| Off sync | AB | 344.004387 -> 0.005939 | +0.32% | -1.61% |
+| Off sync | BA | 344.005257 -> 0.005173 | +2.52% | -1.13% |
+| [On pending](https://github.com/SunSi12138/SharpLink/actions/runs/47290390953/job/144899292062) | AB | 536.023163 -> 0.024990 | +2.09% | -2.69% |
+| On pending | BA | 536.029114 -> 0.035988 | +3.36% | -2.94% |
+| On sync | AB | 536.004356 -> 0.007469 | +2.08% | -2.60% |
+| On sync | BA | 536.003738 -> 0.006504 | +1.75% | -2.23% |
+
+R3 rejected for adoption, with all failures retained:
+- [Idempotent-disabled Off](https://github.com/SunSi12138/SharpLink/actions/runs/47290390953/job/144899291905):
+  pending A/A passes; AB CPU 21.708597 -> 22.379511 us (+3.09%),
+  QPS -0.92%, 0.027500 -> 0.036690 B/RPC. STOP_AB, no BA or sync.
+- [Plain Off](https://github.com/SunSi12138/SharpLink/actions/runs/47290390953/job/144899291926):
+  pending A/A and AB pass; BA QPS -3.07%, CPU -0.92%;
+  0.032681 -> 0.019424 B/RPC. STOP_BA, no sync. The bare fast-path
+  source was unchanged; no causal attribution to the candidate or host.
+- [Idempotent-disabled On](https://github.com/SunSi12138/SharpLink/actions/runs/47290390953/job/144899292011):
+  pending A/A QPS -4.63%, CPU -3.07%; INCONCLUSIVE_AA. No candidate
+  performance window; baseline repeatability failure, not regression.
+
+All measured strict-zero receipts FAIL. [Off trace](https://github.com/SunSi12138/SharpLink/actions/runs/47290390953/job/144899292029):
+2191 baseline retry-loop ticks -> zero candidate retry-loop ticks and
+one logical-invocation state machine tick. [On trace](https://github.com/SunSi12138/SharpLink/actions/runs/47290390953/job/144899291949):
+3263 baseline retry-loop + 98 observer + one logical state machine tick
+-> one candidate byte-array tick. Both 655360 RPC/arm, complete 30 markers,
+zero lost or missing measured stacks. Job-log evidence, not independent
+ZIP inspection or exact-zero evidence.
+
+[R3 JIT smoke](https://github.com/SunSi12138/SharpLink/actions/runs/47290390919/job/144897106214)
+passed diagnostically but disabled CPU/RPC increased +9.63% and +8.70%
+in the two short, instrumented windows. R3's extra shared call boundary
+and by-value control copies are hypotheses, not proven causes. Keep
+short-window, instrumented and paired results separate.
+
+### R4 product-only candidate 8f5d4aaf8c48e94b071b7a6b857cafefc7512bed
+
+Remove R3's non-inlined direct optional-retry dispatcher. In the existing
+common invocation entry, use one shared small selector (in descriptor,
+in frozen control) for direct and observed/intercepted selection. A
+captured disabled generation returns null before site inspection; for
+a missing generation preserve the previous fallback capture only when
+idempotent and prepared. The direct disabled/unprepared path invokes the
+original one-attempt core and the original CompleteLogicalInvocation;
+the existing non-idempotent bare fast path is unchanged. Only the
+enabled-retry handoff and retry kickoff retain R3's NoInlining. Pass
+request/control/descriptor by readonly reference to the retry-only
+handoff, then copy into the same async loop as before. No async algorithm,
+observer, builder, deadline, generation, ownership or public API changes
+intended. AggressiveInlining on the small selector is an experimental
+hint; its JIT/code-size and CPU effects require measurements, not assumed
+benefits. Existing generation regression also defers a disabled public
+result across a subsequent enabled call and checks distinct response
+values and logical/physical drain without increasing test count.
+
+Qualification uses the separately pinned R4 product-only SHA with exact
+PR src equality and identical benchmark/transitive build inputs. Original
+gates, stop rules and frozen dev unchanged. Expand JIT capture filter to
+*Unary* to include direct handoff and selector names, and add an enabled
+Retry JIT smoke cell; instrumented timing is not qualification. Keep
+R1/R2/R3 records and retain every R4 failure. Full dedicated-host and
+tail/heap qualification remain open. Do not merge.
