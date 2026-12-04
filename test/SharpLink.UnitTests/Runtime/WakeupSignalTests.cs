@@ -304,6 +304,165 @@ public class WakeupSignalTests
         ambient.Value = null;
     }
 
+    [Test]
+    public void ConfiguredIdlePumpRegistrationAllocatesNothingInAllThreeSchedules()
+    {
+        // Register on this dedicated synchronous caller; the callback runs as the
+        // actual queued work item on another thread. Warm each path before counting.
+        var signal = new WakeupSignal();
+        using var resumed = new SemaphoreSlim(0, 1);
+        var callerThread = Environment.CurrentManagedThreadId;
+        var resumedThread = 0;
+        var calls = 0;
+        Action callback = () =>
+        {
+            resumedThread = Environment.CurrentManagedThreadId;
+            Interlocked.Increment(ref calls);
+            resumed.Release();
+        };
+
+        for (var schedule = 0; schedule < 3; schedule++)
+        {
+            for (var iteration = 0; iteration < 80; iteration++)
+            {
+                var wait = signal.WaitForPumpAsync();
+                var awaiter = wait.ConfigureAwait(false).GetAwaiter();
+                Ensure(!signal.HasPendingIdleWait, "unregistered idle arm must not count as parked");
+                if (schedule == 1)
+                    signal.Signal();
+                Ensure(awaiter.IsCompleted == (schedule == 1), "unexpected pre-registration status");
+                if (schedule == 2)
+                    signal.Signal(); // Complete between observed Pending and registration.
+
+                var before = GC.GetAllocatedBytesForCurrentThread();
+                awaiter.UnsafeOnCompleted(callback);
+                var bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+                if (schedule == 0)
+                {
+                    Ensure(signal.HasPendingIdleWait, "registered idle arm must be observable");
+                    signal.Signal();
+                }
+                Ensure(resumed.Wait(TimeSpan.FromSeconds(5)), "queued continuation must run");
+                Ensure(awaiter.GetResult(), "idle wake must return true");
+                Ensure(resumedThread != callerThread, "registration or completion must not invoke inline");
+                Ensure(!signal.HasPendingIdleWait, "completed idle arm must no longer be parked");
+                Ensure(calls == schedule * 80 + iteration + 1, "exactly one callback per arm");
+                if (iteration >= 16)
+                    Ensure(bytes == 0, "warmed configured idle registration must allocate zero bytes");
+            }
+        }
+    }
+
+    [Test]
+    public async Task ConfiguredIdlePumpAlternatesWithCoreTimedAndLatchedArms()
+    {
+        var signal = new WakeupSignal();
+        var clock = new ManualTimeProvider();
+        for (var iteration = 0; iteration < 64; iteration++)
+        {
+            var idle = signal.WaitForPumpAsync();
+            Ensure(!idle.IsCompleted, "fresh idle arm must be pending");
+            signal.Signal();
+            Ensure(idle.IsCompletedSuccessfully && await idle.ConfigureAwait(false),
+                "synchronous consumption must allow immediate rearm");
+
+            var deadline = signal.WaitAsync(clock, TimeSpan.FromMilliseconds(1));
+            var consumer = ConsumeAsync(deadline);
+            clock.Advance(TimeSpan.FromMilliseconds(1));
+            Ensure(!await consumer.WaitAsync(TimeSpan.FromSeconds(5)), "timed Core outcome must remain false");
+            Ensure(clock.ActiveTimerCount == 0, "old timer must be disposed");
+
+            signal.Signal();
+            var latched = signal.WaitForPumpAsync();
+            Ensure(latched.IsCompletedSuccessfully && await latched.ConfigureAwait(false),
+                "latched signal must be consumed synchronously by the idle source");
+
+            var ordinary = signal.WaitAsync();
+            Ensure(!ordinary.IsCompleted, "idle source must not leave a stale latch for Core");
+            signal.Signal();
+            Ensure(await ordinary.ConfigureAwait(false), "ordinary Core wait must remain usable");
+        }
+
+        static async Task<bool> ConsumeAsync(ValueTask<bool> wait)
+            => await wait.ConfigureAwait(false);
+    }
+
+    [Test]
+    public async Task ConfiguredIdlePumpRearmsUnderConcurrentProducers()
+    {
+        const int producerCount = 4;
+        const int perProducer = 10_000;
+        var mailbox = new System.Collections.Concurrent.ConcurrentQueue<int>();
+        var signal = new WakeupSignal();
+
+        async Task ConsumeAsync()
+        {
+            var seen = new bool[producerCount * perProducer];
+            var received = 0;
+            while (received < seen.Length)
+            {
+                while (mailbox.TryDequeue(out var value))
+                {
+                    Ensure(!seen[value], "mailbox item must be consumed exactly once");
+                    seen[value] = true;
+                    received++;
+                }
+                if (received < seen.Length)
+                    await signal.WaitForPumpAsync().ConfigureAwait(false);
+            }
+        }
+
+        var consumer = ConsumeAsync();
+        var producers = new Task[producerCount];
+        for (var index = 0; index < producers.Length; index++)
+        {
+            var producerId = index;
+            producers[index] = Task.Run(() =>
+            {
+                for (var item = 0; item < perProducer; item++)
+                {
+                    mailbox.Enqueue(producerId * perProducer + item);
+                    signal.Signal();
+                }
+            });
+        }
+        await Task.WhenAll(producers).WaitAsync(TimeSpan.FromSeconds(10));
+        await consumer.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    [Test]
+    public async Task ConfiguredIdlePumpLateLatchCrossingStillWakesAndDoesNotLeak()
+    {
+        var signal = new WakeupSignal();
+        using var observedIdle = new ManualResetEventSlim(false);
+        using var releaseWriter = new ManualResetEventSlim(false);
+        signal.BeforeLatchWrite = () =>
+        {
+            observedIdle.Set();
+            releaseWriter.Wait();
+        };
+        var writer = LongRunningTestWorker.Run(signal.Signal);
+        ValueTask<bool> wait;
+        try
+        {
+            Ensure(observedIdle.Wait(TimeSpan.FromSeconds(5)), "writer must reach latch crossing");
+            wait = signal.WaitForPumpAsync();
+            Ensure(!wait.IsCompleted, "published idle wait must still be pending");
+        }
+        finally
+        {
+            releaseWriter.Set();
+        }
+        Ensure(writer.Wait(TimeSpan.FromSeconds(5)), "writer must finish");
+        Ensure(wait.IsCompletedSuccessfully && await wait.ConfigureAwait(false),
+            "latch crossing must complete the correct idle generation");
+        signal.BeforeLatchWrite = null;
+        var next = signal.WaitForPumpAsync();
+        Ensure(!next.IsCompleted, "crossing must not leave a stale latch");
+        signal.Signal();
+        Ensure(await next.ConfigureAwait(false), "new generation must consume its own signal");
+    }
+
     private static void Ensure(bool condition, string message)
     {
         if (!condition)
