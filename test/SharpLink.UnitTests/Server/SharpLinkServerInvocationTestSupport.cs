@@ -295,7 +295,7 @@ public partial class SharpLinkServerInvocationTests
             => throw new InvalidOperationException("handler failed synchronously");
     }
 
-    private sealed class SynchronouslyRespondingStub(Func<ValueTask>? completion = null) : IRpcStub
+    private sealed class SynchronouslyRespondingStub(Func<ValueTask>? completion = null, bool canOmitCallContext = false) : IRpcStub
     {
         internal const byte ResponseByte = 0x2A;
         public long InterfaceHash => 8;
@@ -305,6 +305,7 @@ public partial class SharpLinkServerInvocationTests
             method = methodId == 1
                 ? new(new RpcMethodDescriptor(InterfaceHash, methodId, RpcMethodKind.Unary, true, false, false, null)
                 { SupportsCancellation = true }, Execute)
+                { CanOmitCallContext = canOmitCallContext }
                 : default;
             return methodId == 1;
         }
@@ -372,7 +373,7 @@ public partial class SharpLinkServerInvocationTests
         private readonly PreparedServerDispatchFixture _dispatch;
 
         internal ServerDispatchHarness(IRpcStub stub, PipeWriter output, int maxSendQueueBytes,
-            TimeProvider? timeProvider = null)
+            TimeProvider? timeProvider = null, ILoggerFactory? loggerFactory = null)
         {
             _output = output;
             var builder = SharpLinkServerBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
@@ -381,6 +382,8 @@ public partial class SharpLinkServerInvocationTests
                 .UseTransport(new IdleListener());
             if (timeProvider is not null)
                 builder.UseTimeProvider(timeProvider);
+            if (loggerFactory is not null)
+                builder.UseLoggerFactory(loggerFactory);
             Server = (SharpLinkServer)builder.Build();
             var runtimeContext = (SharpLinkRuntimeContext)(
                 typeof(SharpLinkServer).GetField(
@@ -425,6 +428,17 @@ public partial class SharpLinkServerInvocationTests
 
         internal ValueTask Dispatch(long requestId, ProtocolV2FrameFlags flags, TimeSpan? timeBudget = null)
             => new(_dispatch.Dispatch(requestId, flags, timeBudget: timeBudget));
+
+        internal Task LaunchDetached(long requestId, ProtocolV2FrameFlags flags, TimeSpan? timeBudget = null,
+            CancellationToken serverLoopToken = default)
+            => _dispatch.Dispatch(requestId, flags, serverLoopToken, timeBudget, detachResponse: true);
+
+        internal void RegisterConnectionForStop()
+        {
+            var registry = (ServerConnectionRegistry)typeof(SharpLinkServer).GetField(
+                "_connectionRegistry", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(Server)!;
+            Ensure(registry.TryAdd(Session.Id, Connection), "connection registered for real StopAsync");
+        }
 
         public async ValueTask DisposeAsync()
         {

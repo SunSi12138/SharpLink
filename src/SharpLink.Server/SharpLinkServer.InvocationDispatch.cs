@@ -19,6 +19,30 @@ internal sealed partial class SharpLinkServer
         bool admissionGranted = false,
         ServerRetainedAdmissionPayload? retainedAdmissionPayload = null)
     {
+        // Queued admission and existing direct-dispatch callers still await their
+        // own result. Only the read loop may transfer a detached response.
+        DetachedResponseHandoff handoff = default;
+        return DispatchRpcCore(connection, requestId, flags, payload, requestCancellationMap,
+            serverLoopToken, admissionProgram, request, in preparation, binding, ref handoff,
+            admittedCallState, admissionGranted, retainedAdmissionPayload);
+    }
+
+    private ValueTask DispatchRpcCore(
+        ServerConnectionState connection,
+        long requestId,
+        ProtocolV2FrameFlags flags,
+        ReadOnlySequence<byte> payload,
+        StripedLongMap<ServerCallCancellationState> requestCancellationMap,
+        CancellationToken serverLoopToken,
+        AdmissionProgram? admissionProgram,
+        ServerRequestEnvelope request,
+        in DispatchPreparation preparation,
+        NStudyServerBindings.Use binding,
+        ref DetachedResponseHandoff handoff,
+        ServerCallCancellationState? admittedCallState = null,
+        bool admissionGranted = false,
+        ServerRetainedAdmissionPayload? retainedAdmissionPayload = null)
+    {
         var ownsAdmissionProgramUse = admissionProgram is not null && !admissionGranted;
         try
         {
@@ -373,7 +397,8 @@ internal sealed partial class SharpLinkServer
                 throw;
             }
 
-            return ContinueRpcDispatch(
+            handoff.Enabled &= reusePlainPermit && !moduleCancellation.CanBeCanceled;
+            return ContinueRpcDispatchCore(
                 connection,
                 requestId,
                 flags,
@@ -385,7 +410,8 @@ internal sealed partial class SharpLinkServer
                 serverLoopToken,
                 admittedCallState,
                 requestOwner,
-                decodedRequestOwner);
+                decodedRequestOwner,
+                ref handoff);
         }
         finally
         {

@@ -335,7 +335,8 @@ internal sealed partial class SharpLinkServer
                                             payload,
                                             requestCancellationMap,
                                             ct,
-                                            oneWayInputCount);
+                                            oneWayInputCount,
+                                            detachResponse: true);
                                         break;
                                     }
                                 case ProtocolV2FrameType.Cancel:
@@ -443,9 +444,10 @@ internal sealed partial class SharpLinkServer
         ReadOnlySequence<byte> payload,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         CancellationToken serverLoopToken,
-        int oneWayInputCount)
+        int oneWayInputCount,
+        bool detachResponse)
     {
-        using var requestScope = BeginRequestLogScope(_logger, requestId);
+        var requestScope = BeginRequestLogScope(_logger, requestId);
         NStudyServerBindings.Use bindingUse = default;
         try
         {
@@ -475,6 +477,7 @@ internal sealed partial class SharpLinkServer
             }
 
             ValueTask dispatchTask;
+            var handoff = new DetachedResponseHandoff(detachResponse);
             try
             {
                 var request = ReadRequestEnvelope(connection.Session, payload, flags);
@@ -494,7 +497,7 @@ internal sealed partial class SharpLinkServer
                         in preparation,
                         bindingUse,
                         oneWayInputCount)
-                    : DispatchRpcAsync(
+                    : DispatchRpcCore(
                         connection,
                         requestId,
                         flags,
@@ -504,7 +507,8 @@ internal sealed partial class SharpLinkServer
                         admissionProgram,
                         request,
                         in preparation,
-                        bindingUse);
+                        bindingUse,
+                        ref handoff);
             }
             catch (SharpLinkException exception) when (
                 exception.Code == SharpLinkErrorCode.ProtocolViolation)
@@ -531,6 +535,16 @@ internal sealed partial class SharpLinkServer
             }
 
             payload = default;
+            if (handoff.State is { } detached)
+            {
+                // The inner response owns the physical call. Its existing state now
+                // consumes the result and releases this request's original ownership.
+                if (handoff.ReadyInvocation)
+                    detached.ObserveReadyInvocation(this, ref bindingUse, ref requestScope);
+                else
+                    detached.ObserveDetachedResponse(this, dispatchTask, ref bindingUse, ref requestScope);
+                return;
+            }
             if (!TryConsumeCompletedDispatch(dispatchTask))
                 await dispatchTask.ConfigureAwait(false);
         }
@@ -547,7 +561,8 @@ internal sealed partial class SharpLinkServer
         }
         finally
         {
-            bindingUse.Dispose();
+            try { bindingUse.Dispose(); }
+            finally { requestScope?.Dispose(); }
         }
     }
 

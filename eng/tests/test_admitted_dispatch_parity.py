@@ -30,7 +30,7 @@ class AdmittedDispatchParityTests(unittest.TestCase):
     def test_queued_and_decode_preparation_share_the_byte_owner(self):
         for suffix, dispatch in (
             ('AdmissionDispatch', 'DispatchOneWayRpc'),
-            ('InvocationDispatch', 'DispatchRpcAsync'),
+            ('InvocationDispatch', 'DispatchRpcCore'),
             ('PersistentDecodeDispatch', 'DispatchRpcWithPersistentDecodeAsync'),
         ):
             with self.subTest(dispatch=dispatch):
@@ -43,7 +43,7 @@ class AdmittedDispatchParityTests(unittest.TestCase):
     def test_rpc_resource_skeleton(self):
         immediate = (SERVER / 'SharpLinkServer.InvocationDispatch.cs').read_text()
         admitted = (SERVER / 'SharpLinkServer.AdmittedRpcDispatch.cs').read_text()
-        entry = method(immediate, 'DispatchRpcAsync')
+        entry = method(immediate, 'DispatchRpcCore')
         inline_reservation = (
             '            var reusePlainPermit = !isCompressed && admissionProgram is null && facts.Descriptor.Kind == RpcMethodKind.Unary;\n'
             '            var admission = _callAdmission.TryReserveDispatchCall(\n'
@@ -55,10 +55,10 @@ class AdmittedDispatchParityTests(unittest.TestCase):
             '            if (admission != ServerCallAdmissionResult.Acquired || requestPermit is null)\n'
         )
         queued_wrap = '            var requestOwner = new ServerDispatchPermit(requestPermit);\n'
-        inline = resource_skeleton(immediate, 'DispatchRpcAsync', inline_reservation)
+        inline = resource_skeleton(immediate, 'DispatchRpcCore', inline_reservation)
         queued = resource_skeleton(admitted, 'DispatchAdmittedRpcAsync', queued_reservation)
-        # Only the reservation API and heap-to-dispatch owner conversion differ.
-        # Still compare the full rejection, decode, dispatch and release skeleton.
+        # Reservation API, heap-to-dispatch owner conversion and the read-loop-only
+        # detached handoff differ. Compare the full remaining resource skeleton.
         self.assertEqual(queued.count(queued_wrap), 1)
         queued = queued.replace(queued_reservation, inline_reservation, 1).replace(queued_wrap, '', 1)
         early_input = ('                    if (facts.Descriptor.HasClientStreams)\n'
@@ -74,7 +74,31 @@ class AdmittedDispatchParityTests(unittest.TestCase):
         self.assertIn(queue_handoff, entry[:entry.index('admissionTask = admissionProgram.Controller.AcquireAsync(')])
         self.assertEqual(inline.count(early_input + pre_decode), 1)
         self.assertNotIn('SetEarlyInputStreamCount(', queued)
+        detach_gate = '            handoff.Enabled &= reusePlainPermit && !moduleCancellation.CanBeCanceled;\n'
+        detach_call = '            return ContinueRpcDispatchCore(\n'
+        detach_argument = '                decodedRequestOwner,\n                ref handoff);'
+        self.assertEqual(inline.count(detach_gate), 1)
+        self.assertEqual(inline.count(detach_call), 1)
+        self.assertEqual(inline.count(detach_argument), 1)
+        inline = (inline.replace(detach_gate, '', 1)
+                  .replace(detach_call, '            return ContinueRpcDispatch(\n', 1)
+                  .replace(detach_argument, '                decodedRequestOwner);', 1))
         self.assertEqual(inline.replace(early_input + pre_decode, pre_decode, 1), queued)
+
+    def test_awaited_wrappers_do_not_enable_detached_handoff(self):
+        immediate = (SERVER / 'SharpLinkServer.InvocationDispatch.cs').read_text()
+        continuation = (SERVER / 'SharpLinkServer.InvocationContinuation.cs').read_text()
+        for source, name, core in (
+            (immediate, 'DispatchRpcAsync', 'DispatchRpcCore'),
+            (continuation, 'ContinueRpcDispatch', 'ContinueRpcDispatchCore'),
+        ):
+            with self.subTest(wrapper=name):
+                wrapper = method(source, name)
+                self.assertEqual(wrapper.count('DetachedResponseHandoff handoff = default;'), 1)
+                self.assertEqual(wrapper.count('return ' + core + '('), 1)
+                self.assertEqual(wrapper.count('ref handoff'), 1)
+                self.assertNotIn('handoff.Enabled', wrapper)
+
 
     def assert_pair(self, immediate_file, admitted_file, name):
         immediate = (SERVER / f'SharpLinkServer.{immediate_file}.cs').read_text()
