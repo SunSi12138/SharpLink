@@ -42,6 +42,11 @@ public partial class RpcAnalyzerTests
                stub.Contains("_builder.AwaitUnsafeOnCompleted(ref awaiter, ref self)", StringComparison.Ordinal) &&
                stub.Contains("ExecutionContext.Run(context, CompleteContext, this)", StringComparison.Ordinal) &&
                !stub.Contains("WakeSignal", StringComparison.Ordinal) &&
+               stub.Contains("Interlocked.Exchange(ref _outputContinuation, OutputCompleted)", StringComparison.Ordinal) &&
+               stub.Contains("Interlocked.CompareExchange(ref _outputContinuation, continuation, null)", StringComparison.Ordinal) &&
+               stub.Contains("ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: true)", StringComparison.Ordinal) &&
+               stub.Contains("void IThreadPoolWorkItem.Execute()", StringComparison.Ordinal) &&
+               stub.Contains("_completion.OnCompleted(continuation, state, token, flags)", StringComparison.Ordinal) &&
                stub.Contains("Interlocked.Or(ref _lifetime, ProducerExited) == ConsumerExited", StringComparison.Ordinal) &&
                stub.Contains("Interlocked.Or(ref _lifetime, ConsumerExited) == ProducerExited", StringComparison.Ordinal),
             "use one bounded private result owner per stub/result type, with explicit context and publication/consumption join; preserve collectible fallback");

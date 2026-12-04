@@ -1,0 +1,135 @@
+name: C03 Stacked Output Rendezvous Experiment
+on:
+  push:
+    branches:
+      - 'experiment/c03-output-rendezvous'
+    paths:
+      - 'src/**'
+      - 'eng/perf/c03-output-rendezvous/run_trace.py'
+      - 'eng/perf/c03-output-rendezvous/**'
+      - '.github/workflows/c03-output-rendezvous.yml'
+      - 'test/SharpLink.IntegrationTests/GeneratedUnaryResultOwnerOutputRaceTests.cs'
+  workflow_dispatch:
+    inputs:
+      dedicated:
+        description: 'Use pre-provisioned quiet sharplink-perf runner only when available'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  semantics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '8'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Full generator suite
+        run: dotnet test --project test/SharpLink.Generator.Tests/SharpLink.Generator.Tests.csproj -c Release
+      - name: Full unit suite
+        run: dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release
+  isolated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Build exact unit-test assembly
+        run: dotnet build test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release
+      - name: Build isolated console host outside test discovery
+        shell: bash
+        run: |
+          cp -a eng/perf/c03-ready-context/isolated-probe "$RUNNER_TEMP/c03-probe"
+          cp global.json "$RUNNER_TEMP/c03-probe/global.json"
+          dotnet build "$RUNNER_TEMP/c03-probe/IsolatedProbe.csproj" -c Release
+      - name: Execute three independent Activity-Off cases
+        shell: bash
+        run: |
+          evidence="$RUNNER_TEMP/c03-isolated-evidence"
+          mkdir -p "$evidence"
+          unit="$(realpath test/SharpLink.UnitTests/bin/Release/net10.0)"
+          cp "$RUNNER_TEMP/c03-probe/bin/Release/net10.0/IsolatedProbe.dll" "$unit/"
+          sha256sum "$unit/SharpLink.UnitTests.dll" "$unit/SharpLink.Server.dll" "$unit/IsolatedProbe.dll" > "$evidence/sha256.txt"
+          result=0
+          for schedule in registration-race inline async; do
+            if dotnet exec --runtimeconfig "$unit/SharpLink.UnitTests.runtimeconfig.json" --depsfile "$unit/SharpLink.UnitTests.deps.json" "$unit/IsolatedProbe.dll" "$unit/SharpLink.UnitTests.dll" "$schedule" > "$evidence/$schedule.log" 2>&1; then
+              if ! grep -Fxq "PASS isolated $schedule" "$evidence/$schedule.log"; then
+                result=1
+              fi
+            else
+              result=1
+            fi
+            cat "$evidence/$schedule.log"
+          done
+          exit "$result"
+      - name: Upload isolated test receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-isolated-tests-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-isolated-evidence/
+          if-no-files-found: warn
+          retention-days: 14
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '8'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Integration suite including persistent worker races and weak-reference tests
+        run: dotnet run --project test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj -c Release
+  paired:
+    needs: [semantics, isolated, integration]
+    runs-on: ${{ fromJSON(inputs.dedicated && '["self-hosted","linux","x64","sharplink-perf"]' || '["ubuntu-latest"]') }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Validate harness syntax
+        run: python3 -c "import ast,pathlib; ast.parse(pathlib.Path('eng/perf/c03-output-rendezvous/run_paired.py').read_text())"
+      - name: Paired long-window M01 against merged #1067 dev
+        env:
+          HOST_CLASS: ${{ inputs.dedicated && 'dedicated' || 'hosted' }}
+        run: |
+          python3 eng/perf/c03-output-rendezvous/run_paired.py --baseline f8c8046f17c263f2632b76ba23afa18b14727087 --review-host "$HOST_CLASS" --output "$RUNNER_TEMP/c03-output-rendezvous-paired"
+      - name: Upload raw paired evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-output-rendezvous-paired-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-output-rendezvous-paired/
+          if-no-files-found: warn
+          retention-days: 14
+  allocation-trace:
+    needs: [semantics, isolated, integration]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Validate trace syntax
+        run: python3 -c "import ast,pathlib; ast.parse(pathlib.Path('eng/perf/c03-output-rendezvous/run_trace.py').read_text())"
+      - name: Collect marked allocation traces
+        run: python3 eng/perf/c03-output-rendezvous/run_trace.py --output "$RUNNER_TEMP/c03-output-rendezvous-trace"
+      - name: Upload raw diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-output-rendezvous-trace-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-output-rendezvous-trace/
+          if-no-files-found: warn
+          retention-days: 14
