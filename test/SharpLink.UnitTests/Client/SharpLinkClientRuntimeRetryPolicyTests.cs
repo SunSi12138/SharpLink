@@ -91,6 +91,16 @@ public sealed class SharpLinkClientRuntimeRetryPolicyTests
         Ensure(await lateDisabled == 17, "deferred disabled public result remains valid");
         Ensure(((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0 &&
                client.ActiveClientCallCount == 0, "both generations release ownership");
+
+        client.DisableRetry();
+        using var cancellation = new CancellationTokenSource();
+        var canceledDisabled = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(
+            client, prepared, cancellationToken: cancellation.Token).AsTask();
+        _ = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
+        cancellation.Cancel();
+        _ = await EnsureThrows<OperationCanceledException>(canceledDisabled);
+        Ensure(((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0 &&
+               client.ActiveClientCallCount == 0, "canceling a pending disabled call releases both owners");
     }
 
     [Test]
