@@ -7,7 +7,14 @@ on:
       - 'src/**'
       - 'eng/perf/c03-plain-permit/run_trace.py'
       - 'eng/perf/c03-ready-context/run.py'
+      - '.github/workflows/c03-plain-permit-slots.yml'
+      - 'test/SharpLink.UnitTests/Server/ServerRequestPermitTests.cs'
   workflow_dispatch:
+    inputs:
+      dedicated:
+        description: 'Use pre-provisioned quiet sharplink-perf runner only when available'
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -83,8 +90,8 @@ jobs:
         run: dotnet run --project test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj -c Release
   paired:
     needs: [semantics, isolated, integration]
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    runs-on: ${{ fromJSON(inputs.dedicated && '["self-hosted","linux","x64","sharplink-perf"]' || '["ubuntu-latest"]') }}
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -92,8 +99,12 @@ jobs:
       - uses: ./.github/actions/setup-dotnet
       - name: Validate harness syntax
         run: python3 -c "import ast,pathlib; ast.parse(pathlib.Path('eng/perf/c03-ready-context/run.py').read_text())"
-      - name: Paired long-window M01 against pinned PR 1065 parent
-        run: python3 eng/perf/c03-ready-context/run.py --baseline ad13131fa8eb2530d6e64492635f4a9e81913f8a --output "$RUNNER_TEMP/c03-plain-permit-paired"
+      - name: Paired long-window M01 against exact merged dev
+        env:
+          HOST_CLASS: ${{ inputs.dedicated && 'dedicated' || 'hosted' }}
+        run: |
+          git fetch origin dev:refs/remotes/origin/dev
+          python3 eng/perf/c03-ready-context/run.py --baseline 65430a7e3b40b5767117bb88d35dbb2b9419a675 --review-host "$HOST_CLASS" --output "$RUNNER_TEMP/c03-plain-permit-paired"
       - name: Upload raw paired evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

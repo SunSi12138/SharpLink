@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import tempfile
 
-BASELINE = "5c93d56d990312d5b2e5853164ca4b97596a8cc0"
+BASELINE = "2e0d28cc9fd99358ce6bac9807d6fd265c394012"
 PENDING_REPEATS = 2
 SYNC_REPEATS = 2
 PER_WORKER = 32768
@@ -111,7 +111,7 @@ def edit_once(content, old, new):
     return content.replace(old, new)
 
 
-def overlay(directory):
+def overlay(directory, review_warmup=False):
     # Preserve dev's schema-v2 meter witness and exact raw-zero predicate.
     # Add timing outside the byte interval and include the existing binding users.
     runner = directory / RUNNER
@@ -130,6 +130,9 @@ def overlay(directory):
         ("per-worker 128–8192", "per-worker 128–32768"),
     ):
         c = edit_once(c, old, new)
+    if review_warmup:
+        c = edit_once(c, "private const int WarmupPerWorker = 4096;",
+                      "private const int WarmupPerWorker = 32768;")
     runner.write_text(c)
     fixture = directory / FIXTURE
     c = fixture.read_text()
@@ -149,10 +152,17 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--concurrency", type=int, choices=(1, 8), default=8)
-    parser.add_argument("--baseline", default=BASELINE, help="Pinned comparison SHA (stacked experiments use parent head)")
+    parser.add_argument("--baseline", required=True, help="Explicit pinned comparison commit SHA")
+    parser.add_argument("--review-host", choices=("hosted", "dedicated"),
+                        help="New review protocol; hosted receipts are directional only")
     args = parser.parse_args()
     root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel"))
+    import re
+    if not re.fullmatch(r"[0-9a-f]{40}", args.baseline):
+        raise RuntimeError("baseline must be an explicit full SHA")
     baseline_sha = git(root, "rev-parse", args.baseline)
+    if args.review_host and baseline_sha != git(root, "rev-parse", "refs/remotes/origin/dev"):
+        raise RuntimeError("review baseline must match fetched origin/dev")
     if not git(root, "merge-base", baseline_sha, "HEAD") == baseline_sha:
         raise RuntimeError("baseline must be an ancestor of the candidate")
     out = args.output.resolve()
@@ -160,13 +170,17 @@ def main():
     head = git(root, "rev-parse", "HEAD")
     if git(root, "status", "--porcelain"):
         raise RuntimeError("candidate checkout must be clean")
+    if args.review_host and git(root, "diff", "--name-only", baseline_sha, head, "--",
+            "test/SharpLink.Benchmarks", "global.json", "Directory.Build.props", "Directory.Packages.props"):
+        raise RuntimeError("review requires identical baseline/candidate benchmark and SDK inputs")
     env = dict(os.environ, DOTNET_TieredCompilation="0", DOTNET_CLI_TELEMETRY_OPTOUT="1")
     report = {"baseline": baseline_sha, "candidate": head, "runnerSha256": digest(root / RUNNER), "fixtureSha256": digest(root / FIXTURE),
               "concurrency": args.concurrency, "perWorker": PER_WORKER, "pendingRepeats": PENDING_REPEATS, "syncRepeats": SYNC_REPEATS,
               "thresholds": {"aaSpreadB": ALLOCATION_NOISE, "minSavingB": MINIMUM_SAVING,
                              "timingBand": TIMING_BAND},
               "timingBoundary": "M01 start to enumerated drained including original binding borrowers; process-wide CPU",
-              "status": "INCOMPLETE", "profiles": []}
+              "status": "INCOMPLETE", "profiles": [], "hostClass": args.review_host or "stacked-directional",
+              "warmupPerWorker": 32768 if args.review_host else 4096}
 
     def save():
         (out / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -175,6 +189,24 @@ def main():
     if hasattr(os, "sched_getaffinity"):
         allowed = sorted(os.sched_getaffinity(0))
         chosen = allowed[:4]
+        if args.review_host:
+            # Predeclared physical-core selection, not chosen from measured performance.
+            cores = {}
+            for cpu in allowed:
+                topology = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
+                if (topology / "physical_package_id").exists() and (topology / "core_id").exists():
+                    key = ((topology / "physical_package_id").read_text().strip(),
+                           (topology / "core_id").read_text().strip())
+                    cores.setdefault(key, cpu)
+            if len(cores) >= 4:
+                chosen = list(cores.values())[:4]
+            elif args.review_host == "dedicated":
+                report["status"] = "INCONCLUSIVE_HOST_TOPOLOGY"
+                report["availablePhysicalCoreCount"] = len(cores)
+                save()
+                return 2
+            report["availablePhysicalCoreCount"] = len(cores)
+            report["distinctPhysicalCoreSelection"] = len(cores) >= 4
         os.sched_setaffinity(0, chosen)
         report["affinity"] = {"available": allowed, "used": chosen}
         report["cpuTopology"] = {str(cpu): {name: (Path(f"/sys/devices/system/cpu/cpu{cpu}/topology") / name).read_text().strip()
@@ -182,6 +214,11 @@ def main():
                                             if (Path(f"/sys/devices/system/cpu/cpu{cpu}/topology") / name).exists()}
                                  for cpu in chosen}
     run(["dotnet", "--info"], root, out / "dotnet-info.txt", env)
+    if args.review_host:
+        for name, path in (("proc-stat-start", "/proc/stat"), ("cpu-max", "/sys/fs/cgroup/cpu.max"),
+                           ("load-start", "/proc/loadavg")):
+            if Path(path).exists():
+                (out / (name + ".txt")).write_text(Path(path).read_text())
     if shutil.which("lscpu"):
         run(["lscpu"], root, out / "cpu.txt")
     with tempfile.TemporaryDirectory(prefix="sharplink-c03-") as temp:
@@ -194,7 +231,7 @@ def main():
                 raise RuntimeError("benchmark inputs must be identical before overlay")
             roots = {"A": baseline, "B": candidate}
             for label, directory in roots.items():
-                overlay(directory)
+                overlay(directory, review_warmup=bool(args.review_host))
                 if set(git(directory, "diff", "--name-only").splitlines()) != {str(f) for f in HARNESS_FILES}:
                     raise RuntimeError("unexpected harness overlay files")
                 (out / f"harness-{label}.diff").write_text(git(directory, "diff", "--", *(str(f) for f in HARNESS_FILES)) + "\n")
@@ -224,7 +261,12 @@ def main():
                          "--concurrency", str(args.concurrency), "--per-worker", str(PER_WORKER),
                          "--repeats", str(repeats), "--meter", "off", "--output", str(raw)],
                         roots[arm], raw.with_suffix(".log"), env)
-                    data = collect(json.loads(raw.read_text()), pending)
+                    raw_data = json.loads(raw.read_text())
+                    if raw_data["warmupOperationsPerWorker"] != report["warmupPerWorker"]:
+                        raise RuntimeError("warmup provenance mismatch")
+                    data = collect(raw_data, pending)
+                    if args.review_host:
+                        (out / f"{profile}-{name}-proc-stat.txt").write_text(Path("/proc/stat").read_text())
                     if len(data["allocationWindows"]) != repeats:
                         raise RuntimeError("missing fixed long windows")
                     record["windows"][name] = data
@@ -252,7 +294,7 @@ def main():
                     return 3
                 record["status"] = "DIRECTIONAL_PASS"
                 save()
-            report["status"] = "DIRECTIONAL_PASS_NOT_MERGE_QUALIFICATION"
+            report["status"] = "DIRECTIONAL_PASS_NOT_MERGE_QUALIFICATION" if args.review_host != "dedicated" else "DEDICATED_PAIRED_PASS_REVIEW_REQUIRED"
             save()
             return 0
         finally:

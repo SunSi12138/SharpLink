@@ -105,7 +105,8 @@ var rpc = measured.Where(t => windows[t.WindowIndex].Kind == "rpc").ToArray();
 var harness = measured.Where(t => windows[t.WindowIndex].Kind == "harness").ToArray();
 bool markerComplete = active is null && windows.Count == expectedWindows.Length &&
     markers.Count == 3 * expectedWindows.Length;
-bool valid = markerComplete && log.EventsLost == 0 && rpc.Length != 0;
+var rpcTicksWithoutStack = rpc.Count(t => t.Frames.Length == 0);
+bool valid = markerComplete && log.EventsLost == 0 && rpc.Length != 0 && rpcTicksWithoutStack == 0;
 var report = new
 {
     Status = valid ? "DIAGNOSTIC_VALID_NOT_EXACT_BYTES" : "INCONCLUSIVE",
@@ -117,7 +118,7 @@ var report = new
     MeasuredRpcOperations = requestedWindows.Where(w => w.Kind == "rpc").Sum(w => w.Operations),
     RpcTicks = rpc.Length,
     HarnessTicks = harness.Length,
-    RpcTicksWithoutStack = rpc.Count(t => t.Frames.Length == 0),
+    RpcTicksWithoutStack = rpcTicksWithoutStack,
     Categories = Summarize(rpc),
     HarnessCategories = Summarize(harness),
     Types = rpc.GroupBy(t => new { t.Category, t.TypeName }).Select(g =>
