@@ -1,0 +1,65 @@
+name: C03 Post-1073 Residual Ownership Evidence
+on:
+  push:
+    branches:
+      - evidence/c03-post1073-residual-ownership
+    paths:
+      - 'eng/perf/c03-post1073-residual-ownership/**'
+      - '.github/workflows/c03-post1073-residual-ownership.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  census:
+    name: census (${{ matrix.profile }}, ${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [pending-timed, sync-timed]
+        mode: [raw, rare, inventory, inventory-extended]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Verify exact source anchors and diagnostic receipts
+        run: python3 -B eng/perf/c03-post1073-residual-ownership/test_driver.py
+      - name: Fixed long-window residual census
+        env:
+          PROFILE: ${{ matrix.profile }}
+          MODE: ${{ matrix.mode }}
+        run: python3 -B eng/perf/c03-post1073-residual-ownership/run.py --profile "$PROFILE" --mode "$MODE" --output "$RUNNER_TEMP/c03-post1073-residual"
+      - name: Preserve raw receipts and overlays
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-residual-${{ matrix.profile }}-${{ matrix.mode }}-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-post1073-residual/
+          if-no-files-found: warn
+          retention-days: 14
+  allocation-trace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [pending-timed, sync-timed]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Collect independent allocation type and stack evidence
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: python3 -B eng/perf/c03-post1073-residual-ownership/run_trace.py --profile "$PROFILE" --output "$RUNNER_TEMP/c03-post1073-trace"
+      - name: Preserve trace and raw receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-residual-trace-${{ matrix.profile }}-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-post1073-trace/
+          if-no-files-found: warn
+          retention-days: 14
