@@ -19,7 +19,7 @@ import run_paired as paired
 
 BASELINE = paired.BASELINE
 # The later ALC regression changed two transitive benchmark build dependencies.
-PRODUCT = "8f5d4aaf8c48e94b071b7a6b857cafefc7512bed"
+PRODUCT = "9d36a0433591a71e236c64e509b6f94e8fe22da8"
 WORKERS = Path("test/SharpLink.Benchmarks/RpcAllocationBaselineWorkers.cs")
 PROGRAM = Path("test/SharpLink.Benchmarks/Program.cs")
 NEW = Path("test/SharpLink.Benchmarks/R01DiagnosticsRunner.cs")

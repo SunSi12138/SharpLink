@@ -12,7 +12,7 @@ on:
 permissions:
   contents: read
 env:
-  R01_PRODUCT_COMMIT: '8f5d4aaf8c48e94b071b7a6b857cafefc7512bed'
+  R01_PRODUCT_COMMIT: '9d36a0433591a71e236c64e509b6f94e8fe22da8'
 jobs:
   correctness:
     runs-on: ubuntu-latest

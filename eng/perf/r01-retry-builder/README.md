@@ -393,3 +393,10 @@ gates, stop rules and frozen dev unchanged. Expand JIT capture filter to
 Retry JIT smoke cell; instrumented timing is not qualification. Keep
 R1/R2/R3 records and retain every R4 failure. Full dedicated-host and
 tail/heap qualification remain open. Do not merge.
+
+
+### R5 product-only candidate 9d36a043
+
+Product `9d36a0433591a71e236c64e509b6f94e8fe22da8` adds one prepared idempotent Unary case to the existing one-attempt completion path. The captured retry generation must be disabled and the invocation must have no telemetry, client interceptor, or endpoint admission policy. Its pending operation owns logical completion through the existing terminal path. The generation regression exercises cancellation and drain alongside policy transitions and deferred consumption, with the same discovery census.
+
+Local Release verification passed 37 focused unit cases and two collectible generated RPC integration cases. The R4 local receipts, CPU failures and A/A results are retained. The frozen Dev, benchmark inputs, thresholds and A/A → AB → BA stopping order apply to the new candidate. R5 performance qualification is pending.
