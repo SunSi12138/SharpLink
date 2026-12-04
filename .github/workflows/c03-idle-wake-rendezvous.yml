@@ -10,6 +10,8 @@ on:
       - 'eng/send-credit-lease-race/run.py'
       - 'eng/generated-stream-snapshot-regression/run.py'
       - 'eng/send-credit-terminal-regression/run.py'
+      - 'eng/hosting-registration-regression/run.py'
+      - 'eng/tests/test_regression_full_suite_counts.py'
       - '.github/workflows/c03-idle-wake-rendezvous.yml'
   workflow_dispatch:
     inputs:
@@ -29,6 +31,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: ./.github/actions/setup-dotnet
+      - name: Verify exact regression suite census
+        run: python3 eng/tests/test_regression_full_suite_counts.py
       - name: Full unit suite including actual idle source allocation and race tests
         run: dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release
   integration:
