@@ -56,6 +56,7 @@ public class SharpLinkClientInterceptorDeadlineTests
         await VerifySharedDeadlineSchedulerAsync();
         await VerifyStaleSharedDeadlineNotificationAsync();
         await VerifySharedSchedulerOverflowAsync();
+        await VerifyPooledDeadlineObserverAsync();
     }
 
     [Test]
@@ -735,6 +736,94 @@ public class SharpLinkClientInterceptorDeadlineTests
                 CompleteDisposal();
                 return ValueTask.CompletedTask;
             }
+        }
+    }
+
+    private static async Task VerifyPooledDeadlineObserverAsync()
+    {
+        var ambient = new AsyncLocal<string?> { Value = "caller" };
+        var interceptor = new ObserverSequenceInterceptor(ambient);
+        var transport = new TestClientTransportFactory();
+        await using var client = ClientBuilderTestHelper.Build(transport, builder =>
+        {
+            builder.UseTimeProvider(TimeProvider.System);
+            builder.UseRequestTimeout(TimeSpan.FromSeconds(30));
+            builder.AddInterceptor(interceptor);
+        });
+        var inspector = (ISharpLinkClientDrainInspector)client;
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        var fault = new InvalidOperationException("pooled observer failure");
+        var invocations = new ValueTask<int>[4];
+
+        // Complete multiple logical operations without consuming their public
+        // results. The private deadline observer must still be consumed by
+        // the chain exactly once; a later call cannot overwrite an old result.
+        for (var i = 0; i < invocations.Length; i++)
+        {
+            var source = new PendingShortCircuitInterceptor(sourceBacked: true);
+            interceptor.NextSource = source;
+            ambient.Value = "caller-" + i;
+            var expectedAmbient = ambient.Value;
+            var invocation = invocations[i] = InvokeUnary(client, SharpLinkClient.NStudyPreparedSite.Unprepared);
+            Ensure(!invocation.IsCompleted && source.Calls == 1 &&
+                ReferenceEquals(interceptor.ObservedAmbient, expectedAmbient) && ambient.Value == expectedAmbient,
+                "async launch must restore caller context and suspend on the real interceptor source");
+
+            var outcome = i == 1 ? 1 : i == 2 ? 2 : 0;
+            source.Publish(outcome, fault, cancellation.Token, value: 101 + i);
+            var started = Stopwatch.GetTimestamp();
+            while (!invocation.IsCompleted || inspector.ActiveCallCount != 0)
+            {
+                if (Stopwatch.GetElapsedTime(started) >= TimeSpan.FromSeconds(5))
+                    throw new TimeoutException("private observer did not complete before public consumption");
+                await Task.Delay(1);
+            }
+
+            Ensure(source.Consumptions == 1 && ambient.Value == expectedAmbient,
+                "logical completion consumes the physical source once without changing caller context");
+            var context = interceptor.LastContext ?? throw new InvalidOperationException("missing context");
+            Ensure(context.Status == (outcome == 0 ? SharpLinkInvocationStatus.Succeeded :
+                outcome == 1 ? SharpLinkInvocationStatus.Failed : SharpLinkInvocationStatus.Cancelled),
+                "the outer chain records the original terminal status before public consumption");
+        }
+
+        // Consume in reverse order, after the private observer has been able
+        // to reuse its state on intervening calls.
+        for (var i = invocations.Length - 1; i >= 0; i--)
+        {
+            int? result = null;
+            Exception? error = null;
+            try { result = await invocations[i].ConfigureAwait(false); }
+            catch (Exception exception) { error = exception; }
+
+            Ensure(i switch
+            {
+                1 => ReferenceEquals(error, fault),
+                2 => error is OperationCanceledException canceled &&
+                    canceled.CancellationToken == cancellation.Token,
+                _ => error is null && result == 101 + i,
+            }, "delayed public consumption preserves each original outcome");
+        }
+        Ensure(inspector.ActiveCallCount == 0 && client.State == SharpLinkConnectionState.Created,
+            "all logical calls drain without a physical connection");
+    }
+
+    private sealed class ObserverSequenceInterceptor(AsyncLocal<string?> ambient) : ISharpLinkClientInterceptor
+    {
+        internal PendingShortCircuitInterceptor? NextSource;
+        internal SharpLinkClientInvocationContext? LastContext;
+        internal string? ObservedAmbient;
+
+        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
+            SharpLinkClientInvocationContext context, SharpLinkClientInvocationDelegate next)
+        {
+            ObservedAmbient = ambient.Value;
+            ambient.Value = "interceptor";
+            LastContext = context;
+            var source = NextSource ?? throw new InvalidOperationException("missing source");
+            NextSource = null;
+            return source.InvokeAsync(context, next);
         }
     }
 

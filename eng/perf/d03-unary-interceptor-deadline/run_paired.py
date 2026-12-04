@@ -14,17 +14,14 @@ import subprocess
 import tempfile
 
 BASELINE = "bd38fe250ac9d94fdf5bbf0ed81f0d2b81877077"
-R3_BASELINE = "e3f955cb1bacef18a1d810746040b1737f2e9f05"
+R4_BASELINE = "55523c8c723c728df1ed6f24cbd18825bc1c0461"
 PRODUCT_FILES = sorted([
     "src/SharpLink.Abstractions/SharpLinkTimer.cs",
     "src/SharpLink.Abstractions/UnaryInterceptorDeadlineRace.cs",
     "src/SharpLink.Abstractions/UnaryInterceptorDeadlineScheduler.cs",
     "src/SharpLink.Client/SharpLinkClient.Interceptors.cs",
 ])
-R3_PRODUCT_FILES = sorted([
-    "src/SharpLink.Abstractions/UnaryInterceptorDeadlineRace.cs",
-    "src/SharpLink.Abstractions/UnaryInterceptorDeadlineScheduler.cs",
-])
+R4_PRODUCT_FILES = ["src/SharpLink.Client/SharpLinkClient.Interceptors.cs"]
 MODE = "interceptor"
 METER = "off"
 PENDING_REPEATS = 2
@@ -263,9 +260,9 @@ def main():
     if not re.fullmatch(r"[0-9a-f]{40}", args.baseline):
         raise RuntimeError("baseline must be an explicit full SHA")
     baseline_sha = git(root, "rev-parse", args.baseline)
-    if baseline_sha not in (BASELINE, R3_BASELINE):
-        raise RuntimeError("D03 R4 requires exact merged #1073 dev or its reconciled R3 baseline")
-    expected_product_files = PRODUCT_FILES if baseline_sha == BASELINE else R3_PRODUCT_FILES
+    if baseline_sha not in (BASELINE, R4_BASELINE):
+        raise RuntimeError("D03/CI03 R5 requires exact merged #1073 dev or exact R4")
+    expected_product_files = PRODUCT_FILES if baseline_sha == BASELINE else R4_PRODUCT_FILES
     if not git(root, "merge-base", baseline_sha, "HEAD") == baseline_sha:
         raise RuntimeError("baseline must be an ancestor of the candidate")
     if git(root, "diff", "--name-only", baseline_sha, "HEAD", "--", "src").splitlines() != expected_product_files:

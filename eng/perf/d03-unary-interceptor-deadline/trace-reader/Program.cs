@@ -184,6 +184,9 @@ static string Categorize(string type, List<string> frames)
         return "deadline-when-any";
     if (type.Contains("StateMachineBox", StringComparison.Ordinal))
     {
+        if (type.Contains("AwaitSystemUnaryDeadlineAsync", StringComparison.Ordinal))
+            return type.Contains("AsyncStateMachineBox", StringComparison.Ordinal)
+                ? "ordinary-system-deadline-observer" : "pooled-system-deadline-observer";
         if (type.Contains("SharpLinkTimer", StringComparison.Ordinal) &&
             (type.Contains("WaitAsync", StringComparison.Ordinal) ||
              type.Contains("WaitForUnaryInterceptorDeadlineAsync", StringComparison.Ordinal)))

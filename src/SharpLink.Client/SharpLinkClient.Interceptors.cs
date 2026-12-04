@@ -189,6 +189,11 @@ internal sealed partial class SharpLinkClient
             return AwaitTaskInvocationWithinFrozenDeadlineAsync(invocation);
         }
 
+        // This fixed, non-generic frame is consumed exactly once by the
+        // framework's chain runner, even when its public result is abandoned.
+        // Neither a collectible request nor response type closes its builder
+        // cache. Keep the original async ExecutionContext and finally boundary.
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
         private async ValueTask<SharpLinkClientInvocationResult> AwaitSystemUnaryDeadlineAsync(
             ValueTask<SharpLinkClientInvocationResult> invocation)
         {
