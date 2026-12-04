@@ -177,7 +177,9 @@ static string Categorize(string type, List<string> frames)
             (type.Contains("WaitAsync", StringComparison.Ordinal) ||
              type.Contains("WaitForUnaryInterceptorDeadlineAsync", StringComparison.Ordinal)))
             return "deadline-wait-state-machine";
-        if (type.Contains("AwaitInvocationWithinFrozenDeadlineAsync", StringComparison.Ordinal))
+        if (type.Contains("AwaitInvocationWithinFrozenDeadlineAsync", StringComparison.Ordinal) ||
+            type.Contains("AwaitTaskInvocationWithinFrozenDeadlineAsync", StringComparison.Ordinal) ||
+            type.Contains("AwaitSystemUnaryDeadlineAsync", StringComparison.Ordinal))
             return "interceptor-deadline-observer-state-machine";
         if (type.Contains("InvokeUnaryWithRetryAsync", StringComparison.Ordinal))
             return "retry-loop-state-machine";

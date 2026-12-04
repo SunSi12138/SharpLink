@@ -49,6 +49,7 @@ public class SharpLinkClientInterceptorDeadlineTests
         await VerifyPendingShortCircuitsAsync(systemClock: false);
         await VerifyPendingShortCircuitsAsync(systemClock: true);
         await VerifyDirectRaceBoundaryAsync();
+        await VerifyUntimedShortCircuitsAsync();
         await VerifyRacePoolAsync();
         await VerifyDeferredTimerDisposalAsync();
         VerifyRacePoolCapacity();
@@ -292,6 +293,56 @@ public class SharpLinkClientInterceptorDeadlineTests
                     await interceptor.Consumed.WaitAsync(TimeSpan.FromSeconds(5));
                     Ensure(interceptor.Consumptions == 1, "the direct owner consumes its original source once");
                 }
+            }
+        }
+    }
+
+    private static async Task VerifyUntimedShortCircuitsAsync()
+    {
+        var clock = new ManualTimeProvider();
+        foreach (var outcome in new[] { 0, 1, 2 })
+        {
+            var transport = new TestClientTransportFactory();
+            var interceptor = new PendingShortCircuitInterceptor(sourceBacked: true);
+            using var cancellation = new CancellationTokenSource();
+            var expected = new InvalidOperationException("untimed source fault");
+            await using var client = ClientBuilderTestHelper.Build(transport, builder =>
+            {
+                builder.UseTimeProvider(clock);
+                builder.DisableRequestTimeout();
+                builder.AddInterceptor(interceptor);
+            });
+            var invocation = InvokeUnary(client, SharpLinkClient.NStudyPreparedSite.Unprepared).AsTask();
+            var published = false;
+            try
+            {
+                Ensure(!invocation.IsCompleted && interceptor.Calls == 1 && clock.ActiveTimerCount == 0,
+                    "the untimed interceptor must suspend without owning a deadline timer");
+                clock.Advance(TimeSpan.FromHours(1));
+                Ensure(!invocation.IsCompleted, "untimed calls must not enter deadline arbitration");
+                cancellation.Cancel();
+                interceptor.Publish(outcome, expected, cancellation.Token);
+                published = true;
+
+                Exception? error = null;
+                int? value = null;
+                try { value = await invocation.WaitAsync(TimeSpan.FromSeconds(5)); }
+                catch (Exception exception) { error = exception; }
+                Ensure(outcome switch
+                {
+                    0 => value == 73 && error is null,
+                    1 => ReferenceEquals(error, expected),
+                    _ => error is OperationCanceledException canceled &&
+                        canceled.CancellationToken == cancellation.Token,
+                }, "untimed source result, fault or cancellation must be preserved");
+                Ensure(interceptor.Consumptions == 1 && clock.ActiveTimerCount == 0 &&
+                    ((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0,
+                    "the original untimed source is consumed once and logically drained");
+            }
+            finally
+            {
+                if (!published)
+                    interceptor.Publish(0, expected, default);
             }
         }
     }
