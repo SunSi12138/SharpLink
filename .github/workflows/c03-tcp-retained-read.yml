@@ -1,0 +1,67 @@
+name: C03 Plain TCP Retained Read Experiment
+on:
+  push:
+    branches:
+      - experiment/c03-tcp-retained-read
+    paths:
+      - 'eng/perf/c03-tcp-retained-read/**'
+      - '.github/workflows/c03-tcp-retained-read.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  correctness:
+    name: correctness (${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [unit, integration-baseline, integration]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Validate exact overlay anchors and decisions
+        run: python3 -B eng/perf/c03-tcp-retained-read/test_driver.py
+      - name: Full correctness suite on detached frozen product
+        env:
+          MODE: ${{ matrix.mode }}
+        run: python3 -B eng/perf/c03-tcp-retained-read/run.py --mode "$MODE" --output "$RUNNER_TEMP/c03-retained-read"
+      - name: Preserve all correctness receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-retained-read-correctness-${{ matrix.mode }}-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-retained-read/
+          if-no-files-found: warn
+          retention-days: 14
+  compare:
+    needs: correctness
+    name: compare (${{ matrix.profile }}, ${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [pending-timed, sync-timed]
+        mode: [paired, census]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Frozen paired performance or exact read scope census
+        env:
+          PROFILE: ${{ matrix.profile }}
+          MODE: ${{ matrix.mode }}
+        run: python3 -B eng/perf/c03-tcp-retained-read/run.py --mode "$MODE" --profile "$PROFILE" --output "$RUNNER_TEMP/c03-retained-read"
+      - name: Preserve all comparison receipts including failures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-retained-read-${{ matrix.profile }}-${{ matrix.mode }}-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-retained-read/
+          if-no-files-found: warn
+          retention-days: 14
