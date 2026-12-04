@@ -426,18 +426,7 @@ public class ReadOwnershipPipeReaderLifetimeTests
         // a controlled allocation regression, not a promise for bursts or cross-thread reads.
         var fake = new AllocationFreePipeReader();
         var reader = new ReadOwnershipPipeReader(fake);
-        // Background GC can inflate the per-thread allocation counter on .NET 10
-        // (dotnet/runtime#134724). Finish prior collections and reject a disturbed window.
-        GC.Collect(2, GCCollectionMode.Forced, blocking: true);
-        var gen2Before = GC.CollectionCount(2);
-        for (var i = 0; i < 1_000; i++)
-            Round();
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var i = 0; i < 10_000; i++)
-            Round();
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
-        var gen2After = GC.CollectionCount(2);
-        Ensure(gen2After == gen2Before, "the allocation measurement must not overlap a Gen2 collection");
+        var allocated = MeasureWarmSuspensionsWithoutCollection(Round);
         Ensure(allocated == 0, $"successful suspended read/release must allocate 0 bytes, got {allocated}");
 
         void Round()
@@ -482,17 +471,7 @@ public class ReadOwnershipPipeReaderLifetimeTests
             reader.AdvanceTo(result.Buffer.End);
             consumed++;
         };
-        // Keep the same Gen2-free measurement contract as the unregistered fixture.
-        GC.Collect(2, GCCollectionMode.Forced, blocking: true);
-        var gen2Before = GC.CollectionCount(2);
-        for (var i = 0; i < 1_000; i++)
-            Round();
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var i = 0; i < 10_000; i++)
-            Round();
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
-        var gen2After = GC.CollectionCount(2);
-        Ensure(gen2After == gen2Before, "the allocation measurement must not overlap a Gen2 collection");
+        var allocated = MeasureWarmSuspensionsWithoutCollection(Round);
         Ensure(consumed == 11_000, "every pending read must invoke its registered consumer exactly once");
         Ensure(allocated == 0, $"suspended reads with a cached consumer must allocate 0 bytes, got {allocated}");
 
@@ -504,6 +483,57 @@ public class ReadOwnershipPipeReaderLifetimeTests
             fake.Publish();
         }
     }
+
+    // These two NotInParallel fixtures are controlled same-thread allocation
+    // tests, not end-to-end GC-enabled performance evidence. A Gen2 count
+    // check alone does not establish that all collection activity is absent.
+    // Reserve once, fail closed if the region cannot be entered or is broken,
+    // and never retry/select a zero or subtract a counter offset.
+    private static long MeasureWarmSuspensionsWithoutCollection(Action round)
+    {
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+        GC.WaitForPendingFinalizers();
+        Ensure(GC.TryStartNoGCRegion(32L * 1024 * 1024),
+            "the controlled allocation fixture must acquire a no-GC region");
+
+        long allocated;
+        long positiveBytes;
+        try
+        {
+            for (var i = 0; i < 1_000; i++)
+                round();
+
+            var gen0 = GC.CollectionCount(0);
+            var gen1 = GC.CollectionCount(1);
+            var gen2 = GC.CollectionCount(2);
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            for (var i = 0; i < 10_000; i++)
+                round();
+            allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+            // Separate positive control, after the unchanged raw window.
+            // A reservation must not conceal actual managed allocations.
+            var positiveBefore = GC.GetAllocatedBytesForCurrentThread();
+            var positive = AllocateSuspensionControl();
+            positiveBytes = GC.GetAllocatedBytesForCurrentThread() - positiveBefore;
+            GC.KeepAlive(positive);
+
+            Ensure(GC.CollectionCount(0) == gen0 && GC.CollectionCount(1) == gen1 &&
+                GC.CollectionCount(2) == gen2, "the allocation window must be collection-free");
+        }
+        finally
+        {
+            // EndNoGCRegion also fails if an explicit collection or exhaustion
+            // terminated the reservation. Never accept a disturbed receipt.
+            GC.EndNoGCRegion();
+        }
+
+        Ensure(positiveBytes >= 128, "the independent injected allocation must be visible");
+        return allocated;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static byte[] AllocateSuspensionControl() => new byte[128];
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static (ReadOwnershipPipeReader Reader, WeakReference Payload) CompleteSuccess(bool inline, bool synchronousReads)

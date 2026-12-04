@@ -20,11 +20,13 @@ PRODUCT_FILES = sorted([
     "src/SharpLink.Abstractions/UnaryInterceptorDeadlineRace.cs",
     "src/SharpLink.Abstractions/UnaryInterceptorDeadlineScheduler.cs",
     "src/SharpLink.Client/SharpLinkClient.Interceptors.cs",
+    "src/SharpLink.Client/SharpLinkClient.Interceptors.Unary.cs",
     "src/SharpLink.Client/SharpLinkClient.Invokers.cs",
     "src/SharpLink.Client/SharpLinkClient.Telemetry.cs",
 ])
 R5_PRODUCT_FILES = sorted([
     "src/SharpLink.Client/SharpLinkClient.Interceptors.cs",
+    "src/SharpLink.Client/SharpLinkClient.Interceptors.Unary.cs",
     "src/SharpLink.Client/SharpLinkClient.Invokers.cs",
     "src/SharpLink.Client/SharpLinkClient.Telemetry.cs",
 ])
