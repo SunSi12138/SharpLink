@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using SharpLink.Abstractions;
 using SharpLink.Sdk;
 
 namespace SharpLink.DynamicPlugin;
@@ -22,6 +23,7 @@ public sealed class DynamicPluginService : IDynamicPluginService, IAsyncDisposab
     private static int _inputItemsConsumed;
     private static int _notifiedBatchBytes;
     private static int _failNextUnary;
+    private static int _failNextRetryPayload;
 
     public DynamicPluginService(TimeProvider timeProvider)
     {
@@ -72,6 +74,7 @@ public sealed class DynamicPluginService : IDynamicPluginService, IAsyncDisposab
         Volatile.Write(ref _inputItemsConsumed, 0);
         Volatile.Write(ref _notifiedBatchBytes, 0);
         Volatile.Write(ref _failNextUnary, 0);
+        Volatile.Write(ref _failNextRetryPayload, 0);
     }
 
     public static void ReleaseBlock() => Volatile.Read(ref _blockRelease).TrySetResult();
@@ -242,6 +245,26 @@ public sealed class DynamicPluginService : IDynamicPluginService, IAsyncDisposab
         => ValueTask.FromResult(
             payload.Value + payload.Label.Length + payload.Values.Sum() +
             (ReferenceEquals(payload, payload.Parent) ? 0 : 1000));
+
+    public static void FailNextRetryPayload() => Volatile.Write(ref _failNextRetryPayload, 1);
+
+    private static void ThrowIfRetryPayloadFailureRequested()
+    {
+        if (Interlocked.Exchange(ref _failNextRetryPayload, 0) != 0)
+            throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "R01 test-only first-attempt failure");
+    }
+
+    public ValueTask<int> RetryPayloadValueAsync(DynamicPayload payload, CancellationToken cancellationToken)
+    {
+        ThrowIfRetryPayloadFailureRequested();
+        return UsePayloadAsync(payload, cancellationToken);
+    }
+
+    public ValueTask<DynamicPayload> RetryPayloadEchoAsync(DynamicPayload payload, CancellationToken cancellationToken)
+    {
+        ThrowIfRetryPayloadFailureRequested();
+        return ValueTask.FromResult(payload);
+    }
 
     public ValueTask DisposeAsync()
     {

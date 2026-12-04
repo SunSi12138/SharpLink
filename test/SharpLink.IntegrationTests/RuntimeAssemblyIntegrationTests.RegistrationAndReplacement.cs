@@ -335,6 +335,13 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         }
         Ensure(!tracked.AnyAlive,
             $"collectible plugin state must not be rooted by SharpLink; alive: {tracked.AliveNames}");
+
+        // Keep the original regression and its discovery census. Use a fresh context
+        // for each retry/observer path and collect while the live harness stays rooted.
+        foreach (var mode in suspendServerInterceptor
+                     ? new[] { "activity", "intercepted", "intercepted-meter" }
+                     : new[] { "direct", "meter-only" })
+            await VerifyCollectibleRetryUnloadAsync(mode);
     }
 
     [Test]
