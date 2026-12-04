@@ -1,0 +1,120 @@
+name: C03 Post-1068 Residual Allocation Evidence
+on:
+  push:
+    branches:
+      - evidence/c03-post1068-residual
+    paths:
+      - 'eng/perf/c03-post1068-residual/**'
+      - '.github/workflows/c03-post1068-residual.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  exact-scopes:
+    name: exact-scopes (${{ matrix.profile }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [pending-c8, pending-c1, sync-c8]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Validate diagnostic script syntax
+        run: python3 -c "import ast,pathlib; ast.parse(pathlib.Path('eng/perf/c03-post1068-residual/run.py').read_text())"
+      - name: Collect raw, disabled, exact-scope and separate ArrayPool evidence
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: python3 -B eng/perf/c03-post1068-residual/run.py --profile "$PROFILE" --output "$RUNNER_TEMP/c03-post1068-residual"
+      - name: Preserve all raw evidence including failures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-post1068-${{ matrix.profile }}-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-post1068-residual/
+          if-no-files-found: warn
+          retention-days: 14
+  allocation-trace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DOTNET_TieredCompilation: '0'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      C03_WARMUP: '32768'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Collect independent long-window allocation trace
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=c608a0ece44805d61d20f0e11c721361764082d1
+          source_dir="$RUNNER_TEMP/c03-post1068-trace-source"
+          evidence="$RUNNER_TEMP/c03-post1068-trace"
+          reader="$RUNNER_TEMP/c03-post1068-trace-reader"
+          mkdir -p "$evidence"
+          git rev-parse HEAD > "$evidence/evidence-head.txt"
+          git merge-base --is-ancestor "$base" HEAD
+          test -z "$(git diff --name-only "$base" HEAD -- src test Directory.Build.props Directory.Packages.props global.json)"
+          git worktree add --detach "$source_dir" "$base"
+          printf '%s\n' "$base" > "$evidence/product-sha.txt"
+          python3 -B - "$source_dir" <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path.cwd() / "eng/perf/c03-post1068-residual"))
+          from run import common, replace, RUNNER
+          directory = Path(sys.argv[1])
+          common(directory)
+          p = directory / RUNNER
+          s = p.read_text()
+          s = replace(s, "perWorker is < 128 or > 32768", "perWorker is < 128 or > 65536")
+          s = replace(s, "per-worker 128–32768", "per-worker 128–65536")
+          p.write_text(s)
+          PY
+          git -C "$source_dir" diff > "$evidence/harness.diff"
+          dotnet --info > "$evidence/dotnet-info.txt"
+          lscpu > "$evidence/cpu.txt"
+          cp -a eng/perf/c03-output-rendezvous/trace-reader "$reader"
+          cp global.json "$reader/global.json"
+          dotnet tool install dotnet-trace --tool-path "$RUNNER_TEMP/c03-post1068-tools" --version 10.0.750501 > "$evidence/install-trace.log" 2>&1
+          (cd "$reader" && dotnet build TraceReader.csproj -c Release) 2>&1 | tee "$evidence/build-reader.log"
+          (
+            cd "$source_dir"
+            dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -c Release -m:1 /nodeReuse:false
+          ) 2>&1 | tee "$evidence/build-product.log"
+          bin="$source_dir/test/SharpLink.Benchmarks/bin/Release/net10.0"
+          sha256sum "$bin"/SharpLink*.dll "$reader/bin/Release/net10.0/TraceReader.dll" > "$evidence/sha256.txt"
+          (
+            cd "$source_dir"
+            DOTNET_ROLL_FORWARD=Major "$RUNNER_TEMP/c03-post1068-tools/dotnet-trace" collect \
+              --profile gc-verbose --providers SharpLink-M01-Allocation:0xffffffffffffffff:5 \
+              --buffersize 256 --show-child-io --output "$evidence/pending.nettrace" -- \
+              dotnet "$bin/SharpLink.Benchmarks.dll" --rpc-allocation-baseline \
+              --profile pending-timed --concurrency 8 --per-worker 65536 --repeats 4 \
+              --meter off --trace-only --output "$evidence/trace-receipt.json"
+          ) 2>&1 | tee "$evidence/collect.log"
+          dotnet "$reader/bin/Release/net10.0/TraceReader.dll" "$evidence/pending.nettrace" "$evidence/trace-receipt.json" "$evidence" 2>&1 | tee "$evidence/reader.log"
+          python3 - "$evidence" <<'PY'
+          import json, sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          summary = json.loads((p / "summary.json").read_text())
+          assert summary["measuredRpcOperations"] == 10485760
+          assert summary["eventsLost"] == 0 and summary["rpcTicksWithoutStack"] == 0
+          for tick in json.loads((p / "ticks.json").read_text()):
+              if tick["windowIndex"] >= 2:
+                  print(json.dumps(tick))
+          PY
+      - name: Preserve trace and raw receipts including failures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-post1068-trace-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-post1068-trace/
+          if-no-files-found: warn
+          retention-days: 14
