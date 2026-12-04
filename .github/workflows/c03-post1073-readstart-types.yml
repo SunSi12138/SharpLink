@@ -1,0 +1,39 @@
+name: C03 Post-1073 ReadStart Type Evidence
+on:
+  push:
+    branches:
+      - evidence/c03-post1073-readstart-types
+    paths:
+      - 'eng/perf/c03-post1073-readstart-types/**'
+      - '.github/workflows/c03-post1073-readstart-types.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  attribution:
+    name: attribution (${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [calibration, pending-timed, sync-timed]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Verify exact overlays and fail-closed classification
+        run: python3 -B eng/perf/c03-post1073-readstart-types/test_driver.py
+      - name: Execute read allocation type evidence
+        env:
+          MODE: ${{ matrix.mode }}
+        run: python3 -B eng/perf/c03-post1073-readstart-types/run.py --mode "$MODE" --output "$RUNNER_TEMP/c03-readstart-types"
+      - name: Preserve calibration and all diagnostic receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-readstart-types-${{ matrix.mode }}-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-readstart-types/
+          if-no-files-found: warn
+          retention-days: 14
