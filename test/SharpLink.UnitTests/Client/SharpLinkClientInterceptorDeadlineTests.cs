@@ -58,6 +58,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
         await VerifySharedSchedulerOverflowAsync();
         await VerifyPooledDeadlineObserverAsync();
         await VerifyTypedChainPoolingBoundariesAsync();
+        await VerifySystemPoolQualificationAsync();
     }
 
     [Test]

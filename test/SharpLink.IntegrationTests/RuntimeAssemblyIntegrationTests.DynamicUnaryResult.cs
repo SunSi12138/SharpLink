@@ -15,8 +15,16 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     public async Task AwaitedDynamicUnaryReleasesItsCollectibleClientAssembly(
         bool sharedMemory, bool collectibleResult, bool observeClient)
     {
+        await VerifyDynamicUnaryUnloadAsync(sharedMemory, collectibleResult, observeClient, intercepted: false);
+        await VerifyDynamicUnaryUnloadAsync(sharedMemory, collectibleResult, observeClient, intercepted: true);
+    }
+
+    private static async Task VerifyDynamicUnaryUnloadAsync(
+        bool sharedMemory, bool collectibleResult, bool observeClient, bool intercepted)
+    {
         using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        await using var harness = await DynamicHarness.CreateAsync(sharedMemory: sharedMemory);
+        await using var harness = await DynamicHarness.CreateAsync(sharedMemory: sharedMemory,
+            requestTimeout: intercepted ? TimeSpan.FromSeconds(30) : null);
         var directory = GetProjectOutputDirectory("SharpLink.CodecPublicationDrainProvider");
         var path = Path.Combine(directory, "SharpLink.CodecPublicationDrainProvider.dll");
         var serverContext = new PluginLoadContext("dynamic-unary-result-server", directory);
@@ -26,7 +34,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Ensure(harness.Server.RegisterAssembly(provider).Succeeded, "the listener registers the matching contract");
             var service = provider.GetType("SharpLink.CodecPublicationDrainProvider.DrainService", throwOnError: true)!;
             var retired = await RetireCompletedDynamicUnaryAsync(
-                    harness, directory, path, service, collectibleResult, observeClient, budget.Token)
+                    harness, directory, path, service, collectibleResult, observeClient, intercepted, budget.Token)
                 .ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
             for (var i = 0; retired.IsAlive && i < 24; i++)
             {
@@ -44,10 +52,11 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static async Task<WeakReference> RetireCompletedDynamicUnaryAsync(
         DynamicHarness harness, string directory, string path, Type service, bool collectibleResult,
-        bool observeClient, CancellationToken ct)
+        bool observeClient, bool intercepted, CancellationToken ct)
     {
         var clientContext = new PluginLoadContext("dynamic-unary-result-client", directory);
         var hold = new DynamicUnaryResultHold();
+        var interceptor = new QualificationClientInterceptor(observeClient);
         try
         {
             var assembly = clientContext.LoadFromAssemblyPath(path);
@@ -57,6 +66,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 "the client registers the actual collectible result type");
             await WaitForRemoteContractManifestAsync(harness.Client, contract);
             var proxy = await PrepareGeneratedServiceAsync(harness.Client, contract);
+            if (intercepted)
+                harness.Client.ReplaceInterceptors([interceptor]);
             var observed = 0;
             using var listener = new ActivityListener
             {
@@ -93,12 +104,19 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             }
             if (observeClient)
                 Ensure(Volatile.Read(ref observed) == 1, "the client must finish observing the pending dynamic result");
+            if (intercepted)
+            {
+                Ensure(interceptor.Calls == 1, "the timed collectible call must traverse the actual client interceptor");
+                harness.Client.ReplaceInterceptors([]);
+            }
             var retired = await harness.Client.UnregisterAssemblyAsync(assembly, TimeSpan.FromSeconds(5), ct);
             Ensure(retired.ReferencesReleased, "the completed Unary releases its original client module lease");
             return new WeakReference(clientContext);
         }
         finally
         {
+            if (intercepted)
+                harness.Client.ReplaceInterceptors([]);
             if (collectibleResult)
             {
                 hold.Release.TrySetResult();
@@ -117,6 +135,23 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     {
         var value = await InvokeValueTaskAsync<T>(proxy, contract, "EchoAsync", payload, ct);
         return (int)typeof(T).GetProperty("Value")!.GetValue(value)!;
+    }
+
+    private sealed class QualificationClientInterceptor(bool awaitNext) : ISharpLinkClientInterceptor
+    {
+        private int _calls;
+        internal int Calls => Volatile.Read(ref _calls);
+
+        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
+            SharpLinkClientInvocationContext context, SharpLinkClientInvocationDelegate next)
+        {
+            Interlocked.Increment(ref _calls);
+            return awaitNext ? AwaitOnceAsync(next(context)) : next(context);
+        }
+
+        private static async ValueTask<SharpLinkClientInvocationResult> AwaitOnceAsync(
+            ValueTask<SharpLinkClientInvocationResult> result)
+            => await result.ConfigureAwait(false);
     }
 
     private sealed class DynamicUnaryResultHold : ISharpLinkServerInterceptor
