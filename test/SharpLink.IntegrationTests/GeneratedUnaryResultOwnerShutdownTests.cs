@@ -29,6 +29,10 @@ public sealed partial class GeneratedUnaryResultOwnerTests
         var limits = connection.Session.RuntimeContext.Protocol;
         var buffers = connection.Session.RuntimeContext.Buffers;
         var source = implementation.Source;
+        // Prewarm the dedicated closed generated pool under a deliberately
+        // non-neutral context so the test can identify the exact available owner
+        // before the server rents it. The real RPC still chooses its normal route.
+        var expectedOwner = PrepareShutdownOwner();
         var clientCall = (ready ? service.PlainAsync() : service.ContextAsync()).AsTask();
         var published = false;
         var leaseHeld = false;
@@ -37,7 +41,9 @@ public sealed partial class GeneratedUnaryResultOwnerTests
         try
         {
             await source.Registered.Task.WaitAsync(guard.Token);
-            var owner = source.RegisteredOwner;
+            var owner = expectedOwner;
+            Require(source.MatchesRegisteredOwner(owner),
+                "the real generated stub rented the prewarmed owner, through its actual delegate or builder registration");
             Require(owner.GetType().DeclaringType!.DeclaringType!.Name.StartsWith("__Stub_", StringComparison.Ordinal),
                 "registration comes from the actual generated stub");
             var slots = SlotsOf(owner);
@@ -114,6 +120,27 @@ public sealed partial class GeneratedUnaryResultOwnerTests
             if (shutdown is not null)
                 await shutdown.WaitAsync(TimeSpan.FromSeconds(5));
         }
+    }
+
+    private static object PrepareShutdownOwner()
+    {
+        var ambient = new AsyncLocal<int> { Value = 123 };
+        try
+        {
+            var write = Bind<int>(typeof(IGeneratedOwnerShutdownService));
+            var input = new Input<int>();
+            var writer = new ArrayBufferWriter<byte>();
+            var result = write(input.ValueTask, new IntCodec(ambient, false), writer, false);
+            var owner = input.RegisteredOwner;
+            input.Complete(7);
+            result.GetAwaiter().GetResult();
+            Require(input.Consumptions == 1 &&
+                SlotsOf(owner).Cast<object?>().Count(item => item is not null) == 1 &&
+                SlotsOf(owner).Cast<object?>().Count(item => ReferenceEquals(item, owner)) == 1,
+                "one known owner in the dedicated shutdown pool");
+            return owner;
+        }
+        finally { ambient.Value = 0; }
     }
 
     private static object? ReadOwnerField(object value, string name)

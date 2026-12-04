@@ -41,7 +41,7 @@ public partial class RpcGenerator
                         codec.Serialize(result!, output);
                     }
 
-                    private sealed class Owner : global::System.Threading.Tasks.Sources.IValueTaskSource
+                    private sealed class Owner : global::System.Threading.Tasks.Sources.IValueTaskSource, IAsyncStateMachine
                     {
                         private const int Shards = 8;
                         private const int SlotsPerShard = 8;
@@ -49,8 +49,14 @@ public partial class RpcGenerator
                         private const int ConsumerExited = 2;
                         private static readonly Owner?[] Slots = new Owner?[Shards * SlotsPerShard];
                         private static readonly ContextCallback CompleteContext = static state => ((Owner)state!).Complete();
+                        // Obtain a genuinely unflowed context using a public API. Reference
+                        // identity is an optimization hint, not a correctness requirement.
+                        private static ExecutionContext? s_neutralContext;
+                        private AsyncTaskMethodBuilder _builder;
+                        private Action? _resumeFallback;
+                        private bool _registering;
+                        private bool _builderArmed;
                         private global::System.Threading.Tasks.Sources.ManualResetValueTaskSourceCore<bool> _completion;
-                        private readonly Action _resume;
                         private ValueTask<TResult> _task;
                         private IRpcCodec<TResult>? _codec;
                         private IBufferWriter<byte>? _output;
@@ -59,7 +65,13 @@ public partial class RpcGenerator
                         private int _home;
                         private int _lifetime;
 
-                        private Owner() => _resume = Resume;
+                        static Owner()
+                        {
+                            ThreadPool.UnsafeQueueUserWorkItem(static _ =>
+                                Volatile.Write(ref s_neutralContext, ExecutionContext.Capture()), 0, preferLocal: false);
+                        }
+
+                        private Owner() { }
 
                         internal static ValueTask Start(ValueTask<TResult> task, IRpcCodec<TResult> codec,
                             IBufferWriter<byte> output, bool responseNullable, ExecutionContext context)
@@ -72,12 +84,16 @@ public partial class RpcGenerator
                             owner._codec = codec;
                             owner._output = output;
                             owner._responseNullable = responseNullable;
-                            owner._context = context;
+                            // The persistent builder is armed ONLY from the unflowed
+                            // neutral context. It must never root a request's AsyncLocals.
+                            // A missing/nonidentical neutral snapshot uses the previously
+                            // validated delegate-owner path instead.
+                            owner._context = ReferenceEquals(context, Volatile.Read(ref s_neutralContext)) ? null : context;
+                            owner._registering = true;
                             var result = new ValueTask(owner, owner._completion.Version);
-                            // The source contract allows completion during registration.
-                            // The output ValueTask has not escaped; no consumer can rent
-                            // this owner again before Start returns.
-                            task.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(owner._resume);
+                            // Start isolates synchronous registration's ambient changes.
+                            // The result cannot escape until registration returns.
+                            owner._builder.Start(ref owner);
                             return result;
                         }
 
@@ -93,12 +109,51 @@ public partial class RpcGenerator
                             return new Owner();
                         }
 
-                        private void Resume()
+                        void IAsyncStateMachine.MoveNext()
+                        {
+                            if (_registering)
+                            {
+                                _registering = false;
+                                var awaiter = _task.ConfigureAwait(false).GetAwaiter();
+                                // WriteAsync only enters this path after observing a
+                                // pending source. Register even if completion raced the
+                                // initial status check, as a normal await would.
+                                if (_context is null)
+                                {
+                                    _builderArmed = true;
+                                    var self = this;
+                                    // One persistent, reference-type state machine uses
+                                    // the public builder's real configured awaiter path.
+                                    // Re-arm it directly on rent; no park/wake await.
+                                    _builder.AwaitUnsafeOnCompleted(ref awaiter, ref self);
+                                }
+                                else
+                                {
+                                    // Non-neutral requests must not be captured by the
+                                    // long-lived box. Keep exact context on the owner.
+                                    awaiter.UnsafeOnCompleted(_resumeFallback ??= ResumeFallback);
+                                }
+                                return;
+                            }
+
+                            // The neutral compiler box invokes this under its captured
+                            // context and restores the producer's context on exit.
+                            Complete();
+                        }
+
+                        void IAsyncStateMachine.SetStateMachine(IAsyncStateMachine stateMachine)
+                        {
+                            // The owner is already a stable reference-type state machine.
+                            if (!ReferenceEquals(this, stateMachine))
+                                throw new InvalidOperationException("Unexpected unary state machine identity.");
+                        }
+
+                        private void ResumeFallback()
                         {
                             var context = _context!;
                             _context = null;
                             ExecutionContext.Run(context, CompleteContext, this);
-                            // The callback can return this instance. No field access here.
+                            // No owner access after publication.
                         }
 
                         private void Complete()
@@ -116,8 +171,7 @@ public partial class RpcGenerator
                             }
                             finally
                             {
-                                // Drop user/runtime references before signaling, since
-                                // the server can consume the completion inline.
+                                _context = null;
                                 _task = default;
                                 _codec = null;
                                 _output = null;
@@ -133,8 +187,9 @@ public partial class RpcGenerator
                             }
                             finally
                             {
-                                // Never reset a core while SetResult/SetException is
-                                // still invoking its consumer continuation.
+                                // No re-rent while output publication is still running.
+                                // No second builder await is needed: the state machine
+                                // has no request fields left and no subsequent work.
                                 if (Interlocked.Or(ref _lifetime, ProducerExited) == ConsumerExited)
                                     Return();
                             }
@@ -163,8 +218,9 @@ public partial class RpcGenerator
 
                         private void Return()
                         {
-                            // Reset clears exception, consumer continuation and captured
-                            // context before making the owner visible to another RPC.
+                            // Clear output exception/continuation/context only after
+                            // both publication and consumption exit. The neutral box
+                            // never stores a per-request context.
                             _completion.Reset();
                             var home = _home;
                             for (var i = 0; i < Slots.Length; i++)
@@ -174,7 +230,13 @@ public partial class RpcGenerator
                                     Interlocked.CompareExchange(ref slot, this, null) is null)
                                     return;
                             }
-                            // Bounded retention: excess owners are left to GC.
+                            // Overflow owners are never rented again. End their private
+                            // builder lifetime (including diagnostic task tracking).
+                            if (_builderArmed)
+                            {
+                                _builder.SetResult();
+                                _builder = default;
+                            }
                         }
                     }
                 }
