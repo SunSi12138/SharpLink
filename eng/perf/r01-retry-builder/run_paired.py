@@ -13,11 +13,12 @@ import shutil
 import subprocess
 import tempfile
 
-BASELINE = "1b9d9fe838ba38bae776023f658f135186ef8c93"
+BASELINE = "06c83d9e34a377cb9bf6572cdf484b1c036fba44"
 PRODUCT_FILES = sorted([
     "src/SharpLink.Client/RetryValueTaskMethodBuilder.cs",
     "src/SharpLink.Client/SharpLinkClient.Invokers.cs",
     "src/SharpLink.Client/SharpLinkClient.Retry.cs",
+    "src/SharpLink.Client/SharpLinkClient.Telemetry.cs",
 ])
 MODE = "retry"
 METER = "off"
@@ -197,7 +198,7 @@ def main():
         raise RuntimeError("baseline must be an explicit full SHA")
     baseline_sha = git(root, "rev-parse", args.baseline)
     if baseline_sha != BASELINE:
-        raise RuntimeError("experiment requires the exact frozen merged #1068 dev")
+        raise RuntimeError("R2 requires the exact frozen merged #1070 dev")
     if not git(root, "merge-base", baseline_sha, "HEAD") == baseline_sha:
         raise RuntimeError("baseline must be an ancestor of the candidate")
     if git(root, "diff", "--name-only", baseline_sha, "HEAD", "--", "src").splitlines() != PRODUCT_FILES:

@@ -12,7 +12,6 @@ import tempfile
 import run_paired as paired
 BASELINE = paired.BASELINE
 paired.MODE = "retry"
-paired.METER = "off"
 from run_paired import overlay
 TRACE_TOOL_VERSION = "10.0.750501"
 HARNESS = (
@@ -41,7 +40,9 @@ def digest(path):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--output", required=True, type=Path)
+    p.add_argument("--meter", choices=("off", "on"), required=True)
     args = p.parse_args()
+    paired.METER = args.meter
     root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel"))
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -57,7 +58,7 @@ def main():
               "candidate": head, "productCandidate": head,
               "traceToolVersion": TRACE_TOOL_VERSION, "traceEventVersion": "4.0.0",
               "harnessSha256": {str(p): digest(root / p) for p in HARNESS},
-              "profile": "pending-timed", "concurrency": 8, "repeats": 2,
+              "profile": "pending-timed", "meter": args.meter, "concurrency": 8, "repeats": 2,
               "perWorker": 8192, "arms": {}}
 
     def save():
@@ -94,7 +95,7 @@ def main():
             report["overlaySha256"] = {str(f): digest(candidate / f) for f in HARNESS}
             # Standalone diagnostic reader and tool packages are outside the repo and
             # are never loaded into either measured product or its benchmark process.
-            shutil.copytree(root / "eng/perf/c03-output-rendezvous/trace-reader", reader)
+            shutil.copytree(root / "eng/perf/r01-retry-builder/trace-reader", reader)
             shutil.copy2(root / "global.json", reader / "global.json")
             run(["dotnet", "tool", "install", "dotnet-trace", "--tool-path", tools,
                  "--version", TRACE_TOOL_VERSION], root, out / "install-trace.log", env)
@@ -124,24 +125,36 @@ def main():
                      "--show-child-io", "--output", raw, "--", "dotnet", DLL,
                      "--rpc-allocation-baseline", "--profile", "pending-timed",
                      "--concurrency", "8", "--per-worker", "8192", "--repeats", "2",
-                     "--meter", "off", "--trace-only", "--output", receipt], directory, arm / "collect.log", tool_env)
+                     "--meter", args.meter, "--trace-only", "--output", receipt], directory, arm / "collect.log", tool_env)
                 if not raw.exists() or not receipt.exists():
                     raise RuntimeError(f"{label} missing trace or correctness receipt")
                 arm_record["traceSha256"] = digest(raw)
                 arm_record["receiptSha256"] = digest(receipt)
                 actual = json.loads(receipt.read_text())
                 if (actual["receipt"] != "PASS" or not actual["traceOnly"] or not actual["runtimePatch"].startswith("10.")
-                        or actual["retryExperimentMode"] != "retry" or actual["meterMode"] != "off"):
+                        or actual["retryExperimentMode"] != "retry" or actual["meterMode"] != args.meter):
                     raise RuntimeError(f"{label} trace child did not produce a .NET 10 valid receipt")
-                run(["dotnet", reader_dll, raw, receipt, arm], directory, arm / "reader.log", env)
-                result = json.loads((arm / "summary.json").read_text())
-                if result["status"] != "DIAGNOSTIC_VALID_NOT_EXACT_BYTES" or result["rpcTicksWithoutStack"] != 0:
-                    raise RuntimeError(f"{label} trace is incomplete")
+                reader_error = None
+                try:
+                    run(["dotnet", reader_dll, raw, receipt, arm], directory, arm / "reader.log", env)
+                except subprocess.CalledProcessError as exc:
+                    reader_error = exc
+                # Preserve and print the actual summary even on an invalid receipt.
+                summary_path = arm / "summary.json"
+                if not summary_path.exists():
+                    raise RuntimeError(f"{label} trace reader did not write a summary; see reader.log") from reader_error
+                result = json.loads(summary_path.read_text())
                 arm_record["status"] = result["status"]
                 arm_record["summary"] = result
                 save()
-                print(label, json.dumps({k: result[k] for k in ("eventsLost", "actualMarkers",
-                    "measuredRpcOperations", "rpcTicks", "rpcTicksWithoutStack", "categories", "types")}), flush=True)
+                print(label, json.dumps({k: result[k] for k in ("status", "eventsLost", "actualMarkers",
+                    "markerComplete", "warmupAllocationTicks", "measuredRpcOperations", "rpcTicks",
+                    "rpcTicksWithoutStack", "categories", "types")}), flush=True)
+                if reader_error is not None or result["rpcTicksWithoutStack"] != 0 or result["status"] not in (
+                        "DIAGNOSTIC_VALID_NOT_EXACT_BYTES", "DIAGNOSTIC_VALID_NO_RPC_TICKS"):
+                    raise RuntimeError(f"{label} trace is incomplete; see persisted summary") from reader_error
+                if label == "A" and not any(t["category"] == "retry-loop-state-machine" for t in result["types"]):
+                    raise RuntimeError("baseline did not observe the known retry-loop allocation")
             report["status"] = "DIAGNOSTIC_VALID_NOT_EXACT_BYTES"
             save()
             return 0
