@@ -47,15 +47,15 @@ internal static class C03ReadCrossingCensus
         }
     }
 
-    internal static long[] Capture()
+    internal const int Length = 8 * Stride + 4;
+
+    internal static void CopyTo(long[] result, int offset)
     {
-        var result = new long[Counts.Length + 4];
         for (var i = 0; i < Counts.Length; i++)
-            result[i] = Volatile.Read(ref Counts[i]);
-        result[Counts.Length] = Volatile.Read(ref s_registrationCalls);
-        result[Counts.Length + 1] = Volatile.Read(ref s_completedBeforeRegistration);
-        result[Counts.Length + 2] = Volatile.Read(ref s_registration32);
-        result[Counts.Length + 3] = Volatile.Read(ref s_registration32AlreadyComplete);
-        return result;
+            result[offset + i] = Volatile.Read(ref Counts[i]);
+        result[offset + Counts.Length] = Volatile.Read(ref s_registrationCalls);
+        result[offset + Counts.Length + 1] = Volatile.Read(ref s_completedBeforeRegistration);
+        result[offset + Counts.Length + 2] = Volatile.Read(ref s_registration32);
+        result[offset + Counts.Length + 3] = Volatile.Read(ref s_registration32AlreadyComplete);
     }
 }
