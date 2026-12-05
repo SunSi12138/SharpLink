@@ -1,0 +1,61 @@
+name: C03 TCP ReadStart Crossing Evidence
+on:
+  push:
+    branches:
+      - evidence/c03-tcp-readstart-crossing
+    paths:
+      - 'eng/perf/c03-tcp-readstart-crossing/**'
+      - '.github/workflows/c03-tcp-readstart-crossing.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  calibration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Verify exact diagnostic overlays
+        run: python3 -B eng/perf/c03-tcp-readstart-crossing/test_driver.py
+      - name: Force real socket early and late await registration
+        run: python3 -B eng/perf/c03-tcp-readstart-crossing/run.py --mode calibration --output "$RUNNER_TEMP/c03-tcp-crossing"
+      - name: Preserve calibration receipt
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-tcp-crossing-calibration-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-tcp-crossing/
+          if-no-files-found: warn
+          retention-days: 14
+  census:
+    name: census (${{ matrix.profile }}, ${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [pending-timed, sync-timed]
+        mode: [sites, status]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Verify exact diagnostic overlays
+        run: python3 -B eng/perf/c03-tcp-readstart-crossing/test_driver.py
+      - name: Count exact startup subscopes and optional crossing status
+        env:
+          PROFILE: ${{ matrix.profile }}
+          MODE: ${{ matrix.mode }}
+        run: python3 -B eng/perf/c03-tcp-readstart-crossing/run.py --mode "$MODE" --profile "$PROFILE" --output "$RUNNER_TEMP/c03-tcp-crossing"
+      - name: Preserve all diagnostic receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-tcp-crossing-${{ matrix.profile }}-${{ matrix.mode }}-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-tcp-crossing/
+          if-no-files-found: warn
+          retention-days: 14
