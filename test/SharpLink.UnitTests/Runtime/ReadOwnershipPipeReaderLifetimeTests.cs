@@ -548,14 +548,18 @@ public class ReadOwnershipPipeReaderLifetimeTests
                 // Large calibration outside both exact read and positive
                 // windows ensures EventPipe can witness a real allocation.
                 markers.Boundary("calibration-start", 0, 0);
+                var calibrationProcessBefore = GC.GetTotalAllocatedBytes(precise: true);
                 var calibrationBefore = GC.GetAllocatedBytesForCurrentThread();
                 GC.KeepAlive(AllocateTraceCalibration());
                 var calibration = GC.GetAllocatedBytesForCurrentThread() - calibrationBefore;
-                markers.Boundary("calibration-end", calibration, 0);
+                var calibrationProcess = GC.GetTotalAllocatedBytes(precise: true) - calibrationProcessBefore;
+                markers.Boundary("calibration-end", calibration, calibrationProcess);
                 Console.WriteLine($"READ_ALLOC_DIAG tid={Environment.CurrentManagedThreadId} " +
                     $"readThread={allocated} readProcess={processAfter - processBefore} " +
-                    $"idleThread={idleThread} idleProcess={idleProcess} positive={positiveBytes} calibration={calibration}");
-                Ensure(calibration >= 256 * 1024, "diagnostic calibration allocation must be observed");
+                    $"idleThread={idleThread} idleProcess={idleProcess} positive={positiveBytes} " +
+                    $"calibration={calibration} calibrationProcess={calibrationProcess}");
+                Ensure(calibration >= 256 * 1024 && calibrationProcess >= 256 * 1024,
+                    "both diagnostic counters must observe the independent calibration allocation");
             }
 
             Ensure(GC.CollectionCount(0) == gen0 && GC.CollectionCount(1) == gen1 &&

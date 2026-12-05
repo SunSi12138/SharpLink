@@ -45,8 +45,10 @@ var reads = windows.Where(w => w.Start.Phase == "read-start").ToArray();
 var controls = windows.Where(w => w.Start.Phase == "calibration-start").ToArray();
 var valid = active.Count == 0 && trace.EventsLost == 0 && reads.Length == 2 &&
     windows.Count == 6 && markers.Count == 12 &&
-    controls.Length == 2 && controls.All(w => w.End is { ThreadBytes: >= 262144 } &&
-        ticks.Any(t => t.Window == w.Index && t.Frames.Length != 0 && t.TypeName.Contains("Byte", StringComparison.Ordinal)));
+    controls.Length == 2 && controls.All(w => w.End is { ThreadBytes: >= 262144, ProcessBytes: >= 262144 } &&
+        ticks.Any(t => t.Window == w.Index && t.TypeName == "System.Byte[]" &&
+            t.Frames.Any(frame => frame.Contains("AllocateTraceCalibration", StringComparison.Ordinal)))) &&
+    windows.All(w => w.End is not null && w.End.ThreadBytes >= 0 && w.End.ProcessBytes >= 0);
 var report = new
 {
     status = !valid ? "INCONCLUSIVE_TRACE" :

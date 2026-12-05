@@ -73,6 +73,13 @@ public class ReadOwnershipPipeReaderDispatchProbeTests
         start.ArgumentList.Add("--treenode-filter");
         start.ArgumentList.Add("/*/*/ReadOwnershipPipeReaderDispatchProbeTests/*");
         start.Environment[ProbeEnvironmentVariable] = scenario;
+        // The parent may be launched by dotnet-trace in startup-suspend mode.
+        // A probe is a separate process, not a second client of the parent's
+        // one-shot diagnostic port. Keep its ordinary diagnostics enabled.
+        start.Environment.Remove("DOTNET_DiagnosticPorts");
+        start.Environment.Remove("COMPlus_DiagnosticPorts");
+        start.Environment.Remove("DOTNET_DefaultDiagnosticPortSuspend");
+        start.Environment.Remove("COMPlus_DefaultDiagnosticPortSuspend");
         // A regression such as stack overflow should not create a multi-gigabyte dump in CI.
         start.Environment["DOTNET_DbgEnableMiniDump"] = "0";
         start.Environment["COMPlus_DbgEnableMiniDump"] = "0";

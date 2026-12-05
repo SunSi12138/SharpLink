@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 import subprocess
@@ -17,6 +18,23 @@ def run(cmd, cwd, log, env):
     with log.open("w") as stream:
         return subprocess.run([str(x) for x in cmd], cwd=cwd, env=env, stdout=stream,
                               stderr=subprocess.STDOUT, check=False).returncode
+
+EXPECTED_TESTS = 2408
+
+def test_receipt(log):
+    # A tracer can return a different exit code from the actual child.
+    # Keep the raw child summary independently and fail closed on omissions.
+    content = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", log.read_text(errors="replace"))
+    result = {}
+    for key in ("total", "failed", "succeeded", "skipped"):
+        values = re.findall(r"^\s*" + key + r":\s*(\d+)\s*$", content, re.M)
+        if not values:
+            return None
+        result[key] = int(values[-1])
+    return result
+
+def complete(receipt):
+    return receipt == dict(total=EXPECTED_TESTS, failed=0, succeeded=EXPECTED_TESTS, skipped=0)
 
 def main():
     p = argparse.ArgumentParser()
@@ -46,11 +64,14 @@ def main():
     for tier in tiers:
         for index in range(4):
             name = f"full-tier{tier}-{index}"
-            code = run(["dotnet", DLL], root, out / (name + ".log"),
-                       dict(env, DOTNET_TieredCompilation=tier))
-            report["runs"].append({"name": name, "exit": code})
-            failed |= code != 0
+            log = out / (name + ".log")
+            code = run(["dotnet", DLL], root, log, dict(env, DOTNET_TieredCompilation=tier))
+            receipt = test_receipt(log)
+            row = {"name": name, "exit": code, "tests": receipt}
+            report["runs"].append(row)
+            failed |= code != 0 or not complete(receipt)
             save()
+            print(json.dumps(row), flush=True)
     with tempfile.TemporaryDirectory(prefix="read-alloc-trace-") as tmp:
         tool = Path(tmp) / "dotnet-trace"
         tool_env = dict(env, DOTNET_ROLL_FORWARD="Major")
@@ -71,9 +92,10 @@ def main():
                         "--buffersize", "256", "--show-child-io", "--output", trace, "--",
                         "dotnet", DLL], root, out / f"trace-tier{tier}.log",
                        dict(tool_env, DOTNET_TieredCompilation=tier))
-            row = {"name": f"trace-tier{tier}", "exit": code}
+            receipt = test_receipt(out / f"trace-tier{tier}.log")
+            row = {"name": f"trace-tier{tier}", "exit": code, "tests": receipt}
             report["runs"].append(row)
-            failed |= code != 0
+            failed |= code != 0 or not complete(receipt)
             if trace.is_file():
                 summary = out / f"trace-tier{tier}.json"
                 reader_code = run(["dotnet", reader / "bin/Release/net10.0/ReadTrace.dll",
@@ -84,9 +106,14 @@ def main():
                     result = json.loads(summary.read_text())
                     row["status"] = result["status"]
                     failed |= result["status"] != "NO_REPRODUCTION_NOT_ROOT_CAUSE"
+                else:
+                    failed = True
+                    row["status"] = "MISSING_TRACE_RECEIPT"
             else:
                 failed = True
+                row["status"] = "MISSING_TRACE"
             save()
+            print(json.dumps(row), flush=True)
     report["status"] = "FAILED_OR_INCONCLUSIVE" if failed else "NO_REPRODUCTION_ROOT_CAUSE_OPEN"
     save()
     return 1 if failed else 0

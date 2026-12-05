@@ -173,7 +173,12 @@ def main():
     p.add_argument("--runtime", choices=("jit", "aot"), required=True)
     p.add_argument("--host", choices=("hosted", "dedicated"), required=True)
     p.add_argument("--comparison", choices=("dev", "r7"), default="dev")
+    p.add_argument("--aot-preflight", action="store_true",
+                   help="Independent functional harness diagnosis only; not a paired performance gate")
     args = p.parse_args()
+    if args.aot_preflight and (args.runtime != "aot" or args.concurrency != 8 or
+                               args.comparison != "dev" or args.host != "hosted"):
+        p.error("AOT preflight is fixed to dev vs candidate, native AOT, c8, hosted")
     baseline = paired.BASELINE if args.comparison == "dev" else R7_PIN
     root = Path(paired.git(Path.cwd(), "rev-parse", "--show-toplevel"))
     head = paired.git(root, "rev-parse", "HEAD")
@@ -192,9 +197,12 @@ def main():
     report = {"product": PIN, "candidate": head, "baseline": baseline, "comparison": args.comparison,
               "transport": args.transport, "concurrency": args.concurrency, "framework": args.framework,
               "runtime": args.runtime, "host": args.host, "status": "INCOMPLETE", "cells": [],
+              "aotPreflight": args.aot_preflight,
               "thresholds": {"timingBand": 0.03, "tailBand": TAIL_BAND, "minSavingB": 24, "untimedIncreaseB": 8,
                              "aaAllocationSpreadB": 8},
-              "target": "timed allocation saving" if args.comparison == "dev" else "donor increment non-regression; overflow separately counted",
+              "target": ("functional harness receipt only, no performance decision" if args.aot_preflight else
+                         "timed allocation saving" if args.comparison == "dev" else
+                         "donor increment non-regression; overflow separately counted"),
               "notes": "Independent fixed-count matrix; no subtraction. Retained process heap is descriptive; pool stock has its own test."}
     def save():
         (out / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -267,7 +275,8 @@ def main():
             # A failed cell does not hide remaining cells. Within a cell A/A
             # failure prevents AB; AB failure prevents BA, as in original M01.
             for meter in ("off", "on"):
-                for profile in ("pending-timed", "sync-timed", "sync-untimed"):
+                for profile in (("pending-timed",) if args.aot_preflight else
+                                ("pending-timed", "sync-timed", "sync-untimed")):
                     cell = {"meter": meter, "profile": profile, "status": "INCOMPLETE", "arms": {}}
                     report["cells"].append(cell)
                     save()
@@ -302,6 +311,24 @@ def main():
                         print(meter, profile, name, json.dumps(data), flush=True)
                         return data
                     try:
+                        if args.aot_preflight:
+                            # Both native executables must prove the actual
+                            # generated contract, handler, meter, drain, raw
+                            # controls and latency census. Record both even if
+                            # one fails; do not compute performance ratios.
+                            errors = {}
+                            for label in ("A", "B"):
+                                try:
+                                    arm("preflight-" + label, label)
+                                except Exception as e:
+                                    errors[label] = repr(e)
+                            if errors:
+                                cell["errors"] = errors
+                                cell["status"] = "INCOMPLETE_AOT_PREFLIGHT"
+                                failed = True
+                            else:
+                                cell["status"] = "AOT_HARNESS_VALID_DIAGNOSTIC_ONLY"
+                            continue
                         a1, a2 = arm("AA1", "A"), arm("AA2", "A")
                         cell["aa"] = paired.aa(a1, a2)
                         cell["aaTail"] = tail(a1, a2)
@@ -335,7 +362,9 @@ def main():
                         save()
                         print(meter, profile, "decision", json.dumps({
                             k: v for k, v in cell.items() if k != "arms"}), flush=True)
-            report["status"] = "FAILED_OR_INCONCLUSIVE" if failed else "PAIRED_PASS_REVIEW_REQUIRED"
+            report["status"] = ("FAILED_OR_INCONCLUSIVE" if failed else
+                                "AOT_HARNESS_VALID_DIAGNOSTIC_ONLY" if args.aot_preflight else
+                                "PAIRED_PASS_REVIEW_REQUIRED")
             save()
             return 1 if failed else 0
         finally:

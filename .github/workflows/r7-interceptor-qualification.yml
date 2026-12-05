@@ -88,8 +88,34 @@ jobs:
           path: ${{ runner.temp }}/r7-pool/
           if-no-files-found: warn
           retention-days: 30
+  aot-harness-preflight:
+    # This is only an independent functional diagnosis of the previous AOT
+    # harness failure. Full paired performance still requires correctness.
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        framework: [net10.0, net11.0]
+        transport: [tcp, sharedmemory]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Validate both native executables and Meter modes without a performance decision
+        run: |
+          python3 eng/perf/d03-unary-interceptor-deadline/qualification/run_matrix.py --aot-preflight --framework "${{ matrix.framework }}" --runtime aot --transport "${{ matrix.transport }}" --concurrency 8 --host hosted --output "$RUNNER_TEMP/r8-aot-preflight"
+      - name: Preserve native harness receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: r8-aot-preflight-${{ matrix.framework }}-${{ matrix.transport }}-${{ github.sha }}
+          path: ${{ runner.temp }}/r8-aot-preflight/
+          if-no-files-found: warn
+          retention-days: 30
   cross-runtime-matrix:
-    needs: correctness
+    needs: [correctness, aot-harness-preflight]
     runs-on: ${{ fromJSON(inputs.dedicated && '["self-hosted","linux","x64","sharplink-perf"]' || '["ubuntu-latest"]') }}
     timeout-minutes: 90
     strategy:
@@ -153,7 +179,7 @@ jobs:
           retention-days: 30
   review:
     if: always()
-    needs: [correctness, snapshot-diagnostic, pool-census, cross-runtime-matrix, donor-paired]
+    needs: [correctness, snapshot-diagnostic, pool-census, cross-runtime-matrix, donor-paired, aot-harness-preflight]
     runs-on: ubuntu-latest
     steps:
       - name: Report independent lane results, never auto-approve adoption
