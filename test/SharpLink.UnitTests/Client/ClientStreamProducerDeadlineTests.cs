@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO.Pipelines;
 using System.Reflection;
@@ -176,6 +177,9 @@ public class ClientStreamProducerDeadlineTests
         await VerifyDisposalBeforeTerminalAsync(fault: false, expire: false);
         await VerifyDisposalBeforeTerminalAsync(fault: true, expire: false);
         await VerifyDisposalBeforeTerminalAsync(fault: false, expire: true);
+        await VerifyPublishedDisposalTerminalAsync(PendingCallCompletionReason.UserCancellation);
+        await VerifyPublishedDisposalTerminalAsync(PendingCallCompletionReason.DeadlineExceeded);
+        await VerifyPublishedDisposalTerminalAsync(PendingCallCompletionReason.ConnectionClosed);
     }
 
     private static async Task VerifyDisposalBeforeTerminalAsync(bool fault, bool expire)
@@ -264,6 +268,184 @@ public class ClientStreamProducerDeadlineTests
         }
     }
 
+    // The peer is a controlled transport so that the actual Request, StreamData,
+    // Cancel and absence of any late EOF can be inspected. The pending slot and
+    // producer lease use the same publication/start/terminal APIs as real RPCs.
+    private static async Task VerifyPublishedDisposalTerminalAsync(PendingCallCompletionReason reason)
+    {
+        const int windowBytes = 64;
+        const ushort streamId = 1;
+        var timeout = TimeSpan.FromSeconds(5);
+        var clock = new ManualTimeProvider();
+        await using var owner = ClientBuilderTestHelper.Build(
+            new TestClientTransportFactory(), builder => builder.UseTimeProvider(clock));
+        var runtimeContext = (SharpLinkRuntimeContext)owner.RuntimeContext;
+        var input = new Pipe();
+        var output = new Pipe();
+        await using var session = RpcSessionTestFixture.CreateSessionOverTestTransport(
+            "published-client-stream-disposal-terminal",
+            input.Reader, output.Writer, RpcSessionTestFixture.ClientOptions(runtimeContext),
+            completeHandshake: false);
+        RpcSessionTestFixture.CompleteHandshake(session, ProtocolV2Capabilities.FlowControl,
+            streamReceiveWindowBytes: windowBytes, connectionReceiveWindowBytes: windowBytes);
+        using var connectionCancellation = new CancellationTokenSource();
+        await using var connection = new ClientConnection(
+            owner, session, connectionCancellation, maxPendingCalls: 8, runtimeContext);
+        using var caller = new CancellationTokenSource();
+        var table = connection.PendingCalls;
+        var codec = runtimeContext.Codecs.GetCodec<int>();
+        var deadline = reason == PendingCallCompletionReason.DeadlineExceeded
+            ? RpcDeadline.Create(TimeSpan.FromSeconds(1), clock) : default;
+        var operation = table.Rent(codec, PendingCallKind.ClientStreaming, deadline, caller.Token,
+            out var requestId, hasResponsePayload: true, responseNullable: false);
+        var outcome = operation.AsValueTask().AsTask();
+        var admission = table.RetainNStudyProducer(requestId)
+            ?? throw new InvalidOperationException("missing input producer lease");
+        var stateField = typeof(RpcSession).GetField("_protocolState", BindingFlags.Instance | BindingFlags.NonPublic)
+            ?? throw new InvalidOperationException("missing session protocol state");
+        var flow = ((RpcSessionProtocolState)stateField.GetValue(session)!).FlowController
+            ?? throw new InvalidOperationException("test session must negotiate flow control");
+        var producer = new GatedDisposalStream(emitItem: true);
+        Task? send = null;
+        var released = false;
+        try
+        {
+            PublishDisposalFixtureRequest(session, table, requestId, deadline, clock);
+            Ensure(admission.RequestPublished && table.TryStartNStudyProducer(requestId, admission),
+                "producer must own an actually published Request");
+            send = connection.SendClientStreamAsync(requestId, streamId, producer, codec, admission.Token);
+            await producer.DisposalEntered.Task.WaitAsync(timeout);
+            Ensure(!send.IsCompleted && producer.DisposeCalls == 1,
+                "published producer must suspend in disposal");
+            var before = await FlushAndReadDisposalFramesAsync(session, output);
+            Ensure(before.Count == 2 && before[0].Type == ProtocolV2FrameType.Request &&
+                before[1].Type == ProtocolV2FrameType.StreamData &&
+                before.TrueForAll(frame => frame.RequestId == unchecked((ulong)requestId)),
+                "the published Request and its actual data must precede any terminal");
+            var debt = checked((int)(windowBytes - flow.SendConnectionCredit));
+            Ensure(debt > 0 && flow.ActiveSendStreamCount == 1 && table.NStudyProducerCount == 1,
+                "the suspended producer must own a real send-credit debt and producer lease");
+
+            var closed = new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "injected connection closure");
+            if (reason == PendingCallCompletionReason.UserCancellation)
+                await caller.CancelAsync();
+            else if (reason == PendingCallCompletionReason.DeadlineExceeded)
+            {
+                clock.AdvanceWithoutRunningTimers(TimeSpan.FromSeconds(1));
+                Ensure(table.TryComplete(requestId, reason), "absolute deadline must claim the published slot");
+            }
+            else
+            {
+                // Select the same logical terminal reason as a transport failure,
+                // leaving this controlled output alive solely for the wire witness.
+                Ensure(table.TryComplete(requestId, reason, closed), "connection closure must claim the published slot");
+            }
+
+            var terminal = await CaptureDisposalFailureAsync(outcome);
+            Ensure(reason switch
+            {
+                PendingCallCompletionReason.UserCancellation => terminal is OperationCanceledException canceled &&
+                    canceled.CancellationToken == caller.Token,
+                PendingCallCompletionReason.DeadlineExceeded =>
+                    terminal is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded },
+                _ => ReferenceEquals(terminal, closed)
+            }, "the public operation must preserve the selected terminal");
+            Ensure(!table.Contains(requestId) && admission.Token.IsCancellationRequested &&
+                table.NStudyProducerCount == 1 && !send.IsCompleted,
+                "logical terminal must cancel but not prematurely release the physical producer");
+            var terminalFrames = await FlushAndReadDisposalFramesAsync(session, output);
+            Ensure(reason == PendingCallCompletionReason.ConnectionClosed ? terminalFrames.Count == 0 :
+                terminalFrames.Count == 1 && terminalFrames[0].Type == ProtocolV2FrameType.Cancel &&
+                terminalFrames[0].RequestId == unchecked((ulong)requestId),
+                "published cancel/deadline must emit exactly one Cancel; closure emits none");
+
+            var late = new InvalidOperationException("late disposal fault after published terminal");
+            producer.Release.TrySetException(late);
+            var producerFailure = await CaptureDisposalFailureAsync(send);
+            Ensure(ReferenceEquals(producerFailure, late) && producer.DisposeCalls == 1,
+                "late physical disposal fault must be consumed exactly once");
+            Ensure(!table.TryComplete(requestId, PendingCallCompletionReason.SendFailure, late),
+                "the producer supervisor cannot replace the original terminal");
+            var after = await FlushAndReadDisposalFramesAsync(session, output);
+            Ensure(after.Count == 0, "late disposal fault must not emit another clean or error EOF");
+            Ensure(flow.ActiveSendStreamCount == 0, "late producer exit must close send-flow state");
+            // Model the peer returning its already delivered bytes. An aborted
+            // stream may already have refunded them; duplicate credit must be harmless.
+            session.ApplyWindowUpdate(requestId, new ProtocolV2WindowUpdate(streamId, checked((uint)debt)));
+            Ensure(flow.RetainedSendStreamCount == 0 && flow.SendConnectionCredit == windowBytes,
+                "all send-flow state and connection credit must drain");
+            table.ReleaseNStudyProducer(admission);
+            released = true;
+            Ensure(table.ActiveCount == 0 && table.NStudyProducerCount == 0 && connection.ActiveCallCount == 0,
+                "no pending or producer ownership may remain after physical disposal");
+        }
+        finally
+        {
+            producer.Release.TrySetResult();
+            if (send is not null)
+                _ = await CaptureDisposalFailureAsync(send);
+            table.TryComplete(requestId, PendingCallCompletionReason.ConsumerAbandoned);
+            if (!released)
+                table.ReleaseNStudyProducer(admission);
+            _ = await CaptureDisposalFailureAsync(outcome);
+            await output.Reader.CompleteAsync();
+            await input.Writer.CompleteAsync();
+        }
+    }
+
+    private static void PublishDisposalFixtureRequest(RpcSession session, PendingRequestTable table,
+        long requestId, RpcDeadline deadline, TimeProvider clock)
+    {
+        var flags = ProtocolV2FrameFlags.Cancellable | ProtocolV2FrameFlags.HasReturn;
+        if (deadline.HasValue)
+            flags |= ProtocolV2FrameFlags.HasTimeBudget;
+        var writer = session.RentFrameWriter();
+        var ownsWriter = true;
+        try
+        {
+            using (writer.BeginPacketScope(ProtocolV2FrameType.Request, flags, unchecked((ulong)requestId)))
+            {
+                // The controlled peer does not dispatch this request; use a
+                // syntactically complete nonzero route/method prefix.
+                var size = ProtocolV2Constants.RequestPrefixBytes + (deadline.HasValue ? sizeof(long) : 0);
+                var prefix = writer.GetSpan(size);
+                BinaryPrimitives.WriteInt64LittleEndian(prefix, 1);
+                BinaryPrimitives.WriteInt64LittleEndian(prefix[sizeof(long)..], 1);
+                if (deadline.HasValue)
+                    BinaryPrimitives.WriteInt64LittleEndian(prefix[ProtocolV2Constants.RequestPrefixBytes..],
+                        deadline.GetRemaining(clock).Ticks);
+                writer.Advance(size);
+            }
+            ownsWriter = false;
+            var prepared = session.PrepareOutboundFrame(writer, CancellationToken.None);
+            if (!table.TryPublishRequest(requestId, session, prepared, observeEmission: false,
+                    CancellationToken.None, failureObserver: null, out _, out var rejection))
+            {
+                if (rejection is null)
+                    session.RuntimeContext.Buffers.Return(prepared);
+                throw rejection ?? new InvalidOperationException("controlled Request was not published");
+            }
+        }
+        finally
+        {
+            if (ownsWriter)
+                session.RuntimeContext.Buffers.Return(writer);
+        }
+    }
+
+    private static async Task<Exception?> CaptureDisposalFailureAsync(Task task)
+    {
+        try
+        {
+            await task.WaitAsync(TimeSpan.FromSeconds(5));
+            return null;
+        }
+        catch (Exception exception)
+        {
+            return exception;
+        }
+    }
+
     private static async Task<List<ProtocolV2FrameHeader>> FlushAndReadDisposalFramesAsync(
         RpcSession session, Pipe output)
     {
@@ -301,15 +483,16 @@ public class ClientStreamProducerDeadlineTests
         }
     }
 
-    private sealed class GatedDisposalStream : IAsyncEnumerable<int>, IAsyncEnumerator<int>
+    private sealed class GatedDisposalStream(bool emitItem = false) : IAsyncEnumerable<int>, IAsyncEnumerator<int>
     {
+        private int _moves;
         internal readonly TaskCompletionSource DisposalEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal int DisposeCalls;
 
-        public int Current => 0;
+        public int Current => 7;
         public IAsyncEnumerator<int> GetAsyncEnumerator(CancellationToken cancellationToken = default) => this;
-        public ValueTask<bool> MoveNextAsync() => ValueTask.FromResult(false);
+        public ValueTask<bool> MoveNextAsync() => ValueTask.FromResult(emitItem && Interlocked.Increment(ref _moves) == 1);
 
         public ValueTask DisposeAsync()
         {
