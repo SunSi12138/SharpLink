@@ -269,6 +269,9 @@ public class ClientStreamProducerDeadlineTests
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         const long marker = 999;
+        // Drain already-enqueued frames before inserting the marker, even if
+        // a future send-queue policy gives responses a different priority.
+        await session.FlushSendQueueAsync(timeout.Token);
         await session.SendRpcErrorWithBackpressureAsync(
             marker, new SharpLinkException(SharpLinkErrorCode.Internal, "wire boundary"), timeout.Token);
         await session.FlushSendQueueAsync(timeout.Token);
