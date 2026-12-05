@@ -1,0 +1,51 @@
+name: C03 Lifetime Receive Await Evidence
+on:
+  push:
+    branches: [evidence/c03-lifetime-receive-await]
+    paths:
+      - 'eng/perf/c03-lifetime-receive-await/**'
+      - '.github/workflows/c03-lifetime-receive-await.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  calibration:
+    name: calibration (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      DOTNET_TieredCompilation: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Verify unchanged shipping source and record runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=d42cd5f499b76baf0c6a026e3c46df35db21d15f
+          git merge-base --is-ancestor "$base" HEAD
+          git diff --exit-code "$base" HEAD -- src test global.json Directory.Build.props Directory.Build.targets Directory.Packages.props
+          mkdir -p "$RUNNER_TEMP/c03-lifetime-await"
+          git rev-parse HEAD > "$RUNNER_TEMP/c03-lifetime-await/head.txt"
+          dotnet --info > "$RUNNER_TEMP/c03-lifetime-await/dotnet-info.txt"
+      - name: Build standalone controlled and actual socket probes
+        run: dotnet build eng/perf/c03-lifetime-receive-await/C03LifetimeReceiveAwait.csproj -c Release -m:1 /nodeReuse:false
+      - name: Calibrate forced registration crossing and real cancellable reads
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet eng/perf/c03-lifetime-receive-await/bin/Release/net10.0/C03LifetimeReceiveAwait.dll "$RUNNER_TEMP/c03-lifetime-await/receipt.json" | tee "$RUNNER_TEMP/c03-lifetime-await/run.log"
+      - name: Preserve exact calibration and socket receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-lifetime-await-${{ matrix.os }}-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-lifetime-await/
+          if-no-files-found: warn
+          retention-days: 14
