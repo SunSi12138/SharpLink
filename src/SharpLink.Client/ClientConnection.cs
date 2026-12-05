@@ -378,29 +378,37 @@ internal sealed class ClientConnection :
             if (exactSizeCodec is not null && !exactSizeCodec.CanExactSize)
                 exactSizeCodec = null;
 
-            await using var enumerator = stream.GetAsyncEnumerator(cancellationToken);
-            while (true)
+            // Enumerator disposal belongs to production, not to cleanup after
+            // the successful wire terminal. A peer can answer as soon as it
+            // receives clean EOF; disposal failure must reach the error path
+            // before that frame is committed.
+            await using (var enumerator = stream.GetAsyncEnumerator(cancellationToken))
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (!PendingCalls.TryAcceptProducerProgress(requestId, deadline))
-                    throw new SharpLinkException(
-                        SharpLinkErrorCode.DeadlineExceeded,
-                        "RPC deadline exceeded during client stream production.");
+                while (true)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!PendingCalls.TryAcceptProducerProgress(requestId, deadline))
+                        throw new SharpLinkException(
+                            SharpLinkErrorCode.DeadlineExceeded,
+                            "RPC deadline exceeded during client stream production.");
 
-                if (!await enumerator.MoveNextAsync().ConfigureAwait(false))
-                    break;
+                    if (!await enumerator.MoveNextAsync().ConfigureAwait(false))
+                        break;
 
-                await Session.SendClientStreamChunkAsync(
-                    requestId,
-                    streamId,
-                    enumerator.Current,
-                    codec,
-                    exactSizeCodec,
-                    deadline,
-                    _timeProvider,
-                    cancellationToken).ConfigureAwait(false);
+                    await Session.SendClientStreamChunkAsync(
+                        requestId,
+                        streamId,
+                        enumerator.Current,
+                        codec,
+                        exactSizeCodec,
+                        deadline,
+                        _timeProvider,
+                        cancellationToken).ConfigureAwait(false);
+                }
             }
 
+            // Disposal may itself suspend across the original deadline or
+            // another terminal claim. Recheck before publishing clean EOF.
             cancellationToken.ThrowIfCancellationRequested();
             if (!PendingCalls.TryAcceptProducerProgress(requestId, deadline))
                 throw new SharpLinkException(
