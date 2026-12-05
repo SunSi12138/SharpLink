@@ -9,7 +9,7 @@ namespace SharpLink.Runtime;
 /// </summary>
 internal sealed class RetainedTcpPipeReader : PipeReader
 {
-    private static readonly PipeOptions StorageOptions = new(
+    private static readonly System.IO.Pipelines.PipeOptions StorageOptions = new(
         readerScheduler: PipeScheduler.Inline, writerScheduler: PipeScheduler.Inline,
         pauseWriterThreshold: 0, resumeWriterThreshold: 1,
         minimumSegmentSize: StreamTransportConnection.ReadBufferBytes, useSynchronizationContext: false);
