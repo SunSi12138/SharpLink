@@ -5,27 +5,38 @@ namespace SharpLink.Runtime;
 internal static class C03ReadCrossingCensus
 {
     private const int Stride = 6;
-    private static readonly long[] Counts = new long[8 * Stride];
+    private const int Sites = 11;
+    private static readonly Lock CountGate = new();
+    private static readonly long[] Counts = new long[Sites * Stride];
 
     internal static long Start() => GC.GetAllocatedBytesForCurrentThread();
 
     internal static long Stop(int site, long before)
     {
         var bytes = GC.GetAllocatedBytesForCurrentThread() - before;
-        if (bytes <= 0)
-            return bytes;
-        var i = site * Stride;
-        Interlocked.Increment(ref Counts[i]);
-        Interlocked.Add(ref Counts[i + 1], bytes);
-        if (bytes == 32)
-            Interlocked.Increment(ref Counts[i + 2]);
-        else if (bytes == 80)
-            Interlocked.Increment(ref Counts[i + 3]);
-        else if (bytes == 216)
-            Interlocked.Increment(ref Counts[i + 4]);
-        else
-            Interlocked.Increment(ref Counts[i + 5]);
+        Record(site, bytes);
         return bytes;
+    }
+
+    internal static void Record(int site, long bytes)
+    {
+        if (bytes <= 0)
+            return;
+        var i = site * Stride;
+        // Lock only positive observations, never zero-byte subscopes.
+        lock (CountGate)
+        {
+            Counts[i]++;
+            Counts[i + 1] += bytes;
+            if (bytes == 32)
+                Counts[i + 2]++;
+            else if (bytes == 80)
+                Counts[i + 3]++;
+            else if (bytes == 216)
+                Counts[i + 4]++;
+            else
+                Counts[i + 5]++;
+        }
     }
 
     private static long s_registrationCalls, s_completedBeforeRegistration;
@@ -47,12 +58,14 @@ internal static class C03ReadCrossingCensus
         }
     }
 
-    internal const int Length = 8 * Stride + 4;
+    internal const int Length = Sites * Stride + 4;
 
     internal static void CopyTo(long[] result, int offset)
     {
-        for (var i = 0; i < Counts.Length; i++)
-            result[offset + i] = Volatile.Read(ref Counts[i]);
+        lock (CountGate)
+        {
+            Array.Copy(Counts, 0, result, offset, Counts.Length);
+        }
         result[offset + Counts.Length] = Volatile.Read(ref s_registrationCalls);
         result[offset + Counts.Length + 1] = Volatile.Read(ref s_completedBeforeRegistration);
         result[offset + Counts.Length + 2] = Volatile.Read(ref s_registration32);
