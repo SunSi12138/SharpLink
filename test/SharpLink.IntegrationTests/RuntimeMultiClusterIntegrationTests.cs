@@ -113,6 +113,17 @@ public sealed class RuntimeMultiClusterIntegrationTests
         Ensure(added.Succeeded, $"the resolver-backed slot starts normally: {added.Message}");
         await client.WaitForReadyAsync("runtime", ct);
         await WaitUntilAsync(() => first.ActiveConnections == 2 && second.ActiveConnections == 1, ct);
+
+        // Slot readiness means at least one usable client connection. The server's
+        // accepted connection counts can precede the child's selection publication.
+        // This fixture requires both endpoints in the selector's actual snapshot.
+        var runtimeSlot = (SharpLinkClusterSlot)typeof(SharpLinkMultiClusterClient)
+            .GetMethod("GetSlot", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(client, [new SharpLinkClusterKey("runtime")])!;
+        var runtimeChild = runtimeSlot.Client;
+        var bothReady = await runtimeChild.WaitForReadinessAsync(2, ct);
+        Ensure(bothReady is { ActiveEndpoints: 2, ReadyEndpoints: 2, ReadyConnections: 2 },
+            $"both resolver endpoints must be published before Prepare: {bothReady}");
         var proxy = client.CreateProxy<IConnectionBehaviorService>();
         Ensure(selector.Calls == 0 && admission.Attempts.IsEmpty && first.OpenBindings == 0 && second.OpenBindings == 0,
             "factory and Ready require neither endpoint selection nor Bind nor call admission");
@@ -120,9 +131,18 @@ public sealed class RuntimeMultiClusterIntegrationTests
 
         await proxy.PrepareAsync(TimeSpan.FromSeconds(4), ct);
         var alreadyReady = proxy.PrepareAsync(TimeSpan.FromSeconds(4), ct);
-        Ensure(alreadyReady.IsCompletedSuccessfully && selector.Calls == 1 && selector.LastOptions == 2 &&
-               admission.Attempts.IsEmpty && first.OpenBindings == 1 && second.OpenBindings == 0,
-            "public Prepare uses one normal selector, no call policy and one actual binding on the chosen peer");
+        var completedSynchronously = alreadyReady.IsCompletedSuccessfully;
+        var calls = selector.Calls;
+        var options = selector.LastOptions;
+        var attemptsBeforeCall = admission.Attempts.Count;
+        var firstBindings = first.OpenBindings;
+        var secondBindings = second.OpenBindings;
+        var readiness = runtimeChild.GetReadinessSnapshot();
+        Ensure(completedSynchronously && calls == 1 && options == 2 &&
+               attemptsBeforeCall == 0 && firstBindings == 1 && secondBindings == 0,
+            $"public Prepare uses one normal selector, no call policy and one actual binding on the chosen peer: " +
+            $"sync={completedSynchronously}, calls={calls}, options={options}, admission={attemptsBeforeCall}, " +
+            $"bindings={firstBindings}/{secondBindings}, readiness={readiness}");
         await alreadyReady;
         Record("ExplicitPrepareSelectsAndBindsOnlyFirst", "resolver-first");
 
@@ -140,7 +160,8 @@ public sealed class RuntimeMultiClusterIntegrationTests
         resolver.Publish(new SharpLinkEndpointSnapshot(
             2,
             [Endpoint("resolver-second", second.Port)]));
-        await WaitUntilAsync(() => first.ActiveConnections == 1, ct);
+        await WaitUntilAsync(() => first.ActiveConnections == 1 &&
+            runtimeChild.GetReadinessSnapshot() is { ActiveEndpoints: 1, ReadyEndpoints: 1, ReadyConnections: 1 }, ct);
         var removed = await CaptureExceptionAsync(proxy.Service.GetEndpointIdAsync().AsTask());
         Ensure(removed is SharpLinkException { Code: SharpLinkErrorCode.Unavailable } && selector.Calls == 1 &&
                admission.Attempts.Count == 2 && second.OpenBindings == 0,
