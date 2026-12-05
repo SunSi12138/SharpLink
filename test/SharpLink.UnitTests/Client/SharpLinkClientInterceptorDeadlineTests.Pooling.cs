@@ -295,10 +295,18 @@ public partial class SharpLinkClientInterceptorDeadlineTests
 
     private static async Task VerifySharedSchedulerOverflowAsync()
     {
+        await VerifySharedSchedulerOverflowAsync(1);
+        await VerifySharedSchedulerOverflowAsync(2);
+    }
+
+    private static async Task VerifySharedSchedulerOverflowAsync(int shardCount)
+    {
         var clock = new ManualTimeProvider();
-        using var scheduler = new UnaryInterceptorDeadlineScheduler(clock, shardCount: 1);
+        using var scheduler = new UnaryInterceptorDeadlineScheduler(clock, shardCount: shardCount);
         var pool = new UnaryInterceptorDeadlineRace.RetainedPool(clock, scheduler);
-        var count = UnaryInterceptorDeadlineScheduler.ShardCapacity + 1;
+        // Every registration below starts on the same thread. Two shards
+        // must fill both the home and its donor before any private fallback.
+        var count = shardCount * UnaryInterceptorDeadlineScheduler.ShardCapacity + 1;
         var owners = new UnaryInterceptorDeadlineRace[count];
         var sources = new PendingShortCircuitInterceptor[count];
         var ready = new Task[count];
@@ -311,8 +319,8 @@ public partial class SharpLinkClientInterceptorDeadlineTests
             Ensure(!ready[i].IsCompleted, "every overflow fixture source must initially be pending");
         }
 
-        Ensure(clock.CreatedTimerCount == 2,
-            "a full shard uses one additional independent R3 timer, not an unbounded shared table");
+        Ensure(clock.CreatedTimerCount == shardCount + 1,
+            "all available donor capacity must be used before one independent fallback timer");
         clock.Advance(TimeSpan.FromSeconds(1));
         await ready[^1].WaitAsync(TimeSpan.FromSeconds(5));
         Ensure(!owners[^1].TryClaim(out _) && sources[^1].Consumptions == 0,
@@ -330,7 +338,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
                 sources[i].Consumptions == 1, "shared slot preserves the individual source result");
             owners[i].Dispose();
         }
-        Ensure(clock.ActiveTimerCount == 1, "the overflow timer is disposed and the shared timer remains");
+        Ensure(clock.ActiveTimerCount == shardCount, "the overflow timer is disposed and all shared timers remain");
         scheduler.Dispose();
         Ensure(clock.ActiveTimerCount == 0, "the drained shared timer is released");
     }

@@ -4,7 +4,7 @@ namespace SharpLink.Abstractions;
 
 // Only System-clock timed Unary interception uses this scheduler in production.
 // A bounded, lazily initialized timer shard owns its registrations, not the
-// invocation's result or lifetime. Saturation falls back to the R3 timer path.
+// invocation's result or lifetime. Bounded donor search precedes the R3 timer fallback.
 // Test instances may supply a controlled clock and are disposed after draining.
 internal sealed class UnaryInterceptorDeadlineScheduler : IDisposable
 {
@@ -33,27 +33,60 @@ internal sealed class UnaryInterceptorDeadlineScheduler : IDisposable
         ulong lease, out Registration registration)
     {
         var home = Environment.CurrentManagedThreadId & (_shards.Length - 1);
-        var shard = Volatile.Read(ref _shards[home]);
+        var shard = GetOrCreateShard(home);
         if (shard is null)
         {
-            lock (_initializationGate)
-            {
-                if (_disposed)
-                {
-                    registration = default;
-                    return false;
-                }
+            registration = default;
+            return false;
+        }
+        if (shard.TryRegister(race, deadline, lease, out registration))
+            return true;
 
-                shard = _shards[home];
-                if (shard is null)
-                {
-                    shard = new Shard(this);
-                    Volatile.Write(ref _shards[home], shard);
-                }
-            }
+        // Home saturation is not global saturation. Try the existing donors
+        // first, then lazily initialize any remaining donor. Each shard is
+        // visited at most once per pass; never hold two shard gates together.
+        for (var offset = 1; offset < _shards.Length; offset++)
+        {
+            var index = (home + offset) & (_shards.Length - 1);
+            shard = Volatile.Read(ref _shards[index]);
+            if (shard is not null && shard.TryRegister(race, deadline, lease, out registration))
+                return true;
         }
 
-        return shard.TryRegister(race, deadline, lease, out registration);
+        for (var offset = 1; offset < _shards.Length; offset++)
+        {
+            var index = (home + offset) & (_shards.Length - 1);
+            if (Volatile.Read(ref _shards[index]) is not null)
+                continue;
+            shard = GetOrCreateShard(index);
+            if (shard is not null && shard.TryRegister(race, deadline, lease, out registration))
+                return true;
+        }
+
+        registration = default;
+        return false;
+    }
+
+    private Shard? GetOrCreateShard(int index)
+    {
+        var shard = Volatile.Read(ref _shards[index]);
+        if (shard is not null)
+            return shard;
+
+        lock (_initializationGate)
+        {
+            if (_disposed)
+                return null;
+
+            shard = _shards[index];
+            if (shard is null)
+            {
+                shard = new Shard(this);
+                Volatile.Write(ref _shards[index], shard);
+            }
+
+            return shard;
+        }
     }
 
     public void Dispose()
