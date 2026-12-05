@@ -70,11 +70,18 @@ internal sealed class RetainedTcpPipeReader : PipeReader
             throw;
         }
 
-        if (awaiter.IsCompleted)
-            return new(FinishRead(awaiter));
-
         _awaiter = awaiter;
         var pending = _completion.Arm();
+        // Check once, after preparing all state needed by the callback. This
+        // narrows the socket completion-to-subscription race without polling,
+        // a second status query, or changing the pending continuation path.
+        if (awaiter.IsCompleted)
+        {
+            _awaiter = default;
+            _completion.DiscardUnpublished();
+            return new(FinishRead(awaiter));
+        }
+
         // A completion can run inline during registration. Do not access any
         // generation-specific reader state after publishing this callback.
         awaiter.UnsafeOnCompleted(_resume);
@@ -315,6 +322,14 @@ internal sealed class RetainedTcpPipeReader : PipeReader
             unchecked { _version++; }
             Volatile.Write(ref _phase, Pending);
             return new(this, _version);
+        }
+
+        internal void DiscardUnpublished()
+        {
+            // The socket was already complete at the final status check.
+            // Neither the ValueTask nor its callback has been published.
+            Debug.Assert(Volatile.Read(ref _phase) == Pending);
+            Volatile.Write(ref _phase, Consumed);
         }
 
         internal void Publish(ReadResult result, Exception? failure)

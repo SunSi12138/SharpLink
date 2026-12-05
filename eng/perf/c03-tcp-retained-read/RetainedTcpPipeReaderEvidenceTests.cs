@@ -251,6 +251,116 @@ public sealed class RetainedTcpPipeReaderEvidenceTests
         }
     }
 
+    [Test]
+    public async Task CompletionAtFinalStatusCheckDoesNotSubscribeAndRearms()
+    {
+        using var stream = new ControlledStream();
+        var reader = new ReadOwnershipPipeReader(new RetainedTcpPipeReader(stream));
+        try
+        {
+            for (var i = 0; i < 1024; i++)
+            {
+                stream.BeforeStatus = () => stream.Publish((byte)i);
+                var before = stream.Subscriptions;
+                var completed = reader.ReadAsync();
+                Ensure(completed.IsCompletedSuccessfully && !stream.Active &&
+                    stream.Subscriptions == before,
+                    "a completed physical read at the final check must not publish its subscription");
+                var result = await completed;
+                Ensure(result.Buffer.Length == 1 && result.Buffer.FirstSpan[0] == (byte)i,
+                    "synchronous consumption must preserve the current payload");
+                reader.AdvanceTo(result.Buffer.End);
+
+                var pending = reader.ReadAsync();
+                Ensure(!pending.IsCompleted && stream.Subscriptions == before + 1,
+                    "discarding the unpublished arm must allow a new pending generation");
+                var consumer = pending.AsTask();
+                stream.Publish((byte)~i);
+                var next = await consumer.WaitAsync(Timeout);
+                Ensure(next.Buffer.Length == 1 && next.Buffer.FirstSpan[0] == (byte)~i,
+                    "the next subscribed generation must not replay the discarded one");
+                reader.AdvanceTo(next.Buffer.End);
+            }
+        }
+        finally
+        {
+            await reader.CompleteAsync().AsTask().WaitAsync(Timeout);
+        }
+    }
+
+    [Test]
+    public async Task FaultAtFinalStatusCheckDiscardsUnpublishedArmAndReleasesOwnership()
+    {
+        using var stream = new ControlledStream();
+        var reader = new ReadOwnershipPipeReader(new RetainedTcpPipeReader(stream));
+        try
+        {
+            var expected = new IOException("controlled completion before subscription");
+            stream.BeforeStatus = () => stream.Fail(expected);
+            Exception? observed = null;
+            try
+            {
+                _ = await reader.ReadAsync().AsTask().WaitAsync(Timeout);
+            }
+            catch (Exception ex)
+            {
+                observed = ex;
+            }
+            Ensure(ReferenceEquals(expected, observed) && !stream.Active && stream.Subscriptions == 0,
+                "a completed fault must preserve exception identity without subscribing");
+
+            var pending = reader.ReadAsync();
+            Ensure(!pending.IsCompleted && stream.Subscriptions == 1,
+                "fault must release the unpublished arm and outer read ownership");
+            stream.Publish(0x32);
+            var result = await pending;
+            Ensure(result.Buffer.Length == 1 && result.Buffer.FirstSpan[0] == 0x32,
+                "read after completed fault must deliver fresh data");
+            reader.AdvanceTo(result.Buffer.End);
+        }
+        finally
+        {
+            await reader.CompleteAsync().AsTask().WaitAsync(Timeout);
+        }
+    }
+
+    [Test]
+    public async Task CallerCancellationAtFinalStatusCheckDiscardsUnpublishedArmAndRecovers()
+    {
+        using var stream = new ControlledStream();
+        var reader = new ReadOwnershipPipeReader(new RetainedTcpPipeReader(stream));
+        try
+        {
+            using var caller = new CancellationTokenSource();
+            stream.BeforeStatus = caller.Cancel;
+            Exception? observed = null;
+            try
+            {
+                _ = await reader.ReadAsync(caller.Token).AsTask().WaitAsync(Timeout);
+            }
+            catch (Exception ex)
+            {
+                observed = ex;
+            }
+            Ensure(observed is OperationCanceledException canceled &&
+                canceled.CancellationToken == caller.Token && !stream.Active && stream.Subscriptions == 0,
+                "completed cancellation must preserve caller identity without subscribing");
+
+            var pending = reader.ReadAsync();
+            Ensure(!pending.IsCompleted && stream.Subscriptions == 1,
+                "caller cancellation must leave both read generations reusable");
+            stream.Publish(0x71);
+            var result = await pending;
+            Ensure(result.Buffer.Length == 1 && result.Buffer.FirstSpan[0] == 0x71,
+                "read after cancellation must not see the old cancellation");
+            reader.AdvanceTo(result.Buffer.End);
+        }
+        finally
+        {
+            await reader.CompleteAsync().AsTask().WaitAsync(Timeout);
+        }
+    }
+
     private static async Task<Exception?> Failure(ValueTask<ReadResult> read)
     {
         try
@@ -307,6 +417,8 @@ public sealed class RetainedTcpPipeReaderEvidenceTests
         private CancellationToken _token;
         private bool _pending;
         internal bool CompleteOnSubscribe { get; set; }
+        internal Action? BeforeStatus { get; set; }
+        internal int Subscriptions { get; private set; }
         internal int Reads { get; private set; }
         internal bool Active => _pending;
 
@@ -352,10 +464,18 @@ public sealed class RetainedTcpPipeReaderEvidenceTests
             }
         }
 
-        ValueTaskSourceStatus IValueTaskSource<int>.GetStatus(short token) => _core.GetStatus(token);
+        ValueTaskSourceStatus IValueTaskSource<int>.GetStatus(short token)
+        {
+            var before = BeforeStatus;
+            BeforeStatus = null;
+            before?.Invoke();
+            return _core.GetStatus(token);
+        }
+
         void IValueTaskSource<int>.OnCompleted(Action<object?> continuation, object? state, short token,
             ValueTaskSourceOnCompletedFlags flags)
         {
+            Subscriptions++;
             _core.OnCompleted(continuation, state, token, flags);
             if (CompleteOnSubscribe)
                 Publish(0x5a);

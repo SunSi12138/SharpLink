@@ -4,7 +4,8 @@ namespace SharpLink.Runtime;
 // per-object allocation tracing. Never part of a shipping binary.
 internal static class C03RetainedReadCensus
 {
-    private static readonly long[] Counters = new long[12];
+    private const int Stride = 5;
+    private static readonly long[] Counters = new long[4 * Stride];
     [ThreadStatic] private static bool t_start;
 
     internal static long Start()
@@ -26,7 +27,7 @@ internal static class C03RetainedReadCensus
     internal static void EndFinish(long before)
     {
         if (before >= 0)
-            Record(8, GC.GetAllocatedBytesForCurrentThread() - before);
+            Record(2 * Stride, GC.GetAllocatedBytesForCurrentThread() - before);
     }
 
     internal static void Record(int offset, long bytes)
@@ -39,6 +40,8 @@ internal static class C03RetainedReadCensus
             Interlocked.Increment(ref Counters[offset + 2]);
         if (bytes == 80)
             Interlocked.Increment(ref Counters[offset + 3]);
+        if (bytes == 32)
+            Interlocked.Increment(ref Counters[offset + 4]);
     }
 
     internal static long[] Capture()
