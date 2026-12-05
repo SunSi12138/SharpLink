@@ -1,0 +1,52 @@
+name: C03 Public SAEA Receive Feasibility
+on:
+  push:
+    branches:
+      - evidence/c03-saea-receive-feasibility
+    paths:
+      - 'eng/perf/c03-saea-receive-feasibility/**'
+      - '.github/workflows/c03-saea-receive-feasibility.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  feasibility:
+    name: feasibility (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      DOTNET_TieredCompilation: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Pin unchanged merged product and collect runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=d42cd5f499b76baf0c6a026e3c46df35db21d15f
+          git merge-base --is-ancestor "$base" HEAD
+          git diff --exit-code "$base" HEAD -- src test global.json Directory.Build.props Directory.Build.targets Directory.Packages.props
+          mkdir -p "$RUNNER_TEMP/c03-saea"
+          git rev-parse HEAD > "$RUNNER_TEMP/c03-saea/head.txt"
+          dotnet --info > "$RUNNER_TEMP/c03-saea/dotnet-info.txt"
+      - name: Build isolated public API probe
+        run: dotnet build eng/perf/c03-saea-receive-feasibility/C03SaeaReceiveFeasibility.csproj -c Release -m:1 /nodeReuse:false
+      - name: Verify actual socket cancellation and retained receive feasibility
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet eng/perf/c03-saea-receive-feasibility/bin/Release/net10.0/C03SaeaReceiveFeasibility.dll "$RUNNER_TEMP/c03-saea/receipt.json" | tee "$RUNNER_TEMP/c03-saea/run.log"
+      - name: Preserve raw calibration and all receive receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-saea-feasibility-${{ matrix.os }}-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-saea/
+          if-no-files-found: warn
+          retention-days: 14
