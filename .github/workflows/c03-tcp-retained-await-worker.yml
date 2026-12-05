@@ -1,0 +1,34 @@
+name: C03 TCP Retained Native Await Mechanism
+on:
+  push:
+    branches: [evidence/c03-tcp-retained-await-worker]
+    paths:
+      - 'eng/perf/c03-tcp-retained-await-worker/**'
+      - '.github/workflows/c03-tcp-retained-await-worker.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  calibrate:
+    name: actual TCP crossing (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      DOTNET_TieredCompilation: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Verify native continuation registration and lifetime
+        run: dotnet run --project eng/perf/c03-tcp-retained-await-worker/C03RetainedAwaitEvidence.csproj -c Release -- "${{ runner.temp }}/retained-await.json"
+      - name: Preserve exact registration receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-retained-await-${{ matrix.os }}-${{ github.sha }}
+          path: ${{ runner.temp }}/retained-await.json
+          if-no-files-found: warn
+          retention-days: 14
