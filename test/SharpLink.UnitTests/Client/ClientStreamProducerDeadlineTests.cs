@@ -170,6 +170,152 @@ public class ClientStreamProducerDeadlineTests
             "SerializeSized must run once per item after credit admission");
     }
 
+    [Test]
+    public async Task ClientStreamTerminalShouldWaitForEnumeratorDisposal()
+    {
+        await VerifyDisposalBeforeTerminalAsync(fault: false, expire: false);
+        await VerifyDisposalBeforeTerminalAsync(fault: true, expire: false);
+        await VerifyDisposalBeforeTerminalAsync(fault: false, expire: true);
+    }
+
+    private static async Task VerifyDisposalBeforeTerminalAsync(bool fault, bool expire)
+    {
+        var clock = new ManualTimeProvider();
+        await using var owner = ClientBuilderTestHelper.Build(
+            new TestClientTransportFactory(), builder => builder.UseTimeProvider(clock));
+        var runtimeContext = (SharpLinkRuntimeContext)owner.RuntimeContext;
+        var input = new Pipe();
+        var output = new Pipe();
+        await using var session = RpcSessionTestFixture.CreateSessionOverTestTransport(
+            "client-stream-disposal-terminal",
+            input.Reader, output.Writer, RpcSessionTestFixture.ClientOptions(runtimeContext));
+        using var connectionCancellation = new CancellationTokenSource();
+        await using var connection = new ClientConnection(
+            owner, session, connectionCancellation, maxPendingCalls: 8, runtimeContext);
+
+        var codec = runtimeContext.Codecs.GetCodec<int>();
+        var deadline = expire ? RpcDeadline.Create(TimeSpan.FromSeconds(1), clock) : default;
+        var operation = connection.PendingCalls.Rent(
+            codec, PendingCallKind.ClientStreaming, deadline, CancellationToken.None,
+            out var requestId, hasResponsePayload: true, responseNullable: false);
+        var outcome = operation.AsValueTask().AsTask();
+        var producer = new GatedDisposalStream();
+        var send = connection.SendClientStreamAsync(
+            requestId, 0, producer, codec, connection.PendingCalls.GetProducerCancellationToken(requestId));
+        try
+        {
+            await producer.DisposalEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(!send.IsCompleted && producer.DisposeCalls == 1,
+                "the producer must be physically suspended in exactly one DisposeAsync");
+
+            // A real send-queue flush after DisposeAsync has entered establishes
+            // the publication boundary without a sleep or a server-side race.
+            var before = await FlushAndReadDisposalFramesAsync(session, output);
+            Ensure(before.Count == 0,
+                "no clean or error stream terminal may be published while disposal is pending");
+
+            if (expire)
+                clock.AdvanceWithoutRunningTimers(TimeSpan.FromSeconds(1));
+
+            var expected = new InvalidOperationException("injected delayed producer disposal failure");
+            if (fault)
+                producer.Release.TrySetException(expected);
+            else
+                producer.Release.TrySetResult();
+
+            Exception? failure = null;
+            try { await send.WaitAsync(TimeSpan.FromSeconds(5)); }
+            catch (Exception exception) { failure = exception; }
+
+            var after = await FlushAndReadDisposalFramesAsync(session, output);
+            Ensure(producer.DisposeCalls == 1, "producer disposal must not be repeated");
+            if (expire)
+            {
+                Ensure(failure is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded },
+                    "successful disposal crossing the frozen deadline must not publish success");
+                Ensure(after.Count == 0, "deadline-owned producer must publish neither clean nor error EOF");
+                var terminal = await CaptureSharpLinkExceptionAsync(outcome.WaitAsync(TimeSpan.FromSeconds(5)));
+                Ensure(terminal.Code == SharpLinkErrorCode.DeadlineExceeded,
+                    "the original pending call must own the deadline terminal");
+            }
+            else
+            {
+                Ensure(fault ? ReferenceEquals(failure, expected) : failure is null,
+                    "the producer must preserve the disposal outcome");
+                Ensure(after.Count == 1 && after[0].Type == ProtocolV2FrameType.StreamComplete &&
+                    after[0].RequestId == unchecked((ulong)requestId) &&
+                    (after[0].Flags & ProtocolV2FrameFlags.Error) ==
+                        (fault ? ProtocolV2FrameFlags.Error : ProtocolV2FrameFlags.None),
+                    "exactly one terminal with the disposal outcome must be published");
+            }
+        }
+        finally
+        {
+            producer.Release.TrySetResult();
+            // Drain even if the pre-release wire assertion fails on the old
+            // product, so the negative control cannot strand a user callback.
+            try { await send.WaitAsync(TimeSpan.FromSeconds(5)); }
+            catch { }
+            connection.PendingCalls.TryComplete(requestId, PendingCallCompletionReason.ConsumerAbandoned);
+            try { await outcome.WaitAsync(TimeSpan.FromSeconds(5)); }
+            catch { }
+            await output.Reader.CompleteAsync();
+            await input.Writer.CompleteAsync();
+        }
+    }
+
+    private static async Task<List<ProtocolV2FrameHeader>> FlushAndReadDisposalFramesAsync(
+        RpcSession session, Pipe output)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        const long marker = 999;
+        await session.SendRpcErrorWithBackpressureAsync(
+            marker, new SharpLinkException(SharpLinkErrorCode.Internal, "wire boundary"), timeout.Token);
+        await session.FlushSendQueueAsync(timeout.Token);
+        var frames = new List<ProtocolV2FrameHeader>();
+        while (true)
+        {
+            var read = await output.Reader.ReadAsync(timeout.Token);
+            var remaining = read.Buffer;
+            try
+            {
+                while (ProtocolV2FrameParser.TryReadFrame(
+                    ref remaining, session.RuntimeContext.Protocol, out var header, out _))
+                {
+                    if (header.Type == ProtocolV2FrameType.Response && header.RequestId == marker)
+                    {
+                        Ensure(remaining.IsEmpty, "the flushed boundary marker must be the last frame");
+                        return frames;
+                    }
+                    frames.Add(header);
+                }
+                Ensure(!read.IsCompleted, "the flushed wire boundary marker must be present");
+            }
+            finally
+            {
+                output.Reader.AdvanceTo(remaining.Start, remaining.End);
+            }
+        }
+    }
+
+    private sealed class GatedDisposalStream : IAsyncEnumerable<int>, IAsyncEnumerator<int>
+    {
+        internal readonly TaskCompletionSource DisposalEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int DisposeCalls;
+
+        public int Current => 0;
+        public IAsyncEnumerator<int> GetAsyncEnumerator(CancellationToken cancellationToken = default) => this;
+        public ValueTask<bool> MoveNextAsync() => ValueTask.FromResult(false);
+
+        public ValueTask DisposeAsync()
+        {
+            Interlocked.Increment(ref DisposeCalls);
+            DisposalEntered.TrySetResult();
+            return new ValueTask(Release.Task);
+        }
+    }
+
     private static ClientConnection GetOnlyReadyConnection(SharpLinkClient client)
     {
         var connections = (ClientConnection[])(typeof(SharpLinkClient).GetField(
