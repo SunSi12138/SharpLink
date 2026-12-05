@@ -99,3 +99,61 @@ relaxation or retry until green. No merge, no measurement-mode change,
 and no production changes in the evidence branch. Only a qualified
 prototype can become a separate shipping PR; if costs outweigh benefits,
 abandon rather than complicate the transport for rare runtime allocations.
+
+
+## V2: final status check after unpublished arm preparation
+
+Historical V1 is frozen at 09138c25659819034edfb028c57e92bf78838b2e.
+[Run 47462130288](https://github.com/SunSi12138/SharpLink/actions/runs/47462130288)
+passed 2416 unit tests, 773 integration tests per arm, and all raw
+performance gates (pending AB/BA QPS -0.78%/-0.24%, CPU/RPC +0.50%/
+-0.003%; sync QPS -1.58%/-2.03%, CPU/RPC +1.84%/+1.72%).
+Across four site pairs, exact 216 B scopes 42 -> 0, read scopes
+43 -> 33 and bytes 9152 -> 1200, but both site jobs failed the
+predeclared per-order total event gate. Do not erase that decision.
+
+[Run 47465844434](https://github.com/SunSi12138/SharpLink/actions/runs/47465844434)
+calibrated 128 early registrations at 0 B and 128 late registrations
+at 32 B. Four actual RPC diagnostics (83,886,080 total operations)
+observed 43 exact 32 B ReadStart scopes, all in
+awaiter.UnsafeOnCompleted(_resume), with aligned whole/subscope
+receipts. One 80 B caller-registration scope. The two status
+observation arms found 8/25 32 B registration scopes with an
+already-completed receive immediately before registration, and
+17/25 pending at that observation. The extra status query and
+diagnostic counters perturb timing, so this is not a production
+avoidable-rate estimate. No late registration impossibility claim.
+
+V2 changes only the retained-reader's placement of its single
+awaiter.IsCompleted check. Prepare the awaiter and private arm first.
+If already completed, discard the unpublished arm, clear the retained
+awaiter, then use the unchanged synchronous FinishRead. No callback
+or private ValueTask has escaped at that point. A genuinely pending
+read subscribes exactly as before. This shortens but cannot close
+the race window. Arming and discarding on a synchronous completion
+adds state operations, so retain the raw performance gate. No extra
+status check, polling, runtime-private API or changed cancellation,
+storage, socket selection or scheduler. The 80 B node mechanism is
+not targeted. All original eight focused tests remain, plus three
+success/fault/caller-cancellation-at-final-check tests (full unit
+count 2419). Both integration suites remain 773 each.
+
+Use identical extended exact-size counters (32, 80, 216) for both
+comparison arms; separately record the retained reader's nested
+subscription scope, never sum it into whole-read totals. BCL baseline
+has no separately measured subscription scope. Preserve the original
+raw and site gates against actual merged dev unchanged. Add separate
+crossing mode A=V1 (exact pinned reader blob) and B=V2, both overlays
+on the same frozen base; verify all product inputs other than reader
+are identical. Same-host AB/BA each with 20,971,520 RPCs per arm,
+same windows, drain and positive controls. Both orders must reproduce
+V1's subscription32 scope, reduce the exact subscription32 count,
+not increase subscription or whole read scope counts/bytes or
+whole-read32 scopes, and preserve zero 216 B ReadStart scopes.
+A missing target remains inconclusive; a failure stops the candidate.
+These incremental gates supplement rather than replace the original
+dev comparisons. All correctness and six comparison jobs must pass
+before considering a shipping proposal. Hosted timing remains
+directional; cross-platform, trim/NativeAOT, cold/idle costs and
+dedicated two-process performance still unqualified. No shipping
+source, strict-zero predicate or gate threshold changed.

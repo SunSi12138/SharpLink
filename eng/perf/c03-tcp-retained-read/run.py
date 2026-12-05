@@ -16,6 +16,8 @@ import run_stability as stable
 from run_paired import git, run, digest, edit_once, aa, aa_ok, ab, TIMING_BAND
 
 BASE = "6a955b662f396074195057318dedb075f9271d85"
+FROZEN_PROTOTYPE = "09138c25659819034edfb028c57e92bf78838b2e"
+FROZEN_READER_BLOB = "af2a81ea09726f5403d9198a96ecff7747a724ea"
 PREPARE_REPAIR = "dcea6065c85940dc30801e8083c460fcfeb7d051"
 PREPARE_ORIGINAL_BLOB = "fb9353da55eda5daad78ed2d4446ba0bdc809804"
 PREPARE_REPAIRED_BLOB = "c9c890f31612534aafcd1326ba5173b9616c1458"
@@ -28,13 +30,15 @@ PREPARE = Path("test/SharpLink.IntegrationTests/RuntimeMultiClusterIntegrationTe
 UNIT = "test/SharpLink.UnitTests/SharpLink.UnitTests.csproj"
 INTEGRATION = "test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj"
 FULL_UNIT_COUNT = 2408
-EXTRA_UNIT_COUNT = 8
+EXTRA_UNIT_COUNT = 11
 FULL_INTEGRATION_COUNT = 773
 REPEATS = 8
 TOTAL_INCREASE = 0.001
 ORDERS = (("AB-A", "A"), ("AB-B", "B"), ("BA-B", "B"), ("BA-A", "A"))
-KEYS = tuple(prefix + suffix for prefix in ("readStart", "readForward", "readFinish")
-             for suffix in ("Scopes", "Bytes", "216Scopes", "80Scopes"))
+READ_SITES = ("readStart", "readForward", "readFinish")
+SITES = (*READ_SITES, "subscribe")
+KEYS = tuple(prefix + suffix for prefix in SITES
+             for suffix in ("Scopes", "Bytes", "216Scopes", "80Scopes", "32Scopes"))
 PRODUCT = (TRANSPORT, SOCKET, READER)
 OLD_FORWARD = """        return read.IsCompletedSuccessfully
             ? read
@@ -103,7 +107,7 @@ def instrument(root, is_candidate):
                """        var beforeForward = GC.GetAllocatedBytesForCurrentThread();
         var forwarded = read.IsCompletedSuccessfully ? read : AwaitReadAsync(read);""")
     wrapped += """
-        C03RetainedReadCensus.Record(4, GC.GetAllocatedBytesForCurrentThread() - beforeForward);
+        C03RetainedReadCensus.Record(5, GC.GetAllocatedBytesForCurrentThread() - beforeForward);
         return forwarded;"""
     edit(root, TRANSPORT, [
         ("            read = inner.ReadAsync(cancellationToken);",
@@ -124,6 +128,10 @@ def instrument(root, is_candidate):
              "        Exception? failure = null;\n        var beforeFinish = C03RetainedReadCensus.BeginFinish();\n        try"),
             ("        _completion.Publish(result, failure);",
              "        C03RetainedReadCensus.EndFinish(beforeFinish);\n        _completion.Publish(result, failure);"),
+            ("        awaiter.UnsafeOnCompleted(_resume);",
+             """        var beforeSubscribe = GC.GetAllocatedBytesForCurrentThread();
+        awaiter.UnsafeOnCompleted(_resume);
+        C03RetainedReadCensus.Record(15, GC.GetAllocatedBytesForCurrentThread() - beforeSubscribe);"""),
         ])
     edit(root, stable.RUNNER, [
         ("    private static int s_sampleOrdinal;",
@@ -221,10 +229,10 @@ def counter_delta(sample):
     d = dict(zip(KEYS, (y - x for x, y in zip(a, b))))
     if any(v < 0 for v in d.values()):
         raise RuntimeError("read census counter regressed")
-    for p in ("readStart", "readForward", "readFinish"):
-        if d[p + "216Scopes"] + d[p + "80Scopes"] > d[p + "Scopes"]:
+    for p in SITES:
+        if d[p + "216Scopes"] + d[p + "80Scopes"] + d[p + "32Scopes"] > d[p + "Scopes"]:
             raise RuntimeError("read scope histogram exceeds allocating scopes")
-        if d[p + "216Scopes"] * 216 + d[p + "80Scopes"] * 80 > d[p + "Bytes"]:
+        if d[p + "216Scopes"] * 216 + d[p + "80Scopes"] * 80 + d[p + "32Scopes"] * 32 > d[p + "Bytes"]:
             raise RuntimeError("read scope bytes inconsistent")
     return d
 
@@ -237,8 +245,10 @@ def census_summary(raw, pending):
             for s in raw["warmupSamples"]]
     rpc = [r for r in rows if r["kind"] == "rpc"]
     counts = {k: sum(r["delta"][k] for r in rpc) for k in KEYS}
-    counts["totalReadScopes"] = sum(counts[p + "Scopes"] for p in ("readStart", "readForward", "readFinish"))
-    counts["totalReadBytes"] = sum(counts[p + "Bytes"] for p in ("readStart", "readForward", "readFinish"))
+    # Subscription is nested in readStart. Never add it to the whole-read totals.
+    counts["totalReadScopes"] = sum(counts[p + "Scopes"] for p in READ_SITES)
+    counts["totalReadBytes"] = sum(counts[p + "Bytes"] for p in READ_SITES)
+    counts["totalRead32Scopes"] = sum(counts[p + "32Scopes"] for p in READ_SITES)
     return {"rpcOperations": common["allRpcOperations"], "rawBytes": common["allRpcBytes"],
             "rawStrictZero": common["strictZero"], "counts": counts,
             "eventsPerMillionRpc": {k: v * 1_000_000 / common["allRpcOperations"]
@@ -282,6 +292,46 @@ def site_status(comparisons):
     return "SITE_SAVING_SUPPORTED_DIAGNOSTIC_ONLY"
 
 
+def crossing_pair(a, b):
+    x, y = a["counts"], b["counts"]
+    return {"baselineSubscribe32": x["subscribe32Scopes"],
+            "candidateSubscribe32": y["subscribe32Scopes"],
+            "baselineSubscribeScopes": x["subscribeScopes"],
+            "candidateSubscribeScopes": y["subscribeScopes"],
+            "baselineSubscribeBytes": x["subscribeBytes"],
+            "candidateSubscribeBytes": y["subscribeBytes"],
+            "baselineRead32": x["totalRead32Scopes"], "candidateRead32": y["totalRead32Scopes"],
+            "baselineReadScopes": x["totalReadScopes"], "candidateReadScopes": y["totalReadScopes"],
+            "baselineReadBytes": x["totalReadBytes"], "candidateReadBytes": y["totalReadBytes"],
+            "candidate216ReadStart": y["readStart216Scopes"],
+            "passes": (x["subscribe32Scopes"] > 0
+                       and y["subscribe32Scopes"] < x["subscribe32Scopes"]
+                       and y["subscribeScopes"] <= x["subscribeScopes"]
+                       and y["subscribeBytes"] <= x["subscribeBytes"]
+                       and y["totalRead32Scopes"] <= x["totalRead32Scopes"]
+                       and y["readStart216Scopes"] == 0
+                       and y["totalReadScopes"] <= x["totalReadScopes"]
+                       and y["totalReadBytes"] <= x["totalReadBytes"])}
+
+
+def crossing_status(comparisons):
+    if any(v["baselineSubscribe32"] == 0 for v in comparisons.values()):
+        return "INCONCLUSIVE_CROSSING_NOT_REPRODUCED"
+    if not all(v["passes"] for v in comparisons.values()):
+        return "STOP_CROSSING_NO_INCREMENTAL_SAVING"
+    return "CROSSING_SAVING_SUPPORTED_DIAGNOSTIC_ONLY"
+
+
+def restore_frozen_reader(root, source):
+    rel = (HERE / READER.name).relative_to(root).as_posix()
+    if git(root, "rev-parse", f"{FROZEN_PROTOTYPE}:{rel}") != FROZEN_READER_BLOB:
+        raise RuntimeError("frozen prior reader blob drift")
+    content = subprocess.check_output(["git", "show", f"{FROZEN_PROTOTYPE}:{rel}"], cwd=root)
+    (source / READER).write_bytes(content)
+    if git(source, "hash-object", READER.as_posix()) != FROZEN_READER_BLOB:
+        raise RuntimeError("frozen prior reader copy mismatch")
+
+
 def configure_affinity():
     allowed = sorted(os.sched_getaffinity(0))
     cores = {}
@@ -305,21 +355,27 @@ def compare(root, dirs, out, args, env, head):
               "warmupPerWorker": stable.WARMUP, "affinity": configure_affinity(),
               "thresholds": {"aaSpread": stable.ALLOCATION_NOISE, "timingBand": TIMING_BAND,
                              "totalIncreaseB": TOTAL_INCREASE, "exactSiteSavingRequired": True},
-              "prototypeSha256": digest(HERE / READER.name)}
+              "prototypeSha256": digest(HERE / READER.name),
+              "comparisonBaseline": FROZEN_PROTOTYPE if args.mode == "crossing" else BASE,
+              "frozenPrototypeBlob": FROZEN_READER_BLOB,
+              "incremental32Gate": args.mode == "crossing"}
     def save():
         (out / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     save()
     run(["dotnet", "--info"], root, out / "dotnet-info.txt", env)
     run(["lscpu"], root, out / "cpu.txt", env)
     for arm, source in dirs.items():
-        is_candidate = arm == "B"
+        is_candidate = arm == "B" or args.mode == "crossing"
         if is_candidate:
             candidate(source)
+            if args.mode == "crossing" and arm == "A":
+                restore_frozen_reader(root, source)
+        product_inputs = {str(f): digest(source / f) for f in PRODUCT if (source / f).is_file()}
         expected = set(stable.HARNESS_FILES)
         if is_candidate:
             expected.update(PRODUCT)
         stable.overlay(source)
-        if args.mode == "census":
+        if args.mode in ("census", "crossing"):
             instrument(source, is_candidate)
             expected.update((TRANSPORT, PROBE))
         check_paths(source, expected)
@@ -328,11 +384,17 @@ def compare(root, dirs, out, args, env, head):
         run_checked(["dotnet", "build", str(stable.PROJECT), "-c", "Release", "-m:1", "/nodeReuse:false"],
                     source, out / f"{arm}-build.log", env)
         report["builds"][arm] = {"overlaySha256": digest(patch),
+            "productInputs": product_inputs,
             "harness": {str(f): digest(source / f) for f in stable.HARNESS_FILES},
             "binaries": {f.name: digest(f) for f in (source / stable.BIN).glob("SharpLink*.dll")}}
         save()
     if report["builds"]["A"]["harness"] != report["builds"]["B"]["harness"]:
         raise RuntimeError("benchmark overlays differ")
+    if args.mode == "crossing":
+        a = report["builds"]["A"]["productInputs"]
+        b = report["builds"]["B"]["productInputs"]
+        if set(a) != set(b) or {k for k in a if a[k] != b[k]} != {str(READER)}:
+            raise RuntimeError("incremental product overlay differs outside the reader")
     order = (("AA1", "A"), ("AA2", "A")) + ORDERS if args.mode == "paired" else ORDERS
     for name, arm in order:
         raw = out / f"{name}.json"
@@ -359,6 +421,9 @@ def compare(root, dirs, out, args, env, head):
         report["status"] = ("INCONCLUSIVE_AA" if not aa_ok(a, args.profile) else
             "RAW_NONREGRESSION_DIRECTIONAL_ONLY" if all(v["passes"] for v in report["comparisons"].values())
             else "STOP_PAIRED")
+    elif args.mode == "crossing":
+        report["comparisons"] = {o: crossing_pair(arms[o + "-A"], arms[o + "-B"]) for o in ("AB", "BA")}
+        report["status"] = crossing_status(report["comparisons"])
     else:
         report["comparisons"] = {o: site_pair(arms[o + "-A"], arms[o + "-B"]) for o in ("AB", "BA")}
         report["status"] = site_status(report["comparisons"])
@@ -366,12 +431,13 @@ def compare(root, dirs, out, args, env, head):
     print("Decision", json.dumps({k: v for k, v in report.items()
         if k not in ("arms", "builds", "affinity")}), flush=True)
     return 0 if report["status"] in ("RAW_NONREGRESSION_DIRECTIONAL_ONLY",
-                                    "SITE_SAVING_SUPPORTED_DIAGNOSTIC_ONLY") else 2
+                                    "SITE_SAVING_SUPPORTED_DIAGNOSTIC_ONLY",
+                                    "CROSSING_SAVING_SUPPORTED_DIAGNOSTIC_ONLY") else 2
 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--mode", required=True, choices=("unit", "integration", "integration-baseline", "paired", "census"))
+    p.add_argument("--mode", required=True, choices=("unit", "integration", "integration-baseline", "paired", "census", "crossing"))
     p.add_argument("--profile", choices=("pending-timed", "sync-timed"))
     p.add_argument("--output", required=True, type=Path)
     args = p.parse_args()
@@ -383,11 +449,13 @@ def main():
                  "eng/perf/c03-callstate-pool-contended-retry"):
         if git(root, "rev-parse", f"{BASE}:{path}") != git(root, "rev-parse", f"{head}:{path}"):
             raise RuntimeError("evidence branch drift: " + path)
+    if git(root, "merge-base", FROZEN_PROTOTYPE, head) != FROZEN_PROTOTYPE:
+        raise RuntimeError("expected prior prototype in candidate ancestry")
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     env = dict(os.environ, DOTNET_CLI_TELEMETRY_OPTOUT="1",
                TESTINGPLATFORM_TELEMETRY_OPTOUT="1", TUNIT_MAX_PARALLEL_TESTS="8")
-    comparing = args.mode in ("paired", "census")
+    comparing = args.mode in ("paired", "census", "crossing")
     if comparing:
         env["DOTNET_TieredCompilation"] = "0"
     if comparing and args.profile is None:
