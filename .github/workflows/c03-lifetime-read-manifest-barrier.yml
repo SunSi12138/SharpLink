@@ -1,0 +1,36 @@
+name: C03 Lifetime Read Manifest Barrier
+on:
+  push:
+    branches: [evidence/c03-lifetime-read-manifest-barrier]
+    paths:
+      - 'eng/perf/c03-lifetime-read-manifest-barrier/**'
+      - '.github/workflows/c03-lifetime-read-manifest-barrier.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  manifest:
+    name: manifest (${{ matrix.arm }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [dev, v4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Reproduce old manifest failure and verify the exact readiness repair
+        env:
+          ARM: ${{ matrix.arm }}
+        run: python3 -B eng/perf/c03-lifetime-read-manifest-barrier/run.py --arm "$ARM" --output "$RUNNER_TEMP/c03-manifest-barrier"
+      - name: Preserve all negative and positive receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c03-manifest-barrier-${{ matrix.arm }}-${{ github.sha }}
+          path: ${{ runner.temp }}/c03-manifest-barrier/
+          if-no-files-found: warn
+          retention-days: 14
