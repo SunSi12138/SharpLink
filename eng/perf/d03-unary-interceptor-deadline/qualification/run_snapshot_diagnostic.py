@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-PIN = "1f981276cfd5c96004e381ba0c3872a88cc2fd18"
+PIN = "213a4fce10d20f5b0af06127633b816e22d96bbb"
 UNIT = Path("test/SharpLink.UnitTests/SharpLink.UnitTests.csproj")
 DLL = Path("test/SharpLink.UnitTests/bin/Release/net10.0/SharpLink.UnitTests.dll")
 READER = Path("eng/perf/d03-unary-interceptor-deadline/qualification/read-trace/ReadTrace.csproj")
@@ -21,16 +21,18 @@ def run(cmd, cwd, log, env):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--tier", choices=("0", "1"), help="Run one fixed tier lane independently")
     args = p.parse_args()
+    tiers = (args.tier,) if args.tier is not None else ("1", "0")
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     root = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip())
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
     if subprocess.check_output(["git", "diff", "--name-only", PIN, "HEAD", "--", "src"], cwd=root, text=True).strip():
-        raise RuntimeError("qualification must not change R7 product")
+        raise RuntimeError("qualification must not change R8 product")
     env = dict(os.environ, TESTINGPLATFORM_TELEMETRY_OPTOUT="1", TUNIT_MAX_PARALLEL_TESTS="8",
                SHARPLINK_READ_ALLOCATION_DIAGNOSTIC="1")
-    report = {"candidate": head, "product": PIN, "runs": [], "status": "INCOMPLETE"}
+    report = {"candidate": head, "product": PIN, "tiers": tiers, "runs": [], "status": "INCOMPLETE"}
     def save():
         (out / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     save()
@@ -41,7 +43,7 @@ def main():
     # Never stop after the first successful repetition. Run both tier modes,
     # keep all raw outcomes, including failed full suites.
     failed = False
-    for tier in ("1", "0"):
+    for tier in tiers:
         for index in range(4):
             name = f"full-tier{tier}-{index}"
             code = run(["dotnet", DLL], root, out / (name + ".log"),
@@ -62,7 +64,7 @@ def main():
             return 1
         # One trace per tier mode on the actual full suite, not merely a new
         # reduced repro. The exit code of the traced suite is preserved too.
-        for tier in ("1", "0"):
+        for tier in tiers:
             trace = out / f"full-tier{tier}.nettrace"
             code = run([tool, "collect", "--profile", "gc-verbose", "--providers",
                         "SharpLink-ReadAllocationDiagnostic:0xffffffffffffffff:5",

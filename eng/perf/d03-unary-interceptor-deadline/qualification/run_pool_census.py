@@ -15,13 +15,13 @@ RACE = Path("src/SharpLink.Abstractions/UnaryInterceptorDeadlineRace.cs")
 SCHED = Path("src/SharpLink.Abstractions/UnaryInterceptorDeadlineScheduler.cs")
 KEYS = ("hit", "miss", "returned", "fullDrop", "privateTimer",
         "sharedRegistered", "sharedOverflow", "retained", "occupied", "maxShardOccupancy",
-        "initializedShards")
+        "initializedShards", "donorRegistered", "shardRejected")
 def instrument(root):
     r = root / RACE
     s = r.read_text()
     for old, new in (
         ("    private RpcDeadline _deadline;", """    internal static long QHit, QMiss, QReturned, QFullDrop, QPrivateTimer;
-    internal static long QSharedRegistered, QSharedOverflow;
+    internal static long QSharedRegistered, QSharedOverflow, QDonorRegistered, QShardRejected;
 
     internal static long[] CaptureQualificationCensus()
     {
@@ -29,11 +29,12 @@ def instrument(root):
         return [Volatile.Read(ref QHit), Volatile.Read(ref QMiss), Volatile.Read(ref QReturned),
             Volatile.Read(ref QFullDrop), Volatile.Read(ref QPrivateTimer),
             Volatile.Read(ref QSharedRegistered), Volatile.Read(ref QSharedOverflow),
-            SharedPool.QualificationRetained(), stock.Occupied, stock.HighWater, stock.Shards];
+            SharedPool.QualificationRetained(), stock.Occupied, stock.HighWater, stock.Shards,
+            Volatile.Read(ref QDonorRegistered), Volatile.Read(ref QShardRejected)];
     }
 
     private RpcDeadline _deadline;"""),
-        ("                    _timer = _timeProvider.CreateTimer(", "                    Interlocked.Increment(ref QPrivateTimer);\n                    _timer = _timeProvider.CreateTimer("),
+        ("                    _timer = _timeProvider.CreateTimer(", "                    Interlocked.Increment(ref QPrivateTimer);\n                    if (_scheduler is not null) Interlocked.Increment(ref QSharedOverflow);\n                    _timer = _timeProvider.CreateTimer("),
         ("                    race.Initialize(invocation, deadline);", "                    Interlocked.Increment(ref QHit);\n                    race.Initialize(invocation, deadline);"),
         ("            var created = new UnaryInterceptorDeadlineRace(timeProvider, this);",
          "            Interlocked.Increment(ref QMiss);\n            var created = new UnaryInterceptorDeadlineRace(timeProvider, this);"),
@@ -80,6 +81,13 @@ def instrument(root):
     public void Dispose()
     {
         lock (_initializationGate)"""),
+        ("""            if (shard is not null && shard.TryRegister(race, deadline, lease, out registration))
+                return true;""",
+         """            if (shard is not null && shard.TryRegister(race, deadline, lease, out registration))
+            {
+                Interlocked.Increment(ref UnaryInterceptorDeadlineRace.QDonorRegistered);
+                return true;
+            }"""),
         ("        private ulong _occupied;", "        private ulong _occupied;\n        private int _qualificationHighWater;"),
         ("        internal bool TryRegister(UnaryInterceptorDeadlineRace race, RpcDeadline deadline,",
          """        internal (int Occupied, int HighWater) QualificationStock()
@@ -89,13 +97,18 @@ def instrument(root):
 
         internal bool TryRegister(UnaryInterceptorDeadlineRace race, RpcDeadline deadline,"""),
         ("                if (_disposed || _occupied == ulong.MaxValue)\n                {",
-         "                if (_disposed || _occupied == ulong.MaxValue)\n                {\n                    Interlocked.Increment(ref UnaryInterceptorDeadlineRace.QSharedOverflow);"),
+         "                if (_disposed || _occupied == ulong.MaxValue)\n                {\n                    Interlocked.Increment(ref UnaryInterceptorDeadlineRace.QShardRejected);"),
         ("                registration = new Registration(this, index, lease);",
          """                _qualificationHighWater = Math.Max(_qualificationHighWater, BitOperations.PopCount(_occupied));
                 Interlocked.Increment(ref UnaryInterceptorDeadlineRace.QSharedRegistered);
                 registration = new Registration(this, index, lease);"""),
     ):
-        s = paired.edit_once(s, old, new)
+        if "QDonorRegistered" in new:
+            if s.count(old) != 2:
+                raise RuntimeError("unexpected donor instrumentation anchors")
+            s = s.replace(old, new)
+        else:
+            s = paired.edit_once(s, old, new)
     r.write_text(s)
     p = root / matrix.HARNESS / "QualificationProgram.cs"
     s = p.read_text()
@@ -112,7 +125,7 @@ def main():
     root = Path(paired.git(Path.cwd(), "rev-parse", "--show-toplevel"))
     head = paired.git(root, "rev-parse", "HEAD")
     if paired.git(root, "status", "--porcelain") or paired.git(root, "diff", "--name-only", matrix.PIN, head, "--", "src"):
-        raise RuntimeError("requires exact R7 product")
+        raise RuntimeError("requires exact R8 product")
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     env = dict(os.environ, DOTNET_TieredCompilation="0", DOTNET_ROLL_FORWARD="Major")
@@ -187,7 +200,10 @@ def main():
                         if (row["retained"] > 64 or row["occupied"] != 0 or row["maxShardOccupancy"] > 64 or
                                 row["initializedShards"] > 8 or row["hit"] + row["miss"] == 0 or
                                 row["returned"] + row["fullDrop"] > row["hit"] + row["miss"] or
-                                row["sharedRegistered"] + row["privateTimer"] > row["hit"] + row["miss"]):
+                                row["sharedRegistered"] + row["privateTimer"] > row["hit"] + row["miss"] or
+                                row["privateTimer"] != row["sharedOverflow"] or
+                                row["donorRegistered"] > row["sharedRegistered"] or
+                                row["shardRejected"] < row["donorRegistered"] + row["sharedOverflow"]):
                             raise RuntimeError("owner/registration bound violated")
                         row.update({"transport": transport, "concurrency": c, "meter": meter,
                                     "heap": data["heap"], "heapDump": dump.name,

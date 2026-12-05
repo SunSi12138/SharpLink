@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Frozen-R7 cross-transport/runtimes qualification; preserve every receipt."""
+"""Frozen-R8 cross-transport/runtimes qualification; preserve every receipt."""
 import argparse
 import array
 import json
@@ -14,7 +14,8 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import run_paired as paired
 
-PIN = "1f981276cfd5c96004e381ba0c3872a88cc2fd18"
+PIN = "213a4fce10d20f5b0af06127633b816e22d96bbb"
+R7_PIN = "3eaae508dc5f736134af3e09c7bd31621e29f249"
 SOURCE = Path("test/SharpLink.Benchmarks")
 HARNESS = Path("test/SharpLink.R7Qualification")
 INPUTS = ("RpcAllocationBaselineFixture.cs", "RpcAllocationBaselineWorkers.cs", "RpcAllocationMeterWitness.cs")
@@ -70,6 +71,20 @@ def overlay(directory, qualification):
     ):
         c = paired.edit_once(c, old, new)
     fixture.write_text(c)
+    # The dynamic registration loader intentionally rejects NativeAOT. Both
+    # arms use the existing statically registered generated manifest catalog
+    # at setup, including Meter Off. All original metric identity/count and
+    # reference-identity assertions remain unchanged.
+    witness = harness / INPUTS[2]
+    c = paired.edit_once(witness.read_text(),
+        """        var load = SharpLinkAssemblyManifestLoader.TryLoad(typeof(IRpcAllocationBaseline).Assembly, out var manifest);
+        if (!load.Succeeded)
+            throw new InvalidOperationException("Cannot resolve the prepared RPC metric identity.");
+        var contract = manifest!.Contracts.Single(c => c.ContractType == typeof(IRpcAllocationBaseline));""",
+        """        var manifest = SharpLinkGeneratedAssemblyCatalog.CreateSnapshot()
+            .Single(m => ReferenceEquals(m.OwnerAssembly, typeof(IRpcAllocationBaseline).Assembly));
+        var contract = manifest.Contracts.Single(c => c.ContractType == typeof(IRpcAllocationBaseline));""")
+    witness.write_text(c)
     worker = harness / INPUTS[1]
     c = worker.read_text()
     for old, new in (
@@ -157,24 +172,29 @@ def main():
     p.add_argument("--framework", choices=("net10.0", "net11.0"), required=True)
     p.add_argument("--runtime", choices=("jit", "aot"), required=True)
     p.add_argument("--host", choices=("hosted", "dedicated"), required=True)
+    p.add_argument("--comparison", choices=("dev", "r7"), default="dev")
     args = p.parse_args()
+    baseline = paired.BASELINE if args.comparison == "dev" else R7_PIN
     root = Path(paired.git(Path.cwd(), "rev-parse", "--show-toplevel"))
     head = paired.git(root, "rev-parse", "HEAD")
     if paired.git(root, "status", "--porcelain") or paired.git(root, "diff", "--name-only", PIN, head, "--", "src"):
-        raise RuntimeError("qualification requires clean frozen R7 product")
+        raise RuntimeError("qualification requires clean frozen R8 product")
     if paired.git(root, "merge-base", PIN, head) != PIN:
-        raise RuntimeError("R7 must be ancestor")
-    paired.check_benchmark_inputs(root, paired.BASELINE, head)
+        raise RuntimeError("R8 must be ancestor")
+    if paired.git(root, "merge-base", baseline, head) != baseline:
+        raise RuntimeError("comparison baseline must be an ancestor")
+    paired.check_benchmark_inputs(root, baseline, head)
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     paired.ALLOCATION_NOISE, paired.MINIMUM_SAVING, paired.SYNC_ALLOCATION_INCREASE = 8.0, 24.0, 8.0
     env = dict(os.environ, DOTNET_TieredCompilation="0", DOTNET_CLI_TELEMETRY_OPTOUT="1")
     env.pop("SHARPLINK_R7_HEAP_CENSUS", None)
-    report = {"product": PIN, "candidate": head, "baseline": paired.BASELINE,
+    report = {"product": PIN, "candidate": head, "baseline": baseline, "comparison": args.comparison,
               "transport": args.transport, "concurrency": args.concurrency, "framework": args.framework,
               "runtime": args.runtime, "host": args.host, "status": "INCOMPLETE", "cells": [],
               "thresholds": {"timingBand": 0.03, "tailBand": TAIL_BAND, "minSavingB": 24, "untimedIncreaseB": 8,
                              "aaAllocationSpreadB": 8},
+              "target": "timed allocation saving" if args.comparison == "dev" else "donor increment non-regression; overflow separately counted",
               "notes": "Independent fixed-count matrix; no subtraction. Retained process heap is descriptive; pool stock has its own test."}
     def save():
         (out / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -204,7 +224,7 @@ def main():
     failed = False
     with tempfile.TemporaryDirectory(prefix="r7-qualification-") as temp:
         roots = {k: Path(temp) / k for k in ("A", "B")}
-        revisions = {"A": paired.BASELINE, "B": head}
+        revisions = {"A": baseline, "B": head}
         try:
             for label, directory in roots.items():
                 subprocess.run(["git", "worktree", "add", "--detach", str(directory), revisions[label]],
@@ -231,7 +251,14 @@ def main():
                                "-p:QualificationFramework=" + args.framework, "-o", publish, "-m:1", "/nodeReuse:false"]
                     executable = publish / "SharpLink.Benchmarks.dll"
                     commands[label] = ["dotnet", str(executable)]
-                paired.run(command, directory, out / f"build-{label}.log", env)
+                try:
+                    paired.run(command, directory, out / f"build-{label}.log", env)
+                except subprocess.CalledProcessError:
+                    report["status"] = "INCOMPLETE_BUILD"
+                    report["failedBuildArm"] = label
+                    save()
+                    print((out / f"build-{label}.log").read_text(errors="replace")[-16000:], flush=True)
+                    raise
                 report["binarySha256"][label] = {p.name: paired.digest(p) for p in sorted(publish.iterdir()) if p.is_file()}
                 if not executable.is_file():
                     raise RuntimeError("expected actual executable missing")
@@ -246,8 +273,12 @@ def main():
                     save()
                     def arm(name, label):
                         raw = out / f"{meter}-{profile}-{name}.json"
-                        paired.run(commands[label] + [args.transport, str(args.concurrency), meter, profile,
-                                   revisions[label], str(raw)], roots[label], raw.with_suffix(".log"), env)
+                        try:
+                            paired.run(commands[label] + [args.transport, str(args.concurrency), meter, profile,
+                                       revisions[label], str(raw)], roots[label], raw.with_suffix(".log"), env)
+                        except subprocess.CalledProcessError:
+                            print(raw.with_suffix(".log").read_text(errors="replace")[-8000:], flush=True)
+                            raise
                         raw_data = json.loads(raw.read_text())
                         data = collect(raw_data, args, revisions[label], profile, meter)
                         for i, expected in enumerate(raw_data["latency"]):
@@ -278,7 +309,9 @@ def main():
                             cell["status"] = "INCONCLUSIVE_AA"
                             failed = True
                             continue
-                        target = profile != "sync-untimed"
+                        # R8 is a donor-overflow experiment, not a per-call saving
+                        # claim in unsaturated cells. Dev cumulative gates stay exact.
+                        target = args.comparison == "dev" and profile != "sync-untimed"
                         a, b = arm("AB-A", "A"), arm("AB-B", "B")
                         cell["ab"] = paired.ab(a, b)
                         cell["abTail"] = tail(a, b)
@@ -300,6 +333,8 @@ def main():
                         failed = True
                     finally:
                         save()
+                        print(meter, profile, "decision", json.dumps({
+                            k: v for k, v in cell.items() if k != "arms"}), flush=True)
             report["status"] = "FAILED_OR_INCONCLUSIVE" if failed else "PAIRED_PASS_REVIEW_REQUIRED"
             save()
             return 1 if failed else 0

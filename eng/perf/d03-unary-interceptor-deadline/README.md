@@ -176,3 +176,8 @@ This layer differs from R5/R6: its ValueTask is returned through the public Shar
 Extend the existing terminal budget regression through a separate partial test file (unchanged discovery census). Two real System-clock prepared clients exercise direct next return and async await; each sends four real requests, observes pending before response, handles success/remote error/caller cancellation/success, checks logical drain, exact terminal status/error code while the awaited interceptor still owns context, and ambient AsyncLocal restoration. Retain earlier custom-provider frozen budget and source-backed deadline tests. No local compilation or R7 measurement.
 
 Pin exact repaired R6 for all three incremental profiles and retain exact merged dev for cumulative direct Off/On and plain guard. Product allowlist for R7 increment is only SharpLinkClient.Interceptors.Unary.cs; unchanged measurement windows, positive controls and 3% performance thresholds. Independent R6 -> R7 traces distinguish ordinary Unary terminal box and pooled terminal box from other shapes, require actual baseline observation, and preserve old waiter regressions checks. No automatic merge, no checklist completion, no weakening of Snapshot or zero-allocation checks.
+
+
+## R8 candidate
+
+See [qualification repair and bounded donor experiment](qualification/README.md#r8--bounded-deadline-donor-retry-and-qualification-repair). R7 evidence remains immutable; R8 product pin `213a4fce10d20f5b0af06127633b816e22d96bbb`. New R6-to-R8 comparisons retain original gates. No results or adoption claim until independent receipts are available.

@@ -24,7 +24,12 @@ PRODUCT_FILES = sorted([
     "src/SharpLink.Client/SharpLinkClient.Invokers.cs",
     "src/SharpLink.Client/SharpLinkClient.Telemetry.cs",
 ])
-R6_PRODUCT_FILES = ["src/SharpLink.Client/SharpLinkClient.Interceptors.Unary.cs"]
+# R8 adds only the bounded donor search to the R7 product; historical R7 receipts
+# remain pinned to their original commit. R6-to-R8 retains the original gates.
+R6_PRODUCT_FILES = sorted([
+    "src/SharpLink.Abstractions/UnaryInterceptorDeadlineScheduler.cs",
+    "src/SharpLink.Client/SharpLinkClient.Interceptors.Unary.cs",
+])
 MODE = "interceptor"
 METER = "off"
 PENDING_REPEATS = 2
@@ -264,7 +269,7 @@ def main():
         raise RuntimeError("baseline must be an explicit full SHA")
     baseline_sha = git(root, "rev-parse", args.baseline)
     if baseline_sha not in (BASELINE, R6_BASELINE):
-        raise RuntimeError("CI03 R7 requires exact merged #1073 dev or exact repaired R6")
+        raise RuntimeError("D03 R8 requires exact merged #1073 dev or exact repaired R6")
     expected_product_files = PRODUCT_FILES if baseline_sha == BASELINE else R6_PRODUCT_FILES
     if not git(root, "merge-base", baseline_sha, "HEAD") == baseline_sha:
         raise RuntimeError("baseline must be an ancestor of the candidate")

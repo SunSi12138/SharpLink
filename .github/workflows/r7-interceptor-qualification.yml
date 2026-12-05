@@ -1,4 +1,4 @@
-name: R7 Interceptor Qualification
+name: R8 Interceptor Qualification
 on:
   push:
     branches:
@@ -28,38 +28,44 @@ jobs:
       - uses: ./.github/actions/setup-dotnet
       - name: Check frozen product and scripts
         run: |
-          test -z "$(git diff --name-only 1f981276cfd5c96004e381ba0c3872a88cc2fd18 HEAD -- src)"
+          test -z "$(git diff --name-only 213a4fce10d20f5b0af06127633b816e22d96bbb HEAD -- src)"
           python3 -c "import ast,pathlib; [ast.parse(p.read_text()) for p in pathlib.Path('eng/perf/d03-unary-interceptor-deadline/qualification').glob('*.py')]"
       - name: All Unit tests, including forced System timer overflow and concurrent pool returns
         run: |
+          set -o pipefail
           mkdir -p "${RUNNER_TEMP}/r7-correctness"
           dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release | tee "${RUNNER_TEMP}/r7-correctness/unit.log"
       - name: All Integration tests, including real timed intercepted collectible plugin unload
         run: |
+          set -o pipefail
           dotnet run --project test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj -c Release | tee "${RUNNER_TEMP}/r7-correctness/integration.log"
       - name: Upload correctness receipts
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: r7-correctness-${{ github.sha }}
+          name: r8-correctness-${{ github.sha }}
           path: ${{ runner.temp }}/r7-correctness/
           if-no-files-found: warn
           retention-days: 30
   snapshot-diagnostic:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        tier: ['1', '0']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
       - uses: ./.github/actions/setup-dotnet
       - name: Fixed full-suite repeats and independently marked allocation traces
-        run: python3 eng/perf/d03-unary-interceptor-deadline/qualification/run_snapshot_diagnostic.py --output "$RUNNER_TEMP/r7-snapshot"
+        run: python3 eng/perf/d03-unary-interceptor-deadline/qualification/run_snapshot_diagnostic.py --tier "${{ matrix.tier }}" --output "$RUNNER_TEMP/r7-snapshot"
       - name: Upload every diagnostic receipt including failures
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: r7-snapshot-diagnostic-${{ github.sha }}
+          name: r8-snapshot-diagnostic-tier${{ matrix.tier }}-${{ github.sha }}
           path: ${{ runner.temp }}/r7-snapshot/
           if-no-files-found: warn
           retention-days: 30
@@ -78,7 +84,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: r7-pool-census-${{ github.sha }}
+          name: r8-pool-census-${{ github.sha }}
           path: ${{ runner.temp }}/r7-pool/
           if-no-files-found: warn
           retention-days: 30
@@ -115,13 +121,39 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: r7-matrix-${{ matrix.framework }}-${{ matrix.runtime }}-${{ matrix.transport }}-c${{ matrix.concurrency }}-${{ github.sha }}
+          name: r8-matrix-${{ matrix.framework }}-${{ matrix.runtime }}-${{ matrix.transport }}-c${{ matrix.concurrency }}-${{ github.sha }}
           path: ${{ runner.temp }}/r7-matrix/
+          if-no-files-found: warn
+          retention-days: 30
+  donor-paired:
+    needs: correctness
+    runs-on: ${{ fromJSON(inputs.dedicated && '["self-hosted","linux","x64","sharplink-perf"]' || '["ubuntu-latest"]') }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        transport: [tcp, sharedmemory]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Exact R7 to R8 donor non-regression at c128
+        env:
+          HOST_CLASS: ${{ inputs.dedicated && 'dedicated' || 'hosted' }}
+        run: |
+          python3 eng/perf/d03-unary-interceptor-deadline/qualification/run_matrix.py --comparison r7 --framework net10.0 --runtime jit --transport "${{ matrix.transport }}" --concurrency 128 --host "$HOST_CLASS" --output "$RUNNER_TEMP/r8-donor"
+      - name: Upload complete donor comparison
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: r8-donor-${{ matrix.transport }}-${{ github.sha }}
+          path: ${{ runner.temp }}/r8-donor/
           if-no-files-found: warn
           retention-days: 30
   review:
     if: always()
-    needs: [correctness, snapshot-diagnostic, pool-census, cross-runtime-matrix]
+    needs: [correctness, snapshot-diagnostic, pool-census, cross-runtime-matrix, donor-paired]
     runs-on: ubuntu-latest
     steps:
       - name: Report independent lane results, never auto-approve adoption
@@ -132,7 +164,7 @@ jobs:
           import json,os
           results=json.loads(os.environ["RESULTS"])
           with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
-              f.write("## R7 independent qualification lanes\n\n")
+              f.write("## R8 independent qualification lanes\n\n")
               for name, data in results.items():
                   f.write(f"- {name}: {data['result']}\n")
               f.write("\nHistorical failures, snapshot root cause, retained heap review, and dedicated-host availability remain separate adoption decisions.\n")
