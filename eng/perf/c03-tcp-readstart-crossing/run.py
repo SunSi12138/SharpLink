@@ -69,6 +69,8 @@ def scope_overlay(root, status):
         Interlocked.Increment(ref Counters[offset]);"""),
         ("        var result = new long[Counters.Length];",
          "        var result = new long[Counters.Length + C03ReadCrossingCensus.Length];"),
+        ("        for (var i = 0; i < result.Length; i++)",
+         "        for (var i = 0; i < Counters.Length; i++)"),
         ("        return result;",
          "        C03ReadCrossingCensus.CopyTo(result, Counters.Length);\n        return result;"),
     ])

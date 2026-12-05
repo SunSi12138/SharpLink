@@ -33,7 +33,11 @@ class CrossingDriverTests(unittest.TestCase):
                     self.assertIn("C03ReadCrossingCensus.Stop(7, beforePrefix)", reader)
                     self.assertEqual("completedBeforeSubscribe = awaiter.IsCompleted" in reader,
                                      mode == "status")
-                    self.assertIn("C03ReadCrossingCensus.CopyTo", (root / subject.PROBE).read_text())
+                    probe = (root / subject.PROBE).read_text()
+                    self.assertIn("C03ReadCrossingCensus.CopyTo(result, Counters.Length);", probe)
+                    self.assertIn("new long[Counters.Length + C03ReadCrossingCensus.Length]", probe)
+                    self.assertIn("for (var i = 0; i < Counters.Length; i++)", probe)
+                    self.assertNotIn("i < result.Length", probe)
 
     def test_counter_shape_and_histograms(self):
         before = [0] * subject.COUNTER_COUNT

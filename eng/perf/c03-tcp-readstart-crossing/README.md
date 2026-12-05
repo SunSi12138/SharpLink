@@ -84,3 +84,16 @@ No shipping code, benchmark or frozen prototype changes, no modification
 of prior thresholds. A subsequent variant must pass the full previous
 correctness and independent raw performance and exact site-count gates
 against actual merged dev. Do not merge this evidence branch.
+
+## Repair after run 47465168669
+
+The controlled actual socket calibration passed all 128 early registrations
+with zero bytes and all 128 late registrations with exactly 32 bytes.
+All four RPC diagnostic arms aborted at their initial capture: extending
+the result array without limiting the original counter copy loop to the
+original counter array caused IndexOutOfRangeException. Copy only the
+original counters, then append the unchanged crossing counter layout.
+Add exact source-anchor assertions to both overlay tests. No benchmark,
+prototype, scope definitions, thresholds or workload change. Preserve the
+failed receipts. Re-run the fixed five-arm diagnostic workflow; the
+calibration alone does not establish the cause in live RPCs.
