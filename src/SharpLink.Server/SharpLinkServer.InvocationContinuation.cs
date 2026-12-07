@@ -180,15 +180,15 @@ internal sealed partial class SharpLinkServer
                         }
                         catch
                         {
-                            if (scope.Context is { } failedTrackingScope)
+                            if (scope.Context is not null)
                             {
-                                var tail = RestoreDeferredServiceScope(invokeTask, scope.Lease, failedTrackingScope);
+                                var tail = RestoreDeferredServiceScope(invokeTask, scope);
                                 _ = ObserveServerCallAsync(tail, default);
                             }
                             throw;
                         }
-                        if (scope.Context is { } scopeContext)
-                            callState.DeferServiceScope(scope.Lease, scopeContext);
+                        if (scope.Context is not null)
+                            callState.DeferServiceScope(scope);
                         // An inline Call handler may already have started asynchronous cleanup.
                         // Observe that same tail without creating a separate response waiter.
                         var hasPendingScopedTail = hasDeferredScope ||
@@ -332,11 +332,10 @@ internal sealed partial class SharpLinkServer
                     }
                     catch
                     {
-                        if (staticScope.Context is { } failedTrackingScope)
+                        if (staticScope.Context is not null)
                         {
-                            // The old independent tail still joined the handler and DI
-                            // disposal when response tracking could not be established.
-                            var tail = RestoreDeferredServiceScope(invokeTask, staticScope.Lease, failedTrackingScope);
+                            // The original context still owns cleanup if tracking setup fails.
+                            var tail = RestoreDeferredServiceScope(invokeTask, staticScope);
                             _ = ObserveServerCallAsync(tail, default);
                         }
                         // If response ownership cannot be established, retain the old independent
@@ -351,8 +350,8 @@ internal sealed partial class SharpLinkServer
                     // The pending response already owns callState. Retain the metric scope
                     // there, not in every pooled response state machine (including Meter Off).
                     callState.AttachDeferredMetrics(ref invocationHandoff.DeferredMetrics);
-                    if (staticScope.Context is { } scopeContext)
-                        callState.DeferServiceScope(staticScope.Lease, scopeContext);
+                    if (staticScope.Context is not null)
+                        callState.DeferServiceScope(staticScope);
                     // A completed handler is still pending work when its scope
                     // has been given to the owner but disposal has not started.
                     var runtimeReadyContext = invocationHandoff.HasRuntimeCallScope &&

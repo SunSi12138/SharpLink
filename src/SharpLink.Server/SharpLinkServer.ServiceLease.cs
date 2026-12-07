@@ -4,8 +4,12 @@ namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
 {
-    private readonly record struct PendingServiceScope(ServiceLease Lease, ExecutionContext? Context);
-    private readonly record struct StaticScopeLaunch(ValueTask Invocation, PendingServiceScope Scope = default);
+    internal enum ServiceScopePhase : byte { Handler, OwnedDisposal, ProviderDisposal }
+
+    internal readonly record struct PendingServiceScope(
+        ServiceLease Lease, ExecutionContext? Context, ServiceScopePhase Phase = ServiceScopePhase.Handler);
+
+    internal readonly record struct ServiceScopeStep(ValueTask Invocation, PendingServiceScope Scope = default);
 
     // Keep the existing async entry's ExecutionContext boundary, but do not
     // store the dispatch arguments, writer or context in the pending state.
@@ -37,7 +41,7 @@ internal sealed partial class SharpLinkServer
             }
             else if (ExecutionContext.Capture() is { } scopeContext)
             {
-                callState.DeferServiceScope(lease, scopeContext);
+                callState.DeferServiceScope(new PendingServiceScope(lease, scopeContext));
                 return invocation;
             }
         }
@@ -47,12 +51,18 @@ internal sealed partial class SharpLinkServer
             failure = exception;
         }
 
-        return invocationCompleted ? lease.DisposeAsync() : FinishCallWithLeaseAsync(invocation, lease, failure);
+        if (!invocationCompleted)
+            return FinishCallWithLeaseAsync(invocation, lease, failure);
+
+        var cleanup = StartReadyServiceDisposal(lease);
+        if (cleanup.Scope.Context is not null)
+            callState.DeferServiceScope(cleanup.Scope);
+        return cleanup.Invocation;
     }
 
     // Static calls have no execution lease and may not yet have a physical call
     // state. Leave tracker creation to the response owner after a real suspension.
-    private async ValueTask<StaticScopeLaunch> StartStaticCallWithLeaseAsync(
+    private async ValueTask<ServiceScopeStep> StartStaticCallWithLeaseAsync(
         RpcGeneratedMethodExecutor execute,
         ServiceLease lease,
         RpcSession session,
@@ -77,7 +87,7 @@ internal sealed partial class SharpLinkServer
                 invocationCompleted = true;
             }
             else if (ExecutionContext.Capture() is { } scopeContext)
-                return new StaticScopeLaunch(invocation, new PendingServiceScope(lease, scopeContext));
+                return new(invocation, new(lease, scopeContext));
         }
         catch (Exception exception)
         {
@@ -85,28 +95,96 @@ internal sealed partial class SharpLinkServer
             failure = exception;
         }
 
-        return new StaticScopeLaunch(invocationCompleted ? lease.DisposeAsync() : FinishCallWithLeaseAsync(invocation, lease, failure));
+        return invocationCompleted
+            ? StartReadyServiceDisposal(lease)
+            : new(FinishCallWithLeaseAsync(invocation, lease, failure));
     }
 #pragma warning restore CS1998
 
-    internal static ValueTask ConsumeDeferredServiceScope(ValueTask invocation, ServiceLease lease)
+    private static ServiceScopeStep StartReadyServiceDisposal(ServiceLease lease)
     {
-        try { invocation.GetAwaiter().GetResult(); }
-        catch (Exception exception) { return FinishCallWithLeaseAsync(default, lease, exception); }
-        return lease.DisposeAsync();
+        if (lease.ReadyProviderScope is not { } provider)
+            return new(lease.DisposeAsync());
+
+        try
+        {
+            var disposal = lease.BeginOwnedDisposal();
+            if (!disposal.IsCompleted)
+                return ExecutionContext.Capture() is { } context
+                    ? new(disposal, new(lease, context, ServiceScopePhase.OwnedDisposal))
+                    : new(FinishCallWithLeaseAsync(disposal, lease.AfterOwnedDisposal(), null));
+            disposal.GetAwaiter().GetResult();
+        }
+        catch (Exception exception)
+        {
+            // The provider still has to be disposed, including after owned disposal fails.
+            return new(FinishCallWithLeaseAsync(default, lease.AfterOwnedDisposal(), exception));
+        }
+
+        return StartReadyProviderDisposal(lease, provider);
     }
 
-    internal static ValueTask RestoreDeferredServiceScope(ValueTask invocation, ServiceLease lease, ExecutionContext context)
+    private static ServiceScopeStep StartReadyProviderDisposal(ServiceLease lease, IServiceScope provider)
     {
-        var startup = new ServiceScopeTailStartup(invocation, lease);
-        ExecutionContext.Run(context, static state => ((ServiceScopeTailStartup)state!).Start(), startup);
+        try
+        {
+            var disposal = ServiceLease.DisposeScopeAsync(provider);
+            if (disposal == ValueTask.CompletedTask)
+                return default;
+            return !disposal.IsCompleted && ExecutionContext.Capture() is { } context
+                ? new(disposal, new(lease, context, ServiceScopePhase.ProviderDisposal))
+                : new(ObserveProviderDisposalAsync(disposal, provider));
+        }
+        catch (Exception exception)
+        {
+            return new(ValueTask.FromException(exception));
+        }
+    }
+
+    internal static ServiceScopeStep ConsumeDeferredServiceScope(ValueTask invocation, PendingServiceScope scope)
+    {
+        if (scope.Phase == ServiceScopePhase.ProviderDisposal)
+            return new(ObserveProviderDisposalAsync(invocation, scope.Lease.ReadyProviderScope!));
+
+        try { invocation.GetAwaiter().GetResult(); }
+        catch (Exception exception)
+        {
+            var lease = scope.Phase == ServiceScopePhase.OwnedDisposal ? scope.Lease.AfterOwnedDisposal() : scope.Lease;
+            return new(FinishCallWithLeaseAsync(default, lease, exception));
+        }
+
+        return scope.Phase == ServiceScopePhase.OwnedDisposal
+            ? StartReadyProviderDisposal(scope.Lease, scope.Lease.ReadyProviderScope!)
+            : StartReadyServiceDisposal(scope.Lease);
+    }
+
+    // Take the same already-started awaitable if the ready owner is unavailable.
+    internal static ValueTask RestoreDeferredServiceScope(ValueTask invocation, PendingServiceScope scope)
+    {
+        var startup = new ServiceScopeTailStartup(invocation, scope);
+        ExecutionContext.Run(scope.Context!, static state => ((ServiceScopeTailStartup)state!).Start(), startup);
         return startup.Tail;
     }
 
-    private sealed class ServiceScopeTailStartup(ValueTask invocation, ServiceLease lease)
+    private sealed class ServiceScopeTailStartup(ValueTask invocation, PendingServiceScope scope)
     {
         internal ValueTask Tail = invocation;
-        internal void Start() => Tail = FinishCallWithLeaseAsync(Tail, lease, null);
+        internal void Start()
+        {
+            Tail = scope.Phase switch
+            {
+                ServiceScopePhase.OwnedDisposal => FinishCallWithLeaseAsync(Tail, scope.Lease.AfterOwnedDisposal(), null),
+                ServiceScopePhase.ProviderDisposal => ObserveProviderDisposalAsync(Tail, scope.Lease.ReadyProviderScope!),
+                _ => FinishCallWithLeaseAsync(Tail, scope.Lease, null),
+            };
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private static async ValueTask ObserveProviderDisposalAsync(ValueTask disposal, IServiceScope provider)
+    {
+        try { await disposal.ConfigureAwait(false); }
+        finally { GC.KeepAlive(provider); }
     }
 
     // This lane already has a physical owner. Either it observes the result

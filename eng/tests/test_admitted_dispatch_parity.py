@@ -163,7 +163,7 @@ class AdmittedDispatchParityTests(unittest.TestCase):
         self.assertIn('runtimeReadyContext ?? ExecutionContext.Capture()', payload)
         arm = payload.index('callState.ArmDetachedResponse();')
         prepare = payload.index('callState.PrepareReadyInvocation(')
-        self.assertLess(payload.index('callState.DeferServiceScope(staticScope.Lease, scopeContext);'), arm)
+        self.assertLess(payload.index('callState.DeferServiceScope(staticScope);'), arm)
         self.assertLess(payload.index(armed_when), arm)
         self.assertLess(arm, payload.index('handoff.State = callState;'))
         self.assertLess(payload.index('handoff.State = callState;'), prepare)

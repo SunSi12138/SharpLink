@@ -10,6 +10,8 @@ internal sealed partial class ServerCallCancellationState
         ((ServerCallCancellationState)state!).ObserveServiceScope();
     private static readonly ContextCallback ConsumeServiceScopeContext = static state =>
         ((ServerCallCancellationState)state!).ConsumeServiceScope();
+    private static readonly ContextCallback RegisterServiceScopeContext = static state =>
+        ((ServerCallCancellationState)state!).RegisterServiceScope();
     private Action? _readyInvocationContinuation;
     private ExecutionContext? _readyExecutionContext;
     private ExecutionContext? _readyDetachedExecutionContext;
@@ -22,30 +24,23 @@ internal sealed partial class ServerCallCancellationState
     private SharpLinkMetadata? _readyMetadata;
     private RpcMethodDescriptor _readyMethod;
     private CancellationToken _readyInvokeToken;
-    private ServiceLease _readyServiceScope;
-    private ExecutionContext? _readyServiceScopeContext;
+    private SharpLinkServer.PendingServiceScope _readyServiceScope;
 
-    internal bool HasDeferredServiceScope => _readyServiceScopeContext is not null;
+    internal bool HasDeferredServiceScope => _readyServiceScope.Context is not null;
 
-    internal void DeferServiceScope(ServiceLease scope, ExecutionContext context)
+    internal void DeferServiceScope(SharpLinkServer.PendingServiceScope scope)
     {
-        System.Diagnostics.Debug.Assert(!HasDeferredServiceScope);
+        System.Diagnostics.Debug.Assert(!HasDeferredServiceScope && scope.Context is not null);
         _readyServiceScope = scope;
-        _readyServiceScopeContext = context;
     }
 
     internal ValueTask RestoreDeferredServiceScope(ValueTask invocation)
-    {
-        var context = _readyServiceScopeContext!;
-        var scope = TakeServiceScope();
-        return SharpLinkServer.RestoreDeferredServiceScope(invocation, scope, context);
-    }
+        => SharpLinkServer.RestoreDeferredServiceScope(invocation, TakeServiceScope());
 
-    private ServiceLease TakeServiceScope()
+    private SharpLinkServer.PendingServiceScope TakeServiceScope()
     {
         var scope = _readyServiceScope;
         _readyServiceScope = default;
-        _readyServiceScopeContext = null;
         return scope;
     }
 
@@ -81,7 +76,7 @@ internal sealed partial class ServerCallCancellationState
         var scoped = _readyCallContext is not null;
         if (scoped)
             _readyDetachedExecutionContext = ExecutionContext.Capture();
-        if (_readyServiceScopeContext is { } scopeContext)
+        if (_readyServiceScope.Context is { } scopeContext)
         {
             if (_readyDetachedExecutionContext is not null)
             {
@@ -122,14 +117,26 @@ internal sealed partial class ServerCallCancellationState
         => invocation.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(
             _readyInvocationContinuation ??= ResumeReadyUnderContext);
 
+    private void RegisterServiceScope() => WaitForReadyInvocation(_detachedResponse);
+
     private void ConsumeServiceScope()
-        => _detachedResponse = SharpLinkServer.ConsumeDeferredServiceScope(_detachedResponse, TakeServiceScope());
+    {
+        var next = SharpLinkServer.ConsumeDeferredServiceScope(_detachedResponse, TakeServiceScope());
+        _detachedResponse = next.Invocation;
+        _readyServiceScope = next.Scope;
+    }
 
     private void ResumeReadyUnderContext()
     {
-        if (_readyServiceScopeContext is { } scopeContext)
+        if (_readyServiceScope.Context is { } scopeContext)
         {
             ExecutionContext.Run(scopeContext, ConsumeServiceScopeContext, this);
+            if (_readyServiceScope.Context is { } disposalContext)
+            {
+                // OnCompleted can reenter and release this owner. Access no fields after registration.
+                ExecutionContext.Run(disposalContext, RegisterServiceScopeContext, this);
+                return;
+            }
             var disposal = _detachedResponse;
             if (!disposal.IsCompleted)
             {
