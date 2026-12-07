@@ -342,9 +342,7 @@ internal sealed partial class SharpLinkServer
                                 case ProtocolV2FrameType.Cancel:
                                     var cancelRequestId = unchecked((long)header.RequestId);
                                     var cancelReason = session.ReadNegotiatedCancelReason(payload);
-                                    session.AbortSendStreams(
-                                        cancelRequestId,
-                                        ServerCallTerminationMapper.CreateRemoteCancellationException(cancelReason));
+                                    session.AbortSendStreams(cancelRequestId, cancelReason);
                                     if (requestCancellationMap.TryCapture(
                                             cancelRequestId,
                                             static (requestId, state) => state.CaptureLease(requestId),
