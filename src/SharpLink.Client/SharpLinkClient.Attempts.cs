@@ -151,8 +151,13 @@ internal sealed partial class SharpLinkClient
 
         private void Report(PendingCallCompletionReason reason, Exception? exception)
         {
-            if (Interlocked.Exchange(ref _hasAdmissionLease, 0) == 0)
+            // Admission publishes the lease before pending registration (or local completion).
+            // Only a granted lease needs the atomic claim; competing terminal paths still use Exchange.
+            if (Volatile.Read(ref _hasAdmissionLease) == 0 ||
+                Interlocked.Exchange(ref _hasAdmissionLease, 0) == 0)
+            {
                 return;
+            }
 
             var policy = _admissionPolicy;
             _admissionPolicy = null;

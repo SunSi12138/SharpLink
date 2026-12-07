@@ -89,11 +89,16 @@ public sealed class SharpLinkClientRetryOutcomeReuseTests
             .WaitAsync(TimeSpan.FromSeconds(5));
         Ensure(ReferenceEquals(observer, CaptureObserver(connection.PendingCalls)),
             "the retry must keep the same logical outcome when admission is installed");
-        client.DisableEndpointAdmissionPolicy();
+        var replacement = new PermitRejectPermitAdmissionPolicy(throwOnReport: true);
+        client.UpdateEndpointAdmissionPolicy(replacement);
         await transport.Connection.InjectInt32ResponseAsync(unchecked((long)retried.RequestId));
         Ensure(await invocation.WaitAsync(TimeSpan.FromSeconds(5)) == 0, "retry result");
-        Ensure(admission.AcquireCount == 1 && admission.ReportCount == 1,
-            "the in-flight admission grant must report to the policy that issued it");
+        Ensure(admission.AcquireCount == 1 && admission.ReportCount == 1 &&
+               admission.LastToken == 1 && admission.LastKind == SharpLinkEndpointOutcomeKind.Success,
+            "the in-flight grant must report its original token and outcome exactly once to the issuing policy");
+        Ensure(replacement.AcquireCount == 0 && replacement.ReportCount == 0,
+            "replacing the policy must not redirect an in-flight report");
+        client.DisableEndpointAdmissionPolicy();
         Ensure(retry.Contexts.Count == 1 && retry.Contexts[0].ResponseObserved,
             "the remote error must still publish the retry context");
 
@@ -108,8 +113,21 @@ public sealed class SharpLinkClientRetryOutcomeReuseTests
             "the next logical call must reuse the drained observer");
         await transport.Connection.InjectInt32ResponseAsync(unchecked((long)nextRequest.RequestId));
         Ensure(await next.WaitAsync(TimeSpan.FromSeconds(5)) == 0, "next call result");
-        Ensure(admission.AcquireCount == 1 && admission.ReportCount == 1,
-            "observer reuse must not carry a previous admission lease");
+        Ensure(admission.AcquireCount == 1 && admission.ReportCount == 1 &&
+               replacement.AcquireCount == 0 && replacement.ReportCount == 0,
+            "observer reuse without a lease must not report to either policy");
+
+        client.UpdateEndpointAdmissionPolicy(replacement);
+        using var cancellation = new CancellationTokenSource();
+        var canceled = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(
+            client, prepared, cancellationToken: cancellation.Token).AsTask();
+        _ = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+        _ = await EnsureThrows<OperationCanceledException>(canceled.WaitAsync(TimeSpan.FromSeconds(5)));
+        Ensure(replacement.AcquireCount == 1 && replacement.ReportCount == 1 &&
+               replacement.LastToken == 1 && replacement.LastKind == SharpLinkEndpointOutcomeKind.Cancelled,
+            "cancellation must consume a granted lease once without surfacing a throwing reporter");
     }
 
     private static object CaptureObserver(PendingRequestTable table)
@@ -130,10 +148,12 @@ public sealed class SharpLinkClientRetryOutcomeReuseTests
         }
     }
 
-    private sealed class PermitRejectPermitAdmissionPolicy : ISharpLinkEndpointAdmissionPolicy
+    private sealed class PermitRejectPermitAdmissionPolicy(bool throwOnReport = false) : ISharpLinkEndpointAdmissionPolicy
     {
         public int AcquireCount { get; private set; }
         public int ReportCount { get; private set; }
+        public long LastToken { get; private set; }
+        public SharpLinkEndpointOutcomeKind? LastKind { get; private set; }
 
         public SharpLinkEndpointAdmissionDecision TryAcquire(
             in SharpLinkEndpointCandidate endpoint,
@@ -148,7 +168,10 @@ public sealed class SharpLinkClientRetryOutcomeReuseTests
         public void Report(in SharpLinkEndpointOutcome outcome, long token)
         {
             ReportCount++;
-            Ensure(token is 1 or 3, "admission report token must belong to an admitted attempt");
+            LastToken = token;
+            LastKind = outcome.Kind;
+            if (throwOnReport)
+                throw new InvalidOperationException("Injected admission report failure.");
         }
     }
 }
