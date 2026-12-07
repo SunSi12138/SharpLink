@@ -175,6 +175,8 @@ public sealed class SharpLinkClientRetryBehaviorTests
         await EnsureThrows<OperationCanceledException>(cancellationInvocation);
         Ensure(!await cancellationTransport.Connection.TryWaitForSentPacket(
             ProtocolV2FrameType.Request, TimeSpan.FromMilliseconds(100)), "cancel no second request");
+
+        await VerifyTimedSystemRetryWaitObservesIndependentCallerCancellationAsync();
     }
 
     [Test]
@@ -200,10 +202,11 @@ public sealed class SharpLinkClientRetryBehaviorTests
         Ensure(exception.Code == SharpLinkErrorCode.ConnectionClosed, "stopped retry backoff error code");
         Ensure(Stopwatch.GetElapsedTime(stoppedAt) < TimeSpan.FromSeconds(1),
             "client stop must cancel the custom retry backoff promptly");
+
+        await VerifyTimedSystemRetryWaitHonorsDeadlineAndClientShutdownAsync();
     }
 
-    [Test]
-    public async Task TimedSystemRetryWaitShouldHonorDeadlineAndClientShutdown()
+    private static async Task VerifyTimedSystemRetryWaitHonorsDeadlineAndClientShutdownAsync()
     {
         var clock = TimeProvider.System;
         await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory(),
@@ -233,8 +236,7 @@ public sealed class SharpLinkClientRetryBehaviorTests
             "a client already stopped at entry must retain priority over an expired deadline");
     }
 
-    [Test]
-    public async Task TimedSystemRetryWaitShouldStillObserveIndependentCallerCancellation()
+    private static async Task VerifyTimedSystemRetryWaitObservesIndependentCallerCancellationAsync()
     {
         var clock = TimeProvider.System;
         await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory(),
