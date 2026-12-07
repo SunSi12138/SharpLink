@@ -31,7 +31,12 @@ internal static partial class SharpLinkTimer
         ArgumentOutOfRangeException.ThrowIfLessThan(delay, TimeSpan.Zero);
         if (!deadline.HasValue)
         {
-            await DelayAsync(delay, timeProvider, cancellationToken).ConfigureAwait(false);
+            // One untimed slice already has a physical Task owner. Only a longer
+            // delay needs the continuation that advances to the next slice.
+            var wait = delay <= MaximumDelay
+                ? new ValueTask(Task.Delay(delay, timeProvider, cancellationToken))
+                : DelayAsync(delay, timeProvider, cancellationToken);
+            await wait.ConfigureAwait(false);
             return true;
         }
         if (deadline.IsExpired(timeProvider))
