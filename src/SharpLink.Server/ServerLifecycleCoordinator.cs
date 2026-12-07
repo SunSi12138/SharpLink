@@ -391,12 +391,16 @@ internal sealed partial class SharpLinkServer
                     {
                         try
                         {
-                            await WaitUntilWithRuntimeTimeAsync(flushTask, gracefulDeadline).ConfigureAwait(false);
+                            // Only wait for readiness here. The original flush task is
+                            // joined below, so a simultaneous flush failure cannot hide
+                            // a failure in the independent clock/timer used by this wait.
+                            await WaitUntilWithRuntimeTimeAsync(Task.WhenAny(flushTask), gracefulDeadline)
+                                .ConfigureAwait(false);
                         }
-                        catch (Exception) when (flushTask.IsFaulted || flushTask.IsCanceled)
+                        catch (Exception waitFailure)
                         {
-                            // Close the sessions first; frameworkCleanupTask joins this
-                            // same receipt and reports the failure through normal teardown.
+                            faulted = true;
+                            (stopFailures ??= []).Add(waitFailure);
                         }
                     }
                 }
