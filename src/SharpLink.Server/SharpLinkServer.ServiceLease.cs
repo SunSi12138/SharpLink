@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
@@ -40,6 +42,9 @@ internal sealed partial class SharpLinkServer
     }
 #pragma warning restore CS1998
 
+    // This lane already has a physical owner. Either it observes the result
+    // inline or the response helper consumes the tail once, including on drain.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private static async ValueTask FinishRuntimeCallWithLeaseAsync(
         ValueTask invocation, ServiceLease lease, Exception? failure)
     {
