@@ -62,7 +62,7 @@ try {
         dotnet $bin "$mode" "$credit" "$items" $receipt 2>&1 | Tee-Object -FilePath (Join-Path $root "$label.log") | Out-Host
         Require-Exit $label
         $j=Get-Content -LiteralPath $receipt -Raw|ConvertFrom-Json
-        if ($j.Mode -ne $mode -or $j.Runtime -ne '10.0.15' -or $j.Count -ne $items -or $j.StreamCredit -ne $credit -or $j.N -ne 1572864 -or
+        if ($j.Mode -ne $mode -or $j.Runtime -ne '10.0.15' -or $j.Count -ne $items -or $j.StreamCredit -ne $credit -or $j.N -ne 2359296 -or
             $j.CreditAfterEveryDrain -ne 16777216 -or $j.ClientCreditAfterEveryDrain -ne 16777216 -or
             ($j.Qualification.NaturalPeakSendWaiters -gt 0) -ne ($credit -eq 4) -or
             $j.Qualification.StagedWireWaiters -ne [int]($credit -eq 4) -or
@@ -75,8 +75,8 @@ try {
             $j.Qualification.SourceExits -ne 4096 -or
             $j.MeasuredSourceEnumerations -ne ($j.N+$j.LatencyN) -or
             $j.MeasuredSourceExits -ne $j.MeasuredSourceEnumerations -or
-            $j.LatencyN -ne 1572864 -or $j.Warm -ne 131072 -or $j.Concurrency -ne 4 -or $j.Blocks.Count -ne 24 -or
-            $j.LatencyBlocks.Count -ne 24 -or $j.ProcessorCount -ne 4) {
+            $j.LatencyN -ne 2359296 -or $j.Warm -ne 524288 -or $j.WarmBatchN -ne 131072 -or $j.WarmBatches -ne 4 -or $j.Concurrency -ne 4 -or $j.Blocks.Count -ne 36 -or
+            $j.LatencyBlocks.Count -ne 36 -or $j.ProcessorCount -ne 4) {
             throw "Wrong actual hosted mode, producer receipts or credit counters: $label"
         }
         if (($j.Blocks|Measure-Object Calls -Sum).Sum -ne $j.N -or

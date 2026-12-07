@@ -15,10 +15,12 @@ namespace SharpLink.Benchmarks;
 internal static class Program
 {
     private const int Concurrency = 4;
-    private const int Warm = 131072;
+    private const int WarmBatchN = 131072;
+    private const int WarmBatches = 4;
+    private const int Warm = WarmBatchN * WarmBatches;
     private const int ProbeN = 4096;
     private const int BlockN = 65536;
-    private const int BlockCount = 24;
+    private const int BlockCount = 36;
     private const int N = BlockN * BlockCount;
     private const int LatencyBlockN = 65536;
     private const int LatencyN = LatencyBlockN * BlockCount;
@@ -42,7 +44,7 @@ internal static class Program
         const int connectionWindow = 16 * 1024 * 1024;
         var tight = credit == 4;
         var bytesPerFlow = checked(count * sizeof(int));
-        var bytesPerBlock = checked(Math.Max(Math.Max(BlockN, LatencyBlockN), Warm) * bytesPerFlow);
+        var bytesPerBlock = checked(Math.Max(Math.Max(BlockN, LatencyBlockN), WarmBatchN) * bytesPerFlow);
         if ((!tight && bytesPerFlow > credit) || bytesPerBlock > connectionWindow)
             throw new InvalidOperationException("Probe could exhaust credit even before its physical drain.");
         var service = new UploadService();
@@ -202,8 +204,11 @@ internal static class Program
             return;
         }
 
-        await Batch(rpc, counts, duplex, Warm, count);
-        await Drain();
+        for (var i = 0; i < WarmBatches; i++)
+        {
+            await Batch(rpc, counts, duplex, WarmBatchN, count);
+            await Drain();
+        }
 
         using var process = Process.GetCurrentProcess();
         var affinity = OperatingSystem.IsLinux()
@@ -286,7 +291,7 @@ internal static class Program
             ClientCreditAfterEveryDrain = clientFlow.SendConnectionCredit,
             Count = count, StreamCredit = credit, ConnectionCredit = connectionWindow,
             Qualification = qualification, CreditAfterEveryDrain = flow.SendConnectionCredit,
-            Runtime = Environment.Version.ToString(), Concurrency, Warm, N, LatencyN, Blocks = blocks,
+            Runtime = Environment.Version.ToString(), Concurrency, Warm, WarmBatchN, WarmBatches, N, LatencyN, Blocks = blocks,
             LatencyBlocks = latencyBlocks,
             ProcessorCount = Environment.ProcessorCount, Affinity = affinity,
             ServerGC = GCSettings.IsServerGC, GCLatencyMode = GCSettings.LatencyMode.ToString(),
