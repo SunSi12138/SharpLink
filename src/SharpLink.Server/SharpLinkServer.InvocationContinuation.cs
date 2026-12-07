@@ -270,7 +270,8 @@ internal sealed partial class SharpLinkServer
         var invocationHandoff = default(ServiceInvocationHandoff);
         try
         {
-            using var callContextScope = responseCallContext is null ? default : connection.PushCallScope(responseCallContext);
+            using var callContextScope = responseCallContext is null ? default :
+                connection.PushPayloadCallScope(responseCallContext, canUseSessionDefault: handoff.Enabled);
             var responseMode = handoff.Enabled && !supportsCooperativeCancellation &&
                 responseCallContext is not (null or SharpLinkServerInvocationContext)
                 ? ResponseHandoffMode.ScopedReady : ResponseHandoffMode.Payload;

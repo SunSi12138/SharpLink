@@ -17,19 +17,19 @@ public static class SharpLinkCallContext
 
     // Only the connection's already-live parent context may seed this cache.
     // A request with an additional ambient scope takes the ordinary Push.
-    internal static Scope PushSessionDefault(
+    internal static PayloadScope PushSessionDefault(
         SharpLinkCallContextSnapshot snapshot,
         ExecutionContext parent,
         ref SessionDefaultScope? cache)
     {
         if (!ReferenceEquals(ExecutionContext.Capture(), parent))
-            return Push(snapshot);
+            return new PayloadScope(Push(snapshot));
 
         var cached = Volatile.Read(ref cache);
         if (cached is not null)
         {
             ExecutionContext.Restore(cached.Installed);
-            return new Scope(cached.Previous, cached);
+            return new PayloadScope(cached);
         }
 
         var previous = SCurrent.Value;
@@ -37,13 +37,49 @@ public static class SharpLinkCallContext
         // Exact parent match above excludes suppressed flow. SCurrent has no change callback.
         cached = new SessionDefaultScope(parent, ExecutionContext.Capture()!, previous);
         Interlocked.CompareExchange(ref cache, cached, null);
-        return new Scope(previous, cached);
+        return new PayloadScope(cached);
     }
 
-    internal sealed record SessionDefaultScope(
-        ExecutionContext Parent, ExecutionContext Installed, SharpLinkCallContextSnapshot? Previous);
+    internal sealed class SessionDefaultScope(
+        ExecutionContext parent, ExecutionContext installed, SharpLinkCallContextSnapshot? previous)
+    {
+        internal ExecutionContext Installed { get; } = installed;
 
-    internal struct Scope(SharpLinkCallContextSnapshot? previous, SessionDefaultScope? cached = null) : IDisposable
+        internal void Restore()
+        {
+            // Only restore the entire context when no user code changed it.
+            // Otherwise pop our AsyncLocal alone, as an ordinary request does.
+            if (ReferenceEquals(ExecutionContext.Capture(), Installed))
+                ExecutionContext.Restore(parent);
+            else
+                SCurrent.Value = previous;
+        }
+    }
+
+    // Only direct payload dispatch uses this token. Existing generated and
+    // streaming call scopes keep their original type and restoration path.
+    internal ref struct PayloadScope
+    {
+        private Scope _ordinary;
+        private SessionDefaultScope? _cached;
+
+        internal PayloadScope(Scope ordinary) => _ordinary = ordinary;
+        internal PayloadScope(SessionDefaultScope cached) => _cached = cached;
+
+        public void Dispose()
+        {
+            if (_cached is not { } cached)
+            {
+                _ordinary.Dispose();
+                return;
+            }
+
+            _cached = null;
+            cached.Restore();
+        }
+    }
+
+    internal struct Scope(SharpLinkCallContextSnapshot? previous) : IDisposable
     {
         private int _active = 1;
 
@@ -52,12 +88,7 @@ public static class SharpLinkCallContext
             if (Interlocked.Exchange(ref _active, 0) == 0)
                 return;
 
-            // Only restore the entire context when no user code changed it.
-            // Otherwise pop our AsyncLocal alone, as an ordinary request does.
-            if (cached is not null && ReferenceEquals(ExecutionContext.Capture(), cached.Installed))
-                ExecutionContext.Restore(cached.Parent);
-            else
-                SCurrent.Value = previous;
+            SCurrent.Value = previous;
         }
     }
 }

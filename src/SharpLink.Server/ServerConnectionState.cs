@@ -97,10 +97,12 @@ internal sealed partial class ServerConnectionState
     internal void CaptureDefaultCallScopeParent()
         => Volatile.Write(ref _defaultCallScopeParent, ExecutionContext.Capture());
 
-    internal SharpLinkCallContext.Scope PushCallScope(SharpLinkCallContextSnapshot snapshot)
-        => ReferenceEquals(snapshot, DefaultCallContext) && Volatile.Read(ref _defaultCallScopeParent) is { } parent
+    internal SharpLinkCallContext.PayloadScope PushPayloadCallScope(SharpLinkCallContextSnapshot snapshot,
+        bool canUseSessionDefault)
+        => canUseSessionDefault && ReferenceEquals(snapshot, DefaultCallContext) &&
+           Volatile.Read(ref _defaultCallScopeParent) is { } parent
             ? SharpLinkCallContext.PushSessionDefault(snapshot, parent, ref _defaultCallScope)
-            : SharpLinkCallContext.Push(snapshot);
+            : new(SharpLinkCallContext.Push(snapshot));
 
     internal StripedLongMap<ServerCallCancellationState> CallCancellations { get; }
 
@@ -155,8 +157,8 @@ internal sealed partial class ServerConnectionState
     {
         if (Interlocked.Exchange(ref _sessionLoopState, 2) == 1)
         {
-            Volatile.Write(ref _defaultCallScope, null);
             Volatile.Write(ref _defaultCallScopeParent, null);
+            Volatile.Write(ref _defaultCallScope, null);
             _sessionLoopCompleted.TrySetResult();
         }
     }
