@@ -710,6 +710,9 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
         _control.PulseSpaceWaiter();
     }
 
+    // The shared-memory writer's ValueTask is consumed once. A real spill can
+    // suspend this outer frame even though the inner drain is already pooled.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public override async ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _completed) != 0, this);
