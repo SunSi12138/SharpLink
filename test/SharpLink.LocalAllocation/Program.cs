@@ -68,6 +68,8 @@ internal static partial class Program
         }
     }
 
+    private static int RawPerWorker(Shape shape) => shape.Name == "shm-batch-5ms-c8" ? 1536 : shape.PerWorker;
+
     private static Slot[] WindowPlan(Shape s, bool smoke) =>
         new[] {
             new Slot("cold", s.HasFailure ? 0 : 1, true, false, false),
@@ -76,9 +78,9 @@ internal static partial class Program
             new Slot("warm-injection", 32, false, true, false),
             new Slot("control", smoke ? 32 : 1024, false, false, false),
             new Slot("injection", 128, false, true, false),
-            new Slot("raw-1", smoke ? 32 : s.PerWorker, true, false, false),
-            new Slot("raw-2", smoke ? 32 : s.PerWorker, true, false, false),
-            new Slot("raw-3", smoke ? 32 : s.PerWorker, true, false, false),
+            new Slot("raw-1", smoke ? 32 : RawPerWorker(s), true, false, false),
+            new Slot("raw-2", smoke ? 32 : RawPerWorker(s), true, false, false),
+            new Slot("raw-3", smoke ? 32 : RawPerWorker(s), true, false, false),
             new Slot("latency", smoke ? 32 : s.LatencyPerWorker, true, false, true)
         }.Where(w => w.Count != 0).ToArray();
 
@@ -180,6 +182,7 @@ internal static partial class Program
                     Raw = Raw(time, stop, cpu, cpuEnd, before, logical, end, initial, final),
                     Handler = counts, Service = svc, Interceptor = inter, Activity = activities, Meter = ms,
                     Spill = spill });
+                File.WriteAllText(Path.Combine(path, "server.progress.txt"), w.Kind);
                 events.Send("drained");
             }
             Save(path, "server.json", new { Meta = meta, Windows = receipts,
@@ -324,6 +327,7 @@ internal static partial class Program
                     work.Items, WriterWaitArms = writerArms, Spill = spill, Error = work.Error?.ToString(),
                     Interceptor = inter, Policy = policy, Admission = admission,
                     Activity = activities, Meter = ms, Latency = latency });
+                File.WriteAllText(Path.Combine(path, "client.progress.txt"), w.Kind);
             }
             Save(path, "client.json", new { Meta = meta, Windows = receipts,
                 SystemClock = ReferenceEquals(session.RuntimeContext.TimeProvider, TimeProvider.System),

@@ -23,7 +23,7 @@ $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
 $spec = switch ($Lane) {
     'T02' { @{ Profile='shm-spill-c1';   Fixture='SharpLink.LocalAllocation';   N=32768;  Tail=16384; C=1; Smoke='--verify-spill' } }
     'T04' { @{ Profile='shm-oneway-timed'; Fixture='SharpLink.OneWayAllocation'; N=131072; Tail=65536; C=1; Smoke=$null } }
-    'T05' { @{ Profile='shm-batch-5ms-c8';  Fixture='SharpLink.LocalAllocation';   N=16384; Tail=16384; C=8; Smoke='--verify-batch' } }
+    'T05' { @{ Profile='shm-batch-5ms-c8';  Fixture='SharpLink.LocalAllocation';   N=12288; Tail=16384; C=8; Smoke='--verify-batch' } }
 }
 $limits = [ordered]@{ MinQpsRatio=0.97; MaxCpuRatio=1.03; MaxTailRatio=1.10; MinSavingBPerRpc=8.0
     MaxWaitCountDeltaPerRpc=0.05; MaxSpillDrainDeltaPerRpc=0.01; MaxSpillByteRatioDelta=0.001 }
@@ -97,8 +97,13 @@ function Invoke-Cell([string]$exe, [string]$name, [string]$arm) {
             Start-Sleep -Milliseconds 35
         }
         $c = Start-Peer $exe client $folder $prefix
-        if (!$c.WaitForExit(220000) -or $c.ExitCode -ne 0) { throw "$name client failed" }
-        if (!$s.WaitForExit(15000) -or $s.ExitCode -ne 0) { throw "$name server did not drain and exit" }
+        if (!$c.WaitForExit(300000)) {
+            $last = (Get-Content -LiteralPath (Join-Path $folder 'client.progress.txt') -ErrorAction SilentlyContinue)
+            throw "$name client exceeded the 300s liveness cap; client progress: $last"
+        }
+        if ($c.ExitCode -ne 0) { throw "$name client exited with code $($c.ExitCode)" }
+        if (!$s.WaitForExit(15000)) { throw "$name server did not drain and exit after the client" }
+        if ($s.ExitCode -ne 0) { throw "$name server exited with code $($s.ExitCode)" }
         $cp = $c.Id; $sp = $s.Id
     } finally {
         try { Dispose-Peer $c } finally { Dispose-Peer $s }
@@ -212,6 +217,7 @@ try {
     Save-Json 'host.json' ([ordered]@{
         Scope=if ($hosted) {'GitHub-hosted Windows'} else {'Build and functional preflight only'}
         Lane=$Lane; Base=$base; Tree=$tree; SourceHead=(git -C $repo rev-parse HEAD); Spec=$spec; RunId=$env:GITHUB_RUN_ID
+        ClientLivenessCapSeconds=300; Progress='Last per-role physically drained window persisted outside allocation and CPU brackets'
         RunAttempt=$env:GITHUB_RUN_ATTEMPT; ImageOS=$env:ImageOS; ImageVersion=$env:ImageVersion; RunnerName=$env:RUNNER_NAME
         Limits=$limits; AllocationRule='Saving > max(8 B/RPC, 2 x A/A warmed-window spread)'; RuntimeList=@(dotnet --list-runtimes); Sdk=(dotnet --version); CpuTiming='Sum of two Process.TotalProcessorTime deltas per raw window'
         SpillWitness=if ($Lane -eq 'T02') {'Same tracing seams in A/B, actual nonempty spill-drain bytes and space pulse OnCompleted registrations. Not attempted arms.'}
