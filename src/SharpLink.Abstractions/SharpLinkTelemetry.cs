@@ -676,6 +676,8 @@ public static class SharpLinkTelemetry
             _activity = activity;
         }
 
+        internal readonly bool HasActivity => _activity is not null;
+
         internal void Complete(Exception? exception = null)
         {
             // A declined or absent Activity has no terminal status to format.

@@ -198,6 +198,16 @@ internal sealed partial class SharpLinkClient
         scoped Span<EndpointRetrySelectionState> retrySelection,
         AttemptOutcomeState? attemptOutcome,
         NStudyPreparedSite prepared)
+        => GetReadyConnection(method, retrySelection, attemptOutcome, prepared, deferFixedAdmissionRejection: false)!;
+
+    // Only explicit Retry callers can defer the fixed endpoint's ordinary policy denial.
+    // Other selection failures and all prepared cohort/reservation rules still throw here.
+    private ClientConnection? GetReadyConnection(
+        RpcMethodDescriptor method,
+        scoped Span<EndpointRetrySelectionState> retrySelection,
+        AttemptOutcomeState? attemptOutcome,
+        NStudyPreparedSite prepared,
+        bool deferFixedAdmissionRejection)
     {
         // Reached only by a remote continuation, not by a local interceptor result.
         if (ReferenceEquals(prepared, NStudyPreparedSite.Unprepared))
@@ -217,7 +227,11 @@ internal sealed partial class SharpLinkClient
             ActiveClientCallCount,
             generation: 0);
         if (!attemptOutcome.TryAcquire(candidate))
-            throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The configured endpoint admission policy rejected the endpoint.");
+        {
+            if (deferFixedAdmissionRejection)
+                return null;
+            throw CreateFixedAdmissionRejection();
+        }
         try
         {
             return ReservePreparedSite(prepared);
@@ -228,6 +242,9 @@ internal sealed partial class SharpLinkClient
             throw;
         }
     }
+
+    private static SharpLinkException CreateFixedAdmissionRejection()
+        => new(SharpLinkErrorCode.Unavailable, "The configured endpoint admission policy rejected the endpoint.");
 
     private ClientConnection ReserveClusterPreparedSite(NStudyPreparedSite prepared, AttemptOutcomeState? outcome)
     {
