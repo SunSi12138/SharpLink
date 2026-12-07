@@ -349,6 +349,11 @@ public sealed class SharpLinkClientRetryBehaviorTests
         await first.Connection.InjectInt32ResponseAsync(unchecked((long)thirdAttempt.RequestId));
 
         Ensure(await invocation == 0, "candidate reset third attempt result");
+
+        var nextInvocation = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared: prepared).AsTask();
+        var nextFirstAttempt = await WaitForBoundRequestAsync(first, slot: 0);
+        await first.Connection.InjectInt32ResponseAsync(unchecked((long)nextFirstAttempt.RequestId));
+        Ensure(await nextInvocation == 0, "a new logical call starts with an empty exclusion mask");
     }
 
     [Test]

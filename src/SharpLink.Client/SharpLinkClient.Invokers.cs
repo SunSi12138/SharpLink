@@ -266,7 +266,7 @@ internal sealed partial class SharpLinkClient
             {
                 // Connection selection is the first step that can block, so the pre-registration
                 // checkpoint below is the first place a fresh sample carries new information.
-                connection = GetReadyConnection(method, retrySelection: null, outcome, control.SiteForDispatch);
+                connection = GetReadyConnection(method, retrySelection: default, outcome, control.SiteForDispatch);
                 reservationOwned = true;
                 EnsureLogicalCallProgress(control);
                 logicalTransferred = completeLogicalWithResult;
@@ -435,7 +435,7 @@ internal sealed partial class SharpLinkClient
         try
         {
             EnsureLogicalCallProgress(control);
-            connection = GetReadyConnection(method, retrySelection: null, outcome, control.SiteForDispatch);
+            connection = GetReadyConnection(method, retrySelection: default, outcome, control.SiteForDispatch);
             reservationOwned = true;
             EnsureLogicalCallProgress(control);
         }
@@ -565,7 +565,7 @@ internal sealed partial class SharpLinkClient
         try
         {
             EnsureLogicalCallProgress(control);
-            connection = GetReadyConnection(method, retrySelection: null, outcome, control.SiteForDispatch);
+            connection = GetReadyConnection(method, retrySelection: default, outcome, control.SiteForDispatch);
             reservationOwned = true;
             EnsureLogicalCallProgress(control);
         }
@@ -703,7 +703,7 @@ internal sealed partial class SharpLinkClient
         try
         {
             EnsureLogicalCallProgress(control);
-            connection = GetReadyConnection(method, retrySelection: null, outcome, control.SiteForDispatch);
+            connection = GetReadyConnection(method, retrySelection: default, outcome, control.SiteForDispatch);
             reservationOwned = true;
             EnsureLogicalCallProgress(control);
             operation = connection.PendingCalls.Rent(
@@ -998,7 +998,7 @@ internal sealed partial class SharpLinkClient
         try
         {
             EnsureLogicalCallProgress(control);
-            connection = GetReadyConnection(method, retrySelection: null, outcome, control.SiteForDispatch);
+            connection = GetReadyConnection(method, retrySelection: default, outcome, control.SiteForDispatch);
             reservationOwned = true;
             EnsureLogicalCallProgress(control);
             requestId = connection.PendingCalls.RegisterStream(

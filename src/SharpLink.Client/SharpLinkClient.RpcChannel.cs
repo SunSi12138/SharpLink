@@ -195,7 +195,7 @@ internal sealed partial class SharpLinkClient
 
     private ClientConnection GetReadyConnection(
         RpcMethodDescriptor method,
-        EndpointRetrySelectionState? retrySelection,
+        scoped Span<EndpointRetrySelectionState> retrySelection,
         AttemptOutcomeState? attemptOutcome,
         NStudyPreparedSite prepared)
     {
