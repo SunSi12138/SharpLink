@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace SharpLink.Abstractions;
 
 internal static partial class SharpLinkTimer
@@ -21,6 +23,8 @@ internal static partial class SharpLinkTimer
         await Task.Delay(delay, timeProvider, cancellationToken).ConfigureAwait(false);
     }
 
+    // This deadline-aware result is directly awaited once by the private Retry wrapper.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal static async ValueTask<bool> DelayAsync(
         TimeSpan delay,
         RpcDeadline deadline,
