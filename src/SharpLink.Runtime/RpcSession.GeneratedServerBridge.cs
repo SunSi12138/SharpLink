@@ -47,6 +47,7 @@ internal sealed partial class RpcSession
         var deadlineWon = false;
         IAsyncEnumerator<T>? enumerator = null;
         GeneratedMoveDeadlineScope? moveDeadline = null;
+        SharpLinkTimer.GeneratedSendDeadlineScope sendDeadline = default;
         try
         {
             enumerator = stream.GetAsyncEnumerator(lifetimeCancellation.Token);
@@ -113,7 +114,7 @@ internal sealed partial class RpcSession
                         var sendTask = send.AsTask();
                         try
                         {
-                            if (!await SharpLinkTimer.WaitForGeneratedStreamOperationAsync(
+                            if (!await sendDeadline.WaitAsync(
                                     sendTask, deadline, deadlineTimeProvider,
                                     lifetimeCancellation.Token).ConfigureAwait(false))
                             {
@@ -152,6 +153,7 @@ internal sealed partial class RpcSession
                 {
                     // No logical wait remains. Detach our control registration before
                     // canceling the lifetime; the enumerator's own observers still run.
+                    sendDeadline.Dispose();
                     moveDeadline?.Dispose();
                 }
                 finally
