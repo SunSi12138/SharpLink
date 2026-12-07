@@ -1,6 +1,7 @@
 
 
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 
 namespace SharpLink.Server;
 
@@ -20,13 +21,25 @@ internal sealed partial class SharpLinkServer
 
     private static IDisposable? BeginRequestLogScope(ILogger logger, long requestId) => SRequestScope(logger, requestId);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static IDisposable? BeginDispatchRequestLogScope(
         ILogger logger, long requestId, bool probeAmbient, out bool ambientChanged)
     {
-        // NullLogger's BeginScope returns a non-null, no-op disposable.
-        // An explicitly configured factory can return its own no-op scope.
-        var before = probeAmbient && logger is not NullLogger<SharpLinkServer> ? ExecutionContext.Capture() : null;
+        // The default factory is resolved to this singleton. Its scope token is
+        // non-null, but it must take the original BeginScope without probing EC.
+        if (probeAmbient && !ReferenceEquals(logger, NullLogger<SharpLinkServer>.Instance))
+            return BeginRequestLogScopeAndProbeAmbient(logger, requestId, out ambientChanged);
+
+        ambientChanged = false;
+        return BeginRequestLogScope(logger, requestId);
+    }
+
+    private static IDisposable? BeginRequestLogScopeAndProbeAmbient(
+        ILogger logger, long requestId, out bool ambientChanged)
+    {
+        var before = ExecutionContext.Capture();
         var scope = BeginRequestLogScope(logger, requestId);
+        // A configured factory can also return a non-null, no-op scope.
         ambientChanged = before is not null && scope is not null &&
             ExecutionContext.Capture() is { } after && !ReferenceEquals(before, after);
         return scope;
