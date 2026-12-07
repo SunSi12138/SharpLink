@@ -2,8 +2,7 @@ namespace SharpLink.UnitTests.Runtime;
 
 public sealed class Stack13DeadlineBoundaryTests
 {
-    [Test]
-    public void MissingDeadlineShouldNotAliasAZeroOrSignedAbsoluteTimestamp()
+    private static void VerifyMissingAndSignedDeadlineBoundaries()
     {
         var absent = default(RpcDeadline);
         if (absent.HasValue || absent.IsExpired(long.MaxValue))
@@ -27,6 +26,8 @@ public sealed class Stack13DeadlineBoundaryTests
     [Test]
     public void CachedExpiryShouldMatchRemainingAtRoundingAndWrapBoundaries()
     {
+        VerifyMissingAndSignedDeadlineBoundaries();
+
         foreach (var frequency in new long[] { 1, 32768, 10_000_000, 1_000_000_000 })
         {
             foreach (var ticks in new long[] { 0, 1, 17, 10_000_001, 300_000_000 })
