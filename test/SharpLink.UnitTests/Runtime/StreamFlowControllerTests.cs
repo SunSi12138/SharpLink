@@ -97,10 +97,14 @@ public partial class StreamFlowControllerTests
         var controller = new StreamFlowController(2, 4, 1024);
         await controller.AcquireSendCreditAsync(1, 0, 2, CancellationToken.None);
         using var cancellation = new CancellationTokenSource();
+        using var grantedCancellation = new CancellationTokenSource();
         var head = controller.AcquireSendCreditAsync(1, 0, 1, cancellation.Token);
-        var next = controller.AcquireSendCreditAsync(2, 0, 1, CancellationToken.None);
+        var next = controller.AcquireSendCreditAsync(2, 0, 1, grantedCancellation.Token);
         Ensure(next.IsCompletedSuccessfully,
             "a stream-credit-blocked head must not stall an independent eligible stream");
+        grantedCancellation.Cancel();
+        Ensure(next.IsCompletedSuccessfully && !head.IsCompleted && controller.SendConnectionCredit == 1,
+            "canceling an already admitted waiter must not complete its neighbor or refund granted credit");
 
         cancellation.Cancel();
         await ExpectCancellation(head);
