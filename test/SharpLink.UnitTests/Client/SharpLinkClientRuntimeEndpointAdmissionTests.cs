@@ -29,6 +29,11 @@ public sealed class SharpLinkClientRuntimeEndpointAdmissionTests
         Ensure(updated.Generation == 1 && updated.Kind == SharpLinkEndpointAdmissionPolicyKind.Custom,
             "replacement must publish one custom admission generation");
 
+        var secondInvocation = ClientInvokerTestHelper.InvokeUnaryAsync(client, prepared).AsTask();
+        var secondRequest = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
+        Ensure(second.AcquireCount == 1 && first.ReportCount == 0,
+            "the old and new policy leases must coexist on separate physical requests");
+
         await transport.Connection.InjectInt32ResponseAsync(unchecked((long)firstRequest.RequestId));
         Ensure(await firstInvocation == 0, "first invocation result");
         Ensure(first.ReportCount == 1 && first.LastReportedToken == 11,
@@ -36,13 +41,17 @@ public sealed class SharpLinkClientRuntimeEndpointAdmissionTests
         Ensure(second.ReportCount == 0,
             "the replacement policy must not receive the old attempt report");
 
-        var secondInvocation = ClientInvokerTestHelper.InvokeUnaryAsync(client, prepared).AsTask();
-        var secondRequest = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
-        Ensure(second.AcquireCount == 1, "the next attempt must use the replacement policy");
         await transport.Connection.InjectInt32ResponseAsync(unchecked((long)secondRequest.RequestId));
         Ensure(await secondInvocation == 0, "second invocation result");
         Ensure(second.ReportCount == 1 && second.LastReportedToken == 22,
             "the replacement policy must own its own attempt report");
+
+        var later = ClientInvokerTestHelper.InvokeUnaryAsync(client, prepared).AsTask();
+        var laterRequest = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
+        await transport.Connection.InjectInt32ResponseAsync(unchecked((long)laterRequest.RequestId));
+        Ensure(await later == 0 && first.ReportCount == 1 &&
+            second.AcquireCount == 2 && second.ReportCount == 2 && second.LastReportedToken == 22,
+            "after both physical owners finish, a later invocation must report only its current lease");
     }
 
     [Test]

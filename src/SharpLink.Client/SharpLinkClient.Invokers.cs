@@ -269,9 +269,17 @@ internal sealed partial class SharpLinkClient
         bool completeLogicalWithResult = false)
     {
         var logicalTransferred = false;
+        AttemptOutcomeState? outcome = null;
         try
         {
-            var outcome = _endpointAdmissionPolicy is null ? null : new AttemptOutcomeState(this, method);
+            if (_endpointAdmissionPolicy is not null)
+            {
+                // Admission can be enabled after the caller selected the direct
+                // logical-owner path. Keep its existing lifetime in that race.
+                outcome = completeLogicalWithResult
+                    ? new AttemptOutcomeState(this, method)
+                    : RentRetryAttemptOutcome(method);
+            }
             if (outcome is null)
                 SharpLinkTelemetry.RecordClientAttempt();
             ClientConnection? connection = null;
@@ -317,8 +325,17 @@ internal sealed partial class SharpLinkClient
         }
         finally
         {
-            if (completeLogicalWithResult && !logicalTransferred)
-                ReleaseDirectLogicalInvocation();
+            if (completeLogicalWithResult)
+            {
+                if (!logicalTransferred)
+                    ReleaseDirectLogicalInvocation();
+            }
+            else if (outcome is RetryAttemptOutcomeState pooled)
+            {
+                // A published PendingCall retains its own reference through Report
+                // and physical cleanup, even after the invocation returns.
+                pooled.Release();
+            }
         }
     }
 
