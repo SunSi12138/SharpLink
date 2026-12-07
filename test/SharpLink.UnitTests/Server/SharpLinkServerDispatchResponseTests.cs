@@ -17,10 +17,14 @@ namespace SharpLink.UnitTests.Server;
 public partial class SharpLinkServerInvocationTests
 {
     [Test]
-    [Arguments(false, false)]
-    [Arguments(true, false)]
-    [Arguments(false, true)]
-    public async Task FailedInvocationShouldPreserveLeaseCleanupFailure(bool synchronousThrow, bool sourceThrowsOnConsume)
+    public async Task FailedInvocationShouldPreserveLeaseCleanupFailure()
+    {
+        await VerifyFailedLeasedInvocation(synchronousThrow: false, sourceThrowsOnConsume: false);
+        await VerifyFailedLeasedInvocation(synchronousThrow: true, sourceThrowsOnConsume: false);
+        await VerifyFailedLeasedInvocation(synchronousThrow: false, sourceThrowsOnConsume: true);
+    }
+
+    private static async Task VerifyFailedLeasedInvocation(bool synchronousThrow, bool sourceThrowsOnConsume)
     {
         await using var server = SharpLinkServerBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .DisableAutomaticServiceRegistration()
