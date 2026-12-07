@@ -439,17 +439,36 @@ internal sealed partial class SharpLinkServer
             failure = exception;
         }
 
-        return FinishServiceLeaseAsync(invocation, lease, hasRequestStreams ? session : null,
-            requestId, failure);
+        var scope = lease.GetInvocationScopeCleanup();
+        return hasRequestStreams
+            ? FinishServiceLeaseAsync(invocation, scope, new DrainServiceRequestStreams(session, requestId), failure)
+            : FinishServiceLeaseAsync(invocation, scope, default(NoServiceRequestStreams), failure);
     }
 #pragma warning restore CS1998
 
-    private static async ValueTask FinishServiceLeaseAsync(
+    // Only the dynamic input-drain tail needs a session and request id. The two
+    // server-owned shapes keep those fields out of an ordinary Call DI frame.
+    private interface IServiceRequestStreamCleanup
+    {
+        ValueTask CompleteAsync();
+    }
+
+    private readonly struct NoServiceRequestStreams : IServiceRequestStreamCleanup
+    {
+        public ValueTask CompleteAsync() => ValueTask.CompletedTask;
+    }
+
+    private readonly struct DrainServiceRequestStreams(RpcSession session, long requestId) : IServiceRequestStreamCleanup
+    {
+        public ValueTask CompleteAsync() => CompleteDynamicRequestStreamsAsync(session, requestId, hasRequestStreams: true);
+    }
+
+    private static async ValueTask FinishServiceLeaseAsync<TStreams>(
         ValueTask invocation,
-        ServiceLease lease,
-        RpcSession? streamSession,
-        long requestId,
+        ServiceLease.InvocationScopeCleanup scope,
+        TStreams streams,
         Exception? terminalException)
+        where TStreams : struct, IServiceRequestStreamCleanup
     {
         try
         {
@@ -460,22 +479,18 @@ internal sealed partial class SharpLinkServer
             terminalException = exception;
         }
 
-        if (streamSession is not null)
+        try
         {
-            try
-            {
-                await CompleteDynamicRequestStreamsAsync(streamSession, requestId, hasRequestStreams: true)
-                    .ConfigureAwait(false);
-            }
-            catch (Exception exception)
-            {
-                terminalException = CombineTerminalExceptions(terminalException, exception);
-            }
+            await streams.CompleteAsync().ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            terminalException = CombineTerminalExceptions(terminalException, exception);
         }
 
         try
         {
-            await lease.DisposeAsync().ConfigureAwait(false);
+            await scope.DisposeAsync().ConfigureAwait(false);
         }
         catch (Exception exception)
         {

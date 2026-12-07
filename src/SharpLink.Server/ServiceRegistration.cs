@@ -525,13 +525,29 @@ internal readonly struct ServiceLease : IAsyncDisposable
     internal object Service { get; }
     internal bool RequiresDisposal => _scope is not null || _moduleLease.IsAcquired;
 
-    public async ValueTask DisposeAsync()
+    internal InvocationScopeCleanup GetInvocationScopeCleanup()
+    {
+        // RPC dispatch attaches a dynamic module lease to its physical call owner,
+        // not to the service acquisition. Invocation only owns the service scope here.
+        System.Diagnostics.Debug.Assert(!_moduleLease.IsAcquired);
+        return new InvocationScopeCleanup(_scope, _disposeService ? Service : null);
+    }
+
+    internal readonly struct InvocationScopeCleanup(IServiceScope? scope, object? ownedService)
+    {
+        internal ValueTask DisposeAsync() => DisposeAsyncCore(scope, ownedService, default);
+    }
+
+    public ValueTask DisposeAsync() => DisposeAsyncCore(_scope, _disposeService ? Service : null, _moduleLease);
+
+    private static async ValueTask DisposeAsyncCore(
+        IServiceScope? scope, object? ownedService, SharpLinkDynamicModuleLease moduleLease)
     {
         Exception? serviceException = null;
         try
         {
-            if (_scope is not null && _disposeService)
-                await DisposeServiceAsync(Service).ConfigureAwait(false);
+            if (scope is not null && ownedService is not null)
+                await DisposeServiceAsync(ownedService).ConfigureAwait(false);
         }
         catch (Exception exception)
         {
@@ -541,8 +557,8 @@ internal readonly struct ServiceLease : IAsyncDisposable
         Exception? scopeException = null;
         try
         {
-            if (_scope is not null)
-                await DisposeScopeAsync(_scope).ConfigureAwait(false);
+            if (scope is not null)
+                await DisposeScopeAsync(scope).ConfigureAwait(false);
         }
         catch (Exception exception)
         {
@@ -550,7 +566,7 @@ internal readonly struct ServiceLease : IAsyncDisposable
         }
         finally
         {
-            _moduleLease.Dispose();
+            moduleLease.Dispose();
         }
 
         if (serviceException is not null && scopeException is not null)
