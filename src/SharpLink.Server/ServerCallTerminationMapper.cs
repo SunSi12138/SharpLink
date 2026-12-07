@@ -28,21 +28,6 @@ internal static class ServerCallTerminationMapper
             _ => "unknown"
         };
 
-    internal static SharpLinkException CreateRemoteCancellationException(
-        ProtocolV2CancelReason reason)
-        => reason switch
-        {
-            ProtocolV2CancelReason.DeadlineExceeded => new SharpLinkException(
-                SharpLinkErrorCode.DeadlineExceeded,
-                "Remote RPC deadline exceeded."),
-            ProtocolV2CancelReason.ConsumerAbandoned => new SharpLinkException(
-                SharpLinkErrorCode.Cancelled,
-                "Remote consumer abandoned the RPC stream."),
-            _ => new SharpLinkException(
-                SharpLinkErrorCode.Cancelled,
-                "Remote caller cancelled the RPC stream.")
-        };
-
     internal static SharpLinkException CreateServerCancellationException(
         ServerCallCancellationReason? reason,
         bool deadlineExceeded)

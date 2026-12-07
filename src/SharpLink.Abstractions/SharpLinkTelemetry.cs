@@ -165,7 +165,7 @@ public static class SharpLinkTelemetry
             activity.SetTag("rpc.system", "sharplink");
             activity.SetTag("rpc.sharplink.contract_id", method.ContractId);
             activity.SetTag("rpc.sharplink.method_id", method.MethodId);
-            activity.SetTag("rpc.sharplink.method_kind", method.Kind.ToString());
+            activity.SetTag("rpc.sharplink.method_kind", GetActivityMethodKindName(method.Kind));
             activity.SetTag("rpc.sharplink.attempt", attempt);
         }
         return new AttemptScope(activity);
@@ -448,7 +448,7 @@ public static class SharpLinkTelemetry
                 activity.SetTag("rpc.system", "sharplink");
                 activity.SetTag("rpc.sharplink.contract_id", metricIdentity?.ContractTag ?? (object)method.ContractId);
                 activity.SetTag("rpc.sharplink.method_id", metricIdentity?.MethodTag ?? (object)method.MethodId);
-                activity.SetTag("rpc.sharplink.method_kind", method.Kind.ToString());
+                activity.SetTag("rpc.sharplink.method_kind", GetActivityMethodKindName(method.Kind));
                 if (requestId != 0)
                     activity.SetTag("rpc.sharplink.request_id", requestId);
             }
@@ -456,6 +456,18 @@ public static class SharpLinkTelemetry
 
         return CallScope.Start(side, method, activity, metricIdentity);
     }
+
+    // Generated methods use these five names. Keep Enum.ToString's numeric
+    // representation for unknown descriptors without boxing the normal values.
+    private static string GetActivityMethodKindName(RpcMethodKind kind) => kind switch
+    {
+        RpcMethodKind.Unary => nameof(RpcMethodKind.Unary),
+        RpcMethodKind.OneWay => nameof(RpcMethodKind.OneWay),
+        RpcMethodKind.ClientStreaming => nameof(RpcMethodKind.ClientStreaming),
+        RpcMethodKind.ServerStreaming => nameof(RpcMethodKind.ServerStreaming),
+        RpcMethodKind.DuplexStreaming => nameof(RpcMethodKind.DuplexStreaming),
+        _ => kind.ToString()
+    };
 
     private static void Record(Counter<long> instrument, long value, string side)
         => SharpLinkTelemetryObserverIsolation.Add(

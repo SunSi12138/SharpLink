@@ -205,7 +205,7 @@ internal sealed class SharedMemoryPipeReader : PipeReader
                     _control.SignalDataWaiterArmed();
                     using var registration = _control.ArmDataWait(cancellationToken);
                     _ = await _control.WaitForDataPulseAsync().ConfigureAwait(false);
-                    _control.CheckDataWait(cancellationToken);
+                    _control.CheckWait(cancellationToken);
                 }
                 catch (SharpLinkException exception) when (
                     _control.IsClosed && exception.Code == SharpLinkErrorCode.ConnectionClosed)
@@ -839,6 +839,8 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
         _lastMemoryLength = 0;
     }
 
+    // FlushAsync consumes this operation once while holding the writer's flush gate.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<bool> DrainSpillAsync(CancellationToken cancellationToken)
     {
         while (_spill is not null && _spill.WrittenCount != 0)
@@ -875,7 +877,9 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
                     try
                     {
                         _control.SignalSpaceWaiterArmed();
-                        await _control.WaitForSpaceAsync(cancellationToken).ConfigureAwait(false);
+                        using var registration = _control.ArmSpaceWait(cancellationToken);
+                        _ = await _control.WaitForSpacePulseAsync().ConfigureAwait(false);
+                        _control.CheckWait(cancellationToken);
                     }
                     finally
                     {

@@ -59,6 +59,10 @@ public sealed class SharpLinkClientServerStreamingTerminalSignalTests
             Ensure(!moveNext.IsCompleted,
                 "the response stream must still be waiting while the accepted Request is stalled");
 
+            var hadEmissionWait = false;
+            foreach (var active in channel.FrameworkTaskSnapshotForDiagnostics.Operations)
+                hadEmissionWait |= active.Operation == "ServerStreamingInvoker";
+
             timeProvider.Advance(TimeSpan.FromSeconds(5));
             var failure = await CaptureSharpLinkExceptionAsync(moveNext).WaitAsync(TimeSpan.FromSeconds(5));
             Ensure(failure.Code == SharpLinkErrorCode.DeadlineExceeded,
@@ -74,6 +78,8 @@ public sealed class SharpLinkClientServerStreamingTerminalSignalTests
             Ensure(cancelled?.Header.Type == ProtocolV2FrameType.Cancel &&
                    cancelled!.Value.Header.RequestId == published!.Value.Header.RequestId,
                 "the terminal deadline cancel must stay ordered behind its accepted Request");
+            Ensure(!hadEmissionWait,
+                "an accepted uncompressed head must remain pump-owned without a separate startup emission wait");
         }
         finally
         {
