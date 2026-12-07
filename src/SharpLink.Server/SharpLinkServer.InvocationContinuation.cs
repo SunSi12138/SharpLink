@@ -270,7 +270,10 @@ internal sealed partial class SharpLinkServer
         var deferredMetrics = default(SharpLinkTelemetry.CallScope);
         try
         {
-            using var callContextScope = responseCallContext is null ? default : SharpLinkCallContext.Push(responseCallContext);
+            using var callContextScope = responseCallContext is null ? default :
+                SharpLinkCallContext.PushDirectUnary(responseCallContext,
+                    restoreRequestLogParent: handoff.Enabled && handoff.HasRequestLogScope &&
+                        method.Kind == RpcMethodKind.Unary && responseCallContext is not SharpLinkServerInvocationContext);
             var invokeTask = InvokeServiceWithMetricsHandoffAsync(
                 connection, session, facts, binding, callState, requestId,
                 request.Arguments, writer, invokeToken, responseCallContext, out deferredMetrics,

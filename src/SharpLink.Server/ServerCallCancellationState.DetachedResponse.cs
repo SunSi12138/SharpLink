@@ -102,9 +102,10 @@ internal sealed partial class ServerCallCancellationState
 
 internal sealed partial class SharpLinkServer
 {
-    private struct DetachedResponseHandoff(bool enabled)
+    private struct DetachedResponseHandoff(bool enabled, bool hasRequestLogScope)
     {
         internal bool Enabled = enabled;
+        internal readonly bool HasRequestLogScope = hasRequestLogScope;
         internal ServerCallCancellationState? State;
         internal bool ReadyInvocation;
     }

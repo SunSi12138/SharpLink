@@ -475,7 +475,7 @@ internal sealed partial class SharpLinkServer
             }
 
             ValueTask dispatchTask;
-            var handoff = new DetachedResponseHandoff(detachResponse);
+            var handoff = new DetachedResponseHandoff(detachResponse, requestScope is not null);
             try
             {
                 var request = ReadRequestEnvelope(connection.Session, payload, flags);
