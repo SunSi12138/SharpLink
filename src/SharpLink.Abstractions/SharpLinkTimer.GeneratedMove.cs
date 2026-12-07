@@ -2,53 +2,104 @@ namespace SharpLink.Abstractions;
 
 internal static partial class SharpLinkTimer
 {
-    // A single output pump owns this scope for its serial sends, all of which share
-    // one absolute deadline. Custom clocks retain a fresh timer per pending send.
+    // The pump awaits readiness itself; the original Task is still the physical send.
+    // Keep per-send registration on the lazy system signal, not in the pump's state machine.
     internal struct GeneratedSendDeadlineScope : IDisposable
     {
-        private AbsoluteDeadlineSignal? _systemSignal;
+        private GeneratedSendDeadlineSignal? _systemSignal;
 
-        internal ValueTask<bool> WaitAsync(
-            Task task, RpcDeadline deadline, TimeProvider timeProvider, CancellationToken cancellationToken)
+        internal bool TryStartWait(
+            Task task, RpcDeadline deadline, CancellationToken cancellationToken, out ValueTask readiness)
         {
-            if (deadline.IsExpired(timeProvider))
-                return new(false);
+            readiness = default;
+            if (deadline.IsExpired(TimeProvider.System))
+                return false;
             if (task.IsCompleted)
-                return ClaimTaskCompletionAsync(task, deadline, timeProvider);
+                return true;
 
             cancellationToken.ThrowIfCancellationRequested();
-            var sharedSignal = ReferenceEquals(timeProvider, TimeProvider.System)
-                ? _systemSignal ??= new AbsoluteDeadlineSignal(deadline, timeProvider)
-                : null;
-            return WaitForSendSignalAsync(task, deadline, timeProvider, cancellationToken, sharedSignal);
+            var signal = _systemSignal ??= new GeneratedSendDeadlineSignal(deadline);
+            if (signal.IsCompleted)
+                return false;
+
+            // Register after the physical send so its cancellation observers cannot
+            // hold up this logical notification while callbacks unwind in LIFO order.
+            signal.ObserveSendCancellation(cancellationToken);
+            readiness = new ValueTask(Task.WhenAny(task, signal.Completion));
+            return true;
         }
+
+        internal bool Claim(Task task, RpcDeadline deadline, CancellationToken cancellationToken)
+            => ClaimGeneratedSendCompletion(task, deadline, TimeProvider.System,
+                cancellationToken, _systemSignal?.Completion);
+
+        internal void EndWait() => _systemSignal?.EndWait();
 
         public void Dispose()
         {
-            _systemSignal?.Dispose();
+            var signal = _systemSignal;
             _systemSignal = null;
+            if (signal is null)
+                return;
+            try { signal.EndWait(); }
+            finally { signal.Dispose(); }
         }
     }
 
-    private static async ValueTask<bool> WaitForSendSignalAsync(
-        Task task, RpcDeadline deadline, TimeProvider timeProvider, CancellationToken cancellationToken,
-        AbsoluteDeadlineSignal? sharedSignal)
+    private sealed class GeneratedSendDeadlineSignal(RpcDeadline deadline)
+        : AbsoluteDeadlineSignal(deadline, TimeProvider.System)
     {
-        using var ownedSignal = sharedSignal is null ? new AbsoluteDeadlineSignal(deadline, timeProvider) : null;
-        var signal = sharedSignal ?? ownedSignal!;
+        private CancellationTokenRegistration _registration;
+
+        internal void ObserveSendCancellation(CancellationToken cancellationToken)
+            => _registration = ObserveWaitCancellation(cancellationToken);
+
+        internal void EndWait()
+        {
+            var registration = _registration;
+            _registration = default;
+            registration.Dispose();
+        }
+    }
+
+    // Preserve a one-shot timer and the existing arm/dispose behavior for custom clocks.
+    internal static ValueTask<bool> WaitForCustomGeneratedSendAsync(
+        Task task, RpcDeadline deadline, TimeProvider timeProvider, CancellationToken cancellationToken)
+    {
+        if (deadline.IsExpired(timeProvider))
+            return new(false);
+        if (task.IsCompleted)
+            return ClaimTaskCompletionAsync(task, deadline, timeProvider);
+
+        cancellationToken.ThrowIfCancellationRequested();
+        return WaitForSendSignalAsync(task, deadline, timeProvider, cancellationToken);
+    }
+
+    private static async ValueTask<bool> WaitForSendSignalAsync(
+        Task task, RpcDeadline deadline, TimeProvider timeProvider, CancellationToken cancellationToken)
+    {
+        using var signal = new AbsoluteDeadlineSignal(deadline, timeProvider);
         if (signal.IsCompleted)
             return false;
-        // Register after the send so that a new send's own cancellation callback
-        // cannot hold up this notification. Task.WhenAny does not own the send.
         using var registration = signal.ObserveWaitCancellation(cancellationToken);
         await Task.WhenAny(task, signal.Completion).ConfigureAwait(false);
+        return ClaimGeneratedSendCompletion(task, deadline, timeProvider, cancellationToken, signal.Completion);
+    }
 
+    private static bool ClaimGeneratedSendCompletion(
+        Task task, RpcDeadline deadline, TimeProvider timeProvider, CancellationToken cancellationToken, Task? signal)
+    {
         if (task.IsCompleted)
-            return await ClaimTaskCompletionAsync(task, deadline, timeProvider).ConfigureAwait(false);
+        {
+            if (deadline.IsExpired(timeProvider))
+                return false;
+            task.GetAwaiter().GetResult();
+            return true;
+        }
 
         // A successful signal means the absolute timer won. On a canceled signal, expiry
         // still wins a tie; otherwise publish the original lifetime token, not a proxy token.
-        if (signal.Completion.IsCanceled && !deadline.IsExpired(timeProvider))
+        if (signal?.IsCanceled == true && !deadline.IsExpired(timeProvider))
             cancellationToken.ThrowIfCancellationRequested();
         return false;
     }
