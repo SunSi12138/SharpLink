@@ -17,19 +17,19 @@ public static class SharpLinkCallContext
 
     // Only the connection's already-live parent context may seed this cache.
     // A request with an additional ambient scope takes the ordinary Push.
-    internal static PayloadScope PushSessionDefault(
+    internal static DirectUnaryScope PushSessionDefault(
         SharpLinkCallContextSnapshot snapshot,
         ExecutionContext parent,
         ref SessionDefaultScope? cache)
     {
         if (!ReferenceEquals(ExecutionContext.Capture(), parent))
-            return new PayloadScope(Push(snapshot));
+            return new DirectUnaryScope(Push(snapshot));
 
         var cached = Volatile.Read(ref cache);
         if (cached is not null)
         {
             ExecutionContext.Restore(cached.Installed);
-            return new PayloadScope(cached);
+            return new DirectUnaryScope(cached);
         }
 
         var previous = SCurrent.Value;
@@ -37,7 +37,7 @@ public static class SharpLinkCallContext
         // Exact parent match above excludes suppressed flow. SCurrent has no change callback.
         cached = new SessionDefaultScope(parent, ExecutionContext.Capture()!, previous);
         Interlocked.CompareExchange(ref cache, cached, null);
-        return new PayloadScope(cached);
+        return new DirectUnaryScope(cached);
     }
 
     internal sealed class SessionDefaultScope(
@@ -56,15 +56,15 @@ public static class SharpLinkCallContext
         }
     }
 
-    // Only direct payload dispatch uses this token. Existing generated and
+    // Only direct two-way Unary dispatch uses this token. External and
     // streaming call scopes keep their original type and restoration path.
-    internal ref struct PayloadScope
+    internal ref struct DirectUnaryScope
     {
         private Scope _ordinary;
         private SessionDefaultScope? _cached;
 
-        internal PayloadScope(Scope ordinary) => _ordinary = ordinary;
-        internal PayloadScope(SessionDefaultScope cached) => _cached = cached;
+        internal DirectUnaryScope(Scope ordinary) => _ordinary = ordinary;
+        internal DirectUnaryScope(SessionDefaultScope cached) => _cached = cached;
 
         public void Dispose()
         {

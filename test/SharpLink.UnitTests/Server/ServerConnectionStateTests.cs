@@ -83,7 +83,7 @@ public class ServerConnectionStateTests
             marker.Value = "session";
             connection.CaptureDefaultCallScopeParent();
             ExecutionContext? installed;
-            using (connection.PushPayloadCallScope(snapshot, canUseSessionDefault: true))
+            using (connection.PushDirectUnaryCallScope(snapshot, canUseSessionDefault: true))
             {
                 installed = ExecutionContext.Capture();
                 Ensure(ReferenceEquals(SharpLinkCallContext.Current, snapshot) && marker.Value == "session",
@@ -91,7 +91,7 @@ public class ServerConnectionStateTests
             }
             Ensure(ReferenceEquals(SharpLinkCallContext.Current, parent) && marker.Value == "session",
                 "the default scope restores its parent");
-            using (connection.PushPayloadCallScope(snapshot, canUseSessionDefault: true))
+            using (connection.PushDirectUnaryCallScope(snapshot, canUseSessionDefault: true))
             {
                 Ensure(ReferenceEquals(ExecutionContext.Capture(), installed), "same parent uses the installed session context");
                 marker.Value = "user";
@@ -99,7 +99,7 @@ public class ServerConnectionStateTests
             Ensure(ReferenceEquals(SharpLinkCallContext.Current, parent) && marker.Value == "user",
                 "restoration must not discard a change made inside the cached scope");
 
-            using (connection.PushPayloadCallScope(snapshot, canUseSessionDefault: true))
+            using (connection.PushDirectUnaryCallScope(snapshot, canUseSessionDefault: true))
             {
                 Ensure(ReferenceEquals(SharpLinkCallContext.Current, snapshot) && marker.Value == "user",
                     "a different request context does not inherit the cached session context");
@@ -107,7 +107,7 @@ public class ServerConnectionStateTests
 
             using (ExecutionContext.SuppressFlow())
             {
-                using var scope = connection.PushPayloadCallScope(snapshot, canUseSessionDefault: true);
+                using var scope = connection.PushDirectUnaryCallScope(snapshot, canUseSessionDefault: true);
                 Ensure(ExecutionContext.IsFlowSuppressed() && ReferenceEquals(SharpLinkCallContext.Current, snapshot) &&
                        marker.Value == "user", "suppressed flow must keep the ordinary scope behavior");
             }

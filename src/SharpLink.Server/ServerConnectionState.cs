@@ -97,7 +97,7 @@ internal sealed partial class ServerConnectionState
     internal void CaptureDefaultCallScopeParent()
         => Volatile.Write(ref _defaultCallScopeParent, ExecutionContext.Capture());
 
-    internal SharpLinkCallContext.PayloadScope PushPayloadCallScope(SharpLinkCallContextSnapshot snapshot,
+    internal SharpLinkCallContext.DirectUnaryScope PushDirectUnaryCallScope(SharpLinkCallContextSnapshot snapshot,
         bool canUseSessionDefault)
         => canUseSessionDefault && ReferenceEquals(snapshot, DefaultCallContext) &&
            Volatile.Read(ref _defaultCallScopeParent) is { } parent
