@@ -42,7 +42,7 @@ internal static partial class Program
             return 0;
         }
         if (args.Length != 6 || args[0] is not ("server" or "client"))
-            throw new ArgumentException("server|client mode output event-prefix unused hosted-split|hosted-split-audit");
+            throw new ArgumentException("server|client mode output event-prefix unused hosted-role-diag");
         var isServer = args[0] == "server";
         var shape = new Shape(args[1]);
         var output = args[2];
@@ -51,12 +51,12 @@ internal static partial class Program
             Directory.CreateDirectory(output);
             using var process = Process.GetCurrentProcess();
             var mask = unchecked((ulong)process.ProcessorAffinity.ToInt64());
-            if (args[5] is not ("hosted-split" or "hosted-split-audit") ||
+            if (args[5] != "hosted-role-diag" ||
                 Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true" ||
                 Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") != "github-hosted")
                 throw new InvalidOperationException("Timed peer roles require the GitHub-hosted runner.");
             using var events = new PeerEvents(args[3], isServer);
-            var windows = WindowPlan(args[5] == "hosted-split-audit");
+            var windows = WindowPlan();
             if (isServer) await ServerAsync(shape, output, windows, events, process, mask).ConfigureAwait(false);
             else await ClientAsync(shape, output, windows, events, process, mask).ConfigureAwait(false);
             return 0;
@@ -68,42 +68,19 @@ internal static partial class Program
         }
     }
 
-    private static Slot[] WindowPlan(bool audit)
-    {
-        var slots = new List<Slot>
-        {
-            new("cold", 1, true, false, false),
-            new("warmup", audit ? 128 : 512, true, false, false),
-            new("warm-control", 32, false, false, false),
-            new("warm-injection", 32, false, true, false),
-            new("control", 512, false, false, false),
-            new("injection", 128, false, true, false)
+    private static Slot[] WindowPlan() =>
+        new[] {
+            new Slot("cold", 1, true, false, false),
+            new Slot("warmup", 256, true, false, false),
+            new Slot("warm-control", 32, false, false, false),
+            new Slot("warm-injection", 32, false, true, false),
+            new Slot("control", 512, false, false, false),
+            new Slot("injection", 128, false, true, false),
+            new Slot("raw-1", 256, true, false, false),
+            new Slot("raw-2", 256, true, false, false),
+            new Slot("raw-3", 256, true, false, false),
+            new Slot("raw-4", 256, true, false, false)
         };
-        for (var i = 1; i <= (audit ? 1 : 4); i++)
-            slots.Add(new($"raw-{i}", audit ? 128 : 512, true, false, false));
-        return slots.ToArray();
-    }
-
-    // Fresh external one-shot probes measure host timer dispatch before and
-    // after a raw slice, not inside any RPC, CPU, or allocation bracket.
-    private static long[] CaptureReferenceCadence()
-    {
-        using var completed = new AutoResetEvent(false);
-        var samples = new long[16];
-        for (var i = 0; i < samples.Length; i++)
-        {
-            var start = Stopwatch.GetTimestamp();
-            using var timer = TimeProvider.System.CreateTimer(static state => ((AutoResetEvent)state!).Set(),
-                completed, TimeSpan.FromMilliseconds(1), Timeout.InfiniteTimeSpan);
-            if (!completed.WaitOne(TimeSpan.FromSeconds(2)))
-            {
-                timer.DisposeAsync().AsTask().GetAwaiter().GetResult();
-                throw new TimeoutException("Reference timer did not fire.");
-            }
-            samples[i] = Stopwatch.GetTimestamp() - start;
-        }
-        return samples;
-    }
 
     private static Func<long[]>? FindNativeAudit() =>
         typeof(RpcSession).Assembly.GetType("SharpLink.Runtime.NativeBatchAudit")
@@ -168,16 +145,7 @@ internal static partial class Program
             foreach (var w in slots)
             {
                 var initial = WaitDrain(capture);
-                var rawSlot = w.Kind.StartsWith("raw-", StringComparison.Ordinal);
-                long[]? cadenceBefore = null;
-                long[]? cadenceAfter = null;
                 events.Send("ready");
-                if (rawSlot)
-                {
-                    events.Wait("probe-start");
-                    cadenceBefore = CaptureReferenceCadence();
-                    events.Send("probe-done");
-                }
                 events.Wait("start");
                 var auditBefore = nativeAudit?.Invoke();
                 var cpu = Cpu(p);
@@ -198,14 +166,6 @@ internal static partial class Program
                 var stop = Stopwatch.GetTimestamp();
                 var cpuEnd = Cpu(p);
                 var timerCounts = NativeAuditDelta(auditBefore, nativeAudit?.Invoke());
-
-                if (rawSlot)
-                {
-                    events.Send("drained");
-                    events.Wait("peer-measured");
-                    cadenceAfter = CaptureReferenceCadence();
-                    events.Send("probe-done");
-                }
 
                 var h = baseline.GetCounts().Since(handlersStart);
                 var svc = service.Capture().Since(serviceStart);
@@ -235,10 +195,9 @@ internal static partial class Program
                 receipts.Add(new { w.Kind, Expected = n, Valid = valid && ValidRaw(s, w, before, logical, end, initial, final),
                     Raw = Raw(time, stop, cpu, cpuEnd, before, logical, end, initial, final),
                     Handler = counts, Service = svc, Interceptor = inter, Activity = activities, Meter = ms,
-                    Spill = spill, NativeTimerAudit = timerCounts, CadenceBefore = cadenceBefore, CadenceAfter = cadenceAfter });
+                    Spill = spill, NativeTimerAudit = timerCounts });
                 File.WriteAllText(Path.Combine(path, "server.progress.txt"), w.Kind);
-                if (!rawSlot)
-                    events.Send("drained");
+                events.Send("drained");
             }
             Save(path, "server.json", new { Meta = meta, Windows = receipts,
                 SystemClock = ReferenceEquals(session.RuntimeContext.TimeProvider, TimeProvider.System),
@@ -317,15 +276,6 @@ internal static partial class Program
             {
                 events.Wait("ready");
                 var initial = WaitDrain(capture);
-                var rawSlot = w.Kind.StartsWith("raw-", StringComparison.Ordinal);
-                long[]? cadenceBefore = null;
-                long[]? cadenceAfter = null;
-                if (rawSlot)
-                {
-                    events.Send("probe-start");
-                    cadenceBefore = CaptureReferenceCadence();
-                    events.Wait("probe-done");
-                }
                 var tapsStart = interceptor?.Capture() ?? default;
                 var customStart = retry?.Capture() ?? default;
                 var admissionStart = admit?.Capture() ?? default;
@@ -351,13 +301,6 @@ internal static partial class Program
                 var stop = Stopwatch.GetTimestamp();
                 var cpuEnd = Cpu(p);
                 var timerCounts = NativeAuditDelta(auditBefore, nativeAudit?.Invoke());
-
-                if (rawSlot)
-                {
-                    events.Send("peer-measured");
-                    cadenceAfter = CaptureReferenceCadence();
-                    events.Wait("probe-done");
-                }
 
                 var taps = interceptor?.Capture() ?? default;
                 var custom = retry?.Capture() ?? default;
@@ -400,8 +343,7 @@ internal static partial class Program
                     LogicalTicks = logicalStop - time, work.Completed, work.Success, work.Deadline, work.CallerCancel, work.ClientPending,
                     work.Items, WriterWaitArms = writerArms, Spill = spill, Error = work.Error?.ToString(),
                     Interceptor = inter, Policy = policy, Admission = admission,
-                    Activity = activities, Meter = ms, Latency = latency, NativeTimerAudit = timerCounts,
-                    CadenceBefore = cadenceBefore, CadenceAfter = cadenceAfter });
+                    Activity = activities, Meter = ms, Latency = latency, NativeTimerAudit = timerCounts });
                 File.WriteAllText(Path.Combine(path, "client.progress.txt"), w.Kind);
             }
             Save(path, "client.json", new { Meta = meta, Windows = receipts,
@@ -562,7 +504,7 @@ internal static partial class Program
         private readonly Dictionary<string, EventWaitHandle> _items = new(StringComparer.Ordinal);
         internal PeerEvents(string prefix, bool create)
         {
-            foreach (var name in new[] { "attached", "ready", "probe-start", "probe-done", "start", "ack", "logical", "drained", "peer-measured", "saved", "close" })
+            foreach (var name in new[] { "attached", "ready", "start", "ack", "logical", "drained", "saved", "close" })
                 _items.Add(name, create ? new EventWaitHandle(false, EventResetMode.AutoReset, prefix + name) :
                     EventWaitHandle.OpenExisting(prefix + name));
         }

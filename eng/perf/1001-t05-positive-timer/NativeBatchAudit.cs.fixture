@@ -1,41 +1,66 @@
+using System.Diagnostics;
 using System.Threading;
 
 namespace SharpLink.Runtime;
 
-// Separate audit builds only. One connected physical session per peer process.
-// Captured outside timing/GC brackets. No instrumentation in formal peers.
+// Validation-only, one connected physical session in each peer.
+// The same measurements run on both roles; no activation or hold of product callbacks.
 internal static class NativeBatchAudit
 {
-    // Native1, NativeOther, Pump1, PumpOther, PumpImmediate,
-    // ProducerWakes, DropsBeforeLowerBound, WinsBeforePostChangeUpperBound.
-    private static readonly long[] s_counts = new long[8];
+    // First 10: native1, native other, pump1, pump other, pump immediate,
+    // producer all, early drops, before-upper winners, actual installs, producer positive.
+    // Following 65 entries: start-to-winning-CAS whole QPC ms buckets (64 = >=64 ms).
+    private const int Dispatch = 10;
+    private const int LastBin = 64;
+    private static readonly long[] s_counts = new long[Dispatch + LastBin + 1];
     private static long s_dueMilliseconds;
     private static long s_dueUpperBound;
+    private static long s_qpcStart;
+
+    internal static void BeforeCandidateChange() => s_qpcStart = Stopwatch.GetTimestamp();
 
     internal static void Installed(long dueMilliseconds, long afterChange)
     {
-        // Both observed under the reusable timer's gate in this single session.
+        // The candidate data are protected by the single physical pump's timer gate.
         s_dueMilliseconds = dueMilliseconds;
         s_dueUpperBound = afterChange + dueMilliseconds;
     }
 
+    internal static void CountInstall() => Interlocked.Increment(ref s_counts[8]);
+
     internal static void CandidateWin(long nativeNow)
     {
-        StockWin(s_dueMilliseconds);
+        StockWin(s_dueMilliseconds, s_qpcStart);
         if (unchecked(nativeNow - s_dueUpperBound) < 0)
             Interlocked.Increment(ref s_counts[7]);
     }
 
-    internal static void StockWin(long dueMilliseconds)
+    internal static void StockWin(long dueMilliseconds, long start)
     {
-        if (dueMilliseconds > 0)
-            Interlocked.Increment(ref s_counts[dueMilliseconds == 1 ? 0 : 1]);
+        if (dueMilliseconds <= 0)
+            return;
+        Interlocked.Increment(ref s_counts[dueMilliseconds == 1 ? 0 : 1]);
+        if (dueMilliseconds == 1 && start > 0)
+        {
+            var elapsed = Stopwatch.GetTimestamp() - start;
+            if (elapsed >= 0)
+            {
+                var ms = elapsed * 1000 / Stopwatch.Frequency;
+                Interlocked.Increment(ref s_counts[Dispatch + (int)(ms >= LastBin ? LastBin : ms)]);
+            }
+        }
     }
 
     internal static void PumpExpiry(long dueMilliseconds)
         => Interlocked.Increment(ref s_counts[dueMilliseconds == 1 ? 2 : dueMilliseconds > 1 ? 3 : 4]);
 
-    internal static void ProducerWake() => Interlocked.Increment(ref s_counts[5]);
+    internal static void ProducerWake(bool positive)
+    {
+        Interlocked.Increment(ref s_counts[5]);
+        if (positive)
+            Interlocked.Increment(ref s_counts[9]);
+    }
+
     internal static void EarlyDrop() => Interlocked.Increment(ref s_counts[6]);
 
     internal static long[] Capture()

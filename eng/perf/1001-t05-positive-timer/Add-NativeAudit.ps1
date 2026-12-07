@@ -22,19 +22,31 @@ if($Arm -eq 'A'){
 '@ @'
         _ = Interlocked.CompareExchange(ref _deadline, null, deadline);
         if ((arm & PumpSourceBit) != 0)
-            NativeBatchAudit.StockWin(deadline.AuditMilliseconds);
+            NativeBatchAudit.StockWin(deadline.AuditMilliseconds, deadline.AuditStart);
         PublishResult(arm, signalled: false);
 '@
     $s=Replace-Once $s '        internal long ArmToken { get; }' @'
         internal long ArmToken { get; }
         internal long AuditMilliseconds => _timeout.Ticks / TimeSpan.TicksPerMillisecond;
+        private long _auditStart;
+        internal long AuditStart => Volatile.Read(ref _auditStart);
+'@
+    $s=Replace-Once $s '                _ = timer.Change(_timeout, Timeout.InfiniteTimeSpan);' @'
+                var auditPositive = (ArmToken & PumpSourceBit) != 0 && AuditMilliseconds > 0;
+                if (auditPositive)
+                    Volatile.Write(ref _auditStart, System.Diagnostics.Stopwatch.GetTimestamp());
+                if (timer.Change(_timeout, Timeout.InfiniteTimeSpan) && auditPositive)
+                    NativeBatchAudit.CountInstall();
 '@
     Save-Source $file $s
 }else{
     $file='WakeupSignal.ReusablePositiveDeadline.cs'
     $s=Read-Source $file
     $s=Replace-Once $s '                _timer.Change(TimeSpan.FromMilliseconds(dueMilliseconds), Timeout.InfiniteTimeSpan);' @'
-                _timer.Change(TimeSpan.FromMilliseconds(dueMilliseconds), Timeout.InfiniteTimeSpan);
+                NativeBatchAudit.BeforeCandidateChange();
+                var auditInstalled = _timer.Change(TimeSpan.FromMilliseconds(dueMilliseconds), Timeout.InfiniteTimeSpan);
+                if (auditInstalled)
+                    NativeBatchAudit.CountInstall();
                 // BCL samples inside Change: this post-read gives an upper bound on actual due.
                 NativeBatchAudit.Installed(dueMilliseconds, ReadTimerMilliseconds());
 '@
@@ -72,7 +84,7 @@ $s=Replace-Once $s @'
                                 break;
 '@ @'
                             if (woke)
-                                NativeBatchAudit.ProducerWake();
+                                NativeBatchAudit.ProducerWake(delay.Ticks >= TimeSpan.TicksPerMillisecond);
                             if (ReferenceEquals(policy, _flushPolicyState.Capture()) &&
                                 !woke && remaining <= MaximumTimerDelay)
                             {
