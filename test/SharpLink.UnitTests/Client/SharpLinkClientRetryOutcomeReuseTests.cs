@@ -48,7 +48,11 @@ public sealed class SharpLinkClientRetryOutcomeReuseTests
         Ensure(retryPolicy.Contexts[1].Elapsed == TimeSpan.Zero,
             "attempt two elapsed time must restart when the outcome state is reused");
         Ensure(admission.AcquireCount == 3, "admission should evaluate all three attempts");
-        Ensure(admission.ReportCount == 2, "only the two admitted attempts should report outcomes");
+        Ensure(admission.ReportCount == 2 && admission.Reports.SequenceEqual(new[]
+        {
+            (1L, SharpLinkEndpointOutcomeKind.RemoteError),
+            (3L, SharpLinkEndpointOutcomeKind.Success)
+        }), "only the admitted attempts report, with their original tokens and terminal outcomes");
 
         await VerifyPooledOutcomeWithPolicyUpdateAsync();
     }
@@ -152,8 +156,9 @@ public sealed class SharpLinkClientRetryOutcomeReuseTests
     {
         public int AcquireCount { get; private set; }
         public int ReportCount { get; private set; }
-        public long LastToken { get; private set; }
-        public SharpLinkEndpointOutcomeKind? LastKind { get; private set; }
+        public List<(long Token, SharpLinkEndpointOutcomeKind Kind)> Reports { get; } = [];
+        public long LastToken => Reports[^1].Token;
+        public SharpLinkEndpointOutcomeKind LastKind => Reports[^1].Kind;
 
         public SharpLinkEndpointAdmissionDecision TryAcquire(
             in SharpLinkEndpointCandidate endpoint,
@@ -168,8 +173,7 @@ public sealed class SharpLinkClientRetryOutcomeReuseTests
         public void Report(in SharpLinkEndpointOutcome outcome, long token)
         {
             ReportCount++;
-            LastToken = token;
-            LastKind = outcome.Kind;
+            Reports.Add((token, outcome.Kind));
             if (throwOnReport)
                 throw new InvalidOperationException("Injected admission report failure.");
         }
