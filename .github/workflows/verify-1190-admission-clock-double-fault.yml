@@ -1,0 +1,32 @@
+name: Verify 1190 admission clock recovery
+permissions:
+  contents: read
+on:
+  push:
+    branches:
+      - 'validation/1190-admission-clock-double-fault'
+jobs:
+  admission-clock-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - uses: ./.github/actions/setup-dotnet
+      - name: Verify candidate source and restore focused project
+        shell: bash
+        run: |
+          git diff --exit-code 3ad933d8c39c9e8d024f1c745a0bb0945fa16da0 HEAD -- src test
+          dotnet restore test/SharpLink.UnitTests/SharpLink.UnitTests.csproj
+      - name: Run deadline arbitration and admission initialization regressions
+        shell: bash
+        run: |
+          set -o pipefail
+          dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj \
+            -c Release --framework net10.0 --no-restore \
+            --treenode-filter '/*/*/AdmissionDeadlineWaitArbitrationTests/*' | tee /tmp/sharplink-1190-focused.log
+          grep -Eq '^ +succeeded: [1-9][0-9]*' /tmp/sharplink-1190-focused.log
