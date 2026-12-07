@@ -161,15 +161,22 @@ internal sealed partial class SharpLinkClient
         if (_shutdownCts.IsCancellationRequested)
             throw CreateConnectionClosedException("Client has stopped.");
 
-        using var linkedCancellation =
-            CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdownCts.Token);
+        var shutdownToken = _shutdownCts.Token;
+        var timeProvider = _runtimeContext.TimeProvider;
+        // With no independent caller cancellation, a single timed system-clock slice
+        // can use the shutdown token directly without changing the timer's arbitration.
+        using var linkedCancellation = !cancellationToken.CanBeCanceled && deadline.HasValue &&
+            delay.Ticks >= TimeSpan.TicksPerMillisecond && delay <= SharpLinkTimer.MaximumDelay &&
+            ReferenceEquals(timeProvider, TimeProvider.System)
+            ? null
+            : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, shutdownToken);
         try
         {
             if (!await SharpLinkTimer.DelayAsync(
                     delay,
                     deadline,
-                    _runtimeContext.TimeProvider,
-                    linkedCancellation.Token).ConfigureAwait(false))
+                    timeProvider,
+                    linkedCancellation is null ? shutdownToken : linkedCancellation.Token).ConfigureAwait(false))
             {
                 throw CreateDeadlineExceededException();
             }

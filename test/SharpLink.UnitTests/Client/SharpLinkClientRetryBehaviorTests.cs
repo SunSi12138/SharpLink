@@ -203,6 +203,58 @@ public sealed class SharpLinkClientRetryBehaviorTests
     }
 
     [Test]
+    public async Task TimedSystemRetryWaitShouldHonorDeadlineAndClientShutdown()
+    {
+        var clock = TimeProvider.System;
+        await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory(),
+            builder => builder.UseTimeProvider(clock));
+        var backoff = TimeSpan.FromSeconds(30);
+
+        var deadline = RpcDeadline.Create(TimeSpan.FromMilliseconds(50), clock);
+        var deadlineError = await EnsureThrows<SharpLinkException>(
+            WaitForRetryAsync(client, backoff, deadline, CancellationToken.None).AsTask()
+                .WaitAsync(TimeSpan.FromSeconds(5)));
+        Ensure(deadlineError.Code == SharpLinkErrorCode.DeadlineExceeded,
+            "the independent deadline must wake the retry before the longer backoff");
+
+        var laterDeadline = RpcDeadline.Create(TimeSpan.FromMinutes(1), clock);
+        var waiting = WaitForRetryAsync(client, backoff, laterDeadline, CancellationToken.None);
+        Ensure(!waiting.IsCompleted, "the eligible timed retry must be waiting when the client stops");
+        var stopping = client.StopAsync().AsTask();
+        var shutdownError = await EnsureThrows<SharpLinkException>(
+            waiting.AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
+        await stopping.WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(shutdownError.Code == SharpLinkErrorCode.ConnectionClosed,
+            "shutdown during the retry must keep the ConnectionClosed outcome");
+
+        var stoppedError = await EnsureThrows<SharpLinkException>(
+            WaitForRetryAsync(client, backoff, deadline, CancellationToken.None).AsTask());
+        Ensure(stoppedError.Code == SharpLinkErrorCode.ConnectionClosed,
+            "a client already stopped at entry must retain priority over an expired deadline");
+    }
+
+    [Test]
+    public async Task TimedSystemRetryWaitShouldStillObserveIndependentCallerCancellation()
+    {
+        var clock = TimeProvider.System;
+        await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory(),
+            builder => builder.UseTimeProvider(clock));
+        var deadline = RpcDeadline.Create(TimeSpan.FromMinutes(1), clock);
+        using var caller = new CancellationTokenSource();
+        var waiting = WaitForRetryAsync(client, TimeSpan.FromSeconds(30), deadline, caller.Token);
+        Ensure(!waiting.IsCompleted, "the retry must wait before the caller cancels");
+        caller.Cancel();
+        var canceled = await EnsureThrows<OperationCanceledException>(
+            waiting.AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
+        Ensure(canceled.CancellationToken.IsCancellationRequested,
+            "the independent caller must cancel its wait, rather than report a client shutdown");
+    }
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "DelayForRetryOrAdmissionAsync")]
+    private static extern ValueTask WaitForRetryAsync(SharpLinkClient client, TimeSpan delay,
+        RpcDeadline deadline, CancellationToken cancellationToken);
+
+    [Test]
     public async Task LogicalInvocationShouldRemainActiveBetweenRetryAttempts()
     {
         var transport = new TestClientTransportFactory();
