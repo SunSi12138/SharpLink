@@ -398,7 +398,7 @@ internal sealed partial class SharpLinkServer
             }
 
             handoff.Enabled &= (reusePlainPermit ||
-                (!isCompressed && admissionProgram is null && facts.Descriptor.Kind == RpcMethodKind.ServerStreaming)) &&
+                (!isCompressed && admissionProgram is null && (flags & ProtocolV2FrameFlags.HasReturn) == 0)) &&
                 !moduleCancellation.CanBeCanceled;
             return ContinueRpcDispatchCore(
                 connection,
