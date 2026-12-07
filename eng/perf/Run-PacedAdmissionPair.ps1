@@ -85,7 +85,7 @@ function Build-Arm([string] $label, [string] $checkout) {
 
 function Start-Peer([string] $label, [string] $checkout, [string] $role, [int] $port = 0) {
     $options = [Diagnostics.ProcessStartInfo]::new()
-    $options.FileName = (Get-Command dotnet -CommandType Application).Source
+    $options.FileName = (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source
     $options.UseShellExecute = $false
     $options.CreateNoWindow = $true
     $options.RedirectStandardInput = $options.RedirectStandardOutput = $options.RedirectStandardError = $true
