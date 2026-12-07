@@ -478,7 +478,8 @@ internal sealed partial class SharpLinkServer
             var handoff = new DetachedResponseHandoff(detachResponse);
             try
             {
-                var request = ReadRequestEnvelope(connection.Session, payload, flags);
+                var request = ServerRequestEnvelopeReader.ReadFromLoop(
+                    connection, payload, flags, _protocolOptions.MaxMetadataBytes, _runtimeContext.TimeProvider);
                 var preparation = connection.NStudyBindings.BorrowDispatch(request.InterfaceHash, request.MethodHash,
                     out bindingUse);
                 var admissionProgram = CaptureAdmissionProgram(requestId);

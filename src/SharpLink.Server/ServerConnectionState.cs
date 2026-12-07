@@ -23,6 +23,7 @@ internal sealed partial class ServerConnectionState
     private readonly ConcurrentDictionary<ServiceRegistration, ConnectionServiceEntry> _services = [];
     private SharpLinkAuthenticationContext? _authenticationContext;
     private SharpLinkCallContextSnapshot? _defaultCallContext;
+    private ReadLoopMetadataCache? _readLoopMetadata;
     private long _lastAcceptedRequestId;
     private int _activeCalls;
     private int _lifecycleState = (int)ServerConnectionLifecycleState.Handshaking;
@@ -91,6 +92,56 @@ internal sealed partial class ServerConnectionState
             metadata);
     }
 
+    // Only the original read loop calls this before dispatch can suspend.
+    // Keep at most one validated small prefix; queued/decoded fallbacks parse on their own.
+    internal SharpLinkMetadata DecodeReadLoopMetadata(ReadOnlySequence<byte> payload)
+    {
+        if (!payload.IsSingleSegment || payload.Length > ReadLoopMetadataCache.MaxWireBytes)
+            return ProtocolV2PayloadCodec.ReadMetadata(payload);
+
+        var bytes = payload.FirstSpan;
+        var cache = _readLoopMetadata;
+        if (cache is not null && cache.Matches(bytes))
+            return cache.Metadata;
+
+        var metadata = ProtocolV2PayloadCodec.ReadMetadata(payload);
+        if (cache is null)
+            _readLoopMetadata = new ReadLoopMetadataCache(bytes, metadata);
+        else
+            cache.Replace(bytes, metadata);
+        return metadata;
+    }
+
+    private sealed class ReadLoopMetadataCache
+    {
+        // Applies to retained bytes only, not to the configured wire limit.
+        internal const int MaxWireBytes = 128;
+        private readonly byte[] _wire = new byte[MaxWireBytes];
+        private int _length;
+
+        internal ReadLoopMetadataCache(ReadOnlySpan<byte> wire, SharpLinkMetadata metadata)
+        {
+            wire.CopyTo(_wire);
+            _length = wire.Length;
+            Metadata = metadata;
+        }
+
+        internal SharpLinkMetadata Metadata { get; private set; }
+
+        internal bool Matches(ReadOnlySpan<byte> wire) => wire.SequenceEqual(_wire.AsSpan(0, _length));
+
+        internal void Replace(ReadOnlySpan<byte> wire, SharpLinkMetadata metadata)
+        {
+            wire.CopyTo(_wire);
+            if (wire.Length < _length)
+                _wire.AsSpan(wire.Length, _length - wire.Length).Clear();
+            _length = wire.Length;
+            Metadata = metadata;
+        }
+
+        internal void ClearWire() => _wire.AsSpan(0, _length).Clear();
+    }
+
     internal StripedLongMap<ServerCallCancellationState> CallCancellations { get; }
 
     internal ServerCallDeadlineScheduler DeadlineScheduler { get; }
@@ -143,7 +194,11 @@ internal sealed partial class ServerConnectionState
     internal void MarkSessionLoopCompleted()
     {
         if (Interlocked.Exchange(ref _sessionLoopState, 2) == 1)
+        {
+            _readLoopMetadata?.ClearWire();
+            _readLoopMetadata = null;
             _sessionLoopCompleted.TrySetResult();
+        }
     }
 
     internal bool MarkReady(SharpLinkAuthenticationContext? authenticationContext)
