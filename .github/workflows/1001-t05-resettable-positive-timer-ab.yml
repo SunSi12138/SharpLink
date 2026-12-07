@@ -1,7 +1,7 @@
-name: T05 df0f81d2 natural timer c1 diagnosis
+name: T05 df0f81d2 natural c1 diagnosis with immediate stock server
 on:
   push:
-    branches: [codex/1001-t05-natural-c1-20261208]
+    branches: [codex/1001-t05-c1-immediate-stock-20261208]
 permissions:
   contents: read
 jobs:
@@ -22,13 +22,13 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-dotnet
-      - name: Isolate native-only c1; verify each physical flush before the next offer
+      - name: Isolate the client native timer against an immediate-flush stock server
         run: ./eng/perf/1001-t05-positive-timer/Run-Hosted.ps1 -Lane ${{ matrix.lane }}
       - name: Preserve raw successes and failures
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: transport-t05-natural-c1-${{ matrix.lane }}
-          path: ${{ runner.temp }}/transport-t05-natural-c1-${{ matrix.lane }}/receipts/
+          name: transport-t05-c1-immediate-stock-${{ matrix.lane }}
+          path: ${{ runner.temp }}/transport-t05-c1-immediate-stock-${{ matrix.lane }}/receipts/
           if-no-files-found: warn
           retention-days: 14

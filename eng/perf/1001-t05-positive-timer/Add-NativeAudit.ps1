@@ -112,7 +112,18 @@ $s=Replace-Once $s @'
 
                     await FlushAndReleaseAsync(pending).ConfigureAwait(false);
                     if (auditNativeOneEnded)
-                        NativeBatchAudit.NaturalFlushReleased();
+                        NativeBatchAudit.RecordPhysicalFlush();
+'@
+$s=Replace-Once $s @'
+                            await FlushAndReleaseAsync(pending).ConfigureAwait(false);
+                            bytesAccumulated = 0;
+                            batchStartTimestamp = 0;
+'@ @'
+                            await FlushAndReleaseAsync(pending).ConfigureAwait(false);
+                            if (flushPolicy.FlushSizeThreshold == 1 && frame.Length >= 1)
+                                NativeBatchAudit.RecordPhysicalFlush();
+                            bytesAccumulated = 0;
+                            batchStartTimestamp = 0;
 '@
 Save-Source $file $s
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'NativeBatchAudit.cs.fixture') -Destination (Join-Path $folder 'NativeBatchAudit.cs')

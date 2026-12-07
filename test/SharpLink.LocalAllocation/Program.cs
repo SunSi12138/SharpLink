@@ -124,8 +124,10 @@ internal static partial class Program
         if (pipeName is null) builder.UseTcp(0, IPAddress.Loopback);
         else builder.UseSharedMemory(pipeName, s.Spill ? ConfigureSpillRing : null);
         if (s.BatchWindow)
+            // The one-byte threshold flushes every nonempty frame on the stock
+            // server. Keep the public profile, transport and clock unchanged.
             builder.UseRpcSessionFlush(
-                RpcSessionFlushOptions.Default.FlushSizeThreshold, s.BatchMaxLatency);
+                s.NaturalBatch ? 1 : RpcSessionFlushOptions.Default.FlushSizeThreshold, s.BatchMaxLatency);
         builder.ReplaceService<IRpcAllocationBaseline>(baseline);
         builder.ReplaceService<ILocalModes>(service);
         if (interceptor is not null) builder.AddInterceptor(interceptor);
@@ -159,7 +161,11 @@ internal static partial class Program
                 shmReader?.HasPendingDataWait);
         }
         var capture = (Func<Drain>)DrainServer;
-        var meta = Metadata(s, p, mask, session, conn.NStudyPhysicalIdentity, meter, pipeName);
+        var serverPolicy = s.NaturalBatch ? server.GetRpcSessionFlushPolicySnapshot() : (SharpLinkRpcSessionFlushPolicySnapshot?)null;
+        if (serverPolicy is { } observed &&
+            (observed.FlushSizeThreshold != 1 || observed.MaxLatency != s.BatchMaxLatency))
+            throw new InvalidOperationException("Stock server did not publish the immediate threshold.");
+        var meta = Metadata(s, p, mask, session, conn.NStudyPhysicalIdentity, meter, pipeName, serverPolicy);
         try
         {
             foreach (var w in slots)
@@ -494,14 +500,16 @@ internal static partial class Program
     }
 
     private static object Metadata(Shape s, Process p, ulong mask, RpcSession session, Guid physical, LocalMeter meter,
-        string? pipeName) =>
+        string? pipeName, SharpLinkRpcSessionFlushPolicySnapshot? observedPolicy = null) =>
         new { Mode = s.Name, s.Concurrency, Pid = p.Id, Mask = mask, Processors = Environment.ProcessorCount, Stopwatch.Frequency,
             Framework = RuntimeInformation.FrameworkDescription, Runtime = Environment.Version.ToString(),
             Architecture = RuntimeInformation.ProcessArchitecture.ToString(), OS = RuntimeInformation.OSDescription,
             ServerGC = GCSettings.IsServerGC, Tiering = Environment.GetEnvironmentVariable("DOTNET_TieredCompilation"),
             Transport = pipeName is null ? "TCP loopback" : "Windows SHM", SharedMemoryName = pipeName,
-            BatchSizeThreshold = s.BatchWindow ? RpcSessionFlushOptions.Default.FlushSizeThreshold : (int?)null,
-            BatchMaxLatencyMs = s.BatchWindow ? s.BatchMaxLatency.TotalMilliseconds : (double?)null,
+            BatchSizeThreshold = observedPolicy?.FlushSizeThreshold ??
+                (s.BatchWindow ? RpcSessionFlushOptions.Default.FlushSizeThreshold : (int?)null),
+            BatchMaxLatencyMs = observedPolicy?.MaxLatency.TotalMilliseconds ??
+                (s.BatchWindow ? s.BatchMaxLatency.TotalMilliseconds : (double?)null),
             LocalEndPoint = session.LocalEndPoint?.ToString(),
             RemoteEndPoint = session.RemoteEndPoint?.ToString(), PhysicalSession = physical, session.Id,
             Protocol = session.NegotiatedOptions?.ProtocolMinorVersion, Capabilities = session.NegotiatedCapabilities.ToString(),

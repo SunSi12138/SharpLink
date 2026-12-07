@@ -9,7 +9,7 @@ $hosted = $env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'githu
 if (!$hosted -and !$PrepareOnly) { throw 'Timed peer roles may only run on a GitHub-hosted Windows runner.' }
 if (!$OutputBase) { $OutputBase = $env:RUNNER_TEMP }
 if (!$OutputBase) { throw 'Set a separate output root for any local build-only check.' }
-$root = Join-Path $OutputBase "transport-t05-natural-c1-$Lane"
+$root = Join-Path $OutputBase "transport-t05-c1-immediate-stock-$Lane"
 if (Test-Path -LiteralPath $root) { throw "Preserve existing receipts: $root" }
 $receipts = Join-Path $root 'receipts'
 [void][IO.Directory]::CreateDirectory($receipts)
@@ -23,7 +23,7 @@ $archive = Join-Path $root 'stock.tar'
 $env:DOTNET_TieredCompilation = '0'
 $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
 $spec = [ordered]@{Profile='shm-batch-native1-c1'; Fixture='SharpLink.LocalAllocation'; N=512; Blocks=4; Warmup=512
-    C=1; ConfiguredLatencyMs=2; NativeDueMs=1; Threshold=16384}
+    C=1; ConfiguredLatencyMs=2; NativeDueMs=1; ClientThreshold=16384; ServerThreshold=1}
 $limits = [ordered]@{
     MinDominantDispatch=0.90; MaxFineShareDelta=0.05
     MinMatchedSlices=3; MaxCycleRatio=1.03; MinCycleRatio=0.97
@@ -131,6 +131,18 @@ function Window-Cadence($w, [string]$role) {
     }
 }
 
+# This stock role must release directly from its one-byte threshold and must
+# never arm the timed wait, win expiry, or use the timed producer path.
+function Server-ImmediateWitness($w) {
+    $v=@($w.NativeTimerAudit)
+    [pscustomobject]@{
+        Role='server'; Mode='immediate-threshold'; TimerCounterLength=$v.Count
+        NativeOne=$v[0]; NativeOther=$v[1]; PumpOne=$v[2]; PumpOther=$v[3]
+        PumpImmediate=$v[4]; ProducerAll=$v[5]; Installs=$v[8]
+        Valid=($v.Count -eq 75 -and @($v | Where-Object { $_ -ne 0 }).Count -eq 0)
+    }
+}
+
 # The peers share Stopwatch's system QPC. There is no per-call cross-process
 # handshake or trace-derived gating of the timer in the measured binaries.
 function Test-Physical($client, $server, [int]$n) {
@@ -166,8 +178,7 @@ function Compare-Natural($a,$x,[string]$order) {
         $aa=$a.Blocks[$i]; $xx=$x.Blocks[$i]
         $pure=$aa.Physical.Valid -and $xx.Physical.Valid -and $aa.ClientCadence.Valid -and $xx.ClientCadence.Valid -and
             $aa.ServerCadence.Valid -and $xx.ServerCadence.Valid
-        $match=$pure -and (Test-DispatchMatch $aa.ClientCadence $xx.ClientCadence) -and
-            (Test-DispatchMatch $aa.ServerCadence $xx.ServerCadence)
+        $match=$pure -and (Test-DispatchMatch $aa.ClientCadence $xx.ClientCadence)
         [pscustomobject]@{
             Index=$aa.Index;Pure=$pure;Matched=$match;Completed=$aa.Completed
             StockClientCycles=$aa.ClientCycles;CandidateClientCycles=$xx.ClientCycles
@@ -192,7 +203,7 @@ function Compare-Natural($a,$x,[string]$order) {
 function Invoke-Cell([string]$clientExe,[string]$stockServerExe,[string]$name,[ValidateSet('A','X')][string]$case) {
     $folder = Join-Path $receipts $name
     [void][IO.Directory]::CreateDirectory($folder)
-    $prefix = 'Local\SharpLinkHostedNaturalC1-' + [guid]::NewGuid().ToString('N') + '-'
+    $prefix = 'Local\SharpLinkHostedImmediateStockC1-' + [guid]::NewGuid().ToString('N') + '-'
     $s = $null; $c = $null
     try {
         $s = Start-Peer $stockServerExe server $folder $prefix 'hosted-role-diag'
@@ -225,11 +236,12 @@ function Invoke-Cell([string]$clientExe,[string]$stockServerExe,[string]$name,[V
         [Guid]$cj.Meta.PhysicalSession -eq [Guid]::Empty -or $cj.Meta.Runtime -ne $sj.Meta.Runtime -or
         $cj.Meta.Mask -ne $sj.Meta.Mask -or $cj.Meta.Processors -ne $sj.Meta.Processors -or
         $cj.Meta.Frequency -le 0 -or $cj.Meta.Frequency -ne $sj.Meta.Frequency -or
+        $cj.Meta.BatchSizeThreshold -ne $spec.ClientThreshold -or $sj.Meta.BatchSizeThreshold -ne $spec.ServerThreshold -or
         ($cj.Windows.Kind -join ',') -ne ($expected -join ',') -or ($sj.Windows.Kind -join ',') -ne ($expected -join ',') -or
         $cj.Windows[1].Success -ne $spec.Warmup -or $sj.Windows[1].Handler.Calls -ne $spec.Warmup -or
         @(@($cj.Meta,$sj.Meta) | Where-Object {
             $_.Mode -ne $spec.Profile -or $_.Transport -ne 'Windows SHM' -or $_.SharedMemoryName -ne $link -or
-            ($_.BatchMaxLatencyMs -ne $spec.ConfiguredLatencyMs -or $_.BatchSizeThreshold -ne $spec.Threshold) -or $_.Concurrency -ne $spec.C -or $_.Tiering -ne '0' -or
+            $_.BatchMaxLatencyMs -ne $spec.ConfiguredLatencyMs -or $_.Concurrency -ne $spec.C -or $_.Tiering -ne '0' -or
             $_.Architecture -ne 'X64' -or $_.Runtime -notlike '10.0.*'
         }).Count -or @($cj.Windows + $sj.Windows | Where-Object { !$_.Valid }).Count) {
         throw "$name did not verify the hosted SHM shape, controls, counts and drain"
@@ -248,7 +260,7 @@ function Invoke-Cell([string]$clientExe,[string]$stockServerExe,[string]$name,[V
             Index=$i;Completed=$n;LogicalTicks=$a.LogicalTicks;ClientCpuTicks=$a.Raw.CpuTicks;ServerCpuTicks=$b.Raw.CpuTicks
             ClientCycles=$a.CpuCycles;ServerCycles=$b.CpuCycles
             ClientBytes=$a.Raw.Bytes;ServerBytes=$b.Raw.Bytes;AfterLogicalBytes=$a.Raw.TailBytes+$b.Raw.TailBytes
-            ClientCadence=Window-Cadence $a client;ServerCadence=Window-Cadence $b server
+            ClientCadence=Window-Cadence $a client;ServerCadence=Server-ImmediateWitness $b
             Physical=Test-Physical $a $b $n
         }
     }
@@ -266,8 +278,8 @@ try {
         Lane=$Lane;Base=$base;ParentTree=$tree;ExactPRHead=$product;SourceHead=(git -C $repo rev-parse HEAD)
         Spec=$spec;Limits=$limits;RunId=$env:GITHUB_RUN_ID;RunAttempt=$env:GITHUB_RUN_ATTEMPT
         RunnerName=$env:RUNNER_NAME;ImageOS=$env:ImageOS;ImageVersion=$env:ImageVersion;Sdk=(dotnet --version)
-        PerfOrder='AX then XA; A = stock/stock, X = candidate client/stock server. Both roles audited; no fault or timing hook.'
-        Audit='c1 only. Per role and slice: exactly one actual install, natural 1ms winner and released physical flush per RPC, zero producer wakes. Cross-process QPC proves both physical releases before every following offer. Same-ordinal stable cadence and quarter proportions are mandatory. Not c8 qualification.'
+        PerfOrder='AX then XA; A = stock/stock, X = candidate client/stock server; server uses threshold 1 in both. Both roles audited; no fault or timing hook.'
+        Audit='c1 only. Client: exactly one actual install, natural 1ms winner and released physical flush per RPC, zero producer wakes. Stock server: one immediate threshold release per RPC and zero timed-arm counters. QPC proves both releases before every following offer. Matched client cadence still requires the original category, fine share and quarter limits. Not c8 qualification.'
         Measure='QueryProcessCycleTime per peer is the role localization measure, not converted into time. Keep TotalProcessorTime only as a diagnostic because the first stock run gave empty interior deltas.'
 
     })
