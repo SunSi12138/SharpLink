@@ -535,7 +535,19 @@ internal readonly struct ServiceLease : IAsyncDisposable
 
     internal readonly struct InvocationScopeCleanup(IServiceScope? scope, object? ownedService)
     {
-        internal ValueTask DisposeAsync() => DisposeAsyncCore(scope, ownedService, default);
+        private static readonly object StartedDisposal = new();
+
+        // When this scope is paired with a ValueTask for an already-started
+        // owned disposal, the original service is no longer needed.
+        internal IServiceScope? StartedOwnedDisposalScope => ReferenceEquals(ownedService, StartedDisposal) ? scope : null;
+
+        internal InvocationScopeCleanup WithStartedOwnedDisposal() => new(scope, StartedDisposal);
+
+        internal ValueTask DisposeAsync()
+        {
+            System.Diagnostics.Debug.Assert(StartedOwnedDisposalScope is null);
+            return DisposeAsyncCore(scope, ownedService, default);
+        }
 
         internal bool TryGetOwnedAsyncDisposal(
             [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out IServiceScope? providerScope,

@@ -14,7 +14,6 @@ internal sealed partial class ServerCallCancellationState
     private ExecutionContext? _readyDetachedExecutionContext;
     private SharpLinkCallContextSnapshot? _readyCallContext;
     private DeferredCallServiceScope _readyServiceScope;
-    private IServiceScope? _readyOwnedDisposalScope;
     private ServerConnectionState? _readyConnection;
     private StripedLongMap<ServerCallCancellationState>? _readyCancellationMap;
     private IRpcByteBufferWriter? _readyWriter;
@@ -48,13 +47,12 @@ internal sealed partial class ServerCallCancellationState
 
     internal bool HasReadyInvocationForDiagnostics => _readyConnection is not null;
     internal bool HasReadyServiceScopeForDiagnostics
-        => _readyServiceScope.Context is not null && _readyOwnedDisposalScope is null;
-    internal bool HasReadyOwnedDisposalForDiagnostics => _readyOwnedDisposalScope is not null;
+        => _readyServiceScope.Context is not null && _readyServiceScope.Cleanup.StartedOwnedDisposalScope is null;
+    internal bool HasReadyOwnedDisposalForDiagnostics => _readyServiceScope.Cleanup.StartedOwnedDisposalScope is not null;
 
     internal void AttachReadyServiceScope(in DeferredCallServiceScope deferredScope)
     {
-        System.Diagnostics.Debug.Assert(_readyOwnedDisposalScope is null &&
-            _readyServiceScope.Context is null && deferredScope.Context is not null);
+        System.Diagnostics.Debug.Assert(_readyServiceScope.Context is null && deferredScope.Context is not null);
         _readyServiceScope = deferredScope;
     }
 
@@ -118,9 +116,8 @@ internal sealed partial class ServerCallCancellationState
         ExecutionContext.Restore(context);
         var scope = _readyServiceScope;
         _readyServiceScope = default;
-        if (_readyOwnedDisposalScope is { } startedScope)
+        if (scope.Cleanup.StartedOwnedDisposalScope is { } startedScope)
         {
-            _readyOwnedDisposalScope = null;
             _detachedResponse = ServiceLease.FinishStartedCallDisposalAsync(
                 startedScope, default, ConsumeCompletedValueTask(_detachedResponse));
             return false;
@@ -131,45 +128,16 @@ internal sealed partial class ServerCallCancellationState
             _detachedResponse = SharpLinkServer.FinishFailedReadyCallServiceScope(scope.Cleanup, handlerFailure);
             return false;
         }
-        if (!scope.Cleanup.TryGetOwnedAsyncDisposal(out var providerScope, out var service))
-        {
-            _detachedResponse = scope.Cleanup.DisposeAsync();
+        var disposal = SharpLinkServer.StartReadyServiceDisposal(scope.Cleanup);
+        _detachedResponse = disposal.Invocation;
+        if (disposal.DeferredScope.Context is null)
             return false;
-        }
 
-        ValueTask disposal = default;
-        Exception? failure = null;
-        ExecutionContext? continuationContext = null;
-        var pending = false;
-        try
-        {
-            disposal = service.DisposeAsync();
-            pending = !disposal.IsCompleted;
-            if (pending)
-                continuationContext = ExecutionContext.Capture();
-            else
-                disposal.GetAwaiter().GetResult();
-        }
-        catch (Exception exception)
-        {
-            pending = false;
-            failure = exception;
-        }
-
-        if (continuationContext is not null)
-        {
-            _readyOwnedDisposalScope = providerScope;
-            _readyServiceScope = new(default, continuationContext);
-            _detachedResponse = disposal;
-            // A synchronous callback may complete and return this owner. The
-            // async entry returns a stack-local result; do not touch fields.
-            WaitForReadyInvocation(disposal);
-            return true;
-        }
-
-        _detachedResponse = ServiceLease.FinishStartedCallDisposalAsync(
-            providerScope, pending ? disposal : default, failure);
-        return false;
+        _readyServiceScope = disposal.DeferredScope;
+        // A synchronous callback may complete and return this owner. The
+        // async entry returns a stack-local result; do not touch fields.
+        WaitForReadyInvocation(disposal.Invocation);
+        return true;
     }
 #pragma warning restore CS1998
 
