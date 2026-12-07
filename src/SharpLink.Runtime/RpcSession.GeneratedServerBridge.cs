@@ -111,16 +111,21 @@ internal sealed partial class RpcSession
                     }
                     else
                     {
-                        var sendTask = send.AsTask();
+                        var lifetimeToken = lifetimeCancellation.Token;
+                        var systemClock = ReferenceEquals(deadlineTimeProvider, TimeProvider.System);
+                        var sendTask = systemClock && exactSizeCodec is null && !send.IsCompleted
+                            ? null
+                            : send.AsTask();
                         try
                         {
-                            var lifetimeToken = lifetimeCancellation.Token;
                             bool completed;
-                            if (ReferenceEquals(deadlineTimeProvider, TimeProvider.System))
+                            if (systemClock)
                             {
                                 try
                                 {
-                                    completed = sendDeadline.TryStartWait(sendTask, deadline, lifetimeToken, out var readiness);
+                                    completed = sendTask is null
+                                        ? sendDeadline.TryStartWait(send, deadline, lifetimeToken, out var readiness)
+                                        : sendDeadline.TryStartWait(sendTask, deadline, lifetimeToken, out readiness);
                                     if (completed)
                                     {
                                         await readiness.ConfigureAwait(false);
@@ -132,7 +137,7 @@ internal sealed partial class RpcSession
                             else
                             {
                                 completed = await SharpLinkTimer.WaitForCustomGeneratedSendAsync(
-                                    sendTask, deadline, deadlineTimeProvider,
+                                    sendTask!, deadline, deadlineTimeProvider,
                                     lifetimeToken).ConfigureAwait(false);
                             }
 
@@ -140,23 +145,27 @@ internal sealed partial class RpcSession
                             {
                                 deadlineWon = true;
                                 TryCancelGeneratedLifetime(lifetimeCancellation);
-                                stream = RetainGeneratedPhysicalWork(stream, sendTask);
+                                var work = sendTask ?? sendDeadline.RetainPendingSource() ?? Task.CompletedTask;
+                                stream = RetainGeneratedPhysicalWork(stream, work);
                                 hasPhysicalTail = true;
                                 throw CreateGeneratedStreamDeadlineExceededException();
                             }
                         }
                         catch when (!hasPhysicalTail)
                         {
-                            if (!sendTask.IsCompleted)
+                            var work = sendTask is null
+                                ? sendDeadline.RetainPendingSource()
+                                : sendTask.IsCompleted ? null : sendTask;
+                            if (work is not null)
                             {
-                                stream = RetainGeneratedPhysicalWork(stream, sendTask);
+                                stream = RetainGeneratedPhysicalWork(stream, work);
                                 hasPhysicalTail = true;
                             }
                             else
                             {
-                                // A send can fault after the wait selects cancellation
-                                // but before the pump decides whether a physical join is needed.
-                                _ = sendTask.Exception;
+                                // A Task-backed send can fault after cancellation was selected.
+                                // The direct callback observes its source itself.
+                                _ = sendTask?.Exception;
                             }
                             throw;
                         }
