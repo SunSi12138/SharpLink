@@ -517,7 +517,8 @@ internal sealed partial class SharpLinkClient
 
                     try
                     {
-                        await emissionTask.WaitAsync(remaining, _runtimeContext.TimeProvider).ConfigureAwait(false);
+                        await connection.WaitForPlainOneWayEmissionAsync(emissionTask, control.Deadline, remaining)
+                            .ConfigureAwait(false);
                     }
                     catch (TimeoutException)
                     {
