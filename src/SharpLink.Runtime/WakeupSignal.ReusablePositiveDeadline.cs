@@ -11,17 +11,17 @@ internal sealed partial class WakeupSignal
     private ReusablePositiveDeadline? _reusablePositiveDeadline;
 
     internal ValueTask<bool> WaitForBatchAsync(
-        TimeProvider timeProvider, TimeSpan delay, TimeSpan maxLatency, out bool reusable)
+        TimeProvider timeProvider, TimeSpan delay, TimeSpan maxLatency, long batchDeadlineTimestamp, out bool reusable)
     {
         reusable = OperatingSystem.IsWindows() && ReferenceEquals(timeProvider, TimeProvider.System) &&
             delay.Ticks >= TimeSpan.TicksPerMillisecond && maxLatency.Ticks <= MaximumReusableTimerTicks;
         return reusable
-            ? WaitForReusablePositiveAsync(timeProvider, delay)
+            ? WaitForReusablePositiveAsync(timeProvider, delay, batchDeadlineTimestamp)
             : WaitForPumpAsync(timeProvider, delay);
     }
 
     internal ValueTask<bool> WaitForReusablePositiveAsync(
-        TimeProvider timeProvider, TimeSpan delay, Func<long>? readMillisecondsForTests = null)
+        TimeProvider timeProvider, TimeSpan delay, long batchDeadlineTimestamp, Func<long>? readMillisecondsForTests = null)
     {
         var wait = _pump.Reset();
         var arm = (++_generation << GenerationShift) | DeadlineBit | PumpSourceBit;
@@ -30,7 +30,8 @@ internal sealed partial class WakeupSignal
             CompleteSignal(arm);
 
         if (Volatile.Read(ref _state) == arm)
-            (_reusablePositiveDeadline ??= new(this, timeProvider, readMillisecondsForTests)).Start(arm, delay);
+            (_reusablePositiveDeadline ??= new(this, timeProvider, readMillisecondsForTests))
+                .Start(arm, delay, batchDeadlineTimestamp);
 
         return wait;
     }
@@ -67,6 +68,7 @@ internal sealed partial class WakeupSignal
         private readonly ITimer _timer;
         private long _arm;
         private long _notBefore;
+        private long _batchDeadlineTimestamp;
 
         internal ReusablePositiveDeadline(
             WakeupSignal owner, TimeProvider timeProvider, Func<long>? readMillisecondsForTests)
@@ -85,13 +87,14 @@ internal sealed partial class WakeupSignal
             }
         }
 
-        internal void Start(long arm, TimeSpan delay)
+        internal void Start(long arm, TimeSpan delay, long batchDeadlineTimestamp)
         {
             lock (_gate)
             {
                 if (Volatile.Read(ref _owner._state) != arm)
                     return;
                 _arm = arm;
+                _batchDeadlineTimestamp = batchDeadlineTimestamp;
                 _timer.Change(delay, Timeout.InfiniteTimeSpan);
                 // Sample after Change: an old callback must not use a time before
                 // TimerQueue could have installed this arm. Keep its truncation.
@@ -134,13 +137,25 @@ internal sealed partial class WakeupSignal
                 if (arm == Idle || Volatile.Read(ref _owner._state) != arm)
                     return;
 
-                // Change can leave a previously dispatched callback outstanding.
-                // Only the current arm's own effective due point can expire it.
-                var remaining = unchecked(_notBefore - ReadTimerMilliseconds());
-                if (remaining > 0)
+                // A callback from an older arm can still arrive. The native
+                // fence protects this arm, but a late post-Change sample must
+                // never give the batch another window beyond its original deadline.
+                var nativeRemaining = unchecked(_notBefore - ReadTimerMilliseconds());
+                if (nativeRemaining > 0)
                 {
-                    _timer.Change(TimeSpan.FromMilliseconds(remaining), Timeout.InfiniteTimeSpan);
-                    return;
+                    var budget = SharpLinkTime.GetRemaining(
+                        _batchDeadlineTimestamp, _clock.GetTimestamp(), _clock.TimestampFrequency);
+                    if (budget > TimeSpan.Zero)
+                    {
+                        var nativeDelay = TimeSpan.FromMilliseconds(nativeRemaining);
+                        _timer.Change(nativeDelay < budget ? nativeDelay : budget, Timeout.InfiniteTimeSpan);
+                        // Change itself can cross the original deadline.
+                        if (_clock.GetTimestamp() < _batchDeadlineTimestamp)
+                            return;
+                    }
+
+                    // A stale delivery may have left this one-shot scheduled.
+                    _timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
                 }
 
                 _arm = Idle;

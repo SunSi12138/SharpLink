@@ -194,7 +194,7 @@ public class SharpLinkTimerChangeRaceTests
             throw new Exception(message);
     }
 
-    private sealed class AdvancingOnChangeTimeProvider(
+    internal sealed class AdvancingOnChangeTimeProvider(
         TimeSpan advance,
         int changeNumber = 1,
         bool fireDuringChange = false) : TimeProvider
@@ -207,6 +207,7 @@ public class SharpLinkTimerChangeRaceTests
         private int _callbackCount;
 
         internal int ActiveTimerCount => _inner.ActiveTimerCount;
+        internal long EarliestTimerTimestamp => _inner.EarliestTimerTimestamp;
         internal int FiniteChangeCount => Volatile.Read(ref _finiteChangeCount);
         internal int DisposeCount => Volatile.Read(ref _disposeCount);
         internal int CallbackCount => Volatile.Read(ref _callbackCount);
