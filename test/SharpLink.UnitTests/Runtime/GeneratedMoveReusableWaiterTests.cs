@@ -1,3 +1,6 @@
+using System.Buffers;
+using System.IO.Pipelines;
+using System.Reflection;
 using System.Threading.Tasks.Sources;
 
 namespace SharpLink.UnitTests.Runtime;
@@ -58,6 +61,110 @@ public sealed class GeneratedMoveReusableWaiterTests
         await exited.Task.WaitAsync(Watchdog);
         Ensure(!gate.TimedOut && !scope.HasPendingSourceCallbackForTests,
             "only the source callback's actual exit may clear its pending ownership");
+
+        if (outcome == 0)
+            await CompletedProducerWithHeldNotificationMustNotStartSendAfterCancellation();
+    }
+
+    private static async Task CompletedProducerWithHeldNotificationMustNotStartSendAfterCancellation()
+    {
+        var input = new Pipe();
+        var output = new Pipe();
+        await using var session = RpcSessionTestFixture.CreateSessionOverTestTransport(
+            "held-terminal-producer-before-unsized-send", input.Reader, output.Writer,
+            RpcSessionTestFixture.ServerOptions(), completeHandshake: false);
+        RpcSessionTestFixture.CompleteHandshake(session, ProtocolV2Capabilities.FlowControl,
+            streamReceiveWindowBytes: 4, connectionReceiveWindowBytes: 4);
+        const long occupier = 96;
+        const long request = 97;
+        await session.AcquireStreamSendCreditAsync(occupier, 0, 4, CancellationToken.None);
+        var protocol = (RpcSessionProtocolState)typeof(RpcSession)
+            .GetField("_protocolState", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(session)!;
+        var flow = protocol.FlowController!;
+        using var caller = new CancellationTokenSource();
+        var stream = new HeldProducer();
+        var codec = new CountingUnsizedCodec();
+        var gate = new CallbackGate(TimeSpan.FromSeconds(15));
+        // The Task publishes its terminal status before running its inline
+        // continuations. Install this gate before the pump registers its own.
+        stream.Result.Task.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(gate.Block);
+        var originalDeadline = RpcDeadline.Create(TimeSpan.FromSeconds(30), TimeProvider.System);
+        Task pump;
+        using (SharpLinkCallContext.Push(new SharpLinkCallContextSnapshot(
+                   session.Id, null, originalDeadline, TimeProvider.System)))
+        {
+            pump = new RpcSessionGeneratedServerBridge(session).PumpOutboundStreamAsync(
+                request, 0, stream, codec,
+                new RpcMethodDescriptor(101, 202, RpcMethodKind.ServerStreaming, true, false, false, null)
+                { SupportsCancellation = true }, caller.Token).AsTask();
+        }
+        var finishProducer = LongRunningTestWorker.Run(() => stream.Result.SetResult(true));
+        try
+        {
+            await gate.Entered.Task.WaitAsync(Watchdog);
+            Ensure(stream.Result.Task.IsCompletedSuccessfully && stream.CurrentReads == 0 &&
+                !pump.IsCompleted && !finishProducer.IsCompleted && flow.SendConnectionCredit == 0,
+                "hold the original successful producer notification before a distinct send could wait for credit");
+            caller.Cancel();
+            var terminal = await CaptureFailureAsync(() => pump);
+            Ensure(terminal is OperationCanceledException canceled && canceled.CancellationToken == stream.Lifetime,
+                "the next send must report original lifetime cancellation independently of the held notification");
+            Ensure(stream.CurrentReads == 1 && stream.Disposals == 1 && !gate.Returned.Task.IsCompleted,
+                "claim the terminal producer item, then cancel and dispose without waiting for its notification");
+            session.CompleteSendStream(request, 0, terminal);
+            EnsureNoUnsentCredit();
+
+            gate.Release.TrySetResult();
+            await finishProducer.WaitAsync(Watchdog);
+            Ensure(!gate.TimedOut, "the original producer callback must exit after an explicit release");
+            EnsureNoUnsentCredit();
+            session.ApplyWindowUpdate(occupier, new ProtocolV2WindowUpdate(0, 4));
+            session.CompleteSendStream(occupier, 0);
+            Ensure(flow.SendConnectionCredit == 4 && flow.ActiveSendStreamCount == 0 &&
+                flow.RetainedSendStreamCount == 0,
+                "only the original occupied credit may return, exactly once");
+        }
+        finally
+        {
+            gate.Release.TrySetResult();
+            try { await finishProducer.WaitAsync(Watchdog); }
+            finally
+            {
+                await output.Reader.CompleteAsync();
+                await input.Writer.CompleteAsync();
+            }
+        }
+
+        void EnsureNoUnsentCredit()
+            => Ensure(codec.Serializations == 0 && session.PreCreditSerializedBytes == 0 &&
+                session.PreCreditSerializedWaiterCount == 0 && session.QueuedSendBytes == 0 &&
+                flow.SendConnectionCredit == 0,
+                "cancellation after the old producer terminal must not arm, publish, or refund the next wire send");
+    }
+
+    private sealed class HeldProducer : IAsyncEnumerable<int>, IAsyncEnumerator<int>
+    {
+        internal readonly TaskCompletionSource<bool> Result = new();
+        internal CancellationToken Lifetime;
+        internal int CurrentReads, Disposals;
+
+        public int Current { get { CurrentReads++; return 1; } }
+        public IAsyncEnumerator<int> GetAsyncEnumerator(CancellationToken cancellationToken = default)
+        { Lifetime = cancellationToken; return this; }
+        public ValueTask<bool> MoveNextAsync() => new(Result.Task);
+        public ValueTask DisposeAsync() { Disposals++; return default; }
+    }
+
+    private sealed class CountingUnsizedCodec : IRpcCodec<int>
+    {
+        internal int Serializations;
+        public void Serialize(in int value, IBufferWriter<byte> writer)
+        {
+            Serializations++;
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(writer.GetSpan(4), value);
+            writer.Advance(4);
+        }
+        public int Deserialize(in ReadOnlySequence<byte> source) => throw new NotSupportedException();
     }
 
     [Test]
@@ -277,7 +384,7 @@ public sealed class GeneratedMoveReusableWaiterTests
         if (!condition) throw new InvalidOperationException(message);
     }
 
-    private sealed class CallbackGate
+    private sealed class CallbackGate(TimeSpan? holdTimeout = null)
     {
         internal TaskCompletionSource Entered { get; } = NewSignal();
         internal TaskCompletionSource Release { get; } = NewSignal();
@@ -286,7 +393,7 @@ public sealed class GeneratedMoveReusableWaiterTests
         internal void Block()
         {
             Entered.TrySetResult();
-            TimedOut = !Release.Task.Wait(Watchdog);
+            TimedOut = !Release.Task.Wait(holdTimeout ?? Watchdog);
             Returned.TrySetResult();
         }
     }
