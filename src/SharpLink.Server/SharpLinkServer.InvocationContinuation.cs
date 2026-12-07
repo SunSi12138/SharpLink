@@ -295,7 +295,7 @@ internal sealed partial class SharpLinkServer
                     catch
                     {
                         if (hasDeferredScope)
-                            _ = RestoreDeferredCallServiceTail(invokeTask, in deferredScope);
+                            _ = RestoreDeferredCallServiceTail(invokeTask, in deferredScope).AsTask();
                         // If response ownership cannot be established, retain the old independent
                         // invocation observer instead of abandoning a transferred metric scope.
                         if (invocationHandoff.DeferredMetrics.IsEnabled)

@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace SharpLink.Server;
 
 internal readonly record struct DeferredCallServiceScope(
@@ -122,6 +124,9 @@ internal sealed partial class SharpLinkServer
         public ValueTask DisposeScopeAsync() => scope.DisposeAsync();
     }
 
+    // The caller's existing invocation owner consumes this result. TCleanup
+    // is closed only over the server's two private cleanup carriers.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private static async ValueTask FinishServiceLeaseAsync<TCleanup>(
         ValueTask invocation,
         TCleanup cleanup,
