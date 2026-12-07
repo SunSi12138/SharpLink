@@ -74,7 +74,11 @@ class AdmittedDispatchParityTests(unittest.TestCase):
         self.assertIn(queue_handoff, entry[:entry.index('admissionTask = admissionProgram.Controller.AcquireAsync(')])
         self.assertEqual(inline.count(early_input + pre_decode), 1)
         self.assertNotIn('SetEarlyInputStreamCount(', queued)
-        detach_gate = '            handoff.Enabled &= reusePlainPermit && !moduleCancellation.CanBeCanceled;\n'
+        detach_gate = (
+            '            handoff.Enabled &= (reusePlainPermit ||\n'
+            '                (!isCompressed && admissionProgram is null && (flags & ProtocolV2FrameFlags.HasReturn) == 0)) &&\n'
+            '                !moduleCancellation.CanBeCanceled;\n'
+        )
         detach_call = '            return ContinueRpcDispatchCore(\n'
         detach_argument = '                decodedRequestOwner,\n                ref handoff);'
         self.assertEqual(inline.count(detach_gate), 1)
