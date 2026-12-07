@@ -304,16 +304,14 @@ internal sealed partial class SharpLinkServer
         var invocationHandoff = default(ServiceInvocationHandoff);
         try
         {
+            var mayHandoff = handoff.Enabled || (handoff.MayDeferRuntimeScope && method.Kind == RpcMethodKind.Unary);
             using var callContextScope = responseCallContext is null ? default :
-                connection.PushDirectUnaryCallScope(responseCallContext,
-                    canUseSessionDefault: handoff.Enabled || (!supportsCooperativeCancellation &&
-                        handoff.MayDeferRuntimeScope && method.Kind == RpcMethodKind.Unary));
+                connection.PushDirectUnaryCallScope(responseCallContext, canUseSessionDefault: mayHandoff);
             var invokeTask = InvokeServiceWithResponseHandoffAsync(
                 connection, session, facts, binding, callState, requestId,
                 request.Arguments, writer, invokeToken, responseCallContext, out invocationHandoff,
                 allowMetricsHandoff: true, request.RpcDeadline, request.Metadata,
-                allowScopedContinuation: (handoff.Enabled || (!supportsCooperativeCancellation &&
-                    handoff.MayDeferRuntimeScope && method.Kind == RpcMethodKind.Unary)) &&
+                allowScopedContinuation: mayHandoff &&
                     responseCallContext is not (null or SharpLinkServerInvocationContext));
             // The generated inline response returns default. A suspended writer may already have
             // finished by this check; consume its source before transferring ownership of the frame.
@@ -355,15 +353,15 @@ internal sealed partial class SharpLinkServer
                     // A completed handler is still pending work when its scope
                     // has been given to the owner but disposal has not started.
                     var runtimeReadyContext = invocationHandoff.HasRuntimeCallScope &&
-                        (hasDeferredScope || !invokeTask.IsCompleted)
+                        (hasDeferredScope || (!supportsCooperativeCancellation && !invokeTask.IsCompleted))
                             ? ExecutionContext.Capture() : null;
                     if (runtimeReadyContext is not null ||
                         (handoff.Enabled && (staticScope.Context is not null ||
                             !supportsCooperativeCancellation && !invokeTask.IsCompleted)))
                     {
                         // Arm before the inner response can clean up/return the state.
-                        // Cooperative Unary uses the ready path only for an actual
-                        // deferred static scope, on its existing cancellation state.
+                        // Cooperative Unary uses the ready path only for a deferred Call
+                        // scope, on the existing cancellation state.
                         callState.ArmDetachedResponse();
                         handoff.State = callState;
                         // Join the invocation and its Call scope before starting the response helper.
