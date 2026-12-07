@@ -19,7 +19,8 @@ Add-Type -Path (Join-Path $PSScriptRoot 'WindowsPerfNative.cs')
 [uint64]$mask=([Diagnostics.Process]::GetCurrentProcess()).ProcessorAffinity.ToInt64()
 $data=[ordered]@{Base=$base;Product=$product;Ref=(git rev-parse HEAD);Runner=$env:RUNNER_ENVIRONMENT;Image=$env:ImageVersion;SDK=(dotnet --version);
     Scope='fixed logical completion rate, real admitted Retry over named TCP c8, separate peer processes';Mode='retry-custom-immediate-named-admit';Mask=$mask;
-    Plan=[ordered]@{Concurrency=8;Target=5000;CallsPerRelease=64;RawN=65536;RawWindows=2;TailN=131072;AllocationSampling=$false};
+    Plan=[ordered]@{Concurrency=8;Target=5000;CallsPerRelease=64;RawN=65536;RawWindows=2;TailN=131072;AllocationSampling=$false;
+      MinStartSpacingFraction=0.90;MaxOverrunFraction=0.005;MaxRephaseDebtFraction=0.01;MaxReleaseLagIntervals=1;RateTolerance=0.01};
     Cells=[ordered]@{};Gates=[ordered]@{};Status='STARTED';Error=$null}
 function Save { ConvertTo-Json -InputObject $data -Depth 14 | Set-Content -LiteralPath (Join-Path $results 'summary.json') -Encoding utf8 }
 function Read-Json($path){Get-Content -LiteralPath $path -Raw|ConvertFrom-Json}
@@ -69,8 +70,25 @@ function Run-Cell($label,$folder){
       $cwindow.Pacing.Releases*$data.Plan.CallsPerRelease -ne $n){throw "Wrong attempt, report, or pacing counts: $label"}
    $time=$cwindow.Raw.WallTicks/[double]$c.Meta.Frequency
    $rate=$n/$time
-   [ordered]@{N=$n;Wall=$time;QPS=$rate;DigestedPace=$cwindow.Pacing;CpuTicks=$cwindow.Raw.CpuTicks+$swindow.Raw.CpuTicks;
-     ValidPace=($cwindow.Pacing.Overruns -eq 0 -and $rate -ge 0.99*$data.Plan.Target -and $rate -le 1.01*$data.Plan.Target)}
+   $p=$cwindow.Pacing
+   $interval=[long][Math]::Floor($c.Meta.Frequency * $data.Plan.CallsPerRelease / $data.Plan.Target)
+   if ($p.IntervalTicks -ne $interval -or $p.MinSpacingTicks -ne [Math]::Floor($interval * $data.Plan.MinStartSpacingFraction) -or
+       @($p.Slips | Where-Object Overrun).Count -ne $p.Overruns -or
+       [long]($p.Slips.DebtTicks | Measure-Object -Sum).Sum -ne $p.RephaseDebtTicks -or
+       @($p.Slips | Where-Object { $_.Release -lt 0 -or $_.Release -ge $p.Releases -or $_.DebtTicks -le 0 -or
+          $_.StartLagTicks -lt 0 -or $_.FinishFromDueTicks -lt $_.StartLagTicks -or
+          $_.Overrun -ne ($_.FinishFromDueTicks -gt $interval) -or
+          $_.DebtTicks -ne [Math]::Max(0,[Math]::Max($_.StartLagTicks+$p.MinSpacingTicks-$interval,
+              $(if($_.Overrun){$_.FinishFromDueTicks}else{0}))) }).Count) {throw "Pacing audit receipt mismatch: $label"}
+   $paceChecks=[ordered]@{
+     NoCatchup=($p.ActualMinSpacingTicks -ge $p.MinSpacingTicks)
+     OverrunCount=($p.Overruns -le $p.Releases*$data.Plan.MaxOverrunFraction)
+     RephaseDebt=($p.RephaseDebtTicks -le $p.Releases*$interval*$data.Plan.MaxRephaseDebtFraction)
+     ReleaseLag=($p.MaxReleaseLagMs -le 1000*$data.Plan.MaxReleaseLagIntervals*$interval/$c.Meta.Frequency)
+     Rate=([Math]::Abs($rate/$data.Plan.Target-1) -le $data.Plan.RateTolerance)
+   }
+   [ordered]@{N=$n;Wall=$time;QPS=$rate;DigestedPace=$p;CpuTicks=$cwindow.Raw.CpuTicks+$swindow.Raw.CpuTicks;
+     PaceChecks=$paceChecks;ValidPace=($false -notin $paceChecks.Values)}
  }
  $windows=for($i=0;$i -lt $rc.Count;$i++){Decode-Window $rc[$i] $rs[$i] $data.Plan.RawN}
  $tail=Decode-Window $tc $ts $data.Plan.TailN

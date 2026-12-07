@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
@@ -6,8 +7,8 @@ using Microsoft.Win32.SafeHandles;
 
 namespace SharpLink.Benchmarks;
 
-// One kernel wake per group, measured in the client CPU receipt. Never carry
-// an overdue group forward as a burst: a missed cadence invalidates the arm.
+// One kernel wake per group, measured in the client CPU receipt. An overdue
+// group never carries work forward; the next release is rescheduled and logged.
 internal sealed class FixedCadence : IDisposable
 {
     internal const int TargetRpcPerSecond = 5_000;
@@ -28,29 +29,48 @@ internal sealed class FixedCadence : IDisposable
             throw new ArgumentOutOfRangeException(nameof(countPerWorker));
         int n = countPerWorker / CallsPerWorkerPerRelease;
         long interval = Stopwatch.Frequency * CallsPerRelease / TargetRpcPerSecond;
+        long minSpacing = interval * 9 / 10;
         long due = Stopwatch.GetTimestamp();
         long worstLag = 0;
+        long previousStart = 0, previousEnd = 0, observedMinSpacing = long.MaxValue, rephaseDebt = 0;
         int overruns = 0;
+        var slips = new List<Slip>(16);
         var total = new Workers.Outcomes();
         for (int release = 0; release < n; release++)
         {
             WaitUntil(due);
-            worstLag = Math.Max(worstLag, Stopwatch.GetTimestamp() - due);
+            long started = Stopwatch.GetTimestamp();
+            if (started < due || started < previousEnd || (release != 0 && started - previousStart < minSpacing))
+                throw new InvalidOperationException("A release caught up or overlapped unfinished logical work.");
+            if (release != 0) observedMinSpacing = Math.Min(observedMinSpacing, started - previousStart);
+            worstLag = Math.Max(worstLag, started - due);
             var group = workers.Run(CallsPerWorkerPerRelease, invoke: true, latency, clearHistogram: release == 0);
             if (group.Error is not null)
                 throw new InvalidOperationException("A paced release did not complete correctly.", group.Error);
+            if (group.Completed != CallsPerRelease || group.Success != CallsPerRelease)
+                throw new InvalidOperationException("The full admitted Retry batch must finish before the next release.");
             total = new(total.Completed + group.Completed, total.Success + group.Success, total.Deadline + group.Deadline,
                 total.CallerCancel + group.CallerCancel, total.ClientPending + group.ClientPending, total.Items + group.Items, null);
-            due += interval;
             long ended = Stopwatch.GetTimestamp();
-            if (ended > due)
+            long nominalNext = due + interval;
+            long next = Math.Max(nominalNext, started + minSpacing);
+            bool overrun = ended > nominalNext;
+            if (overrun)
             {
                 overruns++;
-                due = ended + interval;
+                next = Math.Max(next, ended + interval);
             }
+            long debt = next - nominalNext;
+            if (debt != 0)
+            {
+                slips.Add(new(release, started - due, ended - due, debt, overrun));
+                rephaseDebt += debt;
+            }
+            (previousStart, previousEnd, due) = (started, ended, next);
         }
         WaitUntil(due);
-        return new(total, n, overruns, worstLag * 1000d / Stopwatch.Frequency);
+        return new(total, n, overruns, worstLag * 1000d / Stopwatch.Frequency,
+            interval, minSpacing, observedMinSpacing, rephaseDebt, slips.ToArray());
     }
 
     private void WaitUntil(long due)
@@ -78,5 +98,8 @@ internal sealed class FixedCadence : IDisposable
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint WaitForSingleObject(SafeWaitHandle handle, uint milliseconds);
 
-    internal readonly record struct Result(Workers.Outcomes Work, int Releases, int Overruns, double MaxReleaseLagMs);
+    internal readonly record struct Slip(int Release, long StartLagTicks, long FinishFromDueTicks, long DebtTicks, bool Overrun);
+    internal readonly record struct Result(Workers.Outcomes Work, int Releases, int Overruns,
+        double MaxReleaseLagMs, long IntervalTicks, long MinSpacingTicks, long ActualMinSpacingTicks,
+        long RephaseDebtTicks, Slip[] Slips);
 }

@@ -276,7 +276,8 @@ internal static class Program
                 }
                 receipts.Add(new { w.Kind, Expected = n, Valid = valid && initial.Empty && final.Empty,
                     Raw = Raw(time, stop, cpu, cpuEnd, initial, final),
-                    Pacing = new { Target = FixedCadence.TargetRpcPerSecond, paced.Releases, paced.Overruns, paced.MaxReleaseLagMs },
+                    Pacing = new { Target = FixedCadence.TargetRpcPerSecond, paced.Releases, paced.Overruns, paced.MaxReleaseLagMs,
+                        paced.IntervalTicks, paced.MinSpacingTicks, paced.ActualMinSpacingTicks, paced.RephaseDebtTicks, paced.Slips },
                     LogicalTicks = logicalStop - time, work.Completed, work.Success, work.Deadline, work.CallerCancel, work.ClientPending,
                     work.Items, Error = work.Error?.ToString(), Interceptor = inter, Policy = policy, Admission = admission,
                     Activity = activities, Meter = ms, Latency = latency });

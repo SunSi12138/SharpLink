@@ -1,7 +1,7 @@
-name: R04 paced c8 paired Retry admission
+name: R04 audited c8 paced Retry admission
 on:
   push:
-    branches: [codex/1096-r04-paced-c8-20261207]
+    branches: [codex/1096-r04-pacing-audited-20261207]
 permissions:
   contents: read
 jobs:
@@ -24,7 +24,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: r04-paced-${{ github.sha }}
+          name: r04-paced-audited-${{ github.sha }}
           path: ${{ runner.temp }}/r04-paced-receipts/
           retention-days: 14
           if-no-files-found: error
