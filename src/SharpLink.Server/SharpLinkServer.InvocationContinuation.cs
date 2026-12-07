@@ -271,7 +271,7 @@ internal sealed partial class SharpLinkServer
         try
         {
             using var callContextScope = responseCallContext is null ? default : SharpLinkCallContext.Push(responseCallContext);
-            var responseMode = handoff.Enabled && !supportsCooperativeCancellation &&
+            var responseMode = handoff.Enabled &&
                 responseCallContext is not (null or SharpLinkServerInvocationContext)
                 ? ResponseHandoffMode.ScopedReady : ResponseHandoffMode.Payload;
             var invokeTask = InvokeServiceWithResponseHandoffAsync(
@@ -308,15 +308,17 @@ internal sealed partial class SharpLinkServer
                     // The pending response already owns callState. Retain the metric scope
                     // there, not in every pooled response state machine (including Meter Off).
                     callState.AttachDeferredMetrics(ref invocationHandoff.DeferredMetrics);
-                    if (handoff.Enabled && !supportsCooperativeCancellation && (hasDeferredScope || !invokeTask.IsCompleted))
+                    if (handoff.Enabled &&
+                        (hasDeferredScope || !supportsCooperativeCancellation && !invokeTask.IsCompleted))
                     {
                         // Arm before the inner response can clean up/return the state.
-                        // This is the ordinary uncompressed, unqueued, non-cooperative
-                        // payload Unary path selected by DispatchRpcCore.
+                        // Cooperative calls use this only for a deferred static call
+                        // scope, on the call state already owned by cancellation.
+                        // Plain uncompressed, unqueued payload Unary is selected above.
                         callState.ArmDetachedResponse();
                         handoff.State = callState;
-                        // A static Call service keeps its own task-backed scope tail.
-                        // Rejoin that tail before starting the response state machine.
+                        // Join a static Call scope before starting the response helper,
+                        // whether the invocation already carries its tail or transfers it here.
                         var canDeferScopedResponse = invocationHandoff.HasStaticCallScope &&
                             responseCallContext is not SharpLinkServerInvocationContext;
                         if ((responseCallContext is null || canDeferScopedResponse) &&

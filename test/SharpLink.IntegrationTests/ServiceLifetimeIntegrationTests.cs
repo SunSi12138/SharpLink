@@ -319,6 +319,86 @@ public sealed class ServiceLifetimeIntegrationTests
     [NotInParallel]
     [Arguments(false)]
     [Arguments(true)]
+    public async Task CallLifetimeShouldKeepReadyScopeOwnedAfterRemoteCancellation(bool cancelDuringDisposal)
+    {
+        CallLifetimeProbe.Reset();
+        var tail = CallLifetimeProbe.ArmTail(handlerFault: false, serviceFault: false, synchronousHandler: false,
+            suppressDisposalFlow: false, markProvider: false);
+        using var log = new LeaseTailScopeLogger();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        using var serverCancellation = new CancellationTokenSource();
+        using var caller = new CancellationTokenSource();
+        var builder = SharpLinkServerBuilder.Create()
+            .UseLoggerFactory(log)
+            .UseTcp(0, IPAddress.Loopback);
+        var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
+        await using var server = (SharpLinkServer)builder.Build();
+        var serverTask = server.RunUntilStoppedAsync(serverCancellation.Token).AsTask();
+        await using var client = CreateClient(port);
+        await client.ConnectAsync(guard.Token);
+        var service = await client.PrepareTestServiceAsync<ICallLifetimeProbe>();
+        var connection = ServerRegistryTestAccessor.ActiveConnections(server).Values.Single();
+        var invocation = service.GetCooperativeGatedInstanceIdAsync(caller.Token).AsTask();
+        long requestId;
+        try
+        {
+            var handler = await tail.HandlerEntered.Task.WaitAsync(guard.Token);
+            requestId = connection.LastAcceptedRequestId;
+            await WaitUntilAsync(() => connection.CallCancellations.TryGetValue(requestId, out var owner) &&
+                owner.HasReadyServiceScopeForDiagnostics && owner.InvocationToken == tail.HandlerToken &&
+                owner.InvocationToken.CanBeCanceled);
+            if (!cancelDuringDisposal)
+                await CancelRemotelyAsync(requestId);
+
+            tail.ReleaseHandler.TrySetResult();
+            Ensure(ReferenceEquals(handler, await tail.DisposalEntered.Task.WaitAsync(guard.Token)),
+                "the canceled call releases its service in the original context");
+            await WaitUntilAsync(() => connection.CallCancellations.TryGetValue(requestId, out var owner) &&
+                owner.HasReadyOwnedDisposalForDiagnostics);
+            if (cancelDuringDisposal)
+                await CancelRemotelyAsync(requestId);
+
+            Ensure(connection.ActiveCalls == 1 && connection.NStudyBindings.Snapshot().Users == 1 &&
+                CallLifetimeProbe.Disposed == 0 && !log.ScopeExited(requestId).IsCompleted,
+                "client cancellation cannot retire the physical call, binding or log scope before asynchronous disposal");
+        }
+        finally
+        {
+            tail.ReleaseHandler.TrySetResult();
+            tail.ReleaseDisposal.TrySetResult();
+        }
+
+        Ensure(await log.ScopeExited(requestId).WaitAsync(guard.Token) is { Ambient: null, Marker: 0 },
+            "the detached log scope is not released inside the call context");
+        await WaitUntilAsync(() => connection.ActiveCalls == 0 && connection.NStudyBindings.Snapshot().Users == 0 &&
+            !connection.CallCancellations.TryGetValue(requestId, out _));
+        Ensure(await service.GetInstanceIdAsync().AsTask().WaitAsync(guard.Token) == 2 &&
+            CallLifetimeProbe.Disposed == 2, "both calls dispose exactly once and the session remains usable");
+        await client.StopAsync();
+        await server.StopAsync(TimeSpan.FromSeconds(2));
+        await serverCancellation.CancelAsync();
+        await IgnoreStopAsync(serverTask);
+
+        async Task CancelRemotelyAsync(long id)
+        {
+            await caller.CancelAsync();
+            try
+            {
+                _ = await invocation.WaitAsync(guard.Token);
+                Ensure(false, "the canceled client must not observe a successful response");
+            }
+            catch (OperationCanceledException exception) when (exception.CancellationToken == caller.Token)
+            {
+                await WaitUntilAsync(() => connection.CallCancellations.TryGetValue(id, out var owner) &&
+                    owner.Reason == ServerCallCancellationReason.RemoteCancel && tail.HandlerToken.IsCancellationRequested);
+            }
+        }
+    }
+
+    [Test]
+    [NotInParallel]
+    [Arguments(false)]
+    [Arguments(true)]
     public async Task CallLifetimeShouldHandleDisposalReenteringDuringRegistration(bool suspendHandler)
     {
         var owned = new InlineDisposeSource(nextMarker: 2);
@@ -391,6 +471,9 @@ public sealed class ServiceLifetimeIntegrationTests
         public ValueTask<int> GetInstanceIdAsync()
             => CallLifetimeProbe.LeaseAmbient.Value == 0
                 ? ValueTask.FromResult(2) : throw new InvalidOperationException("Leaked lease context.");
+
+        public ValueTask<int> GetCooperativeGatedInstanceIdAsync(CancellationToken token)
+            => throw new NotSupportedException();
 
         public IAsyncEnumerable<int> StreamInstanceIdAsync() => throw new NotSupportedException();
 
@@ -769,6 +852,8 @@ public interface ICallLifetimeProbe : IService
     [NonCancellable]
     ValueTask<int> GetGatedInstanceIdAsync();
 
+    ValueTask<int> GetCooperativeGatedInstanceIdAsync(CancellationToken token);
+
     [NonCancellable]
     IAsyncEnumerable<int> StreamInstanceIdAsync();
 }
@@ -817,10 +902,14 @@ public sealed class CallLifetimeProbe : ICallLifetimeProbe, IAsyncDisposable
         => LeaseAmbient.Value == 0 ? ValueTask.FromResult(_id) : throw new InvalidOperationException("Leaked lease context.");
 
     public ValueTask<int> GetGatedInstanceIdAsync()
+        => GetCooperativeGatedInstanceIdAsync(default);
+
+    public ValueTask<int> GetCooperativeGatedInstanceIdAsync(CancellationToken token)
     {
         var tail = _tail = Interlocked.Exchange(ref _armedTail, null)
             ?? throw new InvalidOperationException("No gated call was requested.");
         var context = SharpLinkCallContext.Current ?? throw new InvalidOperationException("No ambient call context.");
+        tail.HandlerToken = token;
         LeaseAmbient.Value = _id;
         if (tail.SynchronousHandler)
         {
@@ -885,6 +974,7 @@ public sealed class CallLifetimeProbe : ICallLifetimeProbe, IAsyncDisposable
         internal bool SynchronousHandler { get; } = synchronousHandler;
         internal bool SuppressDisposalFlow { get; } = suppressDisposalFlow;
         internal bool MarkProvider { get; } = markProvider;
+        internal CancellationToken HandlerToken { get; set; }
         internal TaskCompletionSource<SharpLinkCallContextSnapshot> HandlerEntered { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource<SharpLinkCallContextSnapshot> DisposalEntered { get; } =
