@@ -535,27 +535,24 @@ internal readonly struct ServiceLease : IAsyncDisposable
 
     internal readonly struct InvocationScopeCleanup(IServiceScope? scope, object? ownedService)
     {
-        private static readonly object StartedDisposal = new();
+        private static readonly object StartedOwnedDisposal = new();
+        private static readonly object StartedProviderDisposal = new();
 
-        // When this scope is paired with a ValueTask for an already-started
-        // owned disposal, the original service is no longer needed.
-        internal IServiceScope? StartedOwnedDisposalScope => ReferenceEquals(ownedService, StartedDisposal) ? scope : null;
+        internal IServiceScope? ProviderScope => scope;
+        internal object? OwnedService => ownedService;
 
-        internal InvocationScopeCleanup WithStartedOwnedDisposal() => new(scope, StartedDisposal);
+        // These carriers travel with the ValueTask for the already-started
+        // phase. Keep the scope alive, but do not retain the disposed service.
+        internal bool IsOwnedDisposalStarted => ReferenceEquals(ownedService, StartedOwnedDisposal);
+        internal bool IsProviderDisposalStarted => ReferenceEquals(ownedService, StartedProviderDisposal);
+
+        internal InvocationScopeCleanup WithStartedOwnedDisposal() => new(scope, StartedOwnedDisposal);
+        internal InvocationScopeCleanup WithStartedProviderDisposal() => new(scope, StartedProviderDisposal);
 
         internal ValueTask DisposeAsync()
         {
-            System.Diagnostics.Debug.Assert(StartedOwnedDisposalScope is null);
+            System.Diagnostics.Debug.Assert(!IsOwnedDisposalStarted && !IsProviderDisposalStarted);
             return DisposeAsyncCore(scope, ownedService, default);
-        }
-
-        internal bool TryGetOwnedAsyncDisposal(
-            [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out IServiceScope? providerScope,
-            [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out IAsyncDisposable? service)
-        {
-            providerScope = scope;
-            service = ownedService as IAsyncDisposable;
-            return providerScope is not null && service is not null;
         }
     }
 
@@ -621,6 +618,23 @@ internal readonly struct ServiceLease : IAsyncDisposable
             scopeException = exception;
         }
         ThrowDisposalFailures(serviceException, scopeException);
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    internal static async ValueTask ObserveStartedProviderDisposalAsync(
+        IServiceScope scope, ValueTask providerDisposal, Exception? failure = null)
+    {
+        try
+        {
+            if (failure is not null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+
+            await providerDisposal.ConfigureAwait(false);
+        }
+        finally
+        {
+            GC.KeepAlive(scope);
+        }
     }
 
     private static void ThrowDisposalFailures(Exception? serviceException, Exception? scopeException)

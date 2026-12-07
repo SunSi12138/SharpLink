@@ -71,8 +71,11 @@ internal sealed partial class SharpLinkServer
 
     internal static LeasedInvocationStart StartReadyServiceDisposal(ServiceLease.InvocationScopeCleanup scope)
     {
-        if (!scope.TryGetOwnedAsyncDisposal(out var providerScope, out var service))
-            return new(scope.DisposeAsync());
+        if (scope.ProviderScope is not { } providerScope)
+            return default;
+
+        if (scope.OwnedService is not { } service)
+            return StartReadyProviderDisposal(scope);
 
         ValueTask disposal = default;
         Exception? failure = null;
@@ -80,7 +83,7 @@ internal sealed partial class SharpLinkServer
         var pending = false;
         try
         {
-            disposal = service.DisposeAsync();
+            disposal = ServiceLease.DisposeServiceAsync(service);
             pending = !disposal.IsCompleted;
             if (pending)
                 continuationContext = ExecutionContext.Capture();
@@ -96,7 +99,34 @@ internal sealed partial class SharpLinkServer
         if (continuationContext is not null)
             return new(disposal, new(scope.WithStartedOwnedDisposal(), continuationContext));
 
-        return new(ServiceLease.FinishStartedCallDisposalAsync(providerScope, pending ? disposal : default, failure));
+        return pending || failure is not null
+            ? new(ServiceLease.FinishStartedCallDisposalAsync(providerScope, pending ? disposal : default, failure))
+            : StartReadyProviderDisposal(scope);
+    }
+
+    internal static LeasedInvocationStart StartReadyProviderDisposal(ServiceLease.InvocationScopeCleanup scope)
+    {
+        var provider = scope.ProviderScope!;
+        ValueTask disposal;
+        ExecutionContext? context;
+        try
+        {
+            disposal = ServiceLease.DisposeScopeAsync(provider);
+            if (disposal.IsCompleted)
+            {
+                disposal.GetAwaiter().GetResult();
+                return default;
+            }
+            context = ExecutionContext.Capture();
+        }
+        catch (Exception exception)
+        {
+            return new(ServiceLease.ObserveStartedProviderDisposalAsync(provider, default, exception));
+        }
+
+        return context is not null
+            ? new(disposal, new(scope.WithStartedProviderDisposal(), context))
+            : new(ServiceLease.ObserveStartedProviderDisposalAsync(provider, disposal));
     }
 
     internal static ValueTask FinishFailedReadyCallServiceScope(
@@ -116,9 +146,14 @@ internal sealed partial class SharpLinkServer
     {
         internal ValueTask Tail = invocation;
         internal void Start()
-            => Tail = cleanup.StartedOwnedDisposalScope is { } scope
-                ? ServiceLease.FinishStartedCallDisposalAsync(scope, Tail, null)
-                : FinishServiceLeaseAsync(Tail, new ServiceScopeOnly(cleanup), null);
+        {
+            if (cleanup.IsProviderDisposalStarted)
+                Tail = ServiceLease.ObserveStartedProviderDisposalAsync(cleanup.ProviderScope!, Tail);
+            else if (cleanup.IsOwnedDisposalStarted)
+                Tail = ServiceLease.FinishStartedCallDisposalAsync(cleanup.ProviderScope!, Tail, null);
+            else
+                Tail = FinishServiceLeaseAsync(Tail, new ServiceScopeOnly(cleanup), null);
+        }
     }
 
     // Only the dynamic input-drain tail needs a session and request id. The two

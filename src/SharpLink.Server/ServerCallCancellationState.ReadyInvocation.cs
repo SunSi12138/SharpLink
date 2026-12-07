@@ -47,8 +47,10 @@ internal sealed partial class ServerCallCancellationState
 
     internal bool HasReadyInvocationForDiagnostics => _readyConnection is not null;
     internal bool HasReadyServiceScopeForDiagnostics
-        => _readyServiceScope.Context is not null && _readyServiceScope.Cleanup.StartedOwnedDisposalScope is null;
-    internal bool HasReadyOwnedDisposalForDiagnostics => _readyServiceScope.Cleanup.StartedOwnedDisposalScope is not null;
+        => _readyServiceScope.Context is not null &&
+           !_readyServiceScope.Cleanup.IsOwnedDisposalStarted && !_readyServiceScope.Cleanup.IsProviderDisposalStarted;
+    internal bool HasReadyOwnedDisposalForDiagnostics => _readyServiceScope.Cleanup.IsOwnedDisposalStarted;
+    internal bool HasReadyProviderDisposalForDiagnostics => _readyServiceScope.Cleanup.IsProviderDisposalStarted;
 
     internal void AttachReadyServiceScope(in DeferredCallServiceScope deferredScope)
     {
@@ -116,19 +118,28 @@ internal sealed partial class ServerCallCancellationState
         ExecutionContext.Restore(context);
         var scope = _readyServiceScope;
         _readyServiceScope = default;
-        if (scope.Cleanup.StartedOwnedDisposalScope is { } startedScope)
+        var failure = ConsumeCompletedValueTask(_detachedResponse);
+        if (scope.Cleanup.IsProviderDisposalStarted)
         {
-            _detachedResponse = ServiceLease.FinishStartedCallDisposalAsync(
-                startedScope, default, ConsumeCompletedValueTask(_detachedResponse));
+            var provider = scope.Cleanup.ProviderScope!;
+            _detachedResponse = failure is null
+                ? ValueTask.CompletedTask
+                : ServiceLease.ObserveStartedProviderDisposalAsync(provider, default, failure);
+            GC.KeepAlive(provider);
             return false;
         }
 
-        if (ConsumeCompletedValueTask(_detachedResponse) is { } handlerFailure)
+        if (failure is not null)
         {
-            _detachedResponse = SharpLinkServer.FinishFailedReadyCallServiceScope(scope.Cleanup, handlerFailure);
+            _detachedResponse = scope.Cleanup.IsOwnedDisposalStarted
+                ? ServiceLease.FinishStartedCallDisposalAsync(scope.Cleanup.ProviderScope!, default, failure)
+                : SharpLinkServer.FinishFailedReadyCallServiceScope(scope.Cleanup, failure);
             return false;
         }
-        var disposal = SharpLinkServer.StartReadyServiceDisposal(scope.Cleanup);
+
+        var disposal = scope.Cleanup.IsOwnedDisposalStarted
+            ? SharpLinkServer.StartReadyProviderDisposal(scope.Cleanup)
+            : SharpLinkServer.StartReadyServiceDisposal(scope.Cleanup);
         _detachedResponse = disposal.Invocation;
         if (disposal.DeferredScope.Context is null)
             return false;
