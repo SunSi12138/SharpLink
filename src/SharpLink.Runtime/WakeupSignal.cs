@@ -8,14 +8,14 @@ namespace SharpLink.Runtime;
 /// Reusable zero-allocation wakeup for the send-pump loop. The entire producer/pump readiness
 /// protocol lives in one atomic state word <see cref="_state"/>: <c>0</c> = idle, <c>1</c> = a
 /// signal latched before any arm was published, bit 1 marks a timed arm, bit 2 selects the
-/// configured idle pump source, and bits 3+ carry the waiter generation. The marks remain
+/// configured pump source, and bits 3+ carry the waiter generation. The marks remain
 /// orthogonal to the generation and cannot alias a later arm.
 /// </summary>
 /// <remarks>
 /// A timed wait does not introduce a second readiness authority. The deadline timer races to
 /// claim the same arm token as a producer signal and completes that arm with <c>false</c> when it
 /// wins. Producer signals complete with <c>true</c>. A timer is owned by its specific generation,
-/// so a stale callback can never complete a later arm. The configured idle pump source
+/// so a stale callback can never complete a later arm. The configured pump source
 /// queues its own work item, including when completion wins before registration.
 /// </remarks>
 internal sealed class WakeupSignal : IValueTaskSource<bool>, IThreadPoolWorkItem
@@ -23,11 +23,11 @@ internal sealed class WakeupSignal : IValueTaskSource<bool>, IThreadPoolWorkItem
     private const long Idle = 0;
     private const long Latched = 1;
     private const long DeadlineBit = 2;
-    private const long PumpIdleBit = 4;
+    private const long PumpSourceBit = 4;
     private const int GenerationShift = 3;
 
     private ManualResetValueTaskSourceCore<bool> _core;
-    private readonly IdlePumpSource _idlePump = new();
+    private readonly PumpSource _pump = new();
     private long _generation;
     private long _state;
     private DeadlineArm? _deadline;
@@ -57,7 +57,7 @@ internal sealed class WakeupSignal : IValueTaskSource<bool>, IThreadPoolWorkItem
         {
             var arm = Volatile.Read(ref _state);
             return arm > Latched && (arm & (Latched | DeadlineBit)) == 0
-                && ((arm & PumpIdleBit) != 0 ? _idlePump.IsRegistered : Volatile.Read(ref _pumpContinuation) is not null)
+                && ((arm & PumpSourceBit) != 0 ? _pump.IsRegistered : Volatile.Read(ref _pumpContinuation) is not null)
                 && arm == Volatile.Read(ref _state);
         }
     }
@@ -76,15 +76,15 @@ internal sealed class WakeupSignal : IValueTaskSource<bool>, IThreadPoolWorkItem
     }
 
     // Only the send pump uses this source, via ConfigureAwait(false). Keep the
-    // ordinary and timed ValueTask paths on Core for context-aware consumers.
+    // general ValueTask paths on Core for context-aware consumers.
     internal ValueTask<bool> WaitForPumpAsync()
     {
-        var wait = _idlePump.Reset();
-        var arm = (++_generation << GenerationShift) | PumpIdleBit;
+        var wait = _pump.Reset();
+        var arm = (++_generation << GenerationShift) | PumpSourceBit;
         var prev = Interlocked.Exchange(ref _state, arm);
         if (prev == Latched &&
             Interlocked.CompareExchange(ref _state, Idle, arm) == arm)
-            _idlePump.Complete();
+            _pump.Complete(signalled: true);
         return wait;
     }
 
@@ -104,13 +104,19 @@ internal sealed class WakeupSignal : IValueTaskSource<bool>, IThreadPoolWorkItem
     /// arming another wait.
     /// </summary>
     internal ValueTask<bool> WaitAsync(TimeProvider timeProvider, TimeSpan timeout)
+        => WaitWithDeadline(timeProvider, timeout, usePumpSource: false);
+
+    internal ValueTask<bool> WaitForPumpAsync(TimeProvider timeProvider, TimeSpan timeout)
+        => WaitWithDeadline(timeProvider, timeout, usePumpSource: true);
+
+    private ValueTask<bool> WaitWithDeadline(TimeProvider timeProvider, TimeSpan timeout, bool usePumpSource)
     {
         ArgumentNullException.ThrowIfNull(timeProvider);
         if (timeout < TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(timeout));
 
-        _core.Reset();
-        var arm = (++_generation << GenerationShift) | DeadlineBit;
+        var wait = usePumpSource ? _pump.Reset() : ResetCore();
+        var arm = (++_generation << GenerationShift) | DeadlineBit | (usePumpSource ? PumpSourceBit : 0);
         var deadline = new DeadlineArm(this, timeProvider, timeout, arm);
         Volatile.Write(ref _deadline, deadline);
 
@@ -118,13 +124,18 @@ internal sealed class WakeupSignal : IValueTaskSource<bool>, IThreadPoolWorkItem
         if (prev == Latched &&
             Interlocked.CompareExchange(ref _state, Idle, arm) == arm)
         {
-            CancelDeadline(arm);
-            _core.SetResult(true);
+            CompleteSignal(arm);
         }
 
         // Arm only after the state token is visible. DeadlineArm's lock-free cancellation
         // handshake handles a producer claim that lands between publication and Start().
         deadline.Start();
+        return wait;
+    }
+
+    private ValueTask<bool> ResetCore()
+    {
+        _core.Reset();
         return new ValueTask<bool>(this, _core.Version);
     }
 
@@ -164,14 +175,14 @@ internal sealed class WakeupSignal : IValueTaskSource<bool>, IThreadPoolWorkItem
     {
         // The claimed generation, not a mutable mode flag, selects the source.
         // No owner fields may be accessed after publishing the result.
-        if ((arm & PumpIdleBit) != 0)
+        if ((arm & (PumpSourceBit | DeadlineBit)) == PumpSourceBit)
         {
-            _idlePump.Complete();
+            _pump.Complete(signalled: true);
             return;
         }
         if ((arm & DeadlineBit) != 0)
             CancelDeadline(arm);
-        _core.SetResult(true);
+        PublishResult(arm, signalled: true);
     }
 
     private void CancelDeadline(long arm)
@@ -189,7 +200,15 @@ internal sealed class WakeupSignal : IValueTaskSource<bool>, IThreadPoolWorkItem
             return;
 
         _ = Interlocked.CompareExchange(ref _deadline, null, deadline);
-        _core.SetResult(false);
+        PublishResult(arm, signalled: false);
+    }
+
+    private void PublishResult(long arm, bool signalled)
+    {
+        if ((arm & PumpSourceBit) != 0)
+            _pump.Complete(signalled);
+        else
+            _core.SetResult(signalled);
     }
 
     bool IValueTaskSource<bool>.GetResult(short token) => _core.GetResult(token);
@@ -235,14 +254,15 @@ internal sealed class WakeupSignal : IValueTaskSource<bool>, IThreadPoolWorkItem
         continuation(state);
     }
 
-    // One retained work item per wakeup. The idle source has exactly one consumer
-    // and one result (true); the arm CAS in WakeupSignal still selects the producer.
-    // No secondary Core publication can race a synchronous consumer rearming it.
-    private sealed class IdlePumpSource : IValueTaskSource<bool>, IThreadPoolWorkItem
+    // One retained work item for the configured pump, which consumes one arm at a time.
+    // The winning arm CAS in WakeupSignal still determines the outcome. Publish it in
+    // the phase itself so a consumer can safely rearm after observing it.
+    private sealed class PumpSource : IValueTaskSource<bool>, IThreadPoolWorkItem
     {
         private const int Pending = 0;
         private const int Registered = 1;
-        private const int Completed = 2;
+        private const int Signalled = 2;
+        private const int DeadlineReached = 3;
 
         private short _version;
         private int _phase;
@@ -260,19 +280,19 @@ internal sealed class WakeupSignal : IValueTaskSource<bool>, IThreadPoolWorkItem
             return new ValueTask<bool>(this, _version);
         }
 
-        internal void Complete()
+        internal void Complete(bool signalled)
         {
             // The exchange is the result publication. If there is no registered
             // continuation, a synchronous consumer may rearm immediately, so
             // only the returned local phase may be inspected after publication.
-            if (Interlocked.Exchange(ref _phase, Completed) == Registered)
+            if (Interlocked.Exchange(ref _phase, signalled ? Signalled : DeadlineReached) == Registered)
                 ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
         }
 
         ValueTaskSourceStatus IValueTaskSource<bool>.GetStatus(short token)
         {
             ValidateToken(token);
-            return Volatile.Read(ref _phase) == Completed
+            return Volatile.Read(ref _phase) >= Signalled
                 ? ValueTaskSourceStatus.Succeeded
                 : ValueTaskSourceStatus.Pending;
         }
@@ -280,9 +300,10 @@ internal sealed class WakeupSignal : IValueTaskSource<bool>, IThreadPoolWorkItem
         bool IValueTaskSource<bool>.GetResult(short token)
         {
             ValidateToken(token);
-            if (Volatile.Read(ref _phase) != Completed)
-                throw new InvalidOperationException("Idle pump wake has not completed.");
-            return true;
+            var phase = Volatile.Read(ref _phase);
+            if (phase < Signalled)
+                throw new InvalidOperationException("Pump wake has not completed.");
+            return phase == Signalled;
         }
 
         void IValueTaskSource<bool>.OnCompleted(Action<object?> continuation, object? state,
@@ -293,15 +314,15 @@ internal sealed class WakeupSignal : IValueTaskSource<bool>, IThreadPoolWorkItem
             // The production caller is the internal configured unsafe pump await.
             // Context/scheduler-aware callers must use the ordinary Core source.
             if (flags != ValueTaskSourceOnCompletedFlags.None)
-                throw new InvalidOperationException("Idle pump wake requires a configured unsafe await.");
+                throw new InvalidOperationException("Pump wake requires a configured unsafe await.");
             if (Volatile.Read(ref _phase) == Registered)
-                throw new InvalidOperationException("Idle pump wake already has a continuation.");
+                throw new InvalidOperationException("Pump wake already has a continuation.");
 
             _continuation = continuation;
             _continuationState = state;
             // Either this CAS registers before Complete or it observes completion.
             // The winning side queues the retained work item, never a wrapper.
-            if (Interlocked.CompareExchange(ref _phase, Registered, Pending) == Completed)
+            if (Interlocked.CompareExchange(ref _phase, Registered, Pending) >= Signalled)
                 ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
             // A queued continuation can already consume and rearm this source.
         }
@@ -319,7 +340,7 @@ internal sealed class WakeupSignal : IValueTaskSource<bool>, IThreadPoolWorkItem
         private void ValidateToken(short token)
         {
             if (token != _version)
-                throw new InvalidOperationException("Idle pump wake token is no longer valid.");
+                throw new InvalidOperationException("Pump wake token is no longer valid.");
         }
     }
 

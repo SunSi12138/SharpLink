@@ -498,7 +498,7 @@ public class SendPumpProgressIsolationTests
         const int queueBytes = 64 * 1024;
         using var context = BuildContextWithQueue(queueBytes);
         var input = new Pipe();
-        var output = new Pipe();
+        var output = new Pipe(new PipeOptions(pauseWriterThreshold: 2, resumeWriterThreshold: 1));
         var session = RpcSessionTestFixture.CreateSessionOverTestTransport(
             "stop-drains-both-classes",
             input.Reader,
@@ -519,12 +519,14 @@ public class SendPumpProgressIsolationTests
                 }
             }
 
-            // A large waiter frame cannot squeeze into the headroom-limited
-            // normal budget, so the backpressure waiter must park.
+            // The unread output keeps the first transport flush pending, so the
+            // normal budget stays full. Exercise the reserved progress class too.
+            session.SendPacket(CreateFrame(session, ProtocolV2FrameType.Ping, 8, requestId: 0));
             var waiterFrame = CreateFrame(session, ProtocolV2FrameType.Response, 8 * 1024, requestId: 99);
-            var waiter = Task.Run(async () => await session
-                .SendPacketWithBackpressureAsync(waiterFrame)
-                .ConfigureAwait(false));
+            // Registration is synchronous up to the capacity wait. Starting it on
+            // Task.Run could race disposal before the producer ever joined the queue.
+            var waiter = session.SendPacketWithBackpressureAsync(waiterFrame).AsTask();
+            Ensure(!waiter.IsCompleted, "a capacity waiter must be parked before the pump stops");
 
             await session.DisposeAsync();
             var waiterException = await CaptureExceptionAsync(() => waiter);
@@ -535,6 +537,7 @@ public class SendPumpProgressIsolationTests
         }
         finally
         {
+            await session.DisposeAsync();
             await input.Writer.CompleteAsync();
             await output.Reader.CompleteAsync();
         }

@@ -276,13 +276,63 @@ internal sealed partial class RpcSession
                     // latency bound before the transport flush; request deadlines no longer
                     // participate in that decision, they are enforced end to end by the
                     // caller's pending deadline and the remote cancellation path.
-                    if (_flushPolicyState.Capture().ExplicitBatchWindowEnabled &&
-                        await WaitForMoreUntilFlushBoundaryAsync(
-                            batchStartTimestamp,
-                            bytesAccumulated).ConfigureAwait(false) &&
-                        (HasProgressFrames() || HasNormalFrames()))
+                    if (_flushPolicyState.Capture().ExplicitBatchWindowEnabled)
                     {
-                        continue;
+                        var framesReady = false;
+                        while (true)
+                        {
+                            if (HasProgressFrames() || HasNormalFrames())
+                            {
+                                framesReady = true;
+                                break;
+                            }
+
+                            var policy = _flushPolicyState.Capture();
+                            if (policy.FlushEveryFrame ||
+                                bytesAccumulated >= policy.FlushSizeThreshold ||
+                                !policy.ExplicitBatchWindowEnabled)
+                            {
+                                break;
+                            }
+
+                            var deadline = SharpLinkTime.AddDuration(
+                                batchStartTimestamp,
+                                policy.MaxLatency,
+                                _timeProvider.TimestampFrequency);
+                            var remaining = SharpLinkTime.GetRemaining(
+                                deadline,
+                                _timeProvider.GetTimestamp(),
+                                _timeProvider.TimestampFrequency);
+                            if (remaining == TimeSpan.Zero)
+                                break;
+
+                            // A delayed signal may belong to a frame we already drained.
+                            // Recheck stop, queues and policy after clearing that latch.
+                            _wakeup.ConsumeLatched();
+                            if (Volatile.Read(ref _stopped) != 0)
+                                break;
+                            if (HasProgressFrames() || HasNormalFrames())
+                            {
+                                framesReady = true;
+                                break;
+                            }
+                            if (!ReferenceEquals(policy, _flushPolicyState.Capture()))
+                                continue;
+
+                            // The pump consumes the arm directly. A wake or policy change
+                            // rechecks the original batch window; only the last timer slice
+                            // under the same policy can expire it.
+                            var delay = remaining > MaximumTimerDelay ? MaximumTimerDelay : remaining;
+                            var woke = await _wakeup.WaitForPumpAsync(_timeProvider, delay).ConfigureAwait(false);
+                            if (ReferenceEquals(policy, _flushPolicyState.Capture()) &&
+                                !woke && remaining <= MaximumTimerDelay)
+                            {
+                                break;
+                            }
+                        }
+
+                        if (framesReady && (HasProgressFrames() || HasNormalFrames()))
+                            continue;
                     }
 
                     await FlushAndReleaseAsync(pending).ConfigureAwait(false);
@@ -387,63 +437,6 @@ internal sealed partial class RpcSession
             if (result.IsCanceled || result.IsCompleted)
                 throw CreateTransportClosedException();
             ReleaseFlushedBatch(pending);
-        }
-
-        private async ValueTask<bool> WaitForMoreUntilFlushBoundaryAsync(
-            long batchStartTimestamp,
-            int bytesAccumulated)
-        {
-            // Queue publication and policy publication share one wake authority. Every wake
-            // rechecks the queue, policy, stop state, and original batch window: a producer
-            // may signal only after the pump has already consumed its published frame.
-            while (true)
-            {
-                if (HasProgressFrames() || HasNormalFrames())
-                    return true;
-
-                var policy = _flushPolicyState.Capture();
-                if (policy.FlushEveryFrame || bytesAccumulated >= policy.FlushSizeThreshold)
-                    return false;
-                if (!policy.ExplicitBatchWindowEnabled)
-                    return false;
-
-                var deadline = SharpLinkTime.AddDuration(
-                    batchStartTimestamp,
-                    policy.MaxLatency,
-                    _timeProvider.TimestampFrequency);
-                var remaining = SharpLinkTime.GetRemaining(
-                    deadline,
-                    _timeProvider.GetTimestamp(),
-                    _timeProvider.TimestampFrequency);
-                if (remaining == TimeSpan.Zero)
-                    return false;
-
-                _wakeup.ConsumeLatched();
-                if (Volatile.Read(ref _stopped) != 0)
-                    return false;
-                if (HasProgressFrames() || HasNormalFrames())
-                    return true;
-                if (!ReferenceEquals(policy, _flushPolicyState.Capture()))
-                    continue;
-
-                var delay = remaining > MaximumTimerDelay ? MaximumTimerDelay : remaining;
-                var woke = await _wakeup.WaitAsync(_timeProvider, delay).ConfigureAwait(false);
-
-                // A concurrent policy replacement wins over either a stale data wake or a stale
-                // timer completion. Recompute threshold/latency from the original batch start.
-                if (!ReferenceEquals(policy, _flushPolicyState.Capture()))
-                    continue;
-
-                // A wake is a request to recheck state, not an independent flush boundary.
-                // Delayed signals for already consumed frames must not flush a batched window early.
-                if (woke)
-                    continue;
-
-                if (remaining <= MaximumTimerDelay)
-                    return false;
-                // One chunk of a very long MaxLatency expired without a policy change. Recompute
-                // the remaining part of the same batch window before arming the next chunk.
-            }
         }
 
         private bool TryReserve(int bytes, bool isProtocolProgress)
