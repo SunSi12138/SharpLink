@@ -800,6 +800,9 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
         throw exception;
     }
 
+    // Only the pending single-consumer path needs a state machine. The dispatcher
+    // lease is still released by the wait owner's finally before publishing completion.
+    [AsyncMethodBuilder(typeof(CollectibleAwarePoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<bool> SlowMoveNextAsync(long consumerLeaseState)
     {
         var ownsConsumerOperation = false;

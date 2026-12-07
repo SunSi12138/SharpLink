@@ -1780,7 +1780,9 @@ public class PooledAsyncStreamDispatcherTests
             resultConsumed.Set();
             releaseOuterContinuation.Wait();
         });
-        var move = enumerator.MoveNextAsync().AsTask();
+        var pendingMove = enumerator.MoveNextAsync();
+        Ensure(!pendingMove.IsCompleted, $"{outcome} must exercise a pending MoveNext");
+        var move = pendingMove.AsTask();
         var expectedError = new InvalidOperationException("phase15 paused remote error");
         switch (outcome)
         {
@@ -1818,9 +1820,10 @@ public class PooledAsyncStreamDispatcherTests
         {
             var failure = await CaptureFailureAsync(move.WaitAsync(RaceCoordinationTimeout));
             Ensure(outcome == PausedMoveNextOutcome.RemoteError
-                    ? ReferenceEquals(failure, expectedError)
-                    : failure is OperationCanceledException,
-                $"{outcome} must retain its original terminal failure");
+                    ? move.IsFaulted && ReferenceEquals(failure, expectedError)
+                    : move.IsCanceled && failure is OperationCanceledException canceled &&
+                      canceled.CancellationToken == cancellation.Token,
+                $"{outcome} must retain the original terminal failure or cancellation token");
         }
         Ensure(PooledAsyncStreamDispatcher<ReferenceItem>.RetainedCountForTests == 1,
             $"{outcome} old generation may return only after MoveNext finally releases its owner");
@@ -1839,6 +1842,7 @@ public class PooledAsyncStreamDispatcherTests
         var assembly = loadContext.LoadFromAssemblyPath(typeof(RollbackMarker).Assembly.Location);
         var owner = Activator.CreateInstance(
             assembly.GetType(typeof(RollbackMarker).FullName!, throwOnError: true)!)!;
+        await ExerciseCollectibleItemAsync(owner.GetType()).WaitAsync(RaceCoordinationTimeout);
         var ownerReference = new WeakReference(owner);
         var continuationOwner = owner;
         var dispatcher = PooledAsyncStreamDispatcher<ReferenceItem>.Rent(
@@ -1867,6 +1871,35 @@ public class PooledAsyncStreamDispatcherTests
         loadContext.Unload();
         loadContext = null!;
         return new CollectibleContinuationReferences(ownerReference, loadContextReference);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Task ExerciseCollectibleItemAsync(Type itemType)
+        => (Task)typeof(PooledAsyncStreamDispatcherTests)
+            .GetMethod(nameof(ReadCollectibleEndOfStreamAsync),
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!
+            .MakeGenericMethod(itemType).Invoke(null, null)!;
+
+    private static async Task ReadCollectibleEndOfStreamAsync<T>()
+    {
+        Ensure(typeof(T).IsCollectible, "the dispatcher item type must be collectible");
+        var dispatcher = PooledAsyncStreamDispatcher<T>.Rent(default, new UnusedCodec<T>());
+        await using var enumerator = dispatcher.GetAsyncEnumerator();
+        var move = enumerator.MoveNextAsync();
+        var wasPending = !move.IsCompleted;
+        var task = move.AsTask();
+        var taskBacked = move.Equals(new ValueTask<bool>(task));
+        dispatcher.Complete(exception: null);
+        Ensure(!await task.WaitAsync(RaceCoordinationTimeout), "the physical stream must reach EOF");
+        Ensure(wasPending && taskBacked,
+            "the collectible-item dispatcher must use an ordinary Task-backed pending wait");
+    }
+
+    private sealed class UnusedCodec<T> : IRpcCodec<T>
+    {
+        public void Serialize(in T value, IBufferWriter<byte> buffer) => throw new NotSupportedException();
+
+        public T Deserialize(in ReadOnlySequence<byte> buffer) => throw new NotSupportedException();
     }
 
     private static async Task<Exception?> CaptureFailureAsync(Task task)

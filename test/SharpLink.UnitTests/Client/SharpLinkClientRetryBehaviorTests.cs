@@ -125,7 +125,7 @@ public sealed class SharpLinkClientRetryBehaviorTests
         Ensure(await fallbackTask == 23, "ordinary builder forwards result");
     }
 
-    [AsyncMethodBuilder(typeof(RetryValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(CollectibleAwarePoolingAsyncValueTaskMethodBuilder<>))]
     private static async ValueTask<int> ProbeRetryBuilderAsync<TRequest>(TRequest request, Task<int> pending)
     {
         var result = await pending.ConfigureAwait(false);
