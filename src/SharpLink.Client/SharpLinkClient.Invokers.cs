@@ -73,11 +73,18 @@ internal sealed partial class SharpLinkClient
         var control = ResolveCallControlForInvocation(
             method, metadata, includeClientDefault: false, interceptors, metricIdentity: metricIdentity) with
         { PreparedSite = prepared };
+        var telemetryEnabled = SharpLinkTelemetry.ClientCallsEnabled;
         Interlocked.Increment(ref _activeLogicalInvocations);
+        // Plain OneWay already owns the caller's terminal decision. Let its
+        // existing async frame also release logical accounting.
+        if (!telemetryEnabled && interceptors.Count == 0 && !method.HasClientStreams)
+            return InvokeOneWayPlainCoreAsync(method, request, requestCodec, control, cancellationToken,
+                completeLogicalWithResult: true);
+
         try
         {
             ValueTask invocation;
-            if (SharpLinkTelemetry.ClientCallsEnabled)
+            if (telemetryEnabled)
                 invocation = StartObservedOneWay(method, request, requestCodec, streams, interceptors, control, cancellationToken, metricIdentity)
                     .GetAwaiter().GetResult();
             else if (interceptors.Count != 0)
@@ -412,8 +419,10 @@ internal sealed partial class SharpLinkClient
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
         ResolvedCallControl control,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool completeLogicalWithResult = false)
     {
+        using var logical = new DirectLogicalInvocationRelease(completeLogicalWithResult ? this : null);
         var outcome = _endpointAdmissionPolicy is null ? null : new AttemptOutcomeState(this, method);
         if (outcome is null)
             SharpLinkTelemetry.RecordClientAttempt();
