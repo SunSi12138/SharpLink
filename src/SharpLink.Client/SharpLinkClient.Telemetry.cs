@@ -8,7 +8,7 @@ internal sealed partial class SharpLinkClient
     // No launch may await: the caller immediately unwraps its result, the original observed
     // RPC ValueTask. Its observer retains the RPC context; only the launch context is restored.
 #pragma warning disable CS1998 // Deliberately synchronous async-method entry boundary.
-    private async ValueTask<ValueTask<TResponse>> StartObservedUnary<TRequest, TResponse>(
+    private async ValueTask<ObservedUnaryLaunch<TResponse>> StartObservedUnary<TRequest, TResponse>(
         RpcMethodDescriptor method,
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
@@ -46,9 +46,10 @@ internal sealed partial class SharpLinkClient
                       (!scope.HasActivity || scope.HasFullActivityData) &&
                       !ReferenceEquals(control.SiteForDispatch, NStudyPreparedSite.Unprepared))) &&
                     !typeof(TResponse).IsCollectible)
-                    return ObservePooledUnaryAsync(invocation, scope);
+                    return new(ObservePooledUnaryAsync(invocation, scope),
+                        consumeBeforeHandoff: method.IsIdempotent && scope.HasActivity);
             }
-            return ObserveCallAsync(invocation, scope);
+            return new(ObserveCallAsync(invocation, scope));
         }
         catch (Exception exception)
         {

@@ -6,6 +6,26 @@ internal sealed partial class SharpLinkClient
 {
     internal void ReleaseDirectLogicalInvocation() => Interlocked.Decrement(ref _activeLogicalInvocations);
 
+    private readonly struct ObservedUnaryLaunch<T>(ValueTask<T> invocation, bool consumeBeforeHandoff = false)
+    {
+        public ValueTask<T> Invocation { get; } = invocation;
+        public bool ConsumeBeforeHandoff { get; } = consumeBeforeHandoff;
+    }
+
+    private ValueTask<T> CompleteObservedLogicalInvocation<T>(ObservedUnaryLaunch<T> launch)
+    {
+        if (!launch.ConsumeBeforeHandoff)
+            return CompleteLogicalInvocation(launch.Invocation);
+
+        // A newly pooled observer must be consumed even if it has already
+        // completed, so a held public receipt cannot keep its Activity or context.
+        // Use the ordinary synchronous observer for the ready result or exception.
+        var invocation = launch.Invocation;
+        return invocation.IsCompleted
+            ? AwaitLogicalInvocationAsync(invocation)
+            : AwaitPooledLogicalInvocationAsync(invocation);
+    }
+
     private ValueTask<T> CompleteLogicalInvocation<T>(ValueTask<T> invocation)
     {
         if (invocation.IsCompleted)

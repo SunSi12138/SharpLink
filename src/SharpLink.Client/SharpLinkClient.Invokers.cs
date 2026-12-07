@@ -29,9 +29,13 @@ internal sealed partial class SharpLinkClient
         {
             ValueTask<TResponse> invocation;
             if (telemetryEnabled)
-                invocation = StartObservedUnary(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken, metricIdentity)
+            {
+                var launch = StartObservedUnary(
+                    method, request, requestCodec, responseCodec, interceptors, control, cancellationToken, metricIdentity)
                     .GetAwaiter().GetResult();
-            else if (interceptors.Count != 0)
+                return CompleteObservedLogicalInvocation(launch);
+            }
+            if (interceptors.Count != 0)
             {
                 var poolChain = CanPoolUnaryInterceptorChain<TRequest, TResponse>(
                     control.Deadline, _runtimeContext.TimeProvider);
