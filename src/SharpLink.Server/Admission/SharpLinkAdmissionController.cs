@@ -409,6 +409,17 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(context);
+        var requestContext = new AdmissionRequestContext(context);
+        return AcquireAsync(in requestContext, retainedBytes, allowQueue, deadline, cancellationToken);
+    }
+
+    internal ValueTask<AdmissionDecision> AcquireAsync(
+        in AdmissionRequestContext context,
+        int retainedBytes,
+        bool allowQueue,
+        RpcDeadline deadline,
+        CancellationToken cancellationToken)
+    {
         ArgumentOutOfRangeException.ThrowIfNegative(retainedBytes);
         if (_kernel.IsDraining)
             return ValueTask.FromResult(AdmissionDecision.Reject("draining", SharpLinkErrorCode.Unavailable));
@@ -416,7 +427,7 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
         AdmissionPartitionLease? partitionLease = null;
         if (_partitions is not null)
         {
-            partitionLease = _partitions.TryAcquire(context, _partitionStateBinding!.Value.Policy);
+            partitionLease = _partitions.TryAcquire(context.Materialize(), _partitionStateBinding!.Value.Policy);
             if (partitionLease is null)
                 return ValueTask.FromResult(AdmissionDecision.Reject("partition_capacity"));
         }
@@ -456,7 +467,7 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
     }
 
     private AdmissionRequest CreateRequest(
-        SharpLinkAdmissionContext context,
+        in AdmissionRequestContext context,
         AdmissionPartitionLease? partitionLease)
     {
         _contracts.TryGetValue(context.ContractId, out var contract);

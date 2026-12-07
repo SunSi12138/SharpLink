@@ -559,7 +559,7 @@ internal sealed partial class SharpLinkServer
         return callState;
     }
 
-    private static SharpLinkAdmissionContext CreateAdmissionContext(
+    private static AdmissionRequestContext CreateAdmissionContext(
         ServerConnectionState connection,
         RpcMethodDescriptor descriptor,
         ServerRequestEnvelope request)
