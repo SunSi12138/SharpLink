@@ -34,6 +34,13 @@ internal static partial class SharpLinkTimer
             => ((GeneratedSourceSendScope)(_owner ??= new GeneratedSourceSendScope(deadline, cancellationToken)))
                 .TryStartWait(source, out readiness);
 
+        internal ValueTask WaitForMoveReadyAsync(
+            Task source, RpcDeadline deadline, CancellationToken cancellationToken)
+            => ((GeneratedSourceSendScope)(_owner ??= new GeneratedSourceSendScope(deadline, cancellationToken)))
+                .WaitForMoveReadyAsync(source);
+
+        internal bool ClaimMove(Task source) => ((GeneratedSourceSendScope)_owner!).ClaimMove(source);
+
         // A null Task represents a send whose physical receipt was not materialized.
         internal bool Claim(Task? task, RpcDeadline deadline, CancellationToken cancellationToken)
             => task is null

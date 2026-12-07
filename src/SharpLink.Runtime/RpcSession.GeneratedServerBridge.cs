@@ -56,6 +56,8 @@ internal sealed partial class RpcSession
                 var exactSizeCodec = codec as IRpcSizedCodec<T>;
                 if (exactSizeCodec is not null && !exactSizeCodec.CanExactSize)
                     exactSizeCodec = null;
+                var shareMoveAndSendDeadline = exactSizeCodec is null &&
+                    ReferenceEquals(deadlineTimeProvider, TimeProvider.System);
 
                 while (true)
                 {
@@ -70,10 +72,32 @@ internal sealed partial class RpcSession
                         var moveNextTask = moveNext.AsTask();
                         try
                         {
-                            moveDeadline ??= new GeneratedMoveDeadlineScope(
-                                deadline, deadlineTimeProvider, lifetimeCancellation.Token);
-                            await moveDeadline.WaitForReadyAsync(moveNextTask).ConfigureAwait(false);
-                            if (!moveDeadline.Claim(moveNextTask))
+                            bool completed;
+                            try
+                            {
+                                ValueTask moveReadiness;
+                                if (shareMoveAndSendDeadline)
+                                {
+                                    moveReadiness = sendDeadline.WaitForMoveReadyAsync(
+                                        moveNextTask, deadline, lifetimeCancellation.Token);
+                                }
+                                else
+                                {
+                                    moveDeadline ??= new GeneratedMoveDeadlineScope(
+                                        deadline, deadlineTimeProvider, lifetimeCancellation.Token);
+                                    moveReadiness = moveDeadline.WaitForReadyAsync(moveNextTask);
+                                }
+                                await moveReadiness.ConfigureAwait(false);
+                                completed = shareMoveAndSendDeadline
+                                    ? sendDeadline.ClaimMove(moveNextTask)
+                                    : moveDeadline!.Claim(moveNextTask);
+                            }
+                            finally
+                            {
+                                if (shareMoveAndSendDeadline)
+                                    sendDeadline.EndWait();
+                            }
+                            if (!completed)
                             {
                                 deadlineWon = true;
                                 TryCancelGeneratedLifetime(lifetimeCancellation);
@@ -113,7 +137,7 @@ internal sealed partial class RpcSession
                     {
                         var lifetimeToken = lifetimeCancellation.Token;
                         var systemClock = ReferenceEquals(deadlineTimeProvider, TimeProvider.System);
-                        var sendTask = systemClock && exactSizeCodec is null && !send.IsCompleted
+                        var sendTask = shareMoveAndSendDeadline && !send.IsCompleted
                             ? null
                             : send.AsTask();
                         try
