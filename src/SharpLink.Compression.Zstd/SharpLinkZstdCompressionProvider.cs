@@ -57,7 +57,7 @@ public sealed class SharpLinkZstdCompressionProvider : ISharpLinkCompressionProv
     public string WireProfile => Profile;
 
     /// <inheritdoc />
-    public bool TryCompress(
+    public unsafe bool TryCompress(
         ReadOnlySequence<byte> input,
         IBufferWriter<byte> output,
         int maxOutputBytes,
@@ -67,11 +67,33 @@ public sealed class SharpLinkZstdCompressionProvider : ISharpLinkCompressionProv
         ArgumentOutOfRangeException.ThrowIfNegative(maxOutputBytes);
         cancellationToken.ThrowIfCancellationRequested();
 
-        using var compressor = new Compressor(CompressionLevel);
-        compressor.SetParameter(ZSTD_cParameter.ZSTD_c_windowLog, WindowLog2);
-        compressor.SetParameter(ZSTD_cParameter.ZSTD_c_checksumFlag, 1);
-        compressor.SetPledgedSrcSize(checked((ulong)input.Length));
+        // This context is used only by this synchronous invocation; neither it nor a
+        // pointer into either buffer is published to the writer or kept after return.
+        var context = Methods.ZSTD_createCCtx();
+        if (context == null)
+            throw new ZstdException(ZSTD_ErrorCode.ZSTD_error_memory_allocation, "Failed to create cctx");
+        try
+        {
+            if (CompressionLevel != DefaultCompressionLevel)
+                Methods.ZSTD_CCtx_setParameter(context, ZSTD_cParameter.ZSTD_c_compressionLevel, CompressionLevel).EnsureZstdSuccess();
+            Methods.ZSTD_CCtx_setParameter(context, ZSTD_cParameter.ZSTD_c_windowLog, WindowLog2).EnsureZstdSuccess();
+            Methods.ZSTD_CCtx_setParameter(context, ZSTD_cParameter.ZSTD_c_checksumFlag, 1).EnsureZstdSuccess();
+            Methods.ZSTD_CCtx_setPledgedSrcSize(context, checked((ulong)input.Length)).EnsureZstdSuccess();
+            return CompressFrame(context, input, output, maxOutputBytes, cancellationToken);
+        }
+        finally
+        {
+            Methods.ZSTD_freeCCtx(context);
+        }
+    }
 
+    private static unsafe bool CompressFrame(
+        ZSTD_CCtx_s* context,
+        ReadOnlySequence<byte> input,
+        IBufferWriter<byte> output,
+        int maxOutputBytes,
+        CancellationToken cancellationToken)
+    {
         var budget = new OutputBudget(output, maxOutputBytes);
         foreach (var segment in input)
         {
@@ -83,12 +105,13 @@ public sealed class SharpLinkZstdCompressionProvider : ISharpLinkCompressionProv
                     return false;
 
                 var chunk = source[..Math.Min(InputChunkBytes, source.Length)];
-                var status = compressor.WrapStream(
+                var status = CompressChunk(
+                    context,
                     chunk,
                     destination,
                     out var consumed,
                     out var written,
-                    isFinalBlock: false);
+                    ZSTD_EndDirective.ZSTD_e_continue);
                 budget.Advance(written);
                 source = source[consumed..];
                 if (!CanContinueCompression(status, consumed, written))
@@ -102,7 +125,8 @@ public sealed class SharpLinkZstdCompressionProvider : ISharpLinkCompressionProv
             if (!budget.TryGetSpan(out var destination))
                 return false;
 
-            var status = compressor.FlushStream(destination, out var written, isFinalBlock: true);
+            var status = CompressChunk(
+                context, ReadOnlySpan<byte>.Empty, destination, out _, out var written, ZSTD_EndDirective.ZSTD_e_end);
             budget.Advance(written);
             if (status == OperationStatus.Done)
                 return true;
@@ -112,7 +136,7 @@ public sealed class SharpLinkZstdCompressionProvider : ISharpLinkCompressionProv
     }
 
     /// <inheritdoc />
-    public void Decompress(
+    public unsafe void Decompress(
         ReadOnlySequence<byte> input,
         IBufferWriter<byte> output,
         int maxOutputBytes,
@@ -124,9 +148,27 @@ public sealed class SharpLinkZstdCompressionProvider : ISharpLinkCompressionProv
 
         ZstdFrameValidator.Validate(input, maxOutputBytes);
 
-        using var decompressor = new Decompressor();
-        decompressor.SetParameter(ZSTD_dParameter.ZSTD_d_windowLogMax, WindowLog2);
+        var context = Methods.ZSTD_createDCtx();
+        if (context == null)
+            throw new ZstdException(ZSTD_ErrorCode.ZSTD_error_memory_allocation, "Failed to create dctx");
+        try
+        {
+            Methods.ZSTD_DCtx_setParameter(context, ZSTD_dParameter.ZSTD_d_windowLogMax, WindowLog2).EnsureZstdSuccess();
+            DecompressFrame(context, input, output, maxOutputBytes, cancellationToken);
+        }
+        finally
+        {
+            Methods.ZSTD_freeDCtx(context);
+        }
+    }
 
+    private static unsafe void DecompressFrame(
+        ZSTD_DCtx_s* context,
+        ReadOnlySequence<byte> input,
+        IBufferWriter<byte> output,
+        int maxOutputBytes,
+        CancellationToken cancellationToken)
+    {
         var budget = new OutputBudget(output, maxOutputBytes);
         Span<byte> overflowProbe = stackalloc byte[1];
         var completed = false;
@@ -139,7 +181,8 @@ public sealed class SharpLinkZstdCompressionProvider : ISharpLinkCompressionProv
                 if (budget.Remaining != 0)
                 {
                     var destination = budget.GetSpan();
-                    var status = decompressor.UnwrapStream(
+                    var status = DecompressChunk(
+                        context,
                         source,
                         destination,
                         out var consumed,
@@ -150,7 +193,8 @@ public sealed class SharpLinkZstdCompressionProvider : ISharpLinkCompressionProv
                 }
                 else
                 {
-                    var status = decompressor.UnwrapStream(
+                    var status = DecompressChunk(
+                        context,
                         source,
                         overflowProbe,
                         out var consumed,
@@ -165,7 +209,8 @@ public sealed class SharpLinkZstdCompressionProvider : ISharpLinkCompressionProv
 
         if (!completed)
         {
-            var status = decompressor.UnwrapStream(
+            var status = DecompressChunk(
+                context,
                 ReadOnlySpan<byte>.Empty,
                 overflowProbe,
                 out var consumed,
@@ -177,6 +222,71 @@ public sealed class SharpLinkZstdCompressionProvider : ISharpLinkCompressionProv
 
         if (!completed)
             throw new InvalidDataException("Zstandard payload is truncated.");
+    }
+
+    private static unsafe OperationStatus CompressChunk(
+        ZSTD_CCtx_s* context,
+        ReadOnlySpan<byte> source,
+        Span<byte> destination,
+        out int consumed,
+        out int written,
+        ZSTD_EndDirective directive)
+    {
+        fixed (byte* sourcePointer = source, destinationPointer = destination)
+        {
+            var input = new ZSTD_inBuffer_s { src = sourcePointer, size = (nuint)source.Length };
+            var output = new ZSTD_outBuffer_s { dst = destinationPointer, size = (nuint)destination.Length };
+            var status = OperationStatus.DestinationTooSmall;
+            while (output.pos < output.size)
+            {
+                var remaining = Methods.ZSTD_compressStream2(context, &output, &input, directive);
+                if (Methods.ZSTD_isError(remaining))
+                {
+                    status = OperationStatus.InvalidData;
+                    break;
+                }
+                if (remaining == 0 && input.pos == input.size)
+                {
+                    status = OperationStatus.Done;
+                    break;
+                }
+            }
+            consumed = (int)input.pos;
+            written = (int)output.pos;
+            return status;
+        }
+    }
+
+    private static unsafe OperationStatus DecompressChunk(
+        ZSTD_DCtx_s* context,
+        ReadOnlySpan<byte> source,
+        Span<byte> destination,
+        out int consumed,
+        out int written)
+    {
+        fixed (byte* sourcePointer = source, destinationPointer = destination)
+        {
+            var input = new ZSTD_inBuffer_s { src = sourcePointer, size = (nuint)source.Length };
+            var output = new ZSTD_outBuffer_s { dst = destinationPointer, size = (nuint)destination.Length };
+            var status = OperationStatus.DestinationTooSmall;
+            while (output.pos < output.size)
+            {
+                var remaining = Methods.ZSTD_decompressStream(context, &output, &input);
+                if (Methods.ZSTD_isError(remaining))
+                {
+                    status = OperationStatus.InvalidData;
+                    break;
+                }
+                if (input.pos == input.size)
+                {
+                    status = remaining == 0 ? OperationStatus.Done : OperationStatus.NeedMoreData;
+                    break;
+                }
+            }
+            consumed = (int)input.pos;
+            written = (int)output.pos;
+            return status;
+        }
     }
 
     private static bool InterpretDecompressionStatus(
