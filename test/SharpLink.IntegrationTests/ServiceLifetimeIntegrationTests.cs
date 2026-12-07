@@ -134,7 +134,9 @@ public sealed class ServiceLifetimeIntegrationTests
         InlineHandler,
         ServiceFault,
         ServiceAndProviderFault,
-        SuppressedServiceDisposalFlow
+        SuppressedServiceDisposalFlow,
+        InlineHandlerServiceAndProviderFault,
+        InlineHandlerWithSuppressedServiceDisposalFlow
     }
 
     [Test]
@@ -146,15 +148,20 @@ public sealed class ServiceLifetimeIntegrationTests
     [Arguments(LeaseTailCase.ServiceFault)]
     [Arguments(LeaseTailCase.ServiceAndProviderFault)]
     [Arguments(LeaseTailCase.SuppressedServiceDisposalFlow)]
+    [Arguments(LeaseTailCase.InlineHandlerServiceAndProviderFault)]
+    [Arguments(LeaseTailCase.InlineHandlerWithSuppressedServiceDisposalFlow)]
     public async Task CallLifetimeShouldJoinPendingHandlerAndDisposalBeforeResponse(LeaseTailCase @case)
     {
         CallLifetimeProbe.Reset();
-        var synchronousHandler = @case == LeaseTailCase.InlineHandler;
+        var synchronousHandler = @case is LeaseTailCase.InlineHandler or
+            LeaseTailCase.InlineHandlerServiceAndProviderFault or LeaseTailCase.InlineHandlerWithSuppressedServiceDisposalFlow;
         var disconnect = @case == LeaseTailCase.Disconnect;
         var handlerFault = @case == LeaseTailCase.HandlerAndServiceFault;
-        var serviceFault = handlerFault || @case is LeaseTailCase.ServiceFault or LeaseTailCase.ServiceAndProviderFault;
-        var suppressFlow = @case == LeaseTailCase.SuppressedServiceDisposalFlow;
-        var providerTail = @case == LeaseTailCase.ServiceAndProviderFault ? new ProviderTail() : null;
+        var providerFault = @case is LeaseTailCase.ServiceAndProviderFault or LeaseTailCase.InlineHandlerServiceAndProviderFault;
+        var serviceFault = handlerFault || providerFault || @case == LeaseTailCase.ServiceFault;
+        var suppressFlow = @case is LeaseTailCase.SuppressedServiceDisposalFlow or
+            LeaseTailCase.InlineHandlerWithSuppressedServiceDisposalFlow;
+        var providerTail = providerFault ? new ProviderTail() : null;
         var tail = CallLifetimeProbe.ArmTail(handlerFault, serviceFault, synchronousHandler, suppressFlow,
             providerTail is not null);
         await using var rootProvider = providerTail is null ? null : new ServiceCollection()
@@ -204,7 +211,7 @@ public sealed class ServiceLifetimeIntegrationTests
             tail.ReleaseHandler.TrySetResult();
             var disposal = await tail.DisposalEntered.Task.WaitAsync(guard.Token);
             Ensure(ReferenceEquals(handler, disposal), "cleanup runs in the original call context");
-            var expectsOwnedHandoff = !synchronousHandler && !handlerFault && !suppressFlow;
+            var expectsOwnedHandoff = !handlerFault && !suppressFlow;
             await WaitUntilAsync(() => connection.CallCancellations.TryGetValue(requestId, out var owner) &&
                 !owner.HasReadyServiceScopeForDiagnostics &&
                 owner.HasReadyOwnedDisposalForDiagnostics == expectsOwnedHandoff);
@@ -266,7 +273,7 @@ public sealed class ServiceLifetimeIntegrationTests
                     {
                         InnerExceptions: [{ Message: "gated handler failed" }, { Message: "gated disposal failed" }]
                     },
-                    LeaseTailCase.ServiceAndProviderFault => mapped.Error is AggregateException
+                    LeaseTailCase.ServiceAndProviderFault or LeaseTailCase.InlineHandlerServiceAndProviderFault => mapped.Error is AggregateException
                     {
                         InnerExceptions: [{ Message: "gated disposal failed" }, { Message: "gated provider failed" }]
                     },
