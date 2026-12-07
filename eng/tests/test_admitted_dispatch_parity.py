@@ -123,12 +123,15 @@ class AdmittedDispatchParityTests(unittest.TestCase):
         invocation = method(invocation_source, 'InvokeServiceWithResponseHandoffAsync')
         self.assertIn(
             'allowScopedContinuation && registration.Module is null &&\n'
-            '            registration.Lifetime == SharpLinkServiceLifetime.Call &&\n'
-            '            lease.RequiresDisposal && !scopedInvocation.IsCompleted &&\n'
-            '            !registration.ContractType.IsCollectible && !lease.Service.GetType().IsCollectible)\n'
-            '            handoff.HasStaticCallScope = true;',
+            '            registration.Lifetime == SharpLinkServiceLifetime.Call && lease.RequiresDisposal &&\n'
+            '            !hasRequestStreams && inputDrain.IsEmpty && !ExecutionContext.IsFlowSuppressed() &&\n'
+            '            !registration.ContractType.IsCollectible && !lease.Service.GetType().IsCollectible)',
             invocation,
         )
+        self.assertLess(invocation.index('var started = StartStaticCallWithLeaseAsync('),
+                        invocation.index('handoff.DeferredStaticScope = started.Scope;'))
+        self.assertIn('handoff.HasStaticCallScope = started.Scope.Context is not null || !started.Invocation.IsCompleted;',
+                      invocation)
         self.assertIn(
             'allowScopedContinuation && executionLease.IsAcquired &&\n'
             '            registration.Lifetime == SharpLinkServiceLifetime.Call && lease.RequiresDisposal &&\n'
@@ -138,29 +141,30 @@ class AdmittedDispatchParityTests(unittest.TestCase):
             invocation,
         )
         self.assertLess(invocation.index('var invocation = StartRuntimeCallWithLeaseAsync('),
-                        invocation.index('handoff.HasDeferredRuntimeScope = callState.HasDeferredRuntimeScope;'))
-        self.assertLess(invocation.index('handoff.HasRuntimeCallScope = handoff.HasDeferredRuntimeScope || !invocation.IsCompleted;'),
+                        invocation.index('handoff.HasDeferredServiceScope = callState.HasDeferredServiceScope;'))
+        self.assertLess(invocation.index('handoff.HasRuntimeCallScope = handoff.HasDeferredServiceScope || !invocation.IsCompleted;'),
                         invocation.index('var scopedInvocation = InvokeAcquiredServiceAsync('))
 
         runtime_probe = (
             'var runtimeReadyContext = invocationHandoff.HasRuntimeCallScope &&\n'
-            '                        (invocationHandoff.HasDeferredRuntimeScope || !invokeTask.IsCompleted)\n'
+            '                        (hasDeferredScope || !invokeTask.IsCompleted)\n'
             '                            ? ExecutionContext.Capture() : null;'
         )
         armed_when = (
             'if (runtimeReadyContext is not null ||\n'
-            '                        (handoff.Enabled && !supportsCooperativeCancellation && !invokeTask.IsCompleted))'
+            '                        (handoff.Enabled && !supportsCooperativeCancellation && (hasDeferredScope || !invokeTask.IsCompleted)))'
         )
         self.assertIn(runtime_probe, payload)
         self.assertIn(armed_when, payload)
         self.assertIn('runtimeReadyContext ?? ExecutionContext.Capture()', payload)
         arm = payload.index('callState.ArmDetachedResponse();')
         prepare = payload.index('callState.PrepareReadyInvocation(')
+        self.assertLess(payload.index('callState.DeferServiceScope(staticScope.Lease, scopeContext);'), arm)
         self.assertLess(payload.index(armed_when), arm)
         self.assertLess(arm, payload.index('handoff.State = callState;'))
         self.assertLess(payload.index('handoff.State = callState;'), prepare)
         self.assertLess(prepare, payload.index('handoff.ReadyInvocation = true;'))
-        restore = payload.index('invokeTask = callState.RestoreDeferredRuntimeScope(invokeTask);')
+        restore = payload.index('invokeTask = callState.RestoreDeferredServiceScope(invokeTask);')
         self.assertLess(payload.index('handoff.ReadyInvocation = true;'), restore)
         self.assertLess(restore, payload.index('return AwaitDispatchRpcAsync('))
 

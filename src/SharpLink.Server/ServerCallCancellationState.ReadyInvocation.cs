@@ -6,10 +6,10 @@ internal sealed partial class ServerCallCancellationState
         ((ServerCallCancellationState)state!).ResumeReadyInvocation();
     private static readonly ContextCallback ObserveReadyResponseContext = static state =>
         ((ServerCallCancellationState)state!).ObserveDetachedCompletion();
-    private static readonly ContextCallback ObserveRuntimeScopeContext = static state =>
-        ((ServerCallCancellationState)state!).ObserveRuntimeScope();
-    private static readonly ContextCallback ConsumeRuntimeScopeContext = static state =>
-        ((ServerCallCancellationState)state!).ConsumeRuntimeScope();
+    private static readonly ContextCallback ObserveServiceScopeContext = static state =>
+        ((ServerCallCancellationState)state!).ObserveServiceScope();
+    private static readonly ContextCallback ConsumeServiceScopeContext = static state =>
+        ((ServerCallCancellationState)state!).ConsumeServiceScope();
     private Action? _readyInvocationContinuation;
     private ExecutionContext? _readyExecutionContext;
     private ExecutionContext? _readyDetachedExecutionContext;
@@ -22,30 +22,30 @@ internal sealed partial class ServerCallCancellationState
     private SharpLinkMetadata? _readyMetadata;
     private RpcMethodDescriptor _readyMethod;
     private CancellationToken _readyInvokeToken;
-    private ServiceLease _readyRuntimeScope;
-    private ExecutionContext? _readyRuntimeScopeContext;
+    private ServiceLease _readyServiceScope;
+    private ExecutionContext? _readyServiceScopeContext;
 
-    internal bool HasDeferredRuntimeScope => _readyRuntimeScopeContext is not null;
+    internal bool HasDeferredServiceScope => _readyServiceScopeContext is not null;
 
-    internal void DeferRuntimeScope(ServiceLease scope, ExecutionContext context)
+    internal void DeferServiceScope(ServiceLease scope, ExecutionContext context)
     {
-        System.Diagnostics.Debug.Assert(!HasDeferredRuntimeScope);
-        _readyRuntimeScope = scope;
-        _readyRuntimeScopeContext = context;
+        System.Diagnostics.Debug.Assert(!HasDeferredServiceScope);
+        _readyServiceScope = scope;
+        _readyServiceScopeContext = context;
     }
 
-    internal ValueTask RestoreDeferredRuntimeScope(ValueTask invocation)
+    internal ValueTask RestoreDeferredServiceScope(ValueTask invocation)
     {
-        var context = _readyRuntimeScopeContext!;
-        var scope = TakeRuntimeScope();
-        return SharpLinkServer.RestoreDeferredRuntimeScope(invocation, scope, context);
+        var context = _readyServiceScopeContext!;
+        var scope = TakeServiceScope();
+        return SharpLinkServer.RestoreDeferredServiceScope(invocation, scope, context);
     }
 
-    private ServiceLease TakeRuntimeScope()
+    private ServiceLease TakeServiceScope()
     {
-        var scope = _readyRuntimeScope;
-        _readyRuntimeScope = default;
-        _readyRuntimeScopeContext = null;
+        var scope = _readyServiceScope;
+        _readyServiceScope = default;
+        _readyServiceScopeContext = null;
         return scope;
     }
 
@@ -81,16 +81,16 @@ internal sealed partial class ServerCallCancellationState
         var scoped = _readyCallContext is not null;
         if (scoped)
             _readyDetachedExecutionContext = ExecutionContext.Capture();
-        if (_readyRuntimeScopeContext is { } scopeContext)
+        if (_readyServiceScopeContext is { } scopeContext)
         {
             if (_readyDetachedExecutionContext is not null)
             {
                 // The original scope observer's context also applies to source
                 // registration, which may synchronously execute application code.
-                ExecutionContext.Run(scopeContext, ObserveRuntimeScopeContext, this);
+                ExecutionContext.Run(scopeContext, ObserveServiceScopeContext, this);
                 return;
             }
-            invocation = _detachedResponse = RestoreDeferredRuntimeScope(invocation);
+            invocation = _detachedResponse = RestoreDeferredServiceScope(invocation);
         }
 
         // The response runs in the pushed call context. The detached consumer
@@ -109,7 +109,7 @@ internal sealed partial class ServerCallCancellationState
         WaitForReadyInvocation(invocation);
     }
 
-    private void ObserveRuntimeScope()
+    private void ObserveServiceScope()
     {
         var invocation = _detachedResponse;
         if (invocation.IsCompleted)
@@ -122,14 +122,14 @@ internal sealed partial class ServerCallCancellationState
         => invocation.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(
             _readyInvocationContinuation ??= ResumeReadyUnderContext);
 
-    private void ConsumeRuntimeScope()
-        => _detachedResponse = SharpLinkServer.ConsumeDeferredRuntimeScope(_detachedResponse, TakeRuntimeScope());
+    private void ConsumeServiceScope()
+        => _detachedResponse = SharpLinkServer.ConsumeDeferredServiceScope(_detachedResponse, TakeServiceScope());
 
     private void ResumeReadyUnderContext()
     {
-        if (_readyRuntimeScopeContext is { } scopeContext)
+        if (_readyServiceScopeContext is { } scopeContext)
         {
-            ExecutionContext.Run(scopeContext, ConsumeRuntimeScopeContext, this);
+            ExecutionContext.Run(scopeContext, ConsumeServiceScopeContext, this);
             var disposal = _detachedResponse;
             if (!disposal.IsCompleted)
             {
