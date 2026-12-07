@@ -1,5 +1,8 @@
 # D03 / CI01 increment 1 — timed Client Unary interceptor waiter
 
+> **R8 review entry point:** [Final review record](final-review/README.md) — pinned current Dev, integrated candidate, historical evidence, unresolved blockers, and the final long-warmup qualification contract. The sections below record historical experiments; they are not current-candidate approval.
+
+
 Tracks #1071 D03/CI01 and #1001 C08/F06. **Experimental, do not merge before actual qualification and independent review.** Exact merged dev `06c83d9e34a377cb9bf6572cdf484b1c036fba44` (#1070). Independent of unmerged #1072 R01 and #1073. No production source from either draft is stacked here.
 
 ## Hypothesis and scope
