@@ -87,8 +87,8 @@ internal sealed class RetainedTcpPipeReader : PipeReader
         }
 
         // The already-issued, cancellable socket operation has one consumer.
-        // Publish after arming the private result. The worker may finish and
-        // a consumer may rearm inline; do not touch this generation afterward.
+        // Publish after arming the private result. A worker may finish and
+        // a consumer may rearm concurrently; do not touch this generation afterward.
         _operation = operation;
         _request.Publish(true);
         return pending;
@@ -155,7 +155,8 @@ internal sealed class RetainedTcpPipeReader : PipeReader
             operation = default;
             FinishPendingRead(count, failure);
             // A new demand may have arrived during result publication.
-            // The request signal retains it until this loop consumes it.
+            // No user continuation runs inline on this worker. The request
+            // signal retains demand until this loop consumes it.
         }
     }
 
@@ -449,9 +450,12 @@ internal sealed class RetainedTcpPipeReader : PipeReader
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure);
             var previous = Interlocked.Exchange(ref _phase, Completed);
             if (previous == Registered)
-                Invoke();
-            // With no registered continuation a synchronous consumer may
-            // already have consumed and rearmed. No source access here.
+                QueueContinuation();
+            // The worker must never invoke the consumer inline: that consumer
+            // can synchronously wait for the next physical read or for the
+            // worker's own shutdown. With no registered continuation a
+            // synchronous consumer may already have consumed and rearmed.
+            // No source access after publication.
         }
 
         ValueTaskSourceStatus IValueTaskSource<ReadResult>.GetStatus(short token)
@@ -488,9 +492,16 @@ internal sealed class RetainedTcpPipeReader : PipeReader
             _continuation = continuation;
             _state = state;
             if (Interlocked.CompareExchange(ref _phase, Registered, Pending) == Completed)
-                ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: true);
+                QueueContinuation();
             // The consumer may already be running. No access after registration.
         }
+
+        // Both completion/registration orders dispatch independently of the
+        // retained receive worker. Queue the existing work item (not an Action
+        // wrapper), globally so a blocking caller cannot strand its successor
+        // on its own local queue. The extra scheduling hop must be remeasured.
+        private void QueueContinuation()
+            => ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
 
         void IThreadPoolWorkItem.Execute() => Invoke();
 
@@ -500,6 +511,9 @@ internal sealed class RetainedTcpPipeReader : PipeReader
             var state = _state;
             _continuation = null;
             _state = null;
+            // The consumer can rearm and queue this same work item before
+            // returning (including a synchronous wait). Never access its fields
+            // again from this invocation.
             continuation(state);
         }
 

@@ -465,6 +465,138 @@ public sealed class RetainedTcpPipeReaderTests
             "transport completion must join the retained worker");
     }
 
+    [Test]
+    public async Task PendingReadContinuationCanSynchronouslyWaitForNextRead()
+    {
+        using var stream = new ControlledStream();
+        var inner = new RetainedTcpPipeReader(stream);
+        var reader = new ReadOwnershipPipeReader(inner);
+        var nextIssued = new TaskCompletionSource<Task<ReadResult>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callbackFinished = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            var first = reader.ReadAsync().ConfigureAwait(false).GetAwaiter();
+            await WaitForSubscriptions(stream, 1);
+            Ensure(!first.IsCompleted, "the first public continuation must register while the physical read is pending");
+            first.UnsafeOnCompleted(() =>
+            {
+                try
+                {
+                    var result = first.GetResult();
+                    try
+                    {
+                        Ensure(result.Buffer.Length == 1 && result.Buffer.FirstSpan[0] == 0x31,
+                            "first physical read payload");
+                    }
+                    finally { reader.AdvanceTo(result.Buffer.End); }
+
+                    var pending = reader.ReadAsync();
+                    var next = pending.AsTask();
+                    Ensure(!next.IsCompleted, "the reentrant read must actually suspend");
+                    nextIssued.TrySetResult(next);
+                    // Deliberately block the callback, rather than asynchronously
+                    // yielding to the retained worker. The other physical read
+                    // is completed by the independent driver below.
+                    if (!next.Wait(Timeout))
+                    {
+                        callbackFinished.TrySetResult(false);
+                        return;
+                    }
+
+                    var second = next.GetAwaiter().GetResult();
+                    try
+                    {
+                        Ensure(second.Buffer.Length == 1 && second.Buffer.FirstSpan[0] == 0x32,
+                            "the reentrant read must deliver its own payload");
+                    }
+                    finally { reader.AdvanceTo(second.Buffer.End); }
+                    callbackFinished.TrySetResult(true);
+                }
+                catch (Exception error)
+                {
+                    nextIssued.TrySetException(error);
+                    callbackFinished.TrySetException(error);
+                }
+            });
+
+            // Do not complete on the driver thread: the old implementation
+            // can synchronously enter and block the public callback here.
+            var publish = Task.Run(() => stream.Publish(0x31));
+            var next = await nextIssued.Task.WaitAsync(Timeout);
+            stream.Publish(0x32);
+            var progressed = await callbackFinished.Task.WaitAsync(Timeout + Timeout);
+            await publish.WaitAsync(Timeout);
+            if (!progressed)
+            {
+                // On the negative control, the bounded blocking wait has
+                // unwound. Drain its now-completable read before asserting,
+                // so the regression cannot leave a blocked worker in CI.
+                var late = await next.WaitAsync(Timeout);
+                reader.AdvanceTo(late.Buffer.End);
+            }
+            Ensure(progressed, "retained reader callback must not block the next physical read");
+        }
+        finally
+        {
+            await reader.CompleteAsync().AsTask().WaitAsync(Timeout);
+        }
+        Ensure(inner.WorkerLifetime is { IsCompletedSuccessfully: true }, "reentrant reader worker joined");
+    }
+
+    [Test]
+    public async Task PendingReadContinuationCanSynchronouslyJoinReaderCompletion()
+    {
+        using var stream = new ControlledStream();
+        var inner = new RetainedTcpPipeReader(stream);
+        var reader = new ReadOwnershipPipeReader(inner);
+        var completionIssued = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callbackFinished = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            var first = reader.ReadAsync().ConfigureAwait(false).GetAwaiter();
+            await WaitForSubscriptions(stream, 1);
+            Ensure(!first.IsCompleted, "the public continuation must register before physical completion");
+            first.UnsafeOnCompleted(() =>
+            {
+                try
+                {
+                    var result = first.GetResult();
+                    try
+                    {
+                        Ensure(result.Buffer.Length == 1 && result.Buffer.FirstSpan[0] == 0x41,
+                            "payload before reentrant completion");
+                    }
+                    finally { reader.AdvanceTo(result.Buffer.End); }
+
+                    var completion = reader.CompleteAsync().AsTask();
+                    completionIssued.TrySetResult(completion);
+                    // An inline worker callback would wait for that very worker
+                    // to stop. Use a bounded wait to let the negative control
+                    // unwind and join cleanly before reporting the failure.
+                    callbackFinished.TrySetResult(completion.Wait(Timeout));
+                }
+                catch (Exception error)
+                {
+                    completionIssued.TrySetException(error);
+                    callbackFinished.TrySetException(error);
+                }
+            });
+
+            var publish = Task.Run(() => stream.Publish(0x41));
+            var completion = await completionIssued.Task.WaitAsync(Timeout);
+            var progressed = await callbackFinished.Task.WaitAsync(Timeout + Timeout);
+            await publish.WaitAsync(Timeout);
+            await completion.WaitAsync(Timeout);
+            Ensure(progressed, "retained reader callback must not wait for its own worker shutdown");
+            Ensure(inner.WorkerLifetime is { IsCompletedSuccessfully: true }, "reentrant completion joined worker");
+            Ensure(await Failure(reader.ReadAsync()) is InvalidOperationException, "completed reader rejects reads");
+        }
+        finally
+        {
+            await reader.CompleteAsync().AsTask().WaitAsync(Timeout);
+        }
+    }
+
     private static async Task WaitForSubscriptions(ControlledStream stream, int expected)
     {
         var stop = System.Diagnostics.Stopwatch.StartNew();
