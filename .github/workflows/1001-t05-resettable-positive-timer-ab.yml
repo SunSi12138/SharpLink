@@ -1,7 +1,7 @@
-name: T05 aligned Windows clock candidate paired SHM
+name: T05 bounded Windows batch deadline paired SHM
 on:
   push:
-    branches: [codex/1001-t05-resettable-positive-timer-ab-20261207]
+    branches: [codex/1001-t05-absolute-fence-hosted-20261208]
 permissions:
   contents: read
 jobs:
@@ -28,7 +28,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: transport-v5-clock-formal-${{ matrix.lane }}
-          path: ${{ runner.temp }}/transport-v5-clock-formal-${{ matrix.lane }}/receipts/
+          name: transport-t05-absolute-fence-${{ matrix.lane }}
+          path: ${{ runner.temp }}/transport-t05-absolute-fence-${{ matrix.lane }}/receipts/
           if-no-files-found: warn
           retention-days: 14

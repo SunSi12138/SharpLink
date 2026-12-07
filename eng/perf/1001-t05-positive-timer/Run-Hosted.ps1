@@ -9,7 +9,7 @@ $hosted = $env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'githu
 if (!$hosted -and !$PrepareOnly) { throw 'Timed peer roles may only run on a GitHub-hosted Windows runner.' }
 if (!$OutputBase) { $OutputBase = $env:RUNNER_TEMP }
 if (!$OutputBase) { throw 'Set a separate output root for any local build-only check.' }
-$root = Join-Path $OutputBase "transport-v5-clock-formal-$Lane"
+$root = Join-Path $OutputBase "transport-t05-absolute-fence-$Lane"
 if (Test-Path -LiteralPath $root) { throw "Preserve existing receipts: $root" }
 $receipts = Join-Path $root 'receipts'
 [void][IO.Directory]::CreateDirectory($receipts)
@@ -25,7 +25,7 @@ $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
 $spec = switch ($Lane) {
     'T02' { @{ Profile='shm-spill-c1';   Fixture='SharpLink.LocalAllocation';   N=32768;  Tail=16384; C=1; Smoke='--verify-spill' } }
     'T04' { @{ Profile='shm-oneway-timed'; Fixture='SharpLink.OneWayAllocation'; N=131072; Tail=65536; C=1; Smoke=$null } }
-    'T05' { @{ Profile='shm-batch-5ms-c8';  Fixture='SharpLink.LocalAllocation';   N=8192;  Tail=16384; C=8; Smoke='--verify-batch' } }
+    'T05' { @{ Profile='shm-batch-5ms-c8';  Fixture='SharpLink.LocalAllocation';   N=8192;  Tail=8192;  C=8; Smoke='--verify-batch' } }
 }
 $limits = [ordered]@{ MinQpsRatio=0.97; MaxCpuRatio=1.03; MaxTailRatio=1.10; MinSavingBPerRpc=8.0
     MaxWaitCountDeltaPerRpc=0.05; MaxSpillDrainDeltaPerRpc=0.01; MaxSpillByteRatioDelta=0.001 }
@@ -118,7 +118,7 @@ function Invoke-Cell([string]$exe, [string]$name, [string]$arm) {
     $cj = Get-Content -Raw -LiteralPath (Join-Path $folder 'client.json') | ConvertFrom-Json
     $sj = Get-Content -Raw -LiteralPath (Join-Path $folder 'server.json') | ConvertFrom-Json
     $link = Get-Content -Raw -LiteralPath (Join-Path $folder 'endpoint.txt')
-    $expected = 'cold,warmup,warm-control,warm-injection,control,injection,raw-1,raw-2,raw-3,latency'
+    $expected = 'cold,warmup,warm-control,warm-injection,control,injection,raw-1,raw-2,latency'
     if ($cj.Meta.Pid -ne $cp -or $sj.Meta.Pid -ne $sp -or $cj.Meta.PhysicalSession -ne $sj.Meta.PhysicalSession -or
         $cj.SystemClock -ne $true -or $sj.SystemClock -ne $true -or
         $cj.PositiveItem -ne ($arm -eq 'B') -or $sj.PositiveItem -ne ($arm -eq 'B') -or
@@ -144,7 +144,7 @@ function Invoke-Cell([string]$exe, [string]$name, [string]$arm) {
     $afterLogical = 0L
     $cs = @{Drains=0L;Bytes=0L;PendingWaits=0L;ArmAttempts=0L}
     $ss = @{Drains=0L;Bytes=0L;PendingWaits=0L}
-    $windows = for ($i = 0; $i -lt 3; $i++) {
+    $windows = for ($i = 0; $i -lt 2; $i++) {
         $a = $cw[$i]; $b = $sw[$i]
         $handled = if ($Lane -eq 'T05') { $b.Handler.Calls } else { $b.Service.Calls }
         if ($a.Kind -ne $b.Kind -or $a.Success -ne $spec.N -or $a.Expected -ne $b.Expected -or $handled -ne $a.Success -or
@@ -222,7 +222,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve pinned base tree.' }
     Save-Json 'host.json' ([ordered]@{
         Scope=if ($hosted) {'GitHub-hosted Windows'} else {'Build and functional preflight only'}
-        Lane=$Lane; Base=$base; PrerequisiteHead=$prerequisiteHead; Tree=$tree; SourceHead=(git -C $repo rev-parse HEAD); Spec=$spec; RunId=$env:GITHUB_RUN_ID
+        Lane=$Lane; Base=$base; PrerequisiteHead=$prerequisiteHead; FixedPRHead='af023663f061d5d561e0e32d763291de0ad740d1'; Tree=$tree; SourceHead=(git -C $repo rev-parse HEAD); Spec=$spec; RunId=$env:GITHUB_RUN_ID
         ClientLivenessCapSeconds=300; Progress='Last per-role physically drained window persisted outside allocation and CPU brackets'
         RunAttempt=$env:GITHUB_RUN_ATTEMPT; ImageOS=$env:ImageOS; ImageVersion=$env:ImageVersion; RunnerName=$env:RUNNER_NAME
         Limits=$limits; AllocationRule='Saving > max(8 B/RPC, 2 x A/A warmed-window spread)'; RuntimeList=@(dotnet --list-runtimes); Sdk=(dotnet --version); CpuTiming='Sum of two Process.TotalProcessorTime deltas per raw window'

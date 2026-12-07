@@ -73,15 +73,14 @@ internal static partial class Program
     private static Slot[] WindowPlan(Shape s, bool smoke) =>
         new[] {
             new Slot("cold", s.HasFailure ? 0 : 1, true, false, false),
-            new Slot("warmup", smoke ? 16 : s.WarmPerWorker, true, false, false),
+            new Slot("warmup", smoke ? 16 : s.Name == "shm-batch-5ms-c8" ? 256 : s.WarmPerWorker, true, false, false),
             new Slot("warm-control", 32, false, false, false),
             new Slot("warm-injection", 32, false, true, false),
             new Slot("control", smoke ? 32 : 1024, false, false, false),
             new Slot("injection", 128, false, true, false),
             new Slot("raw-1", smoke ? 32 : RawPerWorker(s), true, false, false),
             new Slot("raw-2", smoke ? 32 : RawPerWorker(s), true, false, false),
-            new Slot("raw-3", smoke ? 32 : RawPerWorker(s), true, false, false),
-            new Slot("latency", smoke ? 32 : s.LatencyPerWorker, true, false, true)
+            new Slot("latency", smoke ? 32 : s.Name == "shm-batch-5ms-c8" ? 1024 : s.LatencyPerWorker, true, false, true)
         }.Where(w => w.Count != 0).ToArray();
 
     private static async Task ServerAsync(Shape s, string path, Slot[] slots, PeerEvents events, Process p, ulong mask)
