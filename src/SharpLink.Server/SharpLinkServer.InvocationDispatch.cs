@@ -120,10 +120,9 @@ internal sealed partial class SharpLinkServer
             if (admissionProgram is not null && !admissionGranted)
             {
                 var descriptor = facts.Descriptor;
-                var admissionController = admissionProgram.Controller;
                 // Inline plain unary has neither an admission wait nor a consumer of
                 // the private invocation token. Still track the original terminal state.
-                bool needsInvocationToken = admissionController.CanQueueCalls ||
+                bool needsInvocationToken = admissionProgram.Controller.CanQueueCalls ||
                     descriptor.Kind != RpcMethodKind.Unary || descriptor.HasClientStreams ||
                     isCompressed || (flags & ProtocolV2FrameFlags.Cancellable) != 0 ||
                     moduleCancellation.CanBeCanceled;
@@ -142,7 +141,7 @@ internal sealed partial class SharpLinkServer
                 ValueTask<AdmissionDecision> admissionTask;
                 try
                 {
-                    admissionTask = admissionController.AcquireAsync(
+                    admissionTask = admissionProgram.Controller.AcquireAsync(
                         CreateAdmissionContext(connection, descriptor, request),
                         checked((int)payload.Length),
                         allowQueue: true,
