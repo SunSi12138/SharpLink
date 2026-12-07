@@ -1,11 +1,7 @@
-name: R8 Independent Duration Window
+name: Historical R8 Independent Duration Window
 
+# Historical protocol only; run the original immutable source/driver snapshot.
 on:
-  push:
-    branches: ['experiment/d03-unary-interceptor-deadline']
-    paths:
-      - 'eng/perf/d03-unary-interceptor-deadline/duration-window/**'
-      - '.github/workflows/r8-interceptor-duration-window.yml'
   workflow_dispatch:
     inputs:
       dedicated:
@@ -26,6 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: b8a8df99d0df7d549b6c9bae7baad3d1919cfc42
           fetch-depth: 0
       - uses: ./.github/actions/setup-dotnet
       - name: Check frozen source, prior harnesses and duration driver
@@ -43,7 +40,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: r8-duration-correctness-${{ github.sha }}
+          name: r8-duration-correctness-b8a8df99d0df7d549b6c9bae7baad3d1919cfc42
           path: ${{ runner.temp }}/r8-duration-correctness/
           if-no-files-found: warn
           retention-days: 30
@@ -68,6 +65,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: b8a8df99d0df7d549b6c9bae7baad3d1919cfc42
           fetch-depth: 0
       - uses: ./.github/actions/setup-dotnet
       - name: Calibrate fixed counts then run independent duration-qualified windows
@@ -82,7 +80,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: r8-duration-${{ matrix.comparison }}-${{ matrix.transport }}-c${{ matrix.concurrency }}-${{ matrix.runtime }}-${{ matrix.meter }}-${{ github.sha }}
+          name: r8-duration-${{ matrix.comparison }}-${{ matrix.transport }}-c${{ matrix.concurrency }}-${{ matrix.runtime }}-${{ matrix.meter }}-b8a8df99d0df7d549b6c9bae7baad3d1919cfc42
           path: ${{ runner.temp }}/r8-duration/
           if-no-files-found: warn
           retention-days: 30

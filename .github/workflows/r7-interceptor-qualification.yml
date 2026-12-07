@@ -1,11 +1,6 @@
-name: R8 Interceptor Qualification
+name: Historical R8 Interceptor Qualification
+# Historical protocol only; run the original immutable source/driver snapshot.
 on:
-  push:
-    branches:
-      - 'experiment/d03-unary-interceptor-deadline'
-    paths:
-      - 'eng/perf/d03-unary-interceptor-deadline/qualification/**'
-      - '.github/workflows/r7-interceptor-qualification.yml'
   workflow_dispatch:
     inputs:
       dedicated:
@@ -24,6 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: b8a8df99d0df7d549b6c9bae7baad3d1919cfc42
           fetch-depth: 0
       - uses: ./.github/actions/setup-dotnet
       - name: Check frozen product and scripts
@@ -43,7 +39,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: r8-correctness-${{ github.sha }}
+          name: r8-correctness-b8a8df99d0df7d549b6c9bae7baad3d1919cfc42
           path: ${{ runner.temp }}/r7-correctness/
           if-no-files-found: warn
           retention-days: 30
@@ -57,6 +53,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: b8a8df99d0df7d549b6c9bae7baad3d1919cfc42
           fetch-depth: 0
       - uses: ./.github/actions/setup-dotnet
       - name: Fixed full-suite repeats and independently marked allocation traces
@@ -65,7 +62,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: r8-snapshot-diagnostic-tier${{ matrix.tier }}-${{ github.sha }}
+          name: r8-snapshot-diagnostic-tier${{ matrix.tier }}-b8a8df99d0df7d549b6c9bae7baad3d1919cfc42
           path: ${{ runner.temp }}/r7-snapshot/
           if-no-files-found: warn
           retention-days: 30
@@ -76,6 +73,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: b8a8df99d0df7d549b6c9bae7baad3d1919cfc42
           fetch-depth: 0
       - uses: ./.github/actions/setup-dotnet
       - name: Exact owner hit/miss/overflow counts and drained heap type sizes (instrumented)
@@ -84,7 +82,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: r8-pool-census-${{ github.sha }}
+          name: r8-pool-census-b8a8df99d0df7d549b6c9bae7baad3d1919cfc42
           path: ${{ runner.temp }}/r7-pool/
           if-no-files-found: warn
           retention-days: 30
@@ -101,6 +99,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: b8a8df99d0df7d549b6c9bae7baad3d1919cfc42
           fetch-depth: 0
       - uses: ./.github/actions/setup-dotnet
       - name: Validate both native executables and Meter modes without a performance decision
@@ -110,7 +109,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: r8-aot-preflight-${{ matrix.framework }}-${{ matrix.transport }}-${{ github.sha }}
+          name: r8-aot-preflight-${{ matrix.framework }}-${{ matrix.transport }}-b8a8df99d0df7d549b6c9bae7baad3d1919cfc42
           path: ${{ runner.temp }}/r8-aot-preflight/
           if-no-files-found: warn
           retention-days: 30
@@ -129,6 +128,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: b8a8df99d0df7d549b6c9bae7baad3d1919cfc42
           fetch-depth: 0
       - uses: ./.github/actions/setup-dotnet
       - name: Verify available build tools
@@ -147,7 +147,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: r8-matrix-${{ matrix.framework }}-${{ matrix.runtime }}-${{ matrix.transport }}-c${{ matrix.concurrency }}-${{ github.sha }}
+          name: r8-matrix-${{ matrix.framework }}-${{ matrix.runtime }}-${{ matrix.transport }}-c${{ matrix.concurrency }}-b8a8df99d0df7d549b6c9bae7baad3d1919cfc42
           path: ${{ runner.temp }}/r7-matrix/
           if-no-files-found: warn
           retention-days: 30
@@ -162,6 +162,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: b8a8df99d0df7d549b6c9bae7baad3d1919cfc42
           fetch-depth: 0
       - uses: ./.github/actions/setup-dotnet
       - name: Exact R7 to R8 donor non-regression at c128
@@ -173,7 +174,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: r8-donor-${{ matrix.transport }}-${{ github.sha }}
+          name: r8-donor-${{ matrix.transport }}-b8a8df99d0df7d549b6c9bae7baad3d1919cfc42
           path: ${{ runner.temp }}/r8-donor/
           if-no-files-found: warn
           retention-days: 30

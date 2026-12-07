@@ -1,11 +1,7 @@
-name: R8 Residual Allocation Diagnosis
+name: Historical R8 Residual Allocation Diagnosis
 
+# Historical protocol only; run the original immutable source/driver snapshot.
 on:
-  push:
-    branches: ['experiment/d03-unary-interceptor-deadline']
-    paths:
-      - 'eng/perf/d03-unary-interceptor-deadline/residual-allocation/**'
-      - '.github/workflows/r8-residual-allocation.yml'
   workflow_dispatch:
     inputs:
       dedicated:
@@ -28,6 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: b8a8df99d0df7d549b6c9bae7baad3d1919cfc42
           fetch-depth: 0
       - uses: ./.github/actions/setup-dotnet
       - name: Validate diagnostic driver
@@ -42,7 +39,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: r8-residual-${{ matrix.meter }}-${{ github.sha }}-attempt${{ github.run_attempt }}
+          name: r8-residual-${{ matrix.meter }}-b8a8df99d0df7d549b6c9bae7baad3d1919cfc42-attempt${{ github.run_attempt }}
           path: ${{ runner.temp }}/r8-residual/
           if-no-files-found: warn
           retention-days: 30
