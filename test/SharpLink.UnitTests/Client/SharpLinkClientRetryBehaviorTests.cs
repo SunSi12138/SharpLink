@@ -89,8 +89,12 @@ public sealed class SharpLinkClientRetryBehaviorTests
         Ensure(veto.Count == 1 && next.Count == 0 && veto.LastContext.ResponseObserved,
             "the captured policy, not its replacement, vetoes this observed error");
         Ensure(admission.ReportCount == 1 && admission.AcquireCount == 1 &&
-            admission.LastOutcome is { Kind: SharpLinkEndpointOutcomeKind.RemoteError,
-                ErrorCode: SharpLinkErrorCode.Unavailable, ResponseObserved: true },
+            admission.LastOutcome is
+            {
+                Kind: SharpLinkEndpointOutcomeKind.RemoteError,
+                ErrorCode: SharpLinkErrorCode.Unavailable,
+                ResponseObserved: true
+            },
             "one physical remote failure is reported even when the policy vetoes Retry");
     }
 

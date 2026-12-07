@@ -340,7 +340,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         // for each retry/observer path and collect while the live harness stays rooted.
         foreach (var mode in suspendServerInterceptor
                      ? new[] { "activity", "intercepted", "intercepted-meter" }
-                     : new[] { "direct", "meter-only" })
+                     : new[] { "direct", "meter-only", "named-admission" })
             await VerifyCollectibleRetryUnloadAsync(mode);
     }
 

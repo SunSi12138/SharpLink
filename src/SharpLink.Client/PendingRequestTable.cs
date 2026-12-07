@@ -1084,7 +1084,7 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
     {
         // The separately closed receipt pool must not double ordinary result retention.
         private static readonly int MaxRetainedOperations =
-            typeof(IRetryWireReceipt).IsAssignableFrom(typeof(T)) ? 128 : 4096;
+            RpcRequestOperation<T>.IsRetryWireReceipt ? 128 : 4096;
         private static readonly ConcurrentQueue<RpcRequestOperation<T>> Queue = new();
         private static int _retainedCount;
 

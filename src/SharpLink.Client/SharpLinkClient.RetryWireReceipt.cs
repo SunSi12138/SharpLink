@@ -16,13 +16,12 @@ internal sealed partial class SharpLinkClient
         private readonly bool _responseNullable = method.ResponseNullable;
 
         public RetryAttemptReceipt<T> Deserialize(in ReadOnlySequence<byte> buffer)
-        {
-            var response = responseCodec.Deserialize(buffer);
-            if (!_responseNullable && default(T) is null && response is null)
-                throw new SharpLinkException(SharpLinkErrorCode.DataLoss, "A non-nullable RPC response was null.");
+            => new(responseCodec.Deserialize(buffer), Unavailable: null);
 
-            return new(response, Unavailable: null);
-        }
+        public Exception? ValidateDecodedReceipt(in RetryAttemptReceipt<T> receipt)
+            => !_responseNullable && default(T) is null && receipt.Response is null
+                ? new SharpLinkException(SharpLinkErrorCode.DataLoss, "A non-nullable RPC response was null.")
+                : null;
 
         public RetryAttemptReceipt<T> CreateUnavailableReceipt(in ProtocolV2Error error) => new(default, error);
 

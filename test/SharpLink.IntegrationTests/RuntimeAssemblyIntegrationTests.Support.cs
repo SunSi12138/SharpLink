@@ -399,7 +399,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             ISharpLinkCompressionProvider? compressionProvider = null,
             bool sharedMemory = false,
             TimeProvider? clientTimeProvider = null,
-            TimeSpan? requestTimeout = null)
+            TimeSpan? requestTimeout = null,
+            Action<SharpClientBuilder, int>? configureTcp = null)
         {
             var serverCancellation = new CancellationTokenSource();
             var services = new ServiceCollection();
@@ -427,6 +428,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             if (requestTimeout is not null) clientBuilder.UseRequestTimeout(requestTimeout.Value);
             if (sharedMemory)
                 clientBuilder.UseSharedMemory(memoryName);
+            else if (configureTcp is not null)
+                configureTcp(clientBuilder, port);
             else
                 clientBuilder.UseTcp(IPAddress.Loopback.ToString(), port);
             if (compressionProvider is not null)
