@@ -32,12 +32,14 @@ internal sealed partial class SharpLinkClient
         IRpcCodec<TRequest> requestCodec,
         IRpcCodec<TResponse> responseCodec,
         ResolvedCallControl control,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        RpcMetricIdentity? metricIdentity)
     {
         var generation = GetEnabledUnaryRetryGeneration(in method, in control);
         return generation is null
             ? InvokeUnaryCoreAsync(method, request, requestCodec, responseCodec, control, cancellationToken)
-            : InvokeUnaryWithRetryAsync(method, request, requestCodec, responseCodec, control, generation, cancellationToken);
+            : InvokeUnaryWithRetryAsync(
+                method, request, requestCodec, responseCodec, control, generation, cancellationToken, metricIdentity);
     }
 
     // Only enabled retry returns an internal pooled loop result that must always
@@ -54,7 +56,7 @@ internal sealed partial class SharpLinkClient
         CancellationToken cancellationToken)
     {
         var invocation = InvokeUnaryWithRetryAsync(
-            method, request, requestCodec, responseCodec, control, generation, cancellationToken);
+            method, request, requestCodec, responseCodec, control, generation, cancellationToken, metricIdentity: null);
         return typeof(TResponse).IsCollectible
             ? AwaitLogicalInvocationAsync(invocation)
             : AwaitPooledLogicalInvocationAsync(invocation);
@@ -71,7 +73,8 @@ internal sealed partial class SharpLinkClient
         IRpcCodec<TResponse> responseCodec,
         ResolvedCallControl control,
         ClientRetryGeneration generation,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        RpcMetricIdentity? metricIdentity)
     {
         EndpointRetrySelectionState selection = default;
         AttemptOutcomeState? outcome = null;
@@ -99,7 +102,7 @@ internal sealed partial class SharpLinkClient
                 {
                     SharpLinkTelemetry.RecordClientAttempt();
                 }
-                var attemptScope = StartClientAttemptTelemetry(control, method, attempt);
+                var attemptScope = StartClientAttemptTelemetry(control, method, attempt, metricIdentity);
                 try
                 {
                     var response = await InvokeUnaryRetryAttemptAsync(
@@ -173,9 +176,10 @@ internal sealed partial class SharpLinkClient
     internal static SharpLinkTelemetry.AttemptScope StartClientAttemptTelemetry(
         in ResolvedCallControl control,
         RpcMethodDescriptor method,
-        int attempt)
+        int attempt,
+        RpcMetricIdentity? metricIdentity = null)
         => control.TelemetryDetailMode == SharpLinkTelemetryDetailMode.Detailed
-            ? SharpLinkTelemetry.StartClientAttempt(method, attempt)
+            ? SharpLinkTelemetry.StartClientAttempt(method, attempt, metricIdentity)
             : default;
 
     internal static void EnsureLogicalCallProgress(in ResolvedCallControl control)

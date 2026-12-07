@@ -149,7 +149,8 @@ public static class SharpLinkTelemetry
     /// Attempt activities deliberately do not affect the logical call counters. This lets retry
     /// diagnostics show every network attempt while the normal call metrics remain one-per-call.
     /// </remarks>
-    internal static AttemptScope StartClientAttempt(RpcMethodDescriptor method, int attempt)
+    internal static AttemptScope StartClientAttempt(
+        RpcMethodDescriptor method, int attempt, RpcMetricIdentity? metricIdentity = null)
     {
         if (!ClientActivitySource.HasListeners())
             return default;
@@ -163,8 +164,8 @@ public static class SharpLinkTelemetry
         if (activity.IsAllDataRequested)
         {
             activity.SetTag("rpc.system", "sharplink");
-            activity.SetTag("rpc.sharplink.contract_id", method.ContractId);
-            activity.SetTag("rpc.sharplink.method_id", method.MethodId);
+            activity.SetTag("rpc.sharplink.contract_id", metricIdentity?.ContractTag ?? (object)method.ContractId);
+            activity.SetTag("rpc.sharplink.method_id", metricIdentity?.MethodTag ?? (object)method.MethodId);
             activity.SetTag("rpc.sharplink.method_kind", GetActivityMethodKindName(method.Kind));
             activity.SetTag("rpc.sharplink.attempt", attempt);
         }

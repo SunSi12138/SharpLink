@@ -18,13 +18,15 @@ internal sealed partial class SharpLinkClient
         ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
         CancellationToken cancellationToken,
-        bool poolChain)
+        bool poolChain,
+        RpcMetricIdentity? metricIdentity = null)
         => new UnaryInterceptorState<TRequest, TResponse>(
-            this, method, request, requestCodec, responseCodec, interceptors, control, cancellationToken).InvokeTypedAsync(poolChain);
+            this, method, request, requestCodec, responseCodec, interceptors, control, cancellationToken, metricIdentity)
+            .InvokeTypedAsync(poolChain);
 
     private sealed class UnaryInterceptorState<TRequest, TResponse> : ClientInterceptorState
     {
-        private readonly RpcMethodDescriptor _method;
+        private readonly RpcMetricIdentity? _metricIdentity;
         private readonly TRequest _request;
         private readonly IRpcCodec<TRequest> _requestCodec;
         private readonly IRpcCodec<TResponse> _responseCodec;
@@ -37,10 +39,11 @@ internal sealed partial class SharpLinkClient
             IRpcCodec<TResponse> responseCodec,
             ClientInterceptorGeneration interceptors,
             ResolvedCallControl control,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            RpcMetricIdentity? metricIdentity)
             : base(client, method, request, interceptors, control, cancellationToken)
         {
-            _method = method;
+            _metricIdentity = metricIdentity;
             _request = request;
             _requestCodec = requestCodec;
             _responseCodec = responseCodec;
@@ -73,7 +76,8 @@ internal sealed partial class SharpLinkClient
             {
                 var control = GetTerminalControl(context);
                 var response = await Client.InvokeUnaryWithOptionalRetryAsync(
-                    _method, _request, _requestCodec, _responseCodec, control, context.CancellationToken).ConfigureAwait(false);
+                    Context.Method, _request, _requestCodec, _responseCodec, control, context.CancellationToken, _metricIdentity)
+                    .ConfigureAwait(false);
                 MarkTerminalSucceeded(context);
                 return new SharpLinkClientInvocationResult(response);
             }
@@ -96,7 +100,8 @@ internal sealed partial class SharpLinkClient
             {
                 var control = GetTerminalControl(context);
                 var response = await Client.InvokeUnaryWithOptionalRetryAsync(
-                    _method, _request, _requestCodec, _responseCodec, control, context.CancellationToken).ConfigureAwait(false);
+                    Context.Method, _request, _requestCodec, _responseCodec, control, context.CancellationToken, _metricIdentity)
+                    .ConfigureAwait(false);
                 MarkTerminalSucceeded(context);
                 return new SharpLinkClientInvocationResult(response);
             }
