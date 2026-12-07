@@ -165,7 +165,7 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                 [.. bindings],
                 partitionBinding,
                 timeProvider,
-                ownsKernel);
+                ownsKernel).PrepareStaticSlotPlans();
         }
         catch
         {
@@ -301,7 +301,7 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                 [.. bindings],
                 partitionBinding,
                 timeProvider,
-                ownsKernel: false);
+                ownsKernel: false).PrepareStaticSlotPlans();
         }
         catch
         {
@@ -384,6 +384,7 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
         _global = null;
         _contracts = FrozenDictionary<long, AdmissionRuleRuntime>.Empty;
         _methods = FrozenDictionary<(long ContractId, long MethodId), AdmissionRuleRuntime>.Empty;
+        _staticSlotPlans = null;
         _partitions = null;
         _ruleStateBindings = [];
         _partitionStateBinding = null;
@@ -453,25 +454,6 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
         foreach (var binding in _ruleStateBindings)
             binding.ConcurrencyState?.GrantWaitersAfterTargetCommit();
         _partitions?.GrantConcurrencyWaitersAfterTargetCommit();
-    }
-
-    private AdmissionRequest CreateRequest(
-        SharpLinkAdmissionContext context,
-        AdmissionPartitionLease? partitionLease)
-    {
-        _contracts.TryGetValue(context.ContractId, out var contract);
-        _methods.TryGetValue((context.ContractId, context.MethodId), out var method);
-        var count = (_global?.SlotCount ?? 0) +
-                    (contract?.SlotCount ?? 0) +
-                    (method?.SlotCount ?? 0) +
-                    (partitionLease?.Runtime.SlotCount ?? 0);
-        var slots = count == 0 ? Array.Empty<AdmissionLimiterSlot>() : new AdmissionLimiterSlot[count];
-        count = 0;
-        _global?.AppendTo(slots, ref count);
-        contract?.AppendTo(slots, ref count);
-        method?.AppendTo(slots, ref count);
-        partitionLease?.Runtime.AppendTo(slots, ref count);
-        return new AdmissionRequest(slots, count, partitionLease);
     }
 
     private async ValueTask<AdmissionDecision> WaitForAdmissionAsync(
