@@ -4,10 +4,25 @@ internal sealed partial class StreamManager
 {
     internal void CompleteRequestStreams(long requestId, Exception? exception)
     {
-        List<Exception>? failures = null;
-        var entries = BeginRequestDrain(requestId, exception, ref failures);
+        var entries = TakeRequestDrainEntries(requestId);
         if (entries.Length != 0)
-            FinalizeRequestDrain(requestId, entries, ref failures, mayHaveActiveDispatches: true);
+            CompleteRequestStreams(requestId, entries, exception);
+    }
+
+    internal void CompleteRequestStreams(long requestId, SharpLinkErrorCode code, string message)
+    {
+        var entries = TakeRequestDrainEntries(requestId);
+        // Use the same atomic removal as other drains. A separate presence check
+        // would race stream registration and could skip a receive route.
+        if (entries.Length != 0)
+            CompleteRequestStreams(requestId, entries, new SharpLinkException(code, message));
+    }
+
+    private void CompleteRequestStreams(long requestId, RequestDrainEntry[] entries, Exception? exception)
+    {
+        List<Exception>? failures = null;
+        SignalRequestDrain(entries, exception, ref failures);
+        FinalizeRequestDrain(requestId, entries, ref failures, mayHaveActiveDispatches: true);
         ThrowCompletionFailures(failures);
     }
 
@@ -18,11 +33,12 @@ internal sealed partial class StreamManager
     /// </summary>
     internal ValueTask CompleteRequestStreamsAfterDispatchesAsync(long requestId, Exception? exception)
     {
-        List<Exception>? failures = null;
-        var entries = BeginRequestDrain(requestId, exception, ref failures);
+        var entries = TakeRequestDrainEntries(requestId);
         if (entries.Length == 0)
             return ValueTask.CompletedTask;
 
+        List<Exception>? failures = null;
+        SignalRequestDrain(entries, exception, ref failures);
         if (entries.All(static item => !item.Entry.HasActiveDispatches))
         {
             FinalizeRequestDrain(requestId, entries, ref failures);
@@ -33,17 +49,17 @@ internal sealed partial class StreamManager
         return AwaitRequestDispatchesAndFinalizeAsync(requestId, entries, failures);
     }
 
-    private RequestDrainEntry[] BeginRequestDrain(long requestId, Exception? exception, ref List<Exception>? failures)
+    private RequestDrainEntry[] TakeRequestDrainEntries(long requestId)
     {
         var dispatchersByRequestId = Volatile.Read(ref _dispatchersByRequestId);
-        if (dispatchersByRequestId is null ||
-            !dispatchersByRequestId.TryRemove(requestId, out var requestDispatchers))
-            return [];
+        return dispatchersByRequestId is not null &&
+            dispatchersByRequestId.TryRemove(requestId, out var requestDispatchers)
+            ? requestDispatchers.TakeAllForDrain()
+            : [];
+    }
 
-        var entries = requestDispatchers.TakeAllForDrain();
-        if (entries.Length == 0)
-            return entries;
-
+    private void SignalRequestDrain(RequestDrainEntry[] entries, Exception? exception, ref List<Exception>? failures)
+    {
         SharpLinkTelemetry.AddActiveStreams(-entries.Length);
         Interlocked.Add(ref _activeStreamCount, -entries.Length);
         for (var index = 0; index < entries.Length; index++)
@@ -57,8 +73,6 @@ internal sealed partial class StreamManager
                 (failures ??= []).Add(completionException);
             }
         }
-
-        return entries;
     }
 
     private async ValueTask AwaitRequestDispatchesAndFinalizeAsync(
