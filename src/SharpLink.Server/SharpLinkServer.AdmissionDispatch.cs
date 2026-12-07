@@ -616,16 +616,19 @@ internal sealed partial class SharpLinkServer
             return ValueTask.CompletedTask;
         }
 
-        var rejection = decision.ErrorCode == SharpLinkErrorCode.ResourceExhausted
-            ? SharpLinkResourceExhaustion.CreateWire(
-                resourceExhaustionReason,
-                $"Server admission rejected the call ({resourceExhaustionReason}; {scope}/{reason}).")
-            : new SharpLinkException(
+        if (decision.ErrorCode == SharpLinkErrorCode.ResourceExhausted)
+        {
+            return session.SendRpcErrorWithBackpressureAsync(
+                requestId,
                 decision.ErrorCode,
-                "Server stopped accepting new calls.");
+                SharpLinkResourceExhaustion.GetDetailCode(resourceExhaustionReason),
+                $"Server admission rejected the call ({resourceExhaustionReason}; {scope}/{reason}).",
+                cancellationToken);
+        }
+
         return session.SendRpcErrorWithBackpressureAsync(
             requestId,
-            rejection,
+            new SharpLinkException(decision.ErrorCode, "Server stopped accepting new calls."),
             cancellationToken);
     }
 
