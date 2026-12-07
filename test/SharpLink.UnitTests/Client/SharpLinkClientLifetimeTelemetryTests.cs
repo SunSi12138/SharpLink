@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using System.Threading;
 using SharpLink.Abstractions;
 using SharpLink.Client;
 using SharpLink.Runtime;
@@ -222,6 +223,9 @@ public class SharpLinkClientLifetimeTelemetryTests
         await VerifyAsync(null);
         await VerifyAsync(SharpLinkErrorCode.Unavailable);
         await VerifyAsync(SharpLinkErrorCode.Cancelled);
+        activities.Dispose();
+        meter.Dispose();
+        await VerifyMetricsOnlyRetryAsync();
 
         async Task VerifyAsync(SharpLinkErrorCode? outcome)
         {
@@ -257,6 +261,115 @@ public class SharpLinkClientLifetimeTelemetryTests
             Ensure(measurements.Count == previous + 1 &&
                    measurements[previous] == (outcome is null ? "sharplink.calls.completed" : "sharplink.calls.failed"),
                 "the current meter listener must receive exactly one matching terminal measurement");
+        }
+    }
+
+    private static async Task VerifyMetricsOnlyRetryAsync()
+    {
+        var method = new RpcMethodDescriptor(
+            ContractId: 1, MethodId: 909, Kind: RpcMethodKind.Unary,
+            HasResponsePayload: true, HasClientStreams: false,
+            HasMethodTimeout: false, MethodTimeout: null, IsIdempotent: true);
+        // A sampler that declines all activities must still select metrics-only observation.
+        using var declined = new ActivityListener
+        {
+            ShouldListenTo = static source => source.Name == "SharpLink.Client",
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.None,
+            SampleUsingParentId = static (ref ActivityCreationOptions<string> _) => ActivitySamplingResult.None
+        };
+        ActivitySource.AddActivityListener(declined);
+
+        var ambient = new AsyncLocal<string?> { Value = "caller" };
+        var started = 0;
+        var completed = 0;
+        var failed = 0;
+        var active = 0;
+        using var listener = new MeterListener
+        {
+            InstrumentPublished = static (instrument, owner) =>
+            {
+                if (instrument.Meter.Name == "SharpLink" && instrument.Name is
+                    "sharplink.calls.started" or "sharplink.calls.completed" or
+                    "sharplink.calls.failed" or "sharplink.calls.active")
+                    owner.EnableMeasurementEvents(instrument);
+            }
+        };
+        listener.SetMeasurementEventCallback<long>((instrument, value, tags, _) =>
+        {
+            foreach (var tag in tags)
+            {
+                if (tag.Key != "rpc.sharplink.method_id" || !Equals(tag.Value, method.MethodId))
+                    continue;
+                switch (instrument.Name)
+                {
+                    case "sharplink.calls.started": Interlocked.Increment(ref started); break;
+                    case "sharplink.calls.completed": Interlocked.Increment(ref completed); break;
+                    case "sharplink.calls.failed": Interlocked.Increment(ref failed); break;
+                    case "sharplink.calls.active": Interlocked.Add(ref active, checked((int)value)); break;
+                }
+                ambient.Value = "meter-callback";
+                break;
+            }
+        });
+        listener.Start();
+
+        var transport = new TestClientTransportFactory(ProtocolV2Capabilities.CancellationReason);
+        await using var client = ClientBuilderTestHelper.Build(transport, builder =>
+        {
+            builder.UseRequestTimeout();
+            builder.UseRetry(options =>
+            {
+                options.MaxAttempts = 2;
+                options.InitialBackoff = TimeSpan.Zero;
+                options.MaxBackoff = TimeSpan.Zero;
+                options.JitterRatio = 0;
+            });
+        });
+        await client.ConnectAsync();
+        var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
+
+        // First-attempt success, actual immediate retry, terminal error, caller cancellation.
+        for (var scenario = 0; scenario < 4; scenario++)
+        {
+            using var cancellation = new CancellationTokenSource();
+            var request = default(RpcEmptyRequest);
+            var pending = client.InvokeUnary(method, in request, RpcEmptyRequestCodec.Instance,
+                client.RuntimeContext.Codecs.GetCodec<int>(), metadata: null, cancellation.Token, prepared);
+            Ensure(ambient.Value == "caller", "retry launch restores caller ExecutionContext");
+            var sent = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request)
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(!pending.IsCompleted, "metrics-only retry must genuinely suspend");
+            var result = pending.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            if (scenario == 1)
+            {
+                await SharpLinkClientRetrySharedSupport.InjectErrorAsync(transport, sent, SharpLinkErrorCode.Unavailable);
+                sent = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request)
+                    .WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            if (scenario < 2)
+            {
+                await transport.Connection.InjectInt32ResponseAsync(unchecked((long)sent.RequestId), 73);
+                Ensure(await result == 73, "metrics-only retry result");
+            }
+            else if (scenario == 2)
+            {
+                await SharpLinkClientRetrySharedSupport.InjectErrorAsync(transport, sent, SharpLinkErrorCode.ResourceExhausted);
+                var error = await SharpLinkClientRetrySharedSupport.EnsureThrows<SharpLinkException>(result);
+                Ensure(error.Code == SharpLinkErrorCode.ResourceExhausted, "original error code");
+            }
+            else
+            {
+                cancellation.Cancel();
+                var error = await SharpLinkClientRetrySharedSupport.EnsureThrows<OperationCanceledException>(result);
+                Ensure(error.CancellationToken == cancellation.Token, "original caller cancellation token");
+            }
+            Ensure(Volatile.Read(ref started) == scenario + 1 &&
+                Volatile.Read(ref completed) == Math.Min(scenario + 1, 2) &&
+                Volatile.Read(ref failed) == Math.Max(scenario - 1, 0) &&
+                Volatile.Read(ref active) == 0, "exactly one balanced terminal metric per logical retry");
+            Ensure(((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0,
+                "logical invocation releases after terminal observation");
+            Ensure(ambient.Value == "caller", "terminal Meter callback restores caller context");
         }
     }
 

@@ -101,7 +101,7 @@ internal sealed partial class SharpLinkClient
 
         public ClientConnection GetReadyConnection(
             RpcMethodDescriptor? method,
-            EndpointRetrySelectionState? retrySelection,
+            scoped Span<EndpointRetrySelectionState> retrySelection,
             AttemptOutcomeState? attemptOutcome,
             bool reserveCall = true,
             NStudyPreparedSite? prepared = null)
@@ -120,7 +120,9 @@ internal sealed partial class SharpLinkClient
                 for (var i = 0; i < endpoints.Length; i++)
                     if (!prepared.CanSelectFrom(endpoints[i].ReadyConnections))
                         unprepared |= 1UL << i;
-            var excluded = (retrySelection?.GetExcludedMask(snapshot, endpoints.Length, unprepared) ?? 0UL) | unprepared;
+            var excluded = unprepared;
+            if (!retrySelection.IsEmpty)
+                excluded |= retrySelection[0].GetExcludedMask(snapshot, endpoints.Length, unprepared);
             var all = endpoints.Length == 64 ? ulong.MaxValue : (1UL << endpoints.Length) - 1;
             for (var attempt = 0; attempt < endpoints.Length; attempt++)
             {
@@ -136,12 +138,14 @@ internal sealed partial class SharpLinkClient
                 var candidate = snapshot.Candidates[selectedIndex];
                 if (method is not null && attemptOutcome is not null && !attemptOutcome.TryAcquire(candidate))
                 {
-                    retrySelection?.Exclude(snapshot, selectedIndex);
+                    if (!retrySelection.IsEmpty)
+                        retrySelection[0].Exclude(snapshot, selectedIndex);
                     excluded |= 1UL << selectedIndex;
                     continue;
                 }
                 var connection = EndpointSelectionKernel.SelectConnection(endpoints[selectedIndex].ReadyConnections, reserveCall, prepared);
-                retrySelection?.Exclude(snapshot, selectedIndex);
+                if (!retrySelection.IsEmpty)
+                    retrySelection[0].Exclude(snapshot, selectedIndex);
                 if (connection is not null)
                 {
                     // Expansion opens transport only. It does not add the new Session to a prepared cohort.

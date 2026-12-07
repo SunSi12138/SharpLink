@@ -20,7 +20,7 @@ internal sealed partial class SharpLinkClient
         void BeginStop();
         ClientConnection GetReadyConnection(
             RpcMethodDescriptor? method,
-            EndpointRetrySelectionState? retrySelection,
+            scoped Span<EndpointRetrySelectionState> retrySelection,
             AttemptOutcomeState? attemptOutcome,
             bool reserveCall = true,
             NStudyPreparedSite? prepared = null);
@@ -36,8 +36,8 @@ internal sealed partial class SharpLinkClient
         ValueTask DisposeResourcesAsync();
     }
 
-    /// <summary>Keeps the zero-allocation per-logical-call endpoint exclusion mask for retry attempts.</summary>
-    private sealed class EndpointRetrySelectionState
+    /// <summary>Keeps the endpoint exclusion mask in the logical retry loop across attempts.</summary>
+    private struct EndpointRetrySelectionState
     {
         private object? _snapshot;
         private ulong _excludedMask;
