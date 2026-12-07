@@ -37,7 +37,8 @@ internal sealed partial class SharpLinkClient
         var generation = GetEnabledUnaryRetryGeneration(in method, in control);
         return generation is null
             ? InvokeUnaryCoreAsync(method, request, requestCodec, responseCodec, control, cancellationToken)
-            : InvokeUnaryWithRetryAsync(method, request, requestCodec, responseCodec, control, generation, cancellationToken);
+            : InvokeUnaryWithRetryAsync(method, request, requestCodec, responseCodec, control, generation, cancellationToken)
+                .AsValueTask();
     }
 
     // Only enabled retry returns an internal pooled loop result that must always
@@ -53,18 +54,31 @@ internal sealed partial class SharpLinkClient
         ClientRetryGeneration generation,
         CancellationToken cancellationToken)
     {
-        var invocation = InvokeUnaryWithRetryAsync(
+        var handoff = InvokeUnaryWithRetryAsync(
             method, request, requestCodec, responseCodec, control, generation, cancellationToken);
+        if (handoff.UnpublishedFault is { } failure)
+            return CompleteSynchronousRetryFault<TResponse>(failure);
+
+        var invocation = handoff.AsValueTask();
         return typeof(TResponse).IsCollectible
             ? AwaitLogicalInvocationAsync(invocation)
             : AwaitPooledLogicalInvocationAsync(invocation);
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private ValueTask<T> CompleteSynchronousRetryFault<T>(SharpLinkException failure)
+    {
+        var task = Task.FromException<T>(failure);
+        // The direct relay already observes private failures even when the caller drops the result.
+        ((Task)task).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
+        ReleaseDirectLogicalInvocation();
+        return new(task);
+    }
+
     // Do not inline the compiler-generated conditional-builder kickoff into
     // the dispatchers. The extra call affects enabled retry only.
     [MethodImpl(MethodImplOptions.NoInlining)]
-    [AsyncMethodBuilder(typeof(RetryValueTaskMethodBuilder<>))]
-    private async ValueTask<TResponse> InvokeUnaryWithRetryAsync<TRequest, TResponse>(
+    private async RetryInvocationHandoff<TResponse> InvokeUnaryWithRetryAsync<TRequest, TResponse>(
         RpcMethodDescriptor method,
         TRequest request,
         IRpcCodec<TRequest> requestCodec,

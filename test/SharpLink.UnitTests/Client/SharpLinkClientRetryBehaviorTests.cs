@@ -101,7 +101,7 @@ public sealed class SharpLinkClientRetryBehaviorTests
     private static async Task VerifyRetryBuilderModesAsync()
     {
         var pending = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var pooled = ProbeRetryBuilderAsync(0, pending.Task);
+        var pooled = ProbeRetryBuilderAsync(0, pending.Task).AsValueTask();
         Ensure(!pooled.IsCompleted, "non-collectible builder must suspend");
         var bridge = pooled.AsTask();
         Ensure(!pooled.Equals(new ValueTask<int>(bridge)), "non-collectible closure uses source-backed pooling");
@@ -117,7 +117,8 @@ public sealed class SharpLinkClientRetryBehaviorTests
             .GetMethod(nameof(ProbeRetryBuilderAsync), BindingFlags.Static | BindingFlags.NonPublic)!
             .MakeGenericMethod(requestType);
         var fallbackPending = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var fallback = (ValueTask<int>)method.Invoke(null, [Activator.CreateInstance(requestType), fallbackPending.Task])!;
+        var fallback = ((RetryInvocationHandoff<int>)method.Invoke(
+            null, [Activator.CreateInstance(requestType), fallbackPending.Task])!).AsValueTask();
         Ensure(!fallback.IsCompleted, "collectible builder must suspend");
         var fallbackTask = fallback.AsTask();
         Ensure(fallback.Equals(new ValueTask<int>(fallbackTask)), "collectible request closure uses ordinary Task backing");
@@ -125,8 +126,7 @@ public sealed class SharpLinkClientRetryBehaviorTests
         Ensure(await fallbackTask == 23, "ordinary builder forwards result");
     }
 
-    [AsyncMethodBuilder(typeof(RetryValueTaskMethodBuilder<>))]
-    private static async ValueTask<int> ProbeRetryBuilderAsync<TRequest>(TRequest request, Task<int> pending)
+    private static async RetryInvocationHandoff<int> ProbeRetryBuilderAsync<TRequest>(TRequest request, Task<int> pending)
     {
         var result = await pending.ConfigureAwait(false);
         GC.KeepAlive(request);
@@ -451,6 +451,12 @@ public sealed class SharpLinkClientRetryBehaviorTests
         Ensure(client.ActiveClientCallCount == 0 && ((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0 &&
             !await transport.Connection.TryWaitForSentPacket(ProtocolV2FrameType.Request, TimeSpan.FromMilliseconds(100)),
             "local exhaustion releases the invocation without sending a request");
+
+        var abandoned = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared: prepared);
+        Ensure(abandoned.IsFaulted && client.ActiveClientCallCount == 0 &&
+            ((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0 &&
+            rejects.AcquireCount == 6 && rejects.ReportCount == 0,
+            "synchronous Retry exhaustion releases its logical count without consuming the public fault");
     }
 
     [Test]
