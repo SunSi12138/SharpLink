@@ -22,6 +22,7 @@ public interface IStreamFieldCollision : IService
 {
     [NonCancellable] ValueTask<int> _channel();
     [NonCancellable] ValueTask<int> Echo(int _channel);
+    [NonCancellable] ValueTask<int> SingleUpload(IAsyncEnumerable<int> only);
 
     // _codec_x produces the same field spelling as x's codec without
     // a shared stream-field/codec-field allocator.
@@ -69,6 +70,11 @@ public interface IStreamFieldCollision : IService
         Ensure(streamHelpers.Contains(
                 "sink.SendClientStreamAsync(requestId, (ushort)1, _x, __codec_x_", StringComparison.Ordinal),
             "first stream must retain its matching codec and wire stream ID");
+
+        Ensure(streamHelpers.Contains(
+                "RpcGeneratedClientStream.SendSingleAsync(sink, requestId, _only, __codec_only, cancellationToken)",
+                StringComparison.Ordinal),
+            "the single-input writer must bind the native receipt helper to its own stream and codec");
 
         var errors = output.GetDiagnostics()
             .Where(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error)

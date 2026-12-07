@@ -37,7 +37,8 @@ public partial class RpcGenerator
 
     private static string GenerateProxyHelpers(
         RpcInterfaceModel model,
-        IReadOnlyDictionary<string, string> concreteCodecTypes)
+        IReadOnlyDictionary<string, string> concreteCodecTypes,
+        bool singleStreamReceipt)
     {
         var nsDeclaration = string.IsNullOrEmpty(model.Namespace) ? "" : $"namespace {model.Namespace};";
         var sb = new StringBuilder();
@@ -67,7 +68,7 @@ public partial class RpcGenerator
             }
             if (GetStreamParameters(method).Length != 0)
             {
-                AppendGeneratedStreams(sb, model, method, concreteCodecTypes);
+                AppendGeneratedStreams(sb, model, method, concreteCodecTypes, singleStreamReceipt);
                 emittedAny = true;
             }
         }
@@ -377,7 +378,8 @@ public partial class RpcGenerator
         StringBuilder sb,
         RpcInterfaceModel model,
         RpcMethodModel method,
-        IReadOnlyDictionary<string, string> concreteCodecTypes)
+        IReadOnlyDictionary<string, string> concreteCodecTypes,
+        bool singleStreamReceipt)
     {
         var streamsType = GetStreamsType(model, method);
         var streams = GetStreamParameters(method);
@@ -421,7 +423,10 @@ public partial class RpcGenerator
         if (streams.Length == 1)
         {
             sb.AppendLine("    public ValueTask WriteAsync(IRpcClientStreamSink sink, long requestId, CancellationToken cancellationToken)");
-            sb.AppendLine($"        => new(sink.SendClientStreamAsync(requestId, (ushort)1, {streamFields[0]}, {codecFields[0]}, cancellationToken));");
+            if (singleStreamReceipt)
+                sb.AppendLine($"        => global::SharpLink.Abstractions.RpcGeneratedClientStream.SendSingleAsync(sink, requestId, {streamFields[0]}, {codecFields[0]}, cancellationToken);");
+            else
+                sb.AppendLine($"        => new(sink.SendClientStreamAsync(requestId, (ushort)1, {streamFields[0]}, {codecFields[0]}, cancellationToken));");
         }
         else
         {

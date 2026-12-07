@@ -11,6 +11,7 @@ internal enum ClientConnectionState : byte
 internal sealed class ClientConnection :
     IPendingCallOwner,
     IRpcClientStreamSink,
+    IRpcClientStreamReceiptSink,
     IStreamConsumerDeliveryGate,
     IAsyncDisposable
 {
@@ -394,12 +395,27 @@ internal sealed class ClientConnection :
         return null;
     }
 
-    public async Task SendClientStreamAsync<T>(
+    public Task SendClientStreamAsync<T>(
         long requestId,
         ushort streamId,
         IAsyncEnumerable<T> stream,
         IRpcCodec<T> codec,
         CancellationToken cancellationToken = default)
+        => SendClientStreamCoreAsync(requestId, streamId, stream, codec, cancellationToken).AsTask();
+
+    ValueTask IRpcClientStreamReceiptSink.SendClientStreamReceiptAsync<T>(
+        long requestId, IAsyncEnumerable<T> stream, IRpcCodec<T> codec, CancellationToken cancellationToken)
+        => SendClientStreamCoreAsync(requestId, 1, stream, codec, cancellationToken);
+
+    // The sink still returns a repeatably observable Task. Only its private
+    // single-consumer production receipt is eligible for reuse.
+    [AsyncMethodBuilder(typeof(CollectibleAwarePoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask SendClientStreamCoreAsync<T>(
+        long requestId,
+        ushort streamId,
+        IAsyncEnumerable<T> stream,
+        IRpcCodec<T> codec,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(codec);

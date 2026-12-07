@@ -264,11 +264,15 @@ public sealed partial class RpcGenerator : IIncrementalGenerator
             }
         });
 
-        context.RegisterSourceOutput(boundInterfaces.Combine(generatedCodecs), static (spc, value) =>
+        var singleStreamReceipt = context.CompilationProvider.Select(static (compilation, _) =>
+            compilation.GetTypeByMetadataName("SharpLink.Abstractions.RpcGeneratedClientStream")
+                is { DeclaredAccessibility: Accessibility.Public });
+        context.RegisterSourceOutput(boundInterfaces.Combine(generatedCodecs).Combine(singleStreamReceipt), static (spc, value) =>
         {
-            var model = value.Left!;
-            var concreteCodecTypes = CreateConcreteCodecTypeMap(value.Right.Codecs, value.Right.ContractCodecs);
-            var proxyHelpers = GenerateProxyHelpers(model, concreteCodecTypes);
+            var model = value.Left.Left!;
+            var codecs = value.Left.Right;
+            var concreteCodecTypes = CreateConcreteCodecTypeMap(codecs.Codecs, codecs.ContractCodecs);
+            var proxyHelpers = GenerateProxyHelpers(model, concreteCodecTypes, value.Right);
             if (!string.IsNullOrEmpty(proxyHelpers))
                 spc.AddSource(GetProxyHintName(model), SourceText.From(proxyHelpers, Encoding.UTF8));
         });
