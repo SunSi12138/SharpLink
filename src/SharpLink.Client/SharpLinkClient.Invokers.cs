@@ -852,8 +852,11 @@ internal sealed partial class SharpLinkClient
                     requestCodec,
                     control.Deadline,
                     control.Metadata,
-                    observeEmission: control.Deadline.HasValue,
+                    observeEmission: registration.TerminalSignal is not null,
                     cancellationToken: registration.TerminalSignal?.Token ?? CancellationToken.None,
+                    failureObserver: control.Deadline.HasValue && registration.TerminalSignal is null
+                        ? connection.PendingCalls
+                        : null,
                     publicationTable: connection.PendingCalls).ConfigureAwait(false);
             }
             finally
@@ -1003,9 +1006,7 @@ internal sealed partial class SharpLinkClient
         var outcome = _endpointAdmissionPolicy is null ? null : new AttemptOutcomeState(this, method);
         if (outcome is null)
             SharpLinkTelemetry.RecordClientAttempt();
-        var terminalSignal = captureTerminalSignal ? new PendingCallTerminalSignal(outcome) : null;
-        IPendingCallCompletionObserver? completionObserver = terminalSignal;
-        completionObserver ??= outcome;
+        PendingCallTerminalSignal? terminalSignal = null;
         ClientConnection? connection = null;
         var reservationOwned = false;
         var requestId = 0L;
@@ -1015,6 +1016,17 @@ internal sealed partial class SharpLinkClient
             connection = GetReadyConnection(method, retrySelection: default, outcome, control.SiteForDispatch);
             reservationOwned = true;
             EnsureLogicalCallProgress(control);
+
+            // The pump can report a plain head's transport failure to the pending table
+            // without a successful-flush waiter. Keep the terminal signal for negotiated
+            // compression (the provider observes it), admission, and dynamic output owners.
+            if (captureTerminalSignal && (connection.Session.CompressionProfile is not null ||
+                                          outcome is not null ||
+                                          control.OutputLifetime is not null))
+                terminalSignal = new PendingCallTerminalSignal(outcome);
+
+            IPendingCallCompletionObserver? completionObserver = terminalSignal;
+            completionObserver ??= outcome;
             requestId = connection.PendingCalls.RegisterStream(
                 kind,
                 dispatcher,
