@@ -153,7 +153,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private async ValueTask DelayForRetryOrAdmissionAsync(
+    private async Task<bool> DelayForRetryOrAdmissionAsync(
         TimeSpan delay,
         RpcDeadline deadline,
         CancellationToken cancellationToken)
@@ -165,14 +165,11 @@ internal sealed partial class SharpLinkClient
             CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdownCts.Token);
         try
         {
-            if (!await SharpLinkTimer.DelayAsync(
-                    delay,
-                    deadline,
-                    _runtimeContext.TimeProvider,
-                    linkedCancellation.Token).ConfigureAwait(false))
-            {
-                throw CreateDeadlineExceededException();
-            }
+            return await SharpLinkTimer.DelayAsync(
+                delay,
+                deadline,
+                _runtimeContext.TimeProvider,
+                linkedCancellation.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (
             _shutdownCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
