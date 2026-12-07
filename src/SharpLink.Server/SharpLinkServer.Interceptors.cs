@@ -276,7 +276,7 @@ internal sealed partial class SharpLinkServer
             }
             return CompleteDynamicOneWayInputAsync(invocation, lease, inputDrain);
         }
-        return InvokeServiceWithLeaseAsync(
+        return StartServiceWithLease(
             execute,
             lease,
             session,
@@ -287,7 +287,7 @@ internal sealed partial class SharpLinkServer
             cancellationToken,
             context,
             hasRequestStreams,
-            method);
+            method).GetAwaiter().GetResult();
     }
 
     private async ValueTask InvokeServiceAfterAcquisitionAsync(
@@ -402,7 +402,10 @@ internal sealed partial class SharpLinkServer
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
     }
 
-    private async ValueTask InvokeServiceWithLeaseAsync(
+    // Keep the async entry's ExecutionContext isolation, but leave the launch inputs
+    // (arguments, executor, bridge, writer and context) out of the pending cleanup frame.
+#pragma warning disable CS1998 // Launch always returns synchronously with the observable tail.
+    private async ValueTask<ValueTask> StartServiceWithLease(
         RpcGeneratedMethodExecutor execute,
         ServiceLease lease,
         RpcSession session,
@@ -415,10 +418,11 @@ internal sealed partial class SharpLinkServer
         bool hasRequestStreams,
         InvocationMethod method)
     {
-        Exception? terminalException = null;
+        ValueTask invocation = default;
+        Exception? failure = null;
         try
         {
-            await InvokeServiceTrackedAsync(
+            invocation = InvokeServiceTrackedAsync(
                 execute,
                 lease.Service,
                 session,
@@ -428,21 +432,45 @@ internal sealed partial class SharpLinkServer
                 output,
                 cancellationToken,
                 context,
-                method, out _).ConfigureAwait(false);
+                method, out _);
+        }
+        catch (Exception exception)
+        {
+            failure = exception;
+        }
+
+        return FinishServiceLeaseAsync(invocation, lease, hasRequestStreams ? session : null,
+            requestId, failure);
+    }
+#pragma warning restore CS1998
+
+    private static async ValueTask FinishServiceLeaseAsync(
+        ValueTask invocation,
+        ServiceLease lease,
+        RpcSession? streamSession,
+        long requestId,
+        Exception? terminalException)
+    {
+        try
+        {
+            await invocation.ConfigureAwait(false);
         }
         catch (Exception exception)
         {
             terminalException = exception;
         }
 
-        try
+        if (streamSession is not null)
         {
-            await CompleteDynamicRequestStreamsAsync(session, requestId, hasRequestStreams)
-                .ConfigureAwait(false);
-        }
-        catch (Exception exception)
-        {
-            terminalException = CombineTerminalExceptions(terminalException, exception);
+            try
+            {
+                await CompleteDynamicRequestStreamsAsync(streamSession, requestId, hasRequestStreams: true)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception exception)
+            {
+                terminalException = CombineTerminalExceptions(terminalException, exception);
+            }
         }
 
         try
