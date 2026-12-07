@@ -1,0 +1,75 @@
+name: CI1071 isolated ServerStreaming source wait
+on:
+  push:
+    branches: ['codex/validate-1001-ci03-server-source-wait-20261208']
+
+permissions:
+  contents: read
+
+jobs:
+  correctness:
+    name: Exact isolated source wait on real TCP
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-dotnet
+      - name: Run the same focused source-ownership probe on stock and candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe="$GITHUB_WORKSPACE/test/SharpLink.IntegrationTests/Ci1071ServerSourceWaitValidation.cs"
+          for arm in stock candidate; do
+            case "$arm" in
+              stock) pin=1d9d518f6e00d35540e5b9d57db49e785f2ef255 ;;
+              candidate) pin=df1ff7033587227e8584bc31c03da6c40cda374b ;;
+            esac
+            root="$RUNNER_TEMP/ci1071-source-${arm}-qualified"
+            git worktree add --detach "$root" "$pin"
+            test "$(git -C "$root" rev-parse HEAD)" = "$pin"
+            cp "$probe" "$root/test/SharpLink.IntegrationTests/"
+            (
+              cd "$root"
+              dotnet build test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj -c Release -f net10.0 \
+                -p:RuntimeFrameworkVersion=10.0.15 -p:RollForward=Disable --disable-build-servers
+              dotnet exec test/SharpLink.IntegrationTests/bin/Release/net10.0/SharpLink.IntegrationTests.dll \
+                --treenode-filter '/*/*/Ci1071ServerSourceWaitValidation/*' --output Normal
+            )
+          done
+  qualification:
+    needs: correctness
+    name: Untimed source wait ${{ matrix.kind }} / ${{ matrix.profile }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 42
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        kind: [server]
+        profile: [none, sampled]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-dotnet
+      - name: Establish the stock load, then compare the exact paired arms
+        shell: bash
+        env:
+          CI1071_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          CI1071_PROFILE: ${{ matrix.profile }}
+          CI1071_STREAM_KIND: ${{ matrix.kind }}
+        run: python3 eng/perf/ci1071-output-source/run_pair.py
+      - name: Keep calibration, physical receipts and exact tail samples
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ci1071-output-source-dedicated-${{ matrix.kind }}-${{ matrix.profile }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/ci1071-output-source-dedicated/
+            !${{ runner.temp }}/ci1071-output-source-dedicated/**/control.sock
+          if-no-files-found: warn
+          retention-days: 14
