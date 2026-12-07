@@ -17,15 +17,16 @@ internal class StreamTransportConnection : ITransportConnection, IQuiescentPumpF
     private readonly Lock _disposeGate = new();
     private Task? _disposeTask;
 
-    public StreamTransportConnection(Stream stream, EndPoint? localEndPoint = null, EndPoint? remoteEndPoint = null)
+    public StreamTransportConnection(Stream stream, EndPoint? localEndPoint = null, EndPoint? remoteEndPoint = null,
+        bool useRetainedTcpReader = false)
     {
         _stream = stream ?? throw new ArgumentNullException(nameof(stream));
         Id = Guid.NewGuid().ToString("N");
         LocalEndPoint = localEndPoint;
         RemoteEndPoint = remoteEndPoint;
-        Input = new ReadOwnershipPipeReader(PipeReader.Create(
-            stream,
-            new StreamPipeReaderOptions(bufferSize: ReadBufferBytes, leaveOpen: true)));
+        Input = new ReadOwnershipPipeReader(useRetainedTcpReader
+            ? new RetainedTcpPipeReader(stream)
+            : PipeReader.Create(stream, new StreamPipeReaderOptions(bufferSize: ReadBufferBytes, leaveOpen: true)));
         Output = PipeWriter.Create(stream, new StreamPipeWriterOptions(leaveOpen: true));
     }
 
@@ -186,9 +187,12 @@ internal sealed class ReadOwnershipPipeReader(PipeReader inner) : PipeReader
             throw;
         }
 
-        return read.IsCompletedSuccessfully
-            ? read
-            : AwaitReadAsync(read);
+        if (!read.IsCompletedSuccessfully)
+            return AwaitReadAsync(read);
+
+        // The retained inner source is private. A successful crossing
+        // completion must be consumed here, never escape to a public awaiter.
+        return inner is RetainedTcpPipeReader ? new ValueTask<ReadResult>(read.Result) : read;
     }
 
     public override bool TryRead(out ReadResult result)
