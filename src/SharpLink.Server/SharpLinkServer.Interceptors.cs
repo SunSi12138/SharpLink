@@ -12,6 +12,7 @@ internal sealed partial class SharpLinkServer
     {
         internal SharpLinkTelemetry.CallScope DeferredMetrics;
         internal bool HasStaticCallScope;
+        internal bool HasRuntimeCallScope;
     }
 
     private ValueTask InvokeServiceAsync(
@@ -194,10 +195,19 @@ internal sealed partial class SharpLinkServer
             hasRequestStreams,
             invocationMethod,
             inputDrain);
-        handoff.HasStaticCallScope = allowScopedContinuation && !registration.HasModule &&
-            registration.Lifetime == SharpLinkServiceLifetime.Call &&
+        if (allowScopedContinuation && registration.Lifetime == SharpLinkServiceLifetime.Call &&
             lease.RequiresDisposal && !scopedInvocation.IsCompleted &&
-            !registration.ContractType.IsCollectible && !lease.Service.GetType().IsCollectible;
+            !registration.ContractType.IsCollectible && !lease.Service.GetType().IsCollectible)
+        {
+            if (registration.Module is { } module)
+            {
+                // The physical call already owns this execution lease. Wait for
+                // the existing scoped invocation; do not move its cleanup.
+                handoff.HasRuntimeCallScope = executionLease.IsAcquired && !module.Assembly.IsCollectible;
+            }
+            else
+                handoff.HasStaticCallScope = true;
+        }
         return scopedInvocation;
 
     }

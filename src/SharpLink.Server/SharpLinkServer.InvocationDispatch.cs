@@ -397,7 +397,10 @@ internal sealed partial class SharpLinkServer
                 throw;
             }
 
-            handoff.Enabled &= reusePlainPermit && !moduleCancellation.CanBeCanceled;
+            var dynamicModule = moduleCancellation.CanBeCanceled;
+            handoff.MayDeferRuntimeScope = dynamicModule && handoff.Enabled && reusePlainPermit &&
+                !facts.Descriptor.SupportsCancellation && (flags & ProtocolV2FrameFlags.HasReturn) != 0;
+            handoff.Enabled &= reusePlainPermit && !dynamicModule;
             return ContinueRpcDispatchCore(
                 connection,
                 requestId,

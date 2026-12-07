@@ -275,7 +275,8 @@ internal sealed partial class SharpLinkServer
                 connection, session, facts, binding, callState, requestId,
                 request.Arguments, writer, invokeToken, responseCallContext, out invocationHandoff,
                 allowMetricsHandoff: true, request.RpcDeadline, request.Metadata,
-                allowScopedContinuation: handoff.Enabled && !supportsCooperativeCancellation &&
+                allowScopedContinuation: (handoff.Enabled || handoff.MayDeferRuntimeScope) &&
+                    !supportsCooperativeCancellation &&
                     responseCallContext is not (null or SharpLinkServerInvocationContext));
             // The generated inline response returns default. A suspended writer may already have
             // finished by this check; consume its source before transferring ownership of the frame.
@@ -303,17 +304,19 @@ internal sealed partial class SharpLinkServer
                     // The pending response already owns callState. Retain the metric scope
                     // there, not in every pooled response state machine (including Meter Off).
                     callState.AttachDeferredMetrics(ref invocationHandoff.DeferredMetrics);
-                    if (handoff.Enabled && !supportsCooperativeCancellation && !invokeTask.IsCompleted)
+                    var runtimeReadyContext = invocationHandoff.HasRuntimeCallScope && !invokeTask.IsCompleted
+                        ? ExecutionContext.Capture() : null;
+                    if (runtimeReadyContext is not null ||
+                        (handoff.Enabled && !supportsCooperativeCancellation && !invokeTask.IsCompleted))
                     {
                         // Arm before the inner response can clean up/return the state.
                         // This is the ordinary uncompressed, unqueued, non-cooperative
                         // payload Unary path selected by DispatchRpcCore.
                         callState.ArmDetachedResponse();
                         handoff.State = callState;
-                        // A static Call service keeps its own task-backed scope tail.
-                        // Rejoin that tail before starting the response state machine.
-                        if ((responseCallContext is null || invocationHandoff.HasStaticCallScope) &&
-                            ExecutionContext.Capture() is { } readyContext)
+                        // Join the original Call scope tail before starting the response helper.
+                        if ((runtimeReadyContext is not null || responseCallContext is null || invocationHandoff.HasStaticCallScope) &&
+                            (runtimeReadyContext ?? ExecutionContext.Capture()) is { } readyContext)
                         {
                             callState.PrepareReadyInvocation(
                                 invokeTask, connection, requestCancellationMap, writer,
