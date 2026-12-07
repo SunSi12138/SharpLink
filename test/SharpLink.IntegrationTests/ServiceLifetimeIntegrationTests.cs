@@ -252,7 +252,8 @@ public sealed class ServiceLifetimeIntegrationTests
         public bool IsEnabled(LogLevel logLevel) => false;
         public void Dispose() { }
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
-            Func<TState, Exception?, string> formatter) { }
+            Func<TState, Exception?, string> formatter)
+        { }
 
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull
         {
