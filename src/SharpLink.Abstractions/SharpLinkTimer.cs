@@ -75,51 +75,6 @@ internal static partial class SharpLinkTimer
         return true;
     }
 
-    // Retry has no physical source to await between attempts. For a single timed
-    // slice on the system clock, backoff and the call deadline can share one
-    // wake-up; shutdown cancels that wait without starting a second delay task.
-    internal static async ValueTask<bool> WaitForRetryWakeAsync(
-        TimeSpan delay,
-        RpcDeadline deadline,
-        TimeProvider timeProvider,
-        CancellationToken shutdownToken)
-    {
-        var timestamp = timeProvider.GetTimestamp();
-        if (deadline.IsExpired(timestamp))
-            return false;
-
-        // Compare and project from the same instant. Preemption between these
-        // operations must not move the selected timer past the original deadline.
-        var frequency = timeProvider.TimestampFrequency;
-        var configuredWake = RpcDeadline.Create(delay, timestamp, frequency);
-        var deadlineFirst = deadline.IsEarlierOrEqual(configuredWake, timestamp);
-        // Keep the deadline tie on the configured delay, and only round the
-        // wake selected for a retry as System Task.Delay would.
-        var wake = deadline;
-        if (!deadlineFirst)
-        {
-            var fractionalTicks = delay.Ticks % TimeSpan.TicksPerMillisecond;
-            wake = fractionalTicks == 0 ? configuredWake :
-                RpcDeadline.Create(TimeSpan.FromTicks(delay.Ticks - fractionalTicks), timestamp, frequency);
-        }
-        if (deadline.IsExpired(timeProvider))
-            return false;
-        shutdownToken.ThrowIfCancellationRequested();
-
-        using var signal = new AbsoluteDeadlineSignal(wake, timeProvider, useSystemTimerQuantum: true);
-        using var cancellation = signal.ObserveWaitCancellation(shutdownToken);
-        try
-        {
-            await signal.Completion.ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (deadline.IsExpired(timeProvider))
-        {
-            return false;
-        }
-
-        return !deadlineFirst && !deadline.IsExpired(timeProvider);
-    }
-
     internal static async ValueTask<bool> WaitAsync(
         Task task,
         RpcDeadline deadline,
@@ -241,8 +196,7 @@ internal static partial class SharpLinkTimer
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly ITimer _timer;
 
-        internal AbsoluteDeadlineSignal(
-            RpcDeadline deadline, TimeProvider timeProvider, bool useSystemTimerQuantum = false)
+        internal AbsoluteDeadlineSignal(RpcDeadline deadline, TimeProvider timeProvider)
         {
             _deadline = deadline;
             _timeProvider = timeProvider;
@@ -250,26 +204,24 @@ internal static partial class SharpLinkTimer
             // Create the timer without a due time so timer ownership is established before the
             // absolute deadline is projected into a relative delay.
             _timer = timeProvider.CreateTimer(
-                useSystemTimerQuantum
-                    ? static state => ((AbsoluteDeadlineSignal)state!).OnTimer(useSystemTimerQuantum: true)
-                    : static state => ((AbsoluteDeadlineSignal)state!).OnTimer(useSystemTimerQuantum: false),
+                static state => ((AbsoluteDeadlineSignal)state!).OnTimer(),
                 this,
                 Timeout.InfiniteTimeSpan,
                 Timeout.InfiniteTimeSpan);
-            ArmFromAbsoluteDeadline(useSystemTimerQuantum);
+            ArmFromAbsoluteDeadline();
         }
 
         internal Task Completion => _completion.Task;
 
         internal bool IsCompleted => _completion.Task.IsCompleted;
 
-        // Timer and cancellation compete for the same signal without canceling or
-        // consuming any physical source owned by the operation awaiting the signal.
+        // Used only by the generated output MoveNext race. Timer and caller cancellation
+        // compete for the same signal without canceling or consuming the physical source.
         internal CancellationTokenRegistration ObserveWaitCancellation(CancellationToken token)
             => token.UnsafeRegister(static (state, canceledToken) =>
                 ((AbsoluteDeadlineSignal)state!)._completion.TrySetCanceled(canceledToken), this);
 
-        private void OnTimer(bool useSystemTimerQuantum)
+        private void OnTimer()
         {
             if (_deadline.IsExpired(_timeProvider))
             {
@@ -277,10 +229,10 @@ internal static partial class SharpLinkTimer
                 return;
             }
 
-            ArmFromAbsoluteDeadline(useSystemTimerQuantum);
+            ArmFromAbsoluteDeadline();
         }
 
-        private void ArmFromAbsoluteDeadline(bool useSystemTimerQuantum)
+        private void ArmFromAbsoluteDeadline()
         {
             var remaining = _deadline.GetRemaining(_timeProvider);
             if (remaining == TimeSpan.Zero)
@@ -290,10 +242,6 @@ internal static partial class SharpLinkTimer
             }
 
             var dueTime = remaining > MaximumDelay ? MaximumDelay : remaining;
-            // The system timer truncates fractional milliseconds. Avoid repeatedly
-            // scheduling a zero-delay callback while a positive retry wake is due.
-            if (useSystemTimerQuantum && dueTime.Ticks < TimeSpan.TicksPerMillisecond)
-                dueTime = TimeSpan.FromMilliseconds(1);
             _timer.Change(dueTime, Timeout.InfiniteTimeSpan);
 
             // The clock can cross the absolute deadline after GetRemaining but before Change
