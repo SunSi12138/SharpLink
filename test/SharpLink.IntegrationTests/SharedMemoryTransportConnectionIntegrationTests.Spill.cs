@@ -112,6 +112,17 @@ public partial class SharedMemoryTransportConnectionIntegrationTests
         read = await server.Input.ReadAsync(timeout.Token);
         Ensure(read.Buffer.Length == 1 && read.Buffer.FirstSpan[0] == 0x49, "subsequent write is delivered");
         server.Input.AdvanceTo(read.Buffer.End);
+
+        // Force a fresh spill generation on the same writer after the direct write.
+        client.Output.GetSpan(capacity + 1)[0] = 0x5e;
+        client.Output.Advance(1);
+        Ensure(client.Output.UnflushedBytes == 1, "previous spill bytes are not carried into the next reservation");
+        flush = await client.Output.FlushAsync(timeout.Token);
+        Ensure(!flush.IsCanceled && !flush.IsCompleted && client.Output.UnflushedBytes == 0,
+            "repeated spill drains completely");
+        read = await server.Input.ReadAsync(timeout.Token);
+        Ensure(read.Buffer.Length == 1 && read.Buffer.FirstSpan[0] == 0x5e, "only the new spill payload is delivered");
+        server.Input.AdvanceTo(read.Buffer.End);
     }
 
     private static int ValidateAndConsumePattern(PipeReader reader, ReadResult read, int offset)

@@ -12,7 +12,7 @@ public sealed class GeneratedMoveDeadlineRaceTests
 
         TaskCompletionSource NewSource() => new(TaskCreationOptions.RunContinuationsAsynchronously);
         Task<bool> Start(Task source, CancellationToken token = default)
-            => SharpLinkTimer.WaitForGeneratedMoveAsync(source,
+            => SharpLinkTimer.WaitForCustomGeneratedSendAsync(source,
                 RpcDeadline.Create(TimeSpan.FromSeconds(1), provider), provider, token).AsTask();
 
         var source = NewSource();
@@ -23,7 +23,7 @@ public sealed class GeneratedMoveDeadlineRaceTests
 
         source = NewSource();
         wait = Start(source.Task, lifetime.Token);
-        var expected = new FormatException("physical MoveNext failure");
+        var expected = new FormatException("physical send failure");
         source.SetException(expected);
         try { await wait; throw new Exception("expected source fault"); }
         catch (FormatException ex) when (ReferenceEquals(ex, expected)) { }
@@ -49,7 +49,7 @@ public sealed class GeneratedMoveDeadlineRaceTests
         wait = Start(source.Task);
         provider.Advance(TimeSpan.FromSeconds(1));
         Check(!await wait && !source.Task.IsCompleted && provider.ActiveTimerCount == 0);
-        source.SetResult(); // The pump, not the deadline waiter, owns the real MoveNext tail.
+        source.SetResult(); // The pump, not the deadline waiter, owns the physical send.
 
         using var lateCaller = new CancellationTokenSource();
         source = NewSource();
@@ -72,6 +72,6 @@ public sealed class GeneratedMoveDeadlineRaceTests
         [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(value))] string? expression = null)
     {
         if (!value)
-            throw new InvalidOperationException($"Unexpected generated MoveNext deadline outcome: {expression}");
+            throw new InvalidOperationException($"Unexpected generated send deadline outcome: {expression}");
     }
 }

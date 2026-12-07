@@ -523,9 +523,12 @@ public sealed class SharpLinkClientDeadlinePublicationTests
     }
 
     [Test]
-    public async Task TimedPlainOneWayShouldFailAtItsDeadlineWhileTheTransportIsStalled()
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task TimedPlainOneWayShouldFailAtItsDeadlineWhileTheTransportIsStalled(bool useSystemClock)
     {
-        var timeProvider = new ManualTimeProvider();
+        var manualClock = useSystemClock ? null : new ManualTimeProvider();
+        var timeProvider = (TimeProvider?)manualClock ?? TimeProvider.System;
         var transport = new TestClientTransportFactory();
         await using var client = ClientBuilderTestHelper.Build(
             transport,
@@ -533,7 +536,8 @@ public sealed class SharpLinkClientDeadlinePublicationTests
         await client.ConnectAsync();
         var prepared = await PrepareCallAsync(client, transport);
 
-        var method = MethodWithTimeout(RpcMethodKind.OneWay, methodId: 301, TimeSpan.FromSeconds(5));
+        var timeout = TimeSpan.FromSeconds(useSystemClock ? 1 : 5);
+        var method = MethodWithTimeout(RpcMethodKind.OneWay, methodId: 301, timeout);
         var request = default(RpcEmptyRequest);
         var streams = default(RpcNoClientStreams);
 
@@ -552,11 +556,24 @@ public sealed class SharpLinkClientDeadlinePublicationTests
                 cancellationToken: default, prepared).AsTask();
 
             await emissionEntered.WaitAsync(TimeSpan.FromSeconds(5));
-            Ensure(!invocation.IsCompleted,
-                "the caller must still be waiting for emission before the deadline elapses");
-
-            timeProvider.Advance(TimeSpan.FromSeconds(5));
+            if (manualClock is not null)
+            {
+                Ensure(!invocation.IsCompleted,
+                    "the caller must still be waiting for emission before the deadline elapses");
+                manualClock.Advance(timeout);
+            }
             var failure = await CaptureSharpLinkExceptionAsync(invocation).WaitAsync(TimeSpan.FromSeconds(5));
+            if (useSystemClock)
+            {
+                var selections = client.GetVersionConnections();
+                Ensure(selections.Count == 1, "expected the test connection");
+                var selection = selections[0];
+                var field = typeof(ClientConnection).GetField("_oneWayDeadlineWaiter",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                Ensure(selection.TryGetConnection(out var connection) &&
+                    field?.GetValue(connection) is PlainOneWayDeadlineWaiter,
+                    "the real system-clock timeout must exercise the reusable wait");
+            }
             Ensure(failure.Code == SharpLinkErrorCode.DeadlineExceeded,
                 "a timed plain OneWay must fail its caller at its own deadline even without a pending entry");
 
@@ -564,7 +581,10 @@ public sealed class SharpLinkClientDeadlinePublicationTests
             // local deadline stops the caller from blocking, it does not retract the frame.
             stall.Set();
             var sent = await transport.Connection.WaitForSentFrame(ProtocolV2FrameType.Request).WaitAsync(TimeSpan.FromSeconds(5));
-            Ensure(ReadTimeBudget(sent) == TimeSpan.FromSeconds(5),
+            var publishedBudget = ReadTimeBudget(sent);
+            Ensure(useSystemClock
+                    ? publishedBudget > TimeSpan.Zero && publishedBudget <= timeout
+                    : publishedBudget == timeout,
                 "the stalled Request must still carry the budget sampled when the frame was created");
         }
         finally

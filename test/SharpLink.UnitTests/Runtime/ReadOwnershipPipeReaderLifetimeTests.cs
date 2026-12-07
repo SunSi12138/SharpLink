@@ -11,6 +11,8 @@ namespace SharpLink.UnitTests.Runtime;
 public class ReadOwnershipPipeReaderLifetimeTests
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(5);
+    private const string AllocationProbeVariable = "SHARPLINK_READ_OWNERSHIP_ALLOCATION_PROBE";
+    private const string AllocationDiagnosticVariable = "SHARPLINK_READ_ALLOCATION_DIAGNOSTIC";
 
     [Test]
     [Arguments(false, false)]
@@ -421,7 +423,11 @@ public class ReadOwnershipPipeReaderLifetimeTests
 
     [Test]
     [NotInParallel]
-    public void SuccessfulSuspensionsShouldNotAllocateAfterWarmup()
+    [Timeout(90_000)]
+    public Task SuccessfulSuspensionsShouldNotAllocateAfterWarmup(CancellationToken cancellationToken)
+        => RunAllocationCase(nameof(SuccessfulSuspensionsShouldNotAllocateAfterWarmup), VerifySuccessfulSuspensions, cancellationToken);
+
+    private static void VerifySuccessfulSuspensions()
     {
         // A single reader, warm same-thread cache, and one outstanding box. This exact zero is
         // a controlled allocation regression, not a promise for bursts or cross-thread reads.
@@ -458,7 +464,11 @@ public class ReadOwnershipPipeReaderLifetimeTests
 
     [Test]
     [NotInParallel]
-    public void RegisteredConsumerSuspensionsShouldNotAllocateAfterWarmup()
+    [Timeout(90_000)]
+    public Task RegisteredConsumerSuspensionsShouldNotAllocateAfterWarmup(CancellationToken cancellationToken)
+        => RunAllocationCase(nameof(RegisteredConsumerSuspensionsShouldNotAllocateAfterWarmup), VerifyRegisteredSuspensions, cancellationToken);
+
+    private static void VerifyRegisteredSuspensions()
     {
         // Only this warm single-thread fixture with a cached callback is required to allocate
         // zero. Late queued registration and multiple simultaneously rented boxes may allocate.
@@ -485,6 +495,33 @@ public class ReadOwnershipPipeReaderLifetimeTests
         }
     }
 
+    private static Task RunAllocationCase(string scenario, Action measure, CancellationToken cancellationToken)
+    {
+        var receipt = $"READ_OWNERSHIP_ALLOCATION_ZERO|case={scenario}|runtime={Environment.Version}|concurrentGC=false";
+        var childScenario = Environment.GetEnvironmentVariable(AllocationProbeVariable);
+        if (childScenario is not null)
+        {
+            Ensure(childScenario == scenario, "the allocation child must execute only its selected test");
+            Ensure(GC.GetConfigurationVariables().TryGetValue("ConcurrentGC", out var concurrent) && concurrent is false,
+                "the allocation child must use non-concurrent GC");
+            measure();
+            ReadOwnershipProbeProcess.WriteLine(receipt);
+            return Task.CompletedTask;
+        }
+
+        // Explicit diagnostic mode keeps the measurement and EventPipe markers in
+        // the process the existing phase-attribution tools are collecting.
+        if (Environment.GetEnvironmentVariable(AllocationDiagnosticVariable) == "1")
+        {
+            measure();
+            return Task.CompletedTask;
+        }
+
+        return ReadOwnershipProbeProcess.RequireAsync($"/*/*/ReadOwnershipPipeReaderLifetimeTests/{scenario}",
+            AllocationProbeVariable, scenario, receipt, failureMarker: null, cancellationToken,
+            isolateAllocationCounter: true);
+    }
+
     // These two NotInParallel fixtures are controlled same-thread allocation
     // tests, not end-to-end GC-enabled performance evidence. A Gen2 count
     // check alone does not establish that all collection activity is absent.
@@ -492,7 +529,7 @@ public class ReadOwnershipPipeReaderLifetimeTests
     // and never retry/select a zero or subtract a counter offset.
     private static long MeasureWarmSuspensionsWithoutCollection(Action round)
     {
-        var diagnostic = Environment.GetEnvironmentVariable("SHARPLINK_READ_ALLOCATION_DIAGNOSTIC") == "1";
+        var diagnostic = Environment.GetEnvironmentVariable(AllocationDiagnosticVariable) == "1";
         var markers = diagnostic ? ReadAllocationDiagnostic.Log : null;
         GC.Collect(2, GCCollectionMode.Forced, blocking: true);
         GC.WaitForPendingFinalizers();

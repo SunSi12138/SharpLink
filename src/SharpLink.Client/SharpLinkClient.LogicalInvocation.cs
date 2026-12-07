@@ -86,7 +86,13 @@ internal sealed partial class SharpLinkClient
                 var move = (_enumerator ?? throw new InvalidOperationException(
                     "The logical RPC stream has not been enumerated.")).MoveNextAsync();
                 if (!move.IsCompletedSuccessfully)
-                    return AwaitMoveNextAsync(move);
+                {
+                    // The generated outer iterator consumes this internal move once.
+                    // Keep its normal builder for collectible generic closures.
+                    return move.IsCompleted || typeof(T).IsCollectible
+                        ? AwaitMoveNextAsync(move)
+                        : AwaitPooledMoveNextAsync(move);
+                }
                 var hasNext = move.Result;
                 if (!hasNext)
                     Complete();
@@ -118,18 +124,17 @@ internal sealed partial class SharpLinkClient
 
         private async ValueTask<bool> AwaitMoveNextAsync(ValueTask<bool> move)
         {
-            try
-            {
-                var hasNext = await move.ConfigureAwait(false);
-                if (!hasNext)
-                    Complete();
-                return hasNext;
-            }
-            catch
-            {
-                Complete();
-                throw;
-            }
+            var hasNext = false;
+            try { return hasNext = await move.ConfigureAwait(false); }
+            finally { if (!hasNext) Complete(); }
+        }
+
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        private async ValueTask<bool> AwaitPooledMoveNextAsync(ValueTask<bool> move)
+        {
+            var hasNext = false;
+            try { return hasNext = await move.ConfigureAwait(false); }
+            finally { if (!hasNext) Complete(); }
         }
 
         private async ValueTask AwaitDisposeAsync(ValueTask dispose)

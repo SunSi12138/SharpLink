@@ -98,7 +98,12 @@ internal sealed partial class RpcSession
         }
 
         if (completion is not null)
-            emission = AwaitEmissionAsync(completion, cancellationToken);
+        {
+            // The pump already owns completion; only a cancellable caller needs a separate wait.
+            emission = cancellationToken.CanBeCanceled
+                ? AwaitEmissionAsync(completion, cancellationToken)
+                : new ValueTask(completion.Task);
+        }
         return true;
     }
 

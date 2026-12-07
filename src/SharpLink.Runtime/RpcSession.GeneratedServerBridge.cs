@@ -47,6 +47,7 @@ internal sealed partial class RpcSession
         var deadlineWon = false;
         IAsyncEnumerator<T>? enumerator = null;
         GeneratedMoveDeadlineScope? moveDeadline = null;
+        SharpLinkTimer.GeneratedSendDeadlineScope sendDeadline = default;
         try
         {
             enumerator = stream.GetAsyncEnumerator(lifetimeCancellation.Token);
@@ -113,9 +114,29 @@ internal sealed partial class RpcSession
                         var sendTask = send.AsTask();
                         try
                         {
-                            if (!await SharpLinkTimer.WaitAsync(
+                            var lifetimeToken = lifetimeCancellation.Token;
+                            bool completed;
+                            if (ReferenceEquals(deadlineTimeProvider, TimeProvider.System))
+                            {
+                                try
+                                {
+                                    completed = sendDeadline.TryStartWait(sendTask, deadline, lifetimeToken, out var readiness);
+                                    if (completed)
+                                    {
+                                        await readiness.ConfigureAwait(false);
+                                        completed = sendDeadline.Claim(sendTask, deadline, lifetimeToken);
+                                    }
+                                }
+                                finally { sendDeadline.EndWait(); }
+                            }
+                            else
+                            {
+                                completed = await SharpLinkTimer.WaitForCustomGeneratedSendAsync(
                                     sendTask, deadline, deadlineTimeProvider,
-                                    lifetimeCancellation.Token).ConfigureAwait(false))
+                                    lifetimeToken).ConfigureAwait(false);
+                            }
+
+                            if (!completed)
                             {
                                 deadlineWon = true;
                                 TryCancelGeneratedLifetime(lifetimeCancellation);
@@ -124,13 +145,21 @@ internal sealed partial class RpcSession
                                 throw CreateGeneratedStreamDeadlineExceededException();
                             }
                         }
-                        catch when (!hasPhysicalTail && !sendTask.IsCompleted)
+                        catch when (!hasPhysicalTail)
                         {
-                            stream = RetainGeneratedPhysicalWork(stream, sendTask);
-                            hasPhysicalTail = true;
+                            if (!sendTask.IsCompleted)
+                            {
+                                stream = RetainGeneratedPhysicalWork(stream, sendTask);
+                                hasPhysicalTail = true;
+                            }
+                            else
+                            {
+                                // A send can fault after the wait selects cancellation
+                                // but before the pump decides whether a physical join is needed.
+                                _ = sendTask.Exception;
+                            }
                             throw;
                         }
-                        await sendTask.ConfigureAwait(false);
                     }
                 }
 
@@ -143,6 +172,7 @@ internal sealed partial class RpcSession
                 {
                     // No logical wait remains. Detach our control registration before
                     // canceling the lifetime; the enumerator's own observers still run.
+                    sendDeadline.Dispose();
                     moveDeadline?.Dispose();
                 }
                 finally

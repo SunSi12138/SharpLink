@@ -9,9 +9,10 @@ namespace SharpLink.UnitTests.Runtime;
 public sealed class GeneratedOutputSendPhysicalTailTests
 {
     [Test]
-    [Arguments(false)]
-    [Arguments(true)]
-    public async Task DeadlineMustRetainHeldRealSizedSendAndItsSnapshot(bool snapshotCleanupFailure)
+    [Arguments(false, false)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task DeadlineMustRetainHeldRealSizedSendAndItsSnapshot(bool snapshotCleanupFailure, bool systemClock)
     {
         var input = new Pipe();
         var output = new Pipe();
@@ -21,8 +22,9 @@ public sealed class GeneratedOutputSendPhysicalTailTests
         RpcSessionTestFixture.CompleteHandshake(session, ProtocolV2Capabilities.FlowControl,
             streamReceiveWindowBytes: 4, connectionReceiveWindowBytes: 4);
         await session.AcquireStreamSendCreditAsync(72, 0, 4, CancellationToken.None);
-        var clock = new ManualTimeProvider();
-        var deadline = RpcDeadline.Create(TimeSpan.FromSeconds(1), clock);
+        var clock = systemClock ? TimeProvider.System : new ManualTimeProvider();
+        var budget = TimeSpan.FromSeconds(systemClock ? 3 : 1);
+        var deadline = RpcDeadline.Create(budget, clock);
         using var codec = new HeldSizedCodec(snapshotCleanupFailure);
         var stream = new PhysicalLifetimeStream();
         Task pump;
@@ -42,9 +44,10 @@ public sealed class GeneratedOutputSendPhysicalTailTests
             // does not complete an otherwise live send stream.
             session.CompleteSendStream(72, 0);
             await codec.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            clock.Advance(TimeSpan.FromSeconds(1));
+            if (clock is ManualTimeProvider manualClock)
+                manualClock.Advance(budget);
             Exception? terminal = null;
-            try { await pump.WaitAsync(TimeSpan.FromSeconds(2)); }
+            try { await pump.WaitAsync(TimeSpan.FromSeconds(5)); }
             catch (Exception error) { terminal = error; }
             Ensure(terminal is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded },
                 "logical pump must keep its original deadline while the real send remains physical");

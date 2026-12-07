@@ -353,9 +353,60 @@ public class WakeupSignalTests
         }
     }
 
+    private static void VerifyTimedPumpRegistration(bool deadlineWins, bool late)
+    {
+        var signal = new WakeupSignal();
+        var clock = new ManualTimeProvider();
+        var delay = TimeSpan.FromMilliseconds(10);
+        var wait = signal.WaitForPumpAsync(clock, delay);
+        var awaiter = wait.ConfigureAwait(false).GetAwaiter();
+        Ensure(!awaiter.IsCompleted && !signal.HasPendingIdleWait, "a timed arm starts pending, not idle");
+        Ensure(clock.ActiveTimerCount == 1, "the generation owns its timer");
+        var callerThread = Environment.CurrentManagedThreadId;
+        using var queued = new SemaphoreSlim(0, 1);
+        var resumedThread = 0;
+        var calls = 0;
+
+        void Win()
+        {
+            if (deadlineWins)
+                clock.Advance(delay);
+            else
+                signal.Signal();
+        }
+
+        if (late)
+            Win();
+        awaiter.UnsafeOnCompleted(() =>
+        {
+            resumedThread = Environment.CurrentManagedThreadId;
+            Interlocked.Increment(ref calls);
+            queued.Release();
+        });
+        if (!late)
+            Win();
+
+        Ensure(queued.Wait(TimeSpan.FromSeconds(5)), "configured timed continuation must run");
+        Ensure(awaiter.GetResult() != deadlineWins, "the continuation must observe the winning outcome");
+        Ensure(resumedThread != callerThread && Volatile.Read(ref calls) == 1, "the pump must be queued exactly once");
+        Ensure(clock.ActiveTimerCount == 0, "the winning generation must dispose its own timer");
+
+        var next = signal.WaitForPumpAsync(clock, delay);
+        Ensure(!next.IsCompleted, "the next generation must start pending");
+        signal.Signal();
+        Ensure(next.IsCompletedSuccessfully && next.Result, "deadline result must not leak into the next arm");
+        Ensure(clock.ActiveTimerCount == 0, "the next generation must retire its timer");
+    }
+
     [Test]
     public async Task ConfiguredIdlePumpAlternatesWithCoreTimedAndLatchedArms()
     {
+        // Both winner values and both registration orders must survive source reuse.
+        VerifyTimedPumpRegistration(deadlineWins: false, late: false);
+        VerifyTimedPumpRegistration(deadlineWins: false, late: true);
+        VerifyTimedPumpRegistration(deadlineWins: true, late: false);
+        VerifyTimedPumpRegistration(deadlineWins: true, late: true);
+
         var signal = new WakeupSignal();
         var clock = new ManualTimeProvider();
         for (var iteration = 0; iteration < 64; iteration++)

@@ -6,7 +6,8 @@ internal sealed partial class StreamManager
     {
         List<Exception>? failures = null;
         var entries = BeginRequestDrain(requestId, exception, ref failures);
-        FinalizeRequestDrain(requestId, entries, ref failures, mayHaveActiveDispatches: true);
+        if (entries.Length != 0)
+            FinalizeRequestDrain(requestId, entries, ref failures, mayHaveActiveDispatches: true);
         ThrowCompletionFailures(failures);
     }
 
