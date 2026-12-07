@@ -283,7 +283,7 @@ internal sealed partial class SharpLinkServer
             // finished by this check; consume its source before transferring ownership of the frame.
             if (invokeTask != ValueTask.CompletedTask)
             {
-                if (!invokeTask.IsCompletedSuccessfully)
+                if (invocationHandoff.HasDeferredRuntimeScope || !invokeTask.IsCompletedSuccessfully)
                 {
                     try
                     {
@@ -305,8 +305,11 @@ internal sealed partial class SharpLinkServer
                     // The pending response already owns callState. Retain the metric scope
                     // there, not in every pooled response state machine (including Meter Off).
                     callState.AttachDeferredMetrics(ref invocationHandoff.DeferredMetrics);
-                    var runtimeReadyContext = invocationHandoff.HasRuntimeCallScope && !invokeTask.IsCompleted
-                        ? ExecutionContext.Capture() : null;
+                    // A completed handler is still pending work when its scope
+                    // has been given to the owner but disposal has not started.
+                    var runtimeReadyContext = invocationHandoff.HasRuntimeCallScope &&
+                        (invocationHandoff.HasDeferredRuntimeScope || !invokeTask.IsCompleted)
+                            ? ExecutionContext.Capture() : null;
                     if (runtimeReadyContext is not null ||
                         (handoff.Enabled && !supportsCooperativeCancellation && !invokeTask.IsCompleted))
                     {
@@ -315,7 +318,7 @@ internal sealed partial class SharpLinkServer
                         // payload Unary path selected by DispatchRpcCore.
                         callState.ArmDetachedResponse();
                         handoff.State = callState;
-                        // Join the original Call scope tail before starting the response helper.
+                        // Join the invocation and its Call scope before starting the response helper.
                         if ((runtimeReadyContext is not null || responseCallContext is null || invocationHandoff.HasStaticCallScope) &&
                             (runtimeReadyContext ?? ExecutionContext.Capture()) is { } readyContext)
                         {
@@ -327,6 +330,8 @@ internal sealed partial class SharpLinkServer
                             return ValueTask.CompletedTask;
                         }
                     }
+                    if (invocationHandoff.HasDeferredRuntimeScope)
+                        invokeTask = callState.RestoreDeferredRuntimeScope(invokeTask);
                     return AwaitDispatchRpcAsync(
                         invokeTask,
                         session,

@@ -17,7 +17,8 @@ internal sealed partial class SharpLinkServer
         IRpcByteBufferWriter? output,
         CancellationToken cancellationToken,
         SharpLinkCallContextSnapshot context,
-        InvocationMethod method)
+        InvocationMethod method,
+        ServerCallCancellationState callState)
     {
         ValueTask invocation = default;
         Exception? failure = null;
@@ -26,10 +27,15 @@ internal sealed partial class SharpLinkServer
         {
             invocation = InvokeServiceTrackedAsync(execute, lease.Service, session, generatedBridge,
                 requestId, arguments, output, cancellationToken, context, method, out _);
-            if (invocation.IsCompletedSuccessfully)
+            if (invocation.IsCompleted)
             {
                 invocation.GetAwaiter().GetResult();
                 invocationCompleted = true;
+            }
+            else if (ExecutionContext.Capture() is { } scopeContext)
+            {
+                callState.DeferRuntimeScope(lease, scopeContext);
+                return invocation;
             }
         }
         catch (Exception exception)
@@ -41,6 +47,26 @@ internal sealed partial class SharpLinkServer
         return invocationCompleted ? lease.DisposeAsync() : FinishRuntimeCallWithLeaseAsync(invocation, lease, failure);
     }
 #pragma warning restore CS1998
+
+    internal static ValueTask ConsumeDeferredRuntimeScope(ValueTask invocation, ServiceLease lease)
+    {
+        try { invocation.GetAwaiter().GetResult(); }
+        catch (Exception exception) { return FinishRuntimeCallWithLeaseAsync(default, lease, exception); }
+        return lease.DisposeAsync();
+    }
+
+    internal static ValueTask RestoreDeferredRuntimeScope(ValueTask invocation, ServiceLease lease, ExecutionContext context)
+    {
+        var startup = new RuntimeScopeTailStartup(invocation, lease);
+        ExecutionContext.Run(context, static state => ((RuntimeScopeTailStartup)state!).Start(), startup);
+        return startup.Tail;
+    }
+
+    private sealed class RuntimeScopeTailStartup(ValueTask invocation, ServiceLease lease)
+    {
+        internal ValueTask Tail = invocation;
+        internal void Start() => Tail = FinishRuntimeCallWithLeaseAsync(Tail, lease, null);
+    }
 
     // This lane already has a physical owner. Either it observes the result
     // inline or the response helper consumes the tail once, including on drain.

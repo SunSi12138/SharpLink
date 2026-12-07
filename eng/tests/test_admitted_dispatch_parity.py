@@ -134,17 +134,18 @@ class AdmittedDispatchParityTests(unittest.TestCase):
             '            registration.Lifetime == SharpLinkServiceLifetime.Call && lease.RequiresDisposal &&\n'
             '            registration.Module is { Assembly.IsCollectible: false } &&\n'
             '            !hasRequestStreams && inputDrain.IsEmpty && !ExecutionContext.IsFlowSuppressed() &&\n'
-            '            !registration.ContractType.IsCollectible && !lease.Service.GetType().IsCollectible)',
+            '            !registration.ContractType.IsCollectible && !lease.Service.GetType().IsCollectible && callState is not null)',
             invocation,
         )
         self.assertLess(invocation.index('var invocation = StartRuntimeCallWithLeaseAsync('),
-                        invocation.index('handoff.HasRuntimeCallScope = !invocation.IsCompleted;'))
-        self.assertLess(invocation.index('handoff.HasRuntimeCallScope = !invocation.IsCompleted;'),
+                        invocation.index('handoff.HasDeferredRuntimeScope = callState.HasDeferredRuntimeScope;'))
+        self.assertLess(invocation.index('handoff.HasRuntimeCallScope = handoff.HasDeferredRuntimeScope || !invocation.IsCompleted;'),
                         invocation.index('var scopedInvocation = InvokeAcquiredServiceAsync('))
 
         runtime_probe = (
-            'var runtimeReadyContext = invocationHandoff.HasRuntimeCallScope && !invokeTask.IsCompleted\n'
-            '                        ? ExecutionContext.Capture() : null;'
+            'var runtimeReadyContext = invocationHandoff.HasRuntimeCallScope &&\n'
+            '                        (invocationHandoff.HasDeferredRuntimeScope || !invokeTask.IsCompleted)\n'
+            '                            ? ExecutionContext.Capture() : null;'
         )
         armed_when = (
             'if (runtimeReadyContext is not null ||\n'
@@ -159,7 +160,9 @@ class AdmittedDispatchParityTests(unittest.TestCase):
         self.assertLess(arm, payload.index('handoff.State = callState;'))
         self.assertLess(payload.index('handoff.State = callState;'), prepare)
         self.assertLess(prepare, payload.index('handoff.ReadyInvocation = true;'))
-        self.assertLess(payload.index('handoff.ReadyInvocation = true;'), payload.index('return AwaitDispatchRpcAsync('))
+        restore = payload.index('invokeTask = callState.RestoreDeferredRuntimeScope(invokeTask);')
+        self.assertLess(payload.index('handoff.ReadyInvocation = true;'), restore)
+        self.assertLess(restore, payload.index('return AwaitDispatchRpcAsync('))
 
 
     def assert_pair(self, immediate_file, admitted_file, name):

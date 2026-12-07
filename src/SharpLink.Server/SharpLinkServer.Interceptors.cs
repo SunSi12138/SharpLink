@@ -13,6 +13,7 @@ internal sealed partial class SharpLinkServer
         internal SharpLinkTelemetry.CallScope DeferredMetrics;
         internal bool HasStaticCallScope;
         internal bool HasRuntimeCallScope;
+        internal bool HasDeferredRuntimeScope;
     }
 
     private ValueTask InvokeServiceAsync(
@@ -186,13 +187,14 @@ internal sealed partial class SharpLinkServer
             registration.Lifetime == SharpLinkServiceLifetime.Call && lease.RequiresDisposal &&
             registration.Module is { Assembly.IsCollectible: false } &&
             !hasRequestStreams && inputDrain.IsEmpty && !ExecutionContext.IsFlowSuppressed() &&
-            !registration.ContractType.IsCollectible && !lease.Service.GetType().IsCollectible)
+            !registration.ContractType.IsCollectible && !lease.Service.GetType().IsCollectible && callState is not null)
         {
-            // The response owner keeps the module execution lease. Only observation
-            // of the handler and disposal of this acquired service go into the tail.
+            // The response owner already holds the execution lease. Its ready path
+            // can join the handler and scope without a separate cleanup observer.
             var invocation = StartRuntimeCallWithLeaseAsync(execute, lease, session, connection.GeneratedBridge,
-                requestId, arguments, output, cancellationToken, context, invocationMethod).GetAwaiter().GetResult();
-            handoff.HasRuntimeCallScope = !invocation.IsCompleted;
+                requestId, arguments, output, cancellationToken, context, invocationMethod, callState).GetAwaiter().GetResult();
+            handoff.HasDeferredRuntimeScope = callState.HasDeferredRuntimeScope;
+            handoff.HasRuntimeCallScope = handoff.HasDeferredRuntimeScope || !invocation.IsCompleted;
             return invocation;
         }
 
