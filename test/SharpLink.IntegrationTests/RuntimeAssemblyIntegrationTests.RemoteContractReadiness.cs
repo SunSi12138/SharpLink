@@ -186,7 +186,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await selected.Task.WaitAsync(timeout.Token);
             var stop = server.StopAsync(TimeSpan.FromSeconds(10)).AsTask();
             await WaitForNStudyAsync(() => peer.Session.IsDraining && harness.Client.GetReadinessSnapshot() is
-                { State: SharpLinkConnectionState.Reconnecting, ReadyConnections: 0 }, timeout.Token);
+            { State: SharpLinkConnectionState.Reconnecting, ReadyConnections: 0 }, timeout.Token);
             Ensure(!accepted.IsCompleted, "the accepted call holds the original Session in graceful drain");
             releaseBroadcast.TrySetResult();
             await WaitForNStudyAsync(() => server.FrameworkTaskSnapshotForDiagnostics.Operations.All(
