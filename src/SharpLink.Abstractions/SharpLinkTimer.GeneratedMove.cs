@@ -4,8 +4,8 @@ internal static partial class SharpLinkTimer
 {
     // The pump retains unfinished physical work before exposing timeout/cancellation. Race
     // the actual source directly: wrapping it in WaitAsync on a second, linked CTS would
-    // just add a second cancellation registration and a proxy task for each pending item.
-    internal static async ValueTask<bool> WaitForGeneratedMoveAsync(
+    // just add a second cancellation registration and a proxy task for each pending operation.
+    internal static async ValueTask<bool> WaitForGeneratedStreamOperationAsync(
         Task task, RpcDeadline deadline, TimeProvider timeProvider, CancellationToken cancellationToken)
     {
         if (deadline.IsExpired(timeProvider))

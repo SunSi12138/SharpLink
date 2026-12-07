@@ -12,7 +12,7 @@ public sealed class GeneratedMoveDeadlineRaceTests
 
         TaskCompletionSource NewSource() => new(TaskCreationOptions.RunContinuationsAsynchronously);
         Task<bool> Start(Task source, CancellationToken token = default)
-            => SharpLinkTimer.WaitForGeneratedMoveAsync(source,
+            => SharpLinkTimer.WaitForGeneratedStreamOperationAsync(source,
                 RpcDeadline.Create(TimeSpan.FromSeconds(1), provider), provider, token).AsTask();
 
         var source = NewSource();
