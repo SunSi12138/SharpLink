@@ -14,7 +14,11 @@ internal sealed partial class SharpLinkClient
             pool = Interlocked.CompareExchange(ref _retryAttemptOutcomes, created, null) ?? created;
         }
 
-        for (var index = 0; index < pool.Length; index++)
+        // Mix the current initiating thread into a starting slot without a shared cursor.
+        // The high five bits spread consecutive thread IDs across the 32-slot array.
+        const int mask = MaxRetainedRetryAttemptOutcomes - 1;
+        var index = (int)(unchecked((uint)Environment.CurrentManagedThreadId * 0x9E3779B9u) >> 27);
+        for (var remaining = MaxRetainedRetryAttemptOutcomes; remaining != 0; remaining--, index = (index + 1) & mask)
         {
             var outcome = Volatile.Read(ref pool[index]);
             if (outcome is null)

@@ -101,16 +101,70 @@ public sealed class SharpLinkClientRetryOutcomeReuseTests
         while (connection.PendingCalls.ActiveCount != 0)
             await Task.Delay(1, drain.Token);
 
-        var next = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared).AsTask();
-        var nextRequest = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request)
-            .WaitAsync(TimeSpan.FromSeconds(5));
-        Ensure(ReferenceEquals(observer, CaptureObserver(connection.PendingCalls)),
-            "the next logical call must reuse the drained observer");
-        await transport.Connection.InjectInt32ResponseAsync(unchecked((long)nextRequest.RequestId));
-        Ensure(await next.WaitAsync(TimeSpan.FromSeconds(5)) == 0, "next call result");
-        Ensure(admission.AcquireCount == 1 && admission.ReportCount == 1,
-            "observer reuse must not carry a previous admission lease");
+        // Resuming on another thread can change the preferred slot. Keep all other slots held
+        // so the next real call must scan for exactly the observer that carried the prior lease.
+        var held = VerifySaturationAndKeepOtherSlots(client, rent, observer);
+        try
+        {
+            var next = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared).AsTask();
+            var nextRequest = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request)
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(ReferenceEquals(observer, CaptureObserver(connection.PendingCalls)),
+                "the next logical call must find and reuse the only free observer");
+            await transport.Connection.InjectInt32ResponseAsync(unchecked((long)nextRequest.RequestId));
+            Ensure(await next.WaitAsync(TimeSpan.FromSeconds(5)) == 0, "next call result");
+            Ensure(admission.AcquireCount == 1 && admission.ReportCount == 1,
+                "observer reuse must not carry a previous admission lease");
+        }
+        finally
+        {
+            foreach (var item in held)
+                ReleaseUnregistered(item);
+        }
     }
+
+    private static HashSet<object> VerifySaturationAndKeepOtherSlots(
+        SharpLinkClient client, MethodInfo rent, object drainedObserver)
+    {
+        const int retainedSlots = 32;
+        var held = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        object? last = null;
+        try
+        {
+            for (var i = 0; i < retainedSlots; i++)
+            {
+                var item = rent.Invoke(client, [default(RpcMethodDescriptor)])!;
+                Ensure(item is IPendingCallObserverLifetime && held.Add(item),
+                    "a full scan must find every retained slot exactly once");
+                last = item;
+            }
+
+            Ensure(held.Contains(drainedObserver), "the prior call's observer must have returned to the pool");
+            var overflow = rent.Invoke(client, [default(RpcMethodDescriptor)])!;
+            Ensure(overflow is not IPendingCallObserverLifetime, "only the saturated pool should fall back");
+
+            // Free the last slot visited on this thread while every other slot is still held.
+            ReleaseUnregistered(last!);
+            held.Remove(last!);
+            var wrapped = rent.Invoke(client, [default(RpcMethodDescriptor)])!;
+            if (wrapped is IPendingCallObserverLifetime)
+                held.Add(wrapped);
+            Ensure(ReferenceEquals(last, wrapped), "a scan must reach the last available slot");
+
+            ReleaseUnregistered(drainedObserver);
+            held.Remove(drainedObserver);
+            return held;
+        }
+        catch
+        {
+            foreach (var item in held)
+                ReleaseUnregistered(item);
+            throw;
+        }
+    }
+
+    private static void ReleaseUnregistered(object item) =>
+        item.GetType().GetMethod("Release")!.Invoke(item, null);
 
     private static object CaptureObserver(PendingRequestTable table)
     {
