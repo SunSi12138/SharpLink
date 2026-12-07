@@ -113,7 +113,7 @@ internal sealed partial class RpcSession
                         var sendTask = send.AsTask();
                         try
                         {
-                            if (!await SharpLinkTimer.WaitAsync(
+                            if (!await SharpLinkTimer.WaitForGeneratedStreamOperationAsync(
                                     sendTask, deadline, deadlineTimeProvider,
                                     lifetimeCancellation.Token).ConfigureAwait(false))
                             {
@@ -124,10 +124,19 @@ internal sealed partial class RpcSession
                                 throw CreateGeneratedStreamDeadlineExceededException();
                             }
                         }
-                        catch when (!hasPhysicalTail && !sendTask.IsCompleted)
+                        catch when (!hasPhysicalTail)
                         {
-                            stream = RetainGeneratedPhysicalWork(stream, sendTask);
-                            hasPhysicalTail = true;
+                            if (!sendTask.IsCompleted)
+                            {
+                                stream = RetainGeneratedPhysicalWork(stream, sendTask);
+                                hasPhysicalTail = true;
+                            }
+                            else
+                            {
+                                // A send can fault after the wait selects cancellation
+                                // but before the pump decides whether a physical join is needed.
+                                _ = sendTask.Exception;
+                            }
                             throw;
                         }
                         await sendTask.ConfigureAwait(false);
