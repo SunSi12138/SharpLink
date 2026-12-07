@@ -191,9 +191,10 @@ internal sealed partial class SharpLinkServer
                             callState.DeferServiceScope(scope.Lease, scopeContext);
                         // An inline Call handler may already have started asynchronous cleanup.
                         // Observe that same tail without creating a separate response waiter.
-                        var hasScopedTail = acknowledgementHandoff.HasStaticCallScope || acknowledgementHandoff.HasRuntimeCallScope;
-                        if (hasScopedTail && (hasDeferredScope || !invokeTask.IsCompleted) &&
-                            ExecutionContext.Capture() is { } readyContext)
+                        var hasPendingScopedTail = hasDeferredScope ||
+                            ((acknowledgementHandoff.HasStaticCallScope || acknowledgementHandoff.HasRuntimeCallScope) &&
+                                !invokeTask.IsCompleted);
+                        if (hasPendingScopedTail && ExecutionContext.Capture() is { } readyContext)
                         {
                             // A two-way Unary without a payload still owns a physical reply.
                             callState.ArmDetachedResponse();
