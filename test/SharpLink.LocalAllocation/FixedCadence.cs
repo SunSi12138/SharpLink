@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
@@ -11,13 +10,14 @@ namespace SharpLink.Benchmarks;
 // group never carries work forward; the next release is rescheduled and logged.
 internal sealed class FixedCadence : IDisposable
 {
-    internal const int TargetRpcPerSecond = 5_000;
+    internal int TargetRpcPerSecond { get; }
     private const int CallsPerWorkerPerRelease = 8;
     internal const int CallsPerRelease = CallsPerWorkerPerRelease * Shape.C;
     private readonly SafeWaitHandle _timer;
 
-    internal FixedCadence()
+    internal FixedCadence(int target)
     {
+        TargetRpcPerSecond = target;
         _timer = CreateWaitableTimerExW(0, null, 0x2, 0x00100002);
         if (_timer.IsInvalid)
             throw new Win32Exception(Marshal.GetLastWin32Error(), "The hosted guest must support a high-resolution waitable timer.");
@@ -30,12 +30,12 @@ internal sealed class FixedCadence : IDisposable
         int n = countPerWorker / CallsPerWorkerPerRelease;
         long interval = Stopwatch.Frequency * CallsPerRelease / TargetRpcPerSecond;
         long minSpacing = interval * 9 / 10;
-        long due = Stopwatch.GetTimestamp();
         long worstLag = 0;
         long previousStart = 0, previousEnd = 0, observedMinSpacing = long.MaxValue, rephaseDebt = 0;
         int overruns = 0;
-        var slips = new List<Slip>(16);
+        var ledger = new Release[n];
         var total = new Workers.Outcomes();
+        long origin = Stopwatch.GetTimestamp(), due = origin;
         for (int release = 0; release < n; release++)
         {
             WaitUntil(due);
@@ -61,16 +61,13 @@ internal sealed class FixedCadence : IDisposable
                 next = Math.Max(next, ended + interval);
             }
             long debt = next - nominalNext;
-            if (debt != 0)
-            {
-                slips.Add(new(release, started - due, ended - due, debt, overrun));
-                rephaseDebt += debt;
-            }
+            ledger[release] = new(due - origin, started - origin, ended - origin, next - origin);
+            rephaseDebt += debt;
             (previousStart, previousEnd, due) = (started, ended, next);
         }
         WaitUntil(due);
         return new(total, n, overruns, worstLag * 1000d / Stopwatch.Frequency,
-            interval, minSpacing, observedMinSpacing, rephaseDebt, slips.ToArray());
+            interval, minSpacing, observedMinSpacing, rephaseDebt, ledger);
     }
 
     private void WaitUntil(long due)
@@ -98,8 +95,8 @@ internal sealed class FixedCadence : IDisposable
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint WaitForSingleObject(SafeWaitHandle handle, uint milliseconds);
 
-    internal readonly record struct Slip(int Release, long StartLagTicks, long FinishFromDueTicks, long DebtTicks, bool Overrun);
+    internal readonly record struct Release(long Due, long Start, long Finish, long Next);
     internal readonly record struct Result(Workers.Outcomes Work, int Releases, int Overruns,
         double MaxReleaseLagMs, long IntervalTicks, long MinSpacingTicks, long ActualMinSpacingTicks,
-        long RephaseDebtTicks, Slip[] Slips);
+        long RephaseDebtTicks, Release[] Ledger);
 }

@@ -1,13 +1,13 @@
-name: R04 audited c8 paced Retry admission
+name: R04 stock-calibrated c8 Retry admission
 on:
   push:
-    branches: [codex/1096-r04-pacing-audited-20261207]
+    branches: [codex/1071-r04-paced-calibrated-fixture]
 permissions:
   contents: read
 jobs:
   paced-pair:
     runs-on: windows-latest
-    timeout-minutes: 18
+    timeout-minutes: 45
     env:
       DOTNET_TieredCompilation: '0'
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
@@ -24,7 +24,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: r04-paced-audited-${{ github.sha }}
+          name: r04-paced-calibrated-${{ github.sha }}
           path: ${{ runner.temp }}/r04-paced-receipts/
           retention-days: 14
           if-no-files-found: error

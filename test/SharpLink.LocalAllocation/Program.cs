@@ -28,8 +28,8 @@ internal static class Program
 
     public static async Task<int> Main(string[] args)
     {
-        if (args.Length != 6 || args[0] is not ("server" or "client"))
-            throw new ArgumentException("server|client mode output event-prefix expected-affinity smoke|formal");
+        if (args.Length != 7 || args[0] is not ("server" or "client") || args[1] != "retry-custom-immediate-named-admit")
+            throw new ArgumentException("server|client mode output event-prefix expected-affinity calibrate|formal target-rpc/s");
         var isServer = args[0] == "server";
         var shape = new Shape(args[1]);
         var output = args[2];
@@ -41,9 +41,11 @@ internal static class Program
             if (mask != ulong.Parse(args[4], CultureInfo.InvariantCulture) || Environment.ProcessorCount < 2)
                 throw new InvalidOperationException($"Peer affinity or runtime processor count: {mask:X8}, {Environment.ProcessorCount}.");
             using var events = new PeerEvents(args[3], isServer);
-            var windows = WindowPlan(shape, args[5] == "smoke");
+            var windows = WindowPlan(args[5]);
+            var target = int.Parse(args[6], CultureInfo.InvariantCulture);
+            if (target is not (3200 or 2400 or 1600)) throw new ArgumentOutOfRangeException(nameof(target));
             if (isServer) await ServerAsync(shape, output, windows, events, process, mask).ConfigureAwait(false);
-            else await ClientAsync(shape, output, windows, events, process, mask).ConfigureAwait(false);
+            else await ClientAsync(shape, output, windows, events, process, mask, target).ConfigureAwait(false);
             return 0;
         }
         catch (Exception e)
@@ -53,14 +55,14 @@ internal static class Program
         }
     }
 
-    // The paced profile measures CPU and tails; there are no allocation calibration windows.
-    private static Slot[] WindowPlan(Shape s, bool smoke) =>
-        new[] {
-            new Slot("warmup", 4096, true, false, false),
-            new Slot("raw-1", 8192, true, false, false),
-            new Slot("raw-2", 8192, true, false, false),
-            new Slot("latency", 16384, true, false, true)
-        };
+    // Counts are per worker; CPU and tails use the very same windows.
+    private static Slot[] WindowPlan(string phase) => phase switch
+    {
+        "calibrate" => [new("warmup", 1024, true, false, false),
+                        new("stock-1", 4096, true, false, true), new("stock-2", 4096, true, false, true)],
+        "formal" => [new("warmup", 1024, true, false, false), new("measured", 16384, true, false, true)],
+        _ => throw new ArgumentException("Unknown phase.", nameof(phase))
+    };
 
     private static async Task ServerAsync(Shape s, string path, Slot[] slots, PeerEvents events, Process p, ulong mask)
     {
@@ -165,7 +167,7 @@ internal static class Program
         }
     }
 
-    private static async Task ClientAsync(Shape s, string path, Slot[] slots, PeerEvents events, Process p, ulong mask)
+    private static async Task ClientAsync(Shape s, string path, Slot[] slots, PeerEvents events, Process p, ulong mask, int target)
     {
         var interceptor = s.ClientInterception ? new ClientInterceptor(s.ClientSource) : null;
         var retry = s.IsCustom ? new RetryPolicy(s.Delay) : null;
@@ -197,7 +199,7 @@ internal static class Program
         using var meter = new LocalMeter(s);
         using var trace = new TraceWitness(s, server: false);
         await using var workers = new Workers(s, plain, modes);
-        using var cadence = new FixedCadence();
+        using var cadence = new FixedCadence(target);
         if (slots[^1].Latency) LatencyHistogram.ValidateLayout();
         Drain DrainClient()
         {
@@ -271,13 +273,13 @@ internal static class Program
                 {
                     var bins = workers.Histogram();
                     latency = LatencyHistogram.Summarize(bins, n);
-                    using var histogram = new BinaryWriter(File.Create(Path.Combine(path, "latency.histogram.bin")));
+                    using var histogram = new BinaryWriter(File.Create(Path.Combine(path, w.Kind + ".histogram.bin")));
                     foreach (var count in bins) histogram.Write(count);
                 }
                 receipts.Add(new { w.Kind, Expected = n, Valid = valid && initial.Empty && final.Empty,
                     Raw = Raw(time, stop, cpu, cpuEnd, initial, final),
-                    Pacing = new { Target = FixedCadence.TargetRpcPerSecond, paced.Releases, paced.Overruns, paced.MaxReleaseLagMs,
-                        paced.IntervalTicks, paced.MinSpacingTicks, paced.ActualMinSpacingTicks, paced.RephaseDebtTicks, paced.Slips },
+                    Pacing = new { Target = cadence.TargetRpcPerSecond, paced.Releases, paced.Overruns, paced.MaxReleaseLagMs,
+                        paced.IntervalTicks, paced.MinSpacingTicks, paced.ActualMinSpacingTicks, paced.RephaseDebtTicks, paced.Ledger },
                     LogicalTicks = logicalStop - time, work.Completed, work.Success, work.Deadline, work.CallerCancel, work.ClientPending,
                     work.Items, Error = work.Error?.ToString(), Interceptor = inter, Policy = policy, Admission = admission,
                     Activity = activities, Meter = ms, Latency = latency });
@@ -298,7 +300,7 @@ internal static class Program
         !s.IsRetry && (s.ClientInterception || s.ServerInterception);
 
     private static object Metadata(Shape s, Process p, ulong mask, RpcSession session, Guid physical, LocalMeter meter) =>
-        new { Mode = s.Name, Pid = p.Id, Mask = mask, Processors = Environment.ProcessorCount, Stopwatch.Frequency,
+        new { Concurrency = Shape.C, Mode = s.Name, Pid = p.Id, Mask = mask, Processors = Environment.ProcessorCount, Stopwatch.Frequency,
             Framework = RuntimeInformation.FrameworkDescription, Runtime = Environment.Version.ToString(),
             Architecture = RuntimeInformation.ProcessArchitecture.ToString(), OS = RuntimeInformation.OSDescription,
             ServerGC = GCSettings.IsServerGC, Tiering = Environment.GetEnvironmentVariable("DOTNET_TieredCompilation"),
@@ -351,7 +353,7 @@ internal static class Program
         internal void Send(string name) { if (!_items[name].Set()) throw new InvalidOperationException(name); }
         internal void Wait(string name)
         {
-            if (!_items[name].WaitOne(TimeSpan.FromSeconds(75))) throw new TimeoutException(name);
+            if (!_items[name].WaitOne(TimeSpan.FromSeconds(180))) throw new TimeoutException(name);
         }
         internal CreditObservation WaitForCreditAndLogical(RpcSession session)
         {

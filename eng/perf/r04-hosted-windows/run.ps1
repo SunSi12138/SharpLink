@@ -1,136 +1,152 @@
+# Requires PowerShell 7 and the dedicated GitHub-hosted Windows job.
+[CmdletBinding()]
+param()
 $ErrorActionPreference='Stop'
-if(!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted'){throw 'This paced comparison is hosted-only.'}
-$base='6274967a9eb497abe38749debb73affa73cca917'
-$product='75aa0524f717c72291242748a666432292ec4cdc'
-$root=(Get-Location).Path
-git diff --exit-code $product HEAD -- src test/SharpLink.UnitTests
-if($LASTEXITCODE -ne 0){throw 'The product candidate differs from the original R04 revision'}
+if(!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted'){throw 'Hosted-only fixture; do not start it on the local performance host.'}
+$base='df84e3186af3559e700fb243f0c89bc9e1ad79e3'
+$head='54fe4151a812734c6d546c4da5e94e474576be89'
+$root=(Resolve-Path "$PSScriptRoot/../../..").Path
 $fixture='test/SharpLink.LocalAllocation'
-$archive=Join-Path $env:RUNNER_TEMP 'r04-paced-base.tar'
-$baseline=Join-Path $env:RUNNER_TEMP 'r04-paced-base'
 $results=Join-Path $env:RUNNER_TEMP 'r04-paced-receipts'
-foreach($n in @($baseline,$results)){[void][IO.Directory]::CreateDirectory($n)}
-git archive --format=tar ("--output="+$archive) $base
-if($LASTEXITCODE -ne 0){throw 'Could not export exact stock source'}
-tar.exe -xf $archive -C $baseline
-if($LASTEXITCODE -ne 0){throw 'Could not unpack exact stock source'}
-Copy-Item -LiteralPath (Join-Path $root $fixture) -Destination (Join-Path $baseline 'test') -Recurse
+$src=@{A=(Join-Path $env:RUNNER_TEMP 'r04-paced-src-A');B=(Join-Path $env:RUNNER_TEMP 'r04-paced-src-B')}
+foreach($p in @($results)+@($src.Values)){if(Test-Path -LiteralPath $p){throw "Refuse to reuse $p"};New-Item -ItemType Directory -Path $p | Out-Null}
+$mask=[uint64]([Diagnostics.Process]::GetCurrentProcess()).ProcessorAffinity.ToInt64()
 Add-Type -Path (Join-Path $PSScriptRoot 'WindowsPerfNative.cs')
-[uint64]$mask=([Diagnostics.Process]::GetCurrentProcess()).ProcessorAffinity.ToInt64()
-$data=[ordered]@{Base=$base;Product=$product;Ref=(git rev-parse HEAD);Runner=$env:RUNNER_ENVIRONMENT;Image=$env:ImageVersion;SDK=(dotnet --version);
-    Scope='fixed logical completion rate, real admitted Retry over named TCP c8, separate peer processes';Mode='retry-custom-immediate-named-admit';Mask=$mask;
-    Plan=[ordered]@{Concurrency=8;Target=5000;CallsPerRelease=64;RawN=65536;RawWindows=2;TailN=131072;AllocationSampling=$false;
-      MinStartSpacingFraction=0.90;MaxOverrunFraction=0.005;MaxRephaseDebtFraction=0.01;MaxReleaseLagIntervals=1;RateTolerance=0.01};
-    Cells=[ordered]@{};Gates=[ordered]@{};Status='STARTED';Error=$null}
-function Save { ConvertTo-Json -InputObject $data -Depth 14 | Set-Content -LiteralPath (Join-Path $results 'summary.json') -Encoding utf8 }
-function Read-Json($path){Get-Content -LiteralPath $path -Raw|ConvertFrom-Json}
-function Hist-Ratio($a,$b){[ordered]@{Low=$b.Low/[double]$a.High;High=$b.High/[double]$a.Low}}
-function Build($role,$folder){
- dotnet build (Join-Path $folder "$fixture/SharpLink.LocalAllocation.csproj") -c Release -m:3 --disable-build-servers --nologo 2>&1|
-   Tee-Object -FilePath (Join-Path $results "build-$role.log")|Out-Host
- if($LASTEXITCODE -ne 0){throw "Build failed: $role"}
+$plan=[ordered]@{Rates=@(3200,2400,1600);CallsPerRelease=64;CalibrationCallsPerWindow=32768;CalibrationWindows=2;Headroom=0.80;
+   FormalCallsPerArm=131072;WarmCalls=8192;AllocationSampling=$false;MinSpacingFraction=0.90;MaxOverrunFraction=0.005;MaxDebtFraction=0.01;
+   MaxWakeLagIntervals=1;RateTolerance=0.01;CpuBudget=0.03;TailBudget=0.10;Order=@('AA-A1','AA-A2','ABBA-A1','ABBA-B2','ABBA-B3','ABBA-A4','BAAB-B1','BAAB-A2','BAAB-A3','BAAB-B4')}
+$data=[ordered]@{Status='STARTED';Error=$null;Pins=@{A=$base;B=$head};Fixture=(git -C $root rev-parse HEAD);Runner=$env:RUNNER_ENVIRONMENT;
+  Image=$env:ImageVersion;Run=$env:GITHUB_RUN_ID;Sdk=(dotnet --version);Mask=$mask;Mode='retry-custom-immediate-named-admit';Plan=$plan;
+  Selected=$null;Cells=[ordered]@{};Pairs=[ordered]@{}}
+function Save {ConvertTo-Json -InputObject $data -Depth 12 | Set-Content (Join-Path $results 'summary.json') -Encoding utf8}
+function Build-Arm($role,$pin){
+  $folder=$src[$role];$archive=Join-Path $env:RUNNER_TEMP "r04-calibrated-$role.tar"
+  git -C $root archive --format=tar ("--output="+$archive) $pin
+  if($LASTEXITCODE){throw "Could not archive $pin"}
+  tar.exe -xf $archive -C $folder
+  if($LASTEXITCODE){throw "Could not unpack $pin"}
+  if(Test-Path -LiteralPath (Join-Path $folder $fixture)){throw "Product tree already contains fixture at $pin"}
+  Copy-Item -LiteralPath (Join-Path $root $fixture) -Destination (Join-Path $folder 'test') -Recurse
+  Push-Location $folder
+  try {
+    dotnet build "$fixture/SharpLink.LocalAllocation.csproj" -c Release -m:3 --disable-build-servers --nologo 2>&1 |
+      Tee-Object -FilePath (Join-Path $results "build-$role.log")|Out-Host
+    if($LASTEXITCODE){throw "Build failed: $role"}
+  }finally{Pop-Location}
 }
-function Run-Cell($label,$folder){
- $dir=Join-Path $results $label;[void][IO.Directory]::CreateDirectory($dir)
- $exe=Join-Path $folder "$fixture/bin/Release/net10.0/SharpLink.Benchmarks.exe"
- $events='Local\R04Paced-'+[Guid]::NewGuid().ToString('N')+'-'
- $server=$null;$client=$null
- try{
-  $server=[WindowsPerfNative]::Launch($exe,@('server',$data.Mode,$dir,$events,$mask.ToString(),'formal'),$folder,$mask)
-  $ready=[Diagnostics.Stopwatch]::StartNew()
-  while(!(Test-Path -LiteralPath (Join-Path $dir 'port.txt'))){
-    if($server.HasExited -or $ready.Elapsed.TotalSeconds -gt 25){throw "Server did not become ready: $label"}
-    Start-Sleep -Milliseconds 40
+
+function Decode-Window($x,$y,$freq,$target,$n){
+  if($x.Expected -ne $n -or $y.Expected -ne $n -or $x.Completed -ne $n -or $x.Success -ne $n -or $x.Latency.Count -ne $n -or
+     $x.Admission.Acquired -ne 2*$n -or $x.Admission.Reported -ne 2*$n -or $x.Admission.RemoteFailed -ne $n -or $x.Admission.Bad -ne 0 -or
+     $x.Policy.Calls -ne $n -or $x.Policy.Bad -ne 0 -or $y.Service.Calls -ne 2*$n -or $y.Service.FailedFirst -ne $n -or $y.Service.BackoffSeen -ne 0){
+    throw 'True c8 immediate Retry admission counts failed'
   }
-  $client=[WindowsPerfNative]::Launch($exe,@('client',$data.Mode,$dir,$events,$mask.ToString(),'formal'),$folder,$mask)
-  if(!$client.WaitForExit(180000) -or $client.ExitCode -ne 0){throw "Client failed: $label"}
-  if(!$server.WaitForExit(15000) -or $server.ExitCode -ne 0){throw "Server did not drain: $label"}
- }finally{
-  foreach($p in @($client,$server)){
-   if($p){try{if(!$p.HasExited){$p.Kill();$p.WaitForExit()}}finally{$p.Dispose()}}
+  $p=$x.Pacing;$i=[long][Math]::Floor($freq*$plan.CallsPerRelease/[double]$target)
+  $min=[long][Math]::Floor($i*$plan.MinSpacingFraction)
+  $rows=$p.Ledger;$count=$rows.Count
+  if($p.Target -ne $target -or $p.IntervalTicks -ne $i -or $p.MinSpacingTicks -ne $min -or
+     $p.Releases -ne $count -or $count*$plan.CallsPerRelease -ne $n){throw 'Missing release ledger or target mismatch'}
+  [long]$due=0;[long]$previousStart=0;[long]$previousFinish=0;[long]$actualMin=[long]::MaxValue
+  [long]$debt=0;[long]$maxLag=0;$overruns=0;$lateWake=0;$longWork=0;$mixed=0;$both=0
+  $durations=[long[]]::new($count);$lags=[long[]]::new($count)
+  for($j=0;$j -lt $count;$j++){
+    $r=$rows[$j]
+    if($r.Due -ne $due -or $r.Start -lt $due -or $r.Start -lt $previousFinish -or $r.Finish -lt $r.Start){throw "Future or overlapping work at release $j"}
+    if($j){$actualMin=[math]::Min($actualMin,[long]($r.Start-$previousStart))}
+    $wake=$r.Start-$due;$work=$r.Finish-$r.Start;$durations[$j]=$work;$lags[$j]=$wake
+    $maxLag=[math]::Max($maxLag,[long]$wake)
+    $nominal=$due+$i;$next=[math]::Max([long]$nominal,[long]($r.Start+$min))
+    if($r.Finish -gt $nominal){
+      $overruns++;$next=[math]::Max($next,[long]($r.Finish+$i))
+      if($wake -ge $i -and $work -gt $i){$both++}elseif($wake -ge $i){$lateWake++}elseif($work -gt $i){$longWork++}else{$mixed++}
+    }
+    if($next -ne $r.Next){throw "Unexpected rephase at release $j"}
+    $debt+=$next-$nominal;$due=$next;$previousStart=$r.Start;$previousFinish=$r.Finish
   }
- }
- $c=Read-Json (Join-Path $dir 'client.json')
- $s=Read-Json (Join-Path $dir 'server.json')
- if($c.Meta.Mask -ne $mask -or $s.Meta.Mask -ne $mask -or
-    $c.Meta.PhysicalSession -ne $s.Meta.PhysicalSession -or $c.Meta.PhysicalSession -eq [Guid]::Empty.ToString() -or
-    $c.Meta.LocalEndPoint -ne $s.Meta.RemoteEndPoint -or $s.Meta.LocalEndPoint -ne $c.Meta.RemoteEndPoint -or
-    !$c.Meta.NamedEndpoint -or !$s.Meta.NamedEndpoint -or
-    @($c.Windows+$s.Windows|Where-Object {!$_.Valid}).Count){throw "Invalid named physical TCP session or per-window admission/drain witness in $label"}
- $rc=@($c.Windows|Where-Object Kind -like 'raw-*');$rs=@($s.Windows|Where-Object Kind -like 'raw-*')
- $tc=$c.Windows|Where-Object Kind -eq latency;$ts=$s.Windows|Where-Object Kind -eq latency
- if($rc.Count -ne $data.Plan.RawWindows -or $rs.Count -ne $data.Plan.RawWindows -or $tc.Latency.Count -ne $data.Plan.TailN){
-  throw "Wrong window plan: $label"
- }
- function Decode-Window($cwindow,$swindow,$n) {
-   if($cwindow.Completed -ne $n -or $cwindow.Success -ne $n -or $swindow.Expected -ne $n -or
-      $cwindow.Admission.Acquired -ne 2*$n -or $cwindow.Admission.Reported -ne 2*$n -or
-      $cwindow.Admission.RemoteFailed -ne $n -or $cwindow.Policy.Calls -ne $n -or $cwindow.Policy.Bad -ne 0 -or
-      $swindow.Service.FailedFirst -ne $n -or $cwindow.Pacing.Target -ne $data.Plan.Target -or
-      $cwindow.Pacing.Releases*$data.Plan.CallsPerRelease -ne $n){throw "Wrong attempt, report, or pacing counts: $label"}
-   $time=$cwindow.Raw.WallTicks/[double]$c.Meta.Frequency
-   $rate=$n/$time
-   $p=$cwindow.Pacing
-   $interval=[long][Math]::Floor($c.Meta.Frequency * $data.Plan.CallsPerRelease / $data.Plan.Target)
-   if ($p.IntervalTicks -ne $interval -or $p.MinSpacingTicks -ne [Math]::Floor($interval * $data.Plan.MinStartSpacingFraction) -or
-       @($p.Slips | Where-Object Overrun).Count -ne $p.Overruns -or
-       [long]($p.Slips.DebtTicks | Measure-Object -Sum).Sum -ne $p.RephaseDebtTicks -or
-       @($p.Slips | Where-Object { $_.Release -lt 0 -or $_.Release -ge $p.Releases -or $_.DebtTicks -le 0 -or
-          $_.StartLagTicks -lt 0 -or $_.FinishFromDueTicks -lt $_.StartLagTicks -or
-          $_.Overrun -ne ($_.FinishFromDueTicks -gt $interval) -or
-          $_.DebtTicks -ne [Math]::Max(0,[Math]::Max($_.StartLagTicks+$p.MinSpacingTicks-$interval,
-              $(if($_.Overrun){$_.FinishFromDueTicks}else{0}))) }).Count) {throw "Pacing audit receipt mismatch: $label"}
-   $paceChecks=[ordered]@{
-     NoCatchup=($p.ActualMinSpacingTicks -ge $p.MinSpacingTicks)
-     OverrunCount=($p.Overruns -le $p.Releases*$data.Plan.MaxOverrunFraction)
-     RephaseDebt=($p.RephaseDebtTicks -le $p.Releases*$interval*$data.Plan.MaxRephaseDebtFraction)
-     ReleaseLag=($p.MaxReleaseLagMs -le 1000*$data.Plan.MaxReleaseLagIntervals*$interval/$c.Meta.Frequency)
-     Rate=([Math]::Abs($rate/$data.Plan.Target-1) -le $data.Plan.RateTolerance)
-   }
-   [ordered]@{N=$n;Wall=$time;QPS=$rate;DigestedPace=$p;CpuTicks=$cwindow.Raw.CpuTicks+$swindow.Raw.CpuTicks;
-     PaceChecks=$paceChecks;ValidPace=($false -notin $paceChecks.Values)}
- }
- $windows=for($i=0;$i -lt $rc.Count;$i++){Decode-Window $rc[$i] $rs[$i] $data.Plan.RawN}
- $tail=Decode-Window $tc $ts $data.Plan.TailN
- $n=($windows.N|Measure-Object -Sum).Sum
- $profile=[ordered]@{}
- foreach($key in 'Framework','Runtime','Processors','Tiering','ServerGC','Protocol','Capabilities','RuntimeProfile','MeterInstruments'){
-    $profile[$key]=@($c.Meta.$key,$s.Meta.$key)
- }
- $row=[ordered]@{Profile=$profile;Raw=@($windows);Tail=$tail;N=$n;QPS=$n/($windows.Wall|Measure-Object -Sum).Sum;
-   CPU=($windows.CpuTicks|Measure-Object -Sum).Sum/10/$n;
-   ValidPace=($tail.ValidPace -and @($windows|Where-Object {!$_.ValidPace}).Count -eq 0);
-   P99=$tc.Latency.P99;P999=$tc.Latency.P999}
- $data.Cells[$label]=$row;Save
- Write-Host "${label}: $($row.QPS)/s, CPU $($row.CPU) us/RPC, pace=$($row.ValidPace)"
- $row
+  if($p.RephaseDebtTicks -ne $debt -or $p.Overruns -ne $overruns -or $p.ActualMinSpacingTicks -ne $actualMin -or
+    [math]::Abs($p.MaxReleaseLagMs-$maxLag*1000.0/$freq) -gt 1e-6 -or $x.LogicalTicks -lt $due -or $x.Raw.WallTicks -lt $x.LogicalTicks){
+    throw 'Release ledger does not reconcile to window wall time'
+  }
+  [array]::Sort($durations);[array]::Sort($lags)
+  $idx=[int][math]::Ceiling($count*0.995)-1
+  $q=$n*$freq/[double]$x.Raw.WallTicks
+  $pace=[ordered]@{NoCatchUp=($actualMin -ge $min);Overrun=($overruns -le $count*$plan.MaxOverrunFraction);
+     Debt=($debt -le $count*$i*$plan.MaxDebtFraction);ReleaseLag=($maxLag -le $plan.MaxWakeLagIntervals*$i);Rate=([math]::Abs($q/$target-1) -le $plan.RateTolerance)}
+  if($x.Raw.CpuTicks -le 0 -or $y.Raw.CpuTicks -le 0){throw 'No CPU receipt from a measured peer'}
+  [ordered]@{Kind=$x.Kind;N=$n;EffectiveQps=$q;WallSeconds=$x.Raw.WallTicks/[double]$freq;ClientCpuUs=$x.Raw.CpuTicks/10.0/$n;
+    ServerCpuUs=$y.Raw.CpuTicks/10.0/$n;CpuUs=($x.Raw.CpuTicks+$y.Raw.CpuTicks)/10.0/$n;P99=$x.Latency.P99;P999=$x.Latency.P999;
+    Releases=$count;Overruns=$overruns;WakeAloneSufficient=$lateWake;WorkAloneSufficient=$longWork;BothSufficient=$both;CombinedOnly=$mixed;
+    PeriodMs=$i*1000.0/$freq;WorkP995Ms=$durations[$idx]*1000.0/$freq;WakeP995Ms=$lags[$idx]*1000.0/$freq;MaxWakeMs=$maxLag*1000.0/$freq;
+    DebtFraction=$debt/[double]($count*$i);Pace=$pace;ValidPace=($false -notin $pace.Values);Headroom=($durations[$idx] -le $plan.Headroom*$i)}
 }
-function Read-Pair($a,$b){
- if((ConvertTo-Json $a.Profile -Compress) -cne (ConvertTo-Json $b.Profile -Compress)){throw 'Inconsistent pinned peer profile'}
- $r=[ordered]@{ValidPace=($a.ValidPace -and $b.ValidPace);RateRatio=$b.QPS/$a.QPS;CpuRatio=$b.CPU/$a.CPU;
-     P99=(Hist-Ratio $a.P99 $b.P99);P999=(Hist-Ratio $a.P999 $b.P999)}
- $r.ValidRate=$r.ValidPace -and $r.RateRatio -ge 0.99 -and $r.RateRatio -le 1.01
- $r
+
+function Run-Cell($label,$role,$phase,$rate){
+  $folder=$src[$role];$dir=Join-Path $results $label;New-Item -ItemType Directory -Path $dir|Out-Null
+  $exe=Join-Path $folder "$fixture/bin/Release/net10.0/SharpLink.Benchmarks.exe"
+  $prefix='Local\R04Paced-'+[Guid]::NewGuid().ToString('N')+'-'
+  $common=@($data.Mode,$dir,$prefix,$mask.ToString(),$phase,$rate.ToString())
+  $server=$null;$client=$null
+  try{
+    $server=[WindowsPerfNative]::Launch($exe,(@('server')+$common),$folder,$mask)
+    $ready=[Diagnostics.Stopwatch]::StartNew()
+    while(!(Test-Path -LiteralPath (Join-Path $dir 'port.txt'))){
+      if($server.HasExited -or $ready.Elapsed.TotalSeconds -gt 25){throw "Server not ready: $label"}
+      Start-Sleep -Milliseconds 40
+    }
+    $client=[WindowsPerfNative]::Launch($exe,(@('client')+$common),$folder,$mask)
+    if(!$client.WaitForExit(240000) -or $client.ExitCode -ne 0){throw "Client failed: $label (see peer error receipt)"}
+    if(!$server.WaitForExit(15000) -or $server.ExitCode -ne 0){throw "Server did not drain: $label"}
+  }finally{if($client){$client.Dispose()};if($server){$server.Dispose()}}
+  $cx=Get-Content (Join-Path $dir 'client.json') -Raw | ConvertFrom-Json
+  $sx=Get-Content (Join-Path $dir 'server.json') -Raw | ConvertFrom-Json
+  $c=$cx.Meta;$s=$sx.Meta
+  if($c.Mask -ne $mask -or $s.Mask -ne $mask -or $c.Mode -ne $data.Mode -or $s.Mode -ne $data.Mode -or $c.Concurrency -ne 8 -or $s.Concurrency -ne 8 -or
+     $c.Frequency -ne $s.Frequency -or !$c.NamedEndpoint -or !$s.NamedEndpoint -or $c.PhysicalSession -ne $s.PhysicalSession -or
+     $c.PhysicalSession -eq [Guid]::Empty.ToString() -or $c.LocalEndPoint -ne $s.RemoteEndPoint -or $c.RemoteEndPoint -ne $s.LocalEndPoint -or
+     @($cx.Windows+$sx.Windows|Where-Object {!$_.Valid -or !$_.Raw.Initial.Empty -or !$_.Raw.Final.Empty}).Count){throw "Bad peer/session, work or drain receipt: $label"}
+  $kinds=if($phase -eq 'calibrate'){@('warmup','stock-1','stock-2')}else{@('warmup','measured')}
+  if(($cx.Windows.Kind -join ',') -ne ($kinds -join ',') -or ($sx.Windows.Kind -join ',') -ne ($kinds -join ',') -or
+     $cx.Windows[0].Expected -ne $plan.WarmCalls -or $sx.Windows[0].Expected -ne $plan.WarmCalls){throw "Wrong window plan: $label"}
+  $n=if($phase -eq 'calibrate'){$plan.CalibrationCallsPerWindow}else{$plan.FormalCallsPerArm}
+  $z=@(for($j=1;$j -lt $kinds.Count;$j++){Decode-Window $cx.Windows[$j] $sx.Windows[$j] $c.Frequency $rate $n})
+  $profile=[ordered]@{}
+  foreach($k in 'Frequency','Framework','Runtime','Processors','Tiering','ServerGC','Protocol','Capabilities','RuntimeProfile','MeterInstruments','NegotiatedMaxFramePayloadBytes','StreamReceiveWindowBytes','ConnectionReceiveWindowBytes'){$profile[$k]=@($c.$k,$s.$k)}
+  $cell=[ordered]@{Role=$role;Phase=$phase;Target=$rate;Session=$c.PhysicalSession;Profile=$profile;Windows=$z}
+  $data.Cells[$label]=$cell;Save
+  Write-Host "$label : target $rate, completed $($z.EffectiveQps -join ', ') logical RPC/s"
+  $cell
 }
-function Candidate-Pass($r){$r.ValidRate -and $r.CpuRatio -le 1.03 -and $r.P99.High -le 1.10 -and $r.P999.High -le 1.10}
+function Pair($a,$b,[bool]$control){
+  if((ConvertTo-Json $a.Profile -Compress) -cne (ConvertTo-Json $b.Profile -Compress)){throw 'Paired runtime/transport profile drift'}
+  $x=$a.Windows[0];$y=$b.Windows[0];$q=$y.EffectiveQps/$x.EffectiveQps;$cpu=$y.CpuUs/$x.CpuUs
+  $p99=@($y.P99.Low/[double]$x.P99.High;$y.P99.High/[double]$x.P99.Low)
+  $p999=@($y.P999.Low/[double]$x.P999.High;$y.P999.High/[double]$x.P999.Low)
+  $matched=$x.ValidPace -and $y.ValidPace -and [math]::Abs($q-1) -le $plan.RateTolerance
+  $budget=$cpu -le 1+$plan.CpuBudget -and $p99[1] -le 1+$plan.TailBudget -and $p999[1] -le 1+$plan.TailBudget
+  if($control){$budget=$budget -and $cpu -ge 1-$plan.CpuBudget -and $p99[0] -ge 1-$plan.TailBudget -and $p999[0] -ge 1-$plan.TailBudget}
+  [ordered]@{Matched=$matched;WithinBudget=$budget;EffectiveQpsRatio=$q;CpuRatio=$cpu;P99Ratio=$p99;P999Ratio=$p999}
+}
 try{
- Build A $baseline;Build B $root
- $a1=Run-Cell 'AA-A1' $baseline
- $a2=Run-Cell 'AA-A2' $baseline
- $aa=Read-Pair $a1 $a2
- $aa.Valid=$aa.ValidRate -and $aa.CpuRatio -ge 0.97 -and $aa.CpuRatio -le 1.03 -and
-    $aa.P99.Low -ge 0.90 -and $aa.P99.High -le 1.10 -and $aa.P999.Low -ge 0.90 -and $aa.P999.High -le 1.10
- $data.Gates.AA=$aa;Save
- $abA=Run-Cell 'AB-A' $baseline
- $abB=Run-Cell 'AB-B' $root
- $ab=Read-Pair $abA $abB
- $ab.Valid=Candidate-Pass $ab;$data.Gates.AB=$ab;Save
- $baB=Run-Cell 'BA-B' $root
- $baA=Run-Cell 'BA-A' $baseline
- $ba=Read-Pair $baA $baB
- $ba.Valid=Candidate-Pass $ba;$data.Gates.BA=$ba
- $data.Status=if(!$aa.Valid){'INCONCLUSIVE_PACED_AA_ALL_ARMS_RETAINED'}
-   elseif(!$ab.Valid -or !$ba.Valid){'PACED_PAIRED_BUDGET_EXCEEDED'}
-   else{'PACED_PAIRED_PASS'}
+  Save
+  $diff=@(git -C $root diff --name-only $base $head -- src)
+  if($LASTEXITCODE -or $diff.Count -ne 1 -or $diff[0] -ne 'src/SharpLink.Client/SharpLinkClient.Retry.cs'){throw 'Not an isolated product pair'}
+  Build-Arm A $base; Build-Arm B $head
+  foreach($rate in $plan.Rates){
+    $cal=Run-Cell "CAL-A-$rate" A calibrate $rate
+    if(@($cal.Windows|Where-Object {!$_.ValidPace -or !$_.Headroom}).Count -eq 0){$data.Selected=$rate;break}
+  }
+  if(!$data.Selected){$data.Status='INCONCLUSIVE_STOCK_CALIBRATION';return}
+  $data.Status='RATE_FROZEN';Save
+  foreach($label in $plan.Order){$role=($label -split '-')[1].Substring(0,1);$null=Run-Cell $label $role formal $data.Selected}
+  $z=$data.Cells;$pairs=$data.Pairs
+  $pairs.AA=Pair $z['AA-A1'] $z['AA-A2'] $true
+  $pairs.AB1=Pair $z['ABBA-A1'] $z['ABBA-B2'] $false
+  $pairs.BA1=Pair $z['ABBA-A4'] $z['ABBA-B3'] $false
+  $pairs.BA2=Pair $z['BAAB-A2'] $z['BAAB-B1'] $false
+  $pairs.AB2=Pair $z['BAAB-A3'] $z['BAAB-B4'] $false
+  $data.Status=if(!$pairs.AA.Matched -or !$pairs.AA.WithinBudget){'INCONCLUSIVE_AA_DRIFT'}
+     elseif(@($pairs.Values|Where-Object {!$_.Matched}).Count){'INCONCLUSIVE_UNMATCHED_PACE'}
+     elseif(@($pairs.Values|Where-Object {!$_.WithinBudget}).Count){'MATCHED_PAIRED_BUDGET_MISS'}
+     else{'MATCHED_PAIRED_PASS'}
 }catch{$data.Status='ERROR';$data.Error=$_.ToString();throw}
 finally{Save;Write-Host $data.Status}
