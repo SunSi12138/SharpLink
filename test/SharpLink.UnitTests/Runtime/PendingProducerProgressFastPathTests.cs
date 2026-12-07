@@ -149,9 +149,13 @@ public class PendingProducerProgressFastPathTests
     }
 
     [Test]
-    [Arguments(false)]
-    [Arguments(true)]
-    public async Task FastPathShouldRejectWhileTerminalOwnerCallbackIsStillRunning(bool ownerThrows)
+    public async Task FastPathShouldRejectWhileTerminalOwnerCallbackIsStillRunning()
+    {
+        await VerifyFastPathWhileTerminalOwnerCallbackIsStillRunning(ownerThrows: false);
+        await VerifyFastPathWhileTerminalOwnerCallbackIsStillRunning(ownerThrows: true);
+    }
+
+    private static async Task VerifyFastPathWhileTerminalOwnerCallbackIsStillRunning(bool ownerThrows)
     {
         var ownerFailure = ownerThrows ? new InvalidOperationException("The test owner failed.") : null;
         using var owner = new BlockingCompletionOwner(ownerFailure);
