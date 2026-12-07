@@ -148,6 +148,62 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         }
     }
 
+    [Test]
+    [NotInParallel]
+    public async Task SelectedManifestBroadcastShouldNotFaultGracefulShutdown()
+    {
+        using var plugin = PluginBundle.Load("manifest-broadcast-drain");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishAcceptedCall = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var control = new ManifestReadinessControl
+        {
+            Operation = _ =>
+            {
+                entered.TrySetResult();
+                return new ValueTask<int>(finishAcceptedCall.Task);
+            }
+        };
+        await using var harness = await DynamicHarness.CreateAsync(control: control);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        var proxy = harness.Client.CreateProxy<IManifestReadinessControl>();
+        await proxy.PrepareAsync(TimeSpan.FromSeconds(5), timeout.Token);
+        var server = (SharpLinkServer)harness.Server;
+        var peer = NStudyServerConnection(server);
+        var accepted = proxy.Service.ChangeAsync(1, CancellationToken.None).AsTask();
+
+        var selected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseBroadcast = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.ContractManifestSendBarrierForTesting = () =>
+        {
+            selected.TrySetResult();
+            return releaseBroadcast.Task;
+        };
+        try
+        {
+            await entered.Task.WaitAsync(timeout.Token);
+            Ensure(server.RegisterAssembly(plugin.ContractAssembly).Succeeded, "the added contract registers");
+            Ensure(server.RegisterAssembly(plugin.ServiceAssembly).Succeeded, "the added service schedules its manifest");
+            await selected.Task.WaitAsync(timeout.Token);
+            var stop = server.StopAsync(TimeSpan.FromSeconds(10)).AsTask();
+            await WaitForNStudyAsync(() => peer.Session.IsDraining && harness.Client.GetReadinessSnapshot() is
+                { State: SharpLinkConnectionState.Reconnecting, ReadyConnections: 0 }, timeout.Token);
+            Ensure(!accepted.IsCompleted, "the accepted call holds the original Session in graceful drain");
+            releaseBroadcast.TrySetResult();
+            await WaitForNStudyAsync(() => server.FrameworkTaskSnapshotForDiagnostics.Operations.All(
+                static operation => operation.Operation != "ContractManifestPublish"), timeout.Token);
+            Ensure(peer.Session.IsDraining, "the stale update must not close the draining Session");
+            finishAcceptedCall.TrySetResult(42);
+            Ensure(await accepted.WaitAsync(timeout.Token) == 42, "the accepted call still completes on that Session");
+            await stop.WaitAsync(timeout.Token);
+        }
+        finally
+        {
+            server.ContractManifestSendBarrierForTesting = null;
+            releaseBroadcast.TrySetResult();
+            finishAcceptedCall.TrySetResult(42);
+        }
+    }
+
     private static async Task EnsureManifestGatesPreparationAsync(
         PreparedGeneratedProxy proxy, RpcSession session, CancellationToken ct)
     {
