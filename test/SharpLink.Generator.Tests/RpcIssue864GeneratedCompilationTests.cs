@@ -22,6 +22,7 @@ public interface IStreamFieldCollision : IService
 {
     [NonCancellable] ValueTask<int> _channel();
     [NonCancellable] ValueTask<int> Echo(int _channel);
+    [NonCancellable] ValueTask<int> SingleUpload(IAsyncEnumerable<int> only);
 
     // _codec_x produces the same field spelling as x's codec without
     // a shared stream-field/codec-field allocator.
@@ -40,7 +41,10 @@ public interface IStreamFieldCollision : IService
         IAsyncEnumerable<int> __codec_x_);
 }
 """;
-        var realAbstractions = RealAbstractionsCompilationReference.Create();
+        var fallbackReference = Environment.GetEnvironmentVariable("SHARPLINK_TEST_FALLBACK_ABSTRACTIONS");
+        var realAbstractions = fallbackReference is null
+            ? RealAbstractionsCompilationReference.Create()
+            : MetadataReference.CreateFromFile(fallbackReference);
         var input = GeneratorTestHarness.CreateCompilation(
             "Issue864StreamFieldCollisionCompilation", source, [realAbstractions]);
         var inputErrors = input.GetDiagnostics()
@@ -69,6 +73,12 @@ public interface IStreamFieldCollision : IService
         Ensure(streamHelpers.Contains(
                 "sink.SendClientStreamAsync(requestId, (ushort)1, _x, __codec_x_", StringComparison.Ordinal),
             "first stream must retain its matching codec and wire stream ID");
+
+        const string direct = "RpcGeneratedClientStream.SendSingleAsync(sink, requestId, _only, __codec_only, cancellationToken)";
+        const string fallback = "sink.SendClientStreamAsync(requestId, (ushort)1, _only, __codec_only, cancellationToken)";
+        Ensure(streamHelpers.Contains(fallbackReference is null ? direct : fallback, StringComparison.Ordinal) &&
+            !streamHelpers.Contains(fallbackReference is null ? fallback : direct, StringComparison.Ordinal),
+            "the single-input writer must select only the supported receipt path for its own stream and codec");
 
         var errors = output.GetDiagnostics()
             .Where(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error)

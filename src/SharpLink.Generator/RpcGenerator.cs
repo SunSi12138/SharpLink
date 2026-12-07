@@ -264,11 +264,14 @@ public sealed partial class RpcGenerator : IIncrementalGenerator
             }
         });
 
-        context.RegisterSourceOutput(boundInterfaces.Combine(generatedCodecs), static (spc, value) =>
+        var singleStreamReceipt = context.CompilationProvider.Select(static (compilation, _) =>
+            SupportsSingleStreamReceipt(compilation));
+        context.RegisterSourceOutput(boundInterfaces.Combine(generatedCodecs).Combine(singleStreamReceipt), static (spc, value) =>
         {
-            var model = value.Left!;
-            var concreteCodecTypes = CreateConcreteCodecTypeMap(value.Right.Codecs, value.Right.ContractCodecs);
-            var proxyHelpers = GenerateProxyHelpers(model, concreteCodecTypes);
+            var model = value.Left.Left!;
+            var codecs = value.Left.Right;
+            var concreteCodecTypes = CreateConcreteCodecTypeMap(codecs.Codecs, codecs.ContractCodecs);
+            var proxyHelpers = GenerateProxyHelpers(model, concreteCodecTypes, value.Right);
             if (!string.IsNullOrEmpty(proxyHelpers))
                 spc.AddSource(GetProxyHintName(model), SourceText.From(proxyHelpers, Encoding.UTF8));
         });
@@ -461,5 +464,49 @@ public sealed partial class RpcGenerator : IIncrementalGenerator
                 "SharpLink.ContractManifest.g.cs",
                 SourceText.From(GenerateContractManifestSource(analysis.Json), Encoding.UTF8));
         });
+    }
+
+    // A public type name alone is not an opt-in: old and mixed package sets
+    // keep generating the repeatably observable Task bridge.
+    private static bool SupportsSingleStreamReceipt(Compilation compilation)
+    {
+        const string abstractions = "SharpLink.Abstractions.";
+        var helper = compilation.GetTypeByMetadataName(abstractions + "RpcGeneratedClientStream");
+        var sink = compilation.GetTypeByMetadataName(abstractions + "IRpcClientStreamSink");
+        var codec = compilation.GetTypeByMetadataName(abstractions + "IRpcCodec`1");
+        var enumerable = compilation.GetTypeByMetadataName("System.Collections.Generic.IAsyncEnumerable`1");
+        var token = compilation.GetTypeByMetadataName("System.Threading.CancellationToken");
+        var receipt = compilation.GetTypeByMetadataName("System.Threading.Tasks.ValueTask");
+        var eq = SymbolEqualityComparer.Default;
+        if (helper is not { IsStatic: true, DeclaredAccessibility: Accessibility.Public } ||
+            sink is null || codec is null || enumerable is null || token is null || receipt is null ||
+            !eq.Equals(helper.ContainingAssembly, sink.ContainingAssembly))
+            return false;
+
+        foreach (var member in helper.GetMembers("SendSingleAsync"))
+        {
+            if (member is not IMethodSymbol
+                {
+                    IsStatic: true, DeclaredAccessibility: Accessibility.Public, Arity: 1,
+                    ReturnsByRef: false, ReturnsByRefReadonly: false
+                } method ||
+                method.Parameters.Length != 5 || !eq.Equals(method.ReturnType, receipt))
+                continue;
+
+            var item = method.TypeParameters[0];
+            var parameters = method.Parameters;
+            if (item.HasConstructorConstraint || item.HasNotNullConstraint || item.HasReferenceTypeConstraint ||
+                item.HasUnmanagedTypeConstraint || item.HasValueTypeConstraint || item.ConstraintTypes.Length != 0 ||
+                parameters.Any(static parameter => parameter.RefKind != RefKind.None))
+                continue;
+
+            if (eq.Equals(parameters[0].Type, sink) &&
+                parameters[1].Type.SpecialType == SpecialType.System_Int64 &&
+                eq.Equals(parameters[2].Type, enumerable.Construct(item)) &&
+                eq.Equals(parameters[3].Type, codec.Construct(item)) &&
+                eq.Equals(parameters[4].Type, token))
+                return true;
+        }
+        return false;
     }
 }
