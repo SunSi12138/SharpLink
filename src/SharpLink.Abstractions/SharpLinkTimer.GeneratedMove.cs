@@ -2,21 +2,44 @@ namespace SharpLink.Abstractions;
 
 internal static partial class SharpLinkTimer
 {
-    // The pump retains unfinished physical work before exposing timeout/cancellation. Race
-    // the actual source directly: wrapping it in WaitAsync on a second, linked CTS would
-    // just add a second cancellation registration and a proxy task for each pending operation.
-    internal static async ValueTask<bool> WaitForGeneratedStreamOperationAsync(
-        Task task, RpcDeadline deadline, TimeProvider timeProvider, CancellationToken cancellationToken)
+    // A single output pump owns this scope for its serial sends, all of which share
+    // one absolute deadline. Custom clocks retain a fresh timer per pending send.
+    internal struct GeneratedSendDeadlineScope : IDisposable
     {
-        if (deadline.IsExpired(timeProvider))
-            return false;
-        if (task.IsCompleted)
-            return await ClaimTaskCompletionAsync(task, deadline, timeProvider).ConfigureAwait(false);
+        private AbsoluteDeadlineSignal? _systemSignal;
 
-        cancellationToken.ThrowIfCancellationRequested();
-        using var signal = new AbsoluteDeadlineSignal(deadline, timeProvider);
+        internal ValueTask<bool> WaitAsync(
+            Task task, RpcDeadline deadline, TimeProvider timeProvider, CancellationToken cancellationToken)
+        {
+            if (deadline.IsExpired(timeProvider))
+                return new(false);
+            if (task.IsCompleted)
+                return ClaimTaskCompletionAsync(task, deadline, timeProvider);
+
+            cancellationToken.ThrowIfCancellationRequested();
+            var sharedSignal = ReferenceEquals(timeProvider, TimeProvider.System)
+                ? _systemSignal ??= new AbsoluteDeadlineSignal(deadline, timeProvider)
+                : null;
+            return WaitForSendSignalAsync(task, deadline, timeProvider, cancellationToken, sharedSignal);
+        }
+
+        public void Dispose()
+        {
+            _systemSignal?.Dispose();
+            _systemSignal = null;
+        }
+    }
+
+    private static async ValueTask<bool> WaitForSendSignalAsync(
+        Task task, RpcDeadline deadline, TimeProvider timeProvider, CancellationToken cancellationToken,
+        AbsoluteDeadlineSignal? sharedSignal)
+    {
+        using var ownedSignal = sharedSignal is null ? new AbsoluteDeadlineSignal(deadline, timeProvider) : null;
+        var signal = sharedSignal ?? ownedSignal!;
         if (signal.IsCompleted)
             return false;
+        // Register after the send so that a new send's own cancellation callback
+        // cannot hold up this notification. Task.WhenAny does not own the send.
         using var registration = signal.ObserveWaitCancellation(cancellationToken);
         await Task.WhenAny(task, signal.Completion).ConfigureAwait(false);
 
