@@ -71,6 +71,13 @@ def main():
 
     save()
     try:
+        if args.arm == "old":
+            # An exact old control need not remain reachable from a fetched branch.
+            missing = [sha for sha in (BASE, OLD) if subprocess.run(
+                ["git", "cat-file", "-e", sha + "^{commit}"], cwd=root,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode]
+            if missing:
+                subprocess.run(["git", "fetch", "--no-tags", "origin", *missing], cwd=root, check=True)
         subprocess.run(["git", "worktree", "add", "--detach", str(work), revision], cwd=root, check=True)
         if args.arm == "old":
             if git(work, "diff", "--name-only", BASE, revision, "--", "src"):
