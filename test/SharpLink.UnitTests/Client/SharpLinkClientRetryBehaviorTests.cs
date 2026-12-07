@@ -399,7 +399,7 @@ public sealed class SharpLinkClientRetryBehaviorTests
         var transport = new TestClientTransportFactory();
         var admission = new RejectOnceWithRetryAfterPolicy(TimeSpan.FromMilliseconds(100));
         await using var client = ClientBuilderTestHelper.BuildEndpoint(
-            Endpoint("retry", 5001), transport, builder =>
+            Endpoint("first", 5001), transport, builder =>
             {
                 ConfigureRetry(builder, RetryOptions(2, TimeSpan.Zero));
                 builder.UseEndpointAdmission(admission);
@@ -417,6 +417,27 @@ public sealed class SharpLinkClientRetryBehaviorTests
         Ensure(await invocation == 0, "admitted retry result");
         Ensure(admission.AcquireCount == 2, "admission should be retried once after its requested delay");
         Ensure(admission.ReportCount == 1, "only the admitted retry should report");
+
+        var rejects = new RejectFirstEndpointPolicy();
+        var retry = new RecordingRetryPolicy();
+        client.UpdateEndpointAdmissionPolicy(rejects);
+        client.UpdateRetryPolicy(retry, RetryOptions(2, TimeSpan.Zero));
+        var failure = await EnsureThrows<SharpLinkException>(
+            ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared: prepared).AsTask());
+        var laterFailure = await EnsureThrows<SharpLinkException>(
+            ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared: prepared).AsTask());
+        Ensure(failure.Code == SharpLinkErrorCode.Unavailable &&
+            failure.Message == "The configured endpoint admission policy rejected the endpoint." &&
+            laterFailure.Code == failure.Code && laterFailure.Message == failure.Message &&
+            !ReferenceEquals(failure, laterFailure), "exhaustion returns a fresh local Unavailable");
+        Ensure(retry.Count == 2 && retry.LastContext is
+            { Attempt: 1, ErrorCode: SharpLinkErrorCode.Unavailable, ResponseObserved: false },
+            "each rejected call offers its first local error to the policy");
+        Ensure(rejects.AcquireCount == 4 && rejects.ReportCount == 0,
+            "rejected attempts never own a lease");
+        Ensure(client.ActiveClientCallCount == 0 && ((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0 &&
+            !await transport.Connection.TryWaitForSentPacket(ProtocolV2FrameType.Request, TimeSpan.FromMilliseconds(100)),
+            "local exhaustion releases the invocation without sending a request");
     }
 
     [Test]

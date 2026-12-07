@@ -324,9 +324,13 @@ internal sealed partial class SharpLinkClient
         }
         catch (Exception exception)
         {
-            exception = ArbitrateLogicalCallFailure(control, exception);
-            outcome?.CompleteLocalFailure(exception);
-            return ValueTask.FromException<TResponse>(exception);
+            // The retry loop invokes this helper inside its attempt try block.
+            // A synchronous failure needs no failed Task before that catch.
+            var failure = ArbitrateLogicalCallFailure(control, exception);
+            outcome?.CompleteLocalFailure(failure);
+            if (ReferenceEquals(failure, exception))
+                throw;
+            throw failure;
         }
     }
 }
