@@ -407,6 +407,7 @@ internal sealed partial class SharpLinkClient
             ? InvokeOneWayStreamingCoreAsync(method, request, requestCodec, streams, control, cancellationToken)
             : InvokeOneWayPlainCoreAsync(method, request, requestCodec, control, cancellationToken);
 
+    [AsyncMethodBuilder(typeof(PlainOneWayValueTaskMethodBuilder))]
     private async ValueTask InvokeOneWayPlainCoreAsync<TRequest>(
         RpcMethodDescriptor method,
         TRequest request,
