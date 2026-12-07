@@ -626,7 +626,10 @@ internal sealed partial class SharpLinkClient
             if (Interlocked.Exchange(ref _enumerated, 1) != 0)
                 throw new InvalidOperationException("An intercepted RPC stream can only be enumerated once.");
 
-            var invocationResult = await AwaitInvocationWithinDeadlineAsync(invocation).ConfigureAwait(false);
+            // RunChainAsync owns the interceptor's ValueTask. The enumerator
+            // can await that framework result directly when no timer can win.
+            var invocationResult = await (deadline.HasValue ? AwaitTimedInvocationAsync(invocation) : invocation)
+                .ConfigureAwait(false);
             var stream = invocationResult.GetValue<IAsyncEnumerable<T>>();
 
             using var lifetimeCancellation = CancellationTokenSource.CreateLinkedTokenSource(
@@ -705,11 +708,9 @@ internal sealed partial class SharpLinkClient
             }
         }
 
-        private async ValueTask<SharpLinkClientInvocationResult> AwaitInvocationWithinDeadlineAsync(
+        private async ValueTask<SharpLinkClientInvocationResult> AwaitTimedInvocationAsync(
             ValueTask<SharpLinkClientInvocationResult> pendingInvocation)
         {
-            if (!deadline.HasValue)
-                return await pendingInvocation.ConfigureAwait(false);
             if (pendingInvocation.IsCompletedSuccessfully)
             {
                 var result = pendingInvocation.Result;
