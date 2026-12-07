@@ -54,6 +54,44 @@ public sealed class SharpLinkClientRetryBehaviorTests
         Ensure(policy.LastContext.Attempt == 1, "first completed attempt");
         Ensure(policy.LastContext.ErrorCode == SharpLinkErrorCode.Unavailable, "remote unavailable code");
         Ensure(policy.LastContext.ResponseObserved, "remote error is an observed response");
+        await VerifyAdmissionReportRetainsCapturedWireVetoAsync();
+    }
+
+    private static async Task VerifyAdmissionReportRetainsCapturedWireVetoAsync()
+    {
+        var transport = new TestClientTransportFactory();
+        var veto = new RecordingRetryPolicy(retry: false);
+        var next = new RecordingRetryPolicy();
+        var admission = new RejectFirstEndpointPolicy();
+        await using var client = ClientBuilderTestHelper.BuildEndpoint(Endpoint("admitted", 5001), transport, builder =>
+        {
+            ConfigureRetry(builder, RetryOptions(2, TimeSpan.Zero));
+            builder.UseRetry(veto);
+            builder.UseEndpointAdmission(admission);
+            builder.DisableRequestTimeout();
+        });
+        await client.ConnectAsync();
+        var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
+        admission.AfterReport = () => client.UpdateRetryPolicy(next);
+
+        var invocation = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared: prepared).AsTask();
+        var request = await WaitForBoundRequestAsync(transport, slot: 0);
+        const ushort detail = 37;
+        const string message = "captured policy vetoes the real remote error";
+        var payload = new PooledByteBufferWriter();
+        ProtocolV2PayloadCodec.WriteError(payload, SharpLinkErrorCode.Unavailable, detail, message, 1024, out _);
+        await transport.Connection.InjectFrameAsync(
+            ProtocolV2FrameType.Response, ProtocolV2FrameFlags.Error, request.RequestId, payload.WrittenMemory);
+
+        var error = await EnsureThrows<SharpLinkException>(invocation);
+        Ensure(error.Code == SharpLinkErrorCode.Unavailable && error.DetailCode == detail && error.Message == message,
+            "veto keeps the original wire error");
+        Ensure(veto.Count == 1 && next.Count == 0 && veto.LastContext.ResponseObserved,
+            "the captured policy, not its replacement, vetoes this observed error");
+        Ensure(admission.ReportCount == 1 && admission.AcquireCount == 1 &&
+            admission.LastOutcome is { Kind: SharpLinkEndpointOutcomeKind.RemoteError,
+                ErrorCode: SharpLinkErrorCode.Unavailable, ResponseObserved: true },
+            "one physical remote failure is reported even when the policy vetoes Retry");
     }
 
     [Test]

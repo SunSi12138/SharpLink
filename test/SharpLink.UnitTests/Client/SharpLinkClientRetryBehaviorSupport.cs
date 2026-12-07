@@ -33,7 +33,7 @@ internal static class SharpLinkClientRetryBehaviorSupport
         Ensure(client.ReadyConnectionCount >= expected, $"expected {expected} ready connections");
     }
 
-    internal sealed class RecordingRetryPolicy : ISharpLinkRetryPolicy
+    internal sealed class RecordingRetryPolicy(bool retry = true) : ISharpLinkRetryPolicy
     {
         public int Count { get; private set; }
         public SharpLinkRetryContext LastContext { get; private set; }
@@ -42,7 +42,7 @@ internal static class SharpLinkClientRetryBehaviorSupport
         {
             Count++;
             LastContext = context;
-            return new SharpLinkRetryDecision(true, TimeSpan.Zero);
+            return new SharpLinkRetryDecision(retry, TimeSpan.Zero);
         }
     }
 
@@ -124,6 +124,7 @@ internal static class SharpLinkClientRetryBehaviorSupport
         public int AcquireCount { get; private set; }
         public int ReportCount { get; private set; }
         public SharpLinkEndpointOutcome LastOutcome { get; private set; }
+        public Action? AfterReport { get; set; }
 
         public SharpLinkEndpointAdmissionDecision TryAcquire(
             in SharpLinkEndpointCandidate endpoint,
@@ -140,6 +141,7 @@ internal static class SharpLinkClientRetryBehaviorSupport
             ReportCount++;
             LastOutcome = outcome;
             Ensure(token == 7, "admission token preserved");
+            AfterReport?.Invoke();
         }
     }
 

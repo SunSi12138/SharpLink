@@ -10,7 +10,17 @@ internal interface IRpcOperation
     Exception? TryDeserializeResponse(ref ReadOnlySequence<byte> payload);
     void CompleteResponse(Exception? exception);
     void SetError(Exception ex);
+    bool TryPrepareUnavailableReceipt(in ProtocolV2Error error) => false;
 }
+
+// The internal codec and operation are closed over a tagged receive result.
+// Ordinary caller codecs never take this branch.
+internal interface IUnavailableReceiptCodec<T> : IRpcCodec<T>
+{
+    T CreateUnavailableReceipt(in ProtocolV2Error error);
+}
+
+internal interface IRetryWireReceipt { }
 
 
 internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperation
@@ -101,6 +111,15 @@ internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperatio
         {
             return ex;
         }
+    }
+
+    public bool TryPrepareUnavailableReceipt(in ProtocolV2Error error)
+    {
+        if (_codec is not IUnavailableReceiptCodec<T> codec)
+            return false;
+
+        _response = codec.CreateUnavailableReceipt(error);
+        return true;
     }
 
     public void CompleteResponse(Exception? exception)

@@ -30,7 +30,8 @@ internal readonly record struct PendingCallCompletion(
     PendingCallCompletionReason Reason,
     IStreamDispatcher? Dispatcher,
     Exception? Exception,
-    bool RequestPublished);
+    bool RequestPublished,
+    bool DeferredWireUnavailable = false);
 
 internal interface IPendingCallOwner
 {
@@ -361,6 +362,17 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
 
     public bool DispatchError(long id, Exception exception)
         => TryComplete(id, PendingCallCompletionReason.RemoteError, exception);
+
+    public bool DispatchError(long id, in ProtocolV2Error wireError)
+    {
+        if (!TryTakeMatchingCall(id, out var call, out var deadlineExpired))
+            return false;
+
+        var reason = deadlineExpired ? PendingCallCompletionReason.DeadlineExceeded : PendingCallCompletionReason.RemoteError;
+        var empty = ReadOnlySequence<byte>.Empty;
+        CompleteTakenCall(call!, reason, exception: null, ref empty, deadlineExpired ? null : wireError);
+        return true;
+    }
 
     void IRequestEmissionFailureObserver.OnRequestEmissionFailure(long requestId, Exception exception)
     {
@@ -845,7 +857,8 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         PendingCall call,
         PendingCallCompletionReason reason,
         Exception? exception,
-        ref ReadOnlySequence<byte> payload)
+        ref ReadOnlySequence<byte> payload,
+        ProtocolV2Error? wireError = null)
     {
         try
         {
@@ -869,6 +882,17 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                 if (exception is not null)
                     reason = PendingCallCompletionReason.RemoteError;
             }
+            // A codec fault can also be classified RemoteError, but only a
+            // decoded wire error that won this pending slot may be deferred.
+            var deferredWireUnavailable = false;
+            if (wireError is { } remote)
+            {
+                deferredWireUnavailable = remote.Code == SharpLinkErrorCode.Unavailable &&
+                    call.Kind == PendingCallKind.Unary &&
+                    call.Operation?.TryPrepareUnavailableReceipt(remote) == true;
+                if (!deferredWireUnavailable)
+                    exception = SharpLinkResourceExhaustion.CreateRemote(remote.Code, remote.DetailCode, remote.Message);
+            }
             exception ??= CreateCompletionException(call, reason);
 
             var completion = new PendingCallCompletion(
@@ -877,14 +901,15 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                 reason,
                 call.Dispatcher,
                 exception,
-                call.RequestPublished);
+                call.RequestPublished,
+                deferredWireUnavailable);
             // Decode response payloads before reporting the terminal admission outcome so malformed
             // endpoint responses are not published as successful attempts.
             call.CompletionObserver?.OnPendingCallCompleted(in completion);
 
             if (call.Operation is { } operation)
             {
-                if (isResponse)
+                if (isResponse || deferredWireUnavailable)
                     operation.CompleteResponse(exception);
                 else
                     operation.SetError(exception ?? new SharpLinkException(
@@ -1057,7 +1082,9 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
 
     private static class RpcOperationPool<T>
     {
-        private const int MaxRetainedOperations = 4096;
+        // The separately closed receipt pool must not double ordinary result retention.
+        private static readonly int MaxRetainedOperations =
+            typeof(IRetryWireReceipt).IsAssignableFrom(typeof(T)) ? 128 : 4096;
         private static readonly ConcurrentQueue<RpcRequestOperation<T>> Queue = new();
         private static int _retainedCount;
 

@@ -138,18 +138,18 @@ internal sealed partial class SharpLinkClient
         {
             if (completion.Reason is PendingCallCompletionReason.Response or PendingCallCompletionReason.RemoteError)
                 Volatile.Write(ref _responseObserved, 1);
-            Report(completion.Reason, completion.Exception);
+            Report(completion.Reason, completion.Exception, completion.DeferredWireUnavailable);
         }
 
-        public SharpLinkRetryContext CreateRetryContext(int attempt, Exception exception)
+        public SharpLinkRetryContext CreateRetryContext(int attempt, SharpLinkErrorCode? errorCode)
             => new(
                 _method,
                 attempt,
-                GetErrorCode(exception),
+                errorCode,
                 Volatile.Read(ref _responseObserved) != 0,
                 _client._runtimeContext.TimeProvider.GetElapsedTime(_attemptStarted));
 
-        private void Report(PendingCallCompletionReason reason, Exception? exception)
+        private void Report(PendingCallCompletionReason reason, Exception? exception, bool deferredWireUnavailable = false)
         {
             if (Interlocked.Exchange(ref _hasAdmissionLease, 0) == 0)
                 return;
@@ -162,7 +162,7 @@ internal sealed partial class SharpLinkClient
                 _admissionEndpoint,
                 _method,
                 ToOutcomeKind(reason, exception),
-                exception is null ? null : GetErrorCode(exception),
+                deferredWireUnavailable ? SharpLinkErrorCode.Unavailable : exception is null ? null : GetErrorCode(exception),
                 Volatile.Read(ref _responseObserved) != 0,
                 _client._runtimeContext.TimeProvider.GetElapsedTime(
                     Volatile.Read(ref _endpointStarted)));
