@@ -1,0 +1,39 @@
+name: CI1071 ClientStreaming isolated wait — Linux ARM
+on:
+  push:
+    branches: ['codex/ci1071-client-stream-isolated-arm-20261208']
+
+permissions:
+  contents: read
+
+jobs:
+  qualification:
+    name: ClientStreaming / ${{ matrix.profile }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [none, sampled]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-dotnet
+      - name: Verify disjoint cores and compare the exact product commits
+        shell: bash
+        env:
+          CI1071_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          CI1071_PROFILE: ${{ matrix.profile }}
+        run: python3 eng/perf/ci1071-client-stream-isolated/run_pair.py
+      - name: Keep exact windows, raw tails, and topology
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ci1071-client-stream-isolated-arm-${{ matrix.profile }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/ci1071-client-stream-isolated-arm/
+            !${{ runner.temp }}/ci1071-client-stream-isolated-arm/**/control.sock
+          if-no-files-found: warn
+          retention-days: 14
