@@ -49,6 +49,7 @@ internal sealed partial class ServerCallCancellationState
     internal bool HasReadyInvocationForDiagnostics => _readyConnection is not null;
     internal bool HasReadyServiceScopeForDiagnostics
         => _readyServiceScope.Context is not null && _readyOwnedDisposalScope is null;
+    internal bool HasReadyOwnedDisposalForDiagnostics => _readyOwnedDisposalScope is not null;
 
     internal void AttachReadyServiceScope(in DeferredCallServiceScope deferredScope)
     {
