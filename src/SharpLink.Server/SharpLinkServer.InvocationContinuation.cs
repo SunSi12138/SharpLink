@@ -156,18 +156,21 @@ internal sealed partial class SharpLinkServer
                 request.RpcDeadline, request.Metadata, invokeToken, facts.CanOmitCallContext, facts.UsesCallContextValue);
             try
             {
+                var mayHandoff = method.Kind == RpcMethodKind.Unary &&
+                    (handoff.Enabled || (!supportsCooperativeCancellation && handoff.MayDeferRuntimeScope));
                 using var callContextScope = callContext is null ? default :
-                    connection.PushDirectUnaryCallScope(callContext, canUseSessionDefault: handoff.Enabled);
+                    connection.PushDirectUnaryCallScope(callContext, canUseSessionDefault: mayHandoff);
                 var invokeTask = InvokeServiceWithResponseHandoffAsync(
                     connection, session, facts, binding, callState, requestId,
                     request.Arguments, output: null, invokeToken, callContext, out var acknowledgementHandoff,
                     allowMetricsHandoff: false, request.RpcDeadline, request.Metadata,
-                    allowScopedContinuation: handoff.Enabled && method.Kind == RpcMethodKind.Unary &&
+                    allowScopedContinuation: mayHandoff &&
                         callContext is not (null or SharpLinkServerInvocationContext));
                 if (invokeTask != ValueTask.CompletedTask)
                 {
                     var scope = acknowledgementHandoff.DeferredStaticScope;
-                    if (scope.Context is not null || !invokeTask.IsCompletedSuccessfully)
+                    var hasDeferredScope = scope.Context is not null || acknowledgementHandoff.HasDeferredServiceScope;
+                    if (hasDeferredScope || !invokeTask.IsCompletedSuccessfully)
                     {
                         try
                         {
@@ -185,21 +188,23 @@ internal sealed partial class SharpLinkServer
                             throw;
                         }
                         if (scope.Context is { } scopeContext)
+                            callState.DeferServiceScope(scope.Lease, scopeContext);
+                        // The runtime launcher already attached its scope to the execution owner.
+                        if ((scope.Context is not null || (acknowledgementHandoff.HasRuntimeCallScope &&
+                            (hasDeferredScope || !invokeTask.IsCompleted))) &&
+                            ExecutionContext.Capture() is { } readyContext)
                         {
-                            if (ExecutionContext.Capture() is { } readyContext)
-                            {
-                                // A two-way Unary without a payload still owns a physical reply.
-                                callState.DeferServiceScope(scope.Lease, scopeContext);
-                                callState.ArmDetachedResponse();
-                                handoff.State = callState;
-                                callState.PrepareReadyInvocation(
-                                    invokeTask, connection, requestCancellationMap, writer: null, packet: default,
-                                    requestOwner, request.Metadata, method, invokeToken, readyContext, callContext);
-                                handoff.ReadyInvocation = true;
-                                return ValueTask.CompletedTask;
-                            }
-                            invokeTask = RestoreDeferredServiceScope(invokeTask, scope.Lease, scopeContext);
+                            // A two-way Unary without a payload still owns a physical reply.
+                            callState.ArmDetachedResponse();
+                            handoff.State = callState;
+                            callState.PrepareReadyInvocation(
+                                invokeTask, connection, requestCancellationMap, writer: null, packet: default,
+                                requestOwner, request.Metadata, method, invokeToken, readyContext, callContext);
+                            handoff.ReadyInvocation = true;
+                            return ValueTask.CompletedTask;
                         }
+                        if (hasDeferredScope)
+                            invokeTask = callState.RestoreDeferredServiceScope(invokeTask);
                         return AwaitDispatchRpcNoReturnAsync(invokeTask, session, requestId, callState,
                             requestCancellationMap, connection, callContext, request.Metadata, method, invokeToken,
                             requestOwner);
