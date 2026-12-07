@@ -55,10 +55,11 @@ public sealed class StreamManagerRequestDrainTests
         Ensure(terminals == 1 && flow.SendConnectionCredit == window &&
             flow.RetainedReceiveStreamCount == 0 && flow.RetainedSendStreamCount == 0,
             "the last lease returns the below-threshold byte and retires both flow states");
+
+        VerifyRequestLocalRejectionError();
     }
 
-    [Test]
-    public void RejectionErrorShouldBelongToTheDrainedRequest()
+    private static void VerifyRequestLocalRejectionError()
     {
         const string message = "Call ended before stream admission completed.";
         var manager = new StreamManager();
