@@ -112,15 +112,14 @@ internal sealed partial class SharpLinkClient
                         method,
                         method.MethodId, method.HasResponsePayload,
                         request, requestCodec, responseCodec, control, ref selection, outcome, cancellationToken,
-                        deferAdmissionDenial);
-                    if (invocation is { } pending)
+                        deferAdmissionDenial, out deniedBeforeReservation);
+                    if (!deniedBeforeReservation)
                     {
-                        var response = await pending.ConfigureAwait(false);
+                        var response = await invocation.ConfigureAwait(false);
                         EnsureLogicalCallProgress(control);
                         attemptScope.Complete();
                         return response;
                     }
-                    deniedBeforeReservation = true;
                 }
                 catch (OperationCanceledException exception)
                 {
@@ -295,7 +294,7 @@ internal sealed partial class SharpLinkClient
         return TimeSpan.FromTicks(clampedTicks);
     }
 
-    private ValueTask<TResponse>? InvokeUnaryRetryAttemptAsync<TRequest, TResponse>(
+    private ValueTask<TResponse> InvokeUnaryRetryAttemptAsync<TRequest, TResponse>(
         RpcMethodDescriptor method,
         long methodId,
         bool hasResponsePayload,
@@ -306,7 +305,8 @@ internal sealed partial class SharpLinkClient
         scoped ref EndpointRetrySelectionState selection,
         AttemptOutcomeState? outcome,
         CancellationToken cancellationToken,
-        bool deferAdmissionDenial)
+        bool deferAdmissionDenial,
+        out bool deniedBeforeReservation)
     {
         ClientConnection? connection = null;
         try
@@ -321,7 +321,10 @@ internal sealed partial class SharpLinkClient
             if (connection is null)
             {
                 EnsureLogicalCallProgress(control);
-                return null;
+                // This is the policy-only, nonfinal denial. No reservation
+                // or pending operation owns the default value; do not await it.
+                deniedBeforeReservation = true;
+                return default;
             }
             try
             {
@@ -353,7 +356,7 @@ internal sealed partial class SharpLinkClient
                 throw;
             }
 
-            return StartUnaryCall(
+            var invocation = StartUnaryCall(
                 connection,
                 methodId,
                 requestId,
@@ -363,6 +366,8 @@ internal sealed partial class SharpLinkClient
                 operation,
                 control,
                 cancellationToken);
+            deniedBeforeReservation = false;
+            return invocation;
         }
         catch (Exception exception)
         {

@@ -424,6 +424,17 @@ public sealed class SharpLinkClientRetryBehaviorTests
             terminal.Message == "No SharpLink endpoint connection is ready." &&
             deniesEveryCandidate.Acquires == 4 && deniesEveryCandidate.Reports == 0,
             "the two exhausted selections retain the original terminal error and never report a denied lease");
+        var nextTerminal = await EnsureThrows<SharpLinkException>(
+            ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared: prepared).AsTask());
+        Ensure(!ReferenceEquals(terminal, nextTerminal) && nextTerminal.Code == terminal.Code &&
+            nextTerminal.Message == terminal.Message &&
+            deniesEveryCandidate.Acquires == 8 && deniesEveryCandidate.Reports == 0,
+            "each exhausted invocation publishes its own original Unavailable");
+        Ensure(!await first.Connection.TryWaitForSentPacket(
+            ProtocolV2FrameType.Request, TimeSpan.FromMilliseconds(100)) &&
+            !await second.Connection.TryWaitForSentPacket(
+                ProtocolV2FrameType.Request, TimeSpan.FromMilliseconds(100)),
+            "only the admitted recovery attempt emitted a request");
     }
 
     [Test]
