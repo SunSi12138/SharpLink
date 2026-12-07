@@ -1,3 +1,6 @@
+using Microsoft.Extensions.Logging;
+using System.Collections.Concurrent;
+
 namespace SharpLink.IntegrationTests;
 
 public sealed class ServiceLifetimeIntegrationTests
@@ -124,40 +127,59 @@ public sealed class ServiceLifetimeIntegrationTests
 
     [Test]
     [NotInParallel]
-    [Arguments(false)]
-    [Arguments(true)]
-    public async Task CallLifetimeShouldJoinPendingHandlerAndDisposalBeforeResponse(bool fault)
+    [Arguments(false, false)]
+    [Arguments(true, false)]
+    [Arguments(false, true)]
+    public async Task CallLifetimeShouldJoinPendingHandlerAndDisposalBeforeResponse(bool fault, bool disconnect)
     {
         CallLifetimeProbe.Reset();
         var tail = CallLifetimeProbe.ArmTail(fault);
         var mapper = new LeaseTailExceptionMapper();
+        using var log = new LeaseTailScopeLogger();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(12));
         using var serverCancellation = new CancellationTokenSource();
         var builder = SharpLinkServerBuilder.Create()
             .UseExceptionMapper(mapper)
+            .UseLoggerFactory(log)
             .UseTcp(0, IPAddress.Loopback);
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
-        await using var server = builder.Build();
+        await using var server = (SharpLinkServer)builder.Build();
         var serverTask = server.RunUntilStoppedAsync(serverCancellation.Token).AsTask();
         await using var client = CreateClient(port);
         await client.ConnectAsync(guard.Token);
         var service = await client.PrepareTestServiceAsync<ICallLifetimeProbe>();
+        var connection = ServerRegistryTestAccessor.ActiveConnections(server).Values.Single();
         var invocation = service.GetGatedInstanceIdAsync().AsTask();
+        long requestId;
+        SharpLinkCallContextSnapshot handler;
+        Task? close = null;
         try
         {
-            var handler = await tail.HandlerEntered.Task.WaitAsync(guard.Token);
+            handler = await tail.HandlerEntered.Task.WaitAsync(guard.Token);
+            requestId = connection.LastAcceptedRequestId;
+            await WaitUntilAsync(() => connection.CallCancellations.TryGetValue(requestId, out var pending) &&
+                pending.HasReadyInvocationForDiagnostics);
             Ensure(!invocation.IsCompleted && !tail.DisposalEntered.Task.IsCompleted,
                 "the scope is not disposed while the handler is pending");
 
+            if (disconnect)
+            {
+                close = connection.CloseAsync().AsTask();
+                await WaitUntilAsync(() => connection.ConnectionToken.IsCancellationRequested);
+            }
             tail.ReleaseHandler.TrySetResult();
             var disposal = await tail.DisposalEntered.Task.WaitAsync(guard.Token);
             Ensure(ReferenceEquals(handler, disposal), "cleanup runs in the original call context");
-            Ensure(!invocation.IsCompleted && CallLifetimeProbe.Disposed == 0,
-                "the response waits for asynchronous service cleanup");
+            Ensure(CallLifetimeProbe.Disposed == 0 && connection.ActiveCalls == 1 &&
+                connection.NStudyBindings.Snapshot().Users == 1,
+                "the original capacity and binding stay owned through asynchronous cleanup, even on disconnect");
 
-            Ensure(await service.GetInstanceIdAsync().AsTask().WaitAsync(guard.Token) == 2 &&
-                CallLifetimeProbe.Disposed == 1 && !invocation.IsCompleted,
-                "a sibling on the same session has an independent service and scope");
+            if (!disconnect)
+            {
+                Ensure(await service.GetInstanceIdAsync().AsTask().WaitAsync(guard.Token) == 2 &&
+                    CallLifetimeProbe.Disposed == 1 && !invocation.IsCompleted,
+                    "a sibling on the same session has an independent service and scope");
+            }
         }
         finally
         {
@@ -165,23 +187,39 @@ public sealed class ServiceLifetimeIntegrationTests
             tail.ReleaseDisposal.TrySetResult();
         }
 
-        try
+        if (disconnect)
         {
-            Ensure(await invocation.WaitAsync(guard.Token) == 1 && !fault,
-                "the original result is published after cleanup");
+            await close!.WaitAsync(guard.Token);
+            try { _ = await invocation.WaitAsync(guard.Token); }
+            catch (Exception) when (invocation.IsFaulted || invocation.IsCanceled) { }
+            Ensure((invocation.IsFaulted || invocation.IsCanceled) && CallLifetimeProbe.Disposed == 1,
+                "disconnect does not publish success or skip disposal");
         }
-        catch (SharpLinkException exception) when (fault)
+        else
         {
-            Ensure(exception.Code == SharpLinkErrorCode.FailedPrecondition, "the lease failure was mapped");
-            var mapped = await mapper.Observed.Task.WaitAsync(guard.Token);
-            Ensure(mapped is AggregateException aggregate && aggregate.InnerExceptions is
-                [{ Message: "gated handler failed" }, { Message: "gated disposal failed" }],
-                "the handler error is followed by the cleanup error");
+            try
+            {
+                Ensure(await invocation.WaitAsync(guard.Token) == 1 && !fault,
+                    "the original result is published after cleanup");
+            }
+            catch (SharpLinkException exception) when (fault)
+            {
+                Ensure(exception.Code == SharpLinkErrorCode.FailedPrecondition, "the lease failure was mapped");
+                var mapped = await mapper.Observed.Task.WaitAsync(guard.Token);
+                Ensure(ReferenceEquals(handler, mapped.Ambient) && mapped.Error is AggregateException aggregate &&
+                    aggregate.InnerExceptions is [{ Message: "gated handler failed" }, { Message: "gated disposal failed" }],
+                    "failure mapping sees the original context and handler-then-cleanup error order");
+            }
+
+            Ensure(await service.GetInstanceIdAsync().AsTask().WaitAsync(guard.Token) == 3 &&
+                CallLifetimeProbe.Created == 3 && CallLifetimeProbe.Disposed == 3,
+                "each invocation disposes exactly once and the same session recovers");
         }
 
-        Ensure(await service.GetInstanceIdAsync().AsTask().WaitAsync(guard.Token) == 3 &&
-            CallLifetimeProbe.Created == 3 && CallLifetimeProbe.Disposed == 3,
-            "each invocation disposes exactly once and the same session recovers");
+        Ensure(await log.ScopeExited(requestId).WaitAsync(guard.Token) is null,
+            "the outer request log scope is released outside the response call context");
+        await WaitUntilAsync(() => connection.ActiveCalls == 0 && connection.NStudyBindings.Snapshot().Users == 0 &&
+            !connection.CallCancellations.TryGetValue(requestId, out _));
         await client.StopAsync();
         await server.StopAsync(TimeSpan.FromSeconds(2));
         await serverCancellation.CancelAsync();
@@ -190,13 +228,46 @@ public sealed class ServiceLifetimeIntegrationTests
 
     private sealed class LeaseTailExceptionMapper : IRpcExceptionMapper
     {
-        internal TaskCompletionSource<Exception> Observed { get; } =
+        internal TaskCompletionSource<(Exception Error, SharpLinkCallContextSnapshot? Ambient)> Observed { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public SharpLinkException Map(Exception error, SharpLinkServerInvocationContext context)
         {
-            Observed.TrySetResult(error);
+            Observed.TrySetResult((error, SharpLinkCallContext.Current));
             return new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "lease tail failed");
+        }
+    }
+
+    private sealed class LeaseTailScopeLogger : ILoggerFactory, ILogger
+    {
+        private readonly ConcurrentDictionary<long, TaskCompletionSource<SharpLinkCallContextSnapshot?>> _scopes = new();
+
+        internal Task<SharpLinkCallContextSnapshot?> ScopeExited(long requestId) => Signal(requestId).Task;
+
+        private TaskCompletionSource<SharpLinkCallContextSnapshot?> Signal(long requestId)
+            => _scopes.GetOrAdd(requestId, static _ => new(TaskCreationOptions.RunContinuationsAsynchronously));
+
+        public ILogger CreateLogger(string categoryName) => this;
+        public void AddProvider(ILoggerProvider provider) => throw new NotSupportedException();
+        public bool IsEnabled(LogLevel logLevel) => false;
+        public void Dispose() { }
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) { }
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull
+        {
+            if (state is IReadOnlyList<KeyValuePair<string, object?>> values)
+            {
+                foreach (var value in values)
+                    if (value is { Key: "RequestId", Value: long requestId })
+                        return new RequestScope(Signal(requestId));
+            }
+            return null;
+        }
+
+        private sealed class RequestScope(TaskCompletionSource<SharpLinkCallContextSnapshot?> signal) : IDisposable
+        {
+            public void Dispose() => signal.SetResult(SharpLinkCallContext.Current);
         }
     }
 
