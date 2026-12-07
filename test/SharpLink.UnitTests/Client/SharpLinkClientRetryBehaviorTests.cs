@@ -108,6 +108,27 @@ public sealed class SharpLinkClientRetryBehaviorTests
         pending.SetResult(17);
         Ensure(await bridge == 17, "pooled builder forwards result");
 
+        var failureSource = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failureHandoff = ProbeRetryBuilderAsync(0, failureSource.Task);
+        var faulted = failureHandoff.AsValueTask();
+        var awaiter = faulted.ConfigureAwait(false).GetAwaiter();
+        Ensure(failureHandoff.UnpublishedFault is null && !awaiter.IsCompleted,
+            "Unavailable probe must genuinely suspend before publishing a fault");
+        var published = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        awaiter.UnsafeOnCompleted(() => published.TrySetResult());
+        var original = new SharpLinkException(SharpLinkErrorCode.Unavailable, 39, "post-suspension Retry fault");
+        failureSource.SetException(original);
+        await published.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(faulted.IsFaulted, "the original source publishes the fault before consumption");
+        SharpLinkException? observed = null;
+        try { _ = awaiter.GetResult(); }
+        catch (SharpLinkException exception) { observed = exception; }
+        Ensure(ReferenceEquals(observed, original), "the suspended result preserves the original Unavailable");
+        var retired = false;
+        try { _ = faulted.IsCompleted; }
+        catch (InvalidOperationException) { retired = true; }
+        Ensure(retired, "the single consumption retires the pooled source version");
+
         var assembly = AssemblyBuilder.DefineDynamicAssembly(
             new AssemblyName("RetryBuilderCollectibleRequest"), AssemblyBuilderAccess.RunAndCollect);
         var requestType = assembly.DefineDynamicModule("Main")
