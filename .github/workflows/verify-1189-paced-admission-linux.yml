@@ -1,4 +1,4 @@
-name: Verify 1189 paced admission on Linux
+name: Verify 1189 paced admission with Linux core separation
 permissions:
   contents: read
 on:
@@ -6,9 +6,9 @@ on:
     branches:
       - 'validation/1189-paced-admission-linux'
 jobs:
-  paired-admission:
+  pinned-admitted:
     runs-on: ubuntu-24.04
-    timeout-minutes: 28
+    timeout-minutes: 15
     env:
       PRODUCT: 32965b7ddf33037cbfdf72a29afee034af2fa4c7
       STOCK: 1d9d518f6e00d35540e5b9d57db49e785f2ef255
@@ -16,30 +16,36 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 8
+          fetch-depth: 10
+      - name: Prove guest-exposed non-sibling CPU topology
+        id: topology
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/admission-1189-affinity"
+          path="$RUNNER_TEMP/admission-1189-affinity/topology.json"
+          python3 eng/perf/paced-admission-topology.py | tee "$path"
+          echo "eligible=$(jq -r '.Eligible' "$path")" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/setup-dotnet
-      - name: Validate admitted no-partition TCP on this runner
+        if: steps.topology.outputs.eligible == 'true'
+      - name: Exact primary admitted TCP only, with separate core affinity
+        if: steps.topology.outputs.eligible == 'true'
         shell: pwsh
         run: |
-          ./eng/perf/Run-PacedAdmissionPair.ps1 -Profile admitted -Stock $env:STOCK -Product $env:PRODUCT -OutputDirectory "$env:RUNNER_TEMP/admission-1189/admitted"
-      - name: Short partition-enabled adverse control on this same runner
-        shell: pwsh
-        run: |
-          ./eng/perf/Run-PacedAdmissionPair.ps1 -Profile partitioned -Stock $env:STOCK -Product $env:PRODUCT -OutputDirectory "$env:RUNNER_TEMP/admission-1189/partitioned"
-      - name: Write verdicts to the run log
+          ./eng/perf/Run-PacedAdmissionPair.ps1 -Profile admitted -Stock $env:STOCK -Product $env:PRODUCT -AffinityFile "$env:RUNNER_TEMP/admission-1189-affinity/topology.json" -OutputDirectory "$env:RUNNER_TEMP/admission-1189-affinity/admitted"
+      - name: Write exact verdict or topology stop to the run log
         if: always()
         shell: bash
         run: |
-          for profile in admitted partitioned; do
-            result="$RUNNER_TEMP/admission-1189/$profile/result.json"
-            if test -f "$result"; then
-              jq 'del(.Windows)' "$result"
-            fi
-          done
+          root="$RUNNER_TEMP/admission-1189-affinity"
+          if test -f "$root/admitted/result.json"; then
+            jq 'del(.Windows)' "$root/admitted/result.json"
+          elif test -f "$root/topology.json" && jq -e '.Eligible == false' "$root/topology.json" >/dev/null; then
+            echo 'Topology could not prove two separate exposed cores; stopped without benchmarking.'
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: exact-1189-paced-linux
-          path: ${{ runner.temp }}/admission-1189
+          name: exact-1189-pinned-admitted-linux
+          path: ${{ runner.temp }}/admission-1189-affinity
           if-no-files-found: warn
           retention-days: 7

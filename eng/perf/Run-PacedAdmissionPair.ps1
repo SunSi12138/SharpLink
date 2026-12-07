@@ -2,6 +2,7 @@ param(
     [Parameter(Mandatory)][string] $Stock,
     [Parameter(Mandatory)][string] $Product,
     [Parameter(Mandatory)][string] $OutputDirectory,
+    [Parameter(Mandatory)][string] $AffinityFile,
     [ValidateSet('admitted','partitioned')][string] $Profile = 'admitted',
     [switch] $Verify,
     [string] $LocalStockCheckout
@@ -14,17 +15,22 @@ if (!$Verify -and (!$IsLinux -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $out = [IO.Path]::GetFullPath($OutputDirectory)
 $null = New-Item -ItemType Directory -Path $out -Force
-$partitioned = $Profile -eq 'partitioned'
-$copyOld = !$partitioned -and !$Verify
+if ($Profile -ne 'admitted' -or $Verify) { throw 'This affinity run is the admitted phase only.' }
+$partitioned = $false
+$copyOld = $false
+$topology = Get-Content -Raw -LiteralPath $AffinityFile | ConvertFrom-Json
+if (!$topology.Eligible -or $topology.ServerCpus.Count -lt 1 -or $topology.ClientCpus.Count -lt 1) {
+    throw 'No separately proven Linux cores for the peers.'
+}
 $controlFixture = 'test/SharpLink.AdmissionContextProof'
 $source = 'test/SharpLink.PacedAdmissionProof'
 $plan = [ordered]@{
     Stock = $Stock; Product = $Product; Fixture = $env:GITHUB_SHA
     Scope = 'real named TCP c8; no-queue plain Unary; independently observed client and server processes'
     Profile = $Profile; Computer = [Environment]::MachineName; OS = [Environment]::OSVersion.VersionString
+    Topology = $topology
     Runtime = '10.0.15'; Concurrency = 8; BatchSize = 64; Warm = 8192
-    CalibrationPeriodsUs = @(5000,7500,10000); CalibrationGroups = 640
-    MinimumGroups = 1536; MaximumGroups = 4608; PlannedCpuSecondsPerWindow = 6.75; GroupQuantum = 256
+    CalibrationPeriodsUs = @(5000); CalibrationGroups = 640; FrozenGroups = 2304
     MaxBatchP995DuringCalibration = 0.85; MaxOverrunFraction = 0.005; MaxDebtFraction = 0.01
     MinSpacingFraction = 0.90; RateAttainmentTolerance = 0.01
     MinimumCpuSeconds = 9; MinimumElapsedSeconds = 3
@@ -83,9 +89,112 @@ function Build-Arm([string] $label, [string] $checkout) {
     finally { Pop-Location }
 }
 
+
+
+function Expand-CpuMask([string] $list) {
+    $cpus = foreach ($range in $list.Trim().Split(',')) {
+        if ($range -match '^(\d+)-(\d+)$') { ([int]$Matches[1])..([int]$Matches[2]) }
+        elseif ($range -match '^\d+$') { [int]$range }
+        else { throw "Invalid or missing cpuset: $list" }
+    }
+    ($cpus | Sort-Object -Unique) -join ','
+}
+
+function Assert-PeerAffinity($peer, [string] $role) {
+    $expect = if ($role -eq 'server') { $topology.ServerCpus -join ',' } else { $topology.ClientCpus -join ',' }
+    $seen = [IO.File]::ReadLines("/proc/$($peer.Process.Id)/status") |
+        Where-Object { $_ -match '^Cpus_allowed_list:' } | Select-Object -First 1
+    if (!$seen) { throw "Missing Linux cpuset for $($peer.Label)." }
+    $actual = Expand-CpuMask ($seen.Split(':', 2)[1])
+    if ($actual -ne $expect) { throw "Affinity mismatch on $($peer.Label): $actual vs $expect." }
+    $actual
+}
+
+function Read-HostScheduling {
+    $steal = [ordered]@{}
+    $switches = -1L
+    $selected = @($topology.ServerCpus) + @($topology.ClientCpus)
+    foreach ($line in [IO.File]::ReadLines('/proc/stat')) {
+        if ($line -match '^cpu(\d+)\s') {
+            $key = $Matches[1]
+            if ([int]$key -in $selected) {
+                $col = $line.Trim() -split '\s+'
+                if ($col.Count -le 8) { throw "No steal counter for Linux CPU $key." }
+                $steal[$key] = [long]$col[8]
+            }
+        }
+        if ($line -match '^ctxt\s+(\d+)') { $switches = [long]$Matches[1] }
+    }
+    if ($steal.Count -ne ($topology.ServerCpus.Count + $topology.ClientCpus.Count) -or $switches -lt 0) {
+        throw 'Incomplete /proc/stat scheduling snapshot.'
+    }
+    @{ StealTicks = $steal; HostSwitches = $switches }
+}
+
+function Read-PeerScheduling($peer, [string] $role) {
+    $mask = Assert-PeerAffinity $peer $role
+    $threads = @{}
+    $vanished = 0
+    foreach ($directory in [IO.Directory]::EnumerateDirectories("/proc/$($peer.Process.Id)/task")) {
+        try {
+            $name = [IO.Path]::GetFileName($directory)
+            $state = [IO.File]::ReadAllText("$directory/status")
+            $vol = [regex]::Match($state, '(?m)^voluntary_ctxt_switches:\s+(\d+)')
+            $invol = [regex]::Match($state, '(?m)^nonvoluntary_ctxt_switches:\s+(\d+)')
+            $sched = [IO.File]::ReadAllText("$directory/schedstat").Trim() -split '\s+'
+            if (!$vol.Success -or !$invol.Success -or $sched.Count -lt 3) { throw "Missing Linux thread counts." }
+            $threads[$name] = @{ Voluntary = [long]$vol.Groups[1].Value; Involuntary = [long]$invol.Groups[1].Value
+                RunqueueNs = [long]$sched[1]; Scheduled = [long]$sched[2] }
+        }
+        catch { $vanished++ }
+    }
+    if ($threads.Count -eq 0) { throw "No /proc task counters from $($peer.Label)." }
+    @{ Allowed = $mask; Threads = $threads; UnreadableOrVanished = $vanished }
+}
+
+function Read-Scheduling($arm) {
+    @{ Host = Read-HostScheduling; Client = Read-PeerScheduling $arm.Client 'client'
+        Server = Read-PeerScheduling $arm.Server 'server' }
+}
+
+function Compare-ThreadScheduling($before, $after) {
+    $counts = [ordered]@{ Voluntary = 0L; Involuntary = 0L; RunqueueNs = 0L; Scheduled = 0L }
+    $lost = $new = $retained = $reset = 0
+    foreach ($threadId in $before.Threads.Keys) {
+        if (!$after.Threads.ContainsKey($threadId)) { $lost++; continue }
+        $a = $before.Threads[$threadId]
+        $b = $after.Threads[$threadId]
+        if ($b.Voluntary -lt $a.Voluntary -or $b.Involuntary -lt $a.Involuntary -or
+            $b.RunqueueNs -lt $a.RunqueueNs -or $b.Scheduled -lt $a.Scheduled) { $reset++; continue }
+        $retained++
+        foreach ($key in @('Voluntary','Involuntary','RunqueueNs','Scheduled')) {
+            $counts[$key] += $b[$key] - $a[$key]
+        }
+    }
+    foreach ($threadId in $after.Threads.Keys) {
+        if (!$before.Threads.ContainsKey($threadId)) { $new++ }
+    }
+    [ordered]@{ CountsFromMatchedThreads = $counts; MatchedThreads = $retained; NewThreads = $new
+        LostThreads = $lost; ResetThreads = $reset; UnreadableBefore = $before.UnreadableOrVanished
+        UnreadableAfter = $after.UnreadableOrVanished; Affinity = $after.Allowed }
+}
+
+function Compare-Scheduling($before, $after) {
+    $steal = [ordered]@{}
+    foreach ($core in $after.Host.StealTicks.Keys) {
+        $steal[$core] = $after.Host.StealTicks[$core] - $before.Host.StealTicks[$core]
+    }
+    [ordered]@{ CpuStealTicksBySelectedCpu = $steal; HostContextSwitches = $after.Host.HostSwitches - $before.Host.HostSwitches
+        Server = Compare-ThreadScheduling $before.Server $after.Server
+        Client = Compare-ThreadScheduling $before.Client $after.Client }
+}
+
 function Start-Peer([string] $label, [string] $checkout, [string] $role, [int] $port = 0) {
     $options = [Diagnostics.ProcessStartInfo]::new()
-    $options.FileName = (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source
+    $options.FileName = (Get-Command taskset -CommandType Application | Select-Object -First 1).Source
+    $dotnetLauncher = (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source
+    $cpus = if ($role -eq 'server') { $topology.ServerCpus -join ',' } else { $topology.ClientCpus -join ',' }
+    foreach ($argument in @('--cpu-list',$cpus,$dotnetLauncher)) { $options.ArgumentList.Add($argument) }
     $options.UseShellExecute = $false
     $options.CreateNoWindow = $true
     $options.RedirectStandardInput = $options.RedirectStandardOutput = $options.RedirectStandardError = $true
@@ -154,6 +263,10 @@ function Start-Arm([string] $label, [string] $checkout) {
             $warm.SelectorCalls -ne $(if ($partitioned) { $expectedWarm } else { 0 })) {
             throw "Invalid $label peer profile or admitted/no-token witness."
         }
+        [ordered]@{
+            Server = Assert-PeerAffinity $server 'server'; Client = Assert-PeerAffinity $client 'client'
+            ServerPid = $server.Process.Id; ClientPid = $client.Process.Id
+        } | ConvertTo-Json | Set-Content -LiteralPath "$out/$label.affinity.json"
         [pscustomobject]@{ Label = $label; Client = $client; Server = $server; Ready = $ready; ServerReady = $serverReady; Calls = $expectedWarm }
     }
     catch {
@@ -163,9 +276,18 @@ function Start-Arm([string] $label, [string] $checkout) {
 }
 
 function Read-Cell($peer, [string] $label, [int] $period, [int] $groups) {
+    $beforeScheduling = Read-Scheduling $peer
     $open = Exchange $peer.Server 'begin' 'Opened' "$label.server.begin"
     $raw = Exchange $peer.Client "cell $period $groups" 'Cell' "$label.client"
     $server = Exchange $peer.Server 'end' 'ServerCell' "$label.server"
+    $afterScheduling = Read-Scheduling $peer
+    $scheduling = Compare-Scheduling $beforeScheduling $afterScheduling
+    $coveredGroups = ($raw.TailBursts | Measure-Object Groups -Sum).Sum
+    if ($coveredGroups -ne $groups) { throw "Missing chronological tail buckets in $label." }
+    [ordered]@{ Scope = 'Approximate window envelope incl. peer acknowledgements; no in-window polling.'
+        Before = $beforeScheduling; After = $afterScheduling; Delta = $scheduling
+        Frequency = $peer.Ready.Frequency; TailBursts = $raw.TailBursts } |
+        ConvertTo-Json -Depth 12 | Set-Content -LiteralPath "$out/$label.scheduler.json"
     $n = $groups * $plan.BatchSize
     $elapsed = $raw.Elapsed / $peer.Ready.Frequency
     $target = $plan.BatchSize * 1e6 / $period
@@ -312,9 +434,7 @@ try {
             @{N='MaximumBatchUs';E={$_.Raw.MaximumBatch * 1e6 / $A.Ready.Frequency}},
             @{N='MaximumWakeLagUs';E={$_.Raw.MaximumLag * 1e6 / $A.Ready.Frequency}}
         if ($cal.ValidPace -and $cal.P995BatchUs -le $attempt * $plan.MaxBatchP995DuringCalibration) {
-            $groups = [int][Math]::Max($plan.MinimumGroups, $plan.GroupQuantum *
-                [Math]::Ceiling(($plan.PlannedCpuSecondsPerWindow / $cal.Cpu) * $plan.CalibrationGroups / $plan.GroupQuantum))
-            if ($groups -gt $plan.MaximumGroups) { continue }
+            $groups = $plan.FrozenGroups
             $period = $attempt
             break
         }

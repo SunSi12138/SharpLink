@@ -215,6 +215,7 @@ internal static partial class Program
             long cpu = process.TotalProcessorTime.Ticks - cpuBefore;
             long bytes = GC.GetTotalAllocatedBytes(precise: true) - bytesBefore;
             Verify(samples.Length);
+            var bursts = CountTailBursts(samples, durations);
             Array.Sort(samples);
             Array.Sort(durations);
             Write(new
@@ -222,7 +223,7 @@ internal static partial class Program
                 Kind = "Cell", N = samples.Length, Elapsed = elapsed, CpuTicks = cpu, Bytes = bytes, Session = session,
                 WireReports = samples.Length, PeriodUs = periodUs, Groups = groups, Interval = interval, MinGap = observedGap,
                 MaximumLag = maximumLag, Debt = debt, Overruns = overruns, P995Batch = durations[(int)Math.Ceiling(groups * .995) - 1],
-                MaximumBatch = durations[^1], Histogram = Compress(samples)
+                MaximumBatch = durations[^1], Histogram = Compress(samples), TailBursts = bursts
             });
         }
         throw new InvalidOperationException("No last same-session receipt requested.");
@@ -262,6 +263,35 @@ internal static partial class Program
         return Math.Max(nominal + missed * interval, start + minSpacing);
     }
 
+    // After the timed and allocation stamps: preserve the distribution in time
+    // before sorting the original samples for the existing merged quantiles.
+    private static TailBurst[] CountTailBursts(long[] elapsed, long[] batches)
+    {
+        const int chunkGroups = 32;
+        var result = new TailBurst[(batches.Length + chunkGroups - 1) / chunkGroups];
+        long q200 = Stopwatch.Frequency / 5000, q500 = Stopwatch.Frequency / 2000, q1000 = Stopwatch.Frequency / 1000;
+        for (int block = 0; block < result.Length; block++)
+        {
+            int start = block * chunkGroups, end = Math.Min(batches.Length, start + chunkGroups);
+            int over200 = 0, over500 = 0, over1000 = 0;
+            long maximum = 0, batchMaximum = 0;
+            for (int group = start; group < end; group++)
+            {
+                batchMaximum = Math.Max(batchMaximum, batches[group]);
+                for (int i = group * BatchSize; i < (group + 1) * BatchSize; i++)
+                {
+                    long value = elapsed[i];
+                    maximum = Math.Max(maximum, value);
+                    if (value > q200) over200++;
+                    if (value > q500) over500++;
+                    if (value > q1000) over1000++;
+                }
+            }
+            result[block] = new(start, end - start, over200, over500, over1000, maximum, batchMaximum);
+        }
+        return result;
+    }
+
     private static Bucket[] Compress(long[] sorted)
     {
         var bins = new List<Bucket>();
@@ -299,4 +329,6 @@ internal static partial class Program
     private static void Write<T>(T result) => Console.WriteLine(JsonSerializer.Serialize(result));
     private readonly record struct Stamp(int Invocations, int SelectorCalls, long CpuTicks, long Bytes, int Gen0, int Gen1, int Gen2);
     private readonly record struct Bucket(long Ticks, int Count);
+    private readonly record struct TailBurst(int FirstGroup, int Groups, int Above200us, int Above500us,
+        int Above1000us, long MaxRpcTicks, long MaxBatchTicks);
 }
