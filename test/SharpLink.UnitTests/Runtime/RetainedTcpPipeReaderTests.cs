@@ -522,7 +522,7 @@ public sealed class RetainedTcpPipeReaderTests
             // Do not complete on the driver thread: the old implementation
             // can synchronously enter and block the public callback here.
             var publish = Task.Run(() => stream.Publish(0x31));
-            var next = await nextIssued.Task.WaitAsync(Timeout);
+            var nextTask = await nextIssued.Task.WaitAsync(Timeout);
             stream.Publish(0x32);
             var progressed = await callbackFinished.Task.WaitAsync(Timeout + Timeout);
             await publish.WaitAsync(Timeout);
@@ -531,7 +531,7 @@ public sealed class RetainedTcpPipeReaderTests
                 // On the negative control, the bounded blocking wait has
                 // unwound. Drain its now-completable read before asserting,
                 // so the regression cannot leave a blocked worker in CI.
-                var late = await next.WaitAsync(Timeout);
+                var late = await nextTask.WaitAsync(Timeout);
                 reader.AdvanceTo(late.Buffer.End);
             }
             Ensure(progressed, "retained reader callback must not block the next physical read");
@@ -583,10 +583,10 @@ public sealed class RetainedTcpPipeReaderTests
             });
 
             var publish = Task.Run(() => stream.Publish(0x41));
-            var completion = await completionIssued.Task.WaitAsync(Timeout);
+            var completionTask = await completionIssued.Task.WaitAsync(Timeout);
             var progressed = await callbackFinished.Task.WaitAsync(Timeout + Timeout);
             await publish.WaitAsync(Timeout);
-            await completion.WaitAsync(Timeout);
+            await completionTask.WaitAsync(Timeout);
             Ensure(progressed, "retained reader callback must not wait for its own worker shutdown");
             Ensure(inner.WorkerLifetime is { IsCompletedSuccessfully: true }, "reentrant completion joined worker");
             Ensure(await Failure(reader.ReadAsync()) is InvalidOperationException, "completed reader rejects reads");
