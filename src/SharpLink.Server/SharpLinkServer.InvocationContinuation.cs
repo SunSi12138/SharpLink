@@ -157,25 +157,52 @@ internal sealed partial class SharpLinkServer
             try
             {
                 using var callContextScope = callContext is null ? default : SharpLinkCallContext.Push(callContext);
-                var invokeTask = InvokeServiceAsync(
+                var responseMode = handoff.Enabled && callContext is not (null or SharpLinkServerInvocationContext)
+                    ? ResponseHandoffMode.ScopedReady : ResponseHandoffMode.None;
+                var invokeTask = InvokeServiceWithResponseHandoffAsync(
                     connection, session, facts, binding, callState, requestId,
-                    request.Arguments, output: null, invokeToken, callContext, request.RpcDeadline, request.Metadata);
-                if (!invokeTask.IsCompletedSuccessfully)
+                    request.Arguments, output: null, invokeToken, callContext, out var acknowledgementHandoff,
+                    responseMode, request.RpcDeadline, request.Metadata);
+                if (invokeTask != ValueTask.CompletedTask)
                 {
-                    callState = EnsureTrackedCallState(
-                        connection, callState, requestId, request.RpcDeadline,
-                        serverLoopToken, moduleCancellation, requestCancellationMap);
-                    return AwaitDispatchRpcNoReturnAsync(
-                        invokeTask,
-                        session,
-                        requestId,
-                        callState,
-                        requestCancellationMap,
-                        connection,
-                        callContext, request.Metadata,
-                        method,
-                        invokeToken,
-                        requestOwner);
+                    var deferredScope = acknowledgementHandoff.DeferredScope;
+                    var hasDeferredScope = deferredScope.Context is not null;
+                    if (hasDeferredScope || !invokeTask.IsCompletedSuccessfully)
+                    {
+                        try
+                        {
+                            callState = EnsureTrackedCallState(
+                                connection, callState, requestId, request.RpcDeadline,
+                                serverLoopToken, moduleCancellation, requestCancellationMap);
+                        }
+                        catch
+                        {
+                            if (hasDeferredScope)
+                                _ = RestoreDeferredCallServiceTail(invokeTask, in deferredScope).AsTask();
+                            throw;
+                        }
+                        if (hasDeferredScope)
+                        {
+                            if (ExecutionContext.Capture() is { } readyContext)
+                            {
+                                callState.ArmDetachedResponse();
+                                callState.AttachReadyServiceScope(in deferredScope);
+                                callState.PrepareReadyInvocation(invokeTask, connection, requestCancellationMap,
+                                    writer: null, packet: default, requestOwner, request.Metadata, method, invokeToken,
+                                    readyContext, callContext);
+                                handoff.State = callState;
+                                handoff.ReadyInvocation = true;
+                                return ValueTask.CompletedTask;
+                            }
+                            invokeTask = RestoreDeferredCallServiceTail(invokeTask, in deferredScope);
+                        }
+                        return AwaitDispatchRpcNoReturnAsync(invokeTask, session, requestId, callState,
+                            requestCancellationMap, connection, callContext, request.Metadata, method, invokeToken,
+                            requestOwner);
+                    }
+                    // A source can become ready before this check. Consume it
+                    // exactly once, including when the response needs no writer.
+                    invokeTask.GetAwaiter().GetResult();
                 }
                 if (callContext is SharpLinkServerInvocationContext
                     {

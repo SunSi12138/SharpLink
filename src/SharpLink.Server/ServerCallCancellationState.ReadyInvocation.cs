@@ -28,10 +28,11 @@ internal sealed partial class ServerCallCancellationState
     internal void PrepareReadyInvocation(
         ValueTask invocation, ServerConnectionState connection,
         StripedLongMap<ServerCallCancellationState> cancellationMap,
-        IRpcByteBufferWriter writer, PacketToken packet, ServerDispatchPermit permit,
+        IRpcByteBufferWriter? writer, PacketToken packet, ServerDispatchPermit permit,
         SharpLinkMetadata? metadata, RpcMethodDescriptor method, CancellationToken invokeToken,
         ExecutionContext executionContext, SharpLinkCallContextSnapshot? callContext)
     {
+        System.Diagnostics.Debug.Assert((writer is not null) == method.HasResponsePayload);
         _detachedResponse = invocation;
         _readyExecutionContext = executionContext;
         _readyCallContext = callContext;
@@ -205,7 +206,7 @@ internal sealed partial class ServerCallCancellationState
         var invocation = _detachedResponse;
         var connection = _readyConnection!;
         var cancellationMap = _readyCancellationMap!;
-        var writer = _readyWriter!;
+        var writer = _readyWriter;
         var packet = _readyPacket;
         var permit = _readyPermit;
         var callContext = _readyCallContext;
@@ -229,9 +230,11 @@ internal sealed partial class ServerCallCancellationState
         // helper owns GetResult, metric completion, response/error mapping, send
         // ownership, and physical cleanup. It now starts after handler completion,
         // so it only suspends for an actual response send wait.
-        _detachedResponse = server.CompleteReadyPayloadResponse(
-            invocation, connection, requestId, writer, packet, this,
-            cancellationMap, callContext, metadata, method, invokeToken, permit);
+        _detachedResponse = writer is not null
+            ? server.CompleteReadyPayloadResponse(invocation, connection, requestId, writer, packet, this,
+                cancellationMap, callContext, metadata, method, invokeToken, permit)
+            : server.CompleteReadyAcknowledgement(invocation, connection, requestId, this, cancellationMap,
+                callContext, metadata, method, invokeToken, permit);
 
         // Physical cleanup may already have run. The existing two-party join
         // protects this instance until result, binding and request scope finish.
@@ -251,4 +254,12 @@ internal sealed partial class SharpLinkServer
         ServerDispatchPermit permit)
         => AwaitDispatchRpcAsync(invocation, connection.Session, requestId, writer, packet,
             callState, cancellationMap, connection, callContext, metadata, method, invokeToken, permit);
+
+    internal ValueTask CompleteReadyAcknowledgement(
+        ValueTask invocation, ServerConnectionState connection, long requestId,
+        ServerCallCancellationState callState, StripedLongMap<ServerCallCancellationState> cancellationMap,
+        SharpLinkCallContextSnapshot? callContext, SharpLinkMetadata? metadata,
+        RpcMethodDescriptor method, CancellationToken invokeToken, ServerDispatchPermit permit)
+        => AwaitDispatchRpcNoReturnAsync(invocation, connection.Session, requestId, callState, cancellationMap,
+            connection, callContext, metadata, method, invokeToken, permit);
 }
