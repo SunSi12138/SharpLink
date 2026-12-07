@@ -1,0 +1,103 @@
+name: D03 R8 Final Review
+
+on:
+  push:
+    branches: ['experiment/d03-unary-interceptor-deadline']
+  workflow_dispatch:
+    inputs:
+      dedicated:
+        description: 'Use an existing quiet sharplink-perf runner; requires four physical cores'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  correctness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [dev, candidate]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Verify protocol and regression census parser
+        run: |
+          python3 eng/perf/d03-unary-interceptor-deadline/final-review/run_final.py --self-test
+          PYTHONDONTWRITEBYTECODE=1 python3 eng/tests/test_regression_full_suite_counts.py
+      - name: Full independent Unit and Integration, exact pinned source
+        run: |
+          python3 eng/perf/d03-unary-interceptor-deadline/final-review/run_final.py correctness \
+            --arm "${{ matrix.arm }}" --output "$RUNNER_TEMP/d03-final-correctness"
+      - name: Preserve both suite receipts including failures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: d03-final-correctness-${{ matrix.arm }}-${{ github.sha }}-attempt${{ github.run_attempt }}
+          path: ${{ runner.temp }}/d03-final-correctness/
+          if-no-files-found: warn
+          retention-days: 30
+
+  paired:
+    needs: correctness
+    runs-on: ${{ fromJSON(inputs.dedicated && '["self-hosted","linux","x64","sharplink-perf"]' || '["ubuntu-latest"]') }}
+    timeout-minutes: 210
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ inputs.dedicated && 1 || 3 }}
+      matrix:
+        include:
+          - {comparison: r7, transport: tcp, concurrency: 128, runtime: jit, meter: 'off'}
+          - {comparison: r7, transport: tcp, concurrency: 128, runtime: jit, meter: 'on'}
+          - {comparison: r7, transport: sharedmemory, concurrency: 128, runtime: jit, meter: 'off'}
+          - {comparison: r7, transport: sharedmemory, concurrency: 128, runtime: jit, meter: 'on'}
+          - {comparison: dev, transport: tcp, concurrency: 8, runtime: jit, meter: 'off'}
+          - {comparison: dev, transport: tcp, concurrency: 8, runtime: jit, meter: 'on'}
+          - {comparison: dev, transport: tcp, concurrency: 8, runtime: aot, meter: 'off'}
+          - {comparison: dev, transport: tcp, concurrency: 8, runtime: aot, meter: 'on'}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Fixed long post-heap warmup, same-host A/A AB BA
+        env:
+          HOST_CLASS: ${{ inputs.dedicated && 'dedicated' || 'hosted' }}
+        run: |
+          python3 eng/perf/d03-unary-interceptor-deadline/final-review/run_final.py measure \
+            --comparison "${{ matrix.comparison }}" --transport "${{ matrix.transport }}" \
+            --concurrency "${{ matrix.concurrency }}" --runtime "${{ matrix.runtime }}" \
+            --meter "${{ matrix.meter }}" --host "$HOST_CLASS" --output "$RUNNER_TEMP/d03-final-paired"
+      - name: Retain every fixed plan, source variant, raw window, heap and histogram
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: d03-final-${{ matrix.comparison }}-${{ matrix.transport }}-c${{ matrix.concurrency }}-${{ matrix.runtime }}-${{ matrix.meter }}-${{ github.sha }}-attempt${{ github.run_attempt }}
+          path: ${{ runner.temp }}/d03-final-paired/
+          if-no-files-found: warn
+          retention-days: 30
+
+  review-evidence:
+    if: always()
+    needs: [correctness, paired]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Record evidence status without approving merge
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          results = json.loads(os.environ["RESULTS"])
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("## D03 R8 final review evidence\n\n")
+              for name, result in results.items():
+                  f.write(f"- {name}: {result['result']}\n")
+              f.write("\nPassing these lanes does not resolve historical 98352 B, broader runtime matrix, retained heap or dedicated-host review. No automatic approval.\n")
+          raise SystemExit(0 if all(v["result"] == "success" for v in results.values()) else 1)
+          PY

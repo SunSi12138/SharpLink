@@ -159,13 +159,15 @@ internal static class ObservableMeterAllocationProbe
     }
 
     private static void MeasureWindows(string name, Witness witness, Witness? nested, List<PollSample> samples,
-        Barrier? windowStart = null)
+        Barrier? windowStart = null, Action? firstPoll = null)
     {
         // Fixed predeclared warm-up includes the exact loop, callback, counter read
         // and runtime polling path; it is not extended in response to failures.
         witness.Reset();
         nested?.Reset();
         SynchronizeWindow(windowStart);
+        if (firstPoll is not null)
+            witness.OnActive = firstPoll;
         _ = Measure(witness, Rounds, inject: false);
         witness.Verify(Rounds);
         nested?.Verify(Rounds);
@@ -174,6 +176,8 @@ internal static class ObservableMeterAllocationProbe
             witness.Reset();
             nested?.Reset();
             SynchronizeWindow(windowStart);
+            if (firstPoll is not null)
+                witness.OnActive = firstPoll;
             var measurement = Measure(witness, Rounds, inject: false);
             samples.Add(new(name, i, Rounds, Environment.CurrentManagedThreadId, measurement.Bytes,
                 measurement.Nanoseconds / Rounds, measurement.StartTimestamp, measurement.EndTimestamp));
@@ -188,6 +192,7 @@ internal static class ObservableMeterAllocationProbe
     {
         using var overlap = new Barrier(2);
         using var windowStart = new Barrier(2);
+        var measuredOverlap = new PollRendezvous();
         var results = new[] { new List<PollSample>(3), new List<PollSample>(3) };
         var errors = new Exception?[2];
         var witnesses = new[] { first, second };
@@ -214,7 +219,24 @@ internal static class ObservableMeterAllocationProbe
                     {
                         witness.OnActive = null;
                     }
-                    MeasureWindows(slot == 0 ? "parallel-a" : "parallel-b", witness, null, results[slot], windowStart);
+                    // Preallocate the delegate before the measured windows. The
+                    // first real callback in each window rendezvous with its peer
+                    // inside the allocation interval, then unhooks itself.
+                    // Subsequent polls take the original uninstrumented path.
+                    Action firstPoll = () =>
+                    {
+                        witness.OnActive = null;
+                        measuredOverlap.ArriveAndWait();
+                    };
+                    try
+                    {
+                        MeasureWindows(slot == 0 ? "parallel-a" : "parallel-b",
+                            witness, null, results[slot], windowStart, firstPoll);
+                    }
+                    finally
+                    {
+                        witness.OnActive = null;
+                    }
                 }
                 catch (Exception error)
                 {
@@ -239,6 +261,7 @@ internal static class ObservableMeterAllocationProbe
         // The paired timestamp intervals must actually overlap. A common start
         // barrier alone cannot establish this if one worker is descheduled.
         // This proves window overlap, not overlap of every individual callback.
+        Require(measuredOverlap.Arrivals == 8, "both actual poll callbacks rendezvous in each warm/measured window");
         Require(results[0].Count == 3 && results[1].Count == 3, "complete parallel sample sets");
         for (var i = 0; i < 3; i++)
         {
@@ -247,6 +270,30 @@ internal static class ObservableMeterAllocationProbe
             Require(a.Index == i && b.Index == i && a.ThreadId != b.ThreadId &&
                 Math.Max(a.StartTimestamp, b.StartTimestamp) < Math.Min(a.EndTimestamp, b.EndTimestamp),
                 $"parallel sample {i} did not overlap: a=[{a.StartTimestamp}, {a.EndTimestamp}], b=[{b.StartTimestamp}, {b.EndTimestamp}]");
+        }
+    }
+
+    // One pair of arrivals for the fixed warmup and for each measured window.
+    // No event, barrier, task, or delegate allocation in the timed/byte interval.
+    // The outer start barrier separates phases; the monotonically increasing
+    // ticket prevents a fast peer from resetting a flag under a slow peer.
+    private sealed class PollRendezvous
+    {
+        private int _arrivals;
+
+        internal int Arrivals => Volatile.Read(ref _arrivals);
+
+        internal void ArriveAndWait()
+        {
+            var ticket = Interlocked.Increment(ref _arrivals);
+            var pair = (ticket + 1) & ~1;
+            var start = Stopwatch.GetTimestamp();
+            while (Volatile.Read(ref _arrivals) < pair)
+            {
+                if (Stopwatch.GetElapsedTime(start) >= TimeSpan.FromSeconds(10))
+                    throw new TimeoutException("Concurrent Observable Meter poll callback did not arrive.");
+                Thread.Yield();
+            }
         }
     }
 

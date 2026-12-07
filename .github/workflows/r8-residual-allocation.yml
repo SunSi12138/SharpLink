@@ -1,0 +1,45 @@
+name: Historical R8 Residual Allocation Diagnosis
+
+# Historical protocol only; run the original immutable source/driver snapshot.
+on:
+  workflow_dispatch:
+    inputs:
+      dedicated:
+        description: 'Use existing quiet sharplink-perf runner with four physical cores'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  first-window:
+    runs-on: ${{ fromJSON(inputs.dedicated && '["self-hosted","linux","x64","sharplink-perf"]' || '["ubuntu-latest"]') }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ inputs.dedicated && 1 || 2 }}
+      matrix:
+        meter: ['off', 'on']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: b8a8df99d0df7d549b6c9bae7baad3d1919cfc42
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Validate diagnostic driver
+        run: |
+          python3 -c "import ast,pathlib; ast.parse(pathlib.Path('eng/perf/d03-unary-interceptor-deadline/residual-allocation/run_residual.py').read_text())"
+          python3 eng/perf/d03-unary-interceptor-deadline/residual-allocation/run_residual.py --self-test
+      - name: Compare predeclared post-heap warmups and independent marked traces
+        env:
+          HOST_CLASS: ${{ inputs.dedicated && 'dedicated' || 'hosted' }}
+        run: python3 eng/perf/d03-unary-interceptor-deadline/residual-allocation/run_residual.py --meter "${{ matrix.meter }}" --host "$HOST_CLASS" --output "$RUNNER_TEMP/r8-residual"
+      - name: Retain all clean windows, traces, allocation stacks and failures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: r8-residual-${{ matrix.meter }}-b8a8df99d0df7d549b6c9bae7baad3d1919cfc42-attempt${{ github.run_attempt }}
+          path: ${{ runner.temp }}/r8-residual/
+          if-no-files-found: warn
+          retention-days: 30

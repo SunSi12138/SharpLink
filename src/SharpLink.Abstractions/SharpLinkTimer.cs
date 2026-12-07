@@ -143,6 +143,51 @@ internal static partial class SharpLinkTimer
         }
     }
 
+    // The timed client Unary interceptor already has a unique Task receipt for
+    // its physical invocation. There is no independent waiter cancellation:
+    // cancellation of the invocation itself is still a source terminal outcome.
+    // Race the two existing tasks directly rather than allocate a linked CTS
+    // and a cancellable Task.WaitAsync proxy. WhenAny removes its registration
+    // from the losing task; the caller still observes an abandoned invocation.
+    internal static async ValueTask<bool> WaitForUnaryInterceptorDeadlineAsync(
+        Task task,
+        RpcDeadline deadline,
+        TimeProvider timeProvider)
+    {
+        ArgumentNullException.ThrowIfNull(task);
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        if (deadline.IsExpired(timeProvider))
+            return false;
+        if (task.IsCompleted)
+            return await ClaimTaskCompletionAsync(task, deadline, timeProvider).ConfigureAwait(false);
+
+        // Keep the existing absolute timer creation, arm/recheck and disposal.
+        using var deadlineSignal = new AbsoluteDeadlineSignal(deadline, timeProvider);
+        if (deadlineSignal.IsCompleted)
+            return false;
+
+        var completed = await Task.WhenAny(task, deadlineSignal.Completion).ConfigureAwait(false);
+        if (ReferenceEquals(completed, deadlineSignal.Completion))
+        {
+            // A readiness notification is not a terminal claim. Source completion
+            // still checks the frozen clock, so deadline wins an exact tie.
+            return task.IsCompleted &&
+                await ClaimTaskCompletionAsync(task, deadline, timeProvider).ConfigureAwait(false);
+        }
+
+        // Preserve the original source-terminal arbitration, including faults and
+        // canceled source tasks. Do not synthesize cancellation of the waiter.
+        try
+        {
+            await task.ConfigureAwait(false);
+            return await ClaimTaskCompletionAsync(task, deadline, timeProvider).ConfigureAwait(false);
+        }
+        catch
+        {
+            return await ClaimTaskCompletionAsync(task, deadline, timeProvider).ConfigureAwait(false);
+        }
+    }
+
     private sealed class AbsoluteDeadlineSignal : IDisposable
     {
         private readonly RpcDeadline _deadline;

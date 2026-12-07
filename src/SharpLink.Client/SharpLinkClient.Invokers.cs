@@ -32,7 +32,21 @@ internal sealed partial class SharpLinkClient
                 invocation = StartObservedUnary(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken, metricIdentity)
                     .GetAwaiter().GetResult();
             else if (interceptors.Count != 0)
-                invocation = InvokeUnaryInterceptedAsync(method, request, requestCodec, responseCodec, interceptors, control, cancellationToken);
+            {
+                var poolChain = CanPoolUnaryInterceptorChain<TRequest, TResponse>(
+                    control.Deadline, _runtimeContext.TimeProvider);
+                invocation = InvokeUnaryInterceptedAsync(method, request, requestCodec, responseCodec,
+                    interceptors, control, cancellationToken, poolChain);
+                // CompleteLogicalInvocation may return an already-completed
+                // invocation directly. Consume the new inner pooled frame
+                // here in both cases. Keep the ordinary completed observer
+                // for synchronous results/errors; pending public results
+                // retain the existing pooled logical observer policy.
+                if (poolChain)
+                    return invocation.IsCompleted
+                        ? AwaitLogicalInvocationAsync(invocation)
+                        : AwaitPooledLogicalInvocationAsync(invocation);
+            }
             else if (GetEnabledUnaryRetryGeneration(in method, in control) is { } generation)
                 return InvokeDirectUnaryRetryAndCompleteAsync(
                     in method, in request, requestCodec, responseCodec, in control, generation, cancellationToken);

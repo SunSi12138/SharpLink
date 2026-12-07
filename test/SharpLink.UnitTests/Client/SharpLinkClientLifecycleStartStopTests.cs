@@ -107,13 +107,18 @@ public sealed class SharpLinkClientLifecycleStartStopTests
         });
         try
         {
-            await callbackStarted.Task;
-            Ensure(stopReturned.Task.IsCompleted,
-                "an async StopAsync call must return before a blocking cancellation callback finishes");
+            await callbackStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // The callback may publish its start on another thread before the
+            // StopAsync caller publishes its return. Wait for that publication
+            // while the callback remains blocked, not for either worker to win
+            // a scheduling race. A synchronously blocking StopAsync still fails.
+            var stop = await stopReturned.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(!releaseCallback.IsSet && !stop.IsCompleted,
+                "StopAsync must return without waiting for the blocked shutdown callback");
 
             releaseCallback.Set();
             await invocation.WaitAsync(TimeSpan.FromSeconds(2));
-            await (await stopReturned.Task).WaitAsync(TimeSpan.FromSeconds(2));
+            await stop.WaitAsync(TimeSpan.FromSeconds(2));
         }
         finally
         {
