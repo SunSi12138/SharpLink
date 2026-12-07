@@ -11,7 +11,15 @@ internal sealed partial class SharpLinkServer
     private struct ServiceInvocationHandoff
     {
         internal SharpLinkTelemetry.CallScope DeferredMetrics;
+        internal DeferredCallServiceScope DeferredScope;
         internal bool HasStaticCallScope;
+    }
+
+    private enum ResponseHandoffMode : byte
+    {
+        None,
+        Payload,
+        ScopedReady
     }
 
     private ValueTask InvokeServiceAsync(
@@ -27,7 +35,7 @@ internal sealed partial class SharpLinkServer
         SharpLinkCallContextSnapshot? context,
         RpcDeadline deadline = default, SharpLinkMetadata? metadata = null)
         => InvokeServiceWithResponseHandoffAsync(connection, session, facts, binding, callState, requestId,
-            arguments, output, cancellationToken, context, out _, allowResponseHandoff: false, deadline, metadata);
+            arguments, output, cancellationToken, context, out _, ResponseHandoffMode.None, deadline, metadata);
 
     private ValueTask InvokeServiceWithResponseHandoffAsync(
         ServerConnectionState connection,
@@ -41,7 +49,7 @@ internal sealed partial class SharpLinkServer
         CancellationToken cancellationToken,
         SharpLinkCallContextSnapshot? context,
         out ServiceInvocationHandoff handoff,
-        bool allowResponseHandoff,
+        ResponseHandoffMode responseMode,
         RpcDeadline deadline = default, SharpLinkMetadata? metadata = null)
     {
         handoff = default;
@@ -84,7 +92,7 @@ internal sealed partial class SharpLinkServer
         if (registration.TryGetStaticSingleton(connection.GeneratedBridge, requestId, out var singleton))
             return InvokeServiceTrackedAsync(execute, singleton, session, connection.GeneratedBridge,
                 requestId, arguments, output, cancellationToken, context, invocationMethod, out handoff.DeferredMetrics,
-                allowResponseHandoff && output is not null && methodDescriptor.Kind == RpcMethodKind.Unary &&
+                responseMode != ResponseHandoffMode.None && output is not null && methodDescriptor.Kind == RpcMethodKind.Unary &&
                     context is not SharpLinkServerInvocationContext,
                 context is not null ? default : facts.UsesCallContextValue
                     ? new RpcGeneratedEntryDeadline(new SharpLinkCallContextValue(session.Id, authentication,
@@ -180,8 +188,16 @@ internal sealed partial class SharpLinkServer
         }
 
         var lease = acquisition.Result;
-        handoff.HasStaticCallScope = allowResponseHandoff && !registration.HasModule &&
+        handoff.HasStaticCallScope = responseMode != ResponseHandoffMode.None && !registration.HasModule &&
             registration.Lifetime == SharpLinkServiceLifetime.Call && lease.RequiresDisposal;
+        if (responseMode == ResponseHandoffMode.ScopedReady && handoff.HasStaticCallScope)
+        {
+            var started = StartServiceWithLease(execute, lease, session, connection.GeneratedBridge,
+                requestId, arguments, output, cancellationToken, context,
+                hasRequestStreams: false, invocationMethod, deferScope: true).GetAwaiter().GetResult();
+            handoff.DeferredScope = started.DeferredScope;
+            return started.Invocation;
+        }
         return InvokeAcquiredServiceAsync(
             execute,
             lease,
@@ -296,7 +312,7 @@ internal sealed partial class SharpLinkServer
             cancellationToken,
             context,
             hasRequestStreams,
-            method).GetAwaiter().GetResult();
+            method).GetAwaiter().GetResult().Invocation;
     }
 
     private async ValueTask InvokeServiceAfterAcquisitionAsync(

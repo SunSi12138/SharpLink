@@ -6,10 +6,15 @@ internal sealed partial class ServerCallCancellationState
         ((ServerCallCancellationState)state!).ResumeReadyInvocation();
     private static readonly ContextCallback ObserveReadyResponseContext = static state =>
         ((ServerCallCancellationState)state!).ObserveDetachedCompletion();
+    private static readonly ContextCallback ObserveReadyScopeContext = static state =>
+        ((ServerCallCancellationState)state!).ObserveReadyScope();
+    private static readonly ContextCallback ConsumeReadyScopeContext = static state =>
+        ((ServerCallCancellationState)state!).ConsumeReadyScope();
     private Action? _readyInvocationContinuation;
     private ExecutionContext? _readyExecutionContext;
     private ExecutionContext? _readyDetachedExecutionContext;
     private SharpLinkCallContextSnapshot? _readyCallContext;
+    private DeferredCallServiceScope _readyServiceScope;
     private ServerConnectionState? _readyConnection;
     private StripedLongMap<ServerCallCancellationState>? _readyCancellationMap;
     private IRpcByteBufferWriter? _readyWriter;
@@ -42,6 +47,13 @@ internal sealed partial class ServerCallCancellationState
     }
 
     internal bool HasReadyInvocationForDiagnostics => _readyConnection is not null;
+    internal bool HasReadyServiceScopeForDiagnostics => _readyServiceScope.Context is not null;
+
+    internal void AttachReadyServiceScope(in DeferredCallServiceScope deferredScope)
+    {
+        System.Diagnostics.Debug.Assert(_readyServiceScope.Context is null && deferredScope.Context is not null);
+        _readyServiceScope = deferredScope;
+    }
 
     internal void ObserveReadyInvocation(
         SharpLinkServer server, ref NStudyServerBindings.Use binding, ref IDisposable? requestScope)
@@ -51,6 +63,19 @@ internal sealed partial class ServerCallCancellationState
         var scoped = _readyCallContext is not null;
         if (scoped)
             _readyDetachedExecutionContext = ExecutionContext.Capture();
+        if (_readyServiceScope.Context is { } scopeContext)
+        {
+            if (_readyDetachedExecutionContext is not null)
+            {
+                // A source's registration itself can execute application code.
+                // Run it in the same context as the former scope observer.
+                ExecutionContext.Run(scopeContext, ObserveReadyScopeContext, this);
+                return;
+            }
+            var scope = _readyServiceScope;
+            _readyServiceScope = default;
+            invocation = _detachedResponse = SharpLinkServer.RestoreDeferredCallServiceTail(invocation, in scope);
+        }
 
         // The response runs in the pushed call context. The detached consumer
         // still releases the original binding and log scope outside that push.
@@ -65,12 +90,43 @@ internal sealed partial class ServerCallCancellationState
         // A source may be wrapped by its own async observer. Do not require that
         // observer's registration flags to match ours. Do not capture a scheduler.
         // A racing callback may finish and return this state; no access afterwards.
-        invocation.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(
+        WaitForReadyInvocation(invocation);
+    }
+
+    private void ObserveReadyScope()
+    {
+        var invocation = _detachedResponse;
+        if (invocation.IsCompleted)
+            ResumeReadyUnderContext();
+        else
+            WaitForReadyInvocation(invocation);
+    }
+
+    private void WaitForReadyInvocation(ValueTask invocation)
+        => invocation.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(
             _readyInvocationContinuation ??= ResumeReadyUnderContext);
+
+    private void ConsumeReadyScope()
+    {
+        var scope = _readyServiceScope;
+        _readyServiceScope = default;
+        _detachedResponse = SharpLinkServer.ConsumeReadyCallServiceScope(_detachedResponse, scope.Cleanup);
     }
 
     private void ResumeReadyUnderContext()
     {
+        if (_readyServiceScope.Context is { } scopeContext)
+        {
+            ExecutionContext.Run(scopeContext, ConsumeReadyScopeContext, this);
+            var disposal = _detachedResponse;
+            if (!disposal.IsCompleted)
+            {
+                // Same physical owner; it may now await disposal instead of
+                // the handler. Touch no state after registering the callback.
+                WaitForReadyInvocation(disposal);
+                return;
+            }
+        }
         var context = _readyExecutionContext!;
         _readyExecutionContext = null;
         if (_readyCallContext is null)

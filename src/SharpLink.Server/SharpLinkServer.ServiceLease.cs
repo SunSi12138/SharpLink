@@ -1,11 +1,17 @@
 namespace SharpLink.Server;
 
+internal readonly record struct DeferredCallServiceScope(
+    ServiceLease.InvocationScopeCleanup Cleanup, ExecutionContext? Context);
+
 internal sealed partial class SharpLinkServer
 {
+    private readonly record struct LeasedInvocationStart(
+        ValueTask Invocation, DeferredCallServiceScope DeferredScope = default);
+
     // Keep the async entry's ExecutionContext isolation, but leave the launch inputs
     // (arguments, executor, bridge, writer and context) out of the pending cleanup frame.
 #pragma warning disable CS1998 // Launch always returns synchronously with the observable tail.
-    private async ValueTask<ValueTask> StartServiceWithLease(
+    private async ValueTask<LeasedInvocationStart> StartServiceWithLease(
         RpcGeneratedMethodExecutor execute,
         ServiceLease lease,
         RpcSession session,
@@ -16,7 +22,8 @@ internal sealed partial class SharpLinkServer
         CancellationToken cancellationToken,
         SharpLinkCallContextSnapshot context,
         bool hasRequestStreams,
-        InvocationMethod method)
+        InvocationMethod method,
+        bool deferScope = false)
     {
         ValueTask invocation = default;
         Exception? failure = null;
@@ -33,18 +40,53 @@ internal sealed partial class SharpLinkServer
                 cancellationToken,
                 context,
                 method, out _);
+            if (deferScope && !invocation.IsCompleted && ExecutionContext.Capture() is { } scopeContext)
+                return new(invocation, new(lease.GetInvocationScopeCleanup(), scopeContext));
         }
         catch (Exception exception)
         {
+            invocation = default;
             failure = exception;
         }
 
         var scope = lease.GetInvocationScopeCleanup();
-        return hasRequestStreams
+        return new(hasRequestStreams
             ? FinishServiceLeaseAsync(invocation, new ServiceScopeWithInputDrain(scope, session, requestId), failure)
-            : FinishServiceLeaseAsync(invocation, new ServiceScopeOnly(scope), failure);
+            : FinishServiceLeaseAsync(invocation, new ServiceScopeOnly(scope), failure));
     }
 #pragma warning restore CS1998
+
+    // The ready owner calls this only after the original result is ready, in
+    // the context captured at the lease boundary. A successful invocation can
+    // return disposal itself; only a handler fault needs the aggregating tail.
+    internal static ValueTask ConsumeReadyCallServiceScope(
+        ValueTask invocation, ServiceLease.InvocationScopeCleanup scope)
+    {
+        try
+        {
+            invocation.GetAwaiter().GetResult();
+        }
+        catch (Exception exception)
+        {
+            return FinishServiceLeaseAsync(default, new ServiceScopeOnly(scope), exception);
+        }
+        return scope.DisposeAsync();
+    }
+
+    // If response ownership cannot be established, the scope still retires
+    // independently under the original context, just as with the older tail.
+    internal static ValueTask RestoreDeferredCallServiceTail(ValueTask invocation, in DeferredCallServiceScope deferred)
+    {
+        var startup = new ServiceScopeTailStartup(invocation, deferred.Cleanup);
+        ExecutionContext.Run(deferred.Context!, static state => ((ServiceScopeTailStartup)state!).Start(), startup);
+        return startup.Tail;
+    }
+
+    private sealed class ServiceScopeTailStartup(ValueTask invocation, ServiceLease.InvocationScopeCleanup cleanup)
+    {
+        internal ValueTask Tail = invocation;
+        internal void Start() => Tail = FinishServiceLeaseAsync(Tail, new ServiceScopeOnly(cleanup), null);
+    }
 
     // Only the dynamic input-drain tail needs a session and request id. The two
     // server-owned shapes keep those fields out of an ordinary Call DI frame.

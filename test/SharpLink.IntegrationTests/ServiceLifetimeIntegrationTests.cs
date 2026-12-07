@@ -158,7 +158,7 @@ public sealed class ServiceLifetimeIntegrationTests
             handler = await tail.HandlerEntered.Task.WaitAsync(guard.Token);
             requestId = connection.LastAcceptedRequestId;
             await WaitUntilAsync(() => connection.CallCancellations.TryGetValue(requestId, out var pending) &&
-                pending.HasReadyInvocationForDiagnostics);
+                pending.HasReadyInvocationForDiagnostics && pending.HasReadyServiceScopeForDiagnostics);
             Ensure(!invocation.IsCompleted && !tail.DisposalEntered.Task.IsCompleted,
                 "the scope is not disposed while the handler is pending");
 
@@ -171,7 +171,9 @@ public sealed class ServiceLifetimeIntegrationTests
             var disposal = await tail.DisposalEntered.Task.WaitAsync(guard.Token);
             Ensure(ReferenceEquals(handler, disposal), "cleanup runs in the original call context");
             Ensure(CallLifetimeProbe.Disposed == 0 && connection.ActiveCalls == 1 &&
-                connection.NStudyBindings.Snapshot().Users == 1,
+                connection.NStudyBindings.Snapshot().Users == 1 &&
+                connection.CallCancellations.TryGetValue(requestId, out var disposing) &&
+                disposing.HasReadyInvocationForDiagnostics && !disposing.HasReadyServiceScopeForDiagnostics,
                 "the original capacity and binding stay owned through asynchronous cleanup, even on disconnect");
 
             if (!disconnect)

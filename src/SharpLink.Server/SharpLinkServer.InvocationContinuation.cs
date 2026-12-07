@@ -271,15 +271,20 @@ internal sealed partial class SharpLinkServer
         try
         {
             using var callContextScope = responseCallContext is null ? default : SharpLinkCallContext.Push(responseCallContext);
+            var responseMode = handoff.Enabled && !supportsCooperativeCancellation &&
+                responseCallContext is not (null or SharpLinkServerInvocationContext)
+                ? ResponseHandoffMode.ScopedReady : ResponseHandoffMode.Payload;
             var invokeTask = InvokeServiceWithResponseHandoffAsync(
                 connection, session, facts, binding, callState, requestId,
                 request.Arguments, writer, invokeToken, responseCallContext, out invocationHandoff,
-                allowResponseHandoff: true, request.RpcDeadline, request.Metadata);
+                responseMode, request.RpcDeadline, request.Metadata);
             // The generated inline response returns default. A suspended writer may already have
             // finished by this check; consume its source before transferring ownership of the frame.
             if (invokeTask != ValueTask.CompletedTask)
             {
-                if (!invokeTask.IsCompletedSuccessfully)
+                var deferredScope = invocationHandoff.DeferredScope;
+                var hasDeferredScope = deferredScope.Context is not null;
+                if (hasDeferredScope || !invokeTask.IsCompletedSuccessfully)
                 {
                     try
                     {
@@ -289,6 +294,8 @@ internal sealed partial class SharpLinkServer
                     }
                     catch
                     {
+                        if (hasDeferredScope)
+                            _ = RestoreDeferredCallServiceTail(invokeTask, in deferredScope);
                         // If response ownership cannot be established, retain the old independent
                         // invocation observer instead of abandoning a transferred metric scope.
                         if (invocationHandoff.DeferredMetrics.IsEnabled)
@@ -301,7 +308,7 @@ internal sealed partial class SharpLinkServer
                     // The pending response already owns callState. Retain the metric scope
                     // there, not in every pooled response state machine (including Meter Off).
                     callState.AttachDeferredMetrics(ref invocationHandoff.DeferredMetrics);
-                    if (handoff.Enabled && !supportsCooperativeCancellation && !invokeTask.IsCompleted)
+                    if (handoff.Enabled && !supportsCooperativeCancellation && (hasDeferredScope || !invokeTask.IsCompleted))
                     {
                         // Arm before the inner response can clean up/return the state.
                         // This is the ordinary uncompressed, unqueued, non-cooperative
@@ -315,6 +322,8 @@ internal sealed partial class SharpLinkServer
                         if ((responseCallContext is null || canDeferScopedResponse) &&
                             ExecutionContext.Capture() is { } readyContext)
                         {
+                            if (hasDeferredScope)
+                                callState.AttachReadyServiceScope(in deferredScope);
                             callState.PrepareReadyInvocation(
                                 invokeTask, connection, requestCancellationMap, writer,
                                 token, requestOwner, request.Metadata, method, invokeToken, readyContext,
@@ -323,6 +332,8 @@ internal sealed partial class SharpLinkServer
                             return ValueTask.CompletedTask;
                         }
                     }
+                    if (hasDeferredScope)
+                        invokeTask = RestoreDeferredCallServiceTail(invokeTask, in deferredScope);
                     return AwaitDispatchRpcAsync(
                         invokeTask,
                         session,
