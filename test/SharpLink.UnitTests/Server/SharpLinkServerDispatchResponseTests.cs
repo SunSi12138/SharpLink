@@ -30,13 +30,13 @@ public partial class SharpLinkServerInvocationTests
             new ThrowingScope(),
             disposeService: true);
         var method = typeof(SharpLinkServer).GetMethod(
-            "InvokeServiceWithLeaseAsync",
+            "InvokeAcquiredServiceAsync",
             BindingFlags.Instance | BindingFlags.NonPublic)
             ?? throw new Exception("cannot find leased invocation path");
         Ensure(new ThrowingStub().TryPrepareMethod(1, out var prepared), "the fixture exposes its executor");
 
-        // The invocation entry now carries its registered numeric metric identity.
-        var invocationMethod = Activator.CreateInstance(method.GetParameters()[^1].ParameterType,
+        // Exercise the actual post-acquisition handoff, not the private cleanup frame.
+        var invocationMethod = Activator.CreateInstance(method.GetParameters()[^2].ParameterType,
             BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, binder: null,
             args: [prepared.Descriptor, new RpcMetricIdentity(prepared.Descriptor)], culture: null)
             ?? throw new Exception("cannot construct the registered invocation method");
@@ -56,7 +56,8 @@ public partial class SharpLinkServerInvocationTests
                 CancellationToken.None,
                 new SharpLinkCallContextSnapshot(session.Id, authentication: null),
                 false,
-                invocationMethod
+                invocationMethod,
+                default(StreamManager.InputStreamDrain)
             ])!;
             await invocation;
             throw new Exception("expected leased invocation failure");
