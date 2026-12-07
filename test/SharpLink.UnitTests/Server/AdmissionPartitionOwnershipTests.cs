@@ -61,6 +61,52 @@ public sealed class AdmissionPartitionOwnershipTests
         firstLease.Dispose();
         Ensure(firstEntry.References == 0,
             "admitted lease releases its transferred partition reference exactly once");
+
+        await VerifyClockFailureDoesNotStallFinalPermitDrainAsync();
+    }
+
+    private static async Task VerifyClockFailureDoesNotStallFinalPermitDrainAsync()
+    {
+        var clock = new ManualTimeProvider();
+        var options = new SharpLinkAdmissionControlOptions();
+        options.UsePartition(
+            _ => "hot",
+            partition =>
+            {
+                partition.MaxPartitions = 1;
+                partition.IdleTimeout = TimeSpan.FromMinutes(1);
+                partition.UseConcurrency(1);
+            });
+        var controller = SharpLinkAdmissionController.Create(options, [], clock);
+        var context = new SharpLinkAdmissionContext(1, 2, RpcMethodKind.Unary, "connection", null, null);
+        var lease = (await controller.AcquireAsync(context, 1, allowQueue: false, CancellationToken.None)).Lease
+            ?? throw new InvalidOperationException("The test must hold a real partition permit.");
+        Ensure(controller.ActivePermits == 1, "one accepted partition permit must be counted");
+
+        var drain = controller.DisposeAsync().AsTask();
+        Ensure(!drain.IsCompleted, "the kernel must wait for the final active permit");
+        var fault = clock.FailNextTimestamp();
+        Exception? observed = null;
+        try
+        {
+            lease.Dispose();
+        }
+        catch (InvalidOperationException exception)
+        {
+            observed = exception;
+        }
+        var activeAfterFailure = controller.ActivePermits;
+        lease.Dispose();
+        var activeAfterRepeat = controller.ActivePermits;
+        // Keep the stock regression diagnostic finite: repair only its leaked
+        // bookkeeping after both observations, never on the corrected path.
+        if (activeAfterRepeat == 1)
+            controller.Kernel.OnLeaseDisposed();
+        await drain.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Ensure(ReferenceEquals(observed, fault), "partition cleanup must propagate the original clock fault");
+        Ensure(activeAfterFailure == 0 && activeAfterRepeat == 0,
+            "faulting partition cleanup must release active permit accounting exactly once");
     }
 
     [Test]
@@ -193,9 +239,23 @@ public sealed class AdmissionPartitionOwnershipTests
     private sealed class ManualTimeProvider : TimeProvider
     {
         private long _timestamp;
+        private InvalidOperationException? _nextTimestampFailure;
 
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
-        public override long GetTimestamp() => Volatile.Read(ref _timestamp);
+
+        public override long GetTimestamp()
+        {
+            if (Interlocked.Exchange(ref _nextTimestampFailure, null) is { } failure)
+                throw failure;
+            return Volatile.Read(ref _timestamp);
+        }
+
+        internal InvalidOperationException FailNextTimestamp()
+        {
+            var failure = new InvalidOperationException("partition release clock failure");
+            Volatile.Write(ref _nextTimestampFailure, failure);
+            return failure;
+        }
 
         internal void Advance(TimeSpan value) =>
             Interlocked.Add(ref _timestamp, value.Ticks);
