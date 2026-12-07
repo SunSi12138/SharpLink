@@ -273,16 +273,14 @@ internal sealed class SharedMemoryPipeReader : PipeReader
         bool requireAdditionalStagingData,
         out ReadResult result)
     {
-        // The caller holds _readOperationPending. A local close which already saw
-        // no read activity may detach and recycle staging, so check before borrowing it.
+        // A close that saw no active read may recycle staging; check before borrowing it.
         if (Volatile.Read(ref _completed) != 0)
         {
             result = new ReadResult(default, isCanceled: false, isCompleted: true);
             return true;
         }
 
-        // Once an incomplete frame has been staged, ring bytes are continuations of
-        // that prefix and must never be surfaced as a standalone sequence.
+        // Ring bytes continue any staged frame; never surface them as a standalone sequence.
         if (_staging is not null && _staging.WrittenCount != 0)
             return TryCreateStagedReadResult(requireAdditionalStagingData, out result);
         return TryCreateReadResult(out result);
