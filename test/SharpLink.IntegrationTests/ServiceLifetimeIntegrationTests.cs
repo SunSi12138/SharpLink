@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Reflection;
+using SharpLink.UnitTests.Runtime;
 
 namespace SharpLink.IntegrationTests;
 
@@ -230,6 +231,76 @@ public sealed class ServiceLifetimeIntegrationTests
         await client.StopAsync();
         await server.StopAsync(TimeSpan.FromSeconds(2));
         await serverCancellation.CancelAsync();
+        await IgnoreStopAsync(serverTask);
+    }
+
+    [Test]
+    [NotInParallel]
+    public async Task ServerDeadlineShouldWinWhileOnlyCallScopeDisposalIsPending()
+    {
+        CallLifetimeProbe.Reset();
+        var tail = CallLifetimeProbe.ArmTail(fault: false, synchronousHandler: true);
+        var serverClock = new ManualTimeProvider();
+        var clientClock = new ManualTimeProvider();
+        var timeout = TimeSpan.FromSeconds(2);
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        using var shutdown = new CancellationTokenSource();
+        var builder = SharpLinkServerBuilder.Create()
+            .UseTimeProvider(serverClock)
+            .UseTcp(0, IPAddress.Loopback);
+        var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
+        await using var server = (SharpLinkServer)builder.Build();
+        var serverTask = server.RunUntilStoppedAsync(shutdown.Token).AsTask();
+        await using var client = SharpClientBuilder.Create()
+            .UseTimeProvider(clientClock)
+            .UseRequestTimeout(timeout)
+            .UseTcp(IPAddress.Loopback.ToString(), port)
+            .Build();
+        await client.ConnectAsync(guard.Token);
+        var service = await client.PrepareTestServiceAsync<ICallLifetimeProbe>();
+        var connection = ServerRegistryTestAccessor.ActiveConnections(server).Values.Single();
+        var invocation = service.GetGatedInstanceIdAsync().AsTask();
+        long requestId;
+        try
+        {
+            var handler = await tail.HandlerEntered.Task.WaitAsync(guard.Token);
+            var cleanup = await tail.DisposalEntered.Task.WaitAsync(guard.Token);
+            requestId = connection.LastAcceptedRequestId;
+            Ensure(ReferenceEquals(handler, cleanup) && !tail.ReleaseHandler.Task.IsCompleted,
+                "the handler has already returned synchronously, with only disposal still pending");
+            await WaitUntilAsync(() => connection.CallCancellations.TryGetValue(requestId, out var call) &&
+                call.HasReadyInvocationForDiagnostics);
+            serverClock.Advance(timeout);
+            await WaitUntilAsync(() => connection.CallCancellations.TryGetValue(requestId, out var call) &&
+                call.Reason == ServerCallCancellationReason.DeadlineExceeded);
+            Ensure(!invocation.IsCompletedSuccessfully && CallLifetimeProbe.Disposed == 0 &&
+                server.ActiveCallCountForDiagnostics == 1 && connection.ActiveCalls == 1 &&
+                connection.NStudyBindings.Snapshot().Users == 1,
+                "actual server expiry cannot return the binding, permit or scope while disposal awaits");
+        }
+        finally
+        {
+            tail.ReleaseDisposal.TrySetResult();
+        }
+        await WaitUntilAsync(() => connection.ActiveCalls == 0 && server.ActiveCallCountForDiagnostics == 0 &&
+            connection.NStudyBindings.Snapshot().Users == 0 && !connection.CallCancellations.TryGetValue(requestId, out _));
+        Ensure(CallLifetimeProbe.Disposed == 1, "the expired call's scope is disposed exactly once");
+
+        // A later response on the same ordered TCP session would follow any erroneous late success.
+        Ensure(await service.GetInstanceIdAsync().AsTask().WaitAsync(guard.Token) == 2 &&
+            !invocation.IsCompletedSuccessfully, "no success escapes after the expired call's disposal");
+        clientClock.Advance(timeout);
+        try
+        {
+            _ = await invocation.WaitAsync(guard.Token);
+            Ensure(false, "the expired call must not return a result");
+        }
+        catch (SharpLinkException exception) when (exception.Code == SharpLinkErrorCode.DeadlineExceeded)
+        {
+        }
+        await client.StopAsync();
+        await server.StopAsync(TimeSpan.FromSeconds(2));
+        await shutdown.CancelAsync();
         await IgnoreStopAsync(serverTask);
     }
 
@@ -564,9 +635,9 @@ public sealed class CallLifetimeProbe : ICallLifetimeProbe, IAsyncDisposable
 
     internal static void ReleaseStream() => Volatile.Read(ref _streamRelease).TrySetResult();
 
-    internal static LeaseTail ArmTail(bool fault)
+    internal static LeaseTail ArmTail(bool fault, bool synchronousHandler = false)
     {
-        var tail = new LeaseTail(fault);
+        var tail = new LeaseTail(fault, synchronousHandler);
         Volatile.Write(ref _armedTail, tail);
         return tail;
     }
@@ -579,7 +650,8 @@ public sealed class CallLifetimeProbe : ICallLifetimeProbe, IAsyncDisposable
             ?? throw new InvalidOperationException("No gated call was requested.");
         var context = SharpLinkCallContext.Current ?? throw new InvalidOperationException("No ambient call context.");
         tail.HandlerEntered.TrySetResult(context);
-        await tail.ReleaseHandler.Task.ConfigureAwait(false);
+        if (!tail.SynchronousHandler)
+            await tail.ReleaseHandler.Task.ConfigureAwait(false);
         if (!ReferenceEquals(context, SharpLinkCallContext.Current))
             throw new InvalidOperationException("The handler lost its call context.");
         if (tail.Fault)
@@ -614,9 +686,10 @@ public sealed class CallLifetimeProbe : ICallLifetimeProbe, IAsyncDisposable
             throw new InvalidOperationException("gated disposal failed");
     }
 
-    internal sealed class LeaseTail(bool fault)
+    internal sealed class LeaseTail(bool fault, bool synchronousHandler)
     {
         internal bool Fault { get; } = fault;
+        internal bool SynchronousHandler { get; } = synchronousHandler;
         internal TaskCompletionSource<SharpLinkCallContextSnapshot> HandlerEntered { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource<SharpLinkCallContextSnapshot> DisposalEntered { get; } =
