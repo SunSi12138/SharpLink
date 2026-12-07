@@ -357,6 +357,30 @@ public partial class ServiceRegistrationTests
             "lease cleanup must retain the service disposal failure");
         Ensure(ContainsMessage(failure, "scope disposal failed"),
             "lease cleanup must retain the scope disposal failure");
+
+        var serviceGate = new GatedFailingScopeFactory("gated service disposal failed");
+        var scopeGate = new GatedFailingScopeFactory("gated provider disposal failed");
+        var asyncLease = new ServiceLease(serviceGate.CreateScope(), scopeGate.CreateScope(), disposeService: true);
+        var pending = CaptureAsync(asyncLease.DisposeAsync);
+        try
+        {
+            await serviceGate.Disposing.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(!pending.IsCompleted && !scopeGate.Disposing.Task.IsCompleted,
+                "the provider scope must not dispose before the service exits");
+            serviceGate.Release.SetResult();
+            await scopeGate.Disposing.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(!pending.IsCompleted,
+                "the lease must still own the provider scope while its disposal is pending");
+        }
+        finally
+        {
+            serviceGate.Release.TrySetResult();
+            scopeGate.Release.TrySetResult();
+            failure = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        Ensure(failure is AggregateException { InnerExceptions: [
+                { Message: "gated service disposal failed" }, { Message: "gated provider disposal failed" }] },
+            "the asynchronous cleanup must preserve both failures in service-before-provider order");
     }
 
     [Test]
@@ -662,14 +686,14 @@ public partial class ServiceRegistrationTests
         public IServiceScope CreateScope() => new ThrowingScope(message);
     }
 
-    private sealed class GatedFailingScopeFactory : IServiceScopeFactory
+    private sealed class GatedFailingScopeFactory(string message = "scope cleanup failed") : IServiceScopeFactory
     {
         internal TaskCompletionSource Disposing { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public IServiceScope CreateScope() => new Scope(this);
+        public IServiceScope CreateScope() => new Scope(this, message);
 
-        private sealed class Scope(GatedFailingScopeFactory owner) : IServiceScope, IAsyncDisposable
+        private sealed class Scope(GatedFailingScopeFactory owner, string message) : IServiceScope, IAsyncDisposable
         {
             public IServiceProvider ServiceProvider { get; } = new EmptyServiceProvider();
 
@@ -679,7 +703,7 @@ public partial class ServiceRegistrationTests
             {
                 owner.Disposing.TrySetResult();
                 await owner.Release.Task.ConfigureAwait(false);
-                throw new InvalidOperationException("scope cleanup failed");
+                throw new InvalidOperationException(message);
             }
         }
     }
