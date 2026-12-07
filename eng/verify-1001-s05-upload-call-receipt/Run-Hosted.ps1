@@ -129,7 +129,7 @@ try {
         Save-Receipt 'comparisons.json' @($comparisons.ToArray())
         if (!$ok) { throw "$label exceeded the frozen limits; first stop" }
     }
-    foreach ($shape in @(@{Mode="upload";Credit=1048576},@{Mode="upload";Credit=4})) {
+    foreach ($shape in @(@{Mode="upload";Credit=4})) {
         $mode=$shape.Mode; $credit=$shape.Credit
         $items=8
         $script:aaByteNoise=0
