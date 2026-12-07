@@ -455,6 +455,9 @@ internal sealed partial class SharpLinkServer
                 requestCancellationMap, connection, callContext, metadata, method,
                 cancellationToken, requestPermit);
 
+    // Both concrete permit types are server-owned. The read loop, queued admission
+    // and persistent decode consume the resulting receipt exactly once.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask AwaitDispatchRpcNoReturnCoreAsync<TOwner>(
         ValueTask invokeTask,
         RpcSession session,
