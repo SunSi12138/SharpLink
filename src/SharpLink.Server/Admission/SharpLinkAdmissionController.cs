@@ -481,27 +481,32 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
         RpcDeadline deadline,
         CancellationToken cancellationToken)
     {
-        var started = _timeProvider.GetTimestamp();
-        var queueDeadline = RpcDeadline.Create(
-            _maxQueueDelay,
-            started,
-            _timeProvider.TimestampFrequency);
-        var deadlineLimitsWait =
-            deadline.HasValue && deadline.WouldExpireBeforeOrAt(_maxQueueDelay, _timeProvider);
-        var waitDeadline = deadlineLimitsWait ? deadline : queueDeadline;
-        var waitDelay = waitDeadline.GetRemaining(_timeProvider);
-        using var timeoutCancellation = waitDelay <= TimeSpan.Zero
-            ? new CancellationTokenSource()
-            : new CancellationTokenSource(waitDelay, _timeProvider);
-        if (waitDelay <= TimeSpan.Zero)
-            timeoutCancellation.Cancel();
-        using var waitCancellation = CancellationTokenSource.CreateLinkedTokenSource(
-            cancellationToken,
-            _kernel.DrainingToken,
-            timeoutCancellation.Token);
-
+        long started = 0;
+        CancellationTokenSource? timeoutCancellation = null;
+        CancellationTokenSource? waitCancellation = null;
         try
         {
+            // The retained queue slot belongs to this method before it samples
+            // the clock or arms a potentially user-supplied timer.
+            started = _timeProvider.GetTimestamp();
+            var queueDeadline = RpcDeadline.Create(
+                _maxQueueDelay,
+                started,
+                _timeProvider.TimestampFrequency);
+            var deadlineLimitsWait =
+                deadline.HasValue && deadline.WouldExpireBeforeOrAt(_maxQueueDelay, _timeProvider);
+            var waitDeadline = deadlineLimitsWait ? deadline : queueDeadline;
+            var waitDelay = waitDeadline.GetRemaining(_timeProvider);
+            timeoutCancellation = waitDelay <= TimeSpan.Zero
+                ? new CancellationTokenSource()
+                : new CancellationTokenSource(waitDelay, _timeProvider);
+            if (waitDelay <= TimeSpan.Zero)
+                timeoutCancellation.Cancel();
+            waitCancellation = CancellationTokenSource.CreateLinkedTokenSource(
+                cancellationToken,
+                _kernel.DrainingToken,
+                timeoutCancellation.Token);
+
             while (true)
             {
                 RateLimitLease waitedLease;
@@ -567,10 +572,18 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
         }
         finally
         {
-            _kernel.ReleaseQueue(retainedBytes);
-            SharpLinkTelemetry.RecordAdmissionQueueDuration(
-                _timeProvider.GetElapsedTime(started));
-            request.Dispose();
+            using var timeoutToDispose = timeoutCancellation;
+            using var waitToDispose = waitCancellation;
+            try
+            {
+                _kernel.ReleaseQueue(retainedBytes);
+                if (waitCancellation is not null)
+                    SharpLinkTelemetry.RecordAdmissionQueueDuration(_timeProvider.GetElapsedTime(started));
+            }
+            finally
+            {
+                request.Dispose();
+            }
         }
     }
 
