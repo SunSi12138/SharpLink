@@ -9,7 +9,7 @@ $hosted = $env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'githu
 if (!$hosted -and !$PrepareOnly) { throw 'Timed peer roles may only run on a GitHub-hosted Windows runner.' }
 if (!$OutputBase) { $OutputBase = $env:RUNNER_TEMP }
 if (!$OutputBase) { throw 'Set a separate output root for any local build-only check.' }
-$root = Join-Path $OutputBase "transport-t05-native1-$Lane"
+$root = Join-Path $OutputBase "transport-t05-native1-split-$Lane"
 if (Test-Path -LiteralPath $root) { throw "Preserve existing receipts: $root" }
 $receipts = Join-Path $root 'receipts'
 [void][IO.Directory]::CreateDirectory($receipts)
@@ -22,9 +22,11 @@ $patch = Join-Path $PSScriptRoot "$Lane.patch"
 $archive = Join-Path $root 'stock.tar'
 $env:DOTNET_TieredCompilation = '0'
 $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
-$spec = [ordered]@{Profile='shm-batch-native1-c8'; Fixture='SharpLink.LocalAllocation'; N=8192; Tail=4096
-    AuditN=2048; AuditTail=1024; C=8; ConfiguredLatencyMs=2; NativeDueMs=1; Threshold=16384}
-$limits = [ordered]@{MinQpsRatio=0.97; MaxCpuRatio=1.03; MaxP99Ratio=1.10; MinSavingBPerRpc=8.0;
+$spec = [ordered]@{Profile='shm-batch-native1-c8'; Fixture='SharpLink.LocalAllocation'; N=4096; Blocks=4; Warmup=4096
+    AuditN=1024; C=8; ConfiguredLatencyMs=2; NativeDueMs=1; Threshold=16384}
+$limits = [ordered]@{MinQpsRatio=0.97; MaxCpuRatio=1.03; MaxStockSpread=0.03;
+    ProbeSamples=16; ProbeAgreement=13; FineAtMostMs=4.0; CoarseAtLeastMs=8.0;
+    MinimumMatchedBlocks=3; MinimumCpuSecondsPerArm=1.5;
     MinNativeOnePerRpc=0.08; MinOneOfAllTimedEnds=0.90; MaxExposureDeltaPerRpc=0.018}
 $cells = [Collections.Generic.List[object]]::new()
 $audits = [Collections.Generic.List[object]]::new()
@@ -80,8 +82,33 @@ function Dispose-Peer([Diagnostics.Process]$peer) {
     } finally { $peer.Dispose() }
 }
 
+function Get-Probe($samples,[double]$frequency) {
+    if (@($samples).Count -ne $limits.ProbeSamples -or @($samples | Where-Object { $_ -le 0 }).Count) {
+        throw 'Missing external native one-shot probe samples'
+    }
+    $ms = @($samples | ForEach-Object { 1000.0 * $_ / $frequency })
+    $fine = @($ms | Where-Object { $_ -le $limits.FineAtMostMs }).Count
+    $coarse = @($ms | Where-Object { $_ -ge $limits.CoarseAtLeastMs }).Count
+    $ordered = @($ms | Sort-Object)
+    [pscustomobject]@{
+        Mode=if($coarse -ge $limits.ProbeAgreement){'coarse'}elseif($fine -ge $limits.ProbeAgreement){'fine'}else{'mixed'}
+        MedianMs=($ordered[7]+$ordered[8])/2.0
+        Fine=$fine;Coarse=$coarse
+    }
+}
+
+function Get-Cadence($window,[double]$frequency) {
+    $before=Get-Probe $window.CadenceBefore $frequency
+    $after=Get-Probe $window.CadenceAfter $frequency
+    [pscustomobject]@{
+        Mode=if($before.Mode -eq $after.Mode){$before.Mode}else{'mixed'}
+        Before=$before
+        After=$after
+    }
+}
+
 function Invoke-Cell([string]$exe, [string]$name, [string]$arm, [bool]$audit=$false) {
-    $mode = if ($audit) { 'hosted-audit' } else { 'hosted-formal' }
+    $mode = if ($audit) { 'hosted-split-audit' } else { 'hosted-split' }
     $folder = Join-Path $receipts $name
     [void][IO.Directory]::CreateDirectory($folder)
     $prefix = 'Local\SharpLinkHostedTransport-' + [guid]::NewGuid().ToString('N') + '-'
@@ -109,14 +136,15 @@ function Invoke-Cell([string]$exe, [string]$name, [string]$arm, [bool]$audit=$fa
     $cj = Get-Content -Raw -LiteralPath (Join-Path $folder 'client.json') | ConvertFrom-Json
     $sj = Get-Content -Raw -LiteralPath (Join-Path $folder 'server.json') | ConvertFrom-Json
     $link = Get-Content -Raw -LiteralPath (Join-Path $folder 'endpoint.txt')
-    $expected = 'cold,warmup,warm-control,warm-injection,control,injection,raw-1,latency'
+    $blockCount = if ($audit) { 1 } else { $spec.Blocks }
+    $expected = @('cold','warmup','warm-control','warm-injection','control','injection') + @(1..$blockCount | ForEach-Object { "raw-$_" })
     if ($cj.Meta.Pid -ne $cp -or $sj.Meta.Pid -ne $sp -or $cj.Meta.PhysicalSession -ne $sj.Meta.PhysicalSession -or
         $cj.SystemClock -ne $true -or $sj.SystemClock -ne $true -or
         $cj.PositiveItem -ne ($arm -eq 'B') -or $sj.PositiveItem -ne ($arm -eq 'B') -or
         [Guid]$cj.Meta.PhysicalSession -eq [Guid]::Empty -or $cj.Meta.Runtime -ne $sj.Meta.Runtime -or
         $cj.Meta.Mask -ne $sj.Meta.Mask -or $cj.Meta.Processors -ne $sj.Meta.Processors -or
         $cj.Meta.Frequency -le 0 -or $cj.Meta.Frequency -ne $sj.Meta.Frequency -or
-        ($cj.Windows.Kind -join ',') -ne $expected -or ($sj.Windows.Kind -join ',') -ne $expected -or
+        ($cj.Windows.Kind -join ',') -ne ($expected -join ',') -or ($sj.Windows.Kind -join ',') -ne ($expected -join ',') -or
         @(@($cj.Meta,$sj.Meta) | Where-Object {
             $_.Mode -ne $spec.Profile -or $_.Transport -ne 'Windows SHM' -or $_.SharedMemoryName -ne $link -or
             ($_.BatchMaxLatencyMs -ne $spec.ConfiguredLatencyMs -or $_.BatchSizeThreshold -ne $spec.Threshold) -or $_.Concurrency -ne $spec.C -or $_.Tiering -ne '0' -or
@@ -124,60 +152,63 @@ function Invoke-Cell([string]$exe, [string]$name, [string]$arm, [bool]$audit=$fa
         }).Count -or @($cj.Windows + $sj.Windows | Where-Object { !$_.Valid }).Count) {
         throw "$name did not verify the hosted SHM shape, controls, counts and drain"
     }
-    $n=if ($audit) {$spec.AuditN} else {$spec.N}
-    $tailN=if ($audit) {$spec.AuditTail} else {$spec.Tail}
-    $a=$cj.Windows[-2]; $b=$sj.Windows[-2]
-    $x=$cj.Windows[-1]; $y=$sj.Windows[-1]
-    if ($a.Kind -ne 'raw-1' -or $b.Kind -ne 'raw-1' -or $a.Success -ne $n -or
-        $b.Handler.Calls -ne $n -or $a.Expected -ne $n -or $b.Expected -ne $n -or
-        $a.LogicalTicks -le 0 -or !$a.Raw.Final.SharedMemoryReadWait -or !$b.Raw.Final.SharedMemoryReadWait -or
-        $x.Success -ne $tailN -or $y.Handler.Calls -ne $tailN -or $x.Latency.Count -ne $tailN -or
-        $x.Latency.P99.High -le 0 -or $x.Latency.P999.High -ge [long]::MaxValue) {
-        throw "$name missing exact completions, physical drain, or usable tail window"
-    }
-    $exposure = foreach ($entry in @(@{Role='client';Raw=$a;Tail=$x},@{Role='server';Raw=$b;Tail=$y})){
-        foreach ($phase in 'Raw','Tail'){
-            $window=$entry[$phase]; $ops=$window.Expected
-            $v=$window.NativeTimerAudit
+    $n=if($audit){$spec.AuditN}else{$spec.N}
+    $hz=$cj.Meta.Frequency
+    $blocks = for($i=1;$i -le $blockCount;$i++){
+        $a=$cj.Windows[5+$i];$b=$sj.Windows[5+$i]
+        if ($a.Kind -ne "raw-$i" -or $b.Kind -ne "raw-$i" -or $a.Success -ne $n -or
+            $b.Handler.Calls -ne $n -or $a.Expected -ne $n -or $b.Expected -ne $n -or
+            $a.LogicalTicks -le 0 -or !$a.Raw.Final.SharedMemoryReadWait -or !$b.Raw.Final.SharedMemoryReadWait -or
+            $a.Raw.CpuTicks -le 0 -or $b.Raw.CpuTicks -le 0) {
+            throw "$name raw-$i has no exact completions, physical drain or usable CPU totals"
+        }
+        $clientMode=Get-Cadence $a $hz
+        $serverMode=Get-Cadence $b $hz
+        $exposure=foreach($entry in @(@{Role='client';Window=$a},@{Role='server';Window=$b})){
+            $v=$entry.Window.NativeTimerAudit
             if (!$audit) {
                 if ($null -ne $v) {throw "$name has an audit overlay in a measured peer"}
                 continue
             }
             if (@($v).Count -ne 8 -or @($v|Where-Object {$_ -lt 0}).Count -ne 0) {
-                throw "$name missing monotonic native measurements on $($entry.Role) $phase"
+                throw "$name missing monotonic native measurements on $($entry.Role)"
             }
             $timed=$v[2]+$v[3]+$v[4]
             if ($v[0] -ne $v[2] -or $v[1] -ne $v[3]) {throw "$name native winners did not match pump flush decisions"}
             [pscustomobject]@{
-                Role=$entry.Role;Phase=$phase;Completed=$ops;NativeOne=$v[0];NativeOther=$v[1]
-                NativeOnePerRpc=$v[0]/[double]$ops; PumpImmediate=$v[4]; ProducerWakes=$v[5]
-                DropsBeforeLower=$v[6]; WinsBeforeNativeUpper=$v[7]
+                Role=$entry.Role;Completed=$n;NativeOne=$v[0];NativeOther=$v[1]
+                NativeOnePerRpc=$v[0]/[double]$n;PumpImmediate=$v[4];ProducerWakes=$v[5]
+                DropsBeforeLower=$v[6];WinsBeforeNativeUpper=$v[7]
                 NaturalShare=if($timed){$v[2]/[double]$timed}else{0.0}
-                Valid=($timed -gt 0 -and $v[0] -ge ($limits.MinNativeOnePerRpc*$ops) -and
+                Valid=($timed -gt 0 -and $v[0] -ge ($limits.MinNativeOnePerRpc*$n) -and
                     $v[2]/[double]$timed -ge $limits.MinOneOfAllTimedEnds -and $v[7] -eq 0)
             }
+        }
+        [pscustomobject]@{
+            Index=$i;Completed=$n;LogicalTicks=$a.LogicalTicks;ClientCpuTicks=$a.Raw.CpuTicks;ServerCpuTicks=$b.Raw.CpuTicks
+            ClientBytes=$a.Raw.Bytes;ServerBytes=$b.Raw.Bytes;AfterLogicalBytes=$a.Raw.TailBytes+$b.Raw.TailBytes
+            Qps=$n*[double]$hz/$a.LogicalTicks;CpuUsPerRpc=($a.Raw.CpuTicks+$b.Raw.CpuTicks)/(10.0*$n)
+            Mode="$($clientMode.Mode)/$($serverMode.Mode)";ClientCadence=$clientMode;ServerCadence=$serverMode
+            Exposure=@($exposure)
         }
     }
     [pscustomobject]@{
         Cell=$name;Arm=$arm;ProofOnly=$audit;Runtime=$cj.Meta.Runtime;Mask=$cj.Meta.Mask;Processors=$cj.Meta.Processors
-        Frequency=$cj.Meta.Frequency;Completed=$n;LogicalTicks=$a.LogicalTicks;ClientCpuTicks=$a.Raw.CpuTicks;ServerCpuTicks=$b.Raw.CpuTicks
-        ClientBytes=$a.Raw.Bytes;ServerBytes=$b.Raw.Bytes;BPerRpc=($a.Raw.Bytes+$b.Raw.Bytes)/[double]$n
-        Qps=$n*[double]$cj.Meta.Frequency/$a.LogicalTicks;CpuUsPerRpc=($a.Raw.CpuTicks+$b.Raw.CpuTicks)/(10.0*$n)
-        P99Us=$x.Latency.P99.High*1e6/$cj.Meta.Frequency;P999Us=$x.Latency.P999.High*1e6/$cj.Meta.Frequency
-        SystemClock=$cj.SystemClock;PositiveItems=@($cj.PositiveItem,$sj.PositiveItem);Exposure=@($exposure)
-        AfterLogicalBytes=$a.Raw.TailBytes+$b.Raw.TailBytes
+        Frequency=$hz;Blocks=@($blocks);SystemClock=$cj.SystemClock;PositiveItems=@($cj.PositiveItem,$sj.PositiveItem)
         Cold=[ordered]@{Completed=$cj.Windows[0].Success;ClientBytes=$cj.Windows[0].Raw.Bytes;ServerBytes=$sj.Windows[0].Raw.Bytes}
     }
 }
 
 function Compare-Audit($a,$b,[string]$order){
-    $rows = for($i=0;$i -lt 4;$i++){
-        $x=$a.Exposure[$i]; $y=$b.Exposure[$i]
-        if($x.Role -ne $y.Role -or $x.Phase -ne $y.Phase){throw "$order exposure fixture mismatch"}
-        [pscustomobject]@{Role=$x.Role;Phase=$x.Phase;A=$x;B=$y;Comparable=($x.Valid -and $y.Valid -and
+    $rows = for($i=0;$i -lt 2;$i++){
+        $x=$a.Blocks[0].Exposure[$i];$y=$b.Blocks[0].Exposure[$i]
+        if ($x.Role -ne $y.Role){throw "$order exposure fixture mismatch"}
+        [pscustomobject]@{Role=$x.Role;A=$x;B=$y;Comparable=($x.Valid -and $y.Valid -and
             [Math]::Abs($x.NativeOnePerRpc-$y.NativeOnePerRpc) -le $limits.MaxExposureDeltaPerRpc)}
     }
-    [pscustomobject]@{Order=$order;Rows=$rows;Comparable=(@($rows|Where-Object {!$_.Comparable}).Count -eq 0)}
+    [pscustomobject]@{Order=$order;Modes=@($a.Blocks[0].Mode,$b.Blocks[0].Mode);
+        Rows=$rows;Comparable=(@($rows|Where-Object {!$_.Comparable}).Count -eq 0)}
+
 }
 
 try {
@@ -188,9 +219,10 @@ try {
         Lane=$Lane;Base=$base;ParentTree=$tree;ExactPRHead=$product;SourceHead=(git -C $repo rev-parse HEAD)
         Spec=$spec;Limits=$limits;RunId=$env:GITHUB_RUN_ID;RunAttempt=$env:GITHUB_RUN_ATTEMPT
         RunnerName=$env:RUNNER_NAME;ImageOS=$env:ImageOS;ImageVersion=$env:ImageVersion;Sdk=(dotnet --version)
-        PerfOrder='AB BA AB BA; sums by order, each fresh physical session; full raw records retained'
+        PerfOrder='AB then BA, each arm keeps one physical session through four steady slices; per-role native dispatch verified before and after every slice; all slices retained'
         Audit='Independent AB and BA companions first, same sessions/shape but separate builds; native 1ms timer wins must match timer-driven batch flushes. Candidate upper bound is post-Change native tick plus exact due; no before-bound win qualifies. Formal builds have no audit type.'
-        Measure='Process.TotalProcessorTime across both peers, whole 8192-RPC window; exact GC.GetTotalAllocatedBytes outside drain; separate 4096-RPC P99'
+        Measure='Separate QPS/CPU follow-up: original P99 retained. Whole 4096-RPC process CPU/elapsed slices, external probes outside timed brackets; never manipulate host timer resolution.'
+        Control='Primary coarse/coarse in both peers of both arms, same ordinal. Show all results, and check worst directional B CPU and QPS versus best directional stock CPU and QPS; A/A directional spread retained.'
     })
     git -C $repo diff --quiet $base HEAD -- src test/SharpLink.UnitTests
     if ($LASTEXITCODE -ne 0){throw 'Fixture changes stock product or existing unit tests'}
@@ -206,18 +238,12 @@ try {
     $a2=Invoke-Cell $ab 'audit-02-BA-A' A $true; $audits.Add($a2)
     $witness=@((Compare-Audit $a1 $b1 AB),(Compare-Audit $a2 $b2 BA))
     if (@($witness|Where-Object {!$_.Comparable}).Count) {$decision='HOSTED_NATIVE_EXPOSURE_MISMATCH';return}
-    for($i=0;$i -lt 4;$i++){
-        $order=if($i % 2 -eq 0){'AB'}else{'BA'}
-        $id=($i+1).ToString('00')+'-'+$order
-        if($order -eq 'AB'){
-            $cells.Add((Invoke-Cell $a0 "$id-A" A))
-            $cells.Add((Invoke-Cell $b0 "$id-B" B))
-        }else{
-            $cells.Add((Invoke-Cell $b0 "$id-B" B))
-            $cells.Add((Invoke-Cell $a0 "$id-A" A))
-        }
-    }
-    $decision='HOSTED_NATIVE_1MS_EXACT_CAPTURED'
+    $cells.Add((Invoke-Cell $a0 '01-AB-A' A))
+    $cells.Add((Invoke-Cell $b0 '01-AB-B' B))
+    $cells.Add((Invoke-Cell $b0 '02-BA-B' B))
+    $cells.Add((Invoke-Cell $a0 '02-BA-A' A))
+    $decision='HOSTED_NATIVE_1MS_STEADY_CAPTURED'
+
 } catch {
     $failure=$_.ToString()
     throw

@@ -1,4 +1,4 @@
-name: T05 df0f81d2 exact parent native one-millisecond SHM
+name: T05 df0f81d2 cadence-matched steady Windows SHM
 on:
   push:
     branches: [codex/1001-t05-native1-df0f81d2-20261208]
@@ -22,13 +22,13 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-dotnet
-      - name: Native expiry witness then uninstrumented interleaved pairs
+      - name: Native expiry witness and same-session cadence split
         run: ./eng/perf/1001-t05-positive-timer/Run-Hosted.ps1 -Lane ${{ matrix.lane }}
       - name: Preserve raw successes and failures
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: transport-t05-native1-${{ matrix.lane }}
-          path: ${{ runner.temp }}/transport-t05-native1-${{ matrix.lane }}/receipts/
+          name: transport-t05-native1-split-${{ matrix.lane }}
+          path: ${{ runner.temp }}/transport-t05-native1-split-${{ matrix.lane }}/receipts/
           if-no-files-found: warn
           retention-days: 14
