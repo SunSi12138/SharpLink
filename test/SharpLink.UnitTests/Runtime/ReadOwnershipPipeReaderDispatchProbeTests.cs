@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Diagnostics;
 using System.IO.Pipelines;
 using System.Threading.Tasks.Sources;
 
@@ -60,59 +59,8 @@ public class ReadOwnershipPipeReaderDispatchProbeTests
             return;
         }
 
-        var start = new ProcessStartInfo
-        {
-            FileName = Environment.ProcessPath ?? throw new InvalidOperationException("No process executable path."),
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true
-        };
-        if (string.Equals(Path.GetFileNameWithoutExtension(start.FileName), "dotnet", StringComparison.OrdinalIgnoreCase))
-            start.ArgumentList.Add(typeof(ReadOwnershipPipeReaderDispatchProbeTests).Assembly.Location);
-        start.ArgumentList.Add("--treenode-filter");
-        start.ArgumentList.Add("/*/*/ReadOwnershipPipeReaderDispatchProbeTests/*");
-        start.Environment[ProbeEnvironmentVariable] = scenario;
-        // The parent may be launched by dotnet-trace in startup-suspend mode.
-        // A probe is a separate process, not a second client of the parent's
-        // one-shot diagnostic port. Keep its ordinary diagnostics enabled.
-        start.Environment.Remove("DOTNET_DiagnosticPorts");
-        start.Environment.Remove("COMPlus_DiagnosticPorts");
-        start.Environment.Remove("DOTNET_DefaultDiagnosticPortSuspend");
-        start.Environment.Remove("COMPlus_DefaultDiagnosticPortSuspend");
-        // A regression such as stack overflow should not create a multi-gigabyte dump in CI.
-        start.Environment["DOTNET_DbgEnableMiniDump"] = "0";
-        start.Environment["COMPlus_DbgEnableMiniDump"] = "0";
-
-        using var child = Process.Start(start) ?? throw new InvalidOperationException("Could not start dispatch probe.");
-        var stdout = child.StandardOutput.ReadToEndAsync();
-        var stderr = child.StandardError.ReadToEndAsync();
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(60));
-        var timedOut = false;
-        try
-        {
-            await child.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
-        {
-            timedOut = true;
-        }
-        finally
-        {
-            if (!child.HasExited)
-            {
-                child.Kill(entireProcessTree: true);
-                await child.WaitForExitAsync().ConfigureAwait(false);
-            }
-        }
-
-        var output = await stdout.ConfigureAwait(false);
-        var errors = await stderr.ConfigureAwait(false);
-        var expectedMarker = SuccessLine(scenario);
-        Ensure(!timedOut && child.ExitCode == 0 &&
-            ContainsLine(output, expectedMarker) && !output.Contains(FailureMarker, StringComparison.Ordinal),
-            $"Dispatch probe '{scenario}' failed (timeout={timedOut}, exit={child.ExitCode}).\nstdout:\n{output}\nstderr:\n{errors}");
+        await ReadOwnershipProbeProcess.RequireAsync("/*/*/ReadOwnershipPipeReaderDispatchProbeTests/*",
+            ProbeEnvironmentVariable, scenario, SuccessLine(scenario), FailureMarker, cancellationToken).ConfigureAwait(false);
     }
 
     private static void RunDispatchProbe(string scenario)
@@ -135,12 +83,12 @@ public class ReadOwnershipPipeReaderDispatchProbeTests
                 case "late-backlog": RunLateNotificationBacklog(); break;
                 default: throw new InvalidOperationException($"Unknown dispatch probe '{scenario}'.");
             }
-            WriteProbeLine(SuccessLine(scenario));
+            ReadOwnershipProbeProcess.WriteLine(SuccessLine(scenario));
             ChildCompletion.TrySetResult();
         }
         catch (Exception exception)
         {
-            WriteProbeLine($"{FailureMarker}|scenario={scenario}|exception={exception}");
+            ReadOwnershipProbeProcess.WriteLine($"{FailureMarker}|scenario={scenario}|exception={exception}");
             ChildCompletion.TrySetException(exception);
         }
     }
@@ -440,24 +388,6 @@ public class ReadOwnershipPipeReaderDispatchProbeTests
 
     private static string SuccessLine(string scenario)
         => $"{SuccessMarker}|scenario={scenario}|fatal=false";
-
-    private static bool ContainsLine(string output, string expected)
-    {
-        using var lines = new StringReader(output);
-        while (lines.ReadLine() is { } line)
-        {
-            if (string.Equals(line, expected, StringComparison.Ordinal))
-                return true;
-        }
-        return false;
-    }
-
-    private static void WriteProbeLine(string line)
-    {
-        // TUnit may capture Console.Out in the child; write the process protocol directly.
-        using var output = new StreamWriter(Console.OpenStandardOutput()) { AutoFlush = true };
-        output.WriteLine(line);
-    }
 
     private sealed class PumpTaskScheduler : TaskScheduler, IDisposable
     {
