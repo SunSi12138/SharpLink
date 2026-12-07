@@ -323,8 +323,7 @@ internal sealed partial class RpcSession
                             // rechecks the original batch window; only the last timer slice
                             // under the same policy can expire it.
                             var delay = remaining > MaximumTimerDelay ? MaximumTimerDelay : remaining;
-                            var wait = _wakeup.WaitForBatchAsync(
-                                _timeProvider, delay, policy.MaxLatency, deadline, out var reusable);
+                            var wait = _wakeup.WaitForBatchAsync(_timeProvider, delay, policy.MaxLatency, out var reusable);
                             var woke = await wait.ConfigureAwait(false);
                             if (reusable && woke)
                                 _wakeup.DisarmReusablePositiveWait();

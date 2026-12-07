@@ -15,7 +15,7 @@ public sealed class ReusablePositiveDeadlineTests
         long ReadMilliseconds() => clock.GetTimestamp() / TimeSpan.TicksPerMillisecond;
         try
         {
-            var old = signal.WaitForReusablePositiveAsync(clock, TimeSpan.FromMilliseconds(5), At(clock, 5), ReadMilliseconds);
+            var old = signal.WaitForReusablePositiveAsync(clock, TimeSpan.FromMilliseconds(5), ReadMilliseconds);
             var timer = CaptureOwner(signal);
             clock.Advance(TimeSpan.FromMilliseconds(1));
             signal.Signal();
@@ -23,7 +23,7 @@ public sealed class ReusablePositiveDeadlineTests
             signal.DisarmReusablePositiveWait();
             Ensure(clock.EarliestTimerTimestamp == long.MaxValue, "the old scheduled timer must be disabled");
 
-            var current = signal.WaitForReusablePositiveAsync(clock, TimeSpan.FromMilliseconds(12), At(clock, 12), ReadMilliseconds);
+            var current = signal.WaitForReusablePositiveAsync(clock, TimeSpan.FromMilliseconds(12), ReadMilliseconds);
             Ensure(ReferenceEquals(timer, CaptureOwner(signal)) && clock.CreatedTimerCount == 1,
                 "the next wait must reuse the same one-shot");
             Fire(timer);
@@ -41,25 +41,21 @@ public sealed class ReusablePositiveDeadlineTests
     }
 
     [Test]
-    public async Task AnEarlyDeliveryCannotLoseTheOnlyRemainingWake()
+    public async Task AChangePausedBeforeSamplingCannotLoseItsGenuineCallback()
     {
-        var clock = new ManualTimeProvider();
+        var clock = new SharpLinkTimerChangeRaceTests.AdvancingOnChangeTimeProvider(TimeSpan.FromMilliseconds(2));
         var signal = new WakeupSignal();
         long ReadMilliseconds() => clock.GetTimestamp() / TimeSpan.TicksPerMillisecond;
         try
         {
-            var pending = signal.WaitForReusablePositiveAsync(clock, TimeSpan.FromMilliseconds(5), At(clock, 5), ReadMilliseconds);
-            var owner = CaptureOwner(signal);
-            clock.Advance(TimeSpan.FromMilliseconds(3.5));
-            var timer = CaptureTimer(owner);
-            timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
-            Fire(owner);
-            Ensure(!pending.IsCompleted && clock.EarliestTimerTimestamp == TimeSpan.FromMilliseconds(5).Ticks,
-                "rearming must keep the wait alive without giving it a new window");
-            clock.Advance(TimeSpan.FromMilliseconds(1));
-            Ensure(!pending.IsCompleted, "the premature callback must not expire the current arm");
-            clock.Advance(TimeSpan.FromMilliseconds(0.5));
-            Ensure(pending.IsCompleted && !await pending, "the exact token expires at the original deadline");
+            var wait = signal.WaitForReusablePositiveAsync(clock, TimeSpan.FromMilliseconds(5), ReadMilliseconds);
+            var nativeDue = TimeSpan.FromMilliseconds(7).Ticks;
+            Ensure(clock.EarliestTimerTimestamp == nativeDue, "the native clock was sampled after the 2 ms pause");
+            clock.FireAfterAdvancingWithoutTimers(TimeSpan.FromMilliseconds(2));
+            Ensure(!wait.IsCompleted && clock.FiniteChangeCount == 1 && clock.EarliestTimerTimestamp == nativeDue,
+                "a stale callback at 4 ms must leave the genuine one-shot installed");
+            clock.AdvanceScheduledTimers(TimeSpan.FromMilliseconds(3));
+            Ensure(wait.IsCompleted && !await wait, "the genuine callback at 7 ms must not be discarded");
         }
         finally
         {
@@ -76,7 +72,7 @@ public sealed class ReusablePositiveDeadlineTests
         try
         {
             clock.Advance(TimeSpan.FromMilliseconds(0.75));
-            var wait = signal.WaitForReusablePositiveAsync(clock, TimeSpan.FromMilliseconds(5), At(clock, 5), ReadMilliseconds);
+            var wait = signal.WaitForReusablePositiveAsync(clock, TimeSpan.FromMilliseconds(5), ReadMilliseconds);
             var owner = CaptureOwner(signal);
             var timer = CaptureTimer(owner);
             // Model TimerQueue consuming a one-shot at native tick 5 although
@@ -98,40 +94,30 @@ public sealed class ReusablePositiveDeadlineTests
     [Arguments(8)]
     public async Task APostChangePauseCannotExtendTheOriginalBatchWindow(int pauseMilliseconds)
     {
-        var clock = new ManualTimeProvider();
-        var signal = new WakeupSignal();
-        var batchBudget = TimeSpan.FromMilliseconds(5);
+        var delay = TimeSpan.FromMilliseconds(5);
         var pause = TimeSpan.FromMilliseconds(pauseMilliseconds);
-        var pauseAfterChange = true;
-        long ReadMilliseconds()
-        {
-            if (pauseAfterChange)
-            {
-                pauseAfterChange = false;
-                Ensure(clock.EarliestTimerTimestamp == batchBudget.Ticks, "Change must install the one-shot before the simulated pause");
-                clock.AdvanceWithoutRunningTimers(pause);
-            }
-            return clock.GetTimestamp() / TimeSpan.TicksPerMillisecond;
-        }
-
+        var clock = new SharpLinkTimerChangeRaceTests.AdvancingOnChangeTimeProvider(pause, advanceAfterChange: true);
+        var signal = new WakeupSignal();
+        long ReadMilliseconds() => clock.GetTimestamp() / TimeSpan.TicksPerMillisecond;
         try
         {
-            var wait = signal.WaitForReusablePositiveAsync(clock, batchBudget, batchBudget.Ticks, ReadMilliseconds);
-            if (pause < batchBudget)
+            var wait = signal.WaitForReusablePositiveAsync(clock, delay, ReadMilliseconds);
+            Ensure(clock.EarliestTimerTimestamp == delay.Ticks, "the 5 ms one-shot must already be installed when Change pauses");
+            if (pause < delay)
             {
-                clock.Advance(batchBudget - pause);
+                clock.AdvanceScheduledTimers(delay - pause);
             }
             else
             {
                 // Model a native one-shot already due and awaiting delivery.
-                // Invoke its callback without rewinding the manual clock.
                 var owner = CaptureOwner(signal);
                 CaptureTimer(owner).Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
-                Fire(owner);
+                clock.FireAfterAdvancingWithoutTimers(TimeSpan.Zero);
             }
 
-            Ensure(wait.IsCompleted && !await wait, "a paused publication cannot buy another batch wait");
-            Ensure(clock.EarliestTimerTimestamp == long.MaxValue, "no extra one-shot may remain after the original deadline");
+            Ensure(wait.IsCompleted && !await wait && clock.FiniteChangeCount == 1,
+                "a paused publication cannot buy another batch wait");
+            Ensure(clock.EarliestTimerTimestamp == long.MaxValue, "no extra one-shot may remain after the installed due time");
         }
         finally
         {
@@ -142,20 +128,26 @@ public sealed class ReusablePositiveDeadlineTests
     }
 
     [Test]
-    public async Task CrossingDeadlineDuringRearmCannotLeaveAnotherTimerPending()
+    public async Task EarlyStaleCallbackCannotMoveTheInstalledNativeDue()
     {
+        // If the old callback rearms at t=2, simulate Change preempted until t=4
+        // before the timer queue samples its clock. This would move due from 5 to 7.
         var clock = new SharpLinkTimerChangeRaceTests.AdvancingOnChangeTimeProvider(
-            TimeSpan.FromMilliseconds(4), changeNumber: 2);
+            TimeSpan.FromMilliseconds(2), changeNumber: 2);
         var signal = new WakeupSignal();
         long ReadMilliseconds() => clock.GetTimestamp() / TimeSpan.TicksPerMillisecond;
+        var delay = TimeSpan.FromMilliseconds(5);
         try
         {
-            var wait = signal.WaitForReusablePositiveAsync(
-                clock, TimeSpan.FromMilliseconds(5), At(clock, 5), ReadMilliseconds);
+            var wait = signal.WaitForReusablePositiveAsync(clock, delay, ReadMilliseconds);
+            Ensure(clock.EarliestTimerTimestamp == delay.Ticks, "the first Change must install due at 5 ms");
             clock.FireAfterAdvancingWithoutTimers(TimeSpan.FromMilliseconds(2));
-            Ensure(clock.FiniteChangeCount == 2, "the stale callback must enter the native rearm");
-            Ensure(wait.IsCompleted && !await wait, "crossing the deadline inside Change must finish this arm");
-            Ensure(clock.EarliestTimerTimestamp == long.MaxValue, "the redundant rearm must be disabled");
+
+            Ensure(!wait.IsCompleted, "the early callback must not complete the current arm");
+            Ensure(clock.FiniteChangeCount == 1 && clock.EarliestTimerTimestamp == delay.Ticks,
+                $"the early callback moved the installed timeout from 5 ms to {TimeSpan.FromTicks(clock.EarliestTimerTimestamp).TotalMilliseconds} ms");
+            clock.AdvanceScheduledTimers(TimeSpan.FromMilliseconds(3));
+            Ensure(wait.IsCompleted && !await wait, "the untouched one-shot must expire at 5 ms");
         }
         finally
         {
@@ -164,27 +156,41 @@ public sealed class ReusablePositiveDeadlineTests
     }
 
     [Test]
-    public async Task NonSystemAndSubMillisecondWaitsKeepTheirExistingAuthorities()
+    public async Task SystemAndCustomWaitsKeepTheirSelectedTimerAuthorities()
     {
         var work = new Queue<IThreadPoolWorkItem>();
         var clock = new ManualTimeProvider();
         var signal = new WakeupSignal(work.Enqueue);
-        var custom = signal.WaitForBatchAsync(clock, TimeSpan.FromMilliseconds(5), TimeSpan.FromMilliseconds(5), At(clock, 5),
+        var custom = signal.WaitForBatchAsync(clock, TimeSpan.FromMilliseconds(5), TimeSpan.FromMilliseconds(5),
             out var customReuses);
         Ensure(!customReuses && clock.CreatedTimerCount == 1, "custom clocks must keep their own exact generation timer");
         clock.Advance(TimeSpan.FromMilliseconds(5));
         Ensure(custom.IsCompleted && !await custom, "the custom clock still expires normally");
 
-        var immediate = signal.WaitForBatchAsync(TimeProvider.System, TimeSpan.FromTicks(1), TimeSpan.FromMilliseconds(5),
-            At(TimeProvider.System, 5),
-            out var immediateReuses);
-        Ensure(!immediateReuses && work.Count == 1, "sub-millisecond scheduling keeps the existing work item");
-        work.Dequeue().Execute();
-        Ensure(immediate.IsCompleted && !await immediate, "the pre-existing immediate work item still expires");
-    }
+        foreach (var delay in new[] { TimeSpan.Zero, TimeSpan.FromTicks(1) })
+        {
+            var immediate = signal.WaitForBatchAsync(
+                TimeProvider.System, delay, TimeSpan.FromMilliseconds(5), out var immediateReuses);
+            Ensure(!immediateReuses && work.Count == 1, "zero and sub-millisecond scheduling keep the existing work item");
+            work.Dequeue().Execute();
+            Ensure(immediate.IsCompleted && !await immediate, "the pre-existing immediate work item still expires");
+        }
 
-    private static long At(TimeProvider clock, int milliseconds)
-        => SharpLinkTime.AddDuration(clock.GetTimestamp(), TimeSpan.FromMilliseconds(milliseconds), clock.TimestampFrequency);
+        var positive = signal.WaitForBatchAsync(
+            TimeProvider.System, TimeSpan.FromMilliseconds(2.75), TimeSpan.FromMilliseconds(5), out var positiveReuses);
+        try
+        {
+            bool platformUsesNativeFence = OperatingSystem.IsWindowsVersionAtLeast(6, 2) && Environment.Version.Major == 10;
+            Ensure(positiveReuses == platformUsesNativeFence, "the positive timer must use the selected platform path");
+            Ensure(!await positive.AsTask().WaitAsync(TimeSpan.FromSeconds(5)),
+                "the real System one-shot must complete even without a producer");
+        }
+        finally
+        {
+            signal.Signal();
+            signal.DisposeReusablePositiveWait();
+        }
+    }
 
     private static object CaptureOwner(WakeupSignal signal) => typeof(WakeupSignal)
         .GetField("_reusablePositiveDeadline", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(signal)!;

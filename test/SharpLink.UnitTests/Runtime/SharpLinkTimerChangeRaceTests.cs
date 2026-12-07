@@ -197,7 +197,8 @@ public class SharpLinkTimerChangeRaceTests
     internal sealed class AdvancingOnChangeTimeProvider(
         TimeSpan advance,
         int changeNumber = 1,
-        bool fireDuringChange = false) : TimeProvider
+        bool fireDuringChange = false,
+        bool advanceAfterChange = false) : TimeProvider
     {
         private readonly ManualTimeProvider _inner = new();
         private TimerCallback? _callback;
@@ -222,6 +223,8 @@ public class SharpLinkTimerChangeRaceTests
             return new AdvancingTimer(this, _inner.CreateTimer(callback, state, dueTime, period));
         }
 
+        internal void AdvanceScheduledTimers(TimeSpan elapsed) => _inner.Advance(elapsed);
+
         internal void FireAfterAdvancingWithoutTimers(TimeSpan elapsed)
         {
             _inner.AdvanceWithoutRunningTimers(elapsed);
@@ -238,9 +241,11 @@ public class SharpLinkTimerChangeRaceTests
         {
             var selectedChange = dueTime != Timeout.InfiniteTimeSpan &&
                 Interlocked.Increment(ref _finiteChangeCount) == changeNumber;
-            if (selectedChange)
+            if (selectedChange && !advanceAfterChange)
                 _inner.AdvanceWithoutRunningTimers(advance);
             var changed = timer.Change(dueTime, period);
+            if (selectedChange && advanceAfterChange)
+                _inner.AdvanceWithoutRunningTimers(advance);
             if (selectedChange && fireDuringChange)
                 FireCallback();
             return changed;
