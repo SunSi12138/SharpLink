@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkClient
@@ -153,6 +155,8 @@ internal sealed partial class SharpLinkClient
         }
     }
 
+    // The retry loop directly awaits this private result once, even if the public call is abandoned.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask DelayForRetryOrAdmissionAsync(
         TimeSpan delay,
         RpcDeadline deadline,
