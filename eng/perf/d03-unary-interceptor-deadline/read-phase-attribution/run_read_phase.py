@@ -362,8 +362,14 @@ def main():
                         if trace_summary.is_file():
                             trace_data = json.loads(trace_summary.read_text())
                             row["traceStatus"] = trace_data["status"]
-                            row["traceEventsLost"] = trace_data["eventsLost"]
-                        if reader_code != 0:
+                            row["traceEventsLost"] = trace_data["EventsLost"]
+                            observed = sorted(w["End"]["ThreadBytes"] for w in trace_data["windows"]
+                                if w["Start"]["Phase"] == "read-start" and w["End"] is not None)
+                            expected = sorted(p["threadBytes"] for p in row["phases"].values())
+                            row["traceReadThreadBytes"] = observed
+                            if observed != expected:
+                                raise RuntimeError("trace markers disagree with exact phase ledger")
+                        if reader_code != 0 or not trace_summary.is_file():
                             raise RuntimeError("sampled trace incomplete")
                 except Exception as error:
                     row["error"] = repr(error)
