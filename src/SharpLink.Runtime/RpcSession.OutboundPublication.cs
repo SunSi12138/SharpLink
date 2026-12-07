@@ -60,6 +60,8 @@ internal sealed partial class RpcSession
     /// Set when the frame never reached the queue. The packet has already been returned to the pool
     /// on that path, so the caller must not return it again.
     /// </param>
+    /// <param name="directCompletion">Exclusive physical completion owner for a plain timed OneWay.
+    /// When used, the caller waits on that owner instead of the returned Task-backed value.</param>
     /// <returns><c>true</c> when the frame is in the send queue.</returns>
     internal bool TryEnqueuePreparedFrame(
         IRpcByteBufferWriter packet,
@@ -67,7 +69,8 @@ internal sealed partial class RpcSession
         CancellationToken cancellationToken,
         IRequestEmissionFailureObserver? failureObserver,
         out ValueTask emission,
-        out Exception? rejection)
+        out Exception? rejection,
+        IFrameFlushCompletion? directCompletion = null)
     {
         emission = default;
         rejection = null;
@@ -83,14 +86,14 @@ internal sealed partial class RpcSession
             return false;
         }
 
-        var completion = observeEmission
+        var completion = observeEmission && directCompletion is null
             ? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)
             : null;
-        var result = pump.TryEnqueue(CreateFrame(
-            packet,
-            forceFlush: false,
-            flushCompletion: completion,
-            failureObserver));
+        var frame = directCompletion is null
+            ? CreateFrame(packet, forceFlush: false, flushCompletion: completion, failureObserver)
+            : OwnedFrame.WithDirectCompletion(
+                packet, forceFlush: false, directCompletion, IsProtocolProgressFrame(packet.WrittenSpan));
+        var result = pump.TryEnqueue(frame);
         if (result != SendEnqueueResult.Accepted)
         {
             rejection = CreateSendEnqueueFailure(result);

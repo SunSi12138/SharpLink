@@ -16,7 +16,8 @@ internal sealed partial class SharpLinkClient
         CancellationToken cancellationToken = default,
         IRequestEmissionFailureObserver? failureObserver = null,
         PendingRequestTable? publicationTable = null,
-        int oneWayInputCount = 0)
+        int oneWayInputCount = 0,
+        IFrameFlushCompletion? directCompletion = null)
     {
         var hasMetadata = metadata is { Count: > 0 };
         var metadataLength = 0;
@@ -146,7 +147,8 @@ internal sealed partial class SharpLinkClient
                     cancellationToken,
                     failureObserver,
                     out var plainEmission,
-                    out var plainRejection))
+                    out var plainRejection,
+                    directCompletion))
             {
                 throw plainRejection!;
             }

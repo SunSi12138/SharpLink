@@ -3,22 +3,22 @@ using System.Threading.Tasks.Sources;
 namespace SharpLink.Client;
 
 /// <summary>
-/// One reusable deadline race for a connection's plain OneWay emissions. A timeout
-/// releases the caller, not the emission. The slot is reusable only after both
-/// the physical completion callback and the awaiter have finished with it.
+/// One reusable deadline race for a connection's plain OneWay emissions. The slot
+/// joins two owners: the caller, and the pump if it accepted the frame. The timer
+/// is not armed during serialization or admission.
 /// </summary>
-internal sealed class PlainOneWayDeadlineWaiter : IValueTaskSource, IDisposable
+internal sealed class PlainOneWayDeadlineWaiter : IFrameFlushCompletion, IValueTaskSource, IDisposable
 {
     internal static readonly TimeSpan MinimumTimeout = TimeSpan.FromMilliseconds(1);
 
     private readonly Lock _gate = new();
     private readonly TimeProvider _clock;
     private readonly ITimer _timer;
-    private readonly Action _onEmission;
     private ManualResetValueTaskSourceCore<bool> _result = new() { RunContinuationsAsynchronously = true };
-    private Task? _emission;
+    private Exception? _earlyFailure;
     private RpcDeadline _deadline;
     private RpcDeadline _armedDeadline;
+    private bool _waiting;
     private bool _published;
     private bool _emissionObserved;
     private bool _resultConsumed;
@@ -27,7 +27,6 @@ internal sealed class PlainOneWayDeadlineWaiter : IValueTaskSource, IDisposable
     internal PlainOneWayDeadlineWaiter(TimeProvider clock)
     {
         _clock = clock;
-        _onEmission = ObserveEmission;
         // Unlike a per-call timer, this callback may outlive the first caller's context.
         if (ExecutionContext.IsFlowSuppressed())
             _timer = CreateTimer();
@@ -38,36 +37,59 @@ internal sealed class PlainOneWayDeadlineWaiter : IValueTaskSource, IDisposable
         }
     }
 
-    internal bool TryWait(Task emission, RpcDeadline deadline, out ValueTask wait)
+    internal bool TryReserve(RpcDeadline deadline)
     {
         lock (_gate)
         {
-            if (_closed || _emission is not null)
-            {
-                wait = default;
+            if (_closed || _deadline.HasValue)
                 return false;
-            }
-            if (emission.IsCompleted)
-            {
-                wait = new ValueTask(emission);
-                return true;
-            }
-
-            _emission = emission;
             _deadline = deadline;
+            return true;
+        }
+    }
+
+    internal ValueTask WaitForAcceptedFrameAsync()
+    {
+        lock (_gate)
+        {
+            _waiting = true;
+            if (_emissionObserved)
+                Publish(_earlyFailure);
             // An earlier arm can stay in place across quick completions. Its callback
             // rechecks the active deadline rather than acting on the previous call.
-            if (!_armedDeadline.HasValue ||
-                !_armedDeadline.IsEarlierOrEqual(deadline, _clock.GetTimestamp()))
-            {
+            else if (!_armedDeadline.HasValue ||
+                     !_armedDeadline.IsEarlierOrEqual(_deadline, _clock.GetTimestamp()))
                 ArmCurrentDeadline();
-            }
 
-            wait = new ValueTask(this, _result.Version);
+            return new ValueTask(this, _result.Version);
         }
+    }
 
-        emission.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(_onEmission);
-        return true;
+    internal void SkipWait(bool frameAccepted)
+    {
+        lock (_gate)
+        {
+            if (!frameAccepted)
+                _emissionObserved = true; // No queued frame can still hold the slot.
+            _resultConsumed = true;
+            ReleaseIfFinished();
+        }
+    }
+
+    void IFrameFlushCompletion.Complete(Exception? exception)
+    {
+        lock (_gate)
+        {
+            _emissionObserved = true;
+            if (!_published && !_resultConsumed)
+            {
+                if (_waiting)
+                    Publish(exception);
+                else
+                    _earlyFailure = exception;
+            }
+            ReleaseIfFinished();
+        }
     }
 
     private ITimer CreateTimer() => _clock.CreateTimer(
@@ -90,7 +112,7 @@ internal sealed class PlainOneWayDeadlineWaiter : IValueTaskSource, IDisposable
         lock (_gate)
         {
             _armedDeadline = default;
-            if (_emission is null || _published)
+            if (!_waiting || _published)
                 return;
             if (!_deadline.IsExpired(_clock))
             {
@@ -98,43 +120,17 @@ internal sealed class PlainOneWayDeadlineWaiter : IValueTaskSource, IDisposable
                 return;
             }
 
-            if (_emission.IsCompleted)
-                PublishEmissionResult();
-            else
-            {
-                _published = true;
-                _result.SetException(new TimeoutException());
-            }
+            Publish(new TimeoutException());
         }
     }
 
-    private void ObserveEmission()
-    {
-        lock (_gate)
-        {
-            if (_published)
-                _ = _emission!.Exception;
-            else
-                PublishEmissionResult();
-
-            _emissionObserved = true;
-            ReleaseIfFinished();
-        }
-    }
-
-    private void PublishEmissionResult()
+    private void Publish(Exception? exception)
     {
         _published = true;
-        try
-        {
-            _emission!.GetAwaiter().GetResult();
-        }
-        catch (Exception exception)
-        {
+        if (exception is null)
+            _result.SetResult(true);
+        else
             _result.SetException(exception);
-            return;
-        }
-        _result.SetResult(true);
     }
 
     private void ReleaseIfFinished()
@@ -142,9 +138,9 @@ internal sealed class PlainOneWayDeadlineWaiter : IValueTaskSource, IDisposable
         if (!_emissionObserved || !_resultConsumed)
             return;
         _result.Reset(); // Do not keep the previous caller's continuation on an idle slot.
-        _emission = null;
+        _earlyFailure = null;
         _deadline = default;
-        _published = _emissionObserved = _resultConsumed = false;
+        _waiting = _published = _emissionObserved = _resultConsumed = false;
         if (_closed)
             _timer.Dispose();
     }
@@ -176,7 +172,7 @@ internal sealed class PlainOneWayDeadlineWaiter : IValueTaskSource, IDisposable
                 return;
             _closed = true;
             // Transport close still owes an active emission its physical result.
-            if (_emission is null)
+            if (!_deadline.HasValue)
                 _timer.Dispose();
         }
     }
