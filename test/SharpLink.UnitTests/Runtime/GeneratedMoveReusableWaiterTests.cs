@@ -84,10 +84,6 @@ public sealed class GeneratedMoveReusableWaiterTests
         using var caller = new CancellationTokenSource();
         var stream = new HeldProducer();
         var codec = new CountingUnsizedCodec();
-        var gate = new CallbackGate(TimeSpan.FromSeconds(15));
-        // The Task publishes its terminal status before running its inline
-        // continuations. Install this gate before the pump registers its own.
-        stream.Result.Task.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(gate.Block);
         var originalDeadline = RpcDeadline.Create(TimeSpan.FromSeconds(30), TimeProvider.System);
         Task pump;
         using (SharpLinkCallContext.Push(new SharpLinkCallContextSnapshot(
@@ -98,25 +94,23 @@ public sealed class GeneratedMoveReusableWaiterTests
                 new RpcMethodDescriptor(101, 202, RpcMethodKind.ServerStreaming, true, false, false, null)
                 { SupportsCancellation = true }, caller.Token).AsTask();
         }
-        var finishProducer = LongRunningTestWorker.Run(() => stream.Result.SetResult(true));
+        var notification = HoldRegisteredProducerNotification(stream.Result.Task);
         try
         {
-            await gate.Entered.Task.WaitAsync(Watchdog);
+            stream.Result.SetResult(true);
             Ensure(stream.Result.Task.IsCompletedSuccessfully && stream.CurrentReads == 0 &&
-                !pump.IsCompleted && !finishProducer.IsCompleted && flow.SendConnectionCredit == 0,
+                !pump.IsCompleted && flow.SendConnectionCredit == 0,
                 "hold the original successful producer notification before a distinct send could wait for credit");
             caller.Cancel();
             var terminal = await CaptureFailureAsync(() => pump);
             Ensure(terminal is OperationCanceledException canceled && canceled.CancellationToken == stream.Lifetime,
                 "the next send must report original lifetime cancellation independently of the held notification");
-            Ensure(stream.CurrentReads == 1 && stream.Disposals == 1 && !gate.Returned.Task.IsCompleted,
+            Ensure(stream.CurrentReads == 1 && stream.Disposals == 1,
                 "claim the terminal producer item, then cancel and dispose without waiting for its notification");
             session.CompleteSendStream(request, 0, terminal);
             EnsureNoUnsentCredit();
 
-            gate.Release.TrySetResult();
-            await finishProducer.WaitAsync(Watchdog);
-            Ensure(!gate.TimedOut, "the original producer callback must exit after an explicit release");
+            ReleaseProducerNotification();
             EnsureNoUnsentCredit();
             session.ApplyWindowUpdate(occupier, new ProtocolV2WindowUpdate(0, 4));
             session.CompleteSendStream(occupier, 0);
@@ -126,8 +120,7 @@ public sealed class GeneratedMoveReusableWaiterTests
         }
         finally
         {
-            gate.Release.TrySetResult();
-            try { await finishProducer.WaitAsync(Watchdog); }
+            try { ReleaseProducerNotification(); }
             finally
             {
                 await output.Reader.CompleteAsync();
@@ -140,6 +133,21 @@ public sealed class GeneratedMoveReusableWaiterTests
                 session.PreCreditSerializedWaiterCount == 0 && session.QueuedSendBytes == 0 &&
                 flow.SendConnectionCredit == 0,
                 "cancellation after the old producer terminal must not arm, publish, or refund the next wire send");
+
+        void ReleaseProducerNotification() => Interlocked.Exchange(ref notification, null)?.Invoke();
+    }
+
+    private static Action? HoldRegisteredProducerNotification(Task producer)
+    {
+        // A second continuation cannot fence the existing one: Task may queue it
+        // ahead of any inline callback. This test owns the quiet, pending Task
+        // and temporarily takes its single original callback for explicit replay.
+        const BindingFlags taskInternals = BindingFlags.Instance | BindingFlags.NonPublic;
+        var callback = typeof(Task).GetField("m_continuationObject", taskInternals)!.GetValue(producer) as Action;
+        if (callback?.Target is not SharpLinkTimer.GeneratedSourceSendScope)
+            throw new InvalidOperationException("The actual pump did not attach one shared-scope producer notification.");
+        typeof(Task).GetMethod("RemoveContinuation", taskInternals)!.Invoke(producer, [callback]);
+        return callback;
     }
 
     private sealed class HeldProducer : IAsyncEnumerable<int>, IAsyncEnumerator<int>
@@ -384,7 +392,7 @@ public sealed class GeneratedMoveReusableWaiterTests
         if (!condition) throw new InvalidOperationException(message);
     }
 
-    private sealed class CallbackGate(TimeSpan? holdTimeout = null)
+    private sealed class CallbackGate
     {
         internal TaskCompletionSource Entered { get; } = NewSignal();
         internal TaskCompletionSource Release { get; } = NewSignal();
@@ -393,7 +401,7 @@ public sealed class GeneratedMoveReusableWaiterTests
         internal void Block()
         {
             Entered.TrySetResult();
-            TimedOut = !Release.Task.Wait(holdTimeout ?? Watchdog);
+            TimedOut = !Release.Task.Wait(Watchdog);
             Returned.TrySetResult();
         }
     }
