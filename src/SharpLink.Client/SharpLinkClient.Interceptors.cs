@@ -653,8 +653,11 @@ internal sealed partial class SharpLinkClient
                     else
                     {
                         var moveNextTask = moveNext.AsTask();
-                        if (!await SharpLinkTimer.WaitAsync(
-                                moveNextTask, deadline, timeProvider, lifetimeCancellation.Token).ConfigureAwait(false))
+                        var lifetimeToken = lifetimeCancellation.Token;
+                        var wait = ReferenceEquals(timeProvider, TimeProvider.System)
+                            ? SharpLinkTimer.WaitForSystemStreamMoveAsync(moveNextTask, deadline, lifetimeToken)
+                            : SharpLinkTimer.WaitAsync(moveNextTask, deadline, timeProvider, lifetimeToken);
+                        if (!await wait.ConfigureAwait(false))
                         {
                             logicalCall?.TryClaimDeadline();
                             deadlineWon = true;

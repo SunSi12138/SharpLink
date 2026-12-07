@@ -30,7 +30,7 @@ internal static partial class SharpLinkTimer
         }
 
         internal bool Claim(Task task, RpcDeadline deadline, CancellationToken cancellationToken)
-            => ClaimGeneratedSendCompletion(task, deadline, TimeProvider.System,
+            => ClaimTaskAfterDeadlineSignal(task, deadline, TimeProvider.System,
                 cancellationToken, _systemSignal?.Completion);
 
         internal void EndWait() => _systemSignal?.EndWait();
@@ -83,10 +83,40 @@ internal static partial class SharpLinkTimer
             return false;
         using var registration = signal.ObserveWaitCancellation(cancellationToken);
         await Task.WhenAny(task, signal.Completion).ConfigureAwait(false);
-        return ClaimGeneratedSendCompletion(task, deadline, timeProvider, cancellationToken, signal.Completion);
+        return ClaimTaskAfterDeadlineSignal(task, deadline, timeProvider, cancellationToken, signal.Completion);
     }
 
-    private static bool ClaimGeneratedSendCompletion(
+    // A pending intercepted MoveNext already has one physical Task. Use a single
+    // one-shot signal for the deadline and caller cancellation; the iterator owns
+    // the original Task and its late observation.
+    internal static async ValueTask<bool> WaitForSystemStreamMoveAsync(
+        Task task, RpcDeadline deadline, CancellationToken cancellationToken)
+    {
+        if (deadline.IsExpired(TimeProvider.System))
+            return false;
+        if (task.IsCompleted)
+            return ClaimTaskAfterDeadlineSignal(task, deadline, TimeProvider.System, cancellationToken, signal: null);
+
+        cancellationToken.ThrowIfCancellationRequested();
+        using var signal = new InlineCancellationDeadlineSignal(deadline);
+        if (signal.IsCompleted)
+            return false;
+        using var registration = signal.ObserveWaitCancellation(cancellationToken);
+        await Task.WhenAny(task, signal.Completion).ConfigureAwait(false);
+        return ClaimTaskAfterDeadlineSignal(task, deadline, TimeProvider.System, cancellationToken, signal.Completion);
+    }
+
+    // The old Task.WaitAsync proxy could resume inline during Cancel, before
+    // earlier lifetime callbacks unwind. Keep that handoff for the client
+    // output iterator, without invoking it inline from the timer callback.
+    private sealed class InlineCancellationDeadlineSignal(RpcDeadline deadline)
+        : AbsoluteDeadlineSignal(deadline, TimeProvider.System, TaskCreationOptions.None)
+    {
+        protected override void CompleteFromTimer()
+            => ThreadPool.UnsafeQueueUserWorkItem(static signal => signal.CompleteDeadline(), this, preferLocal: false);
+    }
+
+    private static bool ClaimTaskAfterDeadlineSignal(
         Task task, RpcDeadline deadline, TimeProvider timeProvider, CancellationToken cancellationToken, Task? signal)
     {
         if (task.IsCompleted)

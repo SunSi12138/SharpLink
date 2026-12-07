@@ -192,14 +192,17 @@ internal static partial class SharpLinkTimer
     {
         private readonly RpcDeadline _deadline;
         private readonly TimeProvider _timeProvider;
-        private readonly TaskCompletionSource _completion =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _completion;
         private readonly ITimer _timer;
 
-        internal AbsoluteDeadlineSignal(RpcDeadline deadline, TimeProvider timeProvider)
+        internal AbsoluteDeadlineSignal(
+            RpcDeadline deadline,
+            TimeProvider timeProvider,
+            TaskCreationOptions completionOptions = TaskCreationOptions.RunContinuationsAsynchronously)
         {
             _deadline = deadline;
             _timeProvider = timeProvider;
+            _completion = new(completionOptions);
 
             // Create the timer without a due time so timer ownership is established before the
             // absolute deadline is projected into a relative delay.
@@ -222,8 +225,8 @@ internal static partial class SharpLinkTimer
 
         internal bool IsCompleted => _completion.Task.IsCompleted;
 
-        // Used by the pending generated-send race. Timer and caller cancellation
-        // compete for the same signal without canceling or consuming the physical source.
+        // Timer and caller cancellation compete for the same signal without
+        // canceling or consuming the physical source.
         internal CancellationTokenRegistration ObserveWaitCancellation(CancellationToken token)
             => token.UnsafeRegister(static (state, canceledToken) =>
                 ((AbsoluteDeadlineSignal)state!)._completion.TrySetCanceled(canceledToken), this);
@@ -232,31 +235,34 @@ internal static partial class SharpLinkTimer
         {
             if (_deadline.IsExpired(_timeProvider))
             {
-                _completion.TrySetResult();
+                CompleteFromTimer();
                 return;
             }
 
-            ArmFromAbsoluteDeadline();
+            ArmFromAbsoluteDeadline(fromTimer: true);
         }
 
-        private void ArmFromAbsoluteDeadline()
+        private void ArmFromAbsoluteDeadline(bool fromTimer = false)
         {
             var remaining = _deadline.GetRemaining(_timeProvider);
-            if (remaining == TimeSpan.Zero)
+            if (remaining != TimeSpan.Zero)
             {
-                _completion.TrySetResult();
-                return;
+                var dueTime = remaining > MaximumDelay ? MaximumDelay : remaining;
+                _timer.Change(dueTime, Timeout.InfiniteTimeSpan);
+
+                // The clock can cross the deadline after GetRemaining but before Change.
+                if (!_deadline.IsExpired(_timeProvider))
+                    return;
             }
-
-            var dueTime = remaining > MaximumDelay ? MaximumDelay : remaining;
-            _timer.Change(dueTime, Timeout.InfiniteTimeSpan);
-
-            // The clock can cross the absolute deadline after GetRemaining but before Change
-            // installs the relative delay. Complete the signal now instead of waiting for that
-            // stale delay; TrySetResult also tolerates a timer callback winning the same race.
-            if (_deadline.IsExpired(_timeProvider))
-                _completion.TrySetResult();
+            if (fromTimer)
+                CompleteFromTimer();
+            else
+                CompleteDeadline();
         }
+
+        protected virtual void CompleteFromTimer() => CompleteDeadline();
+
+        protected void CompleteDeadline() => _completion.TrySetResult();
 
         public void Dispose() => _timer.Dispose();
     }
