@@ -143,6 +143,51 @@ public partial class SharpLinkServerInvocationTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task GracefulStopShouldKeepAcceptedResponseFlushAliveUntilItsOriginalDeadline(bool expire)
+    {
+        const ulong id = 83;
+        var clock = new ManualTimeProvider();
+        var output = new BlockingFlushPipeWriter();
+        await using var harness = new ServerDispatchHarness(new SynchronouslyRespondingStub(), output,
+            maxSendQueueBytes: 65536, timeProvider: clock);
+        harness.RegisterConnectionForStop();
+        var connectionToken = harness.Connection.ConnectionToken;
+        await harness.Dispatch((long)id, ProtocolV2FrameFlags.HasReturn);
+        await output.FlushStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        EnsureResponseFrame(output.WrittenMemory, harness.Session.RuntimeContext.Protocol, id,
+            expectedError: null, expectedPayloadByte: SynchronouslyRespondingStub.ResponseByte);
+        Ensure(harness.GlobalActiveCalls == 0 && harness.Connection.ActiveCalls == 0,
+            "the accepted response is in the physical flush after both call counts reached zero");
+
+        var stop = harness.Server.StopAsync(TimeSpan.FromSeconds(2)).AsTask();
+        try
+        {
+            Ensure(harness.Server.CallsDrainedForDiagnostics.IsCompletedSuccessfully,
+                "the logical calls have drained");
+            Ensure(!stop.IsCompleted && !connectionToken.IsCancellationRequested,
+                $"closed before the held response flush: stop={stop.Status}, connectionCanceled={connectionToken.IsCancellationRequested}");
+            if (expire)
+            {
+                clock.Advance(TimeSpan.FromMilliseconds(1999));
+                Ensure(!connectionToken.IsCancellationRequested, "the full original grace is available for flushing");
+                clock.Advance(TimeSpan.FromMilliseconds(1));
+            }
+            else
+            {
+                output.ReleaseFlush();
+            }
+            await stop.WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(connectionToken.IsCancellationRequested, "the session closes after flush or expiry");
+        }
+        finally
+        {
+            output.ReleaseFlush();
+        }
+    }
+
+    [Test]
     public async Task AvailableResponseQueueShouldKeepSynchronousDispatchFastPath()
     {
         var output = new Pipe();

@@ -382,7 +382,24 @@ internal sealed partial class SharpLinkServer
                 var callsDrained = _callsDrained.Task.IsCompletedSuccessfully;
                 Task flushTask = Task.CompletedTask;
                 if (callsDrained)
+                {
                     flushTask = FlushAllSessionsAsync();
+                    // Released calls can still have accepted responses in the send pump.
+                    // Give the flush barrier the remainder of the original grace before
+                    // closing its transport. Forced stop has no delivery wait.
+                    if (!flushTask.IsCompleted && gracefulTimeout > TimeSpan.Zero)
+                    {
+                        try
+                        {
+                            await WaitUntilWithRuntimeTimeAsync(flushTask, gracefulDeadline).ConfigureAwait(false);
+                        }
+                        catch (Exception) when (flushTask.IsFaulted || flushTask.IsCanceled)
+                        {
+                            // Close the sessions first; frameworkCleanupTask joins this
+                            // same receipt and reports the failure through normal teardown.
+                        }
+                    }
+                }
 
                 var unfinishedCalls = _server._callAdmission.ActiveCallCount;
                 if (!callsDrained)
