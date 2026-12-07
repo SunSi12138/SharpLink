@@ -270,7 +270,10 @@ internal sealed partial class SharpLinkServer
         var invocationHandoff = default(ServiceInvocationHandoff);
         try
         {
-            using var callContextScope = responseCallContext is null ? default : SharpLinkCallContext.Push(responseCallContext);
+            using var callContextScope = responseCallContext is null ? default :
+                connection.PushDirectUnaryCallScope(responseCallContext,
+                    canUseSessionDefault: handoff.MayDeferRuntimeScope && method.Kind == RpcMethodKind.Unary &&
+                        !supportsCooperativeCancellation);
             var invokeTask = InvokeServiceWithResponseHandoffAsync(
                 connection, session, facts, binding, callState, requestId,
                 request.Arguments, writer, invokeToken, responseCallContext, out invocationHandoff,
