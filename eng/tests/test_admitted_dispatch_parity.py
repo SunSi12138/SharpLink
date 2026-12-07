@@ -122,17 +122,25 @@ class AdmittedDispatchParityTests(unittest.TestCase):
         invocation_source = (SERVER / 'SharpLinkServer.Interceptors.cs').read_text()
         invocation = method(invocation_source, 'InvokeServiceWithResponseHandoffAsync')
         self.assertIn(
-            'allowScopedContinuation && registration.Lifetime == SharpLinkServiceLifetime.Call &&\n'
+            'allowScopedContinuation && registration.Module is null &&\n'
+            '            registration.Lifetime == SharpLinkServiceLifetime.Call &&\n'
             '            lease.RequiresDisposal && !scopedInvocation.IsCompleted &&\n'
-            '            !registration.ContractType.IsCollectible && !lease.Service.GetType().IsCollectible',
+            '            !registration.ContractType.IsCollectible && !lease.Service.GetType().IsCollectible)\n'
+            '            handoff.HasStaticCallScope = true;',
             invocation,
         )
-        self.assertRegex(
+        self.assertIn(
+            'allowScopedContinuation && executionLease.IsAcquired &&\n'
+            '            registration.Lifetime == SharpLinkServiceLifetime.Call && lease.RequiresDisposal &&\n'
+            '            registration.Module is { Assembly.IsCollectible: false } &&\n'
+            '            !hasRequestStreams && inputDrain.IsEmpty && !ExecutionContext.IsFlowSuppressed() &&\n'
+            '            !registration.ContractType.IsCollectible && !lease.Service.GetType().IsCollectible)',
             invocation,
-            r'if \(registration\.Module is \{ \} module\)\s*\{[^}]*'
-            r'handoff\.HasRuntimeCallScope = executionLease\.IsAcquired && !module\.Assembly\.IsCollectible;'
-            r'\s*\}\s*else\s*handoff\.HasStaticCallScope = true;',
         )
+        self.assertLess(invocation.index('var invocation = StartRuntimeCallWithLeaseAsync('),
+                        invocation.index('handoff.HasRuntimeCallScope = !invocation.IsCompleted;'))
+        self.assertLess(invocation.index('handoff.HasRuntimeCallScope = !invocation.IsCompleted;'),
+                        invocation.index('var scopedInvocation = InvokeAcquiredServiceAsync('))
 
         runtime_probe = (
             'var runtimeReadyContext = invocationHandoff.HasRuntimeCallScope && !invokeTask.IsCompleted\n'

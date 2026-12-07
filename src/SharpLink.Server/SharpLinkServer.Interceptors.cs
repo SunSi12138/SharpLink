@@ -182,6 +182,20 @@ internal sealed partial class SharpLinkServer
         }
 
         var lease = acquisition.Result;
+        if (allowScopedContinuation && executionLease.IsAcquired &&
+            registration.Lifetime == SharpLinkServiceLifetime.Call && lease.RequiresDisposal &&
+            registration.Module is { Assembly.IsCollectible: false } &&
+            !hasRequestStreams && inputDrain.IsEmpty && !ExecutionContext.IsFlowSuppressed() &&
+            !registration.ContractType.IsCollectible && !lease.Service.GetType().IsCollectible)
+        {
+            // The response owner keeps the module execution lease. Only observation
+            // of the handler and disposal of this acquired service go into the tail.
+            var invocation = StartRuntimeCallWithLeaseAsync(execute, lease, session, connection.GeneratedBridge,
+                requestId, arguments, output, cancellationToken, context, invocationMethod).GetAwaiter().GetResult();
+            handoff.HasRuntimeCallScope = !invocation.IsCompleted;
+            return invocation;
+        }
+
         var scopedInvocation = InvokeAcquiredServiceAsync(
             execute,
             lease,
@@ -195,19 +209,11 @@ internal sealed partial class SharpLinkServer
             hasRequestStreams,
             invocationMethod,
             inputDrain);
-        if (allowScopedContinuation && registration.Lifetime == SharpLinkServiceLifetime.Call &&
+        if (allowScopedContinuation && registration.Module is null &&
+            registration.Lifetime == SharpLinkServiceLifetime.Call &&
             lease.RequiresDisposal && !scopedInvocation.IsCompleted &&
             !registration.ContractType.IsCollectible && !lease.Service.GetType().IsCollectible)
-        {
-            if (registration.Module is { } module)
-            {
-                // The physical call already owns this execution lease. Wait for
-                // the existing scoped invocation; do not move its cleanup.
-                handoff.HasRuntimeCallScope = executionLease.IsAcquired && !module.Assembly.IsCollectible;
-            }
-            else
-                handoff.HasStaticCallScope = true;
-        }
+            handoff.HasStaticCallScope = true;
         return scopedInvocation;
 
     }
