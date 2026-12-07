@@ -525,6 +525,8 @@ internal readonly struct ServiceLease : IAsyncDisposable
     internal object Service { get; }
     internal bool RequiresDisposal => _scope is not null || _moduleLease.IsAcquired;
 
+    // Each lease's cleanup is consumed once by its physical owner, even after cancellation.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     public async ValueTask DisposeAsync()
     {
         Exception? serviceException = null;
