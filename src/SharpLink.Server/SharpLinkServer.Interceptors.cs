@@ -8,6 +8,12 @@ internal sealed partial class SharpLinkServer
     // have crossed the queue and the exact registration has admitted execution.
     private readonly record struct InvocationMethod(RpcMethodDescriptor Descriptor, RpcMetricIdentity MetricIdentity);
 
+    private struct ServiceInvocationHandoff
+    {
+        internal SharpLinkTelemetry.CallScope DeferredMetrics;
+        internal bool HasStaticCallScope;
+    }
+
     private ValueTask InvokeServiceAsync(
         ServerConnectionState connection,
         RpcSession session,
@@ -20,10 +26,10 @@ internal sealed partial class SharpLinkServer
         CancellationToken cancellationToken,
         SharpLinkCallContextSnapshot? context,
         RpcDeadline deadline = default, SharpLinkMetadata? metadata = null)
-        => InvokeServiceWithMetricsHandoffAsync(connection, session, facts, binding, callState, requestId,
-            arguments, output, cancellationToken, context, out _, allowMetricsHandoff: false, deadline, metadata);
+        => InvokeServiceWithResponseHandoffAsync(connection, session, facts, binding, callState, requestId,
+            arguments, output, cancellationToken, context, out _, allowResponseHandoff: false, deadline, metadata);
 
-    private ValueTask InvokeServiceWithMetricsHandoffAsync(
+    private ValueTask InvokeServiceWithResponseHandoffAsync(
         ServerConnectionState connection,
         RpcSession session,
         NStudyMethodFacts facts,
@@ -34,11 +40,11 @@ internal sealed partial class SharpLinkServer
         IRpcByteBufferWriter? output,
         CancellationToken cancellationToken,
         SharpLinkCallContextSnapshot? context,
-        out SharpLinkTelemetry.CallScope deferredMetrics,
-        bool allowMetricsHandoff,
+        out ServiceInvocationHandoff handoff,
+        bool allowResponseHandoff,
         RpcDeadline deadline = default, SharpLinkMetadata? metadata = null)
     {
-        deferredMetrics = default;
+        handoff = default;
         var methodDescriptor = facts.Descriptor;
         var authentication = context is null ? connection.AuthenticationContext : context.Authentication;
         if (authentication?.IsExpired() == true)
@@ -77,8 +83,8 @@ internal sealed partial class SharpLinkServer
         var invocationMethod = new InvocationMethod(methodDescriptor, registration.GetNStudyMetricIdentity(facts.ExecutorSlot));
         if (registration.TryGetStaticSingleton(connection.GeneratedBridge, requestId, out var singleton))
             return InvokeServiceTrackedAsync(execute, singleton, session, connection.GeneratedBridge,
-                requestId, arguments, output, cancellationToken, context, invocationMethod, out deferredMetrics,
-                allowMetricsHandoff && output is not null && methodDescriptor.Kind == RpcMethodKind.Unary &&
+                requestId, arguments, output, cancellationToken, context, invocationMethod, out handoff.DeferredMetrics,
+                allowResponseHandoff && output is not null && methodDescriptor.Kind == RpcMethodKind.Unary &&
                     context is not SharpLinkServerInvocationContext,
                 context is not null ? default : facts.UsesCallContextValue
                     ? new RpcGeneratedEntryDeadline(new SharpLinkCallContextValue(session.Id, authentication,
@@ -173,9 +179,12 @@ internal sealed partial class SharpLinkServer
                 inputDrain);
         }
 
+        var lease = acquisition.Result;
+        handoff.HasStaticCallScope = allowResponseHandoff && !registration.HasModule &&
+            registration.Lifetime == SharpLinkServiceLifetime.Call && lease.RequiresDisposal;
         return InvokeAcquiredServiceAsync(
             execute,
-            acquisition.Result,
+            lease,
             session,
             connection.GeneratedBridge,
             requestId,
