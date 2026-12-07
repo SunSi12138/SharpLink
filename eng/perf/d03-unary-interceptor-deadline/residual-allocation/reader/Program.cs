@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.IO.Compression;
 using Microsoft.Diagnostics.Tracing;
 using Microsoft.Diagnostics.Tracing.Etlx;
 using Microsoft.Diagnostics.Tracing.Parsers.Clr;
@@ -28,7 +29,8 @@ bool calibration = false;
 var options = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 var traceFile = Path.Combine(output, "trace.etlx");
 using var log = new TraceLog(TraceLog.CreateFromEventPipeDataFile(args[0], traceFile));
-using (var samples = new StreamWriter(Path.Combine(output, "allocation-ticks.jsonl")))
+using (var samples = new StreamWriter(new GZipStream(
+    File.Create(Path.Combine(output, "allocation-ticks.jsonl.gz")), CompressionLevel.Fastest)))
 {
     foreach (var ev in log.Events)
     {
