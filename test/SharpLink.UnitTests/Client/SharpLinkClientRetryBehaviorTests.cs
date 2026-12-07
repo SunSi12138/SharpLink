@@ -180,9 +180,15 @@ public sealed class SharpLinkClientRetryBehaviorTests
     [Test]
     public async Task ClientStopShouldCancelCustomRetryBackoffPromptly()
     {
+        await VerifyStopDuringRetryBackoffAsync(TimeSpan.MaxValue, requestTimeout: null);
+        await VerifyStopDuringRetryBackoffAsync(TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(10));
+    }
+
+    private static async Task VerifyStopDuringRetryBackoffAsync(TimeSpan delay, TimeSpan? requestTimeout)
+    {
         var transport = new TestClientTransportFactory();
-        var policy = new DelayingRetryPolicy(TimeSpan.MaxValue);
-        await using var client = CreateRetryClient(transport, policy, maxAttempts: 2);
+        var policy = new DelayingRetryPolicy(delay);
+        await using var client = CreateRetryClient(transport, policy, maxAttempts: 2, requestTimeout: requestTimeout);
         await client.ConnectAsync();
         var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
 
