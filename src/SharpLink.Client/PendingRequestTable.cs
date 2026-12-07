@@ -54,6 +54,13 @@ internal interface IPendingCallCompletionObserver
     void OnPendingCallCompleted(in PendingCallCompletion completion);
 }
 
+/// <summary>Optionally keeps an observer alive until its pending entry releases it.</summary>
+internal interface IPendingCallObserverLifetime
+{
+    void RetainPendingCall();
+    void ReleasePendingCall();
+}
+
 /// <summary>
 /// Stores all pending calls for one physical connection in a bounded power-of-two table.
 /// </summary>
@@ -890,6 +897,7 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         }
         catch
         {
+            call.ReleaseObserverAfterFailedCompletion();
             ReleaseSlot();
             throw;
         }
@@ -1162,6 +1170,7 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                         PendingCallCompletionReason.UserCancellation);
                 }, call)
                 : default;
+            (completionObserver as IPendingCallObserverLifetime)?.RetainPendingCall();
             return call;
         }
 
@@ -1192,8 +1201,19 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
 
         public void ReturnCompleted() => ReturnCore();
 
+        public void ReleaseObserverAfterFailedCompletion()
+        {
+            // The incomplete pending entry stays out of its pool, but it no longer owns the observer.
+            if (_completionObserver is IPendingCallObserverLifetime observer)
+            {
+                _completionObserver = null;
+                observer.ReleasePendingCall();
+            }
+        }
+
         private void ReturnCore()
         {
+            var observer = _completionObserver as IPendingCallObserverLifetime;
             _table = null;
             Id = 0;
             Kind = default;
@@ -1205,6 +1225,7 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
             NStudyAdmission = null;
             _cancellationRegistration = default;
             Volatile.Write(ref _registered, 0);
+            observer?.ReleasePendingCall();
 
             while (true)
             {
