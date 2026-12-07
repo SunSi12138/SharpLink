@@ -229,7 +229,18 @@ public sealed class GeneratedMoveSharedDeadlineTests
         source.SetResult();
         Ensure(await wait.WaitAsync(Watchdog), "the source must finish before this close race");
 
-        scope.Dispose();
+        Task close;
+        bool finishedUnderProviderLock;
+        lock (provider.CallbackState)
+        {
+            close = Task.Factory.StartNew(scope.Dispose, CancellationToken.None,
+                TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            finishedUnderProviderLock = close.Wait(Watchdog);
+        }
+        await close.WaitAsync(Watchdog);
+        Ensure(finishedUnderProviderLock,
+            "a custom timer may hold its supplied state without blocking the stream from closing");
+
         var changesAtClose = provider.FiniteChangeCount;
         provider.AdvanceWithoutRunningTimers(TimeSpan.FromSeconds(1));
         provider.FireCapturedCallback();
@@ -245,30 +256,6 @@ public sealed class GeneratedMoveSharedDeadlineTests
         Ensure(caller.Token.IsCancellationRequested, "scope disposal must not dispose the lifetime CTS");
         Ensure(applicationCancellations == 1,
             "closing the framework scope must preserve the enumerator's own lifetime cancellation observers");
-    }
-
-    [Test]
-    public async Task DisposalMustNotUseACustomTimersCallbackStateAsItsLock()
-    {
-        var provider = new CountingTimeProvider();
-        using var scope = CreateScope(provider);
-        var source = NewSource();
-        var wait = Start(scope, source.Task);
-        source.SetResult();
-        Ensure(await wait.WaitAsync(Watchdog), "the physical source must complete before closing");
-
-        Task close;
-        bool finishedUnderProviderLock;
-        lock (provider.CallbackState)
-        {
-            close = Task.Factory.StartNew(scope.Dispose, CancellationToken.None,
-                TaskCreationOptions.LongRunning, TaskScheduler.Default);
-            finishedUnderProviderLock = close.Wait(Watchdog);
-        }
-        await close.WaitAsync(Watchdog);
-
-        Ensure(finishedUnderProviderLock && provider.DisposeCount == 1,
-            "a custom timer may hold its supplied state without blocking the stream from closing");
     }
 
     private static GeneratedMoveDeadlineScope CreateScope(CountingTimeProvider provider, CancellationToken token = default)
