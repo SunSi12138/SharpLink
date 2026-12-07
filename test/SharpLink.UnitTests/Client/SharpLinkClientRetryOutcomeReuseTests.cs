@@ -48,11 +48,10 @@ public sealed class SharpLinkClientRetryOutcomeReuseTests
         Ensure(retryPolicy.Contexts[1].Elapsed == TimeSpan.Zero,
             "attempt two elapsed time must restart when the outcome state is reused");
         Ensure(admission.AcquireCount == 3, "admission should evaluate all three attempts");
-        Ensure(admission.ReportCount == 2 && admission.Reports.SequenceEqual(new[]
-        {
-            (1L, SharpLinkEndpointOutcomeKind.RemoteError),
-            (3L, SharpLinkEndpointOutcomeKind.Success)
-        }), "only the admitted attempts report, with their original tokens and terminal outcomes");
+        Ensure(admission.ReportCount == 2 &&
+               admission.Reports[0] == (1L, SharpLinkEndpointOutcomeKind.RemoteError) &&
+               admission.Reports[1] == (3L, SharpLinkEndpointOutcomeKind.Success),
+            "only the admitted attempts report, with their original tokens and terminal outcomes");
 
         await VerifyPooledOutcomeWithPolicyUpdateAsync();
     }
