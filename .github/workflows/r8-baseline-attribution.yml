@@ -1,0 +1,48 @@
+name: R8 Baseline Allocation Attribution
+
+on:
+  push:
+    branches: ['experiment/d03-unary-interceptor-deadline']
+    paths:
+      - 'eng/perf/d03-unary-interceptor-deadline/baseline-attribution/**'
+      - '.github/workflows/r8-baseline-attribution.yml'
+  workflow_dispatch:
+    inputs:
+      dedicated:
+        description: 'Use an existing quiet sharplink-perf runner (requires four physical cores)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  baseline-census:
+    runs-on: ${{ fromJSON(inputs.dedicated && '["self-hosted","linux","x64","sharplink-perf"]' || '["ubuntu-latest"]') }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ inputs.dedicated && 1 || 2 }}
+      matrix:
+        meter: ['off', 'on']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Check frozen inputs and diagnostic census
+        run: |
+          python3 -c "import ast,pathlib; ast.parse(pathlib.Path('eng/perf/d03-unary-interceptor-deadline/baseline-attribution/run_attribution.py').read_text())"
+          python3 eng/perf/d03-unary-interceptor-deadline/baseline-attribution/run_attribution.py --self-test
+      - name: Exact frozen TCP c128 baseline diagnosis, not a performance gate
+        env:
+          HOST_CLASS: ${{ inputs.dedicated && 'dedicated' || 'hosted' }}
+        run: python3 eng/perf/d03-unary-interceptor-deadline/baseline-attribution/run_attribution.py --meter "${{ matrix.meter }}" --host "$HOST_CLASS" --output "$RUNNER_TEMP/r8-baseline-attribution"
+      - name: Retain all raw windows, histograms, patches and site census
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: r8-baseline-attribution-${{ matrix.meter }}-${{ github.sha }}-attempt${{ github.run_attempt }}
+          path: ${{ runner.temp }}/r8-baseline-attribution/
+          if-no-files-found: warn
+          retention-days: 30
