@@ -323,14 +323,13 @@ public sealed class SocketServerTransportListener : IServerTransportListener
         {
             SocketTransportSocketFactory.ApplyOptions(socket, _options);
             var stream = new NetworkStream(socket, ownsSocket: true);
-            return _tlsOptions is null
-                ? new StreamTransportConnection(stream, socket.LocalEndPoint, socket.RemoteEndPoint)
-                : new TlsStreamTransportConnection(
-                    stream,
-                    _tlsOptions,
-                    _tlsHandshakeTimeout,
-                    socket.LocalEndPoint,
-                    socket.RemoteEndPoint);
+            var local = socket.LocalEndPoint;
+            var remote = socket.RemoteEndPoint;
+            if (_tlsOptions is { } tlsOptions)
+                return new TlsStreamTransportConnection(stream, tlsOptions, _tlsHandshakeTimeout, local, remote);
+            return socket.ProtocolType == ProtocolType.Tcp && local is IPEndPoint && remote is IPEndPoint
+                ? new PrivateBufferedTcpConnection(stream, local, remote)
+                : new StreamTransportConnection(stream, local, remote);
         }
         catch
         {
@@ -338,6 +337,14 @@ public sealed class SocketServerTransportListener : IServerTransportListener
             throw;
         }
     }
+
+    // Only the listener can construct this connection over a NetworkStream it created.
+    // Its read result is private to this process and held until AdvanceTo.
+    private sealed class PrivateBufferedTcpConnection(NetworkStream stream, EndPoint local, EndPoint remote)
+        : StreamTransportConnection(stream, local, remote);
+
+    internal static bool OwnsPrivateTcpReceiveBuffer(ITransportConnection connection)
+        => connection is PrivateBufferedTcpConnection;
 
     /// <inheritdoc />
     public ValueTask DisposeAsync()

@@ -112,9 +112,11 @@ internal static class ServerRequestEnvelopeReader
                     "Request metadata length is invalid.");
             }
             var metadataPayload = reader.Sequence.Slice(reader.Position, metadataLength);
-            metadata = readLoopConnection is null
-                ? ProtocolV2PayloadCodec.ReadMetadata(metadataPayload)
-                : readLoopConnection.DecodeReadLoopMetadata(metadataPayload);
+            // The byte comparison and strict decoder must see the same read-result bytes.
+            metadata = readLoopConnection is not null && session.HasPrivateBufferedTcpInput &&
+                       (flags & ProtocolV2FrameFlags.Compressed) == 0
+                ? readLoopConnection.DecodeReadLoopMetadata(metadataPayload)
+                : ProtocolV2PayloadCodec.ReadMetadata(metadataPayload);
             reader.Advance(metadataLength);
         }
 
