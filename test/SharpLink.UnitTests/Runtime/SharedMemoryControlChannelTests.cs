@@ -367,7 +367,7 @@ public class SharedMemoryControlChannelTests
     {
         using var registration = control.ArmDataWait(cancellationToken);
         _ = await control.WaitForDataPulseAsync();
-        control.CheckDataWait(cancellationToken);
+        control.CheckWait(cancellationToken);
     }
 
     private static async Task<Exception> CaptureFailureAsync(Task operation)

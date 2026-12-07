@@ -215,7 +215,7 @@ internal static partial class SharpLinkTimer
 
         internal bool IsCompleted => _completion.Task.IsCompleted;
 
-        // Used only by the generated output MoveNext race. Timer and caller cancellation
+        // Used by the pending generated-output operation race. Timer and caller cancellation
         // compete for the same signal without canceling or consuming the physical source.
         internal CancellationTokenRegistration ObserveWaitCancellation(CancellationToken token)
             => token.UnsafeRegister(static (state, canceledToken) =>

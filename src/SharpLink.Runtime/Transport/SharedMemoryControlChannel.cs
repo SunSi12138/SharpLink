@@ -93,11 +93,11 @@ internal sealed class SharedMemoryControlChannel : IAsyncDisposable
             peerSpaceWaiterArmed();
     }
 
-    // The reader owns the cancellation registration through consumption of the
-    // pulse. Await the pulse directly in that state machine, not in a second one.
+    // The pipe reader or writer owns the registration until it consumes the pulse.
+    // Neither wait needs another state machine in the control channel.
     internal CancellationTokenRegistration ArmDataWait(CancellationToken cancellationToken)
     {
-        CheckDataWait(cancellationToken);
+        CheckWait(cancellationToken);
         return cancellationToken.CanBeCanceled
             ? RegisterWaitCancellation(_dataAvailable, cancellationToken)
             : default;
@@ -105,7 +105,7 @@ internal sealed class SharedMemoryControlChannel : IAsyncDisposable
 
     internal ValueTask<bool> WaitForDataPulseAsync() => _dataAvailable.WaitAsync();
 
-    internal void CheckDataWait(CancellationToken cancellationToken)
+    internal void CheckWait(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (IsClosed)
@@ -114,33 +114,15 @@ internal sealed class SharedMemoryControlChannel : IAsyncDisposable
 
     internal bool HasPendingDataWait => !IsClosed && _dataAvailable.HasPendingWait;
 
-    public ValueTask WaitForSpaceAsync(CancellationToken cancellationToken)
-        => cancellationToken.CanBeCanceled
-            ? WaitWithCancellationAsync(_spaceAvailable, cancellationToken)
-            : WaitWithoutCancellationAsync(_spaceAvailable);
-
-    private async ValueTask WaitWithoutCancellationAsync(SharedMemoryAsyncPulse pulse)
+    internal CancellationTokenRegistration ArmSpaceWait(CancellationToken cancellationToken)
     {
-        if (IsClosed)
-            ThrowClosed();
-        _ = await pulse.WaitAsync().ConfigureAwait(false);
-        if (IsClosed)
-            ThrowClosed();
+        CheckWait(cancellationToken);
+        return cancellationToken.CanBeCanceled
+            ? RegisterWaitCancellation(_spaceAvailable, cancellationToken)
+            : default;
     }
 
-    private async ValueTask WaitWithCancellationAsync(
-        SharedMemoryAsyncPulse pulse,
-        CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        if (IsClosed)
-            ThrowClosed();
-        using var cancellationRegistration = RegisterWaitCancellation(pulse, cancellationToken);
-        _ = await pulse.WaitAsync().ConfigureAwait(false);
-        cancellationToken.ThrowIfCancellationRequested();
-        if (IsClosed)
-            ThrowClosed();
-    }
+    internal ValueTask<bool> WaitForSpacePulseAsync() => _spaceAvailable.WaitAsync();
 
     private static CancellationTokenRegistration RegisterWaitCancellation(
         SharedMemoryAsyncPulse pulse, CancellationToken cancellationToken)

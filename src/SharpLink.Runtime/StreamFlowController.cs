@@ -341,6 +341,15 @@ internal sealed partial class StreamFlowController
     public void AbortSendStreams(long requestId, Exception exception)
     {
         ArgumentNullException.ThrowIfNull(exception);
+        AbortSendStreams(requestId, exception, default);
+    }
+
+    // A remote Cancel may belong to a unary call and have no stream to fault.
+    public void AbortSendStreams(long requestId, ProtocolV2CancelReason cancelReason)
+        => AbortSendStreams(requestId, exception: null, cancelReason);
+
+    private void AbortSendStreams(long requestId, Exception? exception, ProtocolV2CancelReason cancelReason)
+    {
         List<StreamKey>? removedKeys = null;
         List<CreditWaiter>? rejected = null;
         List<CreditWaiter>? ready;
@@ -350,6 +359,7 @@ internal sealed partial class StreamFlowController
             {
                 if (pair.Key.RequestId != requestId)
                     continue;
+                exception ??= CreateRemoteCancellationException(cancelReason);
                 var state = pair.Value;
                 _sendConnectionCredit = checked(
                     _sendConnectionCredit + (_streamWindow - state.Credit));
@@ -371,6 +381,7 @@ internal sealed partial class StreamFlowController
                 var next = node.Next;
                 if (node.Value.Key.RequestId == requestId)
                 {
+                    exception ??= CreateRemoteCancellationException(cancelReason);
                     RemoveWaiter(node.Value);
                     node.Value.Rejection = exception;
                     (rejected ??= []).Add(node.Value);
@@ -755,6 +766,20 @@ internal sealed partial class StreamFlowController
 
     private static SharpLinkException CreateStreamClosedException()
         => new(SharpLinkErrorCode.ConnectionClosed, "The stream is closed.");
+
+    private static SharpLinkException CreateRemoteCancellationException(ProtocolV2CancelReason reason)
+        => reason switch
+        {
+            ProtocolV2CancelReason.DeadlineExceeded => new SharpLinkException(
+                SharpLinkErrorCode.DeadlineExceeded,
+                "Remote RPC deadline exceeded."),
+            ProtocolV2CancelReason.ConsumerAbandoned => new SharpLinkException(
+                SharpLinkErrorCode.Cancelled,
+                "Remote consumer abandoned the RPC stream."),
+            _ => new SharpLinkException(
+                SharpLinkErrorCode.Cancelled,
+                "Remote caller cancelled the RPC stream.")
+        };
 
     private static SharpLinkException CreatePendingStreamCapacityLimitException()
         => new(

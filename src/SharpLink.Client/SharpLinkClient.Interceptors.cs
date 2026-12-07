@@ -191,18 +191,27 @@ internal sealed partial class SharpLinkClient
             }
         }
 
-        // Dispatch before starting an async state machine. Keep the original
-        // R1 frame for untimed calls, custom providers and other RPC shapes:
-        // they must not pay for the direct owner's field or extra awaiter.
         private ValueTask<SharpLinkClientInvocationResult> AwaitInvocationWithinFrozenDeadlineAsync(
             ValueTask<SharpLinkClientInvocationResult> invocation)
         {
-            if (_control.Deadline.HasValue && _context.Method.Kind == RpcMethodKind.Unary &&
-                ReferenceEquals(_client._runtimeContext.TimeProvider, TimeProvider.System))
-                return AwaitSystemUnaryDeadlineAsync(invocation);
+            if (_context.Method.Kind == RpcMethodKind.Unary)
+            {
+                if (!_control.Deadline.HasValue)
+                    return AwaitUntimedUnaryInvocationAsync(invocation);
+                if (ReferenceEquals(_client._runtimeContext.TimeProvider, TimeProvider.System))
+                    return AwaitSystemUnaryDeadlineAsync(invocation);
+            }
 
             return AwaitTaskInvocationWithinFrozenDeadlineAsync(invocation);
         }
+
+        // Only the chain runner consumes this non-generic frame, including
+        // when callers abandon the public result. The async entry preserves
+        // ExecutionContext isolation around a user-provided ValueTask source.
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        private static async ValueTask<SharpLinkClientInvocationResult> AwaitUntimedUnaryInvocationAsync(
+            ValueTask<SharpLinkClientInvocationResult> invocation)
+            => await invocation.ConfigureAwait(false);
 
         // This fixed, non-generic frame is consumed exactly once by the
         // framework's chain runner, even when its public result is abandoned.
