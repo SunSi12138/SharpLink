@@ -109,12 +109,23 @@ public sealed class Ci1071ServerSourceWaitValidation
         {
             Ambient.Value = "source launch";
             var unused = harness.Service.OptionalNullStreamAsync();
-            await gate.Registered.Task.WaitAsync(Bound).ConfigureAwait(false);
-            gate.SucceedWithoutNetwork();
-            await gate.Consumed.Task.WaitAsync(Bound).ConfigureAwait(false);
-            Check(gate.RegistrationCount == 1 && gate.ConsumptionCount == 1,
-                "the original source still belongs to the chain without a caller or enumerator");
-            GC.KeepAlive(unused);
+            Check(!gate.Entered.Task.IsCompleted && gate.RegistrationCount == 0,
+                "a generated stream must not launch its interceptor before enumeration");
+
+            await using var reader = unused.GetAsyncEnumerator();
+            var held = reader.MoveNextAsync(); // Initiate, but do not consume the public receipt.
+            try
+            {
+                await gate.Registered.Task.WaitAsync(Bound).ConfigureAwait(false);
+                Check(!held.IsCompleted, "the held first move must be genuinely pending");
+                gate.SucceedWithoutNetwork();
+                await gate.Consumed.Task.WaitAsync(Bound).ConfigureAwait(false);
+                Check(SpinWait.SpinUntil(() => held.IsCompleted, Bound), "the held public receipt must complete");
+                Check(gate.RegistrationCount == 1 && gate.ConsumptionCount == 1,
+                    "the chain must consume the original source independently of the held public result");
+                Check(!held.GetAwaiter().GetResult(), "the local empty result must preserve EOF");
+            }
+            finally { gate.CompleteIfUnreleased(); }
         }
         finally
         {
