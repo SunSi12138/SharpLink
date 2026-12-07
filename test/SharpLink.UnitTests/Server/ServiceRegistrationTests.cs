@@ -378,8 +378,11 @@ public partial class ServiceRegistrationTests
             scopeGate.Release.TrySetResult();
             failure = await pending.WaitAsync(TimeSpan.FromSeconds(5));
         }
-        Ensure(failure is AggregateException { InnerExceptions: [
-                { Message: "gated service disposal failed" }, { Message: "gated provider disposal failed" }] },
+        Ensure(failure is AggregateException
+        {
+            InnerExceptions: [
+            { Message: "gated service disposal failed" }, { Message: "gated provider disposal failed" }]
+        },
             "the asynchronous cleanup must preserve both failures in service-before-provider order");
     }
 
