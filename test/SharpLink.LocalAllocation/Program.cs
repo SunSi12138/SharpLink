@@ -90,9 +90,14 @@ internal static partial class Program
     {
         if (before is null || after is null)
             return null;
-        for (var i = 0; i < after.Length; i++)
-            after[i] -= before[i];
-        return after;
+        const int counters = 75;
+        if (before.Length < counters || after.Length < before.Length)
+            throw new InvalidOperationException("Native audit sequence is not monotonic.");
+        var delta = new long[counters + after.Length - before.Length];
+        for (var i = 0; i < counters; i++)
+            delta[i] = after[i] - before[i];
+        Array.Copy(after, before.Length, delta, counters, after.Length - before.Length);
+        return delta;
     }
 
     private static async Task ServerAsync(Shape s, string path, Slot[] slots, PeerEvents events, Process p, ulong mask)
@@ -149,6 +154,7 @@ internal static partial class Program
                 events.Wait("start");
                 var auditBefore = nativeAudit?.Invoke();
                 var cpu = Cpu(p);
+                var cycles = ProcessCycles(p);
                 var handlersStart = baseline.GetCounts();
                 var serviceStart = service.Capture();
                 var tapsStart = interceptor?.Capture() ?? default;
@@ -164,7 +170,9 @@ internal static partial class Program
                 var final = WaitDrain(capture);
                 var end = Alloc();
                 var stop = Stopwatch.GetTimestamp();
+                var cycleEnd = ProcessCycles(p);
                 var cpuEnd = Cpu(p);
+                var usedCycles = checked(cycleEnd - cycles);
                 var timerCounts = NativeAuditDelta(auditBefore, nativeAudit?.Invoke());
 
                 var h = baseline.GetCounts().Since(handlersStart);
@@ -195,7 +203,7 @@ internal static partial class Program
                 receipts.Add(new { w.Kind, Expected = n, Valid = valid && ValidRaw(s, w, before, logical, end, initial, final),
                     Raw = Raw(time, stop, cpu, cpuEnd, before, logical, end, initial, final),
                     Handler = counts, Service = svc, Interceptor = inter, Activity = activities, Meter = ms,
-                    Spill = spill, NativeTimerAudit = timerCounts });
+                    Spill = spill, NativeTimerAudit = timerCounts, CpuCycles = usedCycles });
                 File.WriteAllText(Path.Combine(path, "server.progress.txt"), w.Kind);
                 events.Send("drained");
             }
@@ -285,6 +293,7 @@ internal static partial class Program
                 var spillStart = captureSpill?.Invoke() ?? default;
                 var auditBefore = nativeAudit?.Invoke();
                 var cpu = Cpu(p);
+                var cycles = ProcessCycles(p);
                 var before = Alloc();
                 events.Send("start");
                 events.Wait("ack");
@@ -299,7 +308,9 @@ internal static partial class Program
                 final = final.Empty ? WaitDrain(capture) : final;
                 var end = Alloc();
                 var stop = Stopwatch.GetTimestamp();
+                var cycleEnd = ProcessCycles(p);
                 var cpuEnd = Cpu(p);
+                var usedCycles = checked(cycleEnd - cycles);
                 var timerCounts = NativeAuditDelta(auditBefore, nativeAudit?.Invoke());
 
                 var taps = interceptor?.Capture() ?? default;
@@ -343,7 +354,7 @@ internal static partial class Program
                     LogicalTicks = logicalStop - time, work.Completed, work.Success, work.Deadline, work.CallerCancel, work.ClientPending,
                     work.Items, WriterWaitArms = writerArms, Spill = spill, Error = work.Error?.ToString(),
                     Interceptor = inter, Policy = policy, Admission = admission,
-                    Activity = activities, Meter = ms, Latency = latency, NativeTimerAudit = timerCounts });
+                    Activity = activities, Meter = ms, Latency = latency, NativeTimerAudit = timerCounts, CpuCycles = usedCycles });
                 File.WriteAllText(Path.Combine(path, "client.progress.txt"), w.Kind);
             }
             Save(path, "client.json", new { Meta = meta, Windows = receipts,
@@ -467,6 +478,16 @@ internal static partial class Program
         File.WriteAllText(Path.Combine(path, file), JsonSerializer.Serialize(value, s_json));
     private static long Alloc() => GC.GetTotalAllocatedBytes(precise: true);
     private static long Cpu(Process p) { p.Refresh(); return p.TotalProcessorTime.Ticks; }
+
+    [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+    private static extern int QueryProcessCycleTime(nint process, out ulong cycles);
+
+    private static ulong ProcessCycles(Process process)
+    {
+        if (QueryProcessCycleTime(process.Handle, out var cycles) == 0)
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError());
+        return cycles;
+    }
     private static void Inject(int n) { for (var i = 0; i < n; i++) Workers.Inject(Injection); }
     private static object Raw(long start, long stop, long cpu, long cpuEnd, long before, long logical, long end,
         Drain initial, Drain final) => new { StartAllocated = before, LogicalAllocated = logical, DrainedAllocated = end,

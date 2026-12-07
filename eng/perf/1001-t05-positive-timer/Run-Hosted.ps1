@@ -27,7 +27,8 @@ $spec = [ordered]@{Profile='shm-batch-native1-c8'; Fixture='SharpLink.LocalAlloc
 $limits = [ordered]@{
     MinNativeOnePerRpc=0.08; MinOneOfAllTimedEnds=0.90; MaxNaturalDeltaPerRpc=0.0125
     MaxProducerDeltaPerRpc=0.04; MaxInstallDeltaPerRpc=0.05; MinDominantDispatch=0.90; MaxFineShareDelta=0.05
-    MinMatchedSlices=3; MinClientCpuSeconds=0.55; ReproducedClientCpuUs=20.0; NotReproducedClientCpuUs=10.0
+    MinMatchedSlices=3; ReproducedClientCycleRatio=1.20; NotReproducedClientCycleRatio=1.10
+    MinCoarseMixShare=0.65; MinCoarseQuarterShare=0.50; MinFineQuarterShare=0.80; MaxWithinSliceFineShareSpan=0.30; MaxQuarterFineShareDelta=0.15
 }
 $cells = [Collections.Generic.List[object]]::new()
 $decision = 'INCOMPLETE'
@@ -84,10 +85,20 @@ function Dispose-Peer([Diagnostics.Process]$peer) {
 function Window-Cadence($w, [string]$role) {
     $v=$w.NativeTimerAudit
     $n=$w.Expected
-    if (@($v).Count -ne 75 -or @($v | Where-Object { $_ -lt 0 }).Count) {
+    if (@($v).Count -lt 75 -or @($v | Where-Object { $_ -lt 0 }).Count) {
         throw "missing monotonic native counters on $role"
     }
     $hist=@($v[10..74])
+    $dispatchOrder=@($v | Select-Object -Skip 75)
+    $quarters=if($dispatchOrder.Count -ge 4) {
+        for($q=0;$q -lt 4;$q++){
+            $first=[int][Math]::Floor($q*$dispatchOrder.Count/4.0)
+            $end=[int][Math]::Floor(($q+1)*$dispatchOrder.Count/4.0)
+            $slice=@($dispatchOrder[$first..($end-1)])
+            [pscustomobject]@{Fine=@($slice|Where-Object {$_ -lt 4}).Count/[double]$slice.Count
+                Coarse=@($slice|Where-Object {$_ -ge 8}).Count/[double]$slice.Count}
+        }
+    }
     $fin=($hist[0..3] | Measure-Object -Sum).Sum
     $coarse=($hist[8..64] | Measure-Object -Sum).Sum
     $all=($hist | Measure-Object -Sum).Sum
@@ -101,12 +112,20 @@ function Window-Cadence($w, [string]$role) {
         $total += $hist[$i]
         if ($total -ge $rank) {$median=$i;break}
     }
+    $fineStats=$quarters.Fine|Measure-Object -Minimum -Maximum
+    $mode=if(@($quarters).Count -ne 4 -or $fineStats.Maximum-$fineStats.Minimum -gt $limits.MaxWithinSliceFineShareSpan) {
+        'transition'
+    }elseif($fineShare -ge $limits.MinDominantDispatch -and $fineStats.Minimum -ge $limits.MinFineQuarterShare) {
+        'fine'
+    }elseif($coarseShare -ge $limits.MinCoarseMixShare -and ($quarters.Coarse|Measure-Object -Minimum).Minimum -ge $limits.MinCoarseQuarterShare) {
+        'coarse-mixture'
+    }else{'transition'}
     [pscustomobject]@{
         Role=$role;NativeOne=$v[0];NativeOther=$v[1];PumpOne=$v[2];PumpOther=$v[3];PumpImmediate=$v[4]
         ProducerAll=$v[5];ProducerPositive=$v[9];Installs=$v[8];DroppedBeforeLower=$v[6];WinsBeforeUpper=$v[7]
         Completed=$n;FineShare=$fineShare;CoarseShare=$coarseShare;MedianMsBucket=$median;DispatchCounts=$hist
-        Mode=if($fineShare -ge $limits.MinDominantDispatch){'fine'}elseif($coarseShare -ge $limits.MinDominantDispatch){'coarse'}else{'mixed'}
-        Valid=($v[0] -eq $v[2] -and $v[1] -eq $v[3] -and $v[0] -eq $all -and $ends -gt 0 -and
+        Mode=$mode;Quarters=@($quarters)
+        Valid=($v[0] -eq $v[2] -and $v[1] -eq $v[3] -and $v[0] -eq $all -and $v[0] -eq $dispatchOrder.Count -and $ends -gt 0 -and
             $v[0] -ge ($limits.MinNativeOnePerRpc*$n) -and $v[2]/[double]$ends -ge $limits.MinOneOfAllTimedEnds -and
             $v[7] -eq 0 -and $v[8] -ge $v[0]+$v[1])
     }
@@ -164,11 +183,12 @@ function Invoke-Cell([string]$clientExe,[string]$stockServerExe,[string]$name,[V
         if ($a.Kind -ne "raw-$i" -or $b.Kind -ne "raw-$i" -or $a.Success -ne $n -or
             $b.Handler.Calls -ne $n -or $a.Expected -ne $n -or $b.Expected -ne $n -or
             $a.LogicalTicks -le 0 -or !$a.Raw.Final.SharedMemoryReadWait -or !$b.Raw.Final.SharedMemoryReadWait -or
-            $a.Raw.CpuTicks -le 0 -or $b.Raw.CpuTicks -le 0) {
-            throw "$name raw-$i missing exact successful completions, SHM drain, or CPU totals"
+            $a.CpuCycles -le 0 -or $b.CpuCycles -le 0) {
+            throw "$name raw-$i missing exact successful completions, SHM drain, or process cycles"
         }
         [pscustomobject]@{
             Index=$i;Completed=$n;LogicalTicks=$a.LogicalTicks;ClientCpuTicks=$a.Raw.CpuTicks;ServerCpuTicks=$b.Raw.CpuTicks
+            ClientCycles=$a.CpuCycles;ServerCycles=$b.CpuCycles
             ClientBytes=$a.Raw.Bytes;ServerBytes=$b.Raw.Bytes;AfterLogicalBytes=$a.Raw.TailBytes+$b.Raw.TailBytes
             ClientCadence=Window-Cadence $a client;ServerCadence=Window-Cadence $b server
         }
@@ -188,8 +208,8 @@ try {
         Spec=$spec;Limits=$limits;RunId=$env:GITHUB_RUN_ID;RunAttempt=$env:GITHUB_RUN_ATTEMPT
         RunnerName=$env:RUNNER_NAME;ImageOS=$env:ImageOS;ImageVersion=$env:ImageVersion;Sdk=(dotnet --version)
         PerfOrder='AX then XA; A = stock/stock, X = candidate client/stock server. Both roles audited; no fault or timing hook.'
-        Audit='For actual 1ms generation winners at each peer, collect QPC install-to-winning-CAS histogram inside every slice. Wall is dispatch evidence only, not CPU. Count positive producer wakes and native installation success, match by role.'
-        Measure='Whole-peer Process.TotalProcessorTime is a role localization signal, not a per-method cost or formal adoption evidence.'
+        Audit='Chronological per-peer actual 1ms winner dispatch ages inside every slice; match a stable fine or coarse mixture and compare quarter proportions, positive wakes and true installs. Wall is not CPU.'
+        Measure='QueryProcessCycleTime per peer is the role localization measure, not converted into time. Keep TotalProcessorTime only as a diagnostic because the first stock run gave empty interior deltas.'
 
     })
     git -C $repo diff --quiet $base HEAD -- src test/SharpLink.UnitTests

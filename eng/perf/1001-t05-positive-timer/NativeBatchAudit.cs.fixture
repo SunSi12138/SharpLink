@@ -13,6 +13,9 @@ internal static class NativeBatchAudit
     private const int Dispatch = 10;
     private const int LastBin = 64;
     private static readonly long[] s_counts = new long[Dispatch + LastBin + 1];
+    // Each raw receipt takes the suffix between its two drained boundaries.
+    private static readonly byte[] s_dispatchOrder = new byte[16384];
+    private static int s_dispatchWritten;
     private static long s_dueMilliseconds;
     private static long s_dueUpperBound;
     private static long s_qpcStart;
@@ -46,7 +49,12 @@ internal static class NativeBatchAudit
             if (elapsed >= 0)
             {
                 var ms = elapsed * 1000 / Stopwatch.Frequency;
-                Interlocked.Increment(ref s_counts[Dispatch + (int)(ms >= LastBin ? LastBin : ms)]);
+                var bucket = (byte)(ms >= LastBin ? LastBin : ms);
+                Interlocked.Increment(ref s_counts[Dispatch + bucket]);
+                // The single winning generation serializes this write before wake publication.
+                var i = s_dispatchWritten;
+                s_dispatchOrder[i] = bucket;
+                Volatile.Write(ref s_dispatchWritten, i + 1);
             }
         }
     }
@@ -65,9 +73,12 @@ internal static class NativeBatchAudit
 
     internal static long[] Capture()
     {
-        var copy = new long[s_counts.Length];
-        for (var i=0;i<copy.Length;i++)
+        var samples = Volatile.Read(ref s_dispatchWritten);
+        var copy = new long[s_counts.Length + samples];
+        for (var i = 0; i < s_counts.Length; i++)
             copy[i] = Interlocked.Read(ref s_counts[i]);
+        for (var i = 0; i < samples; i++)
+            copy[s_counts.Length + i] = s_dispatchOrder[i];
         return copy;
     }
 }
