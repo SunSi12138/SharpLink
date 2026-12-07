@@ -57,7 +57,7 @@ internal sealed partial class StreamManager
     {
         internal InputStreamDrain CaptureInputStreamDrain(int count)
         {
-            lock (_gate)
+            lock (NamedRouteGate)
             {
                 if (_byStreamId is null)
                     return default;
