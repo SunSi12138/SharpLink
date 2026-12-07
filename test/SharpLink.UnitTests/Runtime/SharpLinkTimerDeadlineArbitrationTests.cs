@@ -149,8 +149,35 @@ public class SharpLinkTimerDeadlineArbitrationTests
             _ = await wait;
             throw new Exception("expected caller cancellation");
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException exception)
         {
+            Ensure(exception.CancellationToken == cancellation.Token, "the stock waiter must preserve its cancellation token");
+        }
+
+        var systemClock = TimeProvider.System;
+        var pendingDelay = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var shutdown = new CancellationTokenSource();
+        var systemDeadline = RpcDeadline.Create(TimeSpan.FromMinutes(1), systemClock);
+        try
+        {
+            using var readiness = RetryDelayReadiness.Rent(pendingDelay.Task, systemDeadline, shutdown.Token);
+            shutdown.Cancel();
+            await readiness.Ready.ConfigureAwait(false);
+
+            try
+            {
+                _ = readiness.TryClaim();
+                throw new Exception("expected shutdown while the physical delay remains pending");
+            }
+            catch (OperationCanceledException exception)
+            {
+                Ensure(exception.CancellationToken == shutdown.Token && !pendingDelay.Task.IsCompleted,
+                    "the readiness receipt preserves the original lifetime token and does not complete the delay");
+            }
+        }
+        finally
+        {
+            pendingDelay.TrySetResult();
         }
     }
 
