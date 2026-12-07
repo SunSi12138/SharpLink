@@ -136,7 +136,9 @@ public sealed class ServiceLifetimeIntegrationTests
         ServiceAndProviderFault,
         SuppressedServiceDisposalFlow,
         InlineHandlerServiceAndProviderFault,
-        InlineHandlerWithSuppressedServiceDisposalFlow
+        InlineHandlerWithSuppressedServiceDisposalFlow,
+        ProviderFault,
+        InlineHandlerProviderFault
     }
 
     [Test]
@@ -150,15 +152,20 @@ public sealed class ServiceLifetimeIntegrationTests
     [Arguments(LeaseTailCase.SuppressedServiceDisposalFlow)]
     [Arguments(LeaseTailCase.InlineHandlerServiceAndProviderFault)]
     [Arguments(LeaseTailCase.InlineHandlerWithSuppressedServiceDisposalFlow)]
+    [Arguments(LeaseTailCase.ProviderFault)]
+    [Arguments(LeaseTailCase.InlineHandlerProviderFault)]
     public async Task CallLifetimeShouldJoinPendingHandlerAndDisposalBeforeResponse(LeaseTailCase @case)
     {
         CallLifetimeProbe.Reset();
-        var synchronousHandler = @case is LeaseTailCase.InlineHandler or
+        var synchronousHandler = @case is LeaseTailCase.InlineHandler or LeaseTailCase.InlineHandlerProviderFault or
             LeaseTailCase.InlineHandlerServiceAndProviderFault or LeaseTailCase.InlineHandlerWithSuppressedServiceDisposalFlow;
         var disconnect = @case == LeaseTailCase.Disconnect;
         var handlerFault = @case == LeaseTailCase.HandlerAndServiceFault;
-        var providerFault = @case is LeaseTailCase.ServiceAndProviderFault or LeaseTailCase.InlineHandlerServiceAndProviderFault;
-        var serviceFault = handlerFault || providerFault || @case == LeaseTailCase.ServiceFault;
+        var serviceFault = handlerFault || @case is LeaseTailCase.ServiceFault or LeaseTailCase.ServiceAndProviderFault or
+            LeaseTailCase.InlineHandlerServiceAndProviderFault;
+        var providerFault = @case is LeaseTailCase.ProviderFault or LeaseTailCase.InlineHandlerProviderFault or
+            LeaseTailCase.ServiceAndProviderFault or LeaseTailCase.InlineHandlerServiceAndProviderFault;
+        var fault = serviceFault || providerFault;
         var suppressFlow = @case is LeaseTailCase.SuppressedServiceDisposalFlow or
             LeaseTailCase.InlineHandlerWithSuppressedServiceDisposalFlow;
         var providerTail = providerFault ? new ProviderTail() : null;
@@ -234,6 +241,9 @@ public sealed class ServiceLifetimeIntegrationTests
                 Ensure(ReferenceEquals(handler, providerCleanup.Context) &&
                        providerCleanup.Marker == CallLifetimeProbe.ProviderMarker,
                     "provider cleanup inherits the context captured when service disposal suspended");
+                await WaitUntilAsync(() => connection.CallCancellations.TryGetValue(requestId, out var providerOwner) &&
+                    !providerOwner.HasReadyOwnedDisposalForDiagnostics &&
+                    providerOwner.HasReadyProviderDisposalForDiagnostics == !serviceFault);
                 Ensure(!invocation.IsCompleted && connection.ActiveCalls == 1 &&
                     connection.NStudyBindings.Snapshot().Users == 1,
                     "framework scope disposal keeps the original call and binding alive");
@@ -258,10 +268,10 @@ public sealed class ServiceLifetimeIntegrationTests
         {
             try
             {
-                Ensure(await invocation.WaitAsync(guard.Token) == 1 && !serviceFault,
+                Ensure(await invocation.WaitAsync(guard.Token) == 1 && !fault,
                     "the original result is published after cleanup");
             }
-            catch (SharpLinkException exception) when (serviceFault)
+            catch (SharpLinkException exception) when (fault)
             {
                 Ensure(exception.Code == SharpLinkErrorCode.FailedPrecondition, "the lease failure was mapped");
                 var mapped = await mapper.Observed.Task.WaitAsync(guard.Token);
@@ -280,6 +290,10 @@ public sealed class ServiceLifetimeIntegrationTests
                     LeaseTailCase.ServiceFault => mapped.Error is InvalidOperationException
                     {
                         Message: "gated disposal failed"
+                    },
+                    LeaseTailCase.ProviderFault or LeaseTailCase.InlineHandlerProviderFault => mapped.Error is InvalidOperationException
+                    {
+                        Message: "gated provider failed"
                     },
                     _ => false
                 }, "failures retain single-exception identity or service/provider order");
