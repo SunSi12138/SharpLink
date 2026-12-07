@@ -200,8 +200,7 @@ public sealed class ServiceLifetimeIntegrationTests
             await close!.WaitAsync(guard.Token);
             try { _ = await invocation.WaitAsync(guard.Token); }
             catch (Exception) when (invocation.IsFaulted || invocation.IsCanceled) { }
-            Ensure((invocation.IsFaulted || invocation.IsCanceled) && CallLifetimeProbe.Disposed == 1,
-                "disconnect does not publish success or skip disposal");
+            Ensure(invocation.IsFaulted || invocation.IsCanceled, "disconnect does not publish success");
         }
         else
         {
@@ -226,8 +225,10 @@ public sealed class ServiceLifetimeIntegrationTests
 
         Ensure(await log.ScopeExited(requestId).WaitAsync(guard.Token) is null,
             "the outer request log scope is released outside the response call context");
-        await WaitUntilAsync(() => connection.ActiveCalls == 0 && connection.NStudyBindings.Snapshot().Users == 0 &&
-            !connection.CallCancellations.TryGetValue(requestId, out _));
+        await WaitUntilAsync(() => server.ActiveCallCountForDiagnostics == 0 && connection.ActiveCalls == 0 &&
+            connection.NStudyBindings.Snapshot().Users == 0 && !connection.CallCancellations.TryGetValue(requestId, out _));
+        if (disconnect)
+            Ensure(CallLifetimeProbe.Disposed == 1, "the disconnected call disposes once after physical drain");
         await client.StopAsync();
         await server.StopAsync(TimeSpan.FromSeconds(2));
         await serverCancellation.CancelAsync();
