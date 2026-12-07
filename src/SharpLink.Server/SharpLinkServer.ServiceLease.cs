@@ -27,6 +27,7 @@ internal sealed partial class SharpLinkServer
     {
         ValueTask invocation = default;
         Exception? failure = null;
+        var disposeDirectly = false;
         try
         {
             invocation = InvokeServiceTrackedAsync(
@@ -40,7 +41,12 @@ internal sealed partial class SharpLinkServer
                 cancellationToken,
                 context,
                 method, out _);
-            if (deferScope && !invocation.IsCompleted && ExecutionContext.Capture() is { } scopeContext)
+            if (!hasRequestStreams && invocation.IsCompletedSuccessfully)
+            {
+                invocation.GetAwaiter().GetResult();
+                disposeDirectly = true;
+            }
+            else if (deferScope && !invocation.IsCompleted && ExecutionContext.Capture() is { } scopeContext)
                 return new(invocation, new(lease.GetInvocationScopeCleanup(), scopeContext));
         }
         catch (Exception exception)
@@ -48,6 +54,11 @@ internal sealed partial class SharpLinkServer
             invocation = default;
             failure = exception;
         }
+
+        // Cleanup is the only remaining operation. Its failure must not enter
+        // the invocation catch or start a second disposal.
+        if (disposeDirectly)
+            return new(lease.DisposeAsync());
 
         var scope = lease.GetInvocationScopeCleanup();
         return new(hasRequestStreams

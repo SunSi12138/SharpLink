@@ -127,13 +127,15 @@ public sealed class ServiceLifetimeIntegrationTests
 
     [Test]
     [NotInParallel]
-    [Arguments(false, false)]
-    [Arguments(true, false)]
-    [Arguments(false, true)]
-    public async Task CallLifetimeShouldJoinPendingHandlerAndDisposalBeforeResponse(bool fault, bool disconnect)
+    [Arguments(false, false, false)]
+    [Arguments(true, false, false)]
+    [Arguments(false, true, false)]
+    [Arguments(false, false, true)]
+    public async Task CallLifetimeShouldJoinPendingHandlerAndDisposalBeforeResponse(
+        bool fault, bool disconnect, bool synchronousHandler)
     {
         CallLifetimeProbe.Reset();
-        var tail = CallLifetimeProbe.ArmTail(fault);
+        var tail = CallLifetimeProbe.ArmTail(fault, synchronousHandler);
         var mapper = new LeaseTailExceptionMapper();
         using var log = new LeaseTailScopeLogger();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(12));
@@ -158,8 +160,8 @@ public sealed class ServiceLifetimeIntegrationTests
             handler = await tail.HandlerEntered.Task.WaitAsync(guard.Token);
             requestId = connection.LastAcceptedRequestId;
             await WaitUntilAsync(() => connection.CallCancellations.TryGetValue(requestId, out var pending) &&
-                pending.HasReadyInvocationForDiagnostics && pending.HasReadyServiceScopeForDiagnostics);
-            Ensure(!invocation.IsCompleted && !tail.DisposalEntered.Task.IsCompleted,
+                pending.HasReadyInvocationForDiagnostics && pending.HasReadyServiceScopeForDiagnostics == !synchronousHandler);
+            Ensure(!invocation.IsCompleted && (synchronousHandler || !tail.DisposalEntered.Task.IsCompleted),
                 "the scope is not disposed while the handler is pending");
 
             if (disconnect)
@@ -562,9 +564,9 @@ public sealed class CallLifetimeProbe : ICallLifetimeProbe, IAsyncDisposable
 
     internal static void ReleaseStream() => Volatile.Read(ref _streamRelease).TrySetResult();
 
-    internal static LeaseTail ArmTail(bool fault)
+    internal static LeaseTail ArmTail(bool fault, bool synchronousHandler)
     {
-        var tail = new LeaseTail(fault);
+        var tail = new LeaseTail(fault, synchronousHandler);
         Volatile.Write(ref _armedTail, tail);
         return tail;
     }
@@ -578,6 +580,11 @@ public sealed class CallLifetimeProbe : ICallLifetimeProbe, IAsyncDisposable
             ?? throw new InvalidOperationException("No gated call was requested.");
         var context = SharpLinkCallContext.Current ?? throw new InvalidOperationException("No ambient call context.");
         LeaseAmbient.Value = _id;
+        if (tail.SynchronousHandler)
+        {
+            tail.HandlerEntered.TrySetResult(context);
+            return ValueTask.FromResult(_id);
+        }
         return AwaitGatedHandlerAsync(tail, context);
     }
 
@@ -619,9 +626,10 @@ public sealed class CallLifetimeProbe : ICallLifetimeProbe, IAsyncDisposable
             throw new InvalidOperationException("gated disposal failed");
     }
 
-    internal sealed class LeaseTail(bool fault)
+    internal sealed class LeaseTail(bool fault, bool synchronousHandler)
     {
         internal bool Fault { get; } = fault;
+        internal bool SynchronousHandler { get; } = synchronousHandler;
         internal TaskCompletionSource<SharpLinkCallContextSnapshot> HandlerEntered { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource<SharpLinkCallContextSnapshot> DisposalEntered { get; } =
