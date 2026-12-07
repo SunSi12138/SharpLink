@@ -157,9 +157,29 @@ internal sealed partial class SharpLinkClient
         TimeSpan delay,
         RpcDeadline deadline,
         CancellationToken cancellationToken)
-        => !deadline.HasValue && delay >= TimeSpan.Zero && delay <= SharpLinkTimer.MaximumDelay
-            ? DelaySingleUntimedRetryAsync(delay, cancellationToken)
-            : DelayRetryWithDeadlineOrSlicesAsync(delay, deadline, cancellationToken);
+    {
+        if (deadline.HasValue || delay < TimeSpan.Zero || delay > SharpLinkTimer.MaximumDelay)
+            return DelayRetryWithDeadlineOrSlicesAsync(delay, deadline, cancellationToken);
+
+        return !cancellationToken.CanBeCanceled &&
+            delay.Ticks >= TimeSpan.TicksPerMillisecond &&
+            ReferenceEquals(_runtimeContext.TimeProvider, TimeProvider.System)
+            ? DelayPooledUntimedRetryAsync(delay)
+            : DelaySingleUntimedRetryAsync(delay, cancellationToken);
+    }
+
+    private async ValueTask DelayPooledUntimedRetryAsync(TimeSpan delay)
+    {
+        using var linkedCancellation = LinkRetryDelayCancellation(CancellationToken.None);
+        try
+        {
+            await RetryBackoffDelayPool.System.WaitAsync(delay, linkedCancellation.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (WasRetryDelayStoppedByClient(CancellationToken.None))
+        {
+            throw CreateConnectionClosedException("Client has stopped.");
+        }
+    }
 
     private async ValueTask DelaySingleUntimedRetryAsync(TimeSpan delay, CancellationToken cancellationToken)
     {
