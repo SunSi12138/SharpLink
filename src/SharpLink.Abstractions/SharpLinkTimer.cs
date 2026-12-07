@@ -25,7 +25,8 @@ internal static partial class SharpLinkTimer
         TimeSpan delay,
         RpcDeadline deadline,
         TimeProvider timeProvider,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool useDirectWaitSignal = false)
     {
         ArgumentNullException.ThrowIfNull(timeProvider);
         ArgumentOutOfRangeException.ThrowIfLessThan(delay, TimeSpan.Zero);
@@ -54,8 +55,10 @@ internal static partial class SharpLinkTimer
             var delayTask = Task.Delay(slice, timeProvider, delayCancellation.Token);
             try
             {
-                if (!await WaitAsync(
-                        delayTask, deadline, timeProvider, cancellationToken).ConfigureAwait(false))
+                var wait = useDirectWaitSignal
+                    ? WaitForTaskOrDeadlineSignalAsync(delayTask, deadline, timeProvider, cancellationToken)
+                    : WaitAsync(delayTask, deadline, timeProvider, cancellationToken);
+                if (!await wait.ConfigureAwait(false))
                 {
                     delayCancellation.Cancel();
                     try { await delayTask.ConfigureAwait(false); }

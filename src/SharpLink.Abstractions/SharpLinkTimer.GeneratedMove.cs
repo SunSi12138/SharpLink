@@ -30,7 +30,7 @@ internal static partial class SharpLinkTimer
         }
 
         internal bool Claim(Task task, RpcDeadline deadline, CancellationToken cancellationToken)
-            => ClaimGeneratedSendCompletion(task, deadline, TimeProvider.System,
+            => ClaimSourceOrSignalCompletion(task, deadline, TimeProvider.System,
                 cancellationToken, _systemSignal?.Completion);
 
         internal void EndWait() => _systemSignal?.EndWait();
@@ -65,6 +65,12 @@ internal static partial class SharpLinkTimer
     // Preserve a one-shot timer and the existing arm/dispose behavior for custom clocks.
     internal static ValueTask<bool> WaitForCustomGeneratedSendAsync(
         Task task, RpcDeadline deadline, TimeProvider timeProvider, CancellationToken cancellationToken)
+        => WaitForTaskOrDeadlineSignalAsync(task, deadline, timeProvider, cancellationToken);
+
+    // The caller still owns the physical task (including cancellation and observation of a loser).
+    // Combine the logical deadline and wait cancellation on one existing signal, not a Task.WaitAsync proxy.
+    private static ValueTask<bool> WaitForTaskOrDeadlineSignalAsync(
+        Task task, RpcDeadline deadline, TimeProvider timeProvider, CancellationToken cancellationToken)
     {
         if (deadline.IsExpired(timeProvider))
             return new(false);
@@ -72,10 +78,10 @@ internal static partial class SharpLinkTimer
             return ClaimTaskCompletionAsync(task, deadline, timeProvider);
 
         cancellationToken.ThrowIfCancellationRequested();
-        return WaitForSendSignalAsync(task, deadline, timeProvider, cancellationToken);
+        return AwaitTaskOrDeadlineSignalAsync(task, deadline, timeProvider, cancellationToken);
     }
 
-    private static async ValueTask<bool> WaitForSendSignalAsync(
+    private static async ValueTask<bool> AwaitTaskOrDeadlineSignalAsync(
         Task task, RpcDeadline deadline, TimeProvider timeProvider, CancellationToken cancellationToken)
     {
         using var signal = new AbsoluteDeadlineSignal(deadline, timeProvider);
@@ -83,10 +89,10 @@ internal static partial class SharpLinkTimer
             return false;
         using var registration = signal.ObserveWaitCancellation(cancellationToken);
         await Task.WhenAny(task, signal.Completion).ConfigureAwait(false);
-        return ClaimGeneratedSendCompletion(task, deadline, timeProvider, cancellationToken, signal.Completion);
+        return ClaimSourceOrSignalCompletion(task, deadline, timeProvider, cancellationToken, signal.Completion);
     }
 
-    private static bool ClaimGeneratedSendCompletion(
+    private static bool ClaimSourceOrSignalCompletion(
         Task task, RpcDeadline deadline, TimeProvider timeProvider, CancellationToken cancellationToken, Task? signal)
     {
         if (task.IsCompleted)
