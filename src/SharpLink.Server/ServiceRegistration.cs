@@ -540,6 +540,9 @@ internal readonly struct ServiceLease : IAsyncDisposable
 
     public ValueTask DisposeAsync() => DisposeAsyncCore(_scope, _disposeService ? Service : null, _moduleLease);
 
+    // The returned ValueTask stays inside the server. Its invocation or
+    // retirement owner consumes it exactly once, including after disconnect.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private static async ValueTask DisposeAsyncCore(
         IServiceScope? scope, object? ownedService, SharpLinkDynamicModuleLease moduleLease)
     {
