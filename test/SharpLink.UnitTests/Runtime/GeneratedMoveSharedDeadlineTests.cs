@@ -247,6 +247,30 @@ public sealed class GeneratedMoveSharedDeadlineTests
             "closing the framework scope must preserve the enumerator's own lifetime cancellation observers");
     }
 
+    [Test]
+    public async Task DisposalMustNotUseACustomTimersCallbackStateAsItsLock()
+    {
+        var provider = new CountingTimeProvider();
+        using var scope = CreateScope(provider);
+        var source = NewSource();
+        var wait = Start(scope, source.Task);
+        source.SetResult();
+        Ensure(await wait.WaitAsync(Watchdog), "the physical source must complete before closing");
+
+        Task close;
+        bool finishedUnderProviderLock;
+        lock (provider.CallbackState)
+        {
+            close = Task.Factory.StartNew(scope.Dispose, CancellationToken.None,
+                TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            finishedUnderProviderLock = close.Wait(Watchdog);
+        }
+        await close.WaitAsync(Watchdog);
+
+        Ensure(finishedUnderProviderLock && provider.DisposeCount == 1,
+            "a custom timer may hold its supplied state without blocking the stream from closing");
+    }
+
     private static GeneratedMoveDeadlineScope CreateScope(CountingTimeProvider provider, CancellationToken token = default)
         => new(RpcDeadline.Create(TimeSpan.FromSeconds(10), provider), provider, token);
 
@@ -294,6 +318,7 @@ public sealed class GeneratedMoveSharedDeadlineTests
         internal int DisposeCount => Volatile.Read(ref _disposeCount);
         internal int CallbackCount => Volatile.Read(ref _callbackCount);
         internal int ActiveTimerCount => _inner.ActiveTimerCount;
+        internal object CallbackState => _callbackState ?? throw new InvalidOperationException("timer state not captured");
         public override long TimestampFrequency => _inner.TimestampFrequency;
         public override DateTimeOffset GetUtcNow() => _inner.GetUtcNow();
         public override long GetTimestamp() => _inner.GetTimestamp();
