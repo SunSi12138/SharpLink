@@ -49,15 +49,6 @@ internal sealed partial class SharpLinkClient
         public int ActiveStreamCount => CountConnections(static connection =>
             connection.Session.StreamManager.ActiveStreamCount);
 
-        public SharpLinkEndpointSelectionPolicySnapshot GetEndpointSelectionPolicySnapshot()
-            => _topology.GetEndpointSelectionPolicySnapshot();
-
-        public void UpdateLoadBalancing(SharpLinkLoadBalancingStrategy strategy)
-            => _topology.UpdateLoadBalancing(strategy);
-
-        public void UpdateEndpointSelector(ISharpLinkEndpointSelector selector)
-            => _topology.UpdateEndpointSelector(selector);
-
         public void BeginStop()
         {
             lock (_gate)
