@@ -112,8 +112,16 @@ public sealed class SharpLinkClientRuntimeEndpointAdmissionTests
             "the retry attempt must capture the policy that is current at its own attempt boundary");
         await transport.Connection.InjectInt32ResponseAsync(unchecked((long)secondRequest.RequestId));
         Ensure(await invocation == 0, "retry result");
-        Ensure(first.ReportCount == 1 && second.ReportCount == 1,
-            "each attempt must report exactly once to its own policy generation");
+        Ensure(first.AcquireCount == 1 && first.ReportCount == 1 && first.LastReportedToken == 41 &&
+            second.AcquireCount == 1 && second.ReportCount == 1 && second.LastReportedToken == 42,
+            "each attempt must report its exact token once to the policy that admitted it");
+
+        var next = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared).AsTask();
+        var nextRequest = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
+        await transport.Connection.InjectInt32ResponseAsync(unchecked((long)nextRequest.RequestId));
+        Ensure(await next == 0 && first.ReportCount == 1 && second.ReportCount == 2 &&
+            second.LastReportedToken == 42,
+            "a subsequent invocation must report only its own current-policy lease");
     }
 
     [Test]

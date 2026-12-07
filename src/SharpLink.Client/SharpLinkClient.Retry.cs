@@ -85,15 +85,11 @@ internal sealed partial class SharpLinkClient
                 {
                     outcome.ResetForRetryAttempt();
                 }
-                else if (generation.Policy is not null)
+                else if (generation.Policy is not null || _endpointAdmissionPolicy is not null)
                 {
-                    outcome = _endpointAdmissionPolicy is null
-                        ? RentRetryAttemptOutcome(method)
-                        : new AttemptOutcomeState(this, method);
-                }
-                else if (_endpointAdmissionPolicy is not null)
-                {
-                    outcome = new AttemptOutcomeState(this, method);
+                    // Either feature needs an observer owned by the Retry loop
+                    // and retained by each physical pending attempt until cleanup.
+                    outcome = RentRetryAttemptOutcome(method);
                 }
                 else
                 {
