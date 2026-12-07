@@ -71,6 +71,13 @@ def main():
 
     save()
     try:
+        if args.arm == "old":
+            # An exact old control need not remain reachable from a fetched branch.
+            missing = [sha for sha in (BASE, OLD) if subprocess.run(
+                ["git", "cat-file", "-e", sha + "^{commit}"], cwd=root,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode]
+            if missing:
+                subprocess.run(["git", "fetch", "--no-tags", "origin", *missing], cwd=root, check=True)
         subprocess.run(["git", "worktree", "add", "--detach", str(work), revision], cwd=root, check=True)
         if args.arm == "old":
             if git(work, "diff", "--name-only", BASE, revision, "--", "src"):
@@ -96,7 +103,7 @@ def main():
         if args.arm == "current":
             run(["dotnet", "test", "--project", UNIT, "-c", "Release", "--no-build",
                  "--results-directory", str(out / "unit-reports")],
-                "full-unit", expected_count=dict(total=2409, failed=0, succeeded=2409, skipped=0))
+                "full-unit", expected_count=dict(total=2410, failed=0, succeeded=2410, skipped=0))
             run(["dotnet", "run", "--project", INTEGRATION, "-c", "Release"],
                 "full-integration", expected_count=dict(total=773, failed=0, succeeded=773, skipped=0))
         receipt["status"] = "EXPECTED_OLD_RED" if failed else "CURRENT_GREEN"

@@ -10,12 +10,15 @@ public sealed class StreamMoveSingleConsumptionTests
     public async Task LogicalStreamConsumesEachCompletedSourceOnce()
     {
         await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory());
-        var source = new CompletedMoves();
-        // Supply the same one logical reservation the invoker owns before wrapping its backend.
-        Interlocked.Increment(ref ActiveLogicalInvocations(client));
-        var stream = CompleteLogicalInvocation(client, source);
-        await VerifyMoves(stream, source);
-        await Assert.That(((ISharpLinkClientDrainInspector)client).ActiveCallCount).IsEqualTo(0);
+        foreach (var suspend in new[] { false, true })
+        {
+            var source = new CompletedMoves(suspend);
+            // Supply the same one logical reservation the invoker owns before wrapping its backend.
+            Interlocked.Increment(ref ActiveLogicalInvocations(client));
+            var stream = CompleteLogicalInvocation(client, source);
+            await VerifyMoves(stream, source);
+            await Assert.That(((ISharpLinkClientDrainInspector)client).ActiveCallCount).IsEqualTo(0);
+        }
     }
 
     [Test]
@@ -40,16 +43,28 @@ public sealed class StreamMoveSingleConsumptionTests
     private static async Task VerifyMoves(IAsyncEnumerable<int> stream, CompletedMoves source)
     {
         await using var enumerator = stream.GetAsyncEnumerator();
-        bool first = await enumerator.MoveNextAsync();
+        bool first = await StartMove(enumerator, source);
         int firstGets = source.Gets;
         int value = enumerator.Current;
-        bool second = await enumerator.MoveNextAsync();
+        bool second = await StartMove(enumerator, source);
         int secondGets = source.Gets - firstGets;
 
         await Assert.That(first).IsTrue();
         await Assert.That(value).IsEqualTo(42);
         await Assert.That(second).IsFalse();
         await Assert.That((firstGets, secondGets)).IsEqualTo((1, 1));
+    }
+
+    private static ValueTask<bool> StartMove(IAsyncEnumerator<int> enumerator, CompletedMoves source)
+    {
+        var result = enumerator.MoveNextAsync();
+        if (source.Suspends)
+        {
+            if (result.IsCompleted || source.Registrations != source.Gets + 1)
+                throw new InvalidOperationException("The logical move must have registered on a pending source.");
+            source.ReleaseMove();
+        }
+        return result;
     }
 
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_activeLogicalInvocations")]
@@ -68,20 +83,29 @@ public sealed class StreamMoveSingleConsumptionTests
         IAsyncEnumerable<T> stream, ClientCallLifetimeSource lifetimeSource, SharpLinkTelemetryDetailMode detailMode,
         RpcMetricIdentity? metricIdentity);
 
-    private sealed class CompletedMoves : IAsyncEnumerable<int>, IAsyncEnumerator<int>, IValueTaskSource<bool>
+    private sealed class CompletedMoves(bool suspend = false) : IAsyncEnumerable<int>, IAsyncEnumerator<int>, IValueTaskSource<bool>
     {
         private ManualResetValueTaskSourceCore<bool> _move;
         private bool _hasItem = true;
+        internal bool Suspends => suspend;
         internal int Gets { get; private set; }
+        internal int Registrations { get; private set; }
         public int Current => 42;
         public IAsyncEnumerator<int> GetAsyncEnumerator(CancellationToken cancellationToken = default) => this;
 
         public ValueTask<bool> MoveNextAsync()
         {
             _move.Reset();
-            _move.SetResult(_hasItem);
-            _hasItem = false;
+            if (!suspend)
+                ReleaseMove();
             return new(this, _move.Version);
+        }
+
+        internal void ReleaseMove()
+        {
+            var hasItem = _hasItem;
+            _hasItem = false;
+            _move.SetResult(hasItem);
         }
 
         public bool GetResult(short token)
@@ -92,7 +116,10 @@ public sealed class StreamMoveSingleConsumptionTests
 
         public ValueTaskSourceStatus GetStatus(short token) => _move.GetStatus(token);
         public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
-            => _move.OnCompleted(continuation, state, token, flags);
+        {
+            Registrations++;
+            _move.OnCompleted(continuation, state, token, flags);
+        }
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 }
