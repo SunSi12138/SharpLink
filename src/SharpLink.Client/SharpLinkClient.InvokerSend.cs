@@ -16,7 +16,8 @@ internal sealed partial class SharpLinkClient
         CancellationToken cancellationToken = default,
         IRequestEmissionFailureObserver? failureObserver = null,
         PendingRequestTable? publicationTable = null,
-        int oneWayInputCount = 0)
+        int oneWayInputCount = 0,
+        bool useInputHeadReceipt = false)
     {
         var hasMetadata = metadata is { Count: > 0 };
         var metadataLength = 0;
@@ -91,7 +92,8 @@ internal sealed partial class SharpLinkClient
                         failureObserver,
                         out var emission,
                         out var rejection,
-                        binding))
+                        binding,
+                        useInputHeadReceipt))
                 {
                     if (rejection is not null)
                     {
