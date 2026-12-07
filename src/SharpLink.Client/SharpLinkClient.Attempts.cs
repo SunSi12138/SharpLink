@@ -9,6 +9,9 @@ internal sealed partial class SharpLinkClient
     /// </summary>
     private sealed class AttemptOutcomeState : IPendingCallCompletionObserver
     {
+        // Validated RetryAfter values are nonnegative, including zero.
+        private const long NoRetryAfterTicks = -1;
+
         private readonly SharpLinkClient _client;
         private readonly RpcMethodDescriptor _method;
         private long _attemptStarted;
@@ -18,7 +21,7 @@ internal sealed partial class SharpLinkClient
         private ISharpLinkEndpointAdmissionPolicy? _admissionPolicy;
         private long _admissionToken;
         private int _hasAdmissionLease;
-        private TimeSpan? _retryAfter;
+        private long _retryAfterTicks = NoRetryAfterTicks;
 
         public AttemptOutcomeState(SharpLinkClient client, RpcMethodDescriptor method)
         {
@@ -28,9 +31,16 @@ internal sealed partial class SharpLinkClient
             SharpLinkTelemetry.RecordClientAttempt();
         }
 
-        public TimeSpan? RetryAfter => _retryAfter;
+        public TimeSpan? RetryAfter
+        {
+            get
+            {
+                var ticks = _retryAfterTicks;
+                return ticks == NoRetryAfterTicks ? null : TimeSpan.FromTicks(ticks);
+            }
+        }
 
-        public bool ShouldHonorAdmissionRetryAfter => _retryAfter is not null;
+        public bool ShouldHonorAdmissionRetryAfter => _retryAfterTicks != NoRetryAfterTicks;
 
         public void ResetForRetryAttempt()
         {
@@ -43,7 +53,7 @@ internal sealed partial class SharpLinkClient
             _admissionEndpoint = default;
             _admissionPolicy = null;
             _admissionToken = 0;
-            _retryAfter = null;
+            _retryAfterTicks = NoRetryAfterTicks;
             SharpLinkTelemetry.RecordClientAttempt();
         }
 
@@ -74,8 +84,11 @@ internal sealed partial class SharpLinkClient
             }
             if (!decision.IsAllowed)
             {
-                if (decision.RetryAfter is { } delay && (_retryAfter is null || delay < _retryAfter.Value))
-                    _retryAfter = delay;
+                if (decision.RetryAfter is { Ticks: var ticks } &&
+                    (_retryAfterTicks == NoRetryAfterTicks || ticks < _retryAfterTicks))
+                {
+                    _retryAfterTicks = ticks;
+                }
                 if (policy is not SharpLinkCircuitBreaker)
                     SharpLinkTelemetry.RecordEndpointAdmissionRejected("policy");
                 return false;
@@ -84,7 +97,7 @@ internal sealed partial class SharpLinkClient
             _admissionEndpoint = endpoint;
             _admissionPolicy = policy;
             _admissionToken = decision.Token;
-            _retryAfter = null;
+            _retryAfterTicks = NoRetryAfterTicks;
             Volatile.Write(ref _responseObserved, 0);
             Volatile.Write(
                 ref _endpointStarted,
