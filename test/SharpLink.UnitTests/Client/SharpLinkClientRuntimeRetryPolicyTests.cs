@@ -51,8 +51,7 @@ public sealed class SharpLinkClientRuntimeRetryPolicyTests
         Ensure(disabledError.Code == SharpLinkErrorCode.Unavailable, "captured disabled call fails once");
         Ensure(!await transport.Connection.TryWaitForSentPacket(
             ProtocolV2FrameType.Request, TimeSpan.FromMilliseconds(100)), "captured disabled call does not retry");
-        Ensure(((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0 &&
-               client.ActiveClientCallCount == 0, "disabled call releases logical and physical ownership");
+        await VerifyCallOwnersReleasedAsync("captured disabled call");
 
         var enabled = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared).AsTask();
         var enabledFirst = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
@@ -61,15 +60,13 @@ public sealed class SharpLinkClientRuntimeRetryPolicyTests
         var enabledSecond = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
         await transport.Connection.InjectInt32ResponseAsync(unchecked((long)enabledSecond.RequestId));
         Ensure(await enabled == 0, "captured enabled call retries after disable");
-        Ensure(((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0 &&
-               client.ActiveClientCallCount == 0, "enabled call releases both owners");
+        await VerifyCallOwnersReleasedAsync("captured enabled call");
 
         var finalDisabled = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared).AsTask();
         var finalRequest = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
         await transport.Connection.InjectInt32ResponseAsync(unchecked((long)finalRequest.RequestId));
         Ensure(await finalDisabled == 0, "future disabled call succeeds directly");
-        Ensure(((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0 &&
-               client.ActiveClientCallCount == 0, "final disabled call releases both owners");
+        await VerifyCallOwnersReleasedAsync("final disabled call");
 
         // Do not consume a completed public disabled result until another
         // enabled invocation has completed. Switching generations must not
@@ -89,8 +86,7 @@ public sealed class SharpLinkClientRuntimeRetryPolicyTests
         await transport.Connection.InjectInt32ResponseAsync(unchecked((long)followingRequest.RequestId), 23);
         Ensure(await following == 23, "following enabled call returns its own result");
         Ensure(await lateDisabled == 17, "deferred disabled public result remains valid");
-        Ensure(((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0 &&
-               client.ActiveClientCallCount == 0, "both generations release ownership");
+        await VerifyCallOwnersReleasedAsync("following enabled call");
 
         client.DisableRetry();
         using var cancellation = new CancellationTokenSource();
@@ -99,8 +95,19 @@ public sealed class SharpLinkClientRuntimeRetryPolicyTests
         _ = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
         cancellation.Cancel();
         _ = await EnsureThrows<OperationCanceledException>(canceledDisabled);
-        Ensure(((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0 &&
-               client.ActiveClientCallCount == 0, "canceling a pending disabled call releases both owners");
+        await VerifyCallOwnersReleasedAsync("canceled disabled call");
+
+        Task VerifyCallOwnersReleasedAsync(string stage)
+        {
+            Ensure(((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0,
+                $"{stage} releases logical ownership before the result is observed");
+
+            // PendingRequestTable publishes the result before releasing the connection's call slot.
+            return SharpLinkClientLifecycleSharedSupport.WaitUntilAsync(
+                () => client.ActiveClientCallCount == 0,
+                () => $"{stage} left {client.ActiveClientCallCount} active physical calls",
+                TimeSpan.FromSeconds(5));
+        }
     }
 
     [Test]
