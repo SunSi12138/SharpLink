@@ -1891,8 +1891,7 @@ public class PooledAsyncStreamDispatcherTests
         var taskBacked = move.Equals(new ValueTask<bool>(task));
         dispatcher.Complete(exception: null);
         Ensure(!await task.WaitAsync(RaceCoordinationTimeout), "the physical stream must reach EOF");
-        Ensure(wasPending && taskBacked,
-            "the collectible-item dispatcher must use an ordinary Task-backed pending wait");
+        Ensure(wasPending && taskBacked, "collectible pending reads must remain Task-backed");
     }
 
     private sealed class UnusedCodec<T> : IRpcCodec<T>
