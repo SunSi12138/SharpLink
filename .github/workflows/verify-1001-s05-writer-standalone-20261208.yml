@@ -1,0 +1,39 @@
+name: "Verify #1001 S05 standalone writer compatibility"
+on:
+  push:
+    branches: [codex/verify-1001-s05-writer-standalone-20261208-7edac868]
+
+permissions:
+  contents: read
+
+jobs:
+  validation:
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [compatibility, multi]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RUNNER_ENVIRONMENT: ${{ runner.environment }}
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_TieredCompilation: '0'
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '4'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+          dotnet-version: '10.0.404'
+      - name: Run the pinned validation lane
+        run: bash eng/verify-1001-s05-writer-standalone/verify.sh ${{ matrix.lane }}
+      - name: Upload every receipt and first-stop log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: s05-writer-standalone-${{ matrix.lane }}
+          path: ${{ runner.temp }}/s05-writer-standalone-receipts
