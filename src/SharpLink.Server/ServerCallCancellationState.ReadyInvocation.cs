@@ -8,13 +8,13 @@ internal sealed partial class ServerCallCancellationState
         ((ServerCallCancellationState)state!).ObserveDetachedCompletion();
     private static readonly ContextCallback ObserveReadyScopeContext = static state =>
         ((ServerCallCancellationState)state!).ObserveReadyScope();
-    private static readonly ContextCallback ConsumeReadyScopeContext = static state =>
-        ((ServerCallCancellationState)state!).ConsumeReadyScope();
+
     private Action? _readyInvocationContinuation;
     private ExecutionContext? _readyExecutionContext;
     private ExecutionContext? _readyDetachedExecutionContext;
     private SharpLinkCallContextSnapshot? _readyCallContext;
     private DeferredCallServiceScope _readyServiceScope;
+    private IServiceScope? _readyOwnedDisposalScope;
     private ServerConnectionState? _readyConnection;
     private StripedLongMap<ServerCallCancellationState>? _readyCancellationMap;
     private IRpcByteBufferWriter? _readyWriter;
@@ -47,11 +47,13 @@ internal sealed partial class ServerCallCancellationState
     }
 
     internal bool HasReadyInvocationForDiagnostics => _readyConnection is not null;
-    internal bool HasReadyServiceScopeForDiagnostics => _readyServiceScope.Context is not null;
+    internal bool HasReadyServiceScopeForDiagnostics
+        => _readyServiceScope.Context is not null && _readyOwnedDisposalScope is null;
 
     internal void AttachReadyServiceScope(in DeferredCallServiceScope deferredScope)
     {
-        System.Diagnostics.Debug.Assert(_readyServiceScope.Context is null && deferredScope.Context is not null);
+        System.Diagnostics.Debug.Assert(_readyOwnedDisposalScope is null &&
+            _readyServiceScope.Context is null && deferredScope.Context is not null);
         _readyServiceScope = deferredScope;
     }
 
@@ -106,18 +108,89 @@ internal sealed partial class ServerCallCancellationState
         => invocation.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(
             _readyInvocationContinuation ??= ResumeReadyUnderContext);
 
-    private void ConsumeReadyScope()
+    // Start and any raw registration run in the scope's original context.
+    // The synchronous async entry restores the caller even if a source changes
+    // ambient values; its result remains readable after a racing callback.
+#pragma warning disable CS1998
+    private async ValueTask<bool> ConsumeReadyScope(ExecutionContext context)
     {
+        ExecutionContext.Restore(context);
         var scope = _readyServiceScope;
         _readyServiceScope = default;
-        _detachedResponse = SharpLinkServer.ConsumeReadyCallServiceScope(_detachedResponse, scope.Cleanup);
+        if (_readyOwnedDisposalScope is { } startedScope)
+        {
+            _readyOwnedDisposalScope = null;
+            _detachedResponse = ServiceLease.FinishStartedCallDisposalAsync(
+                startedScope, default, ConsumeCompletedValueTask(_detachedResponse));
+            return false;
+        }
+
+        if (ConsumeCompletedValueTask(_detachedResponse) is { } handlerFailure)
+        {
+            _detachedResponse = SharpLinkServer.FinishFailedReadyCallServiceScope(scope.Cleanup, handlerFailure);
+            return false;
+        }
+        if (!scope.Cleanup.TryGetOwnedAsyncDisposal(out var providerScope, out var service))
+        {
+            _detachedResponse = scope.Cleanup.DisposeAsync();
+            return false;
+        }
+
+        ValueTask disposal = default;
+        Exception? failure = null;
+        ExecutionContext? continuationContext = null;
+        var pending = false;
+        try
+        {
+            disposal = service.DisposeAsync();
+            pending = !disposal.IsCompleted;
+            if (pending)
+                continuationContext = ExecutionContext.Capture();
+            else
+                disposal.GetAwaiter().GetResult();
+        }
+        catch (Exception exception)
+        {
+            pending = false;
+            failure = exception;
+        }
+
+        if (continuationContext is not null)
+        {
+            _readyOwnedDisposalScope = providerScope;
+            _readyServiceScope = new(default, continuationContext);
+            _detachedResponse = disposal;
+            // A synchronous callback may complete and return this owner. The
+            // async entry returns a stack-local result; do not touch fields.
+            WaitForReadyInvocation(disposal);
+            return true;
+        }
+
+        _detachedResponse = ServiceLease.FinishStartedCallDisposalAsync(
+            providerScope, pending ? disposal : default, failure);
+        return false;
+    }
+#pragma warning restore CS1998
+
+    private static Exception? ConsumeCompletedValueTask(ValueTask task)
+    {
+        try
+        {
+            task.GetAwaiter().GetResult();
+            return null;
+        }
+        catch (Exception exception)
+        {
+            return exception;
+        }
     }
 
     private void ResumeReadyUnderContext()
     {
         if (_readyServiceScope.Context is { } scopeContext)
         {
-            ExecutionContext.Run(scopeContext, ConsumeReadyScopeContext, this);
+            if (ConsumeReadyScope(scopeContext).GetAwaiter().GetResult())
+                return;
             var disposal = _detachedResponse;
             if (!disposal.IsCompleted)
             {

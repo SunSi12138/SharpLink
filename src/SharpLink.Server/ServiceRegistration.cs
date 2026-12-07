@@ -536,6 +536,15 @@ internal readonly struct ServiceLease : IAsyncDisposable
     internal readonly struct InvocationScopeCleanup(IServiceScope? scope, object? ownedService)
     {
         internal ValueTask DisposeAsync() => DisposeAsyncCore(scope, ownedService, default);
+
+        internal bool TryGetOwnedAsyncDisposal(
+            [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out IServiceScope? providerScope,
+            [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out IAsyncDisposable? service)
+        {
+            providerScope = scope;
+            service = ownedService as IAsyncDisposable;
+            return providerScope is not null && service is not null;
+        }
     }
 
     public ValueTask DisposeAsync() => DisposeAsyncCore(_scope, _disposeService ? Service : null, _moduleLease);
@@ -572,6 +581,38 @@ internal readonly struct ServiceLease : IAsyncDisposable
             moduleLease.Dispose();
         }
 
+        ThrowDisposalFailures(serviceException, scopeException);
+    }
+
+    // The ready owner can consume the owned service itself. A source started
+    // with flow suppressed stays on this ordinary async path instead.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    internal static async ValueTask FinishStartedCallDisposalAsync(
+        IServiceScope scope, ValueTask startedServiceDisposal, Exception? serviceException)
+    {
+        try
+        {
+            await startedServiceDisposal.ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            serviceException = exception;
+        }
+
+        Exception? scopeException = null;
+        try
+        {
+            await DisposeScopeAsync(scope).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            scopeException = exception;
+        }
+        ThrowDisposalFailures(serviceException, scopeException);
+    }
+
+    private static void ThrowDisposalFailures(Exception? serviceException, Exception? scopeException)
+    {
         if (serviceException is not null && scopeException is not null)
             throw new AggregateException(serviceException, scopeException);
         if (serviceException is not null)

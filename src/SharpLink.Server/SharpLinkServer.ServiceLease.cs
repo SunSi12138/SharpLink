@@ -69,22 +69,9 @@ internal sealed partial class SharpLinkServer
     }
 #pragma warning restore CS1998
 
-    // The ready owner calls this only after the original result is ready, in
-    // the context captured at the lease boundary. A successful invocation can
-    // return disposal itself; only a handler fault needs the aggregating tail.
-    internal static ValueTask ConsumeReadyCallServiceScope(
-        ValueTask invocation, ServiceLease.InvocationScopeCleanup scope)
-    {
-        try
-        {
-            invocation.GetAwaiter().GetResult();
-        }
-        catch (Exception exception)
-        {
-            return FinishServiceLeaseAsync(default, new ServiceScopeOnly(scope), exception);
-        }
-        return scope.DisposeAsync();
-    }
+    internal static ValueTask FinishFailedReadyCallServiceScope(
+        ServiceLease.InvocationScopeCleanup scope, Exception failure)
+        => FinishServiceLeaseAsync(default, new ServiceScopeOnly(scope), failure);
 
     // If response ownership cannot be established, the scope still retires
     // independently under the original context, just as with the older tail.
