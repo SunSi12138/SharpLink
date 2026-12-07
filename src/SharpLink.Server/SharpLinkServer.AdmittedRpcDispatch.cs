@@ -71,24 +71,7 @@ internal sealed partial class SharpLinkServer
             {
                 if (admittedCallState is not null)
                     ReleasePendingAdmissionState(session, requestCancellationMap, requestId, admittedCallState);
-                SharpLinkException rejection;
-                if (admission is ServerCallAdmissionResult.PerConnectionCapacityExhausted or
-                    ServerCallAdmissionResult.ServerCapacityExhausted)
-                {
-                    var reason = GetCallCapacityExhaustionReason(admission);
-                    SharpLinkTelemetry.RecordResourceExhausted("server", reason);
-                    rejection = SharpLinkResourceExhaustion.CreateWire(
-                        reason,
-                        $"Server call capacity is exhausted ({reason}).");
-                }
-                else
-                {
-                    rejection = new SharpLinkException(
-                        SharpLinkErrorCode.Unavailable,
-                        "Server is draining.");
-                }
-                return session.SendRpcErrorWithBackpressureAsync(
-                    requestId, rejection, connection.ConnectionToken);
+                return SendCallReservationRejectionAsync(connection, requestId, admission);
             }
             var requestOwner = new ServerDispatchPermit(requestPermit);
 
