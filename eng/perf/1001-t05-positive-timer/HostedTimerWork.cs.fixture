@@ -1,0 +1,44 @@
+using System.Diagnostics.Tracing;
+using System.Threading;
+
+namespace SharpLink.Runtime;
+
+internal static class HostedTimerWork
+{
+    private static long s_created;
+    private static long s_started;
+    private static long s_idled;
+    private static long s_callbacks;
+    private static long s_expiryWins;
+    private static long s_obsolete;
+    private static long s_earlyChanges;
+
+    internal static void NoteCreate() => Interlocked.Increment(ref s_created);
+    internal static void NoteStart() => Interlocked.Increment(ref s_started);
+    internal static void NoteIdle() => Interlocked.Increment(ref s_idled);
+    internal static void NoteCallback() => Interlocked.Increment(ref s_callbacks);
+    internal static void NoteExpiryWin() => Interlocked.Increment(ref s_expiryWins);
+    internal static void NoteObsolete() => Interlocked.Increment(ref s_obsolete);
+    internal static void NoteEarlyChange() => Interlocked.Increment(ref s_earlyChanges);
+
+    internal static Sample Capture() => new(
+        Interlocked.Read(ref s_created), Interlocked.Read(ref s_started), Interlocked.Read(ref s_idled),
+        Interlocked.Read(ref s_callbacks), Interlocked.Read(ref s_expiryWins), Interlocked.Read(ref s_obsolete), Interlocked.Read(ref s_earlyChanges));
+
+    internal readonly record struct Sample(long Created, long Started, long Idled, long Callbacks, long ExpiryWins, long Obsolete, long EarlyChanges)
+    {
+        internal Sample Since(Sample before) => new(
+            Created - before.Created, Started - before.Started, Idled - before.Idled,
+            Callbacks - before.Callbacks, ExpiryWins - before.ExpiryWins,
+            Obsolete - before.Obsolete, EarlyChanges - before.EarlyChanges);
+    }
+}
+
+[EventSource(Name = "SharpLink-T05-Hosted-Timer-Attribution")]
+internal sealed class HostedTimerWindows : EventSource
+{
+    internal static readonly HostedTimerWindows Log = new();
+
+    [Event(1, Level = EventLevel.Informational)]
+    internal void Window(string name, int stage) => WriteEvent(1, name, stage);
+}

@@ -1,4 +1,4 @@
-name: T05 resettable short System timer paired
+name: T05 resettable short System timer attribution
 on:
   push:
     branches: [codex/1001-t05-resettable-positive-timer-ab-20261207]
@@ -22,13 +22,13 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-dotnet
-      - name: Same-runner A/B and B/A
+      - name: Same-runner A/B mechanism attribution
         run: ./eng/perf/1001-t05-positive-timer/Run-Hosted.ps1 -Lane ${{ matrix.lane }}
       - name: Preserve raw successes and failures
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: transport-resettable-timer-${{ matrix.lane }}
-          path: ${{ runner.temp }}/transport-resettable-timer-${{ matrix.lane }}/receipts/
+          name: transport-v4-timer-attribution-${{ matrix.lane }}
+          path: ${{ runner.temp }}/transport-v4-timer-attribution-${{ matrix.lane }}/receipts/
           if-no-files-found: warn
           retention-days: 14

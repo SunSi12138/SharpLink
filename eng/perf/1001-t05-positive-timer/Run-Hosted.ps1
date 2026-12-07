@@ -9,7 +9,7 @@ $hosted = $env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'githu
 if (!$hosted -and !$PrepareOnly) { throw 'Timed peer roles may only run on a GitHub-hosted Windows runner.' }
 if (!$OutputBase) { $OutputBase = $env:RUNNER_TEMP }
 if (!$OutputBase) { throw 'Set a separate output root for any local build-only check.' }
-$root = Join-Path $OutputBase "transport-resettable-timer-$Lane"
+$root = Join-Path $OutputBase "transport-v4-timer-attribution-$Lane"
 if (Test-Path -LiteralPath $root) { throw "Preserve existing receipts: $root" }
 $receipts = Join-Path $root 'receipts'
 [void][IO.Directory]::CreateDirectory($receipts)
@@ -23,13 +23,9 @@ $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
 $spec = switch ($Lane) {
     'T02' { @{ Profile='shm-spill-c1';   Fixture='SharpLink.LocalAllocation';   N=32768;  Tail=16384; C=1; Smoke='--verify-spill' } }
     'T04' { @{ Profile='shm-oneway-timed'; Fixture='SharpLink.OneWayAllocation'; N=131072; Tail=65536; C=1; Smoke=$null } }
-    'T05' { @{ Profile='shm-batch-5ms-c8';  Fixture='SharpLink.LocalAllocation';   N=12288; Tail=16384; C=8; Smoke='--verify-batch' } }
+    'T05' { @{ Profile='shm-batch-5ms-c8';  Fixture='SharpLink.LocalAllocation';   N=4096;  Tail=4096;  C=8; Smoke='--verify-batch' } }
 }
-$limits = [ordered]@{ MinQpsRatio=0.97; MaxCpuRatio=1.03; MaxTailRatio=1.10; MinSavingBPerRpc=8.0
-    MaxWaitCountDeltaPerRpc=0.05; MaxSpillDrainDeltaPerRpc=0.01; MaxSpillByteRatioDelta=0.001 }
 $cells = [Collections.Generic.List[object]]::new()
-$paired = @()
-$aa = $null
 $decision = 'INCOMPLETE'
 $failure = $null
 
@@ -52,7 +48,7 @@ function Build-Arm([string]$arm) {
             git apply $patch
             if ($LASTEXITCODE -ne 0) { throw 'Unable to apply the exact candidate patch' }
         }
-        if ($Lane -eq 'T02') { & (Join-Path $PSScriptRoot 'Add-SpillWitness.ps1') -Root $path }
+        & (Join-Path $PSScriptRoot 'Add-TimerAttribution.ps1') -Root $path -Arm $arm
         dotnet build (Join-Path $fixture "$($spec.Fixture).csproj") -c Release --disable-build-servers -m:4 --nologo 2>&1 |
             Tee-Object -FilePath (Join-Path $receipts "build-$arm.log") | Write-Host
         if ($LASTEXITCODE -ne 0) { throw "Build $arm failed" }
@@ -70,6 +66,11 @@ function Start-Peer([string]$exe, [string]$role, [string]$folder, [string]$prefi
     $info.WorkingDirectory = $folder
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
+    $info.Environment['DOTNET_EnableEventPipe'] = '1'
+    $info.Environment['DOTNET_EventPipeOutputStreaming'] = '1'
+    $info.Environment['DOTNET_EventPipeCircularMB'] = '40'
+    $info.Environment['DOTNET_EventPipeOutputPath'] = Join-Path $folder "$role.nettrace"
+    $info.Environment['DOTNET_EventPipeConfig'] = 'Microsoft-Windows-DotNETRuntime:4c14fccbd:5,Microsoft-DotNETCore-SampleProfiler:0:5,SharpLink-T05-Hosted-Timer-Attribution:ffffffffffffffff:5'
     foreach ($arg in @($role, $spec.Profile, $folder, $prefix, '0', 'hosted-formal')) { $info.ArgumentList.Add($arg) }
     return [Diagnostics.Process]::Start($info)
 }
@@ -109,6 +110,10 @@ function Invoke-Cell([string]$exe, [string]$name, [string]$arm) {
         try { Dispose-Peer $c } finally { Dispose-Peer $s }
     }
 
+    foreach ($role in 'client','server') {
+        $trace = Get-Item -LiteralPath (Join-Path $folder "$role.nettrace")
+        if ($trace.Length -le 1024) { throw "$name missing $role EventPipe trace" }
+    }
     $cj = Get-Content -Raw -LiteralPath (Join-Path $folder 'client.json') | ConvertFrom-Json
     $sj = Get-Content -Raw -LiteralPath (Join-Path $folder 'server.json') | ConvertFrom-Json
     $link = Get-Content -Raw -LiteralPath (Join-Path $folder 'endpoint.txt')
@@ -168,6 +173,12 @@ function Invoke-Cell([string]$exe, [string]$name, [string]$arm) {
         Completed=$n; Bytes=$cb+$sb; ClientBytes=$cb; ServerBytes=$sb; BPerRpc=($cb+$sb)/[double]$n; Raw=@($windows)
         Qps=$n*[double]$cj.Meta.Frequency/$time; ClientCpuTicks=$ccpu; ServerCpuTicks=$scpu; CpuUsPerRpc=($ccpu+$scpu)/(10.0*$n)
         P99Us=$tail.P99.High*1e6/$cj.Meta.Frequency; P999Us=$tail.P999.High*1e6/$cj.Meta.Frequency
+        TimerWork=@(
+            foreach ($role in 'client','server') {
+                $wins = if ($role -eq 'client') { $cw } else { $sw }
+                [pscustomobject]@{ Role=$role; Windows=@($wins | ForEach-Object { [ordered]@{Kind=$_.Kind; Counts=$_.TimerWork; CpuTicks=$_.Raw.CpuTicks} }) }
+            }
+        )
         TotalClientPending=$clientPending; SystemClock=$cj.SystemClock; PositiveItems=@($cj.PositiveItem,$sj.PositiveItem)
         Spill=@($cs,$ss); AfterLogicalBytes=$afterLogical
         Cold=[ordered]@{ Completed=$cj.Windows[0].Success; ClientBytes=$cj.Windows[0].Raw.Bytes; ServerBytes=$sj.Windows[0].Raw.Bytes }
@@ -178,49 +189,17 @@ function Test-SameSetup($a,$b) {
     $a.Runtime -eq $b.Runtime -and $a.Processors -eq $b.Processors -and $a.Mask -eq $b.Mask -and $a.Completed -eq $b.Completed
 }
 
-function Compare-Pair($a,$b,[string]$order) {
-    if (!(Test-SameSetup $a $b)) { throw "$order compared mismatched effective inputs" }
-    $exposure = if ($Lane -eq 'T02') {
-        @(
-            for ($i=0; $i -lt 2; $i++) {
-                $x=$a.Spill[$i]; $y=$b.Spill[$i]
-                $waitDelta=[Math]::Abs($x.PendingWaits/$a.Completed-$y.PendingWaits/$b.Completed)
-                $drainDelta=[Math]::Abs($x.Drains/$a.Completed-$y.Drains/$b.Completed)
-                $spillByteDelta=[Math]::Abs($x.Bytes/$a.Completed-$y.Bytes/$b.Completed)
-                $baseBytes=$x.Bytes/$a.Completed
-                [pscustomobject]@{
-                    Peer=@('request-writer','reply-writer')[$i]
-                    A=[ordered]@{WaitsPerRpc=$x.PendingWaits/$a.Completed;DrainsPerRpc=$x.Drains/$a.Completed;SpillBytesPerRpc=$baseBytes}
-                    B=[ordered]@{WaitsPerRpc=$y.PendingWaits/$b.Completed;DrainsPerRpc=$y.Drains/$b.Completed;SpillBytesPerRpc=$y.Bytes/$b.Completed}
-                    Comparable=($waitDelta -le $limits.MaxWaitCountDeltaPerRpc -and $drainDelta -le $limits.MaxSpillDrainDeltaPerRpc -and
-                        $spillByteDelta -le [Math]::Max(1, $limits.MaxSpillByteRatioDelta*$baseBytes))
-                }
-            }
-        )
-    } else { @() }
-    $qps=$b.Qps/$a.Qps
-    $cpu=$b.CpuUsPerRpc/$a.CpuUsPerRpc
-    $p99=$b.P99Us/$a.P99Us
-    $p999=$b.P999Us/$a.P999Us
-    [pscustomobject]@{
-        Order=$order; Stock=$a.Cell; Candidate=$b.Cell; SavedBPerRpc=$a.BPerRpc-$b.BPerRpc
-        QpsRatio=$qps; CpuRatio=$cpu; P99Ratio=$p99; P999Ratio=$p999; Exposure=@($exposure)
-        Comparable=(@($exposure | Where-Object { !$_.Comparable }).Count -eq 0)
-        PerformanceWithinBudget=($qps -ge $limits.MinQpsRatio -and $cpu -le $limits.MaxCpuRatio)
-        TailWithinBudget=($p99 -le $limits.MaxTailRatio -and $p999 -le $limits.MaxTailRatio)
-    }
-}
 
 try {
     $tree = (git -C $repo rev-parse "$base^{tree}")
     if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve pinned base tree.' }
     Save-Json 'host.json' ([ordered]@{
-        Scope=if ($hosted) {'GitHub-hosted Windows'} else {'Build and functional preflight only'}
+        Scope=if ($hosted) {'GitHub-hosted Windows, instrumented timer attribution only; not performance qualification'} else {'Build and functional preflight only'}
         Lane=$Lane; Base=$base; Tree=$tree; SourceHead=(git -C $repo rev-parse HEAD); Spec=$spec; RunId=$env:GITHUB_RUN_ID
         ClientLivenessCapSeconds=300; Progress='Last per-role physically drained window persisted outside allocation and CPU brackets'
         RunAttempt=$env:GITHUB_RUN_ATTEMPT; ImageOS=$env:ImageOS; ImageVersion=$env:ImageVersion; RunnerName=$env:RUNNER_NAME
-        Limits=$limits; AllocationRule='Saving > max(8 B/RPC, 2 x A/A warmed-window spread)'; RuntimeList=@(dotnet --list-runtimes); Sdk=(dotnet --version); CpuTiming='Sum of two Process.TotalProcessorTime deltas per raw window'
-        SpillWitness=if ($Lane -eq 'T02') {'Same tracing seams in A/B, actual nonempty spill-drain bytes and space pulse OnCompleted registrations. Not attempted arms.'}
+        Attribution='Direct positive timer action counts, named raw-window EventPipe markers, both peers'; RuntimeList=@(dotnet --list-runtimes); Sdk=(dotnet --version); CpuTiming='Sum of two Process.TotalProcessorTime deltas per raw window'
+        TraceOverhead='Thread sampling and atomic counters are enabled in both arms; no adoption decision uses this timing.'
     })
     git -C $repo diff --quiet $base HEAD -- src test/SharpLink.UnitTests
     if ($LASTEXITCODE -ne 0) { throw 'Validation checkout must not alter stock product or existing tests.' }
@@ -230,29 +209,15 @@ try {
     $b0=Build-Arm 'B'
     if ($PrepareOnly) { $decision='PREPARE_OK'; return }
 
-    # The bookend As measure drift in the same job; their variation never censors either pair.
-    $a1=Invoke-Cell $a0 '01-ab-A' 'A'; $cells.Add($a1)
-    $b1=Invoke-Cell $b0 '02-ab-B' 'B'; $cells.Add($b1)
-    $b2=Invoke-Cell $b0 '03-ba-B' 'B'; $cells.Add($b2)
-    $a2=Invoke-Cell $a0 '04-ba-A' 'A'; $cells.Add($a2)
-    if (!(Test-SameSetup $a1 $a2) -or !(Test-SameSetup $b1 $b2)) { throw 'Baseline or candidate drifted to different effective inputs.' }
-    $range=($a1.Raw + $a2.Raw) | Measure-Object -Minimum -Maximum
-    $aa=[ordered]@{ StockArmBPerRpc=@($a1.BPerRpc,$a2.BPerRpc); StockWindowBPerRpcRange=$range.Maximum-$range.Minimum
-        StockQpsA2OverA1=$a2.Qps/$a1.Qps; StockCpuA2OverA1=$a2.CpuUsPerRpc/$a1.CpuUsPerRpc
-        StockP99A2OverA1=$a2.P99Us/$a1.P99Us; StockP999A2OverA1=$a2.P999Us/$a1.P999Us }
-    $paired=@((Compare-Pair $a1 $b1 'AB'),(Compare-Pair $a2 $b2 'BA'))
-    $requiredSaving = [Math]::Max($limits.MinSavingBPerRpc, 2 * $aa.StockWindowBPerRpcRange)
-    $aa.RequiredSavingBPerRpc = $requiredSaving
-    $decision='HOSTED_PAIRED_DIAGNOSTIC'
-    if (@($paired | Where-Object { !$_.Comparable }).Count) { $decision='HOSTED_PATH_EXPOSURE_MISMATCH' }
-    elseif (@($paired | Where-Object {
-        $_.SavedBPerRpc -le $requiredSaving -or !$_.PerformanceWithinBudget -or !$_.TailWithinBudget
-    }).Count -eq 0) { $decision='HOSTED_DIRECTIONAL_SIGNAL' }
+    $a1=Invoke-Cell $a0 '01-A' 'A'; $cells.Add($a1)
+    $b1=Invoke-Cell $b0 '02-B' 'B'; $cells.Add($b1)
+    if (!(Test-SameSetup $a1 $b1)) { throw 'Attribution peers have different effective inputs.' }
+    $decision='HOSTED_TIMER_WORK_ATTRIBUTION'
 } catch {
     $failure=$_.ToString()
     throw
 } finally {
     Save-Json 'batch.json' ([ordered]@{Decision=$decision; Lane=$Lane; Base=$base; Profile=$spec.Profile; HostClass=if ($hosted) {'github-hosted'} else {'prepare-only'}
-        Aa=$aa; Paired=$paired; Cells=$cells.ToArray(); Error=$failure})
+        Cells=$cells.ToArray(); Error=$failure})
     Write-Host "$decision; receipts: $receipts"
 }
