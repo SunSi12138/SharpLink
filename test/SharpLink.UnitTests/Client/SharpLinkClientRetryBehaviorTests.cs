@@ -431,7 +431,7 @@ public sealed class SharpLinkClientRetryBehaviorTests
             laterFailure.Code == failure.Code && laterFailure.Message == failure.Message &&
             !ReferenceEquals(failure, laterFailure), "exhaustion returns a fresh local Unavailable");
         Ensure(retry.Count == 2 && retry.LastContext is
-            { Attempt: 1, ErrorCode: SharpLinkErrorCode.Unavailable, ResponseObserved: false },
+        { Attempt: 1, ErrorCode: SharpLinkErrorCode.Unavailable, ResponseObserved: false },
             "each rejected call offers its first local error to the policy");
         Ensure(rejects.AcquireCount == 4 && rejects.ReportCount == 0,
             "rejected attempts never own a lease");
