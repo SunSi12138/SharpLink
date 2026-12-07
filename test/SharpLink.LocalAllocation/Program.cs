@@ -51,12 +51,12 @@ internal static partial class Program
             Directory.CreateDirectory(output);
             using var process = Process.GetCurrentProcess();
             var mask = unchecked((ulong)process.ProcessorAffinity.ToInt64());
-            if (args[5] != "hosted-formal" ||
+            if (args[5] is not ("hosted-formal" or "hosted-audit") ||
                 Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true" ||
                 Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") != "github-hosted")
                 throw new InvalidOperationException("Timed peer roles require the GitHub-hosted runner.");
             using var events = new PeerEvents(args[3], isServer);
-            var windows = WindowPlan(shape, args[5] == "smoke");
+            var windows = WindowPlan(args[5] == "hosted-audit");
             if (isServer) await ServerAsync(shape, output, windows, events, process, mask).ConfigureAwait(false);
             else await ClientAsync(shape, output, windows, events, process, mask).ConfigureAwait(false);
             return 0;
@@ -68,20 +68,30 @@ internal static partial class Program
         }
     }
 
-    private static int RawPerWorker(Shape shape) => shape.Name == "shm-batch-5ms-c8" ? 1024 : shape.PerWorker;
-
-    private static Slot[] WindowPlan(Shape s, bool smoke) =>
+    private static Slot[] WindowPlan(bool audit) =>
         new[] {
-            new Slot("cold", s.HasFailure ? 0 : 1, true, false, false),
-            new Slot("warmup", smoke ? 16 : s.Name == "shm-batch-5ms-c8" ? 256 : s.WarmPerWorker, true, false, false),
+            new Slot("cold", 1, true, false, false),
+            new Slot("warmup", 128, true, false, false),
             new Slot("warm-control", 32, false, false, false),
             new Slot("warm-injection", 32, false, true, false),
-            new Slot("control", smoke ? 32 : 1024, false, false, false),
+            new Slot("control", 512, false, false, false),
             new Slot("injection", 128, false, true, false),
-            new Slot("raw-1", smoke ? 32 : RawPerWorker(s), true, false, false),
-            new Slot("raw-2", smoke ? 32 : RawPerWorker(s), true, false, false),
-            new Slot("latency", smoke ? 32 : s.Name == "shm-batch-5ms-c8" ? 1024 : s.LatencyPerWorker, true, false, true)
-        }.Where(w => w.Count != 0).ToArray();
+            new Slot("raw-1", audit ? 256 : 1024, true, false, false),
+            new Slot("latency", audit ? 128 : 512, true, false, true)
+        };
+
+    private static Func<long[]>? FindNativeAudit() =>
+        typeof(RpcSession).Assembly.GetType("SharpLink.Runtime.NativeBatchAudit")
+            ?.GetMethod("Capture", BindingFlags.Static | BindingFlags.NonPublic)?.CreateDelegate<Func<long[]>>();
+
+    private static long[]? NativeAuditDelta(long[]? before, long[]? after)
+    {
+        if (before is null || after is null)
+            return null;
+        for (var i = 0; i < after.Length; i++)
+            after[i] -= before[i];
+        return after;
+    }
 
     private static async Task ServerAsync(Shape s, string path, Slot[] slots, PeerEvents events, Process p, ulong mask)
     {
@@ -116,6 +126,7 @@ internal static partial class Program
         using var meter = new LocalMeter(s);
         using var trace = new TraceWitness(s, server: true);
         var receipts = new List<object>(slots.Length);
+        var nativeAudit = FindNativeAudit();
         Drain DrainServer()
         {
             return new(registry.TryGetValue(session.Id, out var current) && ReferenceEquals(current, conn) &&
@@ -134,6 +145,7 @@ internal static partial class Program
                 var initial = WaitDrain(capture);
                 events.Send("ready");
                 events.Wait("start");
+                var auditBefore = nativeAudit?.Invoke();
                 var cpu = Cpu(p);
                 var handlersStart = baseline.GetCounts();
                 var serviceStart = service.Capture();
@@ -151,6 +163,7 @@ internal static partial class Program
                 var end = Alloc();
                 var stop = Stopwatch.GetTimestamp();
                 var cpuEnd = Cpu(p);
+                var timerCounts = NativeAuditDelta(auditBefore, nativeAudit?.Invoke());
 
                 var h = baseline.GetCounts().Since(handlersStart);
                 var svc = service.Capture().Since(serviceStart);
@@ -180,7 +193,7 @@ internal static partial class Program
                 receipts.Add(new { w.Kind, Expected = n, Valid = valid && ValidRaw(s, w, before, logical, end, initial, final),
                     Raw = Raw(time, stop, cpu, cpuEnd, before, logical, end, initial, final),
                     Handler = counts, Service = svc, Interceptor = inter, Activity = activities, Meter = ms,
-                    Spill = spill });
+                    Spill = spill, NativeTimerAudit = timerCounts });
                 File.WriteAllText(Path.Combine(path, "server.progress.txt"), w.Kind);
                 events.Send("drained");
             }
@@ -253,6 +266,7 @@ internal static partial class Program
         var capture = (Func<Drain>)DrainClient;
         var meta = Metadata(s, p, mask, session, peer.PhysicalSessionId, meter, pipeName);
         var receipts = new List<object>(slots.Length);
+        var nativeAudit = FindNativeAudit();
         events.Send("attached");
         try
         {
@@ -267,6 +281,7 @@ internal static partial class Program
                 var metricStart = meter.Capture();
                 var writerStart = writerWait?.Arms ?? 0;
                 var spillStart = captureSpill?.Invoke() ?? default;
+                var auditBefore = nativeAudit?.Invoke();
                 var cpu = Cpu(p);
                 var before = Alloc();
                 events.Send("start");
@@ -283,6 +298,7 @@ internal static partial class Program
                 var end = Alloc();
                 var stop = Stopwatch.GetTimestamp();
                 var cpuEnd = Cpu(p);
+                var timerCounts = NativeAuditDelta(auditBefore, nativeAudit?.Invoke());
 
                 var taps = interceptor?.Capture() ?? default;
                 var custom = retry?.Capture() ?? default;
@@ -325,7 +341,7 @@ internal static partial class Program
                     LogicalTicks = logicalStop - time, work.Completed, work.Success, work.Deadline, work.CallerCancel, work.ClientPending,
                     work.Items, WriterWaitArms = writerArms, Spill = spill, Error = work.Error?.ToString(),
                     Interceptor = inter, Policy = policy, Admission = admission,
-                    Activity = activities, Meter = ms, Latency = latency });
+                    Activity = activities, Meter = ms, Latency = latency, NativeTimerAudit = timerCounts });
                 File.WriteAllText(Path.Combine(path, "client.progress.txt"), w.Kind);
             }
             Save(path, "client.json", new { Meta = meta, Windows = receipts,

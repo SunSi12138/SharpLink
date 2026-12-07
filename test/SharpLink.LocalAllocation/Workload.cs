@@ -39,10 +39,15 @@ public interface ILocalModes : IService
 internal sealed record Shape(string Name)
 {
     internal const int C = 8;
-    internal bool SharedMemory => Name is "shm-add-c1" or "shm-add-c8" or "shm-spill-c1" or "shm-batch-c8" or "shm-batch-5ms-c8";
+    internal bool SharedMemory => Name is "shm-add-c1" or "shm-add-c8" or "shm-spill-c1" or "shm-batch-c8" or "shm-batch-5ms-c8" or "shm-batch-native1-c8";
     internal bool Spill => Name == "shm-spill-c1";
-    internal bool BatchWindow => Name is "shm-batch-c8" or "shm-batch-5ms-c8";
-    internal TimeSpan BatchMaxLatency => Name == "shm-batch-5ms-c8" ? TimeSpan.FromMilliseconds(5) : RpcSessionFlushOptions.Default.MaxLatency;
+    internal bool BatchWindow => Name is "shm-batch-c8" or "shm-batch-5ms-c8" or "shm-batch-native1-c8";
+    internal TimeSpan BatchMaxLatency => Name switch
+    {
+        "shm-batch-native1-c8" => TimeSpan.FromMilliseconds(2),
+        "shm-batch-5ms-c8" => TimeSpan.FromMilliseconds(5),
+        _ => RpcSessionFlushOptions.Default.MaxLatency
+    };
     internal int Concurrency => Name == "shm-add-c1" || Spill ? 1 : C;
     internal bool IsRetry => Name.StartsWith("retry-", StringComparison.Ordinal) || Name == "combo";
     internal bool IsBuiltIn => Name.Contains("builtin", StringComparison.Ordinal);

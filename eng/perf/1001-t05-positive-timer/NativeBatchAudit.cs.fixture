@@ -1,0 +1,48 @@
+using System.Threading;
+
+namespace SharpLink.Runtime;
+
+// Separate audit builds only. One connected physical session per peer process.
+// Captured outside timing/GC brackets. No instrumentation in formal peers.
+internal static class NativeBatchAudit
+{
+    // Native1, NativeOther, Pump1, PumpOther, PumpImmediate,
+    // ProducerWakes, DropsBeforeLowerBound, WinsBeforePostChangeUpperBound.
+    private static readonly long[] s_counts = new long[8];
+    private static long s_dueMilliseconds;
+    private static long s_dueUpperBound;
+
+    internal static void Installed(long dueMilliseconds, long afterChange)
+    {
+        // Both observed under the reusable timer's gate in this single session.
+        s_dueMilliseconds = dueMilliseconds;
+        s_dueUpperBound = afterChange + dueMilliseconds;
+    }
+
+    internal static void CandidateWin(long nativeNow)
+    {
+        StockWin(s_dueMilliseconds);
+        if (unchecked(nativeNow - s_dueUpperBound) < 0)
+            Interlocked.Increment(ref s_counts[7]);
+    }
+
+    internal static void StockWin(long dueMilliseconds)
+    {
+        if (dueMilliseconds > 0)
+            Interlocked.Increment(ref s_counts[dueMilliseconds == 1 ? 0 : 1]);
+    }
+
+    internal static void PumpExpiry(long dueMilliseconds)
+        => Interlocked.Increment(ref s_counts[dueMilliseconds == 1 ? 2 : dueMilliseconds > 1 ? 3 : 4]);
+
+    internal static void ProducerWake() => Interlocked.Increment(ref s_counts[5]);
+    internal static void EarlyDrop() => Interlocked.Increment(ref s_counts[6]);
+
+    internal static long[] Capture()
+    {
+        var copy = new long[s_counts.Length];
+        for (var i=0;i<copy.Length;i++)
+            copy[i] = Interlocked.Read(ref s_counts[i]);
+        return copy;
+    }
+}

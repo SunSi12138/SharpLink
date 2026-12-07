@@ -1,0 +1,83 @@
+param([Parameter(Mandatory)][string]$Root,[Parameter(Mandatory)][ValidateSet('A','B')][string]$Arm)
+$ErrorActionPreference='Stop'
+$folder=Join-Path $Root 'src/SharpLink.Runtime'
+function Read-Source($name) {
+    $nl=[string][char]10
+    [IO.File]::ReadAllText((Join-Path $folder $name)).Replace(([string][char]13+$nl),$nl)
+}
+function Replace-Once([string]$s,[string]$old,[string]$new) {
+    $nl=[string][char]10
+    $old=$old.Replace(([string][char]13+$nl),$nl)
+    $new=$new.Replace(([string][char]13+$nl),$nl)
+    if ([regex]::Matches($s,[regex]::Escape($old)).Count -ne 1) {throw "Native audit anchor moved: $old"}
+    $s.Replace($old,$new)
+}
+function Save-Source($name,$s) {[IO.File]::WriteAllText((Join-Path $folder $name),$s)}
+if($Arm -eq 'A'){
+    $file='WakeupSignal.cs'
+    $s=Read-Source $file
+    $s=Replace-Once $s @'
+        _ = Interlocked.CompareExchange(ref _deadline, null, deadline);
+        PublishResult(arm, signalled: false);
+'@ @'
+        _ = Interlocked.CompareExchange(ref _deadline, null, deadline);
+        if ((arm & PumpSourceBit) != 0)
+            NativeBatchAudit.StockWin(deadline.AuditMilliseconds);
+        PublishResult(arm, signalled: false);
+'@
+    $s=Replace-Once $s '        internal long ArmToken { get; }' @'
+        internal long ArmToken { get; }
+        internal long AuditMilliseconds => _timeout.Ticks / TimeSpan.TicksPerMillisecond;
+'@
+    Save-Source $file $s
+}else{
+    $file='WakeupSignal.ReusablePositiveDeadline.cs'
+    $s=Read-Source $file
+    $s=Replace-Once $s '                _timer.Change(TimeSpan.FromMilliseconds(dueMilliseconds), Timeout.InfiniteTimeSpan);' @'
+                _timer.Change(TimeSpan.FromMilliseconds(dueMilliseconds), Timeout.InfiniteTimeSpan);
+                // BCL samples inside Change: this post-read gives an upper bound on actual due.
+                NativeBatchAudit.Installed(dueMilliseconds, ReadTimerMilliseconds());
+'@
+    $s=Replace-Once $s @'
+                if (unchecked(ReadTimerMilliseconds() - _earliestDueMilliseconds) < 0)
+                    return;
+'@ @'
+                var observedNativeNow = ReadTimerMilliseconds();
+                if (unchecked(observedNativeNow - _earliestDueMilliseconds) < 0)
+                {
+                    NativeBatchAudit.EarlyDrop();
+                    return;
+                }
+'@
+    $s=Replace-Once $s @'
+                if (Interlocked.CompareExchange(ref _owner._state, Idle, arm) != arm)
+                    return;
+
+                _arm = Idle;
+'@ @'
+                if (Interlocked.CompareExchange(ref _owner._state, Idle, arm) != arm)
+                    return;
+
+                NativeBatchAudit.CandidateWin(observedNativeNow);
+                _arm = Idle;
+'@
+    Save-Source $file $s
+}
+$file='RpcSession.SendPump.cs'
+$s=Read-Source $file
+$s=Replace-Once $s @'
+                            if (ReferenceEquals(policy, _flushPolicyState.Capture()) &&
+                                !woke && remaining <= MaximumTimerDelay)
+                            {
+                                break;
+'@ @'
+                            if (woke)
+                                NativeBatchAudit.ProducerWake();
+                            if (ReferenceEquals(policy, _flushPolicyState.Capture()) &&
+                                !woke && remaining <= MaximumTimerDelay)
+                            {
+                                NativeBatchAudit.PumpExpiry(delay.Ticks / TimeSpan.TicksPerMillisecond);
+                                break;
+'@
+Save-Source $file $s
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'NativeBatchAudit.cs.fixture') -Destination (Join-Path $folder 'NativeBatchAudit.cs')
