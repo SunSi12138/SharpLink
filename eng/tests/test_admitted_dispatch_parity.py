@@ -74,6 +74,13 @@ class AdmittedDispatchParityTests(unittest.TestCase):
         self.assertIn(queue_handoff, entry[:entry.index('admissionTask = admissionProgram.Controller.AcquireAsync(')])
         self.assertEqual(inline.count(early_input + pre_decode), 1)
         self.assertNotIn('SetEarlyInputStreamCount(', queued)
+        runtime_gate = (
+            '            handoff.MayDeferRuntimeScope = handoff.Enabled && !isCompressed &&\n'
+            '                admissionProgram is null && moduleCancellation.CanBeCanceled;\n'
+        )
+        self.assertEqual(entry.count(runtime_gate), 1)
+        self.assertLess(entry.index(runtime_gate), entry.index(inline_reservation))
+        self.assertNotIn('MayDeferRuntimeScope', queued)
         detach_gate = '            handoff.Enabled &= reusePlainPermit && !moduleCancellation.CanBeCanceled;\n'
         detach_call = '            return ContinueRpcDispatchCore(\n'
         detach_argument = '                decodedRequestOwner,\n                ref handoff);'
@@ -98,6 +105,53 @@ class AdmittedDispatchParityTests(unittest.TestCase):
                 self.assertEqual(wrapper.count('return ' + core + '('), 1)
                 self.assertEqual(wrapper.count('ref handoff'), 1)
                 self.assertNotIn('handoff.Enabled', wrapper)
+                self.assertNotIn('handoff.MayDeferRuntimeScope', wrapper)
+
+        self.assert_payload_scoped_handoffs(continuation)
+
+    def assert_payload_scoped_handoffs(self, continuation: str):
+        body = method(continuation, 'ContinueRpcDispatchCore')
+        payload = body[body.index('var responseCallContext = '):]
+        self.assertIn(
+            '(handoff.MayDeferRuntimeScope && method.Kind == RpcMethodKind.Unary)) &&\n'
+            '                    !supportsCooperativeCancellation &&\n'
+            '                    responseCallContext is not (null or SharpLinkServerInvocationContext)',
+            payload,
+        )
+
+        invocation_source = (SERVER / 'SharpLinkServer.Interceptors.cs').read_text()
+        invocation = method(invocation_source, 'InvokeServiceWithResponseHandoffAsync')
+        self.assertIn(
+            'allowScopedContinuation && registration.Lifetime == SharpLinkServiceLifetime.Call &&\n'
+            '            lease.RequiresDisposal && !scopedInvocation.IsCompleted &&\n'
+            '            !registration.ContractType.IsCollectible && !lease.Service.GetType().IsCollectible',
+            invocation,
+        )
+        self.assertRegex(
+            invocation,
+            r'if \(registration\.Module is \{ \} module\)\s*\{[^}]*'
+            r'handoff\.HasRuntimeCallScope = executionLease\.IsAcquired && !module\.Assembly\.IsCollectible;'
+            r'\s*\}\s*else\s*handoff\.HasStaticCallScope = true;',
+        )
+
+        runtime_probe = (
+            'var runtimeReadyContext = invocationHandoff.HasRuntimeCallScope && !invokeTask.IsCompleted\n'
+            '                        ? ExecutionContext.Capture() : null;'
+        )
+        armed_when = (
+            'if (runtimeReadyContext is not null ||\n'
+            '                        (handoff.Enabled && !supportsCooperativeCancellation && !invokeTask.IsCompleted))'
+        )
+        self.assertIn(runtime_probe, payload)
+        self.assertIn(armed_when, payload)
+        self.assertIn('runtimeReadyContext ?? ExecutionContext.Capture()', payload)
+        arm = payload.index('callState.ArmDetachedResponse();')
+        prepare = payload.index('callState.PrepareReadyInvocation(')
+        self.assertLess(payload.index(armed_when), arm)
+        self.assertLess(arm, payload.index('handoff.State = callState;'))
+        self.assertLess(payload.index('handoff.State = callState;'), prepare)
+        self.assertLess(prepare, payload.index('handoff.ReadyInvocation = true;'))
+        self.assertLess(payload.index('handoff.ReadyInvocation = true;'), payload.index('return AwaitDispatchRpcAsync('))
 
 
     def assert_pair(self, immediate_file, admitted_file, name):

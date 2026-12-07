@@ -230,6 +230,10 @@ internal sealed partial class SharpLinkServer
                     requestId, NStudyBindingRetiredError(), connection.ConnectionToken);
             }
 
+            // Keep read-loop eligibility out of the shared resource skeleton.
+            handoff.MayDeferRuntimeScope = handoff.Enabled && !isCompressed &&
+                admissionProgram is null && moduleCancellation.CanBeCanceled;
+
             // Reuse only on ordinary, uncompressed unary. Other shapes and admission/decode
             // paths keep their existing unique heap permit.
             var reusePlainPermit = !isCompressed && admissionProgram is null && facts.Descriptor.Kind == RpcMethodKind.Unary;
@@ -397,10 +401,7 @@ internal sealed partial class SharpLinkServer
                 throw;
             }
 
-            var dynamicModule = moduleCancellation.CanBeCanceled;
-            handoff.MayDeferRuntimeScope = dynamicModule && handoff.Enabled && reusePlainPermit &&
-                !facts.Descriptor.SupportsCancellation && (flags & ProtocolV2FrameFlags.HasReturn) != 0;
-            handoff.Enabled &= reusePlainPermit && !dynamicModule;
+            handoff.Enabled &= reusePlainPermit && !moduleCancellation.CanBeCanceled;
             return ContinueRpcDispatchCore(
                 connection,
                 requestId,

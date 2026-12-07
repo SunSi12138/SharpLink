@@ -275,7 +275,8 @@ internal sealed partial class SharpLinkServer
                 connection, session, facts, binding, callState, requestId,
                 request.Arguments, writer, invokeToken, responseCallContext, out invocationHandoff,
                 allowMetricsHandoff: true, request.RpcDeadline, request.Metadata,
-                allowScopedContinuation: (handoff.Enabled || handoff.MayDeferRuntimeScope) &&
+                allowScopedContinuation: (handoff.Enabled ||
+                    (handoff.MayDeferRuntimeScope && method.Kind == RpcMethodKind.Unary)) &&
                     !supportsCooperativeCancellation &&
                     responseCallContext is not (null or SharpLinkServerInvocationContext));
             // The generated inline response returns default. A suspended writer may already have
