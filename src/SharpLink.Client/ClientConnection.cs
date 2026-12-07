@@ -24,6 +24,7 @@ internal sealed class ClientConnection :
     private readonly TimeProvider _timeProvider;
     private readonly CancellationTokenSource _cancellation;
     private readonly Func<long, IStreamDispatchState?, ValueTask> _consumerAbandonedCallback;
+    private PlainOneWayDeadlineWaiter? _oneWayDeadlineWaiter;
     private LateResponseLogLimiter _lateResponseLogLimiter;
     private int _state = (int)ClientConnectionState.Ready;
     private int _auxiliaryActiveCallCount;
@@ -359,6 +360,40 @@ internal sealed class ClientConnection :
 
     public void EndUntrackedCall() => ReleaseAuxiliaryActiveCall();
 
+    internal ValueTask WaitForPlainOneWayEmissionAsync(Task emission, RpcDeadline deadline, TimeSpan remaining)
+    {
+        if (ReferenceEquals(_timeProvider, TimeProvider.System) &&
+            remaining >= PlainOneWayDeadlineWaiter.MinimumTimeout && remaining <= SharpLinkTimer.MaximumDelay)
+        {
+            if (emission.IsCompleted)
+                return new ValueTask(emission);
+            var waiter = Volatile.Read(ref _oneWayDeadlineWaiter) ?? CreateOneWayDeadlineWaiter();
+            if (waiter is not null && waiter.TryWait(emission, deadline, out var wait))
+                return wait;
+        }
+
+        return new ValueTask(emission.WaitAsync(remaining, _timeProvider));
+    }
+
+    private PlainOneWayDeadlineWaiter? CreateOneWayDeadlineWaiter()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            return null;
+        var created = new PlainOneWayDeadlineWaiter(_timeProvider);
+        var existing = Interlocked.CompareExchange(ref _oneWayDeadlineWaiter, created, null);
+        if (existing is not null)
+        {
+            created.Dispose();
+            return existing;
+        }
+        if (Volatile.Read(ref _disposed) == 0)
+            return created;
+
+        // Disposal can cross lazy publication. Only the side which removes the slot closes it.
+        Interlocked.Exchange(ref _oneWayDeadlineWaiter, null)?.Dispose();
+        return null;
+    }
+
     public async Task SendClientStreamAsync<T>(
         long requestId,
         ushort streamId,
@@ -626,6 +661,8 @@ internal sealed class ClientConnection :
         try { Fail(new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "Client connection is disposed.")); }
         catch (Exception exception) { (failures ??= []).Add(exception); }
         try { _cancellation.Dispose(); }
+        catch (Exception exception) { (failures ??= []).Add(exception); }
+        try { Interlocked.Exchange(ref _oneWayDeadlineWaiter, null)?.Dispose(); }
         catch (Exception exception) { (failures ??= []).Add(exception); }
         try { PendingCalls.Dispose(); }
         catch (Exception exception) { (failures ??= []).Add(exception); }

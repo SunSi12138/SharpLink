@@ -364,46 +364,20 @@ internal sealed partial class SharpLinkClient
         return operation.AsValueTask();
     }
 
-    /// <summary>
-    /// Races a plain OneWay emission wait against the call's own deadline.
-    /// </summary>
-    /// <remarks>
-    /// A plain OneWay registers no pending entry, so there is no deadline scheduler and no cancel
-    /// path behind it: the emission wait is the only place the caller can still observe its own
-    /// end-to-end lifetime. The Request has already been published when this runs, so losing the
-    /// race never retracts or fails the frame in the transport - it only stops the caller from
-    /// blocking past its deadline, which is what the previous deferred-compaction design enforced
-    /// by dropping expired frames at emission, and it publishes the cancel that terminates the
-    /// remote call. A deadline that already elapsed before the frame was published is refused
-    /// earlier, in the send itself.
-    /// </remarks>
-    private async ValueTask AwaitPlainOneWayEmissionOrDeadlineAsync(
-        ValueTask emission,
+    private static SharpLinkException ExpirePublishedPlainOneWay(
+        Task emissionTask,
         ClientConnection connection,
         long requestId,
         ResolvedCallControl control)
     {
-        var emissionTask = emission.AsTask();
-        var remaining = control.Deadline.GetRemaining(_runtimeContext.TimeProvider);
-        if (remaining > TimeSpan.Zero)
-        {
-            try
-            {
-                await emissionTask.WaitAsync(remaining, _runtimeContext.TimeProvider).ConfigureAwait(false);
-                return;
-            }
-            catch (TimeoutException)
-            {
-            }
-        }
-
+        // The accepted frame remains owned by the transport; observe a fault
+        // even if the caller stops waiting before it finishes.
         ObserveAbandonedEmission(emissionTask);
         _ = control.LogicalCall?.TryClaimDeadline();
-        // This shape owns no pending entry, so no terminal transition can tell the peer to stop.
-        // The Request is already in the normal queue ahead of this cancel, so the peer either
-        // cancels the call it received or discards it for a request it never got.
+        // This shape has no pending entry to publish Cancel. Its Request was
+        // already queued ahead of the Cancel we publish here.
         connection.TrySendDeadlineCancel(requestId);
-        throw CreateDeadlineExceededException();
+        return CreateDeadlineExceededException();
     }
 
     private static void ObserveAbandonedEmission(Task emission)
@@ -534,9 +508,22 @@ internal sealed partial class SharpLinkClient
                     publicationTable: null);
                 if (control.Deadline.HasValue)
                 {
-                    // Plain OneWay has no pending owner to enforce an emission deadline.
-                    await AwaitPlainOneWayEmissionOrDeadlineAsync(
-                        emission, connection, requestId, control).ConfigureAwait(false);
+                    // No pending entry enforces a plain OneWay deadline. Race
+                    // the original physical completion in this state machine.
+                    var emissionTask = emission.AsTask();
+                    var remaining = control.Deadline.GetRemaining(_runtimeContext.TimeProvider);
+                    if (remaining <= TimeSpan.Zero)
+                        throw ExpirePublishedPlainOneWay(emissionTask, connection, requestId, control);
+
+                    try
+                    {
+                        await connection.WaitForPlainOneWayEmissionAsync(emissionTask, control.Deadline, remaining)
+                            .ConfigureAwait(false);
+                    }
+                    catch (TimeoutException)
+                    {
+                        throw ExpirePublishedPlainOneWay(emissionTask, connection, requestId, control);
+                    }
                 }
                 else
                 {

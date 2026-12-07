@@ -617,6 +617,8 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
     private long _reservedWritePosition;
     private long _cachedReadPosition;
     private PooledSpillBuffer? _spill;
+    // Retain the owner across spills; the idle owner holds no rented segments.
+    private PooledSpillBuffer? _spillBuffer;
     private SpillReason _lastSpillReason;
     private int _lastMemoryLength;
     private BufferKind _lastBufferKind;
@@ -689,7 +691,7 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
 
         if (_spill is null)
         {
-            _spill = new PooledSpillBuffer();
+            _spill = _spillBuffer ??= new PooledSpillBuffer();
             _lastSpillReason = spillReason;
         }
         else
@@ -710,6 +712,9 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
         _control.PulseSpaceWaiter();
     }
 
+    // The shared-memory writer's ValueTask is consumed once. A real spill can
+    // suspend this outer frame even though the inner drain is already pooled.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public override async ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _completed) != 0, this);
@@ -752,6 +757,7 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
     {
         if (Interlocked.Exchange(ref _completed, 1) != 0)
             return;
+        _spillBuffer = null;
         _direction.CloseWriter();
         if (_direction.TakeReaderWaiting() | TakePeerReaderArmed())
             _control.SignalDataAvailable();
@@ -903,9 +909,9 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
                 _control.SignalDataAvailable();
         }
 
-        if (_spill is not null)
+        if (_spill is { } spill)
         {
-            _spill.Dispose();
+            spill.ReleaseSegments();
             _spill = null;
         }
         return true;
@@ -1047,8 +1053,12 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
 
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0)
-                return;
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                ReleaseSegments();
+        }
+
+        public void ReleaseSegments()
+        {
             while (_first is not null)
                 ReleaseFirst();
             _writtenCount = 0;

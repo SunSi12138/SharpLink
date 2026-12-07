@@ -188,7 +188,7 @@ internal static partial class SharpLinkTimer
         }
     }
 
-    private sealed class AbsoluteDeadlineSignal : IDisposable
+    private class AbsoluteDeadlineSignal : IDisposable
     {
         private readonly RpcDeadline _deadline;
         private readonly TimeProvider _timeProvider;
@@ -215,7 +215,7 @@ internal static partial class SharpLinkTimer
 
         internal bool IsCompleted => _completion.Task.IsCompleted;
 
-        // Used by the pending generated-output operation race. Timer and caller cancellation
+        // Used by the pending generated-send race. Timer and caller cancellation
         // compete for the same signal without canceling or consuming the physical source.
         internal CancellationTokenRegistration ObserveWaitCancellation(CancellationToken token)
             => token.UnsafeRegister(static (state, canceledToken) =>
