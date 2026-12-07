@@ -441,34 +441,39 @@ internal sealed partial class SharpLinkServer
 
         var scope = lease.GetInvocationScopeCleanup();
         return hasRequestStreams
-            ? FinishServiceLeaseAsync(invocation, scope, new DrainServiceRequestStreams(session, requestId), failure)
-            : FinishServiceLeaseAsync(invocation, scope, default(NoServiceRequestStreams), failure);
+            ? FinishServiceLeaseAsync(invocation, new ServiceScopeWithInputDrain(scope, session, requestId), failure)
+            : FinishServiceLeaseAsync(invocation, new ServiceScopeOnly(scope), failure);
     }
 #pragma warning restore CS1998
 
     // Only the dynamic input-drain tail needs a session and request id. The two
     // server-owned shapes keep those fields out of an ordinary Call DI frame.
-    private interface IServiceRequestStreamCleanup
+    private interface IServiceInvocationCleanup
     {
-        ValueTask CompleteAsync();
+        ValueTask CompleteRequestStreamsAsync();
+        ValueTask DisposeScopeAsync();
     }
 
-    private readonly struct NoServiceRequestStreams : IServiceRequestStreamCleanup
+    private readonly struct ServiceScopeOnly(ServiceLease.InvocationScopeCleanup scope) : IServiceInvocationCleanup
     {
-        public ValueTask CompleteAsync() => ValueTask.CompletedTask;
+        public ValueTask CompleteRequestStreamsAsync() => ValueTask.CompletedTask;
+        public ValueTask DisposeScopeAsync() => scope.DisposeAsync();
     }
 
-    private readonly struct DrainServiceRequestStreams(RpcSession session, long requestId) : IServiceRequestStreamCleanup
+    private readonly struct ServiceScopeWithInputDrain(
+        ServiceLease.InvocationScopeCleanup scope, RpcSession session, long requestId) : IServiceInvocationCleanup
     {
-        public ValueTask CompleteAsync() => CompleteDynamicRequestStreamsAsync(session, requestId, hasRequestStreams: true);
+        public ValueTask CompleteRequestStreamsAsync()
+            => CompleteDynamicRequestStreamsAsync(session, requestId, hasRequestStreams: true);
+
+        public ValueTask DisposeScopeAsync() => scope.DisposeAsync();
     }
 
-    private static async ValueTask FinishServiceLeaseAsync<TStreams>(
+    private static async ValueTask FinishServiceLeaseAsync<TCleanup>(
         ValueTask invocation,
-        ServiceLease.InvocationScopeCleanup scope,
-        TStreams streams,
+        TCleanup cleanup,
         Exception? terminalException)
-        where TStreams : struct, IServiceRequestStreamCleanup
+        where TCleanup : struct, IServiceInvocationCleanup
     {
         try
         {
@@ -481,7 +486,7 @@ internal sealed partial class SharpLinkServer
 
         try
         {
-            await streams.CompleteAsync().ConfigureAwait(false);
+            await cleanup.CompleteRequestStreamsAsync().ConfigureAwait(false);
         }
         catch (Exception exception)
         {
@@ -490,7 +495,7 @@ internal sealed partial class SharpLinkServer
 
         try
         {
-            await scope.DisposeAsync().ConfigureAwait(false);
+            await cleanup.DisposeScopeAsync().ConfigureAwait(false);
         }
         catch (Exception exception)
         {
