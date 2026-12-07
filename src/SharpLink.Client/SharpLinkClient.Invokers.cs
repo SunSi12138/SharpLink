@@ -118,7 +118,14 @@ internal sealed partial class SharpLinkClient
             else if (interceptors.Count != 0)
                 invocation = InvokeClientStreamingInterceptedAsync(method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken);
             else
+            {
                 invocation = InvokeClientStreamingCoreAsync(method, request, requestCodec, responseCodec, streams, control, cancellationToken);
+                // The core can have suspended and published its pooled source by now.
+                // Consume that source inside the logical observer even on the completed path.
+                return invocation.IsCompleted || typeof(TResponse).IsCollectible
+                    ? AwaitLogicalInvocationAsync(invocation)
+                    : AwaitPooledLogicalInvocationAsync(invocation);
+            }
             return CompleteLogicalInvocation(invocation);
         }
         catch
@@ -683,6 +690,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
+    [AsyncMethodBuilder(typeof(CollectibleAwarePoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<TResponse> InvokeClientStreamingCoreAsync<TRequest, TResponse, TStreams>(
         RpcMethodDescriptor method,
         TRequest request,
