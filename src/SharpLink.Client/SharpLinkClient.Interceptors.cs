@@ -99,8 +99,10 @@ internal sealed partial class SharpLinkClient
             _started = _client._runtimeContext.TimeProvider.GetTimestamp();
             try
             {
-                var result = await AwaitInvocationWithinFrozenDeadlineAsync(
-                    _interceptors.Entry(_context)).ConfigureAwait(false);
+                var invocation = _interceptors.Entry(_context);
+                var result = await (_context.Method.Kind == RpcMethodKind.ServerStreaming && !_control.Deadline.HasValue
+                    ? AwaitUntimedServerStreamingInvocationAsync(invocation)
+                    : AwaitInvocationWithinFrozenDeadlineAsync(invocation)).ConfigureAwait(false);
                 ValidateResult(result);
                 MarkChainSucceeded(_context);
                 return result;
@@ -115,6 +117,13 @@ internal sealed partial class SharpLinkClient
                 MarkTerminalElapsed(_context);
             }
         }
+
+        // The chain always consumes this source, even if the caller never enumerates.
+        // A separate non-generic cache keeps output streams away from Unary and upload waits.
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        private static async ValueTask<SharpLinkClientInvocationResult> AwaitUntimedServerStreamingInvocationAsync(
+            ValueTask<SharpLinkClientInvocationResult> invocation)
+            => await invocation.ConfigureAwait(false);
 
         protected async ValueTask<TResult> RunTypedChainAsync<TResult>()
         {
