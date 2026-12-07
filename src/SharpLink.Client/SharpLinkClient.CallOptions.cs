@@ -153,16 +153,33 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private async ValueTask DelayForRetryOrAdmissionAsync(
+    private ValueTask DelayForRetryOrAdmissionAsync(
         TimeSpan delay,
         RpcDeadline deadline,
         CancellationToken cancellationToken)
-    {
-        if (_shutdownCts.IsCancellationRequested)
-            throw CreateConnectionClosedException("Client has stopped.");
+        => !deadline.HasValue && delay >= TimeSpan.Zero && delay <= SharpLinkTimer.MaximumDelay
+            ? DelaySingleUntimedRetryAsync(delay, cancellationToken)
+            : DelayRetryWithDeadlineOrSlicesAsync(delay, deadline, cancellationToken);
 
-        using var linkedCancellation =
-            CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdownCts.Token);
+    private async ValueTask DelaySingleUntimedRetryAsync(TimeSpan delay, CancellationToken cancellationToken)
+    {
+        // The relative delay is itself the only wait. Own the linked lifetime
+        // here instead of waiting through separate slicing and deadline frames.
+        using var linkedCancellation = LinkRetryDelayCancellation(cancellationToken);
+        try
+        {
+            await Task.Delay(delay, _runtimeContext.TimeProvider, linkedCancellation.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (WasRetryDelayStoppedByClient(cancellationToken))
+        {
+            throw CreateConnectionClosedException("Client has stopped.");
+        }
+    }
+
+    private async ValueTask DelayRetryWithDeadlineOrSlicesAsync(
+        TimeSpan delay, RpcDeadline deadline, CancellationToken cancellationToken)
+    {
+        using var linkedCancellation = LinkRetryDelayCancellation(cancellationToken);
         try
         {
             if (!await SharpLinkTimer.DelayAsync(
@@ -174,12 +191,22 @@ internal sealed partial class SharpLinkClient
                 throw CreateDeadlineExceededException();
             }
         }
-        catch (OperationCanceledException) when (
-            _shutdownCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (WasRetryDelayStoppedByClient(cancellationToken))
         {
             throw CreateConnectionClosedException("Client has stopped.");
         }
     }
+
+    private CancellationTokenSource LinkRetryDelayCancellation(CancellationToken cancellationToken)
+    {
+        if (_shutdownCts.IsCancellationRequested)
+            throw CreateConnectionClosedException("Client has stopped.");
+
+        return CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdownCts.Token);
+    }
+
+    private bool WasRetryDelayStoppedByClient(CancellationToken cancellationToken)
+        => _shutdownCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested;
 
     private static SharpLinkException CreateDeadlineExceededException()
         => new(SharpLinkErrorCode.DeadlineExceeded, "Request deadline exceeded.");
