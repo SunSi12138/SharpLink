@@ -188,7 +188,7 @@ internal static partial class SharpLinkTimer
         }
     }
 
-    private sealed class AbsoluteDeadlineSignal : IDisposable
+    private class AbsoluteDeadlineSignal : IDisposable
     {
         private readonly RpcDeadline _deadline;
         private readonly TimeProvider _timeProvider;

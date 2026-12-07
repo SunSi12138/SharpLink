@@ -9,11 +9,10 @@ public sealed class GeneratedMoveDeadlineRaceTests
         using var lifetime = new CancellationTokenSource();
         using var sourceCancellation = new CancellationTokenSource();
         sourceCancellation.Cancel();
-        var scope = default(SharpLinkTimer.GeneratedSendDeadlineScope);
 
         TaskCompletionSource NewSource() => new(TaskCreationOptions.RunContinuationsAsynchronously);
         Task<bool> Start(Task source, CancellationToken token = default)
-            => scope.WaitAsync(source,
+            => SharpLinkTimer.WaitForCustomGeneratedSendAsync(source,
                 RpcDeadline.Create(TimeSpan.FromSeconds(1), provider), provider, token).AsTask();
 
         var source = NewSource();

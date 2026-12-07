@@ -114,9 +114,29 @@ internal sealed partial class RpcSession
                         var sendTask = send.AsTask();
                         try
                         {
-                            if (!await sendDeadline.WaitAsync(
+                            var lifetimeToken = lifetimeCancellation.Token;
+                            bool completed;
+                            if (ReferenceEquals(deadlineTimeProvider, TimeProvider.System))
+                            {
+                                try
+                                {
+                                    completed = sendDeadline.TryStartWait(sendTask, deadline, lifetimeToken, out var readiness);
+                                    if (completed)
+                                    {
+                                        await readiness.ConfigureAwait(false);
+                                        completed = sendDeadline.Claim(sendTask, deadline, lifetimeToken);
+                                    }
+                                }
+                                finally { sendDeadline.EndWait(); }
+                            }
+                            else
+                            {
+                                completed = await SharpLinkTimer.WaitForCustomGeneratedSendAsync(
                                     sendTask, deadline, deadlineTimeProvider,
-                                    lifetimeCancellation.Token).ConfigureAwait(false))
+                                    lifetimeToken).ConfigureAwait(false);
+                            }
+
+                            if (!completed)
                             {
                                 deadlineWon = true;
                                 TryCancelGeneratedLifetime(lifetimeCancellation);
@@ -140,7 +160,6 @@ internal sealed partial class RpcSession
                             }
                             throw;
                         }
-                        await sendTask.ConfigureAwait(false);
                     }
                 }
 

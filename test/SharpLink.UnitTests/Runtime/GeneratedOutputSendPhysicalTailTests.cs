@@ -11,7 +11,7 @@ public sealed class GeneratedOutputSendPhysicalTailTests
     [Test]
     [Arguments(false, false)]
     [Arguments(true, false)]
-    [Arguments(false, true)]
+    [Arguments(true, true)]
     public async Task DeadlineMustRetainHeldRealSizedSendAndItsSnapshot(bool snapshotCleanupFailure, bool systemClock)
     {
         var input = new Pipe();
