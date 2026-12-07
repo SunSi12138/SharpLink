@@ -1,6 +1,7 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
+using System.Threading.Tasks.Sources;
 
 namespace SharpLink.IntegrationTests;
 
@@ -312,6 +313,142 @@ public sealed class ServiceLifetimeIntegrationTests
         await server.StopAsync(TimeSpan.FromSeconds(2));
         await serverCancellation.CancelAsync();
         await IgnoreStopAsync(serverTask);
+    }
+
+    [Test]
+    [NotInParallel]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task CallLifetimeShouldHandleDisposalReenteringDuringRegistration(bool suspendHandler)
+    {
+        var owned = new InlineDisposeSource(nextMarker: 2);
+        var provider = new InlineDisposeSource(nextMarker: 3);
+        var entered = new TaskCompletionSource<SharpLinkCallContextSnapshot?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var log = new LeaseTailScopeLogger();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        using var serverCancellation = new CancellationTokenSource();
+        var builder = SharpLinkServerBuilder.Create()
+            .UseLoggerFactory(log)
+            .UseServiceProvider(new InlineScopeProvider(provider))
+            .ReplaceService<ICallLifetimeProbe>(_ => new InlineCleanupProbe(owned, entered, release, suspendHandler),
+                SharpLinkServiceLifetime.Call)
+            .UseTcp(0, IPAddress.Loopback);
+        var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
+        await using var server = (SharpLinkServer)builder.Build();
+        var serverTask = server.RunUntilStoppedAsync(serverCancellation.Token).AsTask();
+        await using var client = CreateClient(port);
+        await client.ConnectAsync(guard.Token);
+        var service = await client.PrepareTestServiceAsync<ICallLifetimeProbe>();
+        var connection = ServerRegistryTestAccessor.ActiveConnections(server).Values.Single();
+        var invocation = service.GetGatedInstanceIdAsync().AsTask();
+        SharpLinkCallContextSnapshot? context;
+        long requestId;
+        try
+        {
+            context = await entered.Task.WaitAsync(guard.Token);
+            requestId = connection.LastAcceptedRequestId;
+            if (suspendHandler)
+            {
+                await WaitUntilAsync(() => connection.CallCancellations.TryGetValue(requestId, out var owner) &&
+                    owner.HasReadyServiceScopeForDiagnostics);
+                Ensure(!invocation.IsCompleted && owned.Registrations == 0, "disposal starts after the pending handler");
+            }
+        }
+        finally
+        {
+            release.TrySetResult(1);
+        }
+        Ensure(await invocation.WaitAsync(guard.Token) == 1, "the RPC result survives both inline continuations");
+        Ensure(await log.ScopeExited(requestId).WaitAsync(guard.Token) is { Ambient: null, Marker: 0 },
+            "the detached consumer releases the log scope outside the call context");
+        Ensure(context is not null && owned.Observation == (context, 1, true) && provider.Observation == (context, 2, true) &&
+            owned.Registrations == 1 && provider.Registrations == 1 && owned.Consumptions == 1 && provider.Consumptions == 1,
+            "both sources are consumed once, on their registration stack, and provider cleanup inherits the service context");
+        await WaitUntilAsync(() => connection.ActiveCalls == 0 && connection.NStudyBindings.Snapshot().Users == 0 &&
+            !connection.CallCancellations.TryGetValue(requestId, out _));
+        Ensure(await service.GetInstanceIdAsync().AsTask().WaitAsync(guard.Token) == 2,
+            "a later call on the same session does not inherit the disposed call's state");
+        await client.StopAsync();
+        await server.StopAsync(TimeSpan.FromSeconds(2));
+        await serverCancellation.CancelAsync();
+        await IgnoreStopAsync(serverTask);
+    }
+
+    private sealed class InlineCleanupProbe(
+        InlineDisposeSource disposal, TaskCompletionSource<SharpLinkCallContextSnapshot?> entered,
+        TaskCompletionSource<int> release, bool suspendHandler) : ICallLifetimeProbe, IAsyncDisposable
+    {
+        private bool _gated;
+
+        public ValueTask<int> GetGatedInstanceIdAsync()
+        {
+            _gated = true;
+            entered.SetResult(SharpLinkCallContext.Current);
+            return suspendHandler ? new(release.Task) : ValueTask.FromResult(1);
+        }
+
+        public ValueTask<int> GetInstanceIdAsync()
+            => CallLifetimeProbe.LeaseAmbient.Value == 0
+                ? ValueTask.FromResult(2) : throw new InvalidOperationException("Leaked lease context.");
+
+        public IAsyncEnumerable<int> StreamInstanceIdAsync() => throw new NotSupportedException();
+
+        public ValueTask DisposeAsync()
+        {
+            if (!_gated)
+                return default;
+            CallLifetimeProbe.LeaseAmbient.Value = 1;
+            return disposal.Pending;
+        }
+    }
+
+    // An ordinary DI provider would wrap an async dependency's ValueTask. Instead,
+    // expose the raw source as the first scope's own DisposeAsync result.
+    private sealed class InlineScopeProvider(InlineDisposeSource disposal) : IServiceProvider, IServiceScopeFactory
+    {
+        private InlineDisposeSource? _firstDisposal = disposal;
+
+        public object? GetService(Type serviceType) => serviceType == typeof(IServiceScopeFactory) ? this : null;
+        public IServiceScope CreateScope() => new Scope(this, Interlocked.Exchange(ref _firstDisposal, null));
+
+        private sealed class Scope(IServiceProvider services, InlineDisposeSource? disposal) : IServiceScope, IAsyncDisposable
+        {
+            public IServiceProvider ServiceProvider => services;
+            public void Dispose() => throw new NotSupportedException();
+            public ValueTask DisposeAsync() => disposal?.Pending ?? default;
+        }
+    }
+
+    private sealed class InlineDisposeSource(int nextMarker) : IValueTaskSource
+    {
+        private ManualResetValueTaskSourceCore<bool> _source;
+        private int _registeringThread;
+
+        internal ValueTask Pending => new(this, _source.Version);
+        internal int Registrations { get; private set; }
+        internal int Consumptions { get; private set; }
+        internal (SharpLinkCallContextSnapshot? Context, int Marker, bool Inline) Observation { get; private set; }
+
+        public ValueTaskSourceStatus GetStatus(short token) => _source.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+        {
+            Registrations++;
+            _source.OnCompleted(continuation, state, token, flags);
+            _registeringThread = Environment.CurrentManagedThreadId;
+            try { _source.SetResult(true); }
+            finally { _registeringThread = 0; }
+        }
+
+        public void GetResult(short token)
+        {
+            _source.GetResult(token);
+            Consumptions++;
+            Observation = (SharpLinkCallContext.Current, CallLifetimeProbe.LeaseAmbient.Value,
+                _registeringThread == Environment.CurrentManagedThreadId);
+            CallLifetimeProbe.LeaseAmbient.Value = nextMarker;
+        }
     }
 
     private sealed class ProviderTail
