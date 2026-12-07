@@ -157,7 +157,7 @@ internal sealed partial class SharpLinkServer
             try
             {
                 var mayHandoff = method.Kind == RpcMethodKind.Unary &&
-                    (handoff.Enabled || (!supportsCooperativeCancellation && handoff.MayDeferRuntimeScope));
+                    (handoff.Enabled || handoff.MayDeferRuntimeScope);
                 using var callContextScope = callContext is null ? default :
                     connection.PushDirectUnaryCallScope(callContext, canUseSessionDefault: mayHandoff);
                 var invokeTask = InvokeServiceWithResponseHandoffAsync(
@@ -192,7 +192,8 @@ internal sealed partial class SharpLinkServer
                         // An inline Call handler may already have started asynchronous cleanup.
                         // Observe that same tail without creating a separate response waiter.
                         var hasPendingScopedTail = hasDeferredScope ||
-                            ((acknowledgementHandoff.HasStaticCallScope || acknowledgementHandoff.HasRuntimeCallScope) &&
+                            ((acknowledgementHandoff.HasStaticCallScope ||
+                                (!supportsCooperativeCancellation && acknowledgementHandoff.HasRuntimeCallScope)) &&
                                 !invokeTask.IsCompleted);
                         if (hasPendingScopedTail && ExecutionContext.Capture() is { } readyContext)
                         {
