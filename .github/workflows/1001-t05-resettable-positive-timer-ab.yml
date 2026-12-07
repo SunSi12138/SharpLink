@@ -1,4 +1,4 @@
-name: T05 resettable short System timer attribution
+name: T05 Windows clock alignment mechanism comparison
 on:
   push:
     branches: [codex/1001-t05-resettable-positive-timer-ab-20261207]
@@ -22,13 +22,13 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-dotnet
-      - name: Same-runner A/B mechanism attribution
+      - name: Compare V4 with the Windows timer clock on the same runner
         run: ./eng/perf/1001-t05-positive-timer/Run-Hosted.ps1 -Lane ${{ matrix.lane }}
       - name: Preserve raw successes and failures
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: transport-v4-timer-attribution-${{ matrix.lane }}
-          path: ${{ runner.temp }}/transport-v4-timer-attribution-${{ matrix.lane }}/receipts/
+          name: transport-v5-clock-proof-${{ matrix.lane }}
+          path: ${{ runner.temp }}/transport-v5-clock-proof-${{ matrix.lane }}/receipts/
           if-no-files-found: warn
           retention-days: 14

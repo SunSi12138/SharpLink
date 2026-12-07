@@ -9,7 +9,7 @@ $hosted = $env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'githu
 if (!$hosted -and !$PrepareOnly) { throw 'Timed peer roles may only run on a GitHub-hosted Windows runner.' }
 if (!$OutputBase) { $OutputBase = $env:RUNNER_TEMP }
 if (!$OutputBase) { throw 'Set a separate output root for any local build-only check.' }
-$root = Join-Path $OutputBase "transport-v4-timer-attribution-$Lane"
+$root = Join-Path $OutputBase "transport-v5-clock-proof-$Lane"
 if (Test-Path -LiteralPath $root) { throw "Preserve existing receipts: $root" }
 $receipts = Join-Path $root 'receipts'
 [void][IO.Directory]::CreateDirectory($receipts)
@@ -42,13 +42,14 @@ function Build-Arm([string]$arm) {
     Copy-Item -LiteralPath (Join-Path $repo $fixture) -Destination (Join-Path $path 'test') -Recurse
     Push-Location $path
     try {
-        if ($arm -eq 'B') {
+        if ($arm -in 'B','C') {
             git apply --check $patch
             if ($LASTEXITCODE -ne 0) { throw 'Candidate does not apply to the pinned stock' }
             git apply $patch
             if ($LASTEXITCODE -ne 0) { throw 'Unable to apply the exact candidate patch' }
         }
-        & (Join-Path $PSScriptRoot 'Add-TimerAttribution.ps1') -Root $path -Arm $arm
+        & (Join-Path $PSScriptRoot 'Add-TimerAttribution.ps1') -Root $path -Arm B
+        if ($arm -eq 'C') { & (Join-Path $PSScriptRoot 'Align-WindowsTimerClock.ps1') -Root $path }
         dotnet build (Join-Path $fixture "$($spec.Fixture).csproj") -c Release --disable-build-servers -m:4 --nologo 2>&1 |
             Tee-Object -FilePath (Join-Path $receipts "build-$arm.log") | Write-Host
         if ($LASTEXITCODE -ne 0) { throw "Build $arm failed" }
@@ -66,11 +67,6 @@ function Start-Peer([string]$exe, [string]$role, [string]$folder, [string]$prefi
     $info.WorkingDirectory = $folder
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
-    $info.Environment['DOTNET_EnableEventPipe'] = '1'
-    $info.Environment['DOTNET_EventPipeOutputStreaming'] = '1'
-    $info.Environment['DOTNET_EventPipeCircularMB'] = '40'
-    $info.Environment['DOTNET_EventPipeOutputPath'] = Join-Path $folder "$role.nettrace"
-    $info.Environment['DOTNET_EventPipeConfig'] = 'Microsoft-Windows-DotNETRuntime:4c14fccbd:5,Microsoft-DotNETCore-SampleProfiler:0:5,SharpLink-T05-Hosted-Timer-Attribution:ffffffffffffffff:5'
     foreach ($arg in @($role, $spec.Profile, $folder, $prefix, '0', 'hosted-formal')) { $info.ArgumentList.Add($arg) }
     return [Diagnostics.Process]::Start($info)
 }
@@ -110,17 +106,13 @@ function Invoke-Cell([string]$exe, [string]$name, [string]$arm) {
         try { Dispose-Peer $c } finally { Dispose-Peer $s }
     }
 
-    foreach ($role in 'client','server') {
-        $trace = Get-Item -LiteralPath (Join-Path $folder "$role.nettrace")
-        if ($trace.Length -le 1024) { throw "$name missing $role EventPipe trace" }
-    }
     $cj = Get-Content -Raw -LiteralPath (Join-Path $folder 'client.json') | ConvertFrom-Json
     $sj = Get-Content -Raw -LiteralPath (Join-Path $folder 'server.json') | ConvertFrom-Json
     $link = Get-Content -Raw -LiteralPath (Join-Path $folder 'endpoint.txt')
     $expected = 'cold,warmup,warm-control,warm-injection,control,injection,raw-1,raw-2,raw-3,latency'
     if ($cj.Meta.Pid -ne $cp -or $sj.Meta.Pid -ne $sp -or $cj.Meta.PhysicalSession -ne $sj.Meta.PhysicalSession -or
         $cj.SystemClock -ne $true -or $sj.SystemClock -ne $true -or
-        $cj.PositiveItem -ne ($arm -eq 'B') -or $sj.PositiveItem -ne ($arm -eq 'B') -or
+        $cj.PositiveItem -ne $true -or $sj.PositiveItem -ne $true -or
         [Guid]$cj.Meta.PhysicalSession -eq [Guid]::Empty -or $cj.Meta.Runtime -ne $sj.Meta.Runtime -or
         $cj.Meta.Mask -ne $sj.Meta.Mask -or $cj.Meta.Processors -ne $sj.Meta.Processors -or
         $cj.Meta.Frequency -le 0 -or $cj.Meta.Frequency -ne $sj.Meta.Frequency -or
@@ -194,25 +186,25 @@ try {
     $tree = (git -C $repo rev-parse "$base^{tree}")
     if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve pinned base tree.' }
     Save-Json 'host.json' ([ordered]@{
-        Scope=if ($hosted) {'GitHub-hosted Windows, instrumented timer attribution only; not performance qualification'} else {'Build and functional preflight only'}
+        Scope=if ($hosted) {'GitHub-hosted Windows, clock mechanism A/B only; not performance qualification'} else {'Build and functional preflight only'}
         Lane=$Lane; Base=$base; Tree=$tree; SourceHead=(git -C $repo rev-parse HEAD); Spec=$spec; RunId=$env:GITHUB_RUN_ID
         ClientLivenessCapSeconds=300; Progress='Last per-role physically drained window persisted outside allocation and CPU brackets'
         RunAttempt=$env:GITHUB_RUN_ATTEMPT; ImageOS=$env:ImageOS; ImageVersion=$env:ImageVersion; RunnerName=$env:RUNNER_NAME
-        Attribution='Direct positive timer action counts, named raw-window EventPipe markers, both peers'; RuntimeList=@(dotnet --list-runtimes); Sdk=(dotnet --version); CpuTiming='Sum of two Process.TotalProcessorTime deltas per raw window'
-        TraceOverhead='Thread sampling and atomic counters are enabled in both arms; no adoption decision uses this timing.'
+        Attribution='B=deployed V4 behavior; C=the same V4 using the Windows timer queue millisecond clock; direct action counts on both peers'; RuntimeList=@(dotnet --list-runtimes); Sdk=(dotnet --version); CpuTiming='Sum of two Process.TotalProcessorTime deltas per raw window'
+        ScopeNote='Both arms include identical direct action counters; no adoption decision uses instrumented timings.'
     })
     git -C $repo diff --quiet $base HEAD -- src test/SharpLink.UnitTests
     if ($LASTEXITCODE -ne 0) { throw 'Validation checkout must not alter stock product or existing tests.' }
     git -C $repo archive --format=tar -o $archive $base
     if ($LASTEXITCODE -ne 0) { throw 'Unable to export the pinned base.' }
-    $a0=Build-Arm 'A'
-    $b0=Build-Arm 'B'
+    $a0=Build-Arm 'B'
+    $b0=Build-Arm 'C'
     if ($PrepareOnly) { $decision='PREPARE_OK'; return }
 
-    $a1=Invoke-Cell $a0 '01-A' 'A'; $cells.Add($a1)
-    $b1=Invoke-Cell $b0 '02-B' 'B'; $cells.Add($b1)
+    $a1=Invoke-Cell $a0 '01-v4' 'B'; $cells.Add($a1)
+    $b1=Invoke-Cell $b0 '02-aligned' 'C'; $cells.Add($b1)
     if (!(Test-SameSetup $a1 $b1)) { throw 'Attribution peers have different effective inputs.' }
-    $decision='HOSTED_TIMER_WORK_ATTRIBUTION'
+    $decision='HOSTED_ALIGNED_TIMER_CLOCK_PROOF'
 } catch {
     $failure=$_.ToString()
     throw
