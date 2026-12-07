@@ -630,9 +630,14 @@ public sealed class AdmissionControlTests
     {
         var provider = new ManualTimeProvider();
         var key = "first";
+        SharpLinkAdmissionContext? selectedContext = null;
         var options = new SharpLinkAdmissionControlOptions();
         options.UsePartition(
-            _ => key,
+            context =>
+            {
+                selectedContext = context;
+                return key;
+            },
             partition =>
             {
                 partition.MaxPartitions = 1;
@@ -641,9 +646,12 @@ public sealed class AdmissionControlTests
             });
         await using var controller = SharpLinkAdmissionController.Create(options, [], provider);
         provider.Advance(TimeSpan.FromTicks(1));
+        var input = CreateContext();
         var first = await controller.AcquireAsync(
-            CreateContext(), 1, allowQueue: false, CancellationToken.None);
+            input, 1, allowQueue: false, CancellationToken.None);
         first.Lease!.Dispose();
+        Ensure(ReferenceEquals(input, selectedContext),
+            "the explicit admission-context entry must pass the supplied object to the selector");
         key = "second";
 
         provider.Advance(TimeSpan.FromSeconds(5).Subtract(TimeSpan.FromTicks(1)));
