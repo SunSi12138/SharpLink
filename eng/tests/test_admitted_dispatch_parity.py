@@ -113,8 +113,8 @@ class AdmittedDispatchParityTests(unittest.TestCase):
         body = method(continuation, 'ContinueRpcDispatchCore')
         payload = body[body.index('var responseCallContext = '):]
         self.assertIn(
-            '(handoff.MayDeferRuntimeScope && method.Kind == RpcMethodKind.Unary)) &&\n'
-            '                    !supportsCooperativeCancellation &&\n'
+            'allowScopedContinuation: (handoff.Enabled || (!supportsCooperativeCancellation &&\n'
+            '                    handoff.MayDeferRuntimeScope && method.Kind == RpcMethodKind.Unary)) &&\n'
             '                    responseCallContext is not (null or SharpLinkServerInvocationContext)',
             payload,
         )
@@ -152,7 +152,8 @@ class AdmittedDispatchParityTests(unittest.TestCase):
         )
         armed_when = (
             'if (runtimeReadyContext is not null ||\n'
-            '                        (handoff.Enabled && !supportsCooperativeCancellation && (hasDeferredScope || !invokeTask.IsCompleted)))'
+            '                        (handoff.Enabled && (staticScope.Context is not null ||\n'
+            '                            !supportsCooperativeCancellation && !invokeTask.IsCompleted)))'
         )
         self.assertIn(runtime_probe, payload)
         self.assertIn(armed_when, payload)

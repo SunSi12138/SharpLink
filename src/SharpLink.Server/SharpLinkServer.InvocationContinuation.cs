@@ -278,9 +278,8 @@ internal sealed partial class SharpLinkServer
                 connection, session, facts, binding, callState, requestId,
                 request.Arguments, writer, invokeToken, responseCallContext, out invocationHandoff,
                 allowMetricsHandoff: true, request.RpcDeadline, request.Metadata,
-                allowScopedContinuation: (handoff.Enabled ||
-                    (handoff.MayDeferRuntimeScope && method.Kind == RpcMethodKind.Unary)) &&
-                    !supportsCooperativeCancellation &&
+                allowScopedContinuation: (handoff.Enabled || (!supportsCooperativeCancellation &&
+                    handoff.MayDeferRuntimeScope && method.Kind == RpcMethodKind.Unary)) &&
                     responseCallContext is not (null or SharpLinkServerInvocationContext));
             // The generated inline response returns default. A suspended writer may already have
             // finished by this check; consume its source before transferring ownership of the frame.
@@ -325,11 +324,12 @@ internal sealed partial class SharpLinkServer
                         (hasDeferredScope || !invokeTask.IsCompleted)
                             ? ExecutionContext.Capture() : null;
                     if (runtimeReadyContext is not null ||
-                        (handoff.Enabled && !supportsCooperativeCancellation && (hasDeferredScope || !invokeTask.IsCompleted)))
+                        (handoff.Enabled && (staticScope.Context is not null ||
+                            !supportsCooperativeCancellation && !invokeTask.IsCompleted)))
                     {
                         // Arm before the inner response can clean up/return the state.
-                        // This is the ordinary uncompressed, unqueued, non-cooperative
-                        // payload Unary path selected by DispatchRpcCore.
+                        // Cooperative Unary uses the ready path only for an actual
+                        // deferred static scope, on its existing cancellation state.
                         callState.ArmDetachedResponse();
                         handoff.State = callState;
                         // Join the invocation and its Call scope before starting the response helper.
