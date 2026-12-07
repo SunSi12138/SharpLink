@@ -149,16 +149,21 @@ public class PendingProducerProgressFastPathTests
     }
 
     [Test]
-    public async Task FastPathShouldRejectWhileTerminalOwnerCallbackIsStillRunning()
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task FastPathShouldRejectWhileTerminalOwnerCallbackIsStillRunning(bool ownerThrows)
     {
-        using var owner = new BlockingCompletionOwner();
+        var ownerFailure = ownerThrows ? new InvalidOperationException("The test owner failed.") : null;
+        using var owner = new BlockingCompletionOwner(ownerFailure);
         using var table = PendingRequestTableTestFixture.Create(capacity: 1, owner: owner);
+        var observer = new LifetimeObserver();
         var operation = table.Rent(
             Int32Codec.Instance,
             PendingCallKind.ClientStreaming,
             default,
             CancellationToken.None,
             out var requestId,
+            completionObserver: observer,
             hasResponsePayload: true,
             responseNullable: false);
         Ensure(table.TryGetProducerDeadline(requestId, out var deadline),
@@ -179,15 +184,25 @@ public class PendingProducerProgressFastPathTests
                 "the authoritative slot must already be removed");
             Ensure(producerToken.IsCancellationRequested,
                 "the producer cancellation token must observe the terminal");
+            await ObserveTerminalAsync(operation).WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(observer.Completions == 1 && observer.References == 1,
+                "observing the result must not release the observer while physical completion is blocked");
         }
         finally
         {
             owner.AllowCompletion.Set();
         }
 
-        Ensure(await terminal.WaitAsync(TimeSpan.FromSeconds(5)),
-            "the single terminal path must finish after cleanup is released");
-        await ObserveTerminalAsync(operation);
+        try
+        {
+            Ensure(await terminal.WaitAsync(TimeSpan.FromSeconds(5)) && ownerFailure is null,
+                "the single terminal path must finish with the expected owner outcome");
+        }
+        catch (InvalidOperationException exception) when (ReferenceEquals(exception, ownerFailure))
+        {
+        }
+
+        Ensure(observer.References == 0, "physical completion must release the observer once");
         Ensure(table.ActiveCount == 0,
             "terminal cleanup must release the pending capacity exactly once");
     }
@@ -233,7 +248,18 @@ public class PendingProducerProgressFastPathTests
         }
     }
 
-    private sealed class BlockingCompletionOwner : IPendingCallOwner, IDisposable
+    private sealed class LifetimeObserver : IPendingCallCompletionObserver, IPendingCallObserverLifetime
+    {
+        public int References { get; private set; }
+        public int Completions { get; private set; }
+
+        public void OnResponseObserved() { }
+        public void OnPendingCallCompleted(in PendingCallCompletion completion) => Completions++;
+        public void RetainPendingCall() => References++;
+        public void ReleasePendingCall() => References--;
+    }
+
+    private sealed class BlockingCompletionOwner(Exception? failure) : IPendingCallOwner, IDisposable
     {
         internal readonly ManualResetEventSlim Entered = new();
         internal readonly ManualResetEventSlim AllowCompletion = new();
@@ -249,6 +275,9 @@ public class PendingProducerProgressFastPathTests
             Entered.Set();
             if (!AllowCompletion.Wait(TimeSpan.FromSeconds(5)))
                 throw new TimeoutException("The terminal callback was not released.");
+
+            if (failure is not null)
+                throw failure;
         }
 
         public void Dispose()
