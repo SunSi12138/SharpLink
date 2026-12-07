@@ -156,7 +156,8 @@ internal sealed partial class SharpLinkServer
                 request.RpcDeadline, request.Metadata, invokeToken, facts.CanOmitCallContext, facts.UsesCallContextValue);
             try
             {
-                using var callContextScope = callContext is null ? default : SharpLinkCallContext.Push(callContext);
+                using var callContextScope = callContext is null ? default :
+                    connection.PushDirectUnaryCallScope(callContext, canUseSessionDefault: handoff.Enabled);
                 var invokeTask = InvokeServiceWithResponseHandoffAsync(
                     connection, session, facts, binding, callState, requestId,
                     request.Arguments, output: null, invokeToken, callContext, out var acknowledgementHandoff,
