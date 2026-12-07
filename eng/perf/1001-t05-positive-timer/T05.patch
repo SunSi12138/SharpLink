@@ -1,0 +1,179 @@
+diff --git a/src/SharpLink.Runtime/RpcSession.SendPump.cs b/src/SharpLink.Runtime/RpcSession.SendPump.cs
+index a2624824..145ac0a9 100644
+--- a/src/SharpLink.Runtime/RpcSession.SendPump.cs
++++ b/src/SharpLink.Runtime/RpcSession.SendPump.cs
+@@ -323,7 +323,10 @@ internal sealed partial class RpcSession
+                             // rechecks the original batch window; only the last timer slice
+                             // under the same policy can expire it.
+                             var delay = remaining > MaximumTimerDelay ? MaximumTimerDelay : remaining;
+-                            var woke = await _wakeup.WaitForPumpAsync(_timeProvider, delay).ConfigureAwait(false);
++                            var wait = _wakeup.WaitForBatchAsync(_timeProvider, delay, policy.MaxLatency, out var reusable);
++                            var woke = await wait.ConfigureAwait(false);
++                            if (reusable && woke)
++                                _wakeup.DisarmReusablePositiveWait();
+                             if (ReferenceEquals(policy, _flushPolicyState.Capture()) &&
+                                 !woke && remaining <= MaximumTimerDelay)
+                             {
+@@ -363,6 +366,7 @@ internal sealed partial class RpcSession
+                 _progressQueue.Writer.TryComplete();
+                 _normalQueue.Writer.TryComplete();
+                 _flushPolicyState.UnregisterChanged(_flushPolicyChanged);
++                _wakeup.DisposeReusablePositiveWait();
+                 try { DrainTerminalFrames(pending, terminalException); }
+                 catch (Exception ex) when (flushCleanupFailure is not null)
+                 {
+diff --git a/src/SharpLink.Runtime/WakeupSignal.ReusablePositiveDeadline.cs b/src/SharpLink.Runtime/WakeupSignal.ReusablePositiveDeadline.cs
+new file mode 100644
+index 00000000..4abc6664
+--- /dev/null
++++ b/src/SharpLink.Runtime/WakeupSignal.ReusablePositiveDeadline.cs
+@@ -0,0 +1,136 @@
++using System;
++using System.Threading;
++
++namespace SharpLink.Runtime;
++
++internal sealed partial class WakeupSignal
++{
++    private const long MaximumReusableTimerTicks = 16 * TimeSpan.TicksPerMillisecond;
++    private ReusablePositiveDeadline? _reusablePositiveDeadline;
++
++    internal ValueTask<bool> WaitForBatchAsync(
++        TimeProvider timeProvider, TimeSpan delay, TimeSpan maxLatency, out bool reusable)
++    {
++        reusable = ReferenceEquals(timeProvider, TimeProvider.System) &&
++            delay.Ticks >= TimeSpan.TicksPerMillisecond && maxLatency.Ticks <= MaximumReusableTimerTicks;
++        return reusable
++            ? WaitForReusablePositiveAsync(timeProvider, delay)
++            : WaitForPumpAsync(timeProvider, delay);
++    }
++
++    internal ValueTask<bool> WaitForReusablePositiveAsync(TimeProvider timeProvider, TimeSpan delay)
++    {
++        var wait = _pump.Reset();
++        var arm = (++_generation << GenerationShift) | DeadlineBit | PumpSourceBit;
++        var prev = Interlocked.Exchange(ref _state, arm);
++        if (prev == Latched && Interlocked.CompareExchange(ref _state, Idle, arm) == arm)
++            CompleteSignal(arm);
++
++        if (Volatile.Read(ref _state) == arm)
++            (_reusablePositiveDeadline ??= new(this, timeProvider)).Start(arm, delay);
++
++        return wait;
++    }
++
++    // Only the pump disarms a producer-won timer, after consuming that wake and
++    // before entering another batch wait. Producers still only claim the wake token.
++    internal void DisarmReusablePositiveWait() => _reusablePositiveDeadline?.Disarm();
++
++    internal void DisposeReusablePositiveWait()
++    {
++        var deadline = _reusablePositiveDeadline;
++        _reusablePositiveDeadline = null;
++        deadline?.Dispose();
++    }
++
++    private sealed class ReusablePositiveDeadline : IDisposable
++    {
++        private readonly Lock _gate = new();
++        private readonly WakeupSignal _owner;
++        private readonly TimeProvider _clock;
++        private readonly long _frequency;
++        private readonly ITimer _timer;
++        private long _arm;
++        private long _notBefore;
++
++        internal ReusablePositiveDeadline(WakeupSignal owner, TimeProvider timeProvider)
++        {
++            _owner = owner;
++            _clock = timeProvider;
++            _frequency = timeProvider.TimestampFrequency;
++            if (ExecutionContext.IsFlowSuppressed())
++            {
++                _timer = CreateTimer();
++            }
++            else
++            {
++                using var flow = ExecutionContext.SuppressFlow();
++                _timer = CreateTimer();
++            }
++        }
++
++        internal void Start(long arm, TimeSpan delay)
++        {
++            lock (_gate)
++            {
++                if (Volatile.Read(ref _owner._state) != arm)
++                    return;
++                // System timers truncate the requested delay to whole milliseconds.
++                var effectiveDelay = TimeSpan.FromMilliseconds(delay.Ticks / TimeSpan.TicksPerMillisecond);
++                _notBefore = SharpLinkTime.AddDuration(_clock.GetTimestamp(), effectiveDelay, _frequency);
++                _arm = arm;
++                _timer.Change(delay, Timeout.InfiniteTimeSpan);
++            }
++        }
++
++        internal void Disarm()
++        {
++            lock (_gate)
++            {
++                if (_arm == Idle)
++                    return;
++                _arm = Idle;
++                _timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
++            }
++        }
++
++        public void Dispose()
++        {
++            lock (_gate)
++            {
++                _arm = Idle;
++                _timer.Dispose();
++            }
++        }
++
++        private ITimer CreateTimer() => _clock.CreateTimer(
++            static state => ((ReusablePositiveDeadline)state!).Fire(),
++            this, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
++
++        private void Fire()
++        {
++            long arm;
++            lock (_gate)
++            {
++                arm = _arm;
++                if (arm == Idle || Volatile.Read(ref _owner._state) != arm)
++                    return;
++
++                // Change can leave a previously dispatched callback outstanding.
++                // Only the current arm's own effective due point can expire it.
++                var remaining = unchecked(_notBefore - _clock.GetTimestamp());
++                if (remaining > 0)
++                {
++                    var milliseconds = Math.Ceiling(remaining * 1_000d / _frequency);
++                    _timer.Change(TimeSpan.FromMilliseconds(milliseconds), Timeout.InfiniteTimeSpan);
++                    return;
++                }
++
++                _arm = Idle;
++            }
++
++            if (Interlocked.CompareExchange(ref _owner._state, Idle, arm) == arm)
++                _owner._pump.Complete(signalled: false);
++        }
++    }
++}
+diff --git a/src/SharpLink.Runtime/WakeupSignal.cs b/src/SharpLink.Runtime/WakeupSignal.cs
+index ef5bbd4b..b6b6d99d 100644
+--- a/src/SharpLink.Runtime/WakeupSignal.cs
++++ b/src/SharpLink.Runtime/WakeupSignal.cs
+@@ -18,7 +18,7 @@ namespace SharpLink.Runtime;
+ /// so a stale callback can never complete a later arm. The configured pump source
+ /// queues its own work item, including when completion wins before registration.
+ /// </remarks>
+-internal sealed class WakeupSignal : IValueTaskSource<bool>, IThreadPoolWorkItem
++internal sealed partial class WakeupSignal : IValueTaskSource<bool>, IThreadPoolWorkItem
+ {
+     private const long Idle = 0;
+     private const long Latched = 1;
