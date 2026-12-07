@@ -1,6 +1,8 @@
 using System.IO.Pipelines;
 using System.Threading;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using SharpLink.Sdk;
 using SharpLink.Server;
 
@@ -40,6 +42,8 @@ public class ServerConnectionStateTests
         Ensure(deadlineContext.LocalRpcDeadline.HasValue &&
                deadlineContext.LocalRpcDeadline.Timestamp == deadline.Timestamp,
             "deadline call context");
+        VerifyLoggedUnaryAmbientScope(callContext, deadlineContext);
+        VerifyRequestLogAmbientSelection();
 
         var metadata = new SharpLinkMetadata();
         var metadataContext = state.GetCallContextSnapshot(default, metadata);
@@ -63,6 +67,98 @@ public class ServerConnectionStateTests
         Ensure(state.AuthenticationContext is null, "closed connection must release authentication context");
         Ensure(state.DefaultCallContext is null, "closed connection must release default call context");
         Ensure(disconnectCount == 1, "session should disconnect exactly once");
+    }
+
+    private static void VerifyRequestLogAmbientSelection()
+    {
+        const long requestId = 71;
+        var disabled = SharpLinkServerBuilder.ResolveServerLogger(NullLoggerFactory.Instance);
+        Ensure(ReferenceEquals(disabled, NullLogger<SharpLinkServer>.Instance),
+            "the default factory must resolve to the no-capture logger sentinel");
+        using (var scope = SharpLinkServer.BeginDispatchRequestLogScope(disabled, requestId, probeAmbient: true,
+                   out var changed))
+            Ensure(scope is not null && !changed, "the default non-null no-op scope must not enable ambient restoration");
+
+        foreach (var captureScopes in new[] { false, true })
+        {
+            var logger = new LoggerScopeProbe(captureScopes);
+            using var scope = SharpLinkServer.BeginDispatchRequestLogScope(
+                logger, requestId, probeAmbient: true, out var changed);
+            Ensure(changed == captureScopes, "only a real change to the request ambient enables restoration");
+
+            var count = 0;
+            logger.Scopes.ForEachScope((entry, _) =>
+            {
+                if (entry is IReadOnlyList<KeyValuePair<string, object?>> { Count: > 0 } tags &&
+                    tags[0] is { Key: "RequestId", Value: long id } && id == requestId)
+                    count++;
+            }, 0);
+            Ensure(count == (captureScopes ? 1 : 0), "the configured logger must keep exactly the intended request ID");
+        }
+    }
+
+    private sealed class LoggerScopeProbe(bool captureScopes) : ILogger
+    {
+        internal LoggerExternalScopeProvider Scopes { get; } = new();
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull
+            => captureScopes ? Scopes.Push(state) : NullLogger.Instance.BeginScope(state);
+
+        public bool IsEnabled(LogLevel logLevel) => false;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        { }
+    }
+
+    private static void VerifyLoggedUnaryAmbientScope(
+        SharpLinkCallContextSnapshot outer, SharpLinkCallContextSnapshot inner)
+    {
+        var initial = ExecutionContext.Capture()!;
+        var transitions = 0;
+        var marker = new AsyncLocal<string?>(change =>
+        {
+            if (change.ThreadContextChanged)
+                transitions++;
+        });
+
+        try
+        {
+            using var outerScope = SharpLinkCallContext.Push(outer);
+            marker.Value = "request";
+            var parent = ExecutionContext.Capture();
+            ExecutionContext installed;
+            using (SharpLinkCallContext.PushDirectUnary(inner, restoreRequestLogParent: true))
+            {
+                Ensure(ReferenceEquals(SharpLinkCallContext.Current, inner) && marker.Value == "request",
+                    "the user sees both the call snapshot and the outer marker");
+                installed = ExecutionContext.Capture()!;
+            }
+
+            Ensure(ReferenceEquals(ExecutionContext.Capture(), parent) &&
+                    ReferenceEquals(SharpLinkCallContext.Current, outer), "an unchanged scope restores the exact parent");
+            ExecutionContext.Run(installed, static expected =>
+                Ensure(ReferenceEquals(SharpLinkCallContext.Current, expected),
+                    "a continuation that captured the call still sees its original snapshot"), inner);
+
+            using (SharpLinkCallContext.PushDirectUnary(inner, restoreRequestLogParent: true))
+                marker.Value = "handler";
+            Ensure(marker.Value == "handler" && ReferenceEquals(SharpLinkCallContext.Current, outer) && transitions == 0,
+                "popping the call does not erase or signal unrelated AsyncLocal values");
+
+            using (ExecutionContext.SuppressFlow())
+            {
+                using (SharpLinkCallContext.PushDirectUnary(inner, restoreRequestLogParent: true))
+                    Ensure(ExecutionContext.IsFlowSuppressed() && ReferenceEquals(SharpLinkCallContext.Current, inner),
+                        "a suppressed scope still exposes the call without enabling flow");
+                Ensure(ExecutionContext.IsFlowSuppressed() && ReferenceEquals(SharpLinkCallContext.Current, outer),
+                    "popping a suppressed scope does not enable flow");
+            }
+        }
+        finally
+        {
+            ExecutionContext.Restore(initial);
+        }
     }
 
     [Test]

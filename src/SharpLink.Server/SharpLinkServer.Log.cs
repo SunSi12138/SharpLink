@@ -20,6 +20,18 @@ internal sealed partial class SharpLinkServer
 
     private static IDisposable? BeginRequestLogScope(ILogger logger, long requestId) => SRequestScope(logger, requestId);
 
+    internal static IDisposable? BeginDispatchRequestLogScope(
+        ILogger logger, long requestId, bool probeAmbient, out bool ambientChanged)
+    {
+        // NullLogger's BeginScope returns a non-null, no-op disposable.
+        // An explicitly configured factory can return its own no-op scope.
+        var before = probeAmbient && logger is not NullLogger<SharpLinkServer> ? ExecutionContext.Capture() : null;
+        var scope = BeginRequestLogScope(logger, requestId);
+        ambientChanged = before is not null && scope is not null &&
+            ExecutionContext.Capture() is { } after && !ReferenceEquals(before, after);
+        return scope;
+    }
+
     [LoggerMessage(EventId = LogEvents.Connection.ClientConnected, Level = LogLevel.Information, Message = "Client connected.")]
     private static partial void LogClientConnected(ILogger logger);
 

@@ -272,7 +272,7 @@ internal sealed partial class SharpLinkServer
         {
             using var callContextScope = responseCallContext is null ? default :
                 SharpLinkCallContext.PushDirectUnary(responseCallContext,
-                    restoreRequestLogParent: handoff.Enabled && handoff.HasRequestLogScope &&
+                    restoreRequestLogParent: handoff.HasRequestLogAmbient &&
                         method.Kind == RpcMethodKind.Unary && responseCallContext is not SharpLinkServerInvocationContext);
             var invokeTask = InvokeServiceWithMetricsHandoffAsync(
                 connection, session, facts, binding, callState, requestId,
