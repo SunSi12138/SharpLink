@@ -29,8 +29,8 @@ internal static partial class Program
         if (shape.BatchWindow)
         {
             var batch = RpcSessionFlushOptions.Default;
-            serverBuilder.UseRpcSessionFlush(batch.FlushSizeThreshold, batch.MaxLatency);
-            clientBuilder.UseRpcSessionFlush(batch.FlushSizeThreshold, batch.MaxLatency);
+            serverBuilder.UseRpcSessionFlush(batch.FlushSizeThreshold, shape.BatchMaxLatency);
+            clientBuilder.UseRpcSessionFlush(batch.FlushSizeThreshold, shape.BatchMaxLatency);
         }
         var plain = new RpcAllocationBaselineService(shape.Concurrency, false);
         var modes = new LocalModesService(shape);

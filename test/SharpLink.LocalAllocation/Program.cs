@@ -68,12 +68,12 @@ internal static partial class Program
         }
     }
 
-    private static int RawPerWorker(Shape shape) => shape.Name == "shm-batch-5ms-c8" ? 512 : shape.PerWorker;
+    private static int RawPerWorker(Shape shape) => shape.Name == "shm-batch-5ms-c8" ? 1024 : shape.PerWorker;
 
     private static Slot[] WindowPlan(Shape s, bool smoke) =>
         new[] {
             new Slot("cold", s.HasFailure ? 0 : 1, true, false, false),
-            new Slot("warmup", smoke ? 16 : RawPerWorker(s), true, false, false),
+            new Slot("warmup", smoke ? 16 : s.WarmPerWorker, true, false, false),
             new Slot("warm-control", 32, false, false, false),
             new Slot("warm-injection", 32, false, true, false),
             new Slot("control", smoke ? 32 : 1024, false, false, false),
@@ -81,7 +81,7 @@ internal static partial class Program
             new Slot("raw-1", smoke ? 32 : RawPerWorker(s), true, false, false),
             new Slot("raw-2", smoke ? 32 : RawPerWorker(s), true, false, false),
             new Slot("raw-3", smoke ? 32 : RawPerWorker(s), true, false, false),
-            new Slot("latency", smoke ? 32 : RawPerWorker(s), true, false, true)
+            new Slot("latency", smoke ? 32 : s.LatencyPerWorker, true, false, true)
         }.Where(w => w.Count != 0).ToArray();
 
     private static async Task ServerAsync(Shape s, string path, Slot[] slots, PeerEvents events, Process p, ulong mask)
@@ -135,9 +135,6 @@ internal static partial class Program
                 var initial = WaitDrain(capture);
                 events.Send("ready");
                 events.Wait("start");
-                var rawWindow = w.Kind.StartsWith("raw-", StringComparison.Ordinal);
-                if (rawWindow) HostedTimerWindows.Log.Window(w.Kind, 1);
-                var timerStart = HostedTimerWork.Capture();
                 var cpu = Cpu(p);
                 var handlersStart = baseline.GetCounts();
                 var serviceStart = service.Capture();
@@ -155,8 +152,6 @@ internal static partial class Program
                 var end = Alloc();
                 var stop = Stopwatch.GetTimestamp();
                 var cpuEnd = Cpu(p);
-                var timerWork = HostedTimerWork.Capture().Since(timerStart);
-                if (rawWindow) HostedTimerWindows.Log.Window(w.Kind, 2);
 
                 var h = baseline.GetCounts().Since(handlersStart);
                 var svc = service.Capture().Since(serviceStart);
@@ -186,7 +181,7 @@ internal static partial class Program
                 receipts.Add(new { w.Kind, Expected = n, Valid = valid && ValidRaw(s, w, before, logical, end, initial, final),
                     Raw = Raw(time, stop, cpu, cpuEnd, before, logical, end, initial, final),
                     Handler = counts, Service = svc, Interceptor = inter, Activity = activities, Meter = ms,
-                    Spill = spill, TimerWork = timerWork });
+                    Spill = spill });
                 File.WriteAllText(Path.Combine(path, "server.progress.txt"), w.Kind);
                 events.Send("drained");
             }
@@ -273,9 +268,6 @@ internal static partial class Program
                 var metricStart = meter.Capture();
                 var writerStart = writerWait?.Arms ?? 0;
                 var spillStart = captureSpill?.Invoke() ?? default;
-                var rawWindow = w.Kind.StartsWith("raw-", StringComparison.Ordinal);
-                if (rawWindow) HostedTimerWindows.Log.Window(w.Kind, 1);
-                var timerStart = HostedTimerWork.Capture();
                 var cpu = Cpu(p);
                 var before = Alloc();
                 events.Send("start");
@@ -292,8 +284,6 @@ internal static partial class Program
                 var end = Alloc();
                 var stop = Stopwatch.GetTimestamp();
                 var cpuEnd = Cpu(p);
-                var timerWork = HostedTimerWork.Capture().Since(timerStart);
-                if (rawWindow) HostedTimerWindows.Log.Window(w.Kind, 2);
 
                 var taps = interceptor?.Capture() ?? default;
                 var custom = retry?.Capture() ?? default;
@@ -336,7 +326,7 @@ internal static partial class Program
                     LogicalTicks = logicalStop - time, work.Completed, work.Success, work.Deadline, work.CallerCancel, work.ClientPending,
                     work.Items, WriterWaitArms = writerArms, Spill = spill, Error = work.Error?.ToString(),
                     Interceptor = inter, Policy = policy, Admission = admission,
-                    Activity = activities, Meter = ms, Latency = latency, TimerWork = timerWork });
+                    Activity = activities, Meter = ms, Latency = latency });
                 File.WriteAllText(Path.Combine(path, "client.progress.txt"), w.Kind);
             }
             Save(path, "client.json", new { Meta = meta, Windows = receipts,
