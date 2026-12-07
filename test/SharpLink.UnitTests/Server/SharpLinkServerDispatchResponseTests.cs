@@ -142,10 +142,7 @@ public partial class SharpLinkServerInvocationTests
             expectedPayloadByte: SynchronouslyRespondingStub.ResponseByte);
     }
 
-    [Test]
-    [Arguments(false)]
-    [Arguments(true)]
-    public async Task GracefulStopShouldKeepAcceptedResponseFlushAliveUntilItsOriginalDeadline(bool expire)
+    private static async Task VerifyAcceptedResponseFlushDuringStopAsync(bool expire)
     {
         const ulong id = 83;
         var clock = new ManualTimeProvider();
@@ -189,6 +186,15 @@ public partial class SharpLinkServerInvocationTests
 
     [Test]
     public async Task AvailableResponseQueueShouldKeepSynchronousDispatchFastPath()
+    {
+        await VerifySynchronousResponseDispatchAsync();
+        // Completion returns the call counters before physical delivery. Exercise both
+        // shutdown outcomes while the accepted response is still inside FlushAsync.
+        await VerifyAcceptedResponseFlushDuringStopAsync(expire: false);
+        await VerifyAcceptedResponseFlushDuringStopAsync(expire: true);
+    }
+
+    private static async Task VerifySynchronousResponseDispatchAsync()
     {
         var output = new Pipe();
         await using var harness = new ServerDispatchHarness(
