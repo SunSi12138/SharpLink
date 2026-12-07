@@ -572,17 +572,25 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
         }
         finally
         {
-            using var timeoutToDispose = timeoutCancellation;
-            using var waitToDispose = waitCancellation;
             try
             {
-                _kernel.ReleaseQueue(retainedBytes);
-                if (waitCancellation is not null)
-                    SharpLinkTelemetry.RecordAdmissionQueueDuration(_timeProvider.GetElapsedTime(started));
+                using var timeoutToDispose = timeoutCancellation;
+                using var waitToDispose = waitCancellation;
+                try
+                {
+                    _kernel.ReleaseQueue(retainedBytes);
+                    if (waitCancellation is not null)
+                        SharpLinkTelemetry.RecordAdmissionQueueDuration(_timeProvider.GetElapsedTime(started));
+                }
+                finally
+                {
+                    request.Dispose();
+                }
             }
-            finally
+            catch (Exception) when (waitCancellation is null)
             {
-                request.Dispose();
+                // Initialization is already faulting. Do not let a second provider
+                // failure from request or timer teardown replace that exception.
             }
         }
     }
@@ -1245,38 +1253,6 @@ internal sealed partial class AdmissionPartitionPool : IDisposable
         lease.Dispose();
     }
 
-    internal void Release(AdmissionPartitionRuntimeGeneration generation)
-    {
-        var entry = generation.Entry!;
-        List<IDisposable>? dispose = null;
-        lock (_gate)
-        {
-            if (--generation.References < 0)
-                throw new InvalidOperationException("Admission partition runtime generation reference count underflowed.");
-            if (--entry.References < 0)
-                throw new InvalidOperationException("Admission partition reference count underflowed.");
-
-            CollectRetiredGenerationsLocked(entry, ref dispose);
-            CollectRetiredPoliciesLocked();
-            var now = _timeProvider.GetTimestamp();
-            if (entry.References == 0)
-            {
-                entry.IdleSince = now;
-                entry.IsIdle = true;
-                if (!_hasIdleExpiryHint)
-                {
-                    _earliestIdleSince = now;
-                    _hasIdleExpiryHint = true;
-                }
-            }
-            CollectIdleEntriesIfDueLocked(
-                now,
-                stopAfterOne: false,
-                ref dispose);
-        }
-        DisposeStates(dispose);
-    }
-
     internal void CommitUpdate(
         AdmissionPartitionPolicyGeneration sourcePolicy,
         AdmissionPartitionPolicyGeneration targetPolicy,
@@ -1628,17 +1604,6 @@ internal sealed partial class AdmissionPartitionPool : IDisposable
         }
     }
 
-    private void CollectIdleEntriesIfDueLocked(
-        long now,
-        bool stopAfterOne,
-        ref List<IDisposable>? dispose)
-    {
-        if (!_hasIdleExpiryHint ||
-            _timeProvider.GetElapsedTime(_earliestIdleSince, now) < _options.IdleTimeout)
-            return;
-        CollectIdleEntriesLocked(now, stopAfterOne, ref dispose);
-    }
-
     private void CollectIdleEntriesLocked(
         long now,
         bool stopAfterOne,
@@ -1863,6 +1828,7 @@ internal sealed class AdmissionPartitionEntry
     internal int References;
     internal long IdleSince;
     internal bool IsIdle;
+    internal bool IdleTimestampPending;
 }
 
 internal sealed class AdmissionPartitionRuntimeGeneration(
