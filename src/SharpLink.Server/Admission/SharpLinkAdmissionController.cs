@@ -533,7 +533,19 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                     return RejectExpiredAdmissionWait(failedSlot, deadlineLimitsWait);
                 }
 
-                if (waitDeadline.IsExpired(_timeProvider))
+                bool expired;
+                try
+                {
+                    expired = waitDeadline.IsExpired(_timeProvider);
+                }
+                catch
+                {
+                    // The limiter has returned ownership, but the request has not taken it yet.
+                    waitedLease.Dispose();
+                    throw;
+                }
+
+                if (expired)
                 {
                     waitedLease.Dispose();
                     return RejectExpiredAdmissionWait(failedSlot, deadlineLimitsWait);
