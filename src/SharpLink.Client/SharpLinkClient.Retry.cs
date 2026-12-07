@@ -73,7 +73,7 @@ internal sealed partial class SharpLinkClient
         ClientRetryGeneration generation,
         CancellationToken cancellationToken)
     {
-        var selection = _cluster is null ? null : new EndpointRetrySelectionState();
+        EndpointRetrySelectionState selection = default;
         AttemptOutcomeState? outcome = null;
         for (var attempt = 1; attempt <= generation.Settings.MaxAttempts; attempt++)
         {
@@ -97,7 +97,7 @@ internal sealed partial class SharpLinkClient
                 var response = await InvokeUnaryRetryAttemptAsync(
                     method,
                     method.MethodId, method.HasResponsePayload,
-                    request, requestCodec, responseCodec, control, selection, outcome, cancellationToken).ConfigureAwait(false);
+                    request, requestCodec, responseCodec, control, ref selection, outcome, cancellationToken).ConfigureAwait(false);
                 EnsureLogicalCallProgress(control);
                 attemptScope.Complete();
                 return response;
@@ -258,7 +258,7 @@ internal sealed partial class SharpLinkClient
         IRpcCodec<TRequest> requestCodec,
         IRpcCodec<TResponse> responseCodec,
         ResolvedCallControl control,
-        EndpointRetrySelectionState? selection,
+        scoped ref EndpointRetrySelectionState selection,
         AttemptOutcomeState? outcome,
         CancellationToken cancellationToken)
     {
@@ -266,7 +266,8 @@ internal sealed partial class SharpLinkClient
         try
         {
             EnsureLogicalCallProgress(control);
-            connection = GetReadyConnection(method, selection, outcome, control.SiteForDispatch);
+            connection = GetReadyConnection(method, new Span<EndpointRetrySelectionState>(ref selection),
+                outcome, control.SiteForDispatch);
             try
             {
                 EnsureLogicalCallProgress(control);

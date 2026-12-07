@@ -133,7 +133,7 @@ internal sealed partial class SharpLinkClient
     private ClientConnection SelectNStudyPreparationConnection()
     {
         if (_cluster is { } cluster)
-            return cluster.GetReadyConnection(method: null, retrySelection: null, attemptOutcome: null, reserveCall: false);
+            return cluster.GetReadyConnection(method: null, retrySelection: default, attemptOutcome: null, reserveCall: false);
 
         foreach (var candidate in Volatile.Read(ref _readyConnections))
             if (candidate.CanAcceptCalls)

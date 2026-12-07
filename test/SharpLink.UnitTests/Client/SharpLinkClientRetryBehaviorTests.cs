@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.Threading;
 using System.Diagnostics;
 using System.Reflection;
@@ -349,6 +350,13 @@ public sealed class SharpLinkClientRetryBehaviorTests
         await first.Connection.InjectInt32ResponseAsync(unchecked((long)thirdAttempt.RequestId));
 
         Ensure(await invocation == 0, "candidate reset third attempt result");
+
+        var nextInvocation = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared: prepared).AsTask();
+        var nextFirstAttempt = await WaitForBoundRequestAsync(first, slot: 0);
+        await first.Connection.InjectInt32ResponseAsync(unchecked((long)nextFirstAttempt.RequestId));
+        Ensure(await nextInvocation == 0, "a new logical call starts with an empty exclusion mask");
+
+        await VerifyDynamicTopologyChangeBetweenAttemptsAsync();
     }
 
     [Test]
@@ -445,6 +453,62 @@ public sealed class SharpLinkClientRetryBehaviorTests
         await third.Connection.InjectInt32ResponseAsync(unchecked((long)thirdRequest.RequestId));
 
         Ensure(await invocation == 0, "untried endpoint retry response");
+    }
+
+    private static async Task VerifyDynamicTopologyChangeBetweenAttemptsAsync()
+    {
+        var first = new TestClientTransportFactory();
+        var second = new TestClientTransportFactory();
+        var firstEndpoint = Endpoint("first", 5001);
+        var secondEndpoint = Endpoint("second", 5002);
+        var initial = new SharpLinkEndpointSnapshot(1, [firstEndpoint, secondEndpoint]);
+        var update = new TaskCompletionSource<SharpLinkEndpointSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var applied = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resolver = new DelegateSharpLinkEndpointResolver(_ => ValueTask.FromResult(initial), WatchAsync);
+        await using var client = ClientBuilderTestHelper.BuildDynamic(
+            resolver,
+            endpoint => endpoint.Id == firstEndpoint.Id ? first : second,
+            builder =>
+            {
+                builder.UseCluster(options =>
+                {
+                    options.MinReadyEndpoints = 2;
+                    options.MaxConnections = 2;
+                    options.MaxConnectionsPerEndpoint = 1;
+                });
+                builder.UseEndpointSelector(new FirstAvailableSelector());
+                ConfigureRetry(builder, RetryOptions(2, TimeSpan.Zero));
+            });
+        await client.ConnectAsync();
+        await WaitForReadyConnectionCountAsync(client, 2);
+        var prepared = await ClientInvokerTestHelper.PrepareAsync(client, first, second);
+
+        var invocation = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared: prepared).AsTask();
+        var firstAttempt = await WaitForBoundRequestAsync(first, slot: 0);
+        // An attribute change republishes endpoint selection while preserving both prepared connections.
+        var updatedFirst = new SharpLinkEndpoint
+        {
+            Id = firstEndpoint.Id,
+            Address = firstEndpoint.Address,
+            Attributes = new Dictionary<string, string> { ["zone"] = "updated" }
+        };
+        update.SetResult(new SharpLinkEndpointSnapshot(2, [updatedFirst, secondEndpoint]));
+        await applied.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(!invocation.IsCompleted && client.ReadyConnectionCount == 2,
+            "both endpoints remain ready while the first attempt is pending");
+        await InjectErrorAsync(first, firstAttempt, SharpLinkErrorCode.Unavailable);
+
+        var secondAttempt = await WaitForBoundRequestAsync(first, slot: 0);
+        await first.Connection.InjectInt32ResponseAsync(unchecked((long)secondAttempt.RequestId));
+        Ensure(await invocation == 0, "the new snapshot starts with an empty exclusion mask");
+
+        async IAsyncEnumerable<SharpLinkEndpointSnapshot> WatchAsync(
+            [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            yield return await update.Task.WaitAsync(cancellationToken);
+            applied.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        }
     }
 
     private static async Task<ProtocolV2FrameHeader> WaitForBoundRequestAsync(
