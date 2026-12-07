@@ -15,7 +15,35 @@ public static class SharpLinkCallContext
         return new Scope(previous);
     }
 
-    internal struct Scope(SharpLinkCallContextSnapshot? previous) : IDisposable
+    // Only the connection's already-live parent context may seed this cache.
+    // A request with an additional ambient scope takes the ordinary Push.
+    internal static Scope PushSessionDefault(
+        SharpLinkCallContextSnapshot snapshot,
+        ExecutionContext parent,
+        ref SessionDefaultScope? cache)
+    {
+        if (!ReferenceEquals(ExecutionContext.Capture(), parent))
+            return Push(snapshot);
+
+        var cached = Volatile.Read(ref cache);
+        if (cached is not null)
+        {
+            ExecutionContext.Restore(cached.Installed);
+            return new Scope(cached.Previous, cached);
+        }
+
+        var previous = SCurrent.Value;
+        SCurrent.Value = snapshot;
+        // Exact parent match above excludes suppressed flow. SCurrent has no change callback.
+        cached = new SessionDefaultScope(parent, ExecutionContext.Capture()!, previous);
+        Interlocked.CompareExchange(ref cache, cached, null);
+        return new Scope(previous, cached);
+    }
+
+    internal sealed record SessionDefaultScope(
+        ExecutionContext Parent, ExecutionContext Installed, SharpLinkCallContextSnapshot? Previous);
+
+    internal struct Scope(SharpLinkCallContextSnapshot? previous, SessionDefaultScope? cached = null) : IDisposable
     {
         private int _active = 1;
 
@@ -24,7 +52,12 @@ public static class SharpLinkCallContext
             if (Interlocked.Exchange(ref _active, 0) == 0)
                 return;
 
-            SCurrent.Value = previous;
+            // Only restore the entire context when no user code changed it.
+            // Otherwise pop our AsyncLocal alone, as an ordinary request does.
+            if (cached is not null && ReferenceEquals(ExecutionContext.Capture(), cached.Installed))
+                ExecutionContext.Restore(cached.Parent);
+            else
+                SCurrent.Value = previous;
         }
     }
 }

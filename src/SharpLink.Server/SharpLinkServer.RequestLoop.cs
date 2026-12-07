@@ -95,6 +95,7 @@ internal sealed partial class SharpLinkServer
         var ct = connection.ConnectionToken;
         var reader = session.Input;
         var requestCancellationMap = connection.CallCancellations;
+        connection.CaptureDefaultCallScopeParent();
         try
         {
             //处理握手
