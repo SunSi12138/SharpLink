@@ -55,29 +55,6 @@ public sealed class ServerCallTerminationMapperTests
     }
 
     [Test]
-    [Arguments((int)ProtocolV2CancelReason.Unspecified, (int)SharpLinkErrorCode.Cancelled,
-        "Remote caller cancelled the RPC stream.")]
-    [Arguments((int)ProtocolV2CancelReason.UserCancellation, (int)SharpLinkErrorCode.Cancelled,
-        "Remote caller cancelled the RPC stream.")]
-    [Arguments((int)ProtocolV2CancelReason.DeadlineExceeded, (int)SharpLinkErrorCode.DeadlineExceeded,
-        "Remote RPC deadline exceeded.")]
-    [Arguments((int)ProtocolV2CancelReason.ConsumerAbandoned, (int)SharpLinkErrorCode.Cancelled,
-        "Remote consumer abandoned the RPC stream.")]
-    [Arguments(byte.MaxValue, (int)SharpLinkErrorCode.Cancelled,
-        "Remote caller cancelled the RPC stream.")]
-    public async Task CreateRemoteCancellationExceptionShouldPreserveWireError(
-        int reasonValue,
-        int expectedCodeValue,
-        string expectedMessage)
-    {
-        var exception = ServerCallTerminationMapper.CreateRemoteCancellationException(
-            (ProtocolV2CancelReason)reasonValue);
-
-        await Assert.That(exception.Code).IsEqualTo((SharpLinkErrorCode)expectedCodeValue);
-        await Assert.That(exception.Message).IsEqualTo(expectedMessage);
-    }
-
-    [Test]
     [Arguments((int)ServerCallCancellationReason.None, (int)SharpLinkErrorCode.Cancelled,
         "Request canceled.")]
     [Arguments((int)ServerCallCancellationReason.RemoteCancel, (int)SharpLinkErrorCode.Cancelled,

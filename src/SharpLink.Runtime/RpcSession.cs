@@ -136,6 +136,9 @@ internal sealed partial class RpcSession
     internal void AbortSendStreams(long requestId, Exception exception)
         => Volatile.Read(ref _protocolState).FlowController?.AbortSendStreams(requestId, exception);
 
+    internal void AbortSendStreams(long requestId, ProtocolV2CancelReason cancelReason)
+        => Volatile.Read(ref _protocolState).FlowController?.AbortSendStreams(requestId, cancelReason);
+
     private void AcceptReceivedStreamBytes(long requestId, ushort streamId, int encodedBytes)
         => Volatile.Read(ref _protocolState).FlowController?.AcceptReceived(requestId, streamId, encodedBytes);
 
