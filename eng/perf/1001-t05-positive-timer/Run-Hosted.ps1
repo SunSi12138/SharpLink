@@ -9,7 +9,7 @@ $hosted = $env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'githu
 if (!$hosted -and !$PrepareOnly) { throw 'Timed peer roles may only run on a GitHub-hosted Windows runner.' }
 if (!$OutputBase) { $OutputBase = $env:RUNNER_TEMP }
 if (!$OutputBase) { throw 'Set a separate output root for any local build-only check.' }
-$root = Join-Path $OutputBase "transport-t05-client-role-$Lane"
+$root = Join-Path $OutputBase "transport-t05-natural-c1-$Lane"
 if (Test-Path -LiteralPath $root) { throw "Preserve existing receipts: $root" }
 $receipts = Join-Path $root 'receipts'
 [void][IO.Directory]::CreateDirectory($receipts)
@@ -22,15 +22,16 @@ $patch = Join-Path $PSScriptRoot "$Lane.patch"
 $archive = Join-Path $root 'stock.tar'
 $env:DOTNET_TieredCompilation = '0'
 $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
-$spec = [ordered]@{Profile='shm-batch-native1-c8'; Fixture='SharpLink.LocalAllocation'; N=2048; Blocks=4; Warmup=2048
-    C=8; ConfiguredLatencyMs=2; NativeDueMs=1; Threshold=16384}
+$spec = [ordered]@{Profile='shm-batch-native1-c1'; Fixture='SharpLink.LocalAllocation'; N=512; Blocks=4; Warmup=512
+    C=1; ConfiguredLatencyMs=2; NativeDueMs=1; Threshold=16384}
 $limits = [ordered]@{
-    MinNativeOnePerRpc=0.08; MinOneOfAllTimedEnds=0.90; MaxNaturalDeltaPerRpc=0.0125
-    MaxProducerDeltaPerRpc=0.04; MaxInstallDeltaPerRpc=0.05; MinDominantDispatch=0.90; MaxFineShareDelta=0.05
-    MinMatchedSlices=3; ReproducedClientCycleRatio=1.20; NotReproducedClientCycleRatio=1.10
+    MinDominantDispatch=0.90; MaxFineShareDelta=0.05
+    MinMatchedSlices=3; MaxCycleRatio=1.03; MinCycleRatio=0.97
     MinCoarseMixShare=0.65; MinCoarseQuarterShare=0.50; MinFineQuarterShare=0.80; MaxWithinSliceFineShareSpan=0.30; MaxQuarterFineShareDelta=0.15
 }
 $cells = [Collections.Generic.List[object]]::new()
+$paired = @()
+$stockCycleSpread = $null
 $decision = 'INCOMPLETE'
 $failure = $null
 
@@ -102,7 +103,6 @@ function Window-Cadence($w, [string]$role) {
     $fin=($hist[0..3] | Measure-Object -Sum).Sum
     $coarse=($hist[8..64] | Measure-Object -Sum).Sum
     $all=($hist | Measure-Object -Sum).Sum
-    $ends=$v[2]+$v[3]+$v[4]
     $fineShare=if($all){$fin/[double]$all}else{0.0}
     $coarseShare=if($all){$coarse/[double]$all}else{0.0}
     $rank=[Math]::Ceiling($all*0.5)
@@ -125,16 +125,74 @@ function Window-Cadence($w, [string]$role) {
         ProducerAll=$v[5];ProducerPositive=$v[9];Installs=$v[8];DroppedBeforeLower=$v[6];WinsBeforeUpper=$v[7]
         Completed=$n;FineShare=$fineShare;CoarseShare=$coarseShare;MedianMsBucket=$median;DispatchCounts=$hist
         Mode=$mode;Quarters=@($quarters)
-        Valid=($v[0] -eq $v[2] -and $v[1] -eq $v[3] -and $v[0] -eq $all -and $v[0] -eq $dispatchOrder.Count -and $ends -gt 0 -and
-            $v[0] -ge ($limits.MinNativeOnePerRpc*$n) -and $v[2]/[double]$ends -ge $limits.MinOneOfAllTimedEnds -and
-            $v[7] -eq 0 -and $v[8] -ge $v[0]+$v[1])
+        Valid=($v[0] -eq $n -and $v[2] -eq $n -and $all -eq $n -and $dispatchOrder.Count -eq $n -and
+            $v[1] -eq 0 -and $v[3] -eq 0 -and $v[4] -eq 0 -and $v[5] -eq 0 -and
+            $v[6] -eq 0 -and $v[7] -eq 0 -and $v[8] -eq $n -and $v[9] -eq 0)
+    }
+}
+
+# The peers share Stopwatch's system QPC. There is no per-call cross-process
+# handshake or trace-derived gating of the timer in the measured binaries.
+function Test-Physical($client, $server, [int]$n) {
+    $offer=@($client.Offers)
+    $cf=@($client.PhysicalFlushes)
+    $sf=@($server.PhysicalFlushes)
+    $bad=0
+    $crossed=0
+    if ($offer.Count -eq $n -and $cf.Count -eq $n -and $sf.Count -eq $n) {
+        for($j=0;$j -lt $n;$j++) {
+            if ($offer[$j] -le 0 -or $cf[$j] -lt $offer[$j] -or $sf[$j] -lt $offer[$j]) {$bad++}
+            if ($j -lt $n-1 -and ($cf[$j] -ge $offer[$j+1] -or $sf[$j] -ge $offer[$j+1])) {$crossed++}
+        }
+    }
+    [pscustomobject]@{
+        Offers=$offer.Count;ClientFlushes=$cf.Count;ServerFlushes=$sf.Count
+        BeforeOwnOffer=$bad;CrossedNextOffer=$crossed
+        Valid=($offer.Count -eq $n -and $cf.Count -eq $n -and $sf.Count -eq $n -and $bad -eq 0 -and $crossed -eq 0)
+    }
+}
+
+function Test-DispatchMatch($a,$x) {
+    if (!$a.Valid -or !$x.Valid -or $a.Mode -ne $x.Mode -or $a.Mode -eq 'transition' -or
+        [Math]::Abs($a.FineShare-$x.FineShare) -gt $limits.MaxFineShareDelta) {return $false}
+    for($q=0;$q -lt 4;$q++){
+        if ([Math]::Abs($a.Quarters[$q].Fine-$x.Quarters[$q].Fine) -gt $limits.MaxQuarterFineShareDelta) {return $false}
+    }
+    return $true
+}
+
+function Compare-Natural($a,$x,[string]$order) {
+    $rows=@(for($i=0;$i -lt $spec.Blocks;$i++){
+        $aa=$a.Blocks[$i]; $xx=$x.Blocks[$i]
+        $pure=$aa.Physical.Valid -and $xx.Physical.Valid -and $aa.ClientCadence.Valid -and $xx.ClientCadence.Valid -and
+            $aa.ServerCadence.Valid -and $xx.ServerCadence.Valid
+        $match=$pure -and (Test-DispatchMatch $aa.ClientCadence $xx.ClientCadence) -and
+            (Test-DispatchMatch $aa.ServerCadence $xx.ServerCadence)
+        [pscustomobject]@{
+            Index=$aa.Index;Pure=$pure;Matched=$match;Completed=$aa.Completed
+            StockClientCycles=$aa.ClientCycles;CandidateClientCycles=$xx.ClientCycles
+            StockServerCycles=$aa.ServerCycles;CandidateServerCycles=$xx.ServerCycles
+        }
+    })
+    $qualified=@($rows|Where-Object Matched)
+    $aSum=($qualified.StockClientCycles | Measure-Object -Sum).Sum
+    $xSum=($qualified.CandidateClientCycles | Measure-Object -Sum).Sum
+    $asSum=($qualified.StockServerCycles | Measure-Object -Sum).Sum
+    $xsSum=($qualified.CandidateServerCycles | Measure-Object -Sum).Sum
+    $n=($qualified.Completed | Measure-Object -Sum).Sum
+    [pscustomobject]@{
+        Order=$order;Rows=$rows;Pure=@($rows|Where-Object Pure).Count;Matched=$qualified.Count
+        StockClientCyclesPerRpc=if($n){$aSum/[double]$n}else{$null}
+        ClientCycleRatio=if($aSum){$xSum/[double]$aSum}else{$null}
+        ServerCycleRatio=if($asSum){$xsSum/[double]$asSum}else{$null}
+        BothCycleRatio=if($aSum+$asSum){($xSum+$xsSum)/[double]($aSum+$asSum)}else{$null}
     }
 }
 
 function Invoke-Cell([string]$clientExe,[string]$stockServerExe,[string]$name,[ValidateSet('A','X')][string]$case) {
     $folder = Join-Path $receipts $name
     [void][IO.Directory]::CreateDirectory($folder)
-    $prefix = 'Local\SharpLinkHostedClientRole-' + [guid]::NewGuid().ToString('N') + '-'
+    $prefix = 'Local\SharpLinkHostedNaturalC1-' + [guid]::NewGuid().ToString('N') + '-'
     $s = $null; $c = $null
     try {
         $s = Start-Peer $stockServerExe server $folder $prefix 'hosted-role-diag'
@@ -191,6 +249,7 @@ function Invoke-Cell([string]$clientExe,[string]$stockServerExe,[string]$name,[V
             ClientCycles=$a.CpuCycles;ServerCycles=$b.CpuCycles
             ClientBytes=$a.Raw.Bytes;ServerBytes=$b.Raw.Bytes;AfterLogicalBytes=$a.Raw.TailBytes+$b.Raw.TailBytes
             ClientCadence=Window-Cadence $a client;ServerCadence=Window-Cadence $b server
+            Physical=Test-Physical $a $b $n
         }
     }
     [pscustomobject]@{
@@ -208,10 +267,12 @@ try {
         Spec=$spec;Limits=$limits;RunId=$env:GITHUB_RUN_ID;RunAttempt=$env:GITHUB_RUN_ATTEMPT
         RunnerName=$env:RUNNER_NAME;ImageOS=$env:ImageOS;ImageVersion=$env:ImageVersion;Sdk=(dotnet --version)
         PerfOrder='AX then XA; A = stock/stock, X = candidate client/stock server. Both roles audited; no fault or timing hook.'
-        Audit='Chronological per-peer actual 1ms winner dispatch ages inside every slice; match a stable fine or coarse mixture and compare quarter proportions, positive wakes and true installs. Wall is not CPU.'
+        Audit='c1 only. Per role and slice: exactly one actual install, natural 1ms winner and released physical flush per RPC, zero producer wakes. Cross-process QPC proves both physical releases before every following offer. Same-ordinal stable cadence and quarter proportions are mandatory. Not c8 qualification.'
         Measure='QueryProcessCycleTime per peer is the role localization measure, not converted into time. Keep TotalProcessorTime only as a diagnostic because the first stock run gave empty interior deltas.'
 
     })
+    git -C $repo diff --quiet c9af29b8a3d84d80bbbb51cf3b059dc8e380cca1 HEAD -- eng/perf/1001-t05-positive-timer/T05.patch
+    if ($LASTEXITCODE -ne 0){throw 'The validated exact product patch changed'}
     git -C $repo diff --quiet $base HEAD -- src test/SharpLink.UnitTests
     if ($LASTEXITCODE -ne 0){throw 'Fixture changes stock product or existing unit tests'}
     git -C $repo archive --format=tar -o $archive $base
@@ -222,13 +283,28 @@ try {
     $cells.Add((Invoke-Cell $b $a '01-AX-X' X))
     $cells.Add((Invoke-Cell $b $a '02-XA-X' X))
     $cells.Add((Invoke-Cell $a $a '02-XA-A' A))
-    $decision='HOSTED_CLIENT_ROLE_DIAGNOSTIC_CAPTURED'
+    $paired=@((Compare-Natural $cells[0] $cells[1] AX), (Compare-Natural $cells[3] $cells[2] XA))
+    $decision='HOSTED_NATURAL_CADENCE_UNMATCHED'
+    if (@($paired|Where-Object {$_.Pure -lt $limits.MinMatchedSlices}).Count) {
+        $decision='HOSTED_NATURAL_EXPOSURE_OR_PHYSICAL_DRAIN_MISMATCH'
+    }elseif(@($paired|Where-Object {$_.Matched -lt $limits.MinMatchedSlices}).Count -eq 0) {
+        $stockCycleSpread=([Math]::Max($paired[0].StockClientCyclesPerRpc,$paired[1].StockClientCyclesPerRpc) /
+            [Math]::Min($paired[0].StockClientCyclesPerRpc,$paired[1].StockClientCyclesPerRpc))
+        if ($stockCycleSpread -gt $limits.MaxCycleRatio) {$decision='HOSTED_NATURAL_STOCK_CYCLE_SPREAD'}
+        elseif (@($paired|Where-Object {$_.ClientCycleRatio -gt $limits.MaxCycleRatio}).Count -eq 2) {
+            $decision='HOSTED_NATURAL_CLIENT_CYCLE_RISE_BOTH_ORDERS'
+        }elseif (@($paired|Where-Object {$_.ClientCycleRatio -lt $limits.MinCycleRatio}).Count -eq 2) {
+            $decision='HOSTED_NATURAL_CLIENT_CYCLE_REDUCTION_BOTH_ORDERS'
+        }elseif (@($paired|Where-Object {$_.ClientCycleRatio -gt $limits.MaxCycleRatio -or $_.ClientCycleRatio -lt $limits.MinCycleRatio}).Count) {
+            $decision='HOSTED_NATURAL_CLIENT_CYCLE_ORDER_DEPENDENT'
+        }else {$decision='HOSTED_NATURAL_CLIENT_CYCLES_WITHIN_3PCT'}
+    }
 
 } catch {
     $failure=$_.ToString()
     throw
 } finally {
     Save-Json 'batch.json' ([ordered]@{Decision=$decision; Lane=$Lane; Base=$base; Profile=$spec.Profile; HostClass=if ($hosted) {'github-hosted'} else {'prepare-only'}
-        Cells=$cells.ToArray(); Error=$failure})
+        Cells=$cells.ToArray(); Paired=$paired; StockCycleSpread=$stockCycleSpread; Error=$failure})
     Write-Host "$decision; receipts: $receipts"
 }

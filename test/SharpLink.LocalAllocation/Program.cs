@@ -56,7 +56,7 @@ internal static partial class Program
                 Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") != "github-hosted")
                 throw new InvalidOperationException("Timed peer roles require the GitHub-hosted runner.");
             using var events = new PeerEvents(args[3], isServer);
-            var windows = WindowPlan();
+            var windows = WindowPlan(shape.NaturalBatch);
             if (isServer) await ServerAsync(shape, output, windows, events, process, mask).ConfigureAwait(false);
             else await ClientAsync(shape, output, windows, events, process, mask).ConfigureAwait(false);
             return 0;
@@ -68,23 +68,36 @@ internal static partial class Program
         }
     }
 
-    private static Slot[] WindowPlan() =>
+    private static Slot[] WindowPlan(bool natural) =>
         new[] {
             new Slot("cold", 1, true, false, false),
-            new Slot("warmup", 256, true, false, false),
+            new Slot("warmup", natural ? 512 : 256, true, false, false),
             new Slot("warm-control", 32, false, false, false),
             new Slot("warm-injection", 32, false, true, false),
             new Slot("control", 512, false, false, false),
             new Slot("injection", 128, false, true, false),
-            new Slot("raw-1", 256, true, false, false),
-            new Slot("raw-2", 256, true, false, false),
-            new Slot("raw-3", 256, true, false, false),
-            new Slot("raw-4", 256, true, false, false)
+            new Slot("raw-1", natural ? 512 : 256, true, false, false),
+            new Slot("raw-2", natural ? 512 : 256, true, false, false),
+            new Slot("raw-3", natural ? 512 : 256, true, false, false),
+            new Slot("raw-4", natural ? 512 : 256, true, false, false)
         };
 
     private static Func<long[]>? FindNativeAudit() =>
         typeof(RpcSession).Assembly.GetType("SharpLink.Runtime.NativeBatchAudit")
             ?.GetMethod("Capture", BindingFlags.Static | BindingFlags.NonPublic)?.CreateDelegate<Func<long[]>>();
+
+    private static Func<long[]>? FindPhysicalAudit() =>
+        typeof(RpcSession).Assembly.GetType("SharpLink.Runtime.NativeBatchAudit")
+            ?.GetMethod("CapturePhysicalFlushes", BindingFlags.Static | BindingFlags.NonPublic)?.CreateDelegate<Func<long[]>>();
+
+    private static long[]? PhysicalAuditDelta(long[]? before, long[]? after)
+    {
+        if (before is null || after is null)
+            return null;
+        if (before.Length > after.Length)
+            throw new InvalidOperationException("Physical flush witness regressed.");
+        return after[before.Length..];
+    }
 
     private static long[]? NativeAuditDelta(long[]? before, long[]? after)
     {
@@ -134,6 +147,8 @@ internal static partial class Program
         using var trace = new TraceWitness(s, server: true);
         var receipts = new List<object>(slots.Length);
         var nativeAudit = FindNativeAudit();
+        var physicalAudit = s.NaturalBatch ? FindPhysicalAudit() ??
+            throw new InvalidOperationException("Missing physical flush witness.") : null;
         Drain DrainServer()
         {
             return new(registry.TryGetValue(session.Id, out var current) && ReferenceEquals(current, conn) &&
@@ -153,6 +168,7 @@ internal static partial class Program
                 events.Send("ready");
                 events.Wait("start");
                 var auditBefore = nativeAudit?.Invoke();
+                var physicalBefore = physicalAudit?.Invoke();
                 var cpu = Cpu(p);
                 var cycles = ProcessCycles(p);
                 var handlersStart = baseline.GetCounts();
@@ -174,6 +190,7 @@ internal static partial class Program
                 var cpuEnd = Cpu(p);
                 var usedCycles = checked(cycleEnd - cycles);
                 var timerCounts = NativeAuditDelta(auditBefore, nativeAudit?.Invoke());
+                var physicalFlushes = PhysicalAuditDelta(physicalBefore, physicalAudit?.Invoke());
 
                 var h = baseline.GetCounts().Since(handlersStart);
                 var svc = service.Capture().Since(serviceStart);
@@ -203,7 +220,7 @@ internal static partial class Program
                 receipts.Add(new { w.Kind, Expected = n, Valid = valid && ValidRaw(s, w, before, logical, end, initial, final),
                     Raw = Raw(time, stop, cpu, cpuEnd, before, logical, end, initial, final),
                     Handler = counts, Service = svc, Interceptor = inter, Activity = activities, Meter = ms,
-                    Spill = spill, NativeTimerAudit = timerCounts, CpuCycles = usedCycles });
+                    Spill = spill, NativeTimerAudit = timerCounts, PhysicalFlushes = physicalFlushes, CpuCycles = usedCycles });
                 File.WriteAllText(Path.Combine(path, "server.progress.txt"), w.Kind);
                 events.Send("drained");
             }
@@ -274,9 +291,22 @@ internal static partial class Program
                 shmReader?.HasPendingDataWait);
         }
         var capture = (Func<Drain>)DrainClient;
+        var offers = s.NaturalBatch ? new long[slots.Max(w => w.Count)] : null;
+        void RecordNaturalOffer(int index)
+        {
+            // Each request is awaited before this callback next runs. Confirm that
+            // our producer/send leases and reader are back at the physical boundary.
+            var boundary = WaitDrain(capture);
+            if (!boundary.Empty || boundary.SharedMemoryReadWait is not true)
+                throw new InvalidOperationException("Previous client offer did not physically drain.");
+            offers![index] = Stopwatch.GetTimestamp();
+        }
+        Action<int>? recordNaturalOffer = offers is null ? null : RecordNaturalOffer;
         var meta = Metadata(s, p, mask, session, peer.PhysicalSessionId, meter, pipeName);
         var receipts = new List<object>(slots.Length);
         var nativeAudit = FindNativeAudit();
+        var physicalAudit = s.NaturalBatch ? FindPhysicalAudit() ??
+            throw new InvalidOperationException("Missing physical flush witness.") : null;
         events.Send("attached");
         try
         {
@@ -292,13 +322,14 @@ internal static partial class Program
                 var writerStart = writerWait?.Arms ?? 0;
                 var spillStart = captureSpill?.Invoke() ?? default;
                 var auditBefore = nativeAudit?.Invoke();
+                var physicalBefore = physicalAudit?.Invoke();
                 var cpu = Cpu(p);
                 var cycles = ProcessCycles(p);
                 var before = Alloc();
                 events.Send("start");
                 events.Wait("ack");
                 var time = Stopwatch.GetTimestamp();
-                var work = workers.Run(w.Count, w.Rpc, w.Latency);
+                var work = workers.Run(w.Count, w.Rpc, w.Latency, w.Rpc ? recordNaturalOffer : null);
                 var logical = Alloc();
                 var logicalStop = Stopwatch.GetTimestamp();
                 events.Send("logical");
@@ -312,6 +343,7 @@ internal static partial class Program
                 var cpuEnd = Cpu(p);
                 var usedCycles = checked(cycleEnd - cycles);
                 var timerCounts = NativeAuditDelta(auditBefore, nativeAudit?.Invoke());
+                var physicalFlushes = PhysicalAuditDelta(physicalBefore, physicalAudit?.Invoke());
 
                 var taps = interceptor?.Capture() ?? default;
                 var custom = retry?.Capture() ?? default;
@@ -354,7 +386,9 @@ internal static partial class Program
                     LogicalTicks = logicalStop - time, work.Completed, work.Success, work.Deadline, work.CallerCancel, work.ClientPending,
                     work.Items, WriterWaitArms = writerArms, Spill = spill, Error = work.Error?.ToString(),
                     Interceptor = inter, Policy = policy, Admission = admission,
-                    Activity = activities, Meter = ms, Latency = latency, NativeTimerAudit = timerCounts, CpuCycles = usedCycles });
+                    Activity = activities, Meter = ms, Latency = latency, NativeTimerAudit = timerCounts,
+                    PhysicalFlushes = physicalFlushes, Offers = w.Rpc && offers is not null ? offers[..w.Count] : null,
+                    CpuCycles = usedCycles });
                 File.WriteAllText(Path.Combine(path, "client.progress.txt"), w.Kind);
             }
             Save(path, "client.json", new { Meta = meta, Windows = receipts,

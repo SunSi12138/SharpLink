@@ -26,11 +26,11 @@ internal sealed class Workers : IAsyncDisposable
     internal readonly record struct Outcomes(int Completed, int Success, int Deadline, int CallerCancel,
         int ClientPending, int Items, Exception? Error);
 
-    internal Outcomes Run(int count, bool invoke, bool latency)
+    internal Outcomes Run(int count, bool invoke, bool latency, Action<int>? beforeOffer = null)
     {
         _atBoundary = false;
         _parked.Reset(_workers.Length);
-        foreach (var worker in _workers) worker.Start(count, invoke, latency);
+        foreach (var worker in _workers) worker.Start(count, invoke, latency, beforeOffer);
         if (!_parked.Wait(TimeSpan.FromSeconds(65)))
             throw new TimeoutException("Worker did not return to its logical boundary.");
         _atBoundary = true;
@@ -68,6 +68,7 @@ internal sealed class Workers : IAsyncDisposable
         private readonly WorkerSignal _signal;
         private int _iterations;
         private bool _invoke, _latency;
+        private Action<int>? _beforeOffer;
         internal int Completed, Success, Deadline, CallerCancel, ClientPending, Items;
         internal Exception? Error;
         internal int[] Histogram { get; } = new int[LatencyHistogram.BucketCount];
@@ -79,9 +80,10 @@ internal sealed class Workers : IAsyncDisposable
             Completion = WorkAsync(shape, plain, modes, slot);
         }
 
-        internal void Start(int iterations, bool invoke, bool latency)
+        internal void Start(int iterations, bool invoke, bool latency, Action<int>? beforeOffer)
         {
             (_iterations, _invoke, _latency) = (iterations, invoke, latency);
+            _beforeOffer = beforeOffer;
             if (latency) Array.Clear(Histogram);
             _signal.Release(true);
         }
@@ -103,6 +105,7 @@ internal sealed class Workers : IAsyncDisposable
                             Completed++;
                             continue;
                         }
+                        _beforeOffer?.Invoke(i);
                         var t = _latency ? Stopwatch.GetTimestamp() : 0;
                         if (shape.IsExpiry)
                         {

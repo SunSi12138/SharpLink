@@ -1,3 +1,4 @@
+using System;
 using System.Diagnostics;
 using System.Threading;
 
@@ -16,6 +17,8 @@ internal static class NativeBatchAudit
     // Each raw receipt takes the suffix between its two drained boundaries.
     private static readonly byte[] s_dispatchOrder = new byte[16384];
     private static int s_dispatchWritten;
+    private static readonly long[] s_physicalFlushes = new long[16384];
+    private static int s_physicalFlushWritten;
     private static long s_dueMilliseconds;
     private static long s_dueUpperBound;
     private static long s_qpcStart;
@@ -70,6 +73,22 @@ internal static class NativeBatchAudit
     }
 
     internal static void EarlyDrop() => Interlocked.Increment(ref s_counts[6]);
+
+    internal static void NaturalFlushReleased()
+    {
+        // Called by the single send pump only, after output and retained frame release.
+        var i = s_physicalFlushWritten;
+        s_physicalFlushes[i] = Stopwatch.GetTimestamp();
+        Volatile.Write(ref s_physicalFlushWritten, i + 1);
+    }
+
+    internal static long[] CapturePhysicalFlushes()
+    {
+        var n = Volatile.Read(ref s_physicalFlushWritten);
+        var result = new long[n];
+        Array.Copy(s_physicalFlushes, result, n);
+        return result;
+    }
 
     internal static long[] Capture()
     {

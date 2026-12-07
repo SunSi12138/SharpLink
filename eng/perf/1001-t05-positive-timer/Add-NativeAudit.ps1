@@ -88,8 +88,31 @@ $s=Replace-Once $s @'
                             if (ReferenceEquals(policy, _flushPolicyState.Capture()) &&
                                 !woke && remaining <= MaximumTimerDelay)
                             {
-                                NativeBatchAudit.PumpExpiry(delay.Ticks / TimeSpan.TicksPerMillisecond);
+                                var auditDueMilliseconds = delay.Ticks / TimeSpan.TicksPerMillisecond;
+                                NativeBatchAudit.PumpExpiry(auditDueMilliseconds);
+                                auditNativeOneEnded = auditDueMilliseconds == 1;
                                 break;
+'@
+$s=Replace-Once $s @'
+                    if (_flushPolicyState.Capture().ExplicitBatchWindowEnabled)
+'@ @'
+                    var auditNativeOneEnded = false;
+                    if (_flushPolicyState.Capture().ExplicitBatchWindowEnabled)
+'@
+$s=Replace-Once $s @'
+                        if (framesReady && (HasProgressFrames() || HasNormalFrames()))
+                            continue;
+                    }
+
+                    await FlushAndReleaseAsync(pending).ConfigureAwait(false);
+'@ @'
+                        if (framesReady && (HasProgressFrames() || HasNormalFrames()))
+                            continue;
+                    }
+
+                    await FlushAndReleaseAsync(pending).ConfigureAwait(false);
+                    if (auditNativeOneEnded)
+                        NativeBatchAudit.NaturalFlushReleased();
 '@
 Save-Source $file $s
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'NativeBatchAudit.cs.fixture') -Destination (Join-Path $folder 'NativeBatchAudit.cs')
