@@ -608,7 +608,9 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
     }
 
     internal static ILogger<SharpLinkServer> ResolveServerLogger(ILoggerFactory factory)
-        => factory is NullLoggerFactory ? NullLogger<SharpLinkServer>.Instance : factory.CreateLogger<SharpLinkServer>();
+        => ReferenceEquals(factory, NullLoggerFactory.Instance)
+            ? NullLogger<SharpLinkServer>.Instance
+            : factory.CreateLogger<SharpLinkServer>();
 
     private static ServerServiceRegistrationPlanEntry[] CompileServicePlan(
         IReadOnlyList<ISharpLinkGeneratedAssemblyManifest> manifests,

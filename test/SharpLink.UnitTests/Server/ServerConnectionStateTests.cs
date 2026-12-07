@@ -86,14 +86,41 @@ public class ServerConnectionStateTests
                 logger, requestId, probeAmbient: true, out var changed);
             Ensure(changed == captureScopes, "only a real change to the request ambient enables restoration");
 
-            var count = 0;
-            logger.Scopes.ForEachScope((entry, _) =>
-            {
-                if (entry is IReadOnlyList<KeyValuePair<string, object?>> { Count: > 0 } tags &&
-                    tags[0] is { Key: "RequestId", Value: long id } && id == requestId)
-                    count++;
-            }, 0);
-            Ensure(count == (captureScopes ? 1 : 0), "the configured logger must keep exactly the intended request ID");
+            Ensure(CountRequestLogScope(logger.Scopes, requestId) == (captureScopes ? 1 : 0),
+                "the configured logger must keep exactly the intended request ID");
+        }
+
+        using var factory = new ReimplementedNullLoggerFactory();
+        var resolved = SharpLinkServerBuilder.ResolveServerLogger(factory);
+        Ensure(factory.CreateLoggerCalls == 1,
+            "the configured NullLoggerFactory subtype must receive the ILoggerFactory.CreateLogger call");
+        using var derivedScope = SharpLinkServer.BeginDispatchRequestLogScope(
+            resolved, requestId, probeAmbient: true, out var derivedChanged);
+        Ensure(derivedScope is not null && derivedChanged && CountRequestLogScope(factory.Logger.Scopes, requestId) == 1,
+            "the configured NullLoggerFactory subtype must expose the original request scope");
+    }
+
+    private static int CountRequestLogScope(IExternalScopeProvider scopes, long requestId)
+    {
+        var count = 0;
+        scopes.ForEachScope((entry, _) =>
+        {
+            if (entry is IReadOnlyList<KeyValuePair<string, object?>> { Count: > 0 } tags &&
+                tags[0] is { Key: "RequestId", Value: long id } && id == requestId)
+                count++;
+        }, 0);
+        return count;
+    }
+
+    private sealed class ReimplementedNullLoggerFactory : NullLoggerFactory, ILoggerFactory
+    {
+        internal LoggerScopeProbe Logger { get; } = new(captureScopes: true);
+        internal int CreateLoggerCalls { get; private set; }
+
+        ILogger ILoggerFactory.CreateLogger(string categoryName)
+        {
+            CreateLoggerCalls++;
+            return Logger;
         }
     }
 
