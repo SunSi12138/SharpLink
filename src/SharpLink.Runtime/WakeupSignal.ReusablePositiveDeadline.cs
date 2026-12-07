@@ -1,4 +1,6 @@
 using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Threading;
 
 namespace SharpLink.Runtime;
@@ -11,14 +13,15 @@ internal sealed partial class WakeupSignal
     internal ValueTask<bool> WaitForBatchAsync(
         TimeProvider timeProvider, TimeSpan delay, TimeSpan maxLatency, out bool reusable)
     {
-        reusable = ReferenceEquals(timeProvider, TimeProvider.System) &&
+        reusable = OperatingSystem.IsWindows() && ReferenceEquals(timeProvider, TimeProvider.System) &&
             delay.Ticks >= TimeSpan.TicksPerMillisecond && maxLatency.Ticks <= MaximumReusableTimerTicks;
         return reusable
             ? WaitForReusablePositiveAsync(timeProvider, delay)
             : WaitForPumpAsync(timeProvider, delay);
     }
 
-    internal ValueTask<bool> WaitForReusablePositiveAsync(TimeProvider timeProvider, TimeSpan delay)
+    internal ValueTask<bool> WaitForReusablePositiveAsync(
+        TimeProvider timeProvider, TimeSpan delay, Func<long>? readMillisecondsForTests = null)
     {
         var wait = _pump.Reset();
         var arm = (++_generation << GenerationShift) | DeadlineBit | PumpSourceBit;
@@ -27,7 +30,7 @@ internal sealed partial class WakeupSignal
             CompleteSignal(arm);
 
         if (Volatile.Read(ref _state) == arm)
-            (_reusablePositiveDeadline ??= new(this, timeProvider)).Start(arm, delay);
+            (_reusablePositiveDeadline ??= new(this, timeProvider, readMillisecondsForTests)).Start(arm, delay);
 
         return wait;
     }
@@ -43,21 +46,34 @@ internal sealed partial class WakeupSignal
         deadline?.Dispose();
     }
 
+    // TimerQueue on Windows uses unbiased interrupt time in whole milliseconds.
+    // Environment.TickCount64 uses a different clock on .NET 10 Windows.
+    private static long ReadWindowsTimerMilliseconds()
+    {
+        int succeeded = QueryUnbiasedInterruptTime(out ulong time100ns);
+        Debug.Assert(succeeded != 0);
+        return (long)(time100ns / TimeSpan.TicksPerMillisecond);
+    }
+
+    [LibraryImport("kernel32.dll")]
+    private static partial int QueryUnbiasedInterruptTime(out ulong time100ns);
+
     private sealed class ReusablePositiveDeadline : IDisposable
     {
         private readonly Lock _gate = new();
         private readonly WakeupSignal _owner;
         private readonly TimeProvider _clock;
-        private readonly long _frequency;
+        private readonly Func<long>? _readMillisecondsForTests;
         private readonly ITimer _timer;
         private long _arm;
         private long _notBefore;
 
-        internal ReusablePositiveDeadline(WakeupSignal owner, TimeProvider timeProvider)
+        internal ReusablePositiveDeadline(
+            WakeupSignal owner, TimeProvider timeProvider, Func<long>? readMillisecondsForTests)
         {
             _owner = owner;
             _clock = timeProvider;
-            _frequency = timeProvider.TimestampFrequency;
+            _readMillisecondsForTests = readMillisecondsForTests;
             if (ExecutionContext.IsFlowSuppressed())
             {
                 _timer = CreateTimer();
@@ -75,11 +91,11 @@ internal sealed partial class WakeupSignal
             {
                 if (Volatile.Read(ref _owner._state) != arm)
                     return;
-                // System timers truncate the requested delay to whole milliseconds.
-                var effectiveDelay = TimeSpan.FromMilliseconds(delay.Ticks / TimeSpan.TicksPerMillisecond);
-                _notBefore = SharpLinkTime.AddDuration(_clock.GetTimestamp(), effectiveDelay, _frequency);
                 _arm = arm;
                 _timer.Change(delay, Timeout.InfiniteTimeSpan);
+                // Sample after Change: an old callback must not use a time before
+                // TimerQueue could have installed this arm. Keep its truncation.
+                _notBefore = ReadTimerMilliseconds() + delay.Ticks / TimeSpan.TicksPerMillisecond;
             }
         }
 
@@ -103,6 +119,8 @@ internal sealed partial class WakeupSignal
             }
         }
 
+        private long ReadTimerMilliseconds() => _readMillisecondsForTests?.Invoke() ?? ReadWindowsTimerMilliseconds();
+
         private ITimer CreateTimer() => _clock.CreateTimer(
             static state => ((ReusablePositiveDeadline)state!).Fire(),
             this, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
@@ -118,11 +136,10 @@ internal sealed partial class WakeupSignal
 
                 // Change can leave a previously dispatched callback outstanding.
                 // Only the current arm's own effective due point can expire it.
-                var remaining = unchecked(_notBefore - _clock.GetTimestamp());
+                var remaining = unchecked(_notBefore - ReadTimerMilliseconds());
                 if (remaining > 0)
                 {
-                    var milliseconds = Math.Ceiling(remaining * 1_000d / _frequency);
-                    _timer.Change(TimeSpan.FromMilliseconds(milliseconds), Timeout.InfiniteTimeSpan);
+                    _timer.Change(TimeSpan.FromMilliseconds(remaining), Timeout.InfiniteTimeSpan);
                     return;
                 }
 

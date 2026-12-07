@@ -12,9 +12,10 @@ public sealed class ReusablePositiveDeadlineTests
     {
         var clock = new ManualTimeProvider();
         var signal = new WakeupSignal();
+        long ReadMilliseconds() => clock.GetTimestamp() / TimeSpan.TicksPerMillisecond;
         try
         {
-            var old = signal.WaitForReusablePositiveAsync(clock, TimeSpan.FromMilliseconds(5));
+            var old = signal.WaitForReusablePositiveAsync(clock, TimeSpan.FromMilliseconds(5), ReadMilliseconds);
             var timer = CaptureOwner(signal);
             clock.Advance(TimeSpan.FromMilliseconds(1));
             signal.Signal();
@@ -22,7 +23,7 @@ public sealed class ReusablePositiveDeadlineTests
             signal.DisarmReusablePositiveWait();
             Ensure(clock.EarliestTimerTimestamp == long.MaxValue, "the old scheduled timer must be disabled");
 
-            var current = signal.WaitForReusablePositiveAsync(clock, TimeSpan.FromMilliseconds(12));
+            var current = signal.WaitForReusablePositiveAsync(clock, TimeSpan.FromMilliseconds(12), ReadMilliseconds);
             Ensure(ReferenceEquals(timer, CaptureOwner(signal)) && clock.CreatedTimerCount == 1,
                 "the next wait must reuse the same one-shot");
             Fire(timer);
@@ -44,13 +45,13 @@ public sealed class ReusablePositiveDeadlineTests
     {
         var clock = new ManualTimeProvider();
         var signal = new WakeupSignal();
+        long ReadMilliseconds() => clock.GetTimestamp() / TimeSpan.TicksPerMillisecond;
         try
         {
-            var pending = signal.WaitForReusablePositiveAsync(clock, TimeSpan.FromMilliseconds(5));
+            var pending = signal.WaitForReusablePositiveAsync(clock, TimeSpan.FromMilliseconds(5), ReadMilliseconds);
             var owner = CaptureOwner(signal);
             clock.Advance(TimeSpan.FromMilliseconds(3.5));
-            var timer = (ITimer)owner.GetType().GetField("_timer", BindingFlags.Instance | BindingFlags.NonPublic)!
-                .GetValue(owner)!;
+            var timer = CaptureTimer(owner);
             timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
             Fire(owner);
             clock.Advance(TimeSpan.FromMilliseconds(1.5));
@@ -58,6 +59,32 @@ public sealed class ReusablePositiveDeadlineTests
                 "the early callback must rearm positively, not complete or lose the wait");
             clock.Advance(TimeSpan.FromMilliseconds(0.5));
             Ensure(pending.IsCompleted && !await pending, "after rounding up the remainder, the exact token expires once");
+        }
+        finally
+        {
+            signal.DisposeReusablePositiveWait();
+        }
+    }
+
+    [Test]
+    public async Task NativeDueBucketDoesNotBuyAnExtraTimerPeriod()
+    {
+        var clock = new ManualTimeProvider();
+        var signal = new WakeupSignal();
+        long ReadMilliseconds() => clock.GetTimestamp() / TimeSpan.TicksPerMillisecond;
+        try
+        {
+            clock.Advance(TimeSpan.FromMilliseconds(0.75));
+            var wait = signal.WaitForReusablePositiveAsync(clock, TimeSpan.FromMilliseconds(5), ReadMilliseconds);
+            var owner = CaptureOwner(signal);
+            var timer = CaptureTimer(owner);
+            // Model TimerQueue consuming a one-shot at native tick 5 although
+            // the high-resolution clock has seen only 4.25 ms since Change.
+            timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            clock.Advance(TimeSpan.FromMilliseconds(4.25));
+            Fire(owner);
+            Ensure(wait.IsCompleted && !await wait, "the genuine timer callback can win at its native due tick");
+            Ensure(clock.EarliestTimerTimestamp == long.MaxValue, "the genuine callback is not scheduled again");
         }
         finally
         {
@@ -86,6 +113,9 @@ public sealed class ReusablePositiveDeadlineTests
 
     private static object CaptureOwner(WakeupSignal signal) => typeof(WakeupSignal)
         .GetField("_reusablePositiveDeadline", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(signal)!;
+
+    private static ITimer CaptureTimer(object owner) => (ITimer)owner.GetType()
+        .GetField("_timer", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(owner)!;
 
     private static void Fire(object owner) => owner.GetType().GetMethod("Fire", BindingFlags.Instance | BindingFlags.NonPublic)!
         .Invoke(owner, null);
