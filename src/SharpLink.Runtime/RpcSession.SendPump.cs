@@ -323,7 +323,10 @@ internal sealed partial class RpcSession
                             // rechecks the original batch window; only the last timer slice
                             // under the same policy can expire it.
                             var delay = remaining > MaximumTimerDelay ? MaximumTimerDelay : remaining;
-                            var woke = await _wakeup.WaitForPumpAsync(_timeProvider, delay).ConfigureAwait(false);
+                            var wait = _wakeup.WaitForBatchAsync(_timeProvider, delay, policy.MaxLatency, out var reusable);
+                            var woke = await wait.ConfigureAwait(false);
+                            if (reusable && woke)
+                                _wakeup.DisarmReusablePositiveWait();
                             if (ReferenceEquals(policy, _flushPolicyState.Capture()) &&
                                 !woke && remaining <= MaximumTimerDelay)
                             {
@@ -363,6 +366,7 @@ internal sealed partial class RpcSession
                 _progressQueue.Writer.TryComplete();
                 _normalQueue.Writer.TryComplete();
                 _flushPolicyState.UnregisterChanged(_flushPolicyChanged);
+                _wakeup.DisposeReusablePositiveWait();
                 try { DrainTerminalFrames(pending, terminalException); }
                 catch (Exception ex) when (flushCleanupFailure is not null)
                 {
