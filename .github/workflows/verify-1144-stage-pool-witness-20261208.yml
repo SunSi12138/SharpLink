@@ -1,0 +1,27 @@
+name: "Witness #1144 SHM pool slots (not performance)"
+on:
+  push:
+    branches: ["codex/verify-1144-stage-pool-witness-20261208-51f28bab"]
+permissions:
+  contents: read
+jobs:
+  stage-pool-witness:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-dotnet
+      - name: Paired stage pool census and one no-stage control
+        shell: pwsh
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./eng/perf/1144-stage-pool-witness/Run-Witness.ps1
+      - name: Preserve cold and steady windows including errors
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: shm-1144-stage-pool-witness
+          path: ${{ runner.temp }}/shm-1144-pool-witness/receipts/
