@@ -1,0 +1,49 @@
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading;
+
+namespace SharpLink.Runtime;
+
+// Evidence companion only. The official score binaries never contain this type.
+internal static class T04QueuePhaseWitness
+{
+    private const int Capacity = 65536;
+    private static readonly long[] s_enqueue = new long[Capacity];
+    private static readonly long[] s_flushed = new long[Capacity];
+    private static readonly long[] s_resumed = new long[Capacity];
+    private static int s_outside;
+
+    internal static void BeforeEnqueue(ReadOnlySpan<byte> frame) => MarkFrame(frame, s_enqueue);
+    internal static void AfterSuccessfulFlush(ReadOnlySpan<byte> frame) => MarkFrame(frame, s_flushed);
+    internal static void AfterWait(long requestId) => Mark(requestId, s_resumed);
+
+    private static void MarkFrame(ReadOnlySpan<byte> frame, long[] stamps)
+    {
+        if (frame.Length >= ProtocolV2Constants.HeaderBytes && frame[5] == (byte)ProtocolV2FrameType.Request)
+            Mark(BinaryPrimitives.ReadInt64LittleEndian(frame.Slice(7, sizeof(long))), stamps);
+    }
+
+    private static void Mark(long requestId, long[] stamps)
+    {
+        if (requestId <= 0 || requestId >= Capacity)
+        {
+            Interlocked.Increment(ref s_outside);
+            return;
+        }
+        Volatile.Write(ref stamps[(int)requestId], Stopwatch.GetTimestamp());
+    }
+
+    internal static object Capture()
+    {
+        var rows = new List<long[]>();
+        for (var i = 1; i < Capacity; i++)
+        {
+            var queued = Volatile.Read(ref s_enqueue[i]);
+            if (queued != 0)
+                rows.Add(new[]{(long)i, queued, Volatile.Read(ref s_flushed[i]), Volatile.Read(ref s_resumed[i])});
+        }
+        return new { Columns = "RequestId,BeforeEnqueue,SuccessfulFlushObserved,CallerAfterWait", Rows = rows, Outside = s_outside };
+    }
+}
