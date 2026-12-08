@@ -17,6 +17,7 @@ internal sealed partial class SharpLinkClient
         IRequestEmissionFailureObserver? failureObserver = null,
         PendingRequestTable? publicationTable = null,
         int oneWayInputCount = 0,
+        bool useInputHeadReceipt = false,
         IFrameFlushCompletion? directCompletion = null)
     {
         var hasMetadata = metadata is { Count: > 0 };
@@ -92,7 +93,8 @@ internal sealed partial class SharpLinkClient
                         failureObserver,
                         out var emission,
                         out var rejection,
-                        binding))
+                        binding,
+                        useInputHeadReceipt))
                 {
                     if (rejection is not null)
                     {

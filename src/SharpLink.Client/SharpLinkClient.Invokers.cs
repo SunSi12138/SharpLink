@@ -772,7 +772,8 @@ internal sealed partial class SharpLinkClient
                     // its pending entry, so the emission wait has to observe the token that entry
                     // cancels when it reaches a terminal reason.
                     cancellationToken: streamCancellationToken,
-                    publicationTable: connection.PendingCalls).ConfigureAwait(false);
+                    publicationTable: connection.PendingCalls,
+                    useInputHeadReceipt: true).ConfigureAwait(false);
                 var producerTask = RunGeneratedClientStreamsAsync(connection, streams, requestId, admission, producerLease);
                 producerLease = default;
                 admission = null;
@@ -920,7 +921,8 @@ internal sealed partial class SharpLinkClient
                     observeEmission: control.Deadline.HasValue,
                     // The pending entry must release a stalled head when this call ends.
                     cancellationToken: admission.Token,
-                    publicationTable: connection.PendingCalls);
+                    publicationTable: connection.PendingCalls,
+                    useInputHeadReceipt: true);
                 // Only the producer's live owners cross the asynchronous boundary.
                 var pump = RunDuplexProducerAsync(dispatcher, registrationLease, connection, requestId,
                     admission, producerLease, streams, emission);

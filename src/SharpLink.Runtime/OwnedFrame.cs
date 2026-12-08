@@ -9,7 +9,7 @@ internal interface IRequestEmissionFailureObserver
 /// <summary>Receives a physical flush result without exposing or owning the frame.</summary>
 internal interface IFrameFlushCompletion
 {
-    // The pump calls this on the same boundary as its Task completion. Do not run user code here.
+    // The pump calls this on the same boundary as its other receipts. Do not run user code here.
     void Complete(Exception? exception);
 }
 
@@ -26,8 +26,9 @@ internal readonly struct OwnedFrame
         bool forceFlush,
         TaskCompletionSource<bool>? flushCompletion,
         bool isProtocolProgress,
-        IRequestEmissionFailureObserver? failureObserver = null)
-        : this(owner, forceFlush, (object?)flushCompletion ?? failureObserver, isProtocolProgress)
+        IRequestEmissionFailureObserver? failureObserver = null,
+        InputHeadEmission? inputHead = null)
+        : this(owner, forceFlush, (object?)flushCompletion ?? (object?)inputHead ?? failureObserver, isProtocolProgress)
     {
     }
 
@@ -62,20 +63,24 @@ internal readonly struct OwnedFrame
     /// </summary>
     public bool IsProtocolProgress { get; }
 
-    internal void CompleteFlush(Exception? exception)
+    internal bool HasEmissionObservation => _completionState is not null;
+
+    internal void CompleteEmission(Exception? failure)
     {
-        if (_completionState is null)
-            return;
-        if (_completionState is TaskCompletionSource<bool> task)
+        if (_completionState is TaskCompletionSource<bool> completion)
         {
-            if (exception is null)
-                task.TrySetResult(true);
+            if (failure is null)
+                completion.TrySetResult(true);
             else
-                task.TrySetException(exception);
+                completion.TrySetException(failure);
         }
-        else if (_completionState is IFrameFlushCompletion completion)
+        else if (_completionState is InputHeadEmission inputHead)
         {
-            completion.Complete(exception);
+            inputHead.CompletePhysical(failure);
+        }
+        else if (_completionState is IFrameFlushCompletion directCompletion)
+        {
+            directCompletion.Complete(failure);
         }
     }
 
