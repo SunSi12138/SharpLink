@@ -536,45 +536,37 @@ public class ReadOwnershipPipeReaderLifetimeTests
         Ensure(GC.TryStartNoGCRegion(32L * 1024 * 1024),
             "the controlled allocation fixture must acquire a no-GC region");
 
-        const int warmupIterations = 1_000;
-        const int measuredIterations = 10_000;
         long allocated;
         long positiveBytes;
         try
         {
-            long idleThread = 0, idleProcess = 0, processBefore = 0, processAfter = 0;
-            int gen0 = 0, gen1 = 0, gen2 = 0;
-            long before = 0;
-            // Use one backedge so the test driver reaches its tiering transition
-            // during warmup, before recording the measured allocation counter.
-            for (var i = 0; i < warmupIterations + measuredIterations; i++)
-            {
-                if (i == warmupIterations)
-                {
-                    // Optional evidence only. Preserve the normal measured operation
-                    // count, original counter, exact-zero assertion and no-GC contract.
-                    // The no-RPC control and marker allocations are outside that window.
-                    if (markers is not null)
-                    {
-                        markers.Boundary("idle-start", 0, 0);
-                        var idleProcessBefore = GC.GetTotalAllocatedBytes(precise: true);
-                        var idleBefore = GC.GetAllocatedBytesForCurrentThread();
-                        for (var idle = 0; idle < measuredIterations; idle++)
-                            GC.KeepAlive(round);
-                        idleThread = GC.GetAllocatedBytesForCurrentThread() - idleBefore;
-                        idleProcess = GC.GetTotalAllocatedBytes(precise: true) - idleProcessBefore;
-                        markers.Boundary("idle-end", idleThread, idleProcess);
-                        markers.Boundary("read-start", 0, 0);
-                        processBefore = GC.GetTotalAllocatedBytes(precise: true);
-                    }
-                    gen0 = GC.CollectionCount(0);
-                    gen1 = GC.CollectionCount(1);
-                    gen2 = GC.CollectionCount(2);
-                    before = GC.GetAllocatedBytesForCurrentThread();
-                }
-
+            for (var i = 0; i < 1_000; i++)
                 round();
+
+            // Optional evidence only. Preserve the normal measured operation
+            // count, original counter, exact-zero assertion and no-GC contract.
+            // The no-RPC control and marker allocations are outside that window.
+            long idleThread = 0, idleProcess = 0, processBefore = 0, processAfter = 0;
+            if (markers is not null)
+            {
+                markers.Boundary("idle-start", 0, 0);
+                var idleProcessBefore = GC.GetTotalAllocatedBytes(precise: true);
+                var idleBefore = GC.GetAllocatedBytesForCurrentThread();
+                for (var i = 0; i < 10_000; i++)
+                    GC.KeepAlive(round);
+                idleThread = GC.GetAllocatedBytesForCurrentThread() - idleBefore;
+                idleProcess = GC.GetTotalAllocatedBytes(precise: true) - idleProcessBefore;
+                markers.Boundary("idle-end", idleThread, idleProcess);
+                markers.Boundary("read-start", 0, 0);
+                processBefore = GC.GetTotalAllocatedBytes(precise: true);
             }
+
+            var gen0 = GC.CollectionCount(0);
+            var gen1 = GC.CollectionCount(1);
+            var gen2 = GC.CollectionCount(2);
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            for (var i = 0; i < 10_000; i++)
+                round();
             allocated = GC.GetAllocatedBytesForCurrentThread() - before;
             if (markers is not null)
             {
