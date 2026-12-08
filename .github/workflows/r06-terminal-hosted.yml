@@ -1,0 +1,30 @@
+name: R06 warm terminal denial paired performance
+on:
+  push:
+    branches: [codex/1071-r06-warm-terminal-20261209]
+permissions:
+  contents: read
+jobs:
+  same-runner-paired:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      DOTNET_TieredCompilation: '0'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Paired prepared TCP terminal rejection
+        shell: pwsh
+        run: ./eng/perf/r06-terminal-hosted/run.ps1
+      - name: Save terminal counts and gate results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: r06-terminal-hosted-${{ github.sha }}
+          path: ${{ runner.temp }}/r06-terminal-receipts/
+          retention-days: 14
+          if-no-files-found: error
