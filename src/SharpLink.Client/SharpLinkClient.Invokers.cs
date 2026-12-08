@@ -430,155 +430,162 @@ internal sealed partial class SharpLinkClient
         CancellationToken cancellationToken,
         bool completeLogicalWithResult = false)
     {
-        using var logical = new DirectLogicalInvocationRelease(completeLogicalWithResult ? this : null);
-        var outcome = _endpointAdmissionPolicy is null ? null : new AttemptOutcomeState(this, method);
-        if (outcome is null)
-            SharpLinkTelemetry.RecordClientAttempt();
-
-        ClientConnection? connection = null;
-        var reservationOwned = false;
         try
         {
-            EnsureLogicalCallProgress(control);
-            connection = GetReadyConnection(method, retrySelection: default, outcome, control.SiteForDispatch);
-            reservationOwned = true;
-            EnsureLogicalCallProgress(control);
-        }
-        catch (Exception exception)
-        {
-            if (reservationOwned)
-                connection!.ReleaseCallAdmissionReservation();
-            exception = ArbitrateLogicalCallFailure(control, exception);
-            outcome?.CompleteLocalFailure(exception);
-            throw exception;
-        }
+            var outcome = _endpointAdmissionPolicy is null ? null : new AttemptOutcomeState(this, method);
+            if (outcome is null)
+                SharpLinkTelemetry.RecordClientAttempt();
 
-        var flags = ProtocolV2FrameFlags.OneWay;
-        if (control.Deadline.HasValue)
-            flags |= ProtocolV2FrameFlags.Cancellable;
-
-        long requestId;
-        try
-        {
-            EnsureLogicalCallProgress(control);
-            requestId = connection!.PendingCalls.AllocateRequestId();
-        }
-        catch (Exception exception)
-        {
-            if (reservationOwned)
-            {
-                connection!.ReleaseCallAdmissionReservation();
-                reservationOwned = false;
-            }
-            exception = ArbitrateLogicalCallFailure(control, exception);
-            outcome?.CompleteLocalFailure(exception);
-            throw exception;
-        }
-
-        try
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            EnsureLogicalCallProgress(control);
-        }
-        catch
-        {
-            if (reservationOwned)
-            {
-                connection!.ReleaseCallAdmissionReservation();
-                reservationOwned = false;
-            }
-            throw;
-        }
-
-        var began = connection!.TryBeginUntrackedCall();
-        reservationOwned = false;
-        if (!began)
-        {
-            Exception exception = new SharpLinkException(
-                SharpLinkErrorCode.Unavailable,
-                "The selected connection is draining.");
-            exception = ArbitrateLogicalCallFailure(control, exception);
-            outcome?.CompleteWithoutPending(
-                exception is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded }
-                    ? PendingCallCompletionReason.DeadlineExceeded
-                    : PendingCallCompletionReason.ConnectionClosed,
-                exception);
-            throw exception;
-        }
-
-        try
-        {
+            ClientConnection? connection = null;
+            var reservationOwned = false;
             try
             {
-                var timed = control.Deadline.HasValue;
-                var waiter = timed ? connection.TryReservePlainOneWayDeadlineWaiter(control.Deadline) : null;
-                ValueTask emission;
-                try
-                {
-                    emission = SendRpcCall(
-                        connection.Session,
-                        control.SiteForDispatch.RequireRoute(connection),
-                        method.MethodId,
-                        requestId,
-                        flags,
-                        request,
-                        requestCodec,
-                        control.Deadline,
-                        control.Metadata,
-                        observeEmission: timed,
-                        cancellationToken: CancellationToken.None,
-                        publicationTable: null,
-                        directCompletion: waiter);
-                }
-                catch
-                {
-                    waiter?.SkipWait(frameAccepted: false);
-                    throw;
-                }
-                if (timed)
-                {
-                    // No pending entry enforces a plain OneWay deadline. Arm
-                    // the wait only after the Request has entered the normal FIFO.
-                    var emissionTask = waiter is null ? emission.AsTask() : null;
-                    var remaining = control.Deadline.GetRemaining(_runtimeContext.TimeProvider);
-                    if (remaining <= TimeSpan.Zero)
-                    {
-                        waiter?.SkipWait(frameAccepted: true);
-                        throw ExpirePublishedPlainOneWay(emissionTask, connection, requestId, control);
-                    }
-
-                    try
-                    {
-                        var wait = waiter is not null
-                            ? waiter.WaitForAcceptedFrameAsync()
-                            : new ValueTask(emissionTask!.WaitAsync(remaining, _runtimeContext.TimeProvider));
-                        await wait.ConfigureAwait(false);
-                    }
-                    catch (TimeoutException)
-                    {
-                        throw ExpirePublishedPlainOneWay(emissionTask, connection, requestId, control);
-                    }
-                }
-                else
-                {
-                    await emission.ConfigureAwait(false);
-                }
-                outcome?.CompleteWithoutPending(PendingCallCompletionReason.LocalStreamComplete);
+                EnsureLogicalCallProgress(control);
+                connection = GetReadyConnection(method, retrySelection: default, outcome, control.SiteForDispatch);
+                reservationOwned = true;
+                EnsureLogicalCallProgress(control);
             }
             catch (Exception exception)
             {
+                if (reservationOwned)
+                    connection!.ReleaseCallAdmissionReservation();
+                exception = ArbitrateLogicalCallFailure(control, exception);
+                outcome?.CompleteLocalFailure(exception);
+                throw exception;
+            }
+
+            var flags = ProtocolV2FrameFlags.OneWay;
+            if (control.Deadline.HasValue)
+                flags |= ProtocolV2FrameFlags.Cancellable;
+
+            long requestId;
+            try
+            {
+                EnsureLogicalCallProgress(control);
+                requestId = connection!.PendingCalls.AllocateRequestId();
+            }
+            catch (Exception exception)
+            {
+                if (reservationOwned)
+                {
+                    connection!.ReleaseCallAdmissionReservation();
+                    reservationOwned = false;
+                }
+                exception = ArbitrateLogicalCallFailure(control, exception);
+                outcome?.CompleteLocalFailure(exception);
+                throw exception;
+            }
+
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                EnsureLogicalCallProgress(control);
+            }
+            catch
+            {
+                if (reservationOwned)
+                {
+                    connection!.ReleaseCallAdmissionReservation();
+                    reservationOwned = false;
+                }
+                throw;
+            }
+
+            var began = connection!.TryBeginUntrackedCall();
+            reservationOwned = false;
+            if (!began)
+            {
+                Exception exception = new SharpLinkException(
+                    SharpLinkErrorCode.Unavailable,
+                    "The selected connection is draining.");
                 exception = ArbitrateLogicalCallFailure(control, exception);
                 outcome?.CompleteWithoutPending(
                     exception is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded }
                         ? PendingCallCompletionReason.DeadlineExceeded
-                        : PendingCallCompletionReason.SendFailure,
+                        : PendingCallCompletionReason.ConnectionClosed,
                     exception);
                 throw exception;
+            }
+
+            try
+            {
+                try
+                {
+                    var timed = control.Deadline.HasValue;
+                    var waiter = timed ? connection.TryReservePlainOneWayDeadlineWaiter(control.Deadline) : null;
+                    ValueTask emission;
+                    try
+                    {
+                        emission = SendRpcCall(
+                            connection.Session,
+                            control.SiteForDispatch.RequireRoute(connection),
+                            method.MethodId,
+                            requestId,
+                            flags,
+                            request,
+                            requestCodec,
+                            control.Deadline,
+                            control.Metadata,
+                            observeEmission: timed,
+                            cancellationToken: CancellationToken.None,
+                            publicationTable: null,
+                            directCompletion: waiter);
+                    }
+                    catch
+                    {
+                        waiter?.SkipWait(frameAccepted: false);
+                        throw;
+                    }
+                    if (timed)
+                    {
+                        // No pending entry enforces a plain OneWay deadline. Arm
+                        // the wait only after the Request has entered the normal FIFO.
+                        var emissionTask = waiter is null ? emission.AsTask() : null;
+                        var remaining = control.Deadline.GetRemaining(_runtimeContext.TimeProvider);
+                        if (remaining <= TimeSpan.Zero)
+                        {
+                            waiter?.SkipWait(frameAccepted: true);
+                            throw ExpirePublishedPlainOneWay(emissionTask, connection, requestId, control);
+                        }
+
+                        try
+                        {
+                            var wait = waiter is not null
+                                ? waiter.WaitForAcceptedFrameAsync()
+                                : new ValueTask(emissionTask!.WaitAsync(remaining, _runtimeContext.TimeProvider));
+                            await wait.ConfigureAwait(false);
+                        }
+                        catch (TimeoutException)
+                        {
+                            throw ExpirePublishedPlainOneWay(emissionTask, connection, requestId, control);
+                        }
+                    }
+                    else
+                    {
+                        await emission.ConfigureAwait(false);
+                    }
+                    outcome?.CompleteWithoutPending(PendingCallCompletionReason.LocalStreamComplete);
+                }
+                catch (Exception exception)
+                {
+                    exception = ArbitrateLogicalCallFailure(control, exception);
+                    outcome?.CompleteWithoutPending(
+                        exception is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded }
+                            ? PendingCallCompletionReason.DeadlineExceeded
+                            : PendingCallCompletionReason.SendFailure,
+                        exception);
+                    throw exception;
+                }
+            }
+            finally
+            {
+                connection.EndUntrackedCall();
             }
         }
         finally
         {
-            connection.EndUntrackedCall();
+            if (completeLogicalWithResult)
+                ReleaseDirectLogicalInvocation();
         }
     }
 

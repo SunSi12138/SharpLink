@@ -6,11 +6,6 @@ internal sealed partial class SharpLinkClient
 {
     internal void ReleaseDirectLogicalInvocation() => Interlocked.Decrement(ref _activeLogicalInvocations);
 
-    private readonly struct DirectLogicalInvocationRelease(SharpLinkClient? owner) : IDisposable
-    {
-        public void Dispose() => owner?.ReleaseDirectLogicalInvocation();
-    }
-
     private ValueTask<T> CompleteLogicalInvocation<T>(ValueTask<T> invocation)
     {
         if (invocation.IsCompleted)
