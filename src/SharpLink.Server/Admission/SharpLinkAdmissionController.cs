@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using System.Threading.RateLimiting;
 
 namespace SharpLink.Server;
@@ -484,6 +485,7 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
         long started = 0;
         CancellationTokenSource? timeoutCancellation = null;
         CancellationTokenSource? waitCancellation = null;
+        AdmissionLease? acceptedLease = null;
         try
         {
             // The retained queue slot belongs to this method before it samples
@@ -575,15 +577,16 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                         _kernel,
                         failedSlot.Limiter,
                         waitedLease,
-                        out var lease,
+                        out acceptedLease,
                         out failedSlot))
                 {
-                    return AdmissionDecision.Accept(lease!);
+                    return AdmissionDecision.Accept(acceptedLease!);
                 }
             }
         }
         finally
         {
+            Exception? queueDurationClockFailure = null;
             try
             {
                 using var timeoutToDispose = timeoutCancellation;
@@ -592,7 +595,20 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                 {
                     _kernel.ReleaseQueue(retainedBytes);
                     if (waitCancellation is not null)
-                        SharpLinkTelemetry.RecordAdmissionQueueDuration(_timeProvider.GetElapsedTime(started));
+                    {
+                        TimeSpan elapsed;
+                        try
+                        {
+                            elapsed = _timeProvider.GetElapsedTime(started);
+                        }
+                        catch (Exception exception) when (acceptedLease is not null)
+                        {
+                            queueDurationClockFailure = exception;
+                            throw;
+                        }
+
+                        SharpLinkTelemetry.RecordAdmissionQueueDuration(elapsed);
+                    }
                 }
                 finally
                 {
@@ -603,6 +619,16 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
             {
                 // Initialization is already faulting. Do not let a second provider
                 // failure from request or timer teardown replace that exception.
+            }
+            finally
+            {
+                if (queueDurationClockFailure is not null)
+                {
+                    // The fault prevents the pending return from publishing this
+                    // lease. Teardown must return it without replacing that fault.
+                    try { acceptedLease!.Dispose(); }
+                    finally { ExceptionDispatchInfo.Throw(queueDurationClockFailure); }
+                }
             }
         }
     }

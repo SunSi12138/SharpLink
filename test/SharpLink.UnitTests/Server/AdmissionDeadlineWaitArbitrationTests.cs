@@ -60,6 +60,7 @@ public class AdmissionDeadlineWaitArbitrationTests
 
         await VerifyTimerArmFailureDoesNotKeepTheQueueSlotAsync();
         await VerifyClockFailuresDoNotStrandAPartitionAsync();
+        await VerifyQueueDurationClockFailureDoesNotLoseAGrantedLeaseAsync();
     }
 
     private static async Task VerifyTimerArmFailureDoesNotKeepTheQueueSlotAsync()
@@ -178,6 +179,115 @@ public class AdmissionDeadlineWaitArbitrationTests
             "the fault and recovery must not leak the permit or a wait timer");
     }
 
+    private static async Task VerifyQueueDurationClockFailureDoesNotLoseAGrantedLeaseAsync()
+    {
+        var provider = new FailingTimerProvider();
+        var idleTimeout = TimeSpan.FromSeconds(5);
+        string key = "original";
+        var options = new SharpLinkAdmissionControlOptions
+        {
+            MaxQueuedCalls = 1,
+            MaxQueuedBytes = 128,
+            MaxQueueDelay = idleTimeout
+        };
+        options.Global.UseConcurrency(1);
+        options.UsePartition(
+            _ => key,
+            partition =>
+            {
+                partition.MaxPartitions = 1;
+                partition.IdleTimeout = idleTimeout;
+                partition.UseConcurrency(1);
+            });
+        var controller = SharpLinkAdmissionController.Create(options, [], provider);
+        var limiter = controller.GlobalConcurrencyStateForTests!;
+        var context = new SharpLinkAdmissionContext(1, 2, RpcMethodKind.Unary, "connection", null, null);
+        var durationFailure = new InvalidOperationException("queue duration clock failure after acceptance");
+
+        try
+        {
+            // A real physical holder that doesn't sample the partition clock when
+            // released, so the next reads belong solely to the resumed waiter.
+            using var holder = limiter.AttemptAcquire(1);
+            Ensure(holder.IsAcquired, "the holder must occupy the actual global limiter");
+
+            var pending = controller.AcquireAsync(context, 64, allowQueue: true, CancellationToken.None).AsTask();
+            Ensure(!pending.IsCompleted && controller.QueuedCalls == 1 && controller.QueuedBytes == 64 &&
+                controller.ActivePermits == 0 && limiter.ActiveCount == 1 && limiter.WaitingCount == 1 &&
+                controller.ActivePartitions == 1 && provider.ActiveTimers == 1,
+                "the request must own a partition reference and a real armed, queued limiter wait");
+
+            int reads = 0;
+            bool observedRawGrant = false;
+            bool observedAcceptedGrant = false;
+            bool observedFaultingPartitionRelease = false;
+            provider.BeforeTimestampRead = () =>
+            {
+                switch (++reads)
+                {
+                    case 1:
+                        observedRawGrant = limiter.ActiveCount == 1 && limiter.WaitingCount == 0 &&
+                            controller.ActivePermits == 0 && controller.QueuedCalls == 1;
+                        break;
+                    case 2:
+                        observedAcceptedGrant = limiter.ActiveCount == 1 && limiter.WaitingCount == 0 &&
+                            controller.ActivePermits == 1 && controller.QueuedCalls == 0 &&
+                            controller.QueuedBytes == 0 && provider.ActiveTimers == 1;
+                        throw durationFailure;
+                    case 3:
+                        // A secondary partition cleanup failure must not replace
+                        // the duration error or skip final permit accounting.
+                        observedFaultingPartitionRelease = limiter.ActiveCount == 0 &&
+                            controller.ActivePermits == 1 && provider.ActiveTimers == 0;
+                        throw provider.CleanupFailure;
+                }
+            };
+
+            holder.Dispose();
+            Exception? observed = null;
+            try
+            {
+                var result = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+                result.Lease?.Dispose();
+            }
+            catch (InvalidOperationException exception)
+            {
+                observed = exception;
+            }
+            finally
+            {
+                provider.BeforeTimestampRead = null;
+            }
+
+            Ensure(observedRawGrant && observedAcceptedGrant && ReferenceEquals(observed, durationFailure),
+                "the second clock read must throw the original duration failure only after a real grant was accepted");
+            Ensure(controller.QueuedCalls == 0 && controller.QueuedBytes == 0 && provider.ActiveTimers == 0,
+                "the fault must release the queue slot, retained bytes and actual timer");
+            Ensure(controller.ActivePermits == 0 && limiter.ActiveCount == 0 && limiter.WaitingCount == 0,
+                "a queue duration clock fault after Accept must return the accepted permit");
+            Ensure(observedFaultingPartitionRelease,
+                "the distinct partition cleanup fault must occur after physical release and not mask the duration fault");
+
+            key = "replacement";
+            var tooSoon = await controller.AcquireAsync(context, 1, allowQueue: false, CancellationToken.None);
+            Ensure(tooSoon.Reason == "partition_capacity",
+                "the first healthy sample must start the original partition's full idle window");
+            provider.Advance(idleTimeout);
+            using var replacement = (await controller.AcquireAsync(context, 1, allowQueue: false, CancellationToken.None)).Lease;
+            Ensure(replacement is not null && controller.ActivePartitions == 1 && controller.ActivePermits == 1,
+                "after idle equality the original partition must be evictable and the same permit reusable");
+        }
+        finally
+        {
+            // The expected stock failure leaks a lease that the test cannot
+            // dispose. Report the assertion instead of waiting on it forever.
+            if (controller.ActivePermits == 0 && controller.QueuedCalls == 0)
+                await controller.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            else
+                controller.StopAccepting();
+        }
+    }
+
     private sealed class FailingTimerProvider : TimeProvider
     {
         private readonly ManualTimeProvider _clock = new();
@@ -188,12 +298,14 @@ public class AdmissionDeadlineWaitArbitrationTests
         internal InvalidOperationException Failure { get; } = new("queue timer factory failure");
         internal int ActiveTimers => _clock.ActiveTimerCount;
         internal void FailNextArm() => Volatile.Write(ref _failNextArm, 1);
+        internal Action? BeforeTimestampRead { get; set; }
         public override long TimestampFrequency => _clock.TimestampFrequency;
         internal int ClockFailuresRemaining => Volatile.Read(ref _clockFailuresRemaining);
         internal void FailNextTwoClockReads() => Volatile.Write(ref _clockFailuresRemaining, 2);
         internal void Advance(TimeSpan amount) => _clock.Advance(amount);
         public override long GetTimestamp()
         {
+            BeforeTimestampRead?.Invoke();
             while (true)
             {
                 var remaining = ClockFailuresRemaining;
