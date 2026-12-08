@@ -1,0 +1,78 @@
+name: SharpLink 1125 direct OneWay accounting exact isolated evidence
+on:
+  push:
+    branches: [codex/1125-oneway-logical-composed-20261208]
+permissions:
+  contents: read
+env:
+  SUBJECT: 225cb02f06ea9904a82847261e6365cad687d6f7
+  SUBJECT_TREE: 03224d9fcda78da05257e56d80d12fd69a36f24b
+  ORIGINAL: 2d062def6fe6eb6c6e3eddc99f21b813add555bc
+  BASE: e5998cf43a12c53816e5e608025789c2949b2f06
+  TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+  TUNIT_MAX_PARALLEL_TESTS: '8'
+jobs:
+  correctness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-dotnet
+      - name: Build exact Release tree, deterministic ownership and loop drain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "$SUBJECT^{tree}")" = "$SUBJECT_TREE"
+          test "$(git rev-parse "$SUBJECT^1")" = "$ORIGINAL"
+          test "$(git rev-parse "$SUBJECT^2")" = "$BASE"
+          git diff --exit-code "$SUBJECT" HEAD -- src test/SharpLink.UnitTests test/SharpLink.IntegrationTests
+          out="$RUNNER_TEMP/1125-correctness"
+          mkdir -p "$out"
+          printf 'subject=%s\ntree=%s\noriginal=%s\nbase=%s\n' "$SUBJECT" "$SUBJECT_TREE" "$ORIGINAL" "$BASE" > "$out/pins.log"
+          git worktree add --detach "$RUNNER_TEMP/sharplink-1125-subject" "$SUBJECT"
+          cd "$RUNNER_TEMP/sharplink-1125-subject"
+          python3 eng/tests/test_regression_full_suite_counts.py 2>&1 | tee "$out/census.log"
+          project=test/SharpLink.UnitTests/SharpLink.UnitTests.csproj
+          dotnet build "$project" -c Release -v minimal --disable-build-servers 2>&1 | tee "$out/build-unit.log"
+          for suite in PlainOneWayDeadlineWaiterTests SharpLinkClientDeadlinePublicationTests SharpLinkClientTimeBudgetTests SharpLinkClientOneWayShapeTests SharpLinkClientOneWayTimeBudgetTests SharpLinkClientOneWayLeaseTests SendPumpPooledFlushTests SendPumpUnobservedTaskTests; do
+            dotnet test --project "$project" -c Release --no-build --treenode-filter "/*/*/$suite/*" --results-directory "$out/$suite-results" 2>&1 | tee "$out/$suite.log"
+            grep -Eiq 'total:[[:space:]]*[1-9][0-9]*' "$out/$suite.log"
+          done
+          dotnet test --project "$project" -c Release --no-build --results-directory "$out/full-results" 2>&1 | tee "$out/full-unit.log"
+          grep -Eiq 'total:[[:space:]]*2427\b' "$out/full-unit.log"
+          grep -Eiq 'succeeded:[[:space:]]*2427\b' "$out/full-unit.log"
+          integration=test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj
+          dotnet build "$integration" -c Release -v minimal --disable-build-servers 2>&1 | tee "$out/build-integration.log"
+          dotnet run --project "$integration" -c Release --no-build -- --treenode-filter '/*/*/RuntimeAssemblyIntegrationTests/NStudyPreparedSiteOneWayKeepsLocalCompletionAndOriginalInputOwner' 2>&1 | tee "$out/loop-real.log"
+          grep -Eiq 'succeeded:[[:space:]]*2\b' "$out/loop-real.log"
+      - name: Retain exact correctness evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sharplink-1125-exact-correctness
+          path: ${{ runner.temp }}/1125-correctness/
+          if-no-files-found: warn
+          retention-days: 14
+  short-host-diagnostic:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-dotnet
+      - name: Short timed SHM c1 ABBA with physical direct-slot witnesses
+        shell: pwsh
+        run: ./eng/perf/1001-t04-oneway-suspension/Run-Hosted.ps1 -Lane T04
+      - name: Retain both orders, peer CPU, drift and direct-slot counts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sharplink-1125-shm-c1-short-paired-not-formal
+          path: ${{ runner.temp }}/transport-oneway-suspension-direct-T04/receipts/
+          if-no-files-found: warn
+          retention-days: 14
