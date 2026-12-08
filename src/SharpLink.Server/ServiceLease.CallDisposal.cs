@@ -23,7 +23,7 @@ internal readonly partial struct ServiceLease
             {
                 var pendingService = DisposeServiceAsync(Service);
                 if (!pendingService.IsCompleted)
-                    return FinishServiceThenScopeAsync(pendingService, scope, Service);
+                    return FinishCallDisposalAsync(scope, Service, pendingService, awaitingService: true);
                 pendingService.GetAwaiter().GetResult();
             }
         }
@@ -42,7 +42,7 @@ internal readonly partial struct ServiceLease
         }
         return serviceFailure is null
             ? AwaitLastScopeAsync(pendingScope, scope, Service)
-            : CompleteScopeAfterFailureAsync(pendingScope, scope, Service, serviceFailure);
+            : FinishCallDisposalAsync(scope, Service, pendingScope, awaitingService: false, serviceFailure);
     }
 #pragma warning restore CS1998
 
@@ -58,33 +58,34 @@ internal readonly partial struct ServiceLease
         }
     }
 
-    private static async ValueTask FinishServiceThenScopeAsync(ValueTask pending, IServiceScope scope, object service)
+    private static async ValueTask FinishCallDisposalAsync(
+        IServiceScope scope, object service, ValueTask pending, bool awaitingService, Exception? serviceFailure = null)
     {
-        Exception? serviceFailure = null;
-        try { await pending.ConfigureAwait(false); }
-        catch (Exception exception) { serviceFailure = exception; }
-        try { await DisposeScopeAsync(scope).ConfigureAwait(false); }
+        if (awaitingService)
+        {
+            try { await pending.ConfigureAwait(false); }
+            catch (Exception exception) { serviceFailure = exception; }
+        }
+
+        try
+        {
+            if (awaitingService)
+                pending = DisposeScopeAsync(scope);
+            await pending.ConfigureAwait(false);
+        }
         catch (Exception exception)
         {
             if (serviceFailure is not null)
                 throw new AggregateException(serviceFailure, exception);
             throw;
         }
-        finally { GC.KeepAlive(service); }
-        if (serviceFailure is not null)
-            ExceptionDispatchInfo.Capture(serviceFailure).Throw();
-    }
-
-    private static async ValueTask CompleteScopeAfterFailureAsync(
-        ValueTask pending, IServiceScope scope, object service, Exception serviceFailure)
-    {
-        try { await pending.ConfigureAwait(false); }
-        catch (Exception exception) { throw new AggregateException(serviceFailure, exception); }
         finally
         {
             GC.KeepAlive(service);
             GC.KeepAlive(scope);
         }
-        ExceptionDispatchInfo.Capture(serviceFailure).Throw();
+
+        if (serviceFailure is not null)
+            ExceptionDispatchInfo.Capture(serviceFailure).Throw();
     }
 }
