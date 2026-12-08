@@ -727,7 +727,7 @@ internal sealed partial class StreamFlowController
             RemoveWaiter(waiter);
             ready = AdmitWaiters();
         }
-        waiter.Completion.TrySetCanceled(cancellationToken);
+        waiter.CompleteCanceled(cancellationToken);
         ready.Complete();
     }
 
@@ -888,41 +888,9 @@ internal sealed partial class StreamFlowController
             {
                 var next = waiter.Next;
                 waiter.Next = null;
-                if ((failure ?? waiter.Rejection) is { } rejection)
-                    waiter.Completion.TrySetException(rejection);
-                else
-                    waiter.Completion.TrySetResult(true);
+                waiter.Complete(failure ?? waiter.Rejection);
                 waiter = next;
             }
-        }
-    }
-
-    private sealed class CreditWaiter(
-        StreamFlowController owner,
-        StreamKey key,
-        int encodedBytes,
-        bool canCreateState = false)
-    {
-        public readonly TaskCompletionSource<bool> Completion =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public readonly StreamFlowController Owner = owner;
-        public readonly StreamKey Key = key;
-        public readonly int EncodedBytes = encodedBytes;
-        public bool CanCreateState = canCreateState;
-        public CreditWaiter? Previous;
-        public CreditWaiter? Next;
-        public Exception? Rejection;
-
-        public async Task WaitAsync(CancellationToken cancellationToken)
-        {
-            using var registration = cancellationToken.UnsafeRegister(
-                static (state, token) =>
-                {
-                    var waiter = (CreditWaiter)state!;
-                    waiter.Owner.CancelWaiter(waiter, token);
-                },
-                this);
-            await Completion.Task.ConfigureAwait(false);
         }
     }
 }

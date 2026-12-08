@@ -165,6 +165,13 @@ internal sealed partial class SharpLinkServer
                     callState = EnsureTrackedCallState(
                         connection, callState, requestId, request.RpcDeadline,
                         serverLoopToken, moduleCancellation, requestCancellationMap);
+                    if (handoff.Enabled && method.Kind == RpcMethodKind.ServerStreaming && !invokeTask.IsCompleted)
+                    {
+                        // The inner no-return continuation still owns the terminal, heap permit
+                        // and physical output. Transfer only the read loop's receipt and scope.
+                        callState.ArmDetachedResponse();
+                        handoff.State = callState;
+                    }
                     return AwaitDispatchRpcNoReturnAsync(
                         invokeTask,
                         session,
