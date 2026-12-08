@@ -497,15 +497,23 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                 deadline.HasValue && deadline.WouldExpireBeforeOrAt(_maxQueueDelay, _timeProvider);
             var waitDeadline = deadlineLimitsWait ? deadline : queueDeadline;
             var waitDelay = waitDeadline.GetRemaining(_timeProvider);
-            timeoutCancellation = waitDelay <= TimeSpan.Zero
-                ? new CancellationTokenSource()
-                : new CancellationTokenSource(waitDelay, _timeProvider);
-            if (waitDelay <= TimeSpan.Zero)
-                timeoutCancellation.Cancel();
-            waitCancellation = CancellationTokenSource.CreateLinkedTokenSource(
-                cancellationToken,
-                _kernel.DrainingToken,
-                timeoutCancellation.Token);
+            if (waitDelay > TimeSpan.Zero && ReferenceEquals(_timeProvider, TimeProvider.System))
+            {
+                waitCancellation = new SystemAdmissionQueueCancellation(
+                    waitDelay, cancellationToken, _kernel.DrainingToken);
+            }
+            else
+            {
+                timeoutCancellation = waitDelay <= TimeSpan.Zero
+                    ? new CancellationTokenSource()
+                    : new CancellationTokenSource(waitDelay, _timeProvider);
+                if (waitDelay <= TimeSpan.Zero)
+                    timeoutCancellation.Cancel();
+                waitCancellation = CancellationTokenSource.CreateLinkedTokenSource(
+                    cancellationToken,
+                    _kernel.DrainingToken,
+                    timeoutCancellation.Token);
+            }
 
             while (true)
             {
@@ -533,8 +541,12 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                         return RejectExpiredAdmissionWait(failedSlot, deadlineLimitsWait);
                     throw;
                 }
-                catch (OperationCanceledException) when (timeoutCancellation.IsCancellationRequested)
+                catch (OperationCanceledException exception) when (
+                    timeoutCancellation?.IsCancellationRequested ??
+                    (exception.CancellationToken == waitCancellation.Token && waitCancellation.IsCancellationRequested))
                 {
+                    // On the shared System source only its timer can have canceled
+                    // the waiter after the caller and drain cases were ruled out.
                     return RejectExpiredAdmissionWait(failedSlot, deadlineLimitsWait);
                 }
 

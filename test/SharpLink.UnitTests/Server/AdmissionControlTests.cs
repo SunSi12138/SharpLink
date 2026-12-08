@@ -501,6 +501,27 @@ public sealed class AdmissionControlTests
         Ensure(controller.ActivePermits == 0, "race active permits");
         Ensure(controller.QueuedCalls == 0, "race queued calls");
         Ensure(controller.QueuedBytes == 0, "race queued bytes");
+
+        using var held = (await controller.AcquireAsync(context, 1, true, CancellationToken.None)).Lease!;
+        using var caller = new CancellationTokenSource();
+        var draining = controller.AcquireAsync(context, 64, true, caller.Token);
+        Ensure(!draining.IsCompleted && controller.QueuedCalls == 1 && controller.QueuedBytes == 64,
+            "drain must interrupt a real System queue wait with an independent live caller token");
+
+        controller.StopAccepting();
+        var rejected = await draining;
+        Ensure(!rejected.IsAcquired && rejected.Reason == "draining" &&
+               rejected.ErrorCode == SharpLinkErrorCode.Unavailable && !caller.IsCancellationRequested,
+            "drain must win without presenting a caller cancellation or timeout");
+        Ensure(controller.ActivePermits == 1 && controller.QueuedCalls == 0 && controller.QueuedBytes == 0 &&
+               controller.GlobalConcurrencyStateForTests!.WaitingCount == 0,
+            "drain must retire the waiter without stealing the original permit");
+
+        // The source returned by the completed wait has already been disposed.
+        // A stale link would now invoke cancellation on a disposed source.
+        caller.Cancel();
+        held.Dispose();
+        Ensure(controller.ActivePermits == 0, "late caller cancellation cannot resurrect any ownership");
     }
 
     [Test]
