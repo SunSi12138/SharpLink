@@ -8,6 +8,8 @@ internal sealed partial class SharpLinkServer
     // have crossed the queue and the exact registration has admitted execution.
     private readonly record struct InvocationMethod(RpcMethodDescriptor Descriptor, RpcMetricIdentity MetricIdentity);
 
+    private enum InvocationObservation : byte { Ordinary, PayloadMetricsHandoff, LeaseAwaited }
+
     private ValueTask InvokeServiceAsync(
         ServerConnectionState connection,
         RpcSession session,
@@ -79,7 +81,9 @@ internal sealed partial class SharpLinkServer
             return InvokeServiceTrackedAsync(execute, singleton, session, connection.GeneratedBridge,
                 requestId, arguments, output, cancellationToken, context, invocationMethod, out deferredMetrics,
                 allowMetricsHandoff && output is not null && methodDescriptor.Kind == RpcMethodKind.Unary &&
-                    context is not SharpLinkServerInvocationContext,
+                    context is not SharpLinkServerInvocationContext
+                    ? InvocationObservation.PayloadMetricsHandoff
+                    : InvocationObservation.Ordinary,
                 context is not null ? default : facts.UsesCallContextValue
                     ? new RpcGeneratedEntryDeadline(new SharpLinkCallContextValue(session.Id, authentication,
                         metadata, deadline, _runtimeContext.TimeProvider))
@@ -343,7 +347,7 @@ internal sealed partial class SharpLinkServer
         SharpLinkCallContextSnapshot? context,
         InvocationMethod method,
         out SharpLinkTelemetry.CallScope deferredMetrics,
-        bool allowMetricsHandoff = false,
+        InvocationObservation observation = InvocationObservation.Ordinary,
         in RpcGeneratedEntryDeadline entryDeadline = default)
     {
         deferredMetrics = default;
@@ -376,10 +380,20 @@ internal sealed partial class SharpLinkServer
             // Only a static payload-bearing Unary without an interceptor or Activity can
             // transfer observation to its existing response continuation. All other shapes
             // retain their original service/lease/trace completion boundaries.
-            if (allowMetricsHandoff && !telemetry.HasActivity)
+            if (observation == InvocationObservation.PayloadMetricsHandoff && !telemetry.HasActivity)
             {
                 deferredMetrics = telemetry;
                 return invocation;
+            }
+            // The lease helper always consumes this private receipt before finishing cleanup.
+            // No dispatch error path, singleton caller or public handle can abandon it.
+            if (observation == InvocationObservation.LeaseAwaited &&
+                methodDescriptor.Kind == RpcMethodKind.Unary &&
+                context is not SharpLinkServerInvocationContext &&
+                telemetry.HasCurrentFullActivity && !invocation.IsCompleted &&
+                !ExecutionContext.IsFlowSuppressed() && !service.GetType().IsCollectible)
+            {
+                return ObserveLeasedSampledServerCallAsync(invocation, telemetry);
             }
             return ObserveServerCallAsync(invocation, telemetry);
         }
@@ -428,7 +442,7 @@ internal sealed partial class SharpLinkServer
                 output,
                 cancellationToken,
                 context,
-                method, out _).ConfigureAwait(false);
+                method, out _, InvocationObservation.LeaseAwaited).ConfigureAwait(false);
         }
         catch (Exception exception)
         {
@@ -662,6 +676,23 @@ internal sealed partial class SharpLinkServer
         SharpLinkTelemetry.CallScope telemetry, Exception? exception)
         => telemetry.Complete(exception);
 #pragma warning restore CS1998
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private static async ValueTask ObserveLeasedSampledServerCallAsync(
+        ValueTask invocation,
+        SharpLinkTelemetry.CallScope telemetry)
+    {
+        try
+        {
+            await invocation.ConfigureAwait(false);
+            telemetry.Complete();
+        }
+        catch (Exception exception)
+        {
+            telemetry.Complete(exception);
+            throw;
+        }
+    }
 
     private static async ValueTask ObserveServerCallAsync(
         ValueTask invocation,
