@@ -1,0 +1,32 @@
+name: "Verify #1230 reader allocation cause"
+
+on:
+  push:
+    branches: ['codex/verify-1230-reader-osr-20261208']
+
+permissions:
+  contents: read
+
+jobs:
+  reader-attribution:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '8'
+      CI: 'true'
+    steps:
+      - name: Checkout validation fixture
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Use the existing Fast SDK and test runtime
+        uses: ./.github/actions/setup-dotnet
+      - name: Isolate the exact failing reader test
+        run: python3 eng/verify-1230-reader/run.py
+      - name: Save all runs, including nonzero and incomplete receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: read-allocation-attribution-1230
+          path: read-osr-evidence/
+          if-no-files-found: error
+          retention-days: 14
