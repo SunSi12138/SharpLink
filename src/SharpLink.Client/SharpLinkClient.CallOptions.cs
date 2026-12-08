@@ -181,6 +181,52 @@ internal sealed partial class SharpLinkClient
         }
     }
 
+    private ValueTask DelayWithLogicalRetryCancellationAsync(
+        TimeSpan delay,
+        RpcDeadline deadline,
+        CancellationToken cancellationToken,
+        ref CancellationTokenSource? retryCancellation)
+    {
+        if (_shutdownCts.IsCancellationRequested)
+            throw CreateConnectionClosedException("Client has stopped.");
+
+        // The parent tokens are frozen for the logical call; each delay still
+        // owns its own timer, deadline contender, and any temporary cancellation.
+        retryCancellation ??= CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdownCts.Token);
+        return WaitForRetryDelayAsync(delay, deadline, cancellationToken, retryCancellation.Token);
+    }
+
+    private async ValueTask WaitForRetryDelayAsync(
+        TimeSpan delay,
+        RpcDeadline deadline,
+        CancellationToken cancellationToken,
+        CancellationToken retryCancellation)
+    {
+        try
+        {
+            if (!await SharpLinkTimer.DelayAsync(
+                    delay,
+                    deadline,
+                    _runtimeContext.TimeProvider,
+                    retryCancellation).ConfigureAwait(false))
+            {
+                throw CreateDeadlineExceededException();
+            }
+        }
+        catch (OperationCanceledException) when (
+            _shutdownCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw CreateConnectionClosedException("Client has stopped.");
+        }
+    }
+
+    private static void DisposeRetryCancellation(ref CancellationTokenSource? source)
+    {
+        var owned = source;
+        source = null;
+        owned?.Dispose();
+    }
+
     private static SharpLinkException CreateDeadlineExceededException()
         => new(SharpLinkErrorCode.DeadlineExceeded, "Request deadline exceeded.");
 
