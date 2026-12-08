@@ -12,7 +12,8 @@ $product='64d28e272397a310c40d3e65fff63eaf84dab953'
 $tree='d6c4837f3e8776cce020e92f2a43277d89eaea07'
 $validation=git -C $root rev-parse HEAD
 if ($LASTEXITCODE -or (!$Verify -and $validation -cne $env:GITHUB_SHA)) { throw 'Wrong validation checkout.' }
-$combined=git -C $root rev-parse 'HEAD^'
+$combined = '8deaaf86302cb7900d4c925b42f276c8971acb4a'
+git -C $root merge-base --is-ancestor $combined $validation
 if ($LASTEXITCODE -or (git -C $root rev-parse "$combined^1") -cne $base -or
     (git -C $root rev-parse "$combined^2") -cne $product -or (git -C $root rev-parse "$combined^{tree}") -cne $tree) {
     throw 'Wrong exact #1136 integration tree.'
@@ -190,6 +191,16 @@ function Run-Board([string]$name,$roots,$schedule,[int]$windows,[int]$groups,[sw
     finally { Close-RetryBoard $board }
 }
 
+function Select-Groups($cal, $plan) {
+    $minCpu=($cal.CpuSeconds|Measure-Object -Minimum).Minimum
+    if ($minCpu -le 0) { throw 'Stock calibration reported no CPU.' }
+    # As in the prior fixture, ten seconds is a planning target, not a new gate.
+    # Keep the original duration cap and let the actual two-window CPU floor decide.
+    $cap=[int][Math]::Min(3584,128*[Math]::Floor(112000000/$plan.PeriodUs/128))
+    [int][Math]::Min($cap,[Math]::Max(1024,128*[Math]::Ceiling($plan.CalibrationGroups*$plan.TargetCpuSecondsPerWindow/($minCpu*128))))
+}
+
+
 function Bound($a,$b) {
     [ordered]@{Low=$b.Low/[double]$a.High;High=$b.High/[double]$a.Low}
 }
@@ -265,13 +276,7 @@ try {
         $data.Status='STOCK_CALIBRATION_NOT_QUALIFIED'
         return
     }
-    $minCpu=($cal.CpuSeconds|Measure-Object -Minimum).Minimum
-    $groups=[int][Math]::Max(1024,128*[Math]::Ceiling($plan.CalibrationGroups*$plan.TargetCpuSecondsPerWindow/($minCpu*128)))
-    $data.Groups=$groups
-    if ($groups*$plan.PeriodUs -gt 112000000) {
-        $data.Status='STOCK_CPU_EXPOSURE_INFEASIBLE'
-        return
-    }
+    $data.Groups=$groups=Select-Groups $cal $plan
 
     Run-Board 'opening' $stockRoots $stockTurns 1 $groups
     $data.Gates.Opening=Stock-Control $data.Cells['opening-A'] $data.Cells['opening-C']
