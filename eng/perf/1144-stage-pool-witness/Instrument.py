@@ -80,8 +80,10 @@ reader = one(reader, """        private static void ReturnSegment(StagingSegment
             segment.Release();
             SegmentPool.Return(segment, kind);
         }""")
-decl = "    private sealed class StagingSegment : ReadOnlySequenceSegment<byte>" if arm == "A" else "    private class StagingSegment : ReadOnlySequenceSegment<byte>"
-reader = one(reader, decl + "\n    {", decl + "\n    {\n        internal int WitnessKind;\n        internal int WitnessRentThread;")
+indent = "        " if arm == "A" else "    "
+decl = indent + ("private sealed class StagingSegment : ReadOnlySequenceSegment<byte>" if arm == "A" else "private class StagingSegment : ReadOnlySequenceSegment<byte>")
+opening = decl + "\n" + indent + "{"
+reader = one(reader, opening, opening + "\n" + indent + "    internal int WitnessKind;\n" + indent + "    internal int WitnessRentThread;")
 if arm == "B":
     reader = one(reader, "var head = HeadPool.TryRent() ?? new PooledReadBuffer();",
                  "var head = HeadPool.TryRent(2) ?? new PooledReadBuffer();\n            head.WitnessRentThread = Environment.CurrentManagedThreadId;")

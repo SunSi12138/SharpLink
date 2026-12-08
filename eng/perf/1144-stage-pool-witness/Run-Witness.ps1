@@ -38,12 +38,12 @@ function Build-Arm([string]$arm) {
     } finally { Pop-Location }
     return (Join-Path $fixture 'bin/Release/net10.0/SharpLink.Benchmarks.exe')
 }
-function Start-Peer($exe,$role,$folder,$prefix,$profile) {
+function Start-Peer($exe,$role,$folder,$prefix,$mode) {
     $psi=[Diagnostics.ProcessStartInfo]::new($exe)
     $psi.WorkingDirectory=$folder
     $psi.UseShellExecute=$false
     $psi.CreateNoWindow=$true
-    foreach ($arg in @($role,$profile,$folder,$prefix,'0','hosted-witness')) { $psi.ArgumentList.Add($arg) }
+    foreach ($arg in @($role,$mode,$folder,$prefix,'0','hosted-witness')) { $psi.ArgumentList.Add($arg) }
     return [Diagnostics.Process]::Start($psi)
 }
 function Stop-Peer($peer) {
@@ -51,36 +51,36 @@ function Stop-Peer($peer) {
         try { if (!$peer.HasExited) { $peer.Kill(); $peer.WaitForExit() } } finally { $peer.Dispose() }
     }
 }
-function Run-Witness($exe,$arm,$profile) {
-    $isSpill=$profile -eq 'shm-spill-c1'
+function Run-Witness($exe,$arm,$mode) {
+    $isSpill=$mode -eq 'shm-spill-c1'
     $ring=if ($isSpill) {65536} else {262144}
     $n=if ($isSpill) {1024} else {128}
-    $folder=Join-Path $receipts "$arm-$profile"
+    $folder=Join-Path $receipts "$arm-$mode"
     [void][IO.Directory]::CreateDirectory($folder)
     $prefix='Local\SharpLinkStagePoolWitness-' + [guid]::NewGuid().ToString('N')
     $s=$null; $c=$null
     try {
-        $s=Start-Peer $exe server $folder $prefix $profile
+        $s=Start-Peer $exe server $folder $prefix $mode
         $deadline=[DateTimeOffset]::UtcNow.AddSeconds(25)
         while (!(Test-Path (Join-Path $folder 'endpoint.txt'))) {
-            if ($s.HasExited -or [DateTimeOffset]::UtcNow -ge $deadline) { throw "Server did not attach in $arm-$profile" }
+            if ($s.HasExited -or [DateTimeOffset]::UtcNow -ge $deadline) { throw "Server did not attach in $arm-$mode" }
             Start-Sleep -Milliseconds 35
         }
-        $c=Start-Peer $exe client $folder $prefix $profile
-        if (!$c.WaitForExit(60000) -or $c.ExitCode -ne 0) { throw "Client fixture failed in $arm-$profile" }
-        if (!$s.WaitForExit(15000) -or $s.ExitCode -ne 0) { throw "Server did not drain in $arm-$profile" }
+        $c=Start-Peer $exe client $folder $prefix $mode
+        if (!$c.WaitForExit(60000) -or $c.ExitCode -ne 0) { throw "Client fixture failed in $arm-$mode" }
+        if (!$s.WaitForExit(15000) -or $s.ExitCode -ne 0) { throw "Server did not drain in $arm-$mode" }
         $spid=$s.Id; $cpid=$c.Id
     } finally { try { Stop-Peer $c } finally { Stop-Peer $s } }
     $cj=Get-Content -LiteralPath (Join-Path $folder 'client.json') -Raw | ConvertFrom-Json -AsHashtable
     $sj=Get-Content -LiteralPath (Join-Path $folder 'server.json') -Raw | ConvertFrom-Json -AsHashtable
     if ($cj.Meta.Pid -ne $cpid -or $sj.Meta.Pid -ne $spid -or $cj.Meta.PhysicalSession -ne $sj.Meta.PhysicalSession -or
-        [Guid]$cj.Meta.PhysicalSession -eq [Guid]::Empty -or $cj.Meta.Mode -ne $profile -or $sj.Meta.Mode -ne $profile -or
+        [Guid]$cj.Meta.PhysicalSession -eq [Guid]::Empty -or $cj.Meta.Mode -ne $mode -or $sj.Meta.Mode -ne $mode -or
         $cj.Meta.Transport -ne 'Windows SHM' -or $sj.Meta.Transport -ne 'Windows SHM' -or
         $cj.Meta.Concurrency -ne 1 -or $sj.Meta.Concurrency -ne 1 -or $cj.Meta.Runtime -ne $sj.Meta.Runtime -or
         ($cj.Windows.Kind -join ',') -ne 'warmup,witness' -or ($sj.Windows.Kind -join ',') -ne 'warmup,witness') { throw 'Wrong physical pairing or mode' }
     $cw=$cj.Windows[-1]; $sw=$sj.Windows[-1]
     if (!$cw.Valid -or !$sw.Valid -or !$cw.Raw.Final.SharedMemoryReadWait -or !$sw.Raw.Final.SharedMemoryReadWait -or
-        $cw.Success -ne $n -or $sw.Service.Calls -ne $n -or $cw.Staging.Epochs -ne 0) { throw "Wrong shape or not drained: $arm-$profile" }
+        $cw.Success -ne $n -or $sw.Service.Calls -ne $n -or $cw.Staging.Epochs -ne 0) { throw "Wrong shape or not drained: $arm-$mode" }
     if ($isSpill) {
         if ($cw.Spill.Drains -ne $n -or $cw.Spill.Bytes -ne (98347L*$n) -or $cw.Spill.PendingWaits -lt .99*$n -or
             $sw.Staging.Epochs -ne $n -or $sw.Staging.PrefixBytes -le 0) { throw 'No matched actual stage/spill/suspended wire wait.' }
@@ -96,10 +96,10 @@ function Run-Witness($exe,$arm,$profile) {
             $p.Rents -ne ($p.FirstHits+$p.FallbackHits+$p.Misses) -or $p.Returns -ne $p.Rents -or
             $p.Returns -ne ($p.ReturnFirst+$p.ReturnViaScan+$p.ReturnDrop) -or $p.PhysicalReturns -ne $p.Rents -or
             $p.CrossThreadReturns -gt $p.Rents -or $p.CrossSlotReturns -gt $p.CrossThreadReturns -or $cw.Pool[$k].Rents -ne 0) {
-            throw "Unexpected pool accounting in $arm-${profile}: $k"
+            throw "Unexpected pool accounting in $arm-${mode}: $k"
         }
     }
-    $result=[ordered]@{ Arm=$arm; Product=$roots[$arm]; Profile=$profile; RingBytes=$ring; Calls=$n;
+    $result=[ordered]@{ Arm=$arm; Product=$roots[$arm]; Profile=$mode; RingBytes=$ring; Calls=$n;
         Runtime=$cj.Meta.Runtime; Stage=$sw.Staging; Spill=$cw.Spill; ServerPool=$sw.Pool }
     Write-Host ('WITNESS: ' + (ConvertTo-Json -InputObject $result -Depth 10 -Compress))
     return $result
