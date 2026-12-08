@@ -1,0 +1,52 @@
+name: Verify #1144 SHM staging-head merge candidate
+on:
+  push:
+    branches: ["codex/verify-1144-shm-stage-51f28bab-c413b8ad-20261208"]
+permissions:
+  contents: read
+jobs:
+  linux-census:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-dotnet
+      - name: Run Linux tests and verify actual unit and integration census
+        run: bash eng/perf/1144-shm-stage-current/Linux-Census.sh
+      - name: Keep Linux results including failures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: shm-1144-linux-census
+          path: ${{ runner.temp }}/shm-1144-linux-census/
+  windows-direct:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-dotnet
+      - name: Focused SHM lifecycle, pool and transport tests
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./eng/perf/1144-shm-stage-current/Windows-Focused.ps1
+      - name: Same-runner 64 KiB SHM / 96 KiB payload c1 paired windows
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./eng/perf/1144-shm-stage-current/Run-Hosted.ps1 -Lane T02
+      - name: Keep all raw Windows results including failures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: shm-1144-windows-results
+          path: |
+            ${{ runner.temp }}/shm-1144-windows-focused/
+            ${{ runner.temp }}/transport-staging-fence-T02/receipts/
