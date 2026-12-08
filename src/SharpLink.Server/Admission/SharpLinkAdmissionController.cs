@@ -422,8 +422,21 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                 return ValueTask.FromResult(AdmissionDecision.Reject("partition_capacity"));
         }
 
+        AdmissionLimiterSlot failedSlot = default;
+        var triedSinglePartition = false;
+        if (partitionLease is not null && _global is null &&
+            _contracts.Count == 0 && _methods.Count == 0 &&
+            partitionLease.Runtime.TryGetSingleConcurrencySlot(out var partitionSlot))
+        {
+            triedSinglePartition = true;
+            if (AdmissionSingleSlot.TryAcquire(
+                    _kernel, partitionSlot, null, null, ref partitionLease, out var acquired, out failedSlot))
+                return ValueTask.FromResult(AdmissionDecision.Accept(acquired!));
+        }
+
+        // On a miss the request still takes ownership of the captured partition.
         var request = CreateRequest(context, partitionLease);
-        if (request.TryAcquire(_kernel, out var lease, out var failedSlot))
+        if (!triedSinglePartition && request.TryAcquire(_kernel, out var lease, out failedSlot))
             return ValueTask.FromResult(AdmissionDecision.Accept(lease!));
 
         if (!allowQueue || _maxQueuedCalls == 0)
@@ -1016,66 +1029,6 @@ internal readonly record struct AdmissionLimiterSlot(
     bool RetainOnFailure);
 
 /// <summary>Immutable per-program rule binding over independently owned stable component state.</summary>
-internal sealed class AdmissionRuleRuntime : IDisposable
-{
-    private readonly AdmissionLimiterSlot[] _slots;
-    private readonly bool _ownsStates;
-
-    private AdmissionRuleRuntime(
-        ResizableConcurrencyState? concurrency,
-        AdmissionRateState? rate,
-        string scope,
-        bool ownsStates)
-    {
-        ConcurrencyState = concurrency;
-        RateState = rate;
-        _ownsStates = ownsStates;
-        var slotCount = (concurrency is null ? 0 : 1) + (rate is null ? 0 : 1);
-        _slots = new AdmissionLimiterSlot[slotCount];
-        var index = 0;
-        if (concurrency is not null)
-            _slots[index++] = new AdmissionLimiterSlot(concurrency, scope, "concurrency", RetainOnFailure: false);
-        if (rate is not null)
-            _slots[index] = new AdmissionLimiterSlot(rate, scope, "rate", RetainOnFailure: true);
-    }
-
-    internal int SlotCount => _slots.Length;
-
-    // The captured generation owns the descriptors; the request still owns its leases.
-    internal AdmissionRequest CreatePartitionRequest(AdmissionPartitionLease partition)
-        => new(_slots, _slots.Length, partition);
-
-    internal ResizableConcurrencyState? ConcurrencyState { get; }
-
-    internal AdmissionRateState? RateState { get; }
-
-    internal AdmissionRateStateDefinition RateDefinition => RateState?.Definition ?? default;
-
-    internal object? SharedStateForTests => (object?)ConcurrencyState ?? RateState;
-
-    internal static AdmissionRuleRuntime CreateBound(
-        ResizableConcurrencyState? concurrency,
-        AdmissionRateState? rate,
-        string scope)
-        => new(concurrency, rate, scope, ownsStates: false);
-
-
-
-    internal void AppendTo(AdmissionLimiterSlot[] destination, ref int count)
-    {
-        foreach (var slot in _slots)
-            destination[count++] = slot;
-    }
-
-    public void Dispose()
-    {
-        if (!_ownsStates)
-            return;
-        ConcurrencyState?.Dispose();
-        RateState?.Dispose();
-    }
-}
-
 /// <summary>
 /// Kernel-owned selector namespace. Mutable policy targets and per-entry limiter generations change
 /// transactionally while the entry dictionary remains authoritative for selector-compatible updates.
