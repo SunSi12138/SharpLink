@@ -119,7 +119,7 @@ internal sealed partial class StreamManager
             }
             else
             {
-                lock (_gate)
+                lock (NamedRouteGate)
                 {
                     var named = _byStreamId;
                     if (named is null || !named.TryGetValue(streamId, out var current) ||
