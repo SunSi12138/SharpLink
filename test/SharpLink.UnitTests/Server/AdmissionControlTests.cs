@@ -367,61 +367,73 @@ public sealed class AdmissionControlTests
     [Arguments("sliding")]
     public async Task CompositeQueueRetryShouldNotConsumeAnUpstreamRatePermitTwice(string policy)
     {
-        var provider = new ManualTimeProvider();
-        var options = new SharpLinkAdmissionControlOptions
+        await VerifyAsync(usePartition: false);
+        await VerifyAsync(usePartition: true);
+
+        async Task VerifyAsync(bool usePartition)
         {
-            MaxQueuedCalls = 1,
-            MaxQueuedBytes = 1024,
-            MaxQueueDelay = TimeSpan.FromSeconds(1)
-        };
-        switch (policy)
-        {
-            case "token":
-                options.Global.UseTokenBucket(rate =>
-                {
-                    rate.TokenLimit = 2;
-                    rate.TokensPerPeriod = 1;
-                    rate.ReplenishmentPeriod = TimeSpan.FromMinutes(1);
-                });
-                break;
-            case "fixed":
-                options.Global.UseFixedWindow(rate =>
-                {
-                    rate.PermitLimit = 2;
-                    rate.Window = TimeSpan.FromMinutes(1);
-                });
-                break;
-            case "sliding":
-                options.Global.UseSlidingWindow(rate =>
-                {
-                    rate.PermitLimit = 2;
-                    rate.Window = TimeSpan.FromMinutes(1);
-                    rate.SegmentsPerWindow = 2;
-                });
-                break;
-            default:
-                throw new ArgumentOutOfRangeException(nameof(policy));
+            var provider = new ManualTimeProvider();
+            var options = new SharpLinkAdmissionControlOptions
+            {
+                MaxQueuedCalls = 1,
+                MaxQueuedBytes = 1024,
+                MaxQueueDelay = TimeSpan.FromSeconds(1)
+            };
+            switch (policy)
+            {
+                case "token":
+                    options.Global.UseTokenBucket(rate =>
+                    {
+                        rate.TokenLimit = 2;
+                        rate.TokensPerPeriod = 1;
+                        rate.ReplenishmentPeriod = TimeSpan.FromMinutes(1);
+                    });
+                    break;
+                case "fixed":
+                    options.Global.UseFixedWindow(rate =>
+                    {
+                        rate.PermitLimit = 2;
+                        rate.Window = TimeSpan.FromMinutes(1);
+                    });
+                    break;
+                case "sliding":
+                    options.Global.UseSlidingWindow(rate =>
+                    {
+                        rate.PermitLimit = 2;
+                        rate.Window = TimeSpan.FromMinutes(1);
+                        rate.SegmentsPerWindow = 2;
+                    });
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(policy));
+            }
+            if (usePartition)
+                options.UsePartition(static _ => "tenant", partition => partition.UseConcurrency(1));
+            else
+                options.AddContract(1, rule => rule.UseConcurrency(1));
+            await using var controller = SharpLinkAdmissionController.Create(options, [], provider);
+            var context = CreateContext();
+
+            var first = await controller.AcquireAsync(context, 1, allowQueue: true, CancellationToken.None);
+            var pending = controller.AcquireAsync(context, 1, allowQueue: true, CancellationToken.None);
+            Ensure(first.IsAcquired && !pending.IsCompleted && controller.QueuedCalls == 1 && controller.QueuedBytes == 1,
+                "downstream concurrency should queue and charge the second request");
+
+            first.Lease!.Dispose();
+            var second = await pending.AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+
+            Ensure(second.IsAcquired, "queued request should reuse its previously consumed rate permit");
+            second.Lease!.Dispose();
+            Ensure(controller.QueuedCalls == 0 && controller.QueuedBytes == 0 && controller.ActivePermits == 0,
+                "both limiter leases and the queue charge should be released");
+            var exhausted = await controller.AcquireAsync(
+                context,
+                1,
+                allowQueue: false,
+                CancellationToken.None);
+            Ensure(!exhausted.IsAcquired && exhausted.Reason == "rate",
+                "two logical requests should consume exactly two rate permits");
         }
-        options.AddContract(1, rule => rule.UseConcurrency(1));
-        await using var controller = SharpLinkAdmissionController.Create(options, [], provider);
-        var context = CreateContext();
-
-        var first = await controller.AcquireAsync(context, 1, allowQueue: true, CancellationToken.None);
-        var pending = controller.AcquireAsync(context, 1, allowQueue: true, CancellationToken.None);
-        Ensure(!pending.IsCompleted, "downstream concurrency should queue the second request");
-
-        first.Lease!.Dispose();
-        var second = await pending.AsTask();
-
-        Ensure(second.IsAcquired, "queued request should reuse its previously consumed rate permit");
-        second.Lease!.Dispose();
-        var exhausted = await controller.AcquireAsync(
-            context,
-            1,
-            allowQueue: false,
-            CancellationToken.None);
-        Ensure(!exhausted.IsAcquired && exhausted.Reason == "rate",
-            "two logical requests should consume exactly two rate permits");
     }
 
     [Test]
