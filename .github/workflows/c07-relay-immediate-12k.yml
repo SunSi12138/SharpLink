@@ -1,0 +1,37 @@
+name: C07 admitted Unary relay immediate-pass 12k pairing
+
+on:
+  push:
+    branches: [codex/verify-1001-c07-relay-12k-20261208]
+
+permissions:
+  contents: read
+
+jobs:
+  control:
+    runs-on: windows-latest
+    timeout-minutes: 27
+    strategy:
+      fail-fast: false
+      matrix:
+        pair: [observer, enqueue]
+    env:
+      DOTNET_TieredCompilation: '0'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Qualify configured immediate admission with one warm stock listener
+        shell: pwsh
+        run: ./eng/perf/c07-relay-pair/Run-ImmediatePair.ps1 -Pair '${{ matrix.pair }}'
+      - name: Preserve the stock calibration, raw CPU, latency bins and placement
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: c07-immediate-12k-${{ matrix.pair }}-${{ github.sha }}
+          path: ${{ runner.temp }}/c07-immediate-${{ matrix.pair }}/
+          retention-days: 14
+          if-no-files-found: error

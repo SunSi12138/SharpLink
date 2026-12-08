@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>SharpLink.Benchmarks</AssemblyName>
+    <RootNamespace>SharpLink.Benchmarks</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <Using Include="System.Threading" />
+    <ProjectReference Include="../../src/SharpLink.Abstractions/SharpLink.Abstractions.csproj" />
+    <ProjectReference Include="../../src/SharpLink.Runtime/SharpLink.Runtime.csproj" />
+    <ProjectReference Include="../../src/SharpLink.Client/SharpLink.Client.csproj" />
+    <ProjectReference Include="../../src/SharpLink.Server/SharpLink.Server.csproj" />
+    <ProjectReference Include="../../src/SharpLink.Sdk/SharpLink.Sdk.csproj" />
+    <ProjectReference Include="../../src/SharpLink.Generator/SharpLink.Generator.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+    <Compile Include="../SharpLink.Benchmarks/RpcAllocationBaselineFixture.cs" Link="M01/RpcAllocationBaselineFixture.cs" />
+    <Compile Include="../SharpLink.Benchmarks/RpcAllocationMeterWitness.cs" Link="M01/RpcAllocationMeterWitness.cs" />
+    <Compile Include="../../eng/perf/d03-unary-interceptor-deadline/duration-window/LatencyHistogram.cs" Link="D03/LatencyHistogram.cs" />
+    <PackageReference Include="OpenTelemetry" />
+    <PackageReference Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" VersionOverride="[1.21.0]" />
+  </ItemGroup>
+</Project>
