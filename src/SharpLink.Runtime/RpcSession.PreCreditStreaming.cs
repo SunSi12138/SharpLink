@@ -123,6 +123,9 @@ internal sealed partial class RpcSession
         }
     }
 
+    // The pump consumes this source once: directly, or through the Task that
+    // keeps ownership of the physical send after the logical call ends.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask AwaitPreCreditBudgetAndFlowCreditAsync(
         ValueTask pendingBudget,
         IRpcByteBufferWriter writer,
