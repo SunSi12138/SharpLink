@@ -26,7 +26,7 @@ internal sealed partial class SharpLinkClient
              (control.RetryGeneration is { Enabled: false } &&
               !ReferenceEquals(control.SiteForDispatch, NStudyPreparedSite.Unprepared))))
             return InvokeUnaryCoreAsync(method, request, requestCodec, responseCodec, control, cancellationToken,
-                completeLogicalWithResult: true);
+                UnaryCompletionOwner.PhysicalResult);
         try
         {
             ValueTask<TResponse> invocation;
@@ -53,9 +53,12 @@ internal sealed partial class SharpLinkClient
                 return InvokeDirectUnaryRetryAndCompleteAsync(
                     in method, in request, requestCodec, responseCodec, in control, generation, cancellationToken);
             else
-                return CompleteSingleAttemptUnaryInvocation(
-                    InvokeUnaryCoreAsync(method, request, requestCodec, responseCodec, control, cancellationToken),
-                    concurrentCalls: activeInvocations > 1);
+            {
+                if (activeInvocations > 1 && !typeof(TResponse).IsCollectible)
+                    return InvokeUnaryCoreAsync(method, request, requestCodec, responseCodec, control, cancellationToken,
+                        UnaryCompletionOwner.QueuedObserver);
+                invocation = InvokeUnaryCoreAsync(method, request, requestCodec, responseCodec, control, cancellationToken);
+            }
             return CompleteLogicalInvocation(invocation);
         }
         catch
@@ -65,35 +68,37 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private ValueTask<T> CompleteSingleAttemptUnaryInvocation<T>(ValueTask<T> invocation, bool concurrentCalls)
+    private enum UnaryCompletionOwner : byte
     {
-        if (!concurrentCalls || invocation.IsCompleted || typeof(T).IsCollectible)
-            return CompleteLogicalInvocation(invocation);
-
-        return ConcurrentUnaryLogicalCompletion<T>.Observe(this, invocation);
+        Caller,
+        PhysicalResult,
+        QueuedObserver,
     }
+
+    private ValueTask<T> CompleteQueuedUnaryInvocation<T>(ValueTask<T> invocation, RpcRequestOperation<T> operation)
+        => invocation.IsCompleted
+            ? CompleteLogicalInvocation(invocation)
+            : ConcurrentUnaryLogicalCompletion<T>.Observe(this, operation);
 
     /// <summary>
     /// Observes a single pending attempt independently of the caller, as the stock async wrapper
     /// does. Share a small result-source pool across workers so a burst can reuse more than the
     /// runtime builder's per-thread and per-core caches can supply. Physical results still retire in the observer.
     /// </summary>
-    private sealed class ConcurrentUnaryLogicalCompletion<T> : IValueTaskSource<T>
+    private sealed class ConcurrentUnaryLogicalCompletion<T> : IValueTaskSource<T>, IThreadPoolWorkItem
     {
         private const int MaxRetained = 32;
         private static readonly ConcurrentQueue<ConcurrentUnaryLogicalCompletion<T>> s_pool = new();
         private static readonly ContextCallback s_publish = static state => ((ConcurrentUnaryLogicalCompletion<T>)state!).Publish();
         private static int s_retained;
-        private readonly Action _onPhysicalCompletion;
         private ManualResetValueTaskSourceCore<T> _result;
-        private ConfiguredValueTaskAwaitable<T>.ConfiguredValueTaskAwaiter _physical;
+        private RpcRequestOperation<T>? _physical;
+        private short _physicalVersion;
         private SharpLinkClient? _owner;
         private ExecutionContext? _context;
         private int _users;
 
-        private ConcurrentUnaryLogicalCompletion() => _onPhysicalCompletion = OnPhysicalCompletion;
-
-        internal static ValueTask<T> Observe(SharpLinkClient owner, ValueTask<T> invocation)
+        internal static ValueTask<T> Observe(SharpLinkClient owner, RpcRequestOperation<T> operation)
         {
             if (s_pool.TryDequeue(out var source))
                 Interlocked.Decrement(ref s_retained);
@@ -104,14 +109,14 @@ internal sealed partial class SharpLinkClient
             source._users = 2;
             source._owner = owner;
             source._context = ExecutionContext.Capture();
-            var physical = invocation.ConfigureAwait(false).GetAwaiter();
-            source._physical = physical;
+            source._physical = operation;
+            source._physicalVersion = operation.ResultVersion;
             var result = new ValueTask<T>(source, source._result.Version);
-            physical.UnsafeOnCompleted(source._onPhysicalCompletion);
+            operation.RegisterQueuedLogicalObserver(source._physicalVersion, source);
             return result;
         }
 
-        private void OnPhysicalCompletion()
+        void IThreadPoolWorkItem.Execute()
         {
             // Restore the issuer's context on the completion worker, as the async builder does.
             var context = _context;
@@ -124,16 +129,17 @@ internal sealed partial class SharpLinkClient
 
         private void Publish()
         {
-            var physical = _physical;
+            var physical = _physical!;
+            var physicalVersion = _physicalVersion;
             var owner = _owner!;
-            _physical = default;
+            _physical = null;
             _owner = null;
             try
             {
                 T value;
                 try
                 {
-                    value = physical.GetResult();
+                    value = physical.ConsumeQueuedLogicalObserverResult(physicalVersion);
                 }
                 catch (Exception exception)
                 {

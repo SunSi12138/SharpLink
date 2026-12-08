@@ -214,8 +214,9 @@ internal sealed partial class SharpLinkClient
         IRpcCodec<TResponse> responseCodec,
         ResolvedCallControl control,
         CancellationToken cancellationToken,
-        bool completeLogicalWithResult = false)
+        UnaryCompletionOwner completionOwner = UnaryCompletionOwner.Caller)
     {
+        var completeLogicalWithResult = completionOwner == UnaryCompletionOwner.PhysicalResult;
         var logicalTransferred = false;
         try
         {
@@ -243,7 +244,7 @@ internal sealed partial class SharpLinkClient
                     responseNullable: method.ResponseNullable,
                     logicalOwner: completeLogicalWithResult ? this : null);
                 reservationOwned = false;
-                return StartUnaryCall(
+                var invocation = StartUnaryCall(
                     connection,
                     method.MethodId,
                     requestId,
@@ -253,6 +254,9 @@ internal sealed partial class SharpLinkClient
                     operation,
                     control,
                     cancellationToken);
+                return completionOwner == UnaryCompletionOwner.QueuedObserver
+                    ? CompleteQueuedUnaryInvocation(invocation, operation)
+                    : invocation;
             }
             catch (Exception exception)
             {
@@ -260,7 +264,8 @@ internal sealed partial class SharpLinkClient
                     connection!.ReleaseCallAdmissionReservation();
                 exception = ArbitrateLogicalCallFailure(control, exception);
                 outcome?.CompleteLocalFailure(exception);
-                return ValueTask.FromException<TResponse>(exception);
+                var failed = ValueTask.FromException<TResponse>(exception);
+                return completionOwner == UnaryCompletionOwner.QueuedObserver ? CompleteLogicalInvocation(failed) : failed;
             }
         }
         finally

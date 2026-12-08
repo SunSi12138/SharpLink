@@ -15,6 +15,9 @@ internal interface IRpcOperation
 
 internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperation
 {
+    private static readonly Action<object?> s_queueLogicalObserver = static observer =>
+        ThreadPool.UnsafeQueueUserWorkItem((IThreadPoolWorkItem)observer!, preferLocal: true);
+
     private ManualResetValueTaskSourceCore<T> _core;
     private IRpcCodec<T>? _codec;
     private T? _response;
@@ -119,6 +122,23 @@ internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperatio
         _core.SetException(ex);
     }
     public ValueTask<T> AsValueTask() => new(this, _core.Version);
+
+    internal short ResultVersion => _core.Version;
+
+    internal void RegisterQueuedLogicalObserver(short version, IThreadPoolWorkItem observer)
+    {
+        // This observer owns the physical result and only enqueues itself. Do not queue a
+        // delegate around that enqueue when the registration beats physical completion.
+        _core.RunContinuationsAsynchronously = false;
+        _core.OnCompleted(s_queueLogicalObserver, observer, version, ValueTaskSourceOnCompletedFlags.None);
+    }
+
+    internal T ConsumeQueuedLogicalObserverResult(short version)
+    {
+        // Restore the normal scheduling mode before this observer returns the operation.
+        _core.RunContinuationsAsynchronously = true;
+        return GetResult(version);
+    }
 
     // Set before the pending table publishes the operation. Only its terminal winner
     // can clear the owner; the application cannot consume the result before that.
