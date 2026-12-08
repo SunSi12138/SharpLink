@@ -1,0 +1,111 @@
+name: SharpLink 1133 eligibility correctness and local builder diagnostic
+on:
+  push:
+    branches: [codex/1133-pool-eligibility-isolated-20261208]
+permissions:
+  contents: read
+env:
+  BASE: ec31cd9d685d770fe2161d771dc725ed8492255e
+  SUBJECT: 75f7d3b3c5de6ef522b4b1179960494b763526c6
+  SUBJECT_TREE: 921a157f0759a843a613437b762a4ff147b9e437
+  BUILDER: src/SharpLink.Client/PlainOneWayValueTaskMethodBuilder.cs
+  FIXTURE: eng/perf/1133-eligibility
+  DOTNET_TieredCompilation: '0'
+  TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+  TUNIT_MAX_PARALLEL_TESTS: '8'
+jobs:
+  direct-correctness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        framework: [net10.0, net11.0]
+    env:
+      TFM: ${{ matrix.framework }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-dotnet
+      - name: Exact Release product, physical send ownership and real collectible unload
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "$SUBJECT^{tree}")" = "$SUBJECT_TREE"
+          test "$(git rev-parse "$SUBJECT^")" = "$BASE"
+          test "$(git diff --name-only "$BASE" "$SUBJECT")" = "$BUILDER"
+          out="$RUNNER_TEMP/eligibility-ownership"
+          mkdir -p "$out"
+          printf 'base=%s\nsubject=%s\ntree=%s\nfixture=%s\nframework=%s\n' "$BASE" "$SUBJECT" "$SUBJECT_TREE" "$(git rev-parse HEAD)" "$TFM" > "$out/pins.log"
+          dotnet --list-runtimes | tee "$out/runtimes.log"
+          git worktree add --detach "$RUNNER_TEMP/oneway-eligibility-subject" "$SUBJECT"
+          cd "$RUNNER_TEMP/oneway-eligibility-subject"
+          project=test/SharpLink.UnitTests/SharpLink.UnitTests.csproj
+          if [ "$TFM" = net11.0 ]; then
+            # Only set the test executable's target; production uses unchanged project files.
+            sed -i 's@<IsPackable>false</IsPackable>@<IsPackable>false</IsPackable><TargetFramework>net11.0</TargetFramework>@' "$project"
+          fi
+          test "$(dotnet msbuild "$project" -nologo -getProperty:TargetFramework)" = "$TFM"
+          dotnet build "$project" -c Release -v minimal --disable-build-servers 2>&1 | tee "$out/build.log"
+          grep -F "bin/Release/$TFM/SharpLink.Client.dll" "$out/build.log"
+          grep -F "bin/Release/$TFM/SharpLink.UnitTests.dll" "$out/build.log"
+          for suite in PlainOneWayDeadlineWaiterTests SharpLinkClientDeadlinePublicationTests SharpLinkClientTimeBudgetTests SendPumpPooledFlushTests SendPumpUnobservedTaskTests; do
+            dotnet test --project "$project" -c Release -f "$TFM" --no-build --treenode-filter "/*/*/$suite/*" --results-directory "$out/$suite-results" 2>&1 | tee "$out/$suite.log"
+            grep -Eiq 'total:[[:space:]]*[1-9][0-9]*' "$out/$suite.log"
+          done
+          dotnet test --project "$project" -c Release -f "$TFM" --no-build --treenode-filter "/*/*/SharpLinkClientDeadlinePublicationTests/SuspendedPlainOneWayShouldNotRootItsCollectibleRequestType" 2>&1 | tee "$out/collectible-only.log"
+          grep -Eiq 'total:[[:space:]]*1\b' "$out/collectible-only.log"
+      - name: Retain ownership evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: eligibility-oneway-direct-${{ matrix.framework }}
+          path: ${{ runner.temp }}/eligibility-ownership
+          if-no-files-found: warn
+          retention-days: 14
+  isolated-builder:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    env:
+      ORIG_RUNTIME: win-x64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-dotnet
+      - name: Compare exact linked old/new builder under true suspension on the same pinned hosted core
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Require a hosted Windows runner, never the user machine.' }
+          if ((git rev-parse "$env:SUBJECT^{tree}") -ne $env:SUBJECT_TREE -or (git rev-parse "$env:SUBJECT^") -ne $env:BASE -or (git diff --name-only $env:BASE $env:SUBJECT) -ne $env:BUILDER) { throw 'Incorrect comparative pins.' }
+          $out = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'eligibility-builder')
+          $fixture = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'same-builder-probe')
+          Copy-Item "${env:FIXTURE}/*" -Destination $fixture.FullName
+          (git show "${env:BASE}:$env:BUILDER") -creplace '^namespace SharpLink.Client;$','namespace SharpLink.ClientBaseline;' | Set-Content -LiteralPath (Join-Path $fixture.FullName 'OldBuilder.cs')
+          git show "${env:SUBJECT}:$env:BUILDER" | Set-Content -LiteralPath (Join-Path $fixture.FullName 'NewBuilder.cs')
+          @($env:BASE,$env:SUBJECT,$env:SUBJECT_TREE,(git rev-parse HEAD)) | Set-Content -LiteralPath (Join-Path $out.FullName 'pins.txt')
+          dotnet --list-runtimes | Tee-Object -FilePath (Join-Path $out.FullName 'runtimes.log')
+          $proj = Join-Path $fixture.FullName 'BuilderProbe.csproj'
+          dotnet build $proj -c Release --disable-build-servers 2>&1 | Tee-Object -FilePath (Join-Path $out.FullName 'build.log')
+          if ($LASTEXITCODE -ne 0) { throw 'Builder fixture did not build.' }
+          foreach ($framework in @('net10.0','net11.0')) {
+            $dll = Join-Path $fixture.FullName "bin/Release/$framework/BuilderProbe.dll"
+            dotnet $dll (Join-Path $out.FullName "$framework.json") 2>&1 | Tee-Object -FilePath (Join-Path $out.FullName "$framework.log")
+            if ($LASTEXITCODE -ne 0) { throw "Missing builder measurement for $framework." }
+            $env:DOTNET_JitDisasm = 'SharpLink.Client*PlainOneWayValueTaskMethodBuilder*:CanPool'
+            $env:DOTNET_JitStdOutFile = Join-Path $out.FullName "$framework-jit-canpool.txt"
+            dotnet $dll 2>&1 | Tee-Object -FilePath (Join-Path $out.FullName "$framework-controls-jit.log")
+            if ($LASTEXITCODE -ne 0) { throw "Missing JIT control for $framework." }
+            Remove-Item Env:DOTNET_JitDisasm,Env:DOTNET_JitStdOutFile
+          }
+      - name: Retain per-order raw CPU cycles and allocations
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: eligibility-same-host-builder-comparison
+          path: ${{ runner.temp }}/eligibility-builder
+          if-no-files-found: warn
+          retention-days: 14
