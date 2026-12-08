@@ -1,0 +1,40 @@
+name: CI1071 output MoveNext - latest dev and one live peer pair
+on:
+  push:
+    branches: ['codex/ci1071-output-move-single-pair-hosted-20261208']
+
+permissions:
+  contents: read
+
+jobs:
+  qualification:
+    name: Timed output moves / ${{ matrix.kind }} / ${{ matrix.profile }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 48
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        kind: [server, duplex]
+        profile: [none, sampled]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-dotnet
+      - name: Validate previously recorded product tree pair on one runner
+        env:
+          CI1071_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          CI1071_PROFILE: ${{ matrix.profile }}
+          CI1071_STREAM_KIND: ${{ matrix.kind }}
+        run: python3 -u eng/perf/ci1071-output-move-single/run_pair.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: ci1071-output-move-single-${{ matrix.kind }}-${{ matrix.profile }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/ci1071-output-move-single/
+            !${{ runner.temp }}/ci1071-output-move-single/**/control.sock
+          if-no-files-found: warn
+          retention-days: 14
