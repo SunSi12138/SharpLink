@@ -1,20 +1,58 @@
-"""Cold same-runner verification of the separate-vs-shared reader test backedges."""
+"""Read-driver verification: fixed ordinary checks, cold contrast, then the original gate."""
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 
-BASELINE = "50a4c0232159de87d54e7b0b37739c6d4ef45d6f"
-BASELINE_TREE = "26c0c1bb4c4549e7e6cbe7819afc5571e79ad853"
-CANDIDATE = "8ff655e7635ccd96967b960e5d88ef51bf0262ae"
-CANDIDATE_TREE = "d10091723f134c6999553568bbf03ac3f3e96c35"
-TEST_FILE = "test/SharpLink.UnitTests/Runtime/ReadOwnershipPipeReaderLifetimeTests.cs"
+A = "50a4c0232159de87d54e7b0b37739c6d4ef45d6f"
+A_TREE = "26c0c1bb4c4549e7e6cbe7819afc5571e79ad853"
+B = "1546aaff031c0c8def8d58bb0c2087110bac489e"
+B_TREE = "3a28f20c99fcc0b002d4162f0f8c8839d2819577"
+FIXTURE = "test/SharpLink.UnitTests/Runtime/ReadOwnershipPipeReaderLifetimeTests.cs"
 CASE = "SuccessfulSuspensionsShouldNotAllocateAfterWarmup"
-FILTER = f"/*/*/ReadOwnershipPipeReaderLifetimeTests/{CASE}"
+REGISTERED = "RegisteredConsumerSuspensionsShouldNotAllocateAfterWarmup"
 PROJECT = "test/SharpLink.UnitTests/SharpLink.UnitTests.csproj"
-ASSEMBLY = "test/SharpLink.UnitTests/bin/Release/net10.0/SharpLink.UnitTests.dll"
+DLL = "test/SharpLink.UnitTests/bin/Release/net10.0/SharpLink.UnitTests.dll"
+LEASE = "eng/send-credit-lease-race/run.py"
+FRAMEWORK = "10.0.15"
+EXACT_FULL = 2428
+ORDER = [
+    "A-normal-successful", "A-normal-registered", "A-normal-full",
+    "B-normal-successful", "B-normal-registered", "B-normal-full",
+    "B-driver-disasm", "A-cold", "B-cold", "B-cold-positive",
+    "B-original-send-credit-lease-race",
+]
+
+
+def clean_env():
+    env = os.environ.copy()
+    # Local per-child environment only; no overrides in the ordinary or gate runs.
+    for suffix in ("TieredCompilation", "TieredPGO", "TC_QuickJitForLoops",
+                   "TC_OnStackReplacement", "JitDisasm", "JitStdOutFile", "gcConcurrent"):
+        for prefix in ("DOTNET_", "COMPlus_"):
+            env.pop(prefix + suffix, None)
+    for key in ("SHARPLINK_READ_OWNERSHIP_ALLOCATION_PROBE", "SHARPLINK_READ_ALLOCATION_DIAGNOSTIC",
+                "SHARPLINK_READ_CAST_CACHE_AFTER_WARMUP", "SHARPLINK_READ_CAST_CACHE_DIAGNOSTIC",
+                "SHARPLINK_READ_DRIVER_POSITIVE", "SHARPLINK_READ_SHARED_BACKEDGE_POSITIVE"):
+        env.pop(key, None)
+    return env
+
+
+def strip_ansi(text):
+    return re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+
+
+def census(text):
+    rows = re.findall(r"(?m)^[ \t]*total:[ \t]*(\d+)[ \t]*\n"
+                      r"[ \t]*failed:[ \t]*(\d+)[ \t]*\n"
+                      r"[ \t]*succeeded:[ \t]*(\d+)[ \t]*\n"
+                      r"[ \t]*skipped:[ \t]*(\d+)[ \t]*$", text)
+    if not rows:
+        raise RuntimeError("Missing actual TUnit summary")
+    return dict(zip(("total", "failed", "succeeded", "skipped"), map(int, rows[-1])))
 
 
 def same_cold(row):
@@ -27,125 +65,182 @@ def same_cold(row):
 
 
 def main():
-    fixture = Path(__file__).resolve().parent
-    repo = fixture.parents[2]
-    out = Path(os.environ["RUNNER_TEMP"]) / "read-cast-cache"
+    tools = Path(__file__).resolve().parent
+    repo = tools.parents[2]
+    runner = Path(os.environ["RUNNER_TEMP"])
+    out = runner / "read-cast-cache"
     out.mkdir()
-    outcome = {
-        "decision": "INCOMPLETE", "baseline": BASELINE, "baselineTree": BASELINE_TREE,
-        "candidate": CANDIDATE, "candidateTree": CANDIDATE_TREE, "windows": [],
-        "layout": "1000 actual warm reads, real collectible reset, then 10000 actual reads",
-    }
+    report = {"decision": "INCOMPLETE", "order": ORDER, "ordinary": [], "cold": [],
+              "baseline": A, "baselineTree": A_TREE, "candidate": B, "candidateTree": B_TREE}
+    default_env = clean_env()
 
-    def log(name, command, *, cwd=repo, env=None, timeout=200):
-        with (out / f"{name}.log").open("w", encoding="utf-8") as file:
-            completed = subprocess.run(command, cwd=cwd, env=env, stdout=file,
-                                       stderr=subprocess.STDOUT, timeout=timeout, check=False)
-        return completed.returncode
+    def log(name, command, *, cwd=repo, env=default_env, timeout=220):
+        print(f"starting {name}", flush=True)
+        with (out / f"{name}.log").open("w", encoding="utf-8") as f:
+            p = subprocess.run(command, cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT,
+                               timeout=timeout, check=False)
+        return p.returncode
 
     def require(name, command, **kwargs):
-        if log(name, command, **kwargs) != 0:
+        if log(name, command, **kwargs):
             raise RuntimeError(f"Preparation failed: {name}")
 
-    def git(*args):
-        return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+    def git(*args, cwd=repo):
+        return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
 
-    def build(arm, revision, shared):
-        raw = out.parent / f"read-backedge-{arm}"
-        raw.mkdir()
-        archive = out.parent / f"read-backedge-{arm}.tar"
-        require(f"{arm}-export", ["git", "archive", "--format=tar", "-o", str(archive), revision])
-        require(f"{arm}-expand", ["tar", "-xf", str(archive), "-C", str(raw)])
-        overlay = ["pwsh", "-NoProfile", "-File", str(fixture / "Apply-ReadCastCache.ps1"),
-                   "-Checkout", str(raw), "-Companion", str(fixture / "ReadCastCacheAttribution.cs")]
-        if shared:
-            overlay.append("-SharedBackedge")
-        require(f"{arm}-apply", overlay)
-        require(f"{arm}-build",
-                ["dotnet", "build", PROJECT, "-c", "Release", "-m:4",
-                 "--disable-build-servers", "--nologo"], cwd=raw)
+    def checkout(label, rev):
+        raw = runner / f"read-driver-{label}"
+        require(f"{label}-checkout", ["git", "worktree", "add", "--detach", str(raw), rev])
+        if git("rev-parse", "HEAD", cwd=raw) != rev or git("status", "--porcelain", cwd=raw):
+            raise RuntimeError(f"Wrong exact checkout: {label}")
         return raw
 
-    def run_test(label, source, inject=False):
-        env = os.environ.copy()
-        # Preserve the official test's isolated GC and the default JIT. Neither
-        # arm has a timing, tiering, OSR, or disassembly override.
-        for k in ("DOTNET_TieredCompilation", "COMPlus_TieredCompilation", "DOTNET_TieredPGO",
-                  "COMPlus_TieredPGO", "DOTNET_TC_QuickJitForLoops", "COMPlus_TC_QuickJitForLoops",
-                  "COMPlus_gcConcurrent", "DOTNET_TC_OnStackReplacement", "COMPlus_TC_OnStackReplacement",
-                  "DOTNET_JitDisasm", "COMPlus_JitDisasm", "SHARPLINK_READ_ALLOCATION_DIAGNOSTIC",
-                  "SHARPLINK_READ_SHARED_BACKEDGE_POSITIVE"):
-            env.pop(k, None)
-        env.update({
-            "DOTNET_gcConcurrent": "0",
-            "SHARPLINK_READ_OWNERSHIP_ALLOCATION_PROBE": CASE,
-            "SHARPLINK_READ_CAST_CACHE_DIAGNOSTIC": "cold",
-            "SHARPLINK_READ_CAST_CACHE_AFTER_WARMUP": "1",
-        })
+    def build(label, work, *, no_restore=False):
+        cmd = ["dotnet", "build", PROJECT, "-c", "Release", "-m:4",
+               "--disable-build-servers", "--nologo"]
+        if no_restore:
+            cmd.append("--no-restore")
+        require(label, cmd, cwd=work)
+
+    def run_case(label, work, case, env=default_env, *, full=False):
+        args = ["dotnet", "--fx-version", FRAMEWORK, DLL,
+                "--results-directory", str(out / (label + "-results"))]
+        if not full:
+            args += ["--treenode-filter", f"/*/*/ReadOwnershipPipeReaderLifetimeTests/{case}"]
+        code = log(label, args, cwd=work, env=env, timeout=185 if full else 75)
+        text = strip_ansi((out / f"{label}.log").read_text(encoding="utf-8-sig"))
+        counts = census(text)
+        if counts["total"] != (EXACT_FULL if full else 1) or (
+                counts["failed"] + counts["succeeded"] + counts["skipped"] != counts["total"]):
+            raise RuntimeError(f"{label}: wrong suite or incomplete census")
+        row = {"label": label, "exit": code, **counts}
+        print(json.dumps(row), flush=True)
+        return row, text
+
+    def normal(arm, work):
+        # The normal outer test launches the untouched isolated child and
+        # verifies its runtime/zero receipt; no artificial reset or injection.
+        for label, case in (("successful", CASE), ("registered", REGISTERED)):
+            row, _ = run_case(f"{arm}-normal-{label}", work, case)
+            report["ordinary"].append(row)
+        row, _ = run_case(f"{arm}-normal-full", work, None, full=True)
+        report["ordinary"].append(row)
+
+    def driver_disasm(work):
+        env = dict(default_env, DOTNET_gcConcurrent="0",
+                   SHARPLINK_READ_OWNERSHIP_ALLOCATION_PROBE=CASE,
+                   DOTNET_JitDisasm="*MeasureWarmSuspensionsWithoutCollection*",
+                   DOTNET_JitStdOutFile=str(out / "B-driver.asm"))
+        row, _ = run_case("B-driver-disasm", work, CASE, env)
+        target = out / "B-driver.asm"
+        asm = target.read_text(encoding="utf-8") if target.exists() else ""
+        headers = [line for line in asm.splitlines() if "Assembly listing for method" in line]
+        report["disassembly"] = {
+            "driverHeaders": headers, "caseExit": row["exit"],
+            "driverNoOsr": len(headers) == 1
+            and "ReadOwnershipPipeReaderLifetimeTests:MeasureWarmSuspensionsWithoutCollection" in headers[0]
+            and "OSR" not in asm and "CORINFO_HELP_PATCHPOINT" not in asm,
+        }
+
+    def cold(label, work, inject=False):
+        env = dict(default_env, DOTNET_gcConcurrent="0",
+                   SHARPLINK_READ_OWNERSHIP_ALLOCATION_PROBE=CASE,
+                   SHARPLINK_READ_CAST_CACHE_DIAGNOSTIC="cold",
+                   SHARPLINK_READ_CAST_CACHE_AFTER_WARMUP="1")
         if inject:
-            env["SHARPLINK_READ_SHARED_BACKEDGE_POSITIVE"] = "1"
-        code = log(label, ["dotnet", "--fx-version", "10.0.15", ASSEMBLY,
-                           "--treenode-filter", FILTER, "--results-directory", str(out / (label + "-results"))],
-                   cwd=source, env=env, timeout=75)
-        text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "",
-                      (out / f"{label}.log").read_text(encoding="utf-8-sig"))
-        rows = [line for line in text.splitlines() if line.startswith("READ_CAST_CACHE|")]
-        if len(rows) != 1 or re.search(r"^\s+total:\s+1\s*$", text, re.MULTILINE) is None:
-            raise RuntimeError(f"{label} did not produce exactly one receipt from the targeted test, exit={code}")
-        fields = dict(piece.split("=", 1) for piece in rows[0].split("|")[1:])
+            env["SHARPLINK_READ_DRIVER_POSITIVE"] = "1"
+        row, text = run_case(label, work, CASE, env)
+        lines = [line for line in text.splitlines() if line.startswith("READ_CAST_CACHE|")]
+        if len(lines) != 1:
+            raise RuntimeError(f"{label}: expected one cold diagnosis receipt")
+        fields = dict(piece.split("=", 1) for piece in lines[0].split("|")[1:])
         for k in ("full", "afterGc", "afterRegion", "afterWarmup", "entry", "start",
                   "end", "raw", "warm", "casts", "thread", "endThread", "existingPositive"):
             fields[k] = int(fields[k])
         for k in ("collectibleGone", "warmChanged", "rawChanged", "sameResetAsEntry", "warmBeforeReset"):
             if fields[k] not in ("True", "False"):
-                raise RuntimeError(f"Invalid boolean: {label} {k}")
+                raise RuntimeError(f"{label}: invalid {k}")
             fields[k] = fields[k] == "True"
-        if fields["mode"] != "cold" or fields["runtime"] != "10.0.15" or fields["arch"] != "X64" or (
-            not fields["warmBeforeReset"]
-        ):
-            raise RuntimeError(f"Wrong effective process or diagnostic mode: {label}")
+        if fields["mode"] != "cold" or not fields["warmBeforeReset"] or (
+                fields["runtime"] != FRAMEWORK or fields["arch"] != "X64"):
+            raise RuntimeError(f"{label}: wrong runtime or effective diagnostic")
         if fields["raw"] == 0:
-            if code != 0 or f"READ_OWNERSHIP_ALLOCATION_ZERO|case={CASE}" not in text:
-                raise RuntimeError(f"{label}: zero counter did not satisfy the actual unchanged test")
-        elif code != 2 or f"successful suspended read/release must allocate 0 bytes, got {fields['raw']}" not in text:
-            raise RuntimeError(f"{label}: nonzero counter did not fail the actual unchanged test")
-        row = {"label": label, "osr": "default", "injected": inject, "exit": code, **fields}
-        outcome["windows"].append(row)
+            if row["exit"] != 0 or row["succeeded"] != 1 or (
+                    f"READ_OWNERSHIP_ALLOCATION_ZERO|case={CASE}" not in text):
+                raise RuntimeError(f"{label}: raw zero did not pass the unchanged assertion")
+        elif row["exit"] != 2 or row["failed"] != 1 or (
+                f"successful suspended read/release must allocate 0 bytes, got {fields['raw']}" not in text):
+            raise RuntimeError(f"{label}: nonzero was not rejected by the unchanged assertion")
+        row.update(fields, injected=inject)
+        report["cold"].append(row)
         print(json.dumps(row), flush=True)
         return row
 
     try:
-        outcome["fixture"] = git("rev-parse", "HEAD")
-        outcome["runner"] = {k: os.environ.get(k) for k in
-                             ("RUNNER_OS", "RUNNER_ARCH", "ImageOS", "ImageVersion", "GITHUB_RUN_ID")}
+        report["fixture"] = git("rev-parse", "HEAD")
+        report["runner"] = {k: os.environ.get(k) for k in
+                            ("RUNNER_OS", "RUNNER_ARCH", "ImageOS", "ImageVersion", "GITHUB_RUN_ID")}
+        (out / "fixed-order.json").write_text(json.dumps(ORDER, indent=2) + "\n", encoding="utf-8")
         if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or os.environ.get("RUNNER_OS") != "Linux":
-            raise RuntimeError("The paired lane is only for GitHub-hosted Linux.")
-        if (git("rev-parse", BASELINE + "^{tree}") != BASELINE_TREE
-                or git("rev-parse", CANDIDATE + "^{tree}") != CANDIDATE_TREE
-                or git("show", "-s", "--format=%P", CANDIDATE) != BASELINE
-                or git("diff", "--name-only", BASELINE, CANDIDATE) != TEST_FILE):
-            raise RuntimeError("The exact parent, trees and test-only delta must match")
-        require("unchanged-fixture-product", ["git", "diff", "--exit-code", CANDIDATE, "HEAD", "--",
-                                             "src", "test/SharpLink.UnitTests"])
+            raise RuntimeError("This exact verification requires the same hosted Linux class.")
+        if (git("rev-parse", A + "^{tree}") != A_TREE or git("rev-parse", B + "^{tree}") != B_TREE
+                or git("show", "-s", "--format=%P", B) != A or git("diff", "--numstat", A, B) != f"1\t0\t{FIXTURE}"):
+            raise RuntimeError("Wrong exact one-annotation candidate")
+        require("candidate-tree-content", ["git", "diff", "--exit-code", B, "HEAD", "--", "src", "test/SharpLink.UnitTests"])
+        require("runtimes", ["dotnet", "--list-runtimes"])
         require("runtime-info", ["dotnet", "--info"])
+        runtimes = (out / "runtimes.log").read_text(encoding="utf-8")
+        net10 = [int(v) for v in re.findall(r"^Microsoft\.NETCore\.App 10\.0\.(\d+)\s", runtimes, re.MULTILINE)]
+        if not net10 or max(net10) != 15:
+            raise RuntimeError("The actual original gate/child host would not naturally select .NET 10.0.15.")
         (out / "candidate.patch").write_bytes(subprocess.check_output(
-            ["git", "diff", "--no-ext-diff", "--binary", BASELINE, CANDIDATE], cwd=repo))
-        a = run_test("baseline-cold", build("A", BASELINE, False))
-        b_src = build("B", CANDIDATE, True)
-        b = run_test("candidate-cold", b_src)
-        p = run_test("candidate-positive", b_src, inject=True)
-        outcome["baselineMatched"] = same_cold(a) and a["end"] == 24582 and a["rawChanged"] and a["raw"] == 98352
-        outcome["candidateMatched"] = same_cold(b) and b["end"] == 18 and not b["rawChanged"] and b["raw"] == 0
-        outcome["positiveMatched"] = same_cold(p) and p["end"] == 18 and not p["rawChanged"] and p["raw"] == 152
-        outcome["decision"] = ("SHARED_BACKEDGE_COLD_QUALIFIED" if all(
-            outcome[k] for k in ("baselineMatched", "candidateMatched", "positiveMatched"))
-            else "SHARED_BACKEDGE_COLD_NOT_QUALIFIED")
+            ["git", "diff", "--no-ext-diff", "--binary", A, B], cwd=repo))
+        a = checkout("A", A)
+        build("A-exact-build", a)
+        normal("A", a)
+        b = checkout("B", B)
+        build("B-exact-build", b)
+        normal("B", b)
+        driver_disasm(b)
+        for arm, work in (("A", a), ("B", b)):
+            require(f"{arm}-overlay", ["pwsh", "-NoProfile", "-File", str(tools / "Apply-ReadCastCache.ps1"),
+                                      "-Checkout", str(work), "-Companion", str(tools / "ReadCastCacheAttribution.cs")])
+            build(f"{arm}-overlay-build", work, no_restore=True)
+        original = cold("A-cold", a)
+        candidate = cold("B-cold", b)
+        positive = cold("B-cold-positive", b, inject=True)
+        report["checks"] = {
+            "baselineCold": same_cold(original) and original["raw"] == 98352 and original["end"] == 24582 and original["rawChanged"],
+            "candidateCold": same_cold(candidate) and candidate["raw"] == 0 and candidate["end"] == 18 and not candidate["rawChanged"],
+            "candidatePositive": same_cold(positive) and positive["raw"] == 152 and positive["end"] == 18 and not positive["rawChanged"],
+            "normalCandidate": all(r["exit"] == 0 and r["succeeded"] == r["total"]
+                                   for r in report["ordinary"] if r["label"].startswith("B-")),
+            "driverNoOsr": report["disassembly"]["driverNoOsr"],
+        }
+        if not all(report["checks"].values()):
+            report["decision"] = "DRIVER_CANDIDATE_NOT_QUALIFIED"
+            report["originalGate"] = {"status": "not-run", "reason": "a prerequisite failed; do not rerun the full gate blindly"}
+            return
+        gate = checkout("B-gate", B)
+        gate_out = out / "original-send-credit-lease-race"
+        # Exact original workflow driver and original old/current controls, on
+        # the pristine candidate graph, with no attribution overlay.
+        code = log("B-original-send-credit-lease-race",
+                   [sys.executable, str(gate / LEASE), "--out", str(gate_out)],
+                   cwd=gate, timeout=900)
+        path = gate_out / "result.json"
+        value = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"status": "missing-result"}
+        report["originalGate"] = {"exit": code, **value}
+        qualified = (code == 0 and value.get("status") == "expected-old-red-and-current-green-passed"
+                     and value.get("currentFocusedRuns") == value.get("currentFullRuns") == 4
+                     and value.get("fullTestsPerRun") == 2436)
+        report["decision"] = "DRIVER_AND_ORIGINAL_GATE_QUALIFIED" if qualified else "ORIGINAL_GATE_RED"
     except Exception as error:
-        outcome["error"] = str(error)
+        report["error"] = str(error)
         raise
     finally:
-        (out / "result.json").write_text(json.dumps(outcome, indent=2) + "\n", encoding="utf-8")
-        print(json.dumps({"decision": outcome["decision"], "windows": len(outcome["windows"])}), flush=True)
+        (out / "result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps({"decision": report["decision"], "order": ORDER}), flush=True)
 
 
 if __name__ == "__main__":
