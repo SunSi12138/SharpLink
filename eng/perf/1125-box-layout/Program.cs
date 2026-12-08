@@ -24,7 +24,7 @@ internal static class Program
 
     private static int StructBytes(Type t) => (int)UnsafeSize.MakeGenericMethod(t).Invoke(null, null)!;
 
-    // Allocate the actual sealed/closed CLR class, not a guessed object header.
+    // Allocate the actual closed CLR class, not a guessed object header.
     // An uninitialized box is never consumed as a task and never runs MoveNext.
     // Two warmed runs must each give one integral, identical size.
     [MethodImpl(MethodImplOptions.NoInlining)]
