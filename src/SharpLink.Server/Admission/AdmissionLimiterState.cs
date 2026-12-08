@@ -80,28 +80,24 @@ internal sealed class ResizableConcurrencyState : RateLimiter
     protected override RateLimitLease AttemptAcquireCore(int permitCount)
     {
         ValidatePermitCount(permitCount);
-
-        if (Volatile.Read(ref _fastRejectUnavailable) != 0)
-            return FailedLease.Instance;
-
-        return AttemptAcquireStableCore();
+        return TryReserveImmediatePermit() ? new ConcurrencyLease(this) : FailedLease.Instance;
     }
 
-    private RateLimitLease AttemptAcquireStableCore()
+    // The caller must transfer a successful reservation to a single release owner.
+    internal bool TryReserveImmediatePermit()
     {
+        if (Volatile.Read(ref _fastRejectUnavailable) != 0)
+            return false;
         BeforeAttemptAcquireForTests?.Invoke();
 
         lock (_gate)
         {
-            if (_disposed != 0)
-                return FailedLease.Instance;
-
-            if (_waitingCount != 0 || _active >= _permitLimit)
-                return FailedLease.Instance;
+            if (_disposed != 0 || _waitingCount != 0 || _active >= _permitLimit)
+                return false;
 
             _active++;
             RefreshFastRejectStateLocked();
-            return new ConcurrencyLease(this);
+            return true;
         }
     }
 
@@ -244,7 +240,7 @@ internal sealed class ResizableConcurrencyState : RateLimiter
         CompleteFailed(failed);
     }
 
-    private void ReleasePermit()
+    internal void ReleasePermit()
     {
         lock (_gate)
         {
