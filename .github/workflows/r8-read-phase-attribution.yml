@@ -1,6 +1,6 @@
-name: Historical R8 Read Phase Allocation Attribution
+name: Validate clean dual .NET 10 SDK installation
 
-# Historical protocol only; run the original immutable source/driver snapshot.
+# Temporary diagnostic only on the existing validation branch.
 on:
   workflow_dispatch:
 
@@ -8,28 +8,62 @@ permissions:
   contents: read
 
 jobs:
-  full-suite-phase:
-    runs-on: ubuntu-latest
-    timeout-minutes: 100
-    strategy:
-      fail-fast: false
-      matrix:
-        tier: ['0', '1']
+  clean-dotnet-root:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      DOTNET_INSTALL_DIR: ${{ runner.temp }}/dual-sdk-install
+      DOTNET_MULTILEVEL_LOOKUP: '0'
+      DOTNET_NOLOGO: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: b8a8df99d0df7d549b6c9bae7baad3d1919cfc42
-          fetch-depth: 0
-      - uses: ./.github/actions/setup-dotnet
-      - name: Validate exact phase ledger
-        run: python3 eng/perf/d03-unary-interceptor-deadline/read-phase-attribution/run_read_phase.py --self-test
-      - name: Fixed full-suite original and phase-instrumented arms
-        run: python3 eng/perf/d03-unary-interceptor-deadline/read-phase-attribution/run_read_phase.py --tier "${{ matrix.tier }}" --output "$RUNNER_TEMP/r8-read-phase"
-      - name: Preserve all exact counters, original failures and traces
+          persist-credentials: false
+      - name: Check that the isolated SDK root does not exist
+        shell: bash
+        run: |
+          test ! -e "$DOTNET_INSTALL_DIR"
+          mkdir -p "$RUNNER_TEMP/dual-sdk-receipt"
+          printf 'clean_before_install=%s\n' "$DOTNET_INSTALL_DIR" | tee "$RUNNER_TEMP/dual-sdk-receipt/initial.log"
+      - name: Recreate the repository runner SDK without system SDK fallback
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          dotnet-version: '11.0.101'
+      - name: Install both .NET 10 SDKs through the exact shared action
+        uses: ./.github/actions/setup-dotnet
+      - name: Verify root, pack files and exact SDK resolution
+        shell: bash
+        run: |
+          {
+            printf 'checkout=%s\n' "$(git rev-parse HEAD)"
+            resolved_host="$(realpath "$(command -v dotnet)")"
+            printf 'dotnet=%s\n' "$resolved_host"
+            test "$resolved_host" = "$(realpath "$DOTNET_INSTALL_DIR/dotnet")"
+            repo_sdk="$(dotnet --version)"
+            printf 'repository_sdk=%s\n' "$repo_sdk"
+            test "$repo_sdk" = '11.0.101'
+            for sdk in 10.0.115 10.0.116; do
+              consumer="$RUNNER_TEMP/dual-sdk-exact-$sdk"
+              mkdir -p "$consumer"
+              printf '{"sdk":{"version":"%s","rollForward":"disable","allowPrerelease":false}}\n' "$sdk" > "$consumer/global.json"
+              resolved="$(cd "$consumer" && dotnet --version)"
+              printf 'exact_consumer_%s=%s\n' "$sdk" "$resolved"
+              test "$resolved" = "$sdk"
+            done
+            for runtime in 10.0.15 10.0.16; do
+              pack="$DOTNET_INSTALL_DIR/packs/Microsoft.NETCore.App.Host.linux-x64/$runtime/runtimes/linux-x64/native/apphost"
+              clr="$DOTNET_INSTALL_DIR/shared/Microsoft.NETCore.App/$runtime/libcoreclr.so"
+              test -f "$pack"
+              test -f "$clr"
+              printf 'apphost=%s\ncoreclr=%s\n' "$pack" "$clr"
+            done
+            dotnet --info
+          } | tee "$RUNNER_TEMP/dual-sdk-receipt/toolchain.log"
+      - name: Retain the clean install receipt
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: r8-read-phase-tier${{ matrix.tier }}-b8a8df99d0df7d549b6c9bae7baad3d1919cfc42-attempt${{ github.run_attempt }}
-          path: ${{ runner.temp }}/r8-read-phase/
+          name: dual-sdk-clean-root
+          path: ${{ runner.temp }}/dual-sdk-receipt/
           if-no-files-found: warn
-          retention-days: 30
+          retention-days: 14
