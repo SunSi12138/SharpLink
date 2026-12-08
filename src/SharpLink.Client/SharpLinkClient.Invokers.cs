@@ -118,7 +118,14 @@ internal sealed partial class SharpLinkClient
             else if (interceptors.Count != 0)
                 invocation = InvokeClientStreamingInterceptedAsync(method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken);
             else
+            {
                 invocation = InvokeClientStreamingCoreAsync(method, request, requestCodec, responseCodec, streams, control, cancellationToken);
+                // The core can have suspended and published its pooled source by now.
+                // Consume that source inside the logical observer even on the completed path.
+                return invocation.IsCompleted || typeof(TResponse).IsCollectible
+                    ? AwaitLogicalInvocationAsync(invocation)
+                    : AwaitPooledLogicalInvocationAsync(invocation);
+            }
             return CompleteLogicalInvocation(invocation);
         }
         catch
@@ -365,14 +372,15 @@ internal sealed partial class SharpLinkClient
     }
 
     private static SharpLinkException ExpirePublishedPlainOneWay(
-        Task emissionTask,
+        Task? emissionTask,
         ClientConnection connection,
         long requestId,
         ResolvedCallControl control)
     {
-        // The accepted frame remains owned by the transport; observe a fault
-        // even if the caller stops waiting before it finishes.
-        ObserveAbandonedEmission(emissionTask);
+        // The accepted frame remains owned by the transport. The direct slot
+        // observes the pump result itself; a fallback Task can still fault late.
+        if (emissionTask is not null)
+            ObserveAbandonedEmission(emissionTask);
         _ = control.LogicalCall?.TryClaimDeadline();
         // This shape has no pending entry to publish Cancel. Its Request was
         // already queued ahead of the Cancel we publish here.
@@ -493,32 +501,49 @@ internal sealed partial class SharpLinkClient
         {
             try
             {
-                var emission = SendRpcCall(
-                    connection.Session,
-                    control.SiteForDispatch.RequireRoute(connection),
-                    method.MethodId,
-                    requestId,
-                    flags,
-                    request,
-                    requestCodec,
-                    control.Deadline,
-                    control.Metadata,
-                    observeEmission: control.Deadline.HasValue,
-                    cancellationToken: CancellationToken.None,
-                    publicationTable: null);
-                if (control.Deadline.HasValue)
+                var timed = control.Deadline.HasValue;
+                var waiter = timed ? connection.TryReservePlainOneWayDeadlineWaiter(control.Deadline) : null;
+                ValueTask emission;
+                try
                 {
-                    // No pending entry enforces a plain OneWay deadline. Race
-                    // the original physical completion in this state machine.
-                    var emissionTask = emission.AsTask();
+                    emission = SendRpcCall(
+                        connection.Session,
+                        control.SiteForDispatch.RequireRoute(connection),
+                        method.MethodId,
+                        requestId,
+                        flags,
+                        request,
+                        requestCodec,
+                        control.Deadline,
+                        control.Metadata,
+                        observeEmission: timed,
+                        cancellationToken: CancellationToken.None,
+                        publicationTable: null,
+                        directCompletion: waiter);
+                }
+                catch
+                {
+                    waiter?.SkipWait(frameAccepted: false);
+                    throw;
+                }
+                if (timed)
+                {
+                    // No pending entry enforces a plain OneWay deadline. Arm
+                    // the wait only after the Request has entered the normal FIFO.
+                    var emissionTask = waiter is null ? emission.AsTask() : null;
                     var remaining = control.Deadline.GetRemaining(_runtimeContext.TimeProvider);
                     if (remaining <= TimeSpan.Zero)
+                    {
+                        waiter?.SkipWait(frameAccepted: true);
                         throw ExpirePublishedPlainOneWay(emissionTask, connection, requestId, control);
+                    }
 
                     try
                     {
-                        await connection.WaitForPlainOneWayEmissionAsync(emissionTask, control.Deadline, remaining)
-                            .ConfigureAwait(false);
+                        var wait = waiter is not null
+                            ? waiter.WaitForAcceptedFrameAsync()
+                            : new ValueTask(emissionTask!.WaitAsync(remaining, _runtimeContext.TimeProvider));
+                        await wait.ConfigureAwait(false);
                     }
                     catch (TimeoutException)
                     {
@@ -683,6 +708,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
+    [AsyncMethodBuilder(typeof(CollectibleAwarePoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<TResponse> InvokeClientStreamingCoreAsync<TRequest, TResponse, TStreams>(
         RpcMethodDescriptor method,
         TRequest request,
@@ -754,7 +780,8 @@ internal sealed partial class SharpLinkClient
                     // its pending entry, so the emission wait has to observe the token that entry
                     // cancels when it reaches a terminal reason.
                     cancellationToken: streamCancellationToken,
-                    publicationTable: connection.PendingCalls).ConfigureAwait(false);
+                    publicationTable: connection.PendingCalls,
+                    useInputHeadReceipt: true).ConfigureAwait(false);
                 var producerTask = RunGeneratedClientStreamsAsync(connection, streams, requestId, admission, producerLease);
                 producerLease = default;
                 admission = null;
@@ -902,7 +929,8 @@ internal sealed partial class SharpLinkClient
                     observeEmission: control.Deadline.HasValue,
                     // The pending entry must release a stalled head when this call ends.
                     cancellationToken: admission.Token,
-                    publicationTable: connection.PendingCalls);
+                    publicationTable: connection.PendingCalls,
+                    useInputHeadReceipt: true);
                 // Only the producer's live owners cross the asynchronous boundary.
                 var pump = RunDuplexProducerAsync(dispatcher, registrationLease, connection, requestId,
                     admission, producerLease, streams, emission);
