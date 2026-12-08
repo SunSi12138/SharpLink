@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using System.Threading.RateLimiting;
 
 namespace SharpLink.Server;
@@ -481,27 +482,33 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
         RpcDeadline deadline,
         CancellationToken cancellationToken)
     {
-        var started = _timeProvider.GetTimestamp();
-        var queueDeadline = RpcDeadline.Create(
-            _maxQueueDelay,
-            started,
-            _timeProvider.TimestampFrequency);
-        var deadlineLimitsWait =
-            deadline.HasValue && deadline.WouldExpireBeforeOrAt(_maxQueueDelay, _timeProvider);
-        var waitDeadline = deadlineLimitsWait ? deadline : queueDeadline;
-        var waitDelay = waitDeadline.GetRemaining(_timeProvider);
-        using var timeoutCancellation = waitDelay <= TimeSpan.Zero
-            ? new CancellationTokenSource()
-            : new CancellationTokenSource(waitDelay, _timeProvider);
-        if (waitDelay <= TimeSpan.Zero)
-            timeoutCancellation.Cancel();
-        using var waitCancellation = CancellationTokenSource.CreateLinkedTokenSource(
-            cancellationToken,
-            _kernel.DrainingToken,
-            timeoutCancellation.Token);
-
+        long started = 0;
+        CancellationTokenSource? timeoutCancellation = null;
+        CancellationTokenSource? waitCancellation = null;
+        AdmissionLease? acceptedLease = null;
         try
         {
+            // The retained queue slot belongs to this method before it samples
+            // the clock or arms a potentially user-supplied timer.
+            started = _timeProvider.GetTimestamp();
+            var queueDeadline = RpcDeadline.Create(
+                _maxQueueDelay,
+                started,
+                _timeProvider.TimestampFrequency);
+            var deadlineLimitsWait =
+                deadline.HasValue && deadline.WouldExpireBeforeOrAt(_maxQueueDelay, _timeProvider);
+            var waitDeadline = deadlineLimitsWait ? deadline : queueDeadline;
+            var waitDelay = waitDeadline.GetRemaining(_timeProvider);
+            timeoutCancellation = waitDelay <= TimeSpan.Zero
+                ? new CancellationTokenSource()
+                : new CancellationTokenSource(waitDelay, _timeProvider);
+            if (waitDelay <= TimeSpan.Zero)
+                timeoutCancellation.Cancel();
+            waitCancellation = CancellationTokenSource.CreateLinkedTokenSource(
+                cancellationToken,
+                _kernel.DrainingToken,
+                timeoutCancellation.Token);
+
             while (true)
             {
                 RateLimitLease waitedLease;
@@ -533,7 +540,19 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                     return RejectExpiredAdmissionWait(failedSlot, deadlineLimitsWait);
                 }
 
-                if (waitDeadline.IsExpired(_timeProvider))
+                bool expired;
+                try
+                {
+                    expired = waitDeadline.IsExpired(_timeProvider);
+                }
+                catch
+                {
+                    // The limiter has returned ownership, but the request has not taken it yet.
+                    waitedLease.Dispose();
+                    throw;
+                }
+
+                if (expired)
                 {
                     waitedLease.Dispose();
                     return RejectExpiredAdmissionWait(failedSlot, deadlineLimitsWait);
@@ -558,19 +577,59 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                         _kernel,
                         failedSlot.Limiter,
                         waitedLease,
-                        out var lease,
+                        out acceptedLease,
                         out failedSlot))
                 {
-                    return AdmissionDecision.Accept(lease!);
+                    return AdmissionDecision.Accept(acceptedLease!);
                 }
             }
         }
         finally
         {
-            _kernel.ReleaseQueue(retainedBytes);
-            SharpLinkTelemetry.RecordAdmissionQueueDuration(
-                _timeProvider.GetElapsedTime(started));
-            request.Dispose();
+            Exception? queueDurationClockFailure = null;
+            try
+            {
+                using var timeoutToDispose = timeoutCancellation;
+                using var waitToDispose = waitCancellation;
+                try
+                {
+                    _kernel.ReleaseQueue(retainedBytes);
+                    if (waitCancellation is not null)
+                    {
+                        TimeSpan elapsed;
+                        try
+                        {
+                            elapsed = _timeProvider.GetElapsedTime(started);
+                        }
+                        catch (Exception exception) when (acceptedLease is not null)
+                        {
+                            queueDurationClockFailure = exception;
+                            throw;
+                        }
+
+                        SharpLinkTelemetry.RecordAdmissionQueueDuration(elapsed);
+                    }
+                }
+                finally
+                {
+                    request.Dispose();
+                }
+            }
+            catch (Exception) when (waitCancellation is null)
+            {
+                // Initialization is already faulting. Do not let a second provider
+                // failure from request or timer teardown replace that exception.
+            }
+            finally
+            {
+                if (queueDurationClockFailure is not null)
+                {
+                    // The fault prevents the pending return from publishing this
+                    // lease. Teardown must return it without replacing that fault.
+                    try { acceptedLease!.Dispose(); }
+                    finally { ExceptionDispatchInfo.Throw(queueDurationClockFailure); }
+                }
+            }
         }
     }
 
@@ -721,8 +780,16 @@ internal sealed class AdmissionLease : IDisposable
             for (var index = leases.Length - 1; index >= 0; index--)
                 leases[index]?.Dispose();
         }
-        Interlocked.Exchange(ref _partition, null)?.Dispose();
-        owner.OnLeaseDisposed();
+        try
+        {
+            Interlocked.Exchange(ref _partition, null)?.Dispose();
+        }
+        finally
+        {
+            // Partition cleanup can read a user-supplied clock. A fault cannot
+            // keep the owner's final permit counted after it has been released.
+            owner.OnLeaseDisposed();
+        }
     }
 }
 
@@ -1232,38 +1299,6 @@ internal sealed partial class AdmissionPartitionPool : IDisposable
         lease.Dispose();
     }
 
-    internal void Release(AdmissionPartitionRuntimeGeneration generation)
-    {
-        var entry = generation.Entry!;
-        List<IDisposable>? dispose = null;
-        lock (_gate)
-        {
-            if (--generation.References < 0)
-                throw new InvalidOperationException("Admission partition runtime generation reference count underflowed.");
-            if (--entry.References < 0)
-                throw new InvalidOperationException("Admission partition reference count underflowed.");
-
-            CollectRetiredGenerationsLocked(entry, ref dispose);
-            CollectRetiredPoliciesLocked();
-            var now = _timeProvider.GetTimestamp();
-            if (entry.References == 0)
-            {
-                entry.IdleSince = now;
-                entry.IsIdle = true;
-                if (!_hasIdleExpiryHint)
-                {
-                    _earliestIdleSince = now;
-                    _hasIdleExpiryHint = true;
-                }
-            }
-            CollectIdleEntriesIfDueLocked(
-                now,
-                stopAfterOne: false,
-                ref dispose);
-        }
-        DisposeStates(dispose);
-    }
-
     internal void CommitUpdate(
         AdmissionPartitionPolicyGeneration sourcePolicy,
         AdmissionPartitionPolicyGeneration targetPolicy,
@@ -1615,17 +1650,6 @@ internal sealed partial class AdmissionPartitionPool : IDisposable
         }
     }
 
-    private void CollectIdleEntriesIfDueLocked(
-        long now,
-        bool stopAfterOne,
-        ref List<IDisposable>? dispose)
-    {
-        if (!_hasIdleExpiryHint ||
-            _timeProvider.GetElapsedTime(_earliestIdleSince, now) < _options.IdleTimeout)
-            return;
-        CollectIdleEntriesLocked(now, stopAfterOne, ref dispose);
-    }
-
     private void CollectIdleEntriesLocked(
         long now,
         bool stopAfterOne,
@@ -1850,6 +1874,7 @@ internal sealed class AdmissionPartitionEntry
     internal int References;
     internal long IdleSince;
     internal bool IsIdle;
+    internal bool IdleTimestampPending;
 }
 
 internal sealed class AdmissionPartitionRuntimeGeneration(
