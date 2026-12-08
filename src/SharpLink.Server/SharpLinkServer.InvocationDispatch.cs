@@ -187,8 +187,12 @@ internal sealed partial class SharpLinkServer
                     if (handoff.Enabled && !isCompressed && descriptor.Kind == RpcMethodKind.Unary &&
                         !moduleCancellation.CanBeCanceled && !admissionTask.IsCompleted)
                     {
-                        admittedCallState.ArmDetachedResponse();
+                        var work = new QueuedRpcDispatchWork(admissionTask, queuedRetainedPayload!, connection, flags,
+                            requestCancellationMap, serverLoopToken, admissionProgram, facts, moduleCancellation);
+                        admittedCallState.PrepareQueuedRpcDispatch(in work);
                         handoff.State = admittedCallState;
+                        handoff.QueuedAdmission = true;
+                        return default;
                     }
                     return AwaitRpcAdmissionAsync(
                         admissionTask,
