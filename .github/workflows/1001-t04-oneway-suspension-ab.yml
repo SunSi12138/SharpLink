@@ -1,0 +1,34 @@
+name: T04 direct OneWay suspension builder hosted paired
+on:
+  push:
+    branches: [codex/1133-direct-oneway-paired-20261208]
+permissions:
+  contents: read
+jobs:
+  paired:
+    name: Windows SHM ${{ matrix.lane }}
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [T04]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-dotnet
+      - name: Same-runner A/B and B/A
+        run: ./eng/perf/1001-t04-oneway-suspension/Run-Hosted.ps1 -Lane ${{ matrix.lane }}
+      - name: Preserve raw successes and failures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: transport-oneway-suspension-direct-${{ matrix.lane }}
+          path: ${{ runner.temp }}/transport-oneway-suspension-direct-${{ matrix.lane }}/receipts/
+          if-no-files-found: warn
+          retention-days: 14
