@@ -197,7 +197,7 @@ internal sealed partial class RpcSession
 
     internal bool TryEnqueueNStudyRequest(NStudyClientRoute route, IRpcByteBufferWriter writer,
         bool observeEmission, CancellationToken ct, IRequestEmissionFailureObserver? observer,
-        out ValueTask emission, out Exception? rejection)
+        out ValueTask emission, out Exception? rejection, bool useInputHeadReceipt = false)
     {
         if (!route.TryEnter(this))
         {
@@ -208,7 +208,8 @@ internal sealed partial class RpcSession
         }
         try
         {
-            return TryEnqueuePreparedFrame(writer, observeEmission, ct, observer, out emission, out rejection);
+            return TryEnqueuePreparedFrame(writer, observeEmission, ct, observer, out emission, out rejection,
+                useInputHeadReceipt);
         }
         finally { route.Leave(); }
     }
