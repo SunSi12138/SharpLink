@@ -362,6 +362,8 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
 
     internal AdmissionPartitionPool? PartitionStateForTests => _partitions;
 
+    internal bool QueueConfigured => _maxQueuedCalls != 0;
+
     internal int MaxQueuedCallsForTests => _maxQueuedCalls;
     internal long MaxQueuedBytesForTests => _maxQueuedBytes;
     internal TimeSpan MaxQueueDelayForTests => _maxQueueDelay;

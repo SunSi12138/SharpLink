@@ -119,16 +119,22 @@ internal sealed partial class SharpLinkServer
             var moduleCancellation = preparation.ModuleCancellation;
             if (admissionProgram is not null && !admissionGranted)
             {
+                var descriptor = facts.Descriptor;
+                // This queue token cannot feed a decoder, stream or user invocation.
+                var retainPrivateAdmissionSource = !isCompressed && descriptor.Kind == RpcMethodKind.Unary &&
+                    descriptor.ClientStreamCount == 0 && !descriptor.SupportsCancellation &&
+                    !moduleCancellation.CanBeCanceled && admissionProgram.Controller.QueueConfigured &&
+                    ReferenceEquals(_runtimeContext.TimeProvider, TimeProvider.System);
                 admittedCallState = CreateAdmissionWaitState(
                     connection,
                     requestId,
                     request.RpcDeadline,
                     serverLoopToken,
                     moduleCancellation,
-                    requestCancellationMap);
+                    requestCancellationMap,
+                    retainPrivateAdmissionSource);
                 admittedCallState.AttachAdmissionProgramUse(admissionProgram);
                 ownsAdmissionProgramUse = false;
-                var descriptor = facts.Descriptor;
                 if (descriptor.HasClientStreams)
                     admittedCallState.SetEarlyInputStreamCount(descriptor.ClientStreamCount);
                 ValueTask<AdmissionDecision> admissionTask;
@@ -139,7 +145,7 @@ internal sealed partial class SharpLinkServer
                         checked((int)payload.Length),
                         allowQueue: true,
                         deadline: request.RpcDeadline,
-                        cancellationToken: admittedCallState.InvocationToken);
+                        cancellationToken: admittedCallState.AdmissionWaitToken);
                 }
                 catch (Exception exception)
                 {

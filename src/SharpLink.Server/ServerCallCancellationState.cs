@@ -64,6 +64,9 @@ internal sealed partial class ServerCallCancellationState : IDisposable
     private readonly Lock _lifetimeGate = new();
     private readonly Lock _terminalGate = new();
     private CancellationTokenSource? _invocationCancellation;
+    // Never exposed by InvocationToken or passed to user code.
+    private CancellationTokenSource? _privateAdmissionCancellation;
+    private bool _usesPrivateAdmissionCancellation;
     private CancellationTokenRegistration _serverStoppingRegistration;
     private CancellationTokenRegistration _connectionClosedRegistration;
     private CancellationTokenRegistration _moduleDrainingRegistration;
@@ -97,6 +100,8 @@ internal sealed partial class ServerCallCancellationState : IDisposable
 
     public CancellationToken InvocationToken
         => _invocationCancellation?.Token ?? CancellationToken.None;
+    internal CancellationToken AdmissionWaitToken
+        => _usesPrivateAdmissionCancellation ? _privateAdmissionCancellation!.Token : InvocationToken;
 
     public ServerCallCancellationReason Reason
         => (ServerCallCancellationReason)Volatile.Read(ref _reason);
@@ -134,7 +139,8 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         CancellationToken connectionClosedToken,
         CancellationToken serverStoppingToken,
         CancellationToken moduleDrainingToken,
-        bool supportsCooperativeCancellation)
+        bool supportsCooperativeCancellation,
+        bool retainPrivateAdmissionSource = false)
     {
         var state = TakeRetained() ?? new ServerCallCancellationState();
 
@@ -156,9 +162,12 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         state._serverStoppingRegistration = default;
         state._connectionClosedRegistration = default;
         state._moduleDrainingRegistration = default;
-        state._invocationCancellation = supportsCooperativeCancellation
+        state._usesPrivateAdmissionCancellation = supportsCooperativeCancellation && retainPrivateAdmissionSource;
+        state._invocationCancellation = supportsCooperativeCancellation && !retainPrivateAdmissionSource
             ? new CancellationTokenSource()
             : null;
+        if (state._usesPrivateAdmissionCancellation)
+            state._privateAdmissionCancellation ??= new CancellationTokenSource();
         if (moduleDrainingToken.CanBeCanceled)
         {
             state._moduleDrainingRegistration = moduleDrainingToken.UnsafeRegister(
@@ -346,7 +355,8 @@ internal sealed partial class ServerCallCancellationState : IDisposable
     {
         try
         {
-            _invocationCancellation?.Cancel();
+            var source = _usesPrivateAdmissionCancellation ? _privateAdmissionCancellation : _invocationCancellation;
+            source?.Cancel();
         }
         catch
         {
@@ -407,7 +417,7 @@ internal sealed partial class ServerCallCancellationState : IDisposable
             claimed = true;
             claimedReason = reason;
             if (reason != ServerCallCancellationReason.Completed)
-                cancellationNotificationRequired = _invocationCancellation is not null;
+                cancellationNotificationRequired = _invocationCancellation is not null || _usesPrivateAdmissionCancellation;
         }
 
         if (claimedReason == ServerCallCancellationReason.Completed)
@@ -603,6 +613,19 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         }
     }
 
+    private void ReleasePrivateAdmissionCancellation()
+    {
+        var source = _privateAdmissionCancellation!;
+        _usesPrivateAdmissionCancellation = false;
+        // The admission receipt and external call-state uses are settled; the
+        // old connection and server callbacks have been unregistered above.
+        if (Reason == ServerCallCancellationReason.Completed && source.TryReset())
+            return;
+
+        _privateAdmissionCancellation = null;
+        source.Dispose();
+    }
+
     private void ClearOwnedResources()
     {
         // Dispatch completes transferred metrics before releasing its physical owner.
@@ -613,6 +636,8 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         _connectionClosedRegistration.Dispose();
         _serverStoppingRegistration.Dispose();
         _invocationCancellation?.Dispose();
+        if (_usesPrivateAdmissionCancellation)
+            ReleasePrivateAdmissionCancellation();
         Interlocked.Exchange(ref _admissionLease, null)?.Dispose();
         Interlocked.Exchange(ref _admissionProgramUse, null)?.ReleaseUse();
         var payloadOwner = Interlocked.Exchange(ref _payloadOwner, null);
