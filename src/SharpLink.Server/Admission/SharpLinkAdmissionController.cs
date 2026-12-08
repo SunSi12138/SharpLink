@@ -426,7 +426,7 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
         if (request.TryAcquire(_kernel, out var lease, out var failedSlot))
             return ValueTask.FromResult(AdmissionDecision.Accept(lease!));
 
-        if (!allowQueue || _maxQueuedCalls == 0)
+        if (!allowQueue || !CanQueueCalls)
         {
             request.Dispose();
             return ValueTask.FromResult(AdmissionDecision.Reject(failedSlot.Reason, failedSlot.Scope));
@@ -649,6 +649,7 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
     internal long QueuedBytes => _kernel.QueuedBytes;
     internal int ActivePartitions => _partitions?.Count ?? 0;
     internal bool QueueOneWayCalls => _queueOneWayCalls;
+    internal bool CanQueueCalls => _maxQueuedCalls != 0;
 
     public ValueTask DisposeAsync()
         => _ownsKernel ? _kernel.DisposeAsync() : ValueTask.CompletedTask;
