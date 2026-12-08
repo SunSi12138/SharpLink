@@ -12,7 +12,7 @@ $src=@{A=(Join-Path $env:RUNNER_TEMP 'r04-paced-src-A');B=(Join-Path $env:RUNNER
 foreach($p in @($results)+@($src.Values)){if(Test-Path -LiteralPath $p){throw "Refuse to reuse $p"};New-Item -ItemType Directory -Path $p | Out-Null}
 $mask=[uint64]([Diagnostics.Process]::GetCurrentProcess()).ProcessorAffinity.ToInt64()
 Add-Type -Path (Join-Path $PSScriptRoot 'WindowsPerfNative.cs')
-$plan=[ordered]@{Rates=@(3200,2400,1600);CallsPerRelease=64;CalibrationCallsPerWindow=32768;CalibrationWindows=2;Headroom=0.80;
+$plan=[ordered]@{Rates=@(3200);CallsPerRelease=64;CalibrationCallsPerWindow=32768;CalibrationWindows=2;Headroom=0.80;
    FormalCallsPerArm=131072;WarmCalls=8192;AllocationSampling=$false;MinSpacingFraction=0.90;MaxOverrunFraction=0.005;MaxDebtFraction=0.01;
    MaxWakeLagIntervals=1;RateTolerance=0.01;CpuBudget=0.03;TailBudget=0.10;Order=@('AA-A1','AA-A2','ABBA-A1','ABBA-B2','ABBA-B3','ABBA-A4','BAAB-B1','BAAB-A2','BAAB-A3','BAAB-B4')}
 $data=[ordered]@{Status='STARTED';Error=$null;Pins=@{A=$base;B=$head};Fixture=(git -C $root rev-parse HEAD);Runner=$env:RUNNER_ENVIRONMENT;
@@ -137,16 +137,28 @@ try{
   }
   if(!$data.Selected){$data.Status='INCONCLUSIVE_STOCK_CALIBRATION';return}
   $data.Status='RATE_FROZEN';Save
-  foreach($label in $plan.Order){$role=($label -split '-')[1].Substring(0,1);$null=Run-Cell $label $role formal $data.Selected}
+  foreach($label in ($plan.Order | Select-Object -First 2)){$null=Run-Cell $label A formal $data.Selected}
   $z=$data.Cells;$pairs=$data.Pairs
   $pairs.AA=Pair $z['AA-A1'] $z['AA-A2'] $true
+  if(!$pairs.AA.Matched -or !$pairs.AA.WithinBudget){$data.Status='INCONCLUSIVE_AA_DRIFT';return}
+  foreach($label in ($plan.Order | Select-Object -Skip 2)){$role=($label -split '-')[1].Substring(0,1);$null=Run-Cell $label $role formal $data.Selected}
   $pairs.AB1=Pair $z['ABBA-A1'] $z['ABBA-B2'] $false
   $pairs.BA1=Pair $z['ABBA-A4'] $z['ABBA-B3'] $false
   $pairs.BA2=Pair $z['BAAB-A2'] $z['BAAB-B1'] $false
   $pairs.AB2=Pair $z['BAAB-A3'] $z['BAAB-B4'] $false
-  $data.Status=if(!$pairs.AA.Matched -or !$pairs.AA.WithinBudget){'INCONCLUSIVE_AA_DRIFT'}
-     elseif(@($pairs.Values|Where-Object {!$_.Matched}).Count){'INCONCLUSIVE_UNMATCHED_PACE'}
+  $data.Status=if(@($pairs.Values|Where-Object {!$_.Matched}).Count){'INCONCLUSIVE_UNMATCHED_PACE'}
      elseif(@($pairs.Values|Where-Object {!$_.WithinBudget}).Count){'MATCHED_PAIRED_BUDGET_MISS'}
      else{'MATCHED_PAIRED_PASS'}
 }catch{$data.Status='ERROR';$data.Error=$_.ToString();throw}
-finally{Save;Write-Host $data.Status}
+finally{
+  Save
+  foreach($cellEntry in $data.Cells.GetEnumerator()){
+    foreach($window in $cellEntry.Value.Windows){
+      Write-Host "R04_WINDOW $($cellEntry.Key) $(ConvertTo-Json -InputObject $window -Depth 5 -Compress)"
+    }
+  }
+  foreach($pairEntry in $data.Pairs.GetEnumerator()){
+    Write-Host "R04_PAIR $($pairEntry.Key) $(ConvertTo-Json -InputObject $pairEntry.Value -Depth 5 -Compress)"
+  }
+  Write-Host "R04_DIAGNOSTIC $($data.Status)"
+}

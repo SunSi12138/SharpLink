@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using OpenTelemetry;
@@ -272,27 +273,42 @@ internal sealed class RetryPolicy(TimeSpan delay) : ISharpLinkRetryPolicy
 
 internal sealed class AdmissionPolicy : ISharpLinkEndpointAdmissionPolicy
 {
-    private int _acquired, _reported, _remoteFailed, _bad, _tokenMismatch;
+    // The request and completion threads both touch this one policy. Keep their
+    // diagnostic RMWs at least 128 bytes apart while preserving the token ledger.
+    [StructLayout(LayoutKind.Explicit, Size = 320)]
+    private struct Counters
+    {
+        [FieldOffset(64)] internal int Acquired;
+        [FieldOffset(68)] internal int AcquireTokenMismatch;
+
+        [FieldOffset(192)] internal int Reported;
+        [FieldOffset(196)] internal int RemoteFailed;
+        [FieldOffset(200)] internal int Bad;
+        [FieldOffset(204)] internal int ReportTokenMismatch;
+    }
+
+    private Counters _counters;
     private readonly int[] _seen = new int[65_536];
     internal (int Acquired, int Reported, int RemoteFailed, int Bad) Capture() =>
-        (Volatile.Read(ref _acquired), Volatile.Read(ref _reported), Volatile.Read(ref _remoteFailed),
-            Volatile.Read(ref _bad) + Volatile.Read(ref _tokenMismatch));
+        (Volatile.Read(ref _counters.Acquired), Volatile.Read(ref _counters.Reported),
+            Volatile.Read(ref _counters.RemoteFailed), Volatile.Read(ref _counters.Bad) +
+            Volatile.Read(ref _counters.AcquireTokenMismatch) + Volatile.Read(ref _counters.ReportTokenMismatch));
     public SharpLinkEndpointAdmissionDecision TryAcquire(in SharpLinkEndpointCandidate endpoint, in RpcMethodDescriptor method)
     {
-        var id = Interlocked.Increment(ref _acquired);
+        var id = Interlocked.Increment(ref _counters.Acquired);
         if (Interlocked.CompareExchange(ref _seen[id & 65_535], id, 0) != 0)
-            Interlocked.Increment(ref _tokenMismatch);
+            Interlocked.Increment(ref _counters.AcquireTokenMismatch);
         return new(true, id, null);
     }
     public void Report(in SharpLinkEndpointOutcome outcome, long token)
     {
         if (token <= 0 || Interlocked.CompareExchange(ref _seen[(int)token & 65_535], 0, (int)token) != token)
-            Interlocked.Increment(ref _tokenMismatch);
-        Interlocked.Increment(ref _reported);
+            Interlocked.Increment(ref _counters.ReportTokenMismatch);
+        Interlocked.Increment(ref _counters.Reported);
         if (outcome is { Kind: SharpLinkEndpointOutcomeKind.RemoteError, ErrorCode: SharpLinkErrorCode.Unavailable, ResponseObserved: true })
-            Interlocked.Increment(ref _remoteFailed);
+            Interlocked.Increment(ref _counters.RemoteFailed);
         else if (outcome is not { Kind: SharpLinkEndpointOutcomeKind.Success, ResponseObserved: true })
-            Interlocked.Increment(ref _bad);
+            Interlocked.Increment(ref _counters.Bad);
     }
 }
 
