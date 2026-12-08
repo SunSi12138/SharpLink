@@ -360,19 +360,15 @@ internal sealed class ClientConnection :
 
     public void EndUntrackedCall() => ReleaseAuxiliaryActiveCall();
 
-    internal ValueTask WaitForPlainOneWayEmissionAsync(Task emission, RpcDeadline deadline, TimeSpan remaining)
+    internal PlainOneWayDeadlineWaiter? TryReservePlainOneWayDeadlineWaiter(RpcDeadline deadline)
     {
-        if (ReferenceEquals(_timeProvider, TimeProvider.System) &&
-            remaining >= PlainOneWayDeadlineWaiter.MinimumTimeout && remaining <= SharpLinkTimer.MaximumDelay)
-        {
-            if (emission.IsCompleted)
-                return new ValueTask(emission);
-            var waiter = Volatile.Read(ref _oneWayDeadlineWaiter) ?? CreateOneWayDeadlineWaiter();
-            if (waiter is not null && waiter.TryWait(emission, deadline, out var wait))
-                return wait;
-        }
-
-        return new ValueTask(emission.WaitAsync(remaining, _timeProvider));
+        if (!ReferenceEquals(_timeProvider, TimeProvider.System))
+            return null;
+        var remaining = deadline.GetRemaining(_timeProvider);
+        if (remaining < PlainOneWayDeadlineWaiter.MinimumTimeout || remaining > SharpLinkTimer.MaximumDelay)
+            return null;
+        var waiter = Volatile.Read(ref _oneWayDeadlineWaiter) ?? CreateOneWayDeadlineWaiter();
+        return waiter is not null && waiter.TryReserve(deadline) ? waiter : null;
     }
 
     private PlainOneWayDeadlineWaiter? CreateOneWayDeadlineWaiter()

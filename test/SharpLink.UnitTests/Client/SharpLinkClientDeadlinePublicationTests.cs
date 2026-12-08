@@ -432,37 +432,74 @@ public sealed class SharpLinkClientDeadlinePublicationTests
     }
 
     [Test]
-    public async Task TimedPlainOneWayShouldReleaseLogicalAccountingOnPhysicalEmission()
+    public async Task PlainOneWayShouldReleaseLogicalAccountingAtItsTimedOrUntimedBoundary()
     {
-        var timeProvider = new ManualTimeProvider();
-        var transport = new TestClientTransportFactory();
-        await using var client = ClientBuilderTestHelper.Build(transport,
-            builder => builder.UseTimeProvider(timeProvider));
+        var transport = new TestClientTransportFactory(ProtocolV2Capabilities.CancellationReason);
+        await using var client = ClientBuilderTestHelper.Build(transport);
         await client.ConnectAsync();
         var prepared = await PrepareCallAsync(client, transport);
         var drain = (ISharpLinkClientDrainInspector)client;
+        var connection = GetOnlyReadyConnection(client);
+        await connection.Session.FlushSendQueueAsync();
 
-        var method = MethodWithTimeout(RpcMethodKind.OneWay, methodId: 311, TimeSpan.FromSeconds(5));
+        var timed = MethodWithTimeout(RpcMethodKind.OneWay, methodId: 311, TimeSpan.FromSeconds(30));
         var request = default(RpcEmptyRequest);
         var streams = default(RpcNoClientStreams);
-        using var stall = new ManualResetEventSlim(initialState: false);
-        var emissionEntered = StallNextEmission(transport, stall);
 
+        using var timedStall = new ManualResetEventSlim(initialState: false);
+        var timedEntered = StallNextEmission(transport, timedStall);
         try
         {
-            var invocation = client.InvokeOneWay(method, in request, RpcEmptyRequestCodec.Instance, in streams,
-                metadata: null, cancellationToken: default, prepared).AsTask();
-            await emissionEntered.WaitAsync(TimeSpan.FromSeconds(5));
-            Ensure(!invocation.IsCompleted && drain.ActiveCallCount == 1,
-                "an accepted OneWay is still logically active while physical emission is stalled");
-
-            stall.Set();
-            await invocation.WaitAsync(TimeSpan.FromSeconds(5));
-            Ensure(drain.ActiveCallCount == 0, "physical emission must release the logical count exactly once");
+            // Generated Task methods convert once from here and allow multiple
+            // observers; those observers must not re-consume the physical slot.
+            var receipt = client.InvokeOneWay(timed, in request, RpcEmptyRequestCodec.Instance, in streams,
+                metadata: null, cancellationToken: default, prepared);
+            var task = receipt.AsTask();
+            await timedEntered.WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(!task.IsCompleted && drain.ActiveCallCount == 1,
+                "an accepted timed OneWay is still logically active while physical emission is stalled");
+            var field = typeof(ClientConnection).GetField("_oneWayDeadlineWaiter",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+            var waiter = field?.GetValue(connection) as PlainOneWayDeadlineWaiter
+                ?? throw new Exception("the timed Request did not rent the reusable physical slot");
+            timedStall.Set();
+            await task.WaitAsync(TimeSpan.FromSeconds(5));
+            await task.WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(drain.ActiveCallCount == 0, "two Task observers must still release logical ownership exactly once");
+            Ensure(waiter.TryReserve(RpcDeadline.Create(TimeSpan.FromSeconds(5), TimeProvider.System)),
+                "both receipt consumption and physical emission must settle before allowing reuse");
+            waiter.SkipWait(frameAccepted: false);
+            var sent = await transport.Connection.TryReadNextSentFrameAsync(TimeSpan.FromSeconds(5));
+            Ensure(sent?.Header.Type == ProtocolV2FrameType.Request, "the timed Request was physically emitted");
+            await connection.Session.FlushSendQueueAsync();
         }
         finally
         {
-            stall.Set();
+            timedStall.Set();
+        }
+
+        var untimed = timed with { MethodId = 312, HasMethodTimeout = false, MethodTimeout = default };
+        using var untimedStall = new ManualResetEventSlim(initialState: false);
+        var untimedEntered = StallNextEmission(transport, untimedStall);
+        try
+        {
+            // The generated ValueTask shape is consumed only once, directly.
+            var receipt = client.InvokeOneWay(untimed, in request, RpcEmptyRequestCodec.Instance, in streams,
+                metadata: null, cancellationToken: default, prepared);
+            await untimedEntered.WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(receipt.IsCompletedSuccessfully && drain.ActiveCallCount == 0,
+                "untimed OneWay releases logical ownership on acceptance, before physical emission");
+            await receipt.ConfigureAwait(false);
+            untimedStall.Set();
+            var sent = await transport.Connection.TryReadNextSentFrameAsync(TimeSpan.FromSeconds(5));
+            Ensure(sent?.Header.Type == ProtocolV2FrameType.Request, "the accepted untimed Request eventually drains");
+            await connection.Session.FlushSendQueueAsync();
+            Ensure(drain.ActiveCallCount == 0 && connection.ActiveCallCount == 0,
+                "untimed physical completion cannot release logical ownership again");
+        }
+        finally
+        {
+            untimedStall.Set();
             await client.StopAsync();
         }
     }
@@ -571,7 +608,7 @@ public sealed class SharpLinkClientDeadlinePublicationTests
     {
         var manualClock = useSystemClock ? null : new ManualTimeProvider();
         var timeProvider = (TimeProvider?)manualClock ?? TimeProvider.System;
-        var transport = new TestClientTransportFactory();
+        var transport = new TestClientTransportFactory(ProtocolV2Capabilities.CancellationReason);
         await using var client = ClientBuilderTestHelper.Build(
             transport,
             builder => builder.UseTimeProvider(timeProvider));
@@ -618,12 +655,29 @@ public sealed class SharpLinkClientDeadlinePublicationTests
             }
             Ensure(failure.Code == SharpLinkErrorCode.DeadlineExceeded,
                 "a timed plain OneWay must fail its caller at its own deadline even without a pending entry");
+            Ensure(((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0,
+                "both the reusable direct slot and the Task fallback settle logical accounting at the deadline");
+            if (useSystemClock)
+            {
+                var field = typeof(ClientConnection).GetField("_oneWayDeadlineWaiter",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                var waiter = (PlainOneWayDeadlineWaiter)field!.GetValue(GetOnlyReadyConnection(client))!;
+                Ensure(!waiter.TryReserve(RpcDeadline.Create(TimeSpan.FromSeconds(5), TimeProvider.System)),
+                    "the logically expired Request still holds the physical slot while the pump is stalled");
+            }
 
             // The Request was published before the deadline won, so the transport still owns it: the
             // local deadline stops the caller from blocking, it does not retract the frame.
             stall.Set();
-            var sent = await transport.Connection.WaitForSentFrame(ProtocolV2FrameType.Request).WaitAsync(TimeSpan.FromSeconds(5));
-            var publishedBudget = ReadTimeBudget(sent);
+            var sent = await transport.Connection.TryReadNextSentFrameAsync(TimeSpan.FromSeconds(5));
+            var cancelled = await transport.Connection.TryReadNextSentFrameAsync(TimeSpan.FromSeconds(5));
+            Ensure(sent?.Header.Type == ProtocolV2FrameType.Request &&
+                   cancelled?.Header.Type == ProtocolV2FrameType.Cancel &&
+                   sent.Value.Header.RequestId == cancelled.Value.Header.RequestId,
+                "the deadline Cancel must follow the accepted Request it targets");
+            Ensure(ProtocolV2PayloadCodec.ReadCancelReason(new ReadOnlySequence<byte>(cancelled!.Value.Payload))
+                    == ProtocolV2CancelReason.DeadlineExceeded, "the peer must receive the deadline reason");
+            var publishedBudget = ReadTimeBudget(sent!.Value);
             Ensure(useSystemClock
                     ? publishedBudget > TimeSpan.Zero && publishedBudget <= timeout
                     : publishedBudget == timeout,
@@ -634,6 +688,41 @@ public sealed class SharpLinkClientDeadlinePublicationTests
             stall.Set();
             await client.StopAsync();
         }
+    }
+
+    [Test]
+    public async Task TimedPlainOneWayShouldReleaseItsDirectSlotWhenSendQueueRefusesTheRequest()
+    {
+        var transport = new TestClientTransportFactory(ProtocolV2Capabilities.CancellationReason);
+        await using var client = ClientBuilderTestHelper.Build(transport,
+            builder => builder.UseRuntime(static options => options.FlowControl.MaxSendQueueBytes = 32 * 1024));
+        await client.ConnectAsync();
+        var prepared = await PrepareCallAsync(client, transport);
+
+        var method = MethodWithTimeout(RpcMethodKind.OneWay, methodId: 309, TimeSpan.FromSeconds(5));
+        var request = default(RpcEmptyRequest);
+        var streams = default(RpcNoClientStreams);
+        // The frame fits the wire size limit but would occupy protocol-progress queue reserve.
+        var codec = new SizedPayloadCodec(30 * 1024);
+        var invocation = client.InvokeOneWay(method, in request, codec, in streams,
+            metadata: null, cancellationToken: default, prepared).AsTask();
+
+        var failure = await CaptureSharpLinkExceptionAsync(invocation).WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(failure.Code == SharpLinkErrorCode.ResourceExhausted, "the normal send queue must refuse the frame");
+        Ensure(((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0,
+            "a rejected Request releases logical accounting, even with a physical slot already reserved");
+        var field = typeof(ClientConnection).GetField("_oneWayDeadlineWaiter",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        var waiter = field?.GetValue(GetOnlyReadyConnection(client)) as PlainOneWayDeadlineWaiter
+            ?? throw new Exception("the system-clock call did not select the direct completion slot");
+        Ensure(waiter.TryReserve(RpcDeadline.Create(TimeSpan.FromSeconds(5), TimeProvider.System)),
+            "a refused Request must not leave the reusable slot held by the pump");
+        waiter.SkipWait(frameAccepted: false);
+
+        var frames = await ReadSentFramesAsync(transport, TimeSpan.FromMilliseconds(200));
+        Ensure(frames.TrueForAll(static frame => !NStudyWire.IsRequestFrame(frame.Header.Type)
+                && frame.Header.Type is not ProtocolV2FrameType.Cancel),
+            "a refused Request and its Cancel must both stay off the wire");
     }
 
     [Test]
@@ -783,6 +872,17 @@ public sealed class SharpLinkClientDeadlinePublicationTests
     /// Writes the requested payload, but only after letting the call's own deadline elapse - what a
     /// slow user codec does while a Request is still being built.
     /// </summary>
+    private sealed class SizedPayloadCodec(int bytes) : IRpcCodec<RpcEmptyRequest>
+    {
+        public void Serialize(in RpcEmptyRequest value, IBufferWriter<byte> buffer)
+        {
+            buffer.GetSpan(bytes)[..bytes].Clear();
+            buffer.Advance(bytes);
+        }
+
+        public RpcEmptyRequest Deserialize(in ReadOnlySequence<byte> buffer) => default;
+    }
+
     private sealed class DeadlineAdvancingPayloadCodec : IRpcCodec<RpcEmptyRequest>
     {
         private readonly ManualTimeProvider _timeProvider;

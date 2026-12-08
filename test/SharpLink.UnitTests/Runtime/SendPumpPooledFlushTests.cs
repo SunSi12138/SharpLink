@@ -137,7 +137,7 @@ public class SendPumpPooledFlushTests
             output,
             RpcSessionTestFixture.ClientOptions(context));
 
-    private static CountingFrame CreateFrame(bool progress, ulong requestId)
+    internal static CountingFrame CreateFrame(bool progress, ulong requestId)
     {
         var frame = new CountingFrame();
         using (frame.BeginPacketScope(
@@ -170,7 +170,7 @@ public class SendPumpPooledFlushTests
             throw new Exception(message);
     }
 
-    private sealed class CountingFrame : IRpcByteBufferWriter
+    internal sealed class CountingFrame : IRpcByteBufferWriter
     {
         private readonly PooledByteBufferWriter _inner = new();
         private int _returnCount;
@@ -192,7 +192,7 @@ public class SendPumpPooledFlushTests
         }
     }
 
-    private sealed class ControlledFlushWriter : PipeWriter, IValueTaskSource<FlushResult>
+    internal sealed class ControlledFlushWriter : PipeWriter, IValueTaskSource<FlushResult>
     {
         private readonly byte[] _buffer = new byte[4096];
         private ManualResetValueTaskSourceCore<FlushResult> _source;

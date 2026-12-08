@@ -142,8 +142,151 @@ public partial class SharpLinkServerInvocationTests
             expectedPayloadByte: SynchronouslyRespondingStub.ResponseByte);
     }
 
+    private static async Task VerifyAcceptedResponseFlushDuringStopAsync(bool expire)
+    {
+        const ulong id = 83;
+        var clock = new ManualTimeProvider();
+        var output = new BlockingFlushPipeWriter();
+        var releaseCall = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var holdCall = false;
+        var stub = new SynchronouslyRespondingStub(() =>
+            holdCall ? new ValueTask(releaseCall.Task) : ValueTask.CompletedTask);
+        await using var harness = new ServerDispatchHarness(stub, output,
+            maxSendQueueBytes: 65536, timeProvider: clock);
+        harness.RegisterConnectionForStop();
+        var connectionToken = harness.Connection.ConnectionToken;
+        await harness.Dispatch((long)id, ProtocolV2FrameFlags.HasReturn);
+        await output.FlushStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        EnsureResponseFrame(output.WrittenMemory, harness.Session.RuntimeContext.Protocol, id,
+            expectedError: null, expectedPayloadByte: SynchronouslyRespondingStub.ResponseByte);
+        Ensure(harness.GlobalActiveCalls == 0 && harness.Connection.ActiveCalls == 0,
+            "the accepted response is in the physical flush after both call counts reached zero");
+
+        // Spend part of the original grace on a second accepted handler in the expiry case.
+        holdCall = expire;
+        var active = expire ? harness.Dispatch(85, ProtocolV2FrameFlags.HasReturn).AsTask() : Task.CompletedTask;
+        Ensure(!expire || (!active.IsCompleted && harness.GlobalActiveCalls == 1), "second call is still active");
+        var stop = harness.Server.StopAsync(TimeSpan.FromSeconds(2)).AsTask();
+        try
+        {
+            if (expire)
+            {
+                clock.Advance(TimeSpan.FromMilliseconds(1500));
+                releaseCall.SetResult();
+                await active.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            Ensure(harness.Server.CallsDrainedForDiagnostics.IsCompletedSuccessfully,
+                "the logical calls have drained");
+            Ensure(!stop.IsCompleted && !connectionToken.IsCancellationRequested,
+                $"closed before the held response flush: stop={stop.Status}, connectionCanceled={connectionToken.IsCancellationRequested}");
+            if (expire)
+            {
+                clock.Advance(TimeSpan.FromMilliseconds(499));
+                Ensure(!connectionToken.IsCancellationRequested, "the full original grace is available for flushing");
+                clock.Advance(TimeSpan.FromMilliseconds(1));
+            }
+            else
+            {
+                output.ReleaseFlush();
+            }
+            await stop.WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(connectionToken.IsCancellationRequested, "the session closes after flush or expiry");
+        }
+        finally
+        {
+            releaseCall.TrySetResult();
+            output.ReleaseFlush();
+        }
+    }
+
     [Test]
     public async Task AvailableResponseQueueShouldKeepSynchronousDispatchFastPath()
+    {
+        await VerifySynchronousResponseDispatchAsync();
+        // Completion returns the call counters before physical delivery. Exercise both
+        // shutdown outcomes while the accepted response is still inside FlushAsync.
+        await VerifyAcceptedResponseFlushDuringStopAsync(expire: false);
+        await VerifyAcceptedResponseFlushDuringStopAsync(expire: true);
+        await VerifyFlushArmFailureStillClosesConnectionAsync();
+    }
+
+    private static async Task VerifyFlushArmFailureStillClosesConnectionAsync()
+    {
+        var clock = new FlushArmFaultClock();
+        var output = new BlockingFlushPipeWriter();
+        var harness = new ServerDispatchHarness(new SynchronouslyRespondingStub(), output,
+            maxSendQueueBytes: 65536, timeProvider: clock);
+        try
+        {
+            harness.RegisterConnectionForStop();
+            var connectionToken = harness.Connection.ConnectionToken;
+            await harness.Dispatch(84, ProtocolV2FrameFlags.HasReturn);
+            await output.FlushStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            EnsureResponseFrame(output.WrittenMemory, harness.Session.RuntimeContext.Protocol, 84,
+                expectedError: null, expectedPayloadByte: SynchronouslyRespondingStub.ResponseByte);
+            var barrier = harness.Session.FlushSendQueueAsync().AsTask();
+            Ensure(!barrier.IsCompleted && harness.GlobalActiveCalls == 0 && harness.Connection.ActiveCalls == 0,
+                "only the physical response flush is held before the grace wait");
+            clock.FailNextDisarmedTimer = true;
+            var stop = harness.Server.StopAsync(TimeSpan.FromSeconds(2)).AsTask();
+            try
+            {
+                await stop.WaitAsync(TimeSpan.FromSeconds(5));
+                throw new Exception("the stop must surface the injected flush-wait clock failure");
+            }
+            catch (Exception error) when (ReferenceEquals(error, clock.Failure)) { }
+
+            Ensure(connectionToken.IsCancellationRequested && harness.Connection.SessionTask.IsCompletedSuccessfully &&
+                harness.Connection.ServiceCleanupTask.IsCompletedSuccessfully && barrier.IsCompleted &&
+                clock.FailedTimerDisposals == 1 && clock.Time.ActiveTimerCount == 0,
+                $"after flush-wait fault: connectionCanceled={connectionToken.IsCancellationRequested}, " +
+                $"session={harness.Connection.SessionTask.Status}, cleanup={harness.Connection.ServiceCleanupTask.Status}, " +
+                $"barrier={barrier.Status}, failedTimerDisposals={clock.FailedTimerDisposals}, timers={clock.Time.ActiveTimerCount}");
+            await barrier.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+        finally
+        {
+            try { await harness.DisposeAsync(); }
+            catch (Exception error) when (ReferenceEquals(error, clock.Failure)) { }
+        }
+    }
+
+    private sealed class FlushArmFaultClock : TimeProvider
+    {
+        internal ManualTimeProvider Time { get; } = new();
+        internal Exception Failure { get; } = new InvalidOperationException("failed to arm the graceful response flush wait");
+        internal bool FailNextDisarmedTimer { get; set; }
+        internal int FailedTimerDisposals;
+        public override long TimestampFrequency => Time.TimestampFrequency;
+        public override long GetTimestamp() => Time.GetTimestamp();
+        public override DateTimeOffset GetUtcNow() => Time.GetUtcNow();
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = Time.CreateTimer(callback, state, dueTime, period);
+            if (!FailNextDisarmedTimer || dueTime != Timeout.InfiniteTimeSpan) return timer;
+            FailNextDisarmedTimer = false;
+            return new FailingArm(this, timer);
+        }
+
+        private sealed class FailingArm(FlushArmFaultClock clock, ITimer timer) : ITimer
+        {
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                Ensure(dueTime == TimeSpan.FromSeconds(2) && period == Timeout.InfiniteTimeSpan,
+                    "inject only the one-shot flush barrier wait at the original stop deadline");
+                timer.Change(dueTime, period);
+                throw clock.Failure; // The underlying timer was armed before the provider failed.
+            }
+            public void Dispose()
+            {
+                Interlocked.Increment(ref clock.FailedTimerDisposals);
+                timer.Dispose();
+            }
+            public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
+        }
+    }
+
+    private static async Task VerifySynchronousResponseDispatchAsync()
     {
         var output = new Pipe();
         await using var harness = new ServerDispatchHarness(
