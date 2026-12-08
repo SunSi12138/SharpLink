@@ -10,7 +10,8 @@ internal sealed partial class RpcSession
         IRpcSizedCodec<T>? exactSizeCodec,
         RpcDeadline deadline,
         TimeProvider timeProvider,
-        CancellationToken terminalToken)
+        CancellationToken terminalToken,
+        bool poolPendingSizedCredit = false)
     {
         ArgumentNullException.ThrowIfNull(codec);
         ArgumentNullException.ThrowIfNull(timeProvider);
@@ -19,16 +20,16 @@ internal sealed partial class RpcSession
         if (exactSizeCodec is not null &&
             exactSizeCodec.TryGetEncodedSize(item, out var knownEncodedBytes, out var sizedSnapshot))
         {
-            return SendClientStreamChunkKnownSizeAsync(
-                requestId,
-                streamId,
-                item,
-                exactSizeCodec,
-                knownEncodedBytes,
-                sizedSnapshot,
-                deadline,
-                timeProvider,
-                terminalToken);
+            // The generated upload producer consumes this receipt exactly once
+            // before advancing. Use a pooled frame only if credit is still pending.
+            ValueTask? preparedCredit = poolPendingSizedCredit
+                ? PrepareClientSizedCredit(requestId, streamId, knownEncodedBytes, terminalToken)
+                : null;
+            if (preparedCredit is { IsCompleted: false } pending)
+                return SendClientChunkAfterPendingSizedCreditAsync(pending, requestId, streamId, item,
+                    exactSizeCodec, knownEncodedBytes, sizedSnapshot, deadline, timeProvider, terminalToken);
+            return SendClientStreamChunkKnownSizeAsync(requestId, streamId, item, exactSizeCodec,
+                knownEncodedBytes, sizedSnapshot, deadline, timeProvider, terminalToken, preparedCredit);
         }
 
         return SendClientUnsizedStreamChunkAsync(
@@ -134,31 +135,62 @@ internal sealed partial class RpcSession
         }
     }
 
-    private async ValueTask SendClientStreamChunkKnownSizeAsync<T>(
-        long requestId,
-        ushort streamId,
-        T item,
-        IRpcSizedCodec<T> sizedCodec,
-        int encodedBytes,
-        IRpcSizedCodecSnapshot? sizedSnapshot,
-        RpcDeadline deadline,
-        TimeProvider timeProvider,
-        CancellationToken terminalToken)
+    private ValueTask PrepareClientSizedCredit(
+        long requestId, ushort streamId, int encodedBytes, CancellationToken terminalToken)
     {
-        var creditBytes = Math.Max(1, encodedBytes);
-        var creditAcquired = false;
-        IRpcByteBufferWriter? writer = null;
-        var ownsWriter = true;
-        var operationFailed = false;
+        try { return AcquireStreamSendCreditAsync(requestId, streamId, Math.Max(1, encodedBytes), terminalToken); }
+        catch (Exception failure)
+        {
+            // Keep snapshot cleanup within the ordinary async receipt, even
+            // when acquisition itself throws before returning a ValueTask.
+            return ValueTask.FromException(failure);
+        }
+    }
+
+    private async ValueTask SendClientStreamChunkKnownSizeAsync<T>(
+        long requestId, ushort streamId, T item, IRpcSizedCodec<T> sizedCodec, int encodedBytes,
+        IRpcSizedCodecSnapshot? sizedSnapshot, RpcDeadline deadline, TimeProvider timeProvider,
+        CancellationToken terminalToken, ValueTask? preparedCredit)
+    {
         try
         {
-            await AcquireStreamSendCreditAsync(
-                requestId,
-                streamId,
-                creditBytes,
-                terminalToken).ConfigureAwait(false);
-            creditAcquired = true;
+            await (preparedCredit ?? AcquireStreamSendCreditAsync(
+                requestId, streamId, Math.Max(1, encodedBytes), terminalToken)).ConfigureAwait(false);
+        }
+        catch
+        {
+            ReleaseFailedClientSizedSnapshot(sizedCodec, sizedSnapshot);
+            throw;
+        }
+        PublishClientSizedChunk(requestId, streamId, item, sizedCodec, encodedBytes, sizedSnapshot,
+            deadline, timeProvider, terminalToken);
+    }
 
+    [AsyncMethodBuilder(typeof(CollectibleAwarePoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask SendClientChunkAfterPendingSizedCreditAsync<T>(
+        ValueTask credit, long requestId, ushort streamId, T item, IRpcSizedCodec<T> sizedCodec,
+        int encodedBytes, IRpcSizedCodecSnapshot? sizedSnapshot, RpcDeadline deadline,
+        TimeProvider timeProvider, CancellationToken terminalToken)
+    {
+        try { await credit.ConfigureAwait(false); }
+        catch
+        {
+            ReleaseFailedClientSizedSnapshot(sizedCodec, sizedSnapshot);
+            throw;
+        }
+        PublishClientSizedChunk(requestId, streamId, item, sizedCodec, encodedBytes, sizedSnapshot,
+            deadline, timeProvider, terminalToken);
+    }
+
+    private void PublishClientSizedChunk<T>(
+        long requestId, ushort streamId, T item, IRpcSizedCodec<T> sizedCodec, int encodedBytes,
+        IRpcSizedCodecSnapshot? sizedSnapshot, RpcDeadline deadline, TimeProvider timeProvider,
+        CancellationToken terminalToken)
+    {
+        IRpcByteBufferWriter? writer = null;
+        var ownsWriter = true;
+        try
+        {
             writer = RuntimeContext.Buffers.Rent(
                 checked(ProtocolV2Constants.HeaderBytes + NegotiatedMaxFramePayloadBytes + 4));
             using (writer.BeginPacketScope(
@@ -193,35 +225,24 @@ internal sealed partial class RpcSession
         }
         catch
         {
-            operationFailed = true;
-            if (creditAcquired)
-                ReturnUnsentStreamCredit(requestId, streamId, creditBytes);
+            try { ReturnUnsentStreamCredit(requestId, streamId, Math.Max(1, encodedBytes)); }
+            finally { ReleaseFailedClientSizedSnapshot(sizedCodec, sizedSnapshot); }
             throw;
         }
         finally
         {
-            try
-            {
-                if (sizedSnapshot is not null)
-                {
-                    var snapshotToRelease = sizedSnapshot;
-                    sizedSnapshot = null;
-                    try
-                    {
-                        sizedCodec.ReleaseSnapshot(snapshotToRelease);
-                    }
-                    catch when (operationFailed)
-                    {
-                        // Cleanup must not replace the serialization or credit failure.
-                    }
-                }
-            }
-            finally
-            {
-                if (ownsWriter && writer is not null)
-                    RuntimeContext.Buffers.Return(writer);
-            }
+            if (ownsWriter && writer is not null)
+                RuntimeContext.Buffers.Return(writer);
         }
+    }
+
+    private static void ReleaseFailedClientSizedSnapshot<T>(
+        IRpcSizedCodec<T> codec, IRpcSizedCodecSnapshot? snapshot)
+    {
+        if (snapshot is null)
+            return;
+        try { codec.ReleaseSnapshot(snapshot); }
+        catch { /* Cleanup must not replace the serialization or credit failure. */ }
     }
 
     private ValueTask SendClientUnsizedStreamChunkAsync<T>(

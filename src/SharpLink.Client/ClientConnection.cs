@@ -400,7 +400,7 @@ internal sealed class ClientConnection :
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(codec);
         cancellationToken.ThrowIfCancellationRequested();
-        if (!PendingCalls.TryGetProducerDeadline(requestId, out var deadline))
+        if (!PendingCalls.TryGetProducerDeadline(requestId, out var deadline, out var poolPendingSizedCredit))
             throw new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "The owning RPC call is no longer active.");
 
         try
@@ -408,6 +408,8 @@ internal sealed class ClientConnection :
             var exactSizeCodec = codec as IRpcSizedCodec<T>;
             if (exactSizeCodec is not null && !exactSizeCodec.CanExactSize)
                 exactSizeCodec = null;
+            poolPendingSizedCredit = poolPendingSizedCredit && streamId == 1 && exactSizeCodec is not null &&
+                typeof(T).IsValueType && !typeof(T).IsCollectible;
 
             // Enumerator disposal belongs to production, not to cleanup after
             // the successful wire terminal. A peer can answer as soon as it
@@ -427,14 +429,8 @@ internal sealed class ClientConnection :
                         break;
 
                     await Session.SendClientStreamChunkAsync(
-                        requestId,
-                        streamId,
-                        enumerator.Current,
-                        codec,
-                        exactSizeCodec,
-                        deadline,
-                        _timeProvider,
-                        cancellationToken).ConfigureAwait(false);
+                        requestId, streamId, enumerator.Current, codec, exactSizeCodec,
+                        deadline, _timeProvider, cancellationToken, poolPendingSizedCredit).ConfigureAwait(false);
                 }
             }
 

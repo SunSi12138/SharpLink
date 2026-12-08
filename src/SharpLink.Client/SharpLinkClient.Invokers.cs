@@ -782,7 +782,9 @@ internal sealed partial class SharpLinkClient
                     cancellationToken: streamCancellationToken,
                     publicationTable: connection.PendingCalls,
                     useInputHeadReceipt: true).ConfigureAwait(false);
-                var producerTask = RunGeneratedClientStreamsAsync(connection, streams, requestId, admission, producerLease);
+                var producerTask = RunGeneratedClientStreamsAsync(connection, streams, requestId, admission, producerLease,
+                    poolPendingSizedCredit: method.ClientStreamCount == 1 && moduleProducerLifetime is null &&
+                        connection.Session.IsPlainTcp && connection.Session.CompressionProfile is null);
                 producerLease = default;
                 admission = null;
                 TrackFrameworkTask(producerTask, "ClientStreamingProducer");
@@ -810,7 +812,8 @@ internal sealed partial class SharpLinkClient
         TStreams streams,
         long requestId,
         PendingInputProducer admission,
-        SharpLinkDynamicModuleLease producerLease)
+        SharpLinkDynamicModuleLease producerLease,
+        bool poolPendingSizedCredit)
         where TStreams : struct, IRpcClientStreamWriter
     {
         try
@@ -818,7 +821,7 @@ internal sealed partial class SharpLinkClient
             // The caller must get its result handle without running the synchronously
             // executing prefix of the application's input iterator.
             await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
-            if (connection.PendingCalls.TryStartNStudyProducer(requestId, admission))
+            if (connection.PendingCalls.TryStartNStudyProducer(requestId, admission, poolPendingSizedCredit))
                 await streams.WriteAsync(connection, requestId, admission.Token).ConfigureAwait(false);
         }
         catch (Exception exception)

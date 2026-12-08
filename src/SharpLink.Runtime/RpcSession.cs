@@ -44,6 +44,7 @@ internal sealed partial class RpcSession
     private readonly ITransportConnection _transport;
     internal EndPoint? LocalEndPoint => _transport.LocalEndPoint;
     internal EndPoint? RemoteEndPoint => _transport.RemoteEndPoint;
+    internal bool IsPlainTcp => _transport is StreamTransportConnection { IsPlainTcp: true };
     private SessionTerminal? _terminal;
     private int _cleanupStarted;
     private int _stopped;
