@@ -9,35 +9,37 @@ internal enum TaskObservationMode : byte
     ExternallyObserved
 }
 
-internal sealed class FrameworkTaskRegistration
+internal abstract class FrameworkOperationRegistration(
+    FrameworkTaskSupervisor supervisor,
+    string operation,
+    TaskObservationMode observationMode,
+    Func<Exception, bool> shutdownExpectedExceptionClassifier,
+    long sequence)
 {
-    internal FrameworkTaskRegistration(
-        FrameworkTaskSupervisor supervisor,
-        Task task,
-        string operation,
-        TaskObservationMode observationMode,
-        Func<Exception, bool> shutdownExpectedExceptionClassifier,
-        long sequence)
-    {
-        Supervisor = supervisor;
-        Task = task;
-        Operation = operation;
-        ObservationMode = observationMode;
-        ShutdownExpectedExceptionClassifier = shutdownExpectedExceptionClassifier;
-        Sequence = sequence;
-    }
+    internal FrameworkTaskSupervisor Supervisor { get; } = supervisor;
 
-    internal FrameworkTaskSupervisor Supervisor { get; }
+    internal string Operation { get; } = operation;
 
-    internal Task Task { get; }
+    internal TaskObservationMode ObservationMode { get; } = observationMode;
 
-    internal string Operation { get; }
+    internal Func<Exception, bool> ShutdownExpectedExceptionClassifier { get; } = shutdownExpectedExceptionClassifier;
 
-    internal TaskObservationMode ObservationMode { get; }
+    internal long Sequence { get; } = sequence;
 
-    internal Func<Exception, bool> ShutdownExpectedExceptionClassifier { get; }
+    internal abstract TaskStatus Status { get; }
+}
 
-    internal long Sequence { get; }
+internal sealed class FrameworkTaskRegistration(
+    FrameworkTaskSupervisor supervisor,
+    Task task,
+    string operation,
+    TaskObservationMode observationMode,
+    Func<Exception, bool> shutdownExpectedExceptionClassifier,
+    long sequence)
+    : FrameworkOperationRegistration(supervisor, operation, observationMode, shutdownExpectedExceptionClassifier, sequence)
+{
+    internal Task Task { get; } = task;
+    internal override TaskStatus Status => Task.Status;
 }
 
 internal sealed record FrameworkTaskDiagnosticSnapshot(
@@ -60,13 +62,13 @@ internal sealed record FrameworkTaskSupervisorSnapshot(
     int TruncatedOperations,
     IReadOnlyList<FrameworkTaskDiagnosticSnapshot> Operations);
 
-internal sealed class FrameworkTaskSupervisor
+internal sealed partial class FrameworkTaskSupervisor
 {
     private const int MaximumRetainedFailures = 64;
     private const int MaximumSnapshotOperations = 32;
 
     private readonly Lock _gate = new();
-    private readonly Dictionary<Task, FrameworkTaskRegistration> _active =
+    private readonly Dictionary<object, FrameworkOperationRegistration> _active =
         new(ReferenceEqualityComparer.Instance);
     private readonly List<ExceptionDispatchInfo> _failures = [];
     private readonly Action<string, Exception>? _unexpectedFaultObserver;
@@ -207,7 +209,7 @@ internal sealed class FrameworkTaskSupervisor
                 operations[index++] = new FrameworkTaskDiagnosticSnapshot(
                     registration.Operation,
                     registration.ObservationMode,
-                    registration.Task.Status);
+                    registration.Status);
             }
 
             return new FrameworkTaskSupervisorSnapshot(
@@ -260,6 +262,12 @@ internal sealed class FrameworkTaskSupervisor
                 drained = _drainSignal;
         }
 
+        NotifyFinished(registration, unexpected, drained);
+    }
+
+    private void NotifyFinished(
+        FrameworkOperationRegistration registration, List<Exception>? unexpected, TaskCompletionSource<bool>? drained)
+    {
         if (unexpected is not null && _unexpectedFaultObserver is not null)
         {
             for (var index = 0; index < unexpected.Count; index++)
@@ -278,7 +286,7 @@ internal sealed class FrameworkTaskSupervisor
     }
 
     private void RecordFailureLocked(
-        FrameworkTaskRegistration registration,
+        FrameworkOperationRegistration registration,
         Exception exception,
         ref List<Exception>? unexpected)
     {

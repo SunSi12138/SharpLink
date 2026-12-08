@@ -782,10 +782,10 @@ internal sealed partial class SharpLinkClient
                     cancellationToken: streamCancellationToken,
                     publicationTable: connection.PendingCalls,
                     useInputHeadReceipt: true).ConfigureAwait(false);
-                var producerTask = RunGeneratedClientStreamsAsync(connection, streams, requestId, admission, producerLease);
+                var producer = RunGeneratedClientStreamsAsync(connection, streams, requestId, admission, producerLease);
                 producerLease = default;
                 admission = null;
-                TrackFrameworkTask(producerTask, "ClientStreamingProducer");
+                _frameworkTasks.TrackOwnedSource(producer, "ClientStreamingProducer", IsExpectedStopException);
             }
         }
         catch (Exception exception)
@@ -805,7 +805,8 @@ internal sealed partial class SharpLinkClient
         return await operation.AsValueTask().ConfigureAwait(false);
     }
 
-    private async Task RunGeneratedClientStreamsAsync<TStreams>(
+    [AsyncMethodBuilder(typeof(CollectibleAwarePoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask RunGeneratedClientStreamsAsync<TStreams>(
         ClientConnection connection,
         TStreams streams,
         long requestId,
