@@ -217,7 +217,7 @@ internal sealed partial class ServerCallCancellationState : IDisposable
     {
         if (!telemetry.IsEnabled)
             return;
-        System.Diagnostics.Debug.Assert(!_deferredMetrics.IsEnabled && !telemetry.HasActivity);
+        System.Diagnostics.Debug.Assert(!_deferredMetrics.IsEnabled);
         _deferredMetrics = telemetry;
         telemetry = default;
     }

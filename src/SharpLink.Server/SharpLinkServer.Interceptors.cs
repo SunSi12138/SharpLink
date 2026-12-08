@@ -373,10 +373,15 @@ internal sealed partial class SharpLinkServer
                 telemetry.Complete();
                 return invocation;
             }
-            // Only a static payload-bearing Unary without an interceptor or Activity can
-            // transfer observation to its existing response continuation. All other shapes
-            // retain their original service/lease/trace completion boundaries.
-            if (allowMetricsHandoff && !telemetry.HasActivity)
+            // The static payload owner already observes GetResult before claiming
+            // the response. With no separate call context, it runs in the same
+            // ambient as the independent observer. A custom deadline clock can
+            // run user code between here and the response owner's capture.
+            if (allowMetricsHandoff &&
+                (!telemetry.HasActivity ||
+                    (context is null && telemetry.HasCurrentFullActivity &&
+                        ReferenceEquals(_runtimeContext.TimeProvider, TimeProvider.System) &&
+                        !invocation.IsCompleted && !ExecutionContext.IsFlowSuppressed())))
             {
                 deferredMetrics = telemetry;
                 return invocation;
