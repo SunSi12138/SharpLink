@@ -1,0 +1,30 @@
+name: R04 c8 padded admission census diagnostic
+on:
+  push:
+    branches: [validation/1096-padded-admission-census]
+permissions:
+  contents: read
+jobs:
+  paced-pair:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      DOTNET_TieredCompilation: '0'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: 'Archived exact #1096 pair at 3200 logical RPC/s with padded census'
+        shell: pwsh
+        run: ./eng/perf/r04-hosted-windows/run.ps1
+      - name: Retain paced CPU and latency receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: r04-padded-census-${{ github.sha }}
+          path: ${{ runner.temp }}/r04-paced-receipts/
+          retention-days: 14
+          if-no-files-found: error
