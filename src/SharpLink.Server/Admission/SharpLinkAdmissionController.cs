@@ -483,8 +483,7 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
         CancellationToken cancellationToken)
     {
         long started = 0;
-        CancellationTokenSource? timeoutCancellation = null;
-        CancellationTokenSource? waitCancellation = null;
+        AdmissionQueueCancellation cancellation = default;
         AdmissionLease? acceptedLease = null;
         try
         {
@@ -498,16 +497,8 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
             var deadlineLimitsWait =
                 deadline.HasValue && deadline.WouldExpireBeforeOrAt(_maxQueueDelay, _timeProvider);
             var waitDeadline = deadlineLimitsWait ? deadline : queueDeadline;
-            var waitDelay = waitDeadline.GetRemaining(_timeProvider);
-            timeoutCancellation = waitDelay <= TimeSpan.Zero
-                ? new CancellationTokenSource()
-                : new CancellationTokenSource(waitDelay, _timeProvider);
-            if (waitDelay <= TimeSpan.Zero)
-                timeoutCancellation.Cancel();
-            waitCancellation = CancellationTokenSource.CreateLinkedTokenSource(
-                cancellationToken,
-                _kernel.DrainingToken,
-                timeoutCancellation.Token);
+            cancellation.Arm(_kernel, _timeProvider, waitDeadline, cancellationToken,
+                request.IsSingleUnpartitioned && failedSlot.Limiter is AdmissionRateState);
 
             while (true)
             {
@@ -517,9 +508,9 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                     waitedLease = failedSlot.Limiter is ResizableConcurrencyState concurrency
                         ? await concurrency.AcquireAsyncForAdmission(
                             request.TracksConcurrencyTargetVersion,
-                            waitCancellation.Token).ConfigureAwait(false)
+                            cancellation.Token).ConfigureAwait(false)
                         : await failedSlot.Limiter
-                            .AcquireAsync(1, waitCancellation.Token)
+                            .AcquireAsync(1, cancellation.Token)
                             .ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (
@@ -535,7 +526,7 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                         return RejectExpiredAdmissionWait(failedSlot, deadlineLimitsWait);
                     throw;
                 }
-                catch (OperationCanceledException) when (timeoutCancellation.IsCancellationRequested)
+                catch (OperationCanceledException) when (cancellation.TimedOut)
                 {
                     return RejectExpiredAdmissionWait(failedSlot, deadlineLimitsWait);
                 }
@@ -589,12 +580,11 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
             Exception? queueDurationClockFailure = null;
             try
             {
-                using var timeoutToDispose = timeoutCancellation;
-                using var waitToDispose = waitCancellation;
+                using var retire = cancellation.Retirement(acceptedLease is not null);
                 try
                 {
                     _kernel.ReleaseQueue(retainedBytes);
-                    if (waitCancellation is not null)
+                    if (cancellation.IsArmed)
                     {
                         TimeSpan elapsed;
                         try
@@ -615,7 +605,7 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                     request.Dispose();
                 }
             }
-            catch (Exception) when (waitCancellation is null)
+            catch (Exception) when (!cancellation.IsArmed)
             {
                 // Initialization is already faulting. Do not let a second provider
                 // failure from request or timer teardown replace that exception.
@@ -805,6 +795,8 @@ internal sealed class AdmissionRequest(
         slotCount > 1 && HasMultipleVersionedConcurrencySlots(slots, slotCount);
 
     internal bool TracksConcurrencyTargetVersion => _tracksConcurrencyTargetVersion;
+
+    internal bool IsSingleUnpartitioned => slotCount == 1 && _partition is null;
 
     internal bool TryAcquire(
         AdmissionStateKernel owner,

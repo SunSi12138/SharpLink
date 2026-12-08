@@ -5,7 +5,7 @@ namespace SharpLink.Server;
 /// immutable publications that hold references into this kernel; ordinary program retirement does
 /// not cancel queued or active work.
 /// </summary>
-internal sealed class AdmissionStateKernel : IAsyncDisposable
+internal sealed partial class AdmissionStateKernel : IAsyncDisposable
 {
     private readonly Lock _accountingGate = new();
     private readonly Lock _registryGate = new();
@@ -615,6 +615,7 @@ internal sealed class AdmissionStateKernel : IAsyncDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
 
+        CloseQueueWaitSources();
         StopAccepting();
         while (true)
         {
