@@ -1,7 +1,6 @@
-name: R8 narrow reader cast-cache attribution
+name: Historical R8 Read Phase Allocation Attribution
 
-# This diagnostic branch reuses the historical workflow identity. It does not
-# dispatch the old full suite or add a PR gate.
+# Historical protocol only; run the original immutable source/driver snapshot.
 on:
   workflow_dispatch:
 
@@ -9,25 +8,28 @@ permissions:
   contents: read
 
 jobs:
-  read-cast-cache:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    env:
-      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
-      TUNIT_MAX_PARALLEL_TESTS: '8'
+  full-suite-phase:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        tier: ['0', '1']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: b8a8df99d0df7d549b6c9bae7baad3d1919cfc42
           fetch-depth: 0
-          persist-credentials: false
       - uses: ./.github/actions/setup-dotnet
-      - name: Attribute one isolated suspended-reader allocation case
-        run: python3 eng/perf/read-cast-cache-diagnostic/run.py
-      - name: Retain all cases and raw results
+      - name: Validate exact phase ledger
+        run: python3 eng/perf/d03-unary-interceptor-deadline/read-phase-attribution/run_read_phase.py --self-test
+      - name: Fixed full-suite original and phase-instrumented arms
+        run: python3 eng/perf/d03-unary-interceptor-deadline/read-phase-attribution/run_read_phase.py --tier "${{ matrix.tier }}" --output "$RUNNER_TEMP/r8-read-phase"
+      - name: Preserve all exact counters, original failures and traces
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: read-cast-cache-attribution
-          path: ${{ runner.temp }}/read-cast-cache/
+          name: r8-read-phase-tier${{ matrix.tier }}-b8a8df99d0df7d549b6c9bae7baad3d1919cfc42-attempt${{ github.run_attempt }}
+          path: ${{ runner.temp }}/r8-read-phase/
           if-no-files-found: warn
-          retention-days: 14
+          retention-days: 30
