@@ -1,0 +1,119 @@
+name: SharpLink 1125 bool-only cleanup layout and ownership
+on:
+  push:
+    branches: [codex/1125-bool-finally-isolated-20261208]
+permissions:
+  contents: read
+jobs:
+  layout:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      DOTNET_TieredCompilation: '0'
+      BASE: 00f5252867c40efd92c2674d55848e9b6fc2e0c1
+      BASE_TREE: be9e25813af38f6a2e12e2622cb64b85e67a776c
+      CANDIDATE: 89e950a88f00e6dca1128e9adedaab49d8b036c3
+      CANDIDATE_TREE: f45f21bc08a068e54234a4c5ae480a79738999d2
+      OLD_CANDIDATE: f5bac5944b85247a80f650add3a8781d7f8fb56a
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-dotnet
+      - name: Measure exact compiler fields and CoreCLR box sizes, never RPC timing
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Never use Windows owner machine.' }
+          if ((git rev-parse "$env:BASE^{tree}") -ne $env:BASE_TREE -or (git rev-parse "$env:CANDIDATE^{tree}") -ne $env:CANDIDATE_TREE -or (git rev-parse "$env:CANDIDATE^1") -ne $env:OLD_CANDIDATE -or (git rev-parse "$env:OLD_CANDIDATE^2") -ne $env:BASE) { throw 'Unexpected exact tree or ancestry.' }
+          $out = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP '1125-layout')
+          @($env:BASE,$env:BASE_TREE,$env:CANDIDATE,$env:CANDIDATE_TREE,(git rev-parse HEAD)) | Set-Content -Path (Join-Path $out.FullName 'pins.txt')
+          $fixture = Resolve-Path (Join-Path $PWD 'eng/perf/1125-box-layout')
+          foreach ($arm in @('base','candidate')) {
+            $pin = [Environment]::GetEnvironmentVariable($arm.ToUpperInvariant())
+            $work = Join-Path $env:RUNNER_TEMP "1125-layout-$arm"
+            git worktree add --detach $work $pin
+            if ($LASTEXITCODE -ne 0) { throw 'Exact source not available.' }
+            $fixtureDir = New-Item -ItemType Directory -Path (Join-Path $work 'eng/perf/1125-box-layout/')
+            Copy-Item -Path "$fixture/*" -Destination $fixtureDir.FullName
+            Push-Location $work
+            try {
+              dotnet build 'eng/perf/1125-box-layout/LayoutProbe.csproj' -c Release --disable-build-servers -m:4 --nologo 2>&1 | Tee-Object -FilePath (Join-Path $out.FullName "$arm-build.log")
+              if ($LASTEXITCODE -ne 0) { throw "Release compilation failed: $arm" }
+              foreach ($tfm in @('net10.0','net11.0')) {
+                dotnet "eng/perf/1125-box-layout/bin/Release/$tfm/LayoutProbe.dll" | Set-Content -Path (Join-Path $out.FullName "$arm-$tfm.json")
+                if ($LASTEXITCODE -ne 0) { throw "Layout measurement failed: $arm/$tfm" }
+              }
+            } finally { Pop-Location }
+          }
+          $grown = 0
+          foreach ($tfm in @('net10.0','net11.0')) {
+            $a = Get-Content -Raw -LiteralPath (Join-Path $out.FullName "base-$tfm.json") | ConvertFrom-Json
+            $b = Get-Content -Raw -LiteralPath (Join-Path $out.FullName "candidate-$tfm.json") | ConvertFrom-Json
+            if ($a.runtime -ne $b.runtime -or $a.architecture -ne 'X64' -or $a.architecture -ne $b.architecture -or $a.objectBytes -ne 24 -or $b.objectBytes -ne 24 -or $a.records.Count -ne 16 -or $b.records.Count -ne 16) { throw 'Invalid paired object sizes or runtime.' }
+            for ($i=0; $i -lt $a.records.Count; $i++) {
+              $x = $a.records[$i]; $y = $b.records[$i]
+              $rtype = $x.arguments[0]
+              if ($x.role -ne $y.role -or $rtype -ne $y.arguments[0] -or $x.taskBaseBytes -ne $y.taskBaseBytes) { throw 'Incomparable types.' }
+              Write-Host "$tfm $($x.role) $rtype : state $($x.stateBytes)->$($y.stateBytes) B, box $($x.boxBytes)->$($y.boxBytes) B"
+              if ($y.boxBytes -gt $x.boxBytes) { $grown++ }
+            }
+          }
+          if ($grown -gt 0) { throw "LAYOUT_GROWTH_REMAINS: $grown records above the exact stock box size" }
+          Write-Host 'NO_PROBED_LAYOUT_GROWTH: stock sizes retained on all measured request/role/TFM combinations'
+      - name: Retain exact state fields and managed allocation
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sharplink-1125-state-machine-false-arm-layout
+          path: ${{ runner.temp }}/1125-layout/
+          if-no-files-found: warn
+          retention-days: 14
+  correctness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      SUBJECT: 89e950a88f00e6dca1128e9adedaab49d8b036c3
+      SUBJECT_TREE: f45f21bc08a068e54234a4c5ae480a79738999d2
+      ORIGINAL: f5bac5944b85247a80f650add3a8781d7f8fb56a
+      BASE: 00f5252867c40efd92c2674d55848e9b6fc2e0c1
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '8'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-dotnet
+      - name: Build exact Release tree, deterministic ownership and loop drain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "$SUBJECT^{tree}")" = "$SUBJECT_TREE"
+          test "$(git rev-parse "$SUBJECT^1")" = "$ORIGINAL"
+          test "$(git rev-parse "$ORIGINAL^2")" = "$BASE"
+          git diff --exit-code "$SUBJECT" HEAD -- src test/SharpLink.UnitTests test/SharpLink.IntegrationTests
+          out="$RUNNER_TEMP/1125-correctness"
+          mkdir -p "$out"
+          printf 'subject=%s\ntree=%s\noriginal=%s\nbase=%s\n' "$SUBJECT" "$SUBJECT_TREE" "$ORIGINAL" "$BASE" > "$out/pins.log"
+          git worktree add --detach "$RUNNER_TEMP/sharplink-1125-subject" "$SUBJECT"
+          cd "$RUNNER_TEMP/sharplink-1125-subject"
+          python3 eng/tests/test_regression_full_suite_counts.py 2>&1 | tee "$out/census.log"
+          project=test/SharpLink.UnitTests/SharpLink.UnitTests.csproj
+          dotnet build "$project" -c Release -v minimal --disable-build-servers 2>&1 | tee "$out/build-unit.log"
+          for suite in PlainOneWayDeadlineWaiterTests SharpLinkClientDeadlinePublicationTests SharpLinkClientTimeBudgetTests SharpLinkClientOneWayShapeTests SharpLinkClientOneWayTimeBudgetTests SharpLinkClientOneWayLeaseTests SendPumpPooledFlushTests SendPumpUnobservedTaskTests; do
+            dotnet test --project "$project" -c Release --no-build --treenode-filter "/*/*/$suite/*" --results-directory "$out/$suite-results" 2>&1 | tee "$out/$suite.log"
+            grep -Eiq 'total:[[:space:]]*[1-9][0-9]*' "$out/$suite.log"
+          done
+          integration=test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj
+          dotnet build "$integration" -c Release -v minimal --disable-build-servers 2>&1 | tee "$out/build-integration.log"
+          dotnet run --project "$integration" -c Release --no-build -- --treenode-filter '/*/*/RuntimeAssemblyIntegrationTests/NStudyPreparedSiteOneWayKeepsLocalCompletionAndOriginalInputOwner' 2>&1 | tee "$out/loop-real.log"
+          grep -Eiq 'succeeded:[[:space:]]*2\b' "$out/loop-real.log"
+      - name: Retain exact correctness evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sharplink-1125-bool-finally-correctness
+          path: ${{ runner.temp }}/1125-correctness/
+          if-no-files-found: warn
+          retention-days: 14
