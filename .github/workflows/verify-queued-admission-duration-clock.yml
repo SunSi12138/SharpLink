@@ -1,0 +1,51 @@
+name: Verify queued admission post-Accept duration clock fault
+permissions:
+  contents: read
+on:
+  push:
+    branches:
+      - 'validation/queued-admission-duration-clock'
+jobs:
+  queued-grant-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '1'
+      CANDIDATE: f7df674c419b51976d8bbe84dfb44b04b4e7be64
+      STOCK: 00285c2abbf4b085cf517236d32744076f674dfb
+      FOCUS: '/*/*/AdmissionDeadlineWaitArbitrationTests/ExpiredDeadlineShouldWinLaterCallerCancellationWithoutTimerCallback'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 3
+      - uses: ./.github/actions/setup-dotnet
+      - name: Verify candidate source and restore
+        shell: bash
+        run: |
+          git diff --check "$STOCK" "$CANDIDATE"
+          git diff --exit-code "$CANDIDATE" HEAD -- src test
+          dotnet restore test/SharpLink.UnitTests/SharpLink.UnitTests.csproj
+      - name: Candidate unit test must pass
+        shell: bash
+        run: |
+          set -o pipefail
+          dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj \
+            -c Release --framework net10.0 --no-restore \
+            --treenode-filter "$FOCUS" | tee "$RUNNER_TEMP/queued-grant-green.log"
+          grep -Eq 'succeeded: [1-9][0-9]*' "$RUNNER_TEMP/queued-grant-green.log"
+      - name: Exact stock product with the same test must expose the physical permit leak
+        shell: bash
+        run: |
+          set -o pipefail
+          git checkout "$STOCK" -- src/SharpLink.Server/Admission/SharpLinkAdmissionController.cs
+          git diff --exit-code "$STOCK" -- src
+          git diff --exit-code "$CANDIDATE" -- test
+          if dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj \
+              -c Release --framework net10.0 --no-restore \
+              --treenode-filter "$FOCUS" | tee "$RUNNER_TEMP/queued-grant-stock.log"; then
+            echo 'Stock unexpectedly passed the queued grant clock fault regression' >&2
+            exit 1
+          fi
+          grep -Eq 'failed: 1([^0-9]|$)' "$RUNNER_TEMP/queued-grant-stock.log"
+          grep -F 'a queue duration clock fault after Accept must return the accepted permit' "$RUNNER_TEMP/queued-grant-stock.log"
