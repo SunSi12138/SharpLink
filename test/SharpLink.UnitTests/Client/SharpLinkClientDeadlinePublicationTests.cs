@@ -1,6 +1,8 @@
 using System.Buffers.Binary;
 using System.Buffers;
 using System.Reflection;
+using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using SharpLink.Client;
 using SharpLink.Runtime;
@@ -675,6 +677,78 @@ public sealed class SharpLinkClientDeadlinePublicationTests
                 ProtocolV2FrameType.Cancel,
                 TimeSpan.FromMilliseconds(100)),
             "no cancel may be emitted for a request that was never published");
+    }
+
+    [Test]
+    public async Task SuspendedPlainOneWayShouldNotRootItsCollectibleRequestType()
+    {
+        var transport = new TestClientTransportFactory(ProtocolV2Capabilities.CancellationReason);
+        await using var client = ClientBuilderTestHelper.Build(transport);
+        await client.ConnectAsync();
+        var prepared = await PrepareCallAsync(client, transport);
+        var collectible = await InvokeWithCollectibleRequestAsync(client, transport, prepared);
+
+        for (var attempt = 0; attempt < 20 && collectible.IsAlive; attempt++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            await Task.Delay(20);
+        }
+
+        Ensure(!collectible.IsAlive,
+            "the collectible request type must unload without closing the client or clearing a pool");
+        Ensure(((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0,
+            "a physically completed collectible OneWay releases logical accounting");
+        GC.KeepAlive(client);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<WeakReference> InvokeWithCollectibleRequestAsync(
+        SharpLinkClient client,
+        TestClientTransportFactory transport,
+        SharpLinkClient.NStudyPreparedSite prepared)
+    {
+        var assembly = AssemblyBuilder.DefineDynamicAssembly(
+            new AssemblyName("CollectiblePlainOneWayFixture"), AssemblyBuilderAccess.RunAndCollect);
+        var requestType = assembly.DefineDynamicModule("Requests")
+            .DefineType("CollectibleRequest", TypeAttributes.Public).CreateType()!;
+        Ensure(requestType.IsCollectible, "the generic OneWay state machine closes over a real collectible type");
+        using var stall = new ManualResetEventSlim(initialState: false);
+        var entered = StallNextEmission(transport, stall);
+        try
+        {
+            var invoke = typeof(SharpLinkClientDeadlinePublicationTests)
+                .GetMethod(nameof(InvokeCollectiblePlainOneWay), BindingFlags.Static | BindingFlags.NonPublic)!;
+            var invocation = (ValueTask)invoke.MakeGenericMethod(requestType).Invoke(null, [client, prepared])!;
+            await entered.WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(!invocation.IsCompleted, "the real send must suspend on physical emission");
+            stall.Set();
+            await invocation.ConfigureAwait(false);
+            var frame = await transport.Connection.TryReadNextSentFrameAsync(TimeSpan.FromSeconds(5));
+            Ensure(frame?.Header.Type == ProtocolV2FrameType.Request, "the awaited OneWay was actually sent");
+            return new WeakReference(requestType);
+        }
+        finally
+        {
+            stall.Set();
+        }
+    }
+
+    private static ValueTask InvokeCollectiblePlainOneWay<T>(
+        SharpLinkClient client, SharpLinkClient.NStudyPreparedSite prepared)
+    {
+        var request = default(T)!;
+        var method = MethodWithTimeout(RpcMethodKind.OneWay, methodId: 310, TimeSpan.FromSeconds(10));
+        var streams = default(RpcNoClientStreams);
+        return client.InvokeOneWay(method, in request, new EmptyCollectibleCodec<T>(), in streams,
+            metadata: null, cancellationToken: default, prepared);
+    }
+
+    private sealed class EmptyCollectibleCodec<T> : IRpcCodec<T>
+    {
+        public void Serialize(in T value, IBufferWriter<byte> buffer) { }
+        public T Deserialize(in ReadOnlySequence<byte> buffer) => default!;
     }
 
     private static RpcMethodDescriptor MethodWithTimeout(
