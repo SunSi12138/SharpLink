@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Threading.RateLimiting;
 
@@ -739,60 +740,6 @@ internal readonly record struct AdmissionDecision(
         => new(null, reason, "server", errorCode);
 }
 
-internal sealed class AdmissionLease : IDisposable
-{
-    private AdmissionStateKernel? _owner;
-    private RateLimitLease? _singleLease;
-    private RateLimitLease?[]? _leases;
-    private AdmissionPartitionLease? _partition;
-
-    internal AdmissionLease(
-        AdmissionStateKernel owner,
-        RateLimitLease singleLease,
-        AdmissionPartitionLease? partition)
-    {
-        _owner = owner;
-        _singleLease = singleLease;
-        _partition = partition;
-        owner.OnLeaseCreated();
-    }
-
-    internal AdmissionLease(
-        AdmissionStateKernel owner,
-        RateLimitLease?[] leases,
-        AdmissionPartitionLease? partition)
-    {
-        _owner = owner;
-        _leases = leases;
-        _partition = partition;
-        owner.OnLeaseCreated();
-    }
-
-    public void Dispose()
-    {
-        var owner = Interlocked.Exchange(ref _owner, null);
-        if (owner is null)
-            return;
-        Interlocked.Exchange(ref _singleLease, null)?.Dispose();
-        var leases = Interlocked.Exchange(ref _leases, null);
-        if (leases is not null)
-        {
-            for (var index = leases.Length - 1; index >= 0; index--)
-                leases[index]?.Dispose();
-        }
-        try
-        {
-            Interlocked.Exchange(ref _partition, null)?.Dispose();
-        }
-        finally
-        {
-            // Partition cleanup can read a user-supplied clock. A fault cannot
-            // keep the owner's final permit counted after it has been released.
-            owner.OnLeaseDisposed();
-        }
-    }
-}
-
 internal sealed class AdmissionRequest(
     AdmissionLimiterSlot[] slots,
     int slotCount,
@@ -839,7 +786,10 @@ internal sealed class AdmissionRequest(
                 out admissionLease,
                 out failedSlot);
 
-        var leases = slotCount == 0 ? Array.Empty<RateLimitLease?>() : new RateLimitLease?[slotCount];
+        var leaseArray = slotCount == 2 ? null :
+            slotCount == 0 ? Array.Empty<RateLimitLease?>() : new RateLimitLease?[slotCount];
+        TwoAttemptLeases inlineLeases = default;
+        Span<RateLimitLease?> leases = leaseArray is null ? inlineLeases : leaseArray;
         var currentSuppliedLimiter = suppliedLimiter;
         var currentSuppliedLease = suppliedLease;
         var suppliedIndex = -1;
@@ -938,7 +888,9 @@ internal sealed class AdmissionRequest(
             if (retainedLeases is not null)
                 Array.Clear(retainedLeases, 0, slotCount);
             var ownedPartition = Interlocked.Exchange(ref _partition, null);
-            admissionLease = new AdmissionLease(owner, leases, ownedPartition);
+            admissionLease = leaseArray is null
+                ? new AdmissionLease(owner, leases[0]!, leases[1]!, ownedPartition)
+                : new AdmissionLease(owner, leaseArray, ownedPartition);
             failedSlot = default;
             return true;
         }
@@ -953,7 +905,7 @@ internal sealed class AdmissionRequest(
     }
 
     private static void DisposeAttemptLeases(
-        RateLimitLease?[] leases,
+        Span<RateLimitLease?> leases,
         int count,
         RateLimitLease?[]? retainedLeases)
     {
@@ -988,6 +940,12 @@ internal sealed class AdmissionRequest(
             if (slots[index].RetainOnFailure)
                 return true;
         return false;
+    }
+
+    [InlineArray(2)]
+    private struct TwoAttemptLeases
+    {
+        private RateLimitLease? _first;
     }
 
     private static bool HasMultipleVersionedConcurrencySlots(

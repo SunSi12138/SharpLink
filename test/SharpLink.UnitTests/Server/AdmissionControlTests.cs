@@ -443,7 +443,9 @@ public sealed class AdmissionControlTests
         Ensure(!request.TryAcquire(owner, out _, out var failedRate) &&
             ReferenceEquals(failedRate.Limiter, rate),
             "initial attempt should fail at the downstream rate limiter");
-        var queuedRateLease = new ScriptedRateLimitLease(isAcquired: true);
+        var disposeOrder = 0;
+        var queuedRateLease = new ScriptedRateLimitLease(
+            isAcquired: true, () => Ensure(++disposeOrder == 1, "release downstream rate first"));
         Ensure(!request.TryAcquireUsing(
                 owner,
                 rate,
@@ -453,7 +455,8 @@ public sealed class AdmissionControlTests
             ReferenceEquals(failedConcurrency.Limiter, concurrency),
             "retry should retain its queued rate lease when an earlier limiter fails");
 
-        var queuedConcurrencyLease = new ScriptedRateLimitLease(isAcquired: true);
+        var queuedConcurrencyLease = new ScriptedRateLimitLease(
+            isAcquired: true, () => Ensure(++disposeOrder == 2, "release upstream concurrency second"));
         Ensure(request.TryAcquireUsing(
                 owner,
                 concurrency,
@@ -464,7 +467,9 @@ public sealed class AdmissionControlTests
         Ensure(rate.AttemptCount == 1, "logical request should attempt the rate limiter only once");
 
         admissionLease!.Dispose();
-        Ensure(queuedRateLease.DisposeCount == 1, "retained rate lease transferred and disposed once");
+        admissionLease.Dispose();
+        Ensure(queuedRateLease.DisposeCount == 1 && queuedConcurrencyLease.DisposeCount == 1,
+            "both supplied leases must transfer and be released exactly once");
     }
 
     [Test]
@@ -850,7 +855,7 @@ public sealed class AdmissionControlTests
         }
     }
 
-    private sealed class ScriptedRateLimitLease(bool isAcquired) : RateLimitLease
+    private sealed class ScriptedRateLimitLease(bool isAcquired, Action? onDispose = null) : RateLimitLease
     {
         internal int DisposeCount { get; private set; }
         public override bool IsAcquired { get; } = isAcquired;
@@ -867,6 +872,7 @@ public sealed class AdmissionControlTests
         {
             _ = disposing;
             DisposeCount++;
+            onDispose?.Invoke();
         }
     }
 }
