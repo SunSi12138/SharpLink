@@ -9,7 +9,7 @@ $hosted = $env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'githu
 if (!$hosted -and !$PrepareOnly) { throw 'Timed peer roles may only run on a GitHub-hosted Windows runner.' }
 if (!$OutputBase) { $OutputBase = $env:RUNNER_TEMP }
 if (!$OutputBase) { throw 'Set a separate output root for any local build-only check.' }
-$category = 'suspension-current'
+$category = 'suspension-abc'
 $root = Join-Path $OutputBase "transport-oneway-$category-$Lane"
 if (Test-Path -LiteralPath $root) { throw "Preserve existing receipts: $root" }
 $receipts = Join-Path $root 'receipts'
@@ -17,9 +17,11 @@ $receipts = Join-Path $root 'receipts'
 
 $base = '6b4a77e452b3c235142b6f145a0dd25bb3d26cc7'
 $candidate = 'f3d32580c3e2fb2804bac93d84ba36649be364c7'
+$bcl = '7dc8c49afe060b14d349dd71cde84cede1c7889a'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
 $archiveA = Join-Path $root 'stock.tar'
-$archiveB = Join-Path $root 'candidate.tar'
+$archiveB = Join-Path $root 'custom.tar'
+$archiveC = Join-Path $root 'bcl.tar'
 $env:DOTNET_TieredCompilation = '0'
 $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
 $spec = @{ Profile='shm-oneway-timed'; Fixture='SharpLink.OneWayAllocation'; N=524288; Tail=262144; Warm=262144; C=1 }
@@ -40,7 +42,7 @@ function Build-Arm([string]$arm, [bool]$witness=$false) {
     $label = if($witness){ $arm+'-witness' } else { $arm }
     $path = Join-Path $root $label
     [void][IO.Directory]::CreateDirectory($path)
-    $archive = if ($arm -eq "A") { $archiveA } else { $archiveB }
+    $archive = switch ($arm) { 'A' { $archiveA }; 'B' { $archiveB }; 'C' { $archiveC }; default { throw 'Unknown build arm' } }
     tar.exe -xf $archive -C $path
     if ($LASTEXITCODE -ne 0) { throw "Unable to expand stock for $arm" }
     $fixture = "test\$($spec.Fixture)"
@@ -58,7 +60,26 @@ function Build-Arm([string]$arm, [bool]$witness=$false) {
 
 function Start-Peer([string]$exe, [string]$role, [string]$folder, [string]$prefix, [string]$profile, [string]$mode) {
     [uint64]$mask = if($role -ceq 'server'){ $placement.ServerMask } else { $placement.ClientMask }
-    return [WindowsPerfNative]::Launch($exe, [string[]]@($role,$profile,$folder,$prefix,[string]$mask,$mode), $folder, $mask)
+    $args = [string[]]@($role,$profile,$folder,$prefix,[string]$mask,$mode)
+    if($mode -ne 'hosted-jit-only' -or $role -ne 'client'){
+        return [WindowsPerfNative]::Launch($exe,$args,$folder,$mask)
+    }
+    $jit = [ordered]@{
+        DOTNET_JitDisasm='InvokeOneWayPlainCoreAsync *:MoveNext'
+        DOTNET_JitDisasmAssemblies='SharpLink.Client'
+        DOTNET_JitDisasmWithCodeBytes='1'
+        DOTNET_JitStdOutFile=(Join-Path $folder 'client-jit.txt')
+    }
+    $prior=@{}
+    try{
+        foreach($k in $jit.Keys){
+            $prior[$k]=[Environment]::GetEnvironmentVariable($k)
+            [Environment]::SetEnvironmentVariable($k,$jit[$k])
+        }
+        return [WindowsPerfNative]::Launch($exe,$args,$folder,$mask)
+    }finally{
+        foreach($k in $prior.Keys){[Environment]::SetEnvironmentVariable($k,$prior[$k])}
+    }
 }
 
 function Dispose-Peer($peer) {
@@ -136,7 +157,7 @@ function Invoke-Cell([string]$exe, [string]$name, [string]$arm) {
         $handled = $b.Service.Calls
         if ($a.Kind -ne $b.Kind -or $a.Success -ne $windowN -or $a.Expected -ne $b.Expected -or $handled -ne $a.Success -or
             $a.LogicalTicks -le 0 -or !$a.Raw.Final.SharedMemoryReadWait -or !$b.Raw.Final.SharedMemoryReadWait -or
-            $a.ClientPending -le 0 -or $null -ne $a.Waiter) {
+            $a.ClientPending -lt 0.99*$a.Success -or $null -ne $a.Waiter) {
             throw "$name inconsistent completions, path or physical drain"
         }
         $n += $a.Success; $cb += $a.Raw.Bytes; $sb += $b.Raw.Bytes
@@ -190,13 +211,26 @@ try {
     if ($LASTEXITCODE -ne 0 -or $candidateTree -cne '48c1254e257b4df926538d4e276dd3e4e8f7cb38') {
         throw 'Wrong pinned candidate tree.'
     }
+    $bclTree = git -C $repo rev-parse "$bcl^{tree}"
+    if ($LASTEXITCODE -ne 0 -or $bclTree -cne 'd969302306f2f14b1e689eeb58eeca6435c86ac2') {
+        throw 'Wrong pinned BCL-only diagnostic tree.'
+    }
+    $capped = @('src/SharpLink.Client/ClientConnection.cs','src/SharpLink.Client/PlainOneWayDeadlineWaiter.cs',
+        'src/SharpLink.Client/PlainOneWayDeadlineOverflow.cs','src/SharpLink.Server')
+    foreach($arm in @($candidate,$bcl)){
+        git -C $repo diff --quiet $base $arm -- @capped
+        if ($LASTEXITCODE -ne 0) { throw 'Comparison changed #1135 or the server' }
+    }
+    git -C $repo diff "--output=$(Join-Path $receipts 'C-attribute-only.patch')" $base $bcl
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot retain the exact C patch' }
     Save-Json 'host.json' ([ordered]@{
         Affinity=$placement; TailMethod='Two equal drained tail histograms, count-wise merge'
         ExposureRules=$shortRules
         Load='Timed plain OneWay over Windows SHM, serial c1, default no batching'
         Scope=if ($hosted) {'GitHub-hosted Windows'} else {'Local build-only'}
         ProductHead='0f6a324731ee388060494ba55512ae073dd75e21'
-        Lane=$Lane; Base=$base; BaseTree=$tree; Candidate=$candidate; CandidateTree=$candidateTree
+        Lane=$Lane; Base=$base; BaseTree=$tree; Custom=$candidate; CustomTree=$candidateTree; Bcl=$bcl; BclTree=$bclTree
+        ProductEligible=$false; Sequence="A B C C B A"; Disassembly="Separate JIT-only clients from the uninstrumented builds"
         FixtureHead=(git -C $repo rev-parse HEAD); Spec=$spec; RunId=$env:GITHUB_RUN_ID
         RunAttempt=$env:GITHUB_RUN_ATTEMPT; ImageOS=$env:ImageOS; ImageVersion=$env:ImageVersion
         Limits=$limits; AllocationRule='Saving > max(8 B/RPC, 2 x A/A warmed-window spread)'
@@ -210,39 +244,54 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Unable to export the exact stock.' }
     git -C $repo archive --format=tar -o $archiveB $candidate
     if ($LASTEXITCODE -ne 0) { throw 'Unable to export the exact candidate.' }
-    $a0=Build-Arm 'A'
-    $b0=Build-Arm 'B'
-    $aw=Build-Arm 'A' $true
-    $bw=Build-Arm 'B' $true
+    git -C $repo archive --format=tar -o $archiveC $bcl
+    if ($LASTEXITCODE -ne 0) { throw 'Unable to export the exact BCL diagnostic.' }
+    $score=@{}
+    $probes=@{}
+    foreach($arm in 'A','B','C'){
+        $score[$arm]=Build-Arm $arm
+        $probes[$arm]=Build-Arm $arm $true
+    }
     if ($PrepareOnly) { $decision='PREPARE_OK'; return }
-    $wa1=Invoke-ShortCell $aw $spec.Profile 1 'A' 'witness-01-ab-A'
-    $wb1=Invoke-ShortCell $bw $spec.Profile 1 'B' 'witness-02-ab-B'
-    $wb2=Invoke-ShortCell $bw $spec.Profile 1 'B' 'witness-03-ba-B'
-    $wa2=Invoke-ShortCell $aw $spec.Profile 1 'A' 'witness-04-ba-A'
-    $exposureAB=@(Compare-Census $wa1 $wb1)
-    $exposureBA=@(Compare-Census $wa2 $wb2)
-    Save-Json 'paired-exposure.json' ([ordered]@{AB=$exposureAB; BA=$exposureBA})
-    if (@(($exposureAB+$exposureBA) | Where-Object { !$_.Comparable }).Count) {
+    $plan=[ordered]@{'01-A'='A';'02-B'='B';'03-C'='C';'04-C'='C';'05-B'='B';'06-A'='A'}
+    $w=@{}
+    foreach($name in $plan.Keys){
+        $arm=$plan[$name]
+        $w[$name]=Invoke-ShortCell $probes[$arm] $spec.Profile 1 $arm "witness-$name"
+    }
+    $exposure=[ordered]@{
+        AB=@(Compare-Census $w['01-A'] $w['02-B']); BA=@(Compare-Census $w['06-A'] $w['05-B'])
+        AC=@(Compare-Census $w['01-A'] $w['03-C']); CA=@(Compare-Census $w['06-A'] $w['04-C'])
+    }
+    Save-Json 'paired-exposure.json' $exposure
+    if (@($exposure.Values | ForEach-Object {$_} | Where-Object {!$_.Comparable}).Count) {
         $decision='HOSTED_PATH_EXPOSURE_MISMATCH'
         return
     }
 
-    # The bookend As measure drift in the same job; their variation never censors either pair.
-    $a1=Invoke-Cell $a0 '01-ab-A' 'A'; $cells.Add($a1)
-    $b1=Invoke-Cell $b0 '02-ab-B' 'B'; $cells.Add($b1)
-    $b2=Invoke-Cell $b0 '03-ba-B' 'B'; $cells.Add($b2)
-    $a2=Invoke-Cell $a0 '04-ba-A' 'A'; $cells.Add($a2)
-    if (!(Test-SameSetup $a1 $a2) -or !(Test-SameSetup $b1 $b2)) { throw 'Baseline or candidate drifted to different effective inputs.' }
+    # Identical executable/input order and separation; both pairs bracket the stock A/A.
+    $v=@{}
+    foreach($name in $plan.Keys){
+        $arm=$plan[$name]
+        $v[$name]=Invoke-Cell $score[$arm] $name $arm
+        $cells.Add($v[$name])
+    }
+    $a1=$v['01-A']; $a2=$v['06-A']; $b1=$v['02-B']; $b2=$v['05-B']; $c1=$v['03-C']; $c2=$v['04-C']
+    if (!(Test-SameSetup $a1 $a2) -or !(Test-SameSetup $b1 $b2) -or !(Test-SameSetup $c1 $c2)) {
+        throw 'Repeated arm changed its effective inputs'
+    }
     $range=($a1.Raw + $a2.Raw) | Measure-Object -Minimum -Maximum
     $aa=[ordered]@{ StockArmBPerRpc=@($a1.BPerRpc,$a2.BPerRpc); StockWindowBPerRpcRange=$range.Maximum-$range.Minimum
         StockQpsA2OverA1=$a2.Qps/$a1.Qps; StockCpuA2OverA1=$a2.CpuUsPerRpc/$a1.CpuUsPerRpc
         StockP99A2OverA1=$a2.P99Us/$a1.P99Us; StockP999A2OverA1=$a2.P999Us/$a1.P999Us }
-    $paired=@((Compare-Pair $a1 $b1 $wa1 $wb1 'AB'),(Compare-Pair $a2 $b2 $wa2 $wb2 'BA'))
+    $paired=@((Compare-Pair $a1 $b1 $w['01-A'] $w['02-B'] 'AB'),
+        (Compare-Pair $a2 $b2 $w['06-A'] $w['05-B'] 'BA'),
+        (Compare-Pair $a1 $c1 $w['01-A'] $w['03-C'] 'AC'),
+        (Compare-Pair $a2 $c2 $w['06-A'] $w['04-C'] 'CA'))
     $envelope=[ordered]@{
-        Qps=[Math]::Min($b1.Qps,$b2.Qps)/[Math]::Max($a1.Qps,$a2.Qps)
-        Cpu=[Math]::Max($b1.CpuUsPerRpc,$b2.CpuUsPerRpc)/[Math]::Min($a1.CpuUsPerRpc,$a2.CpuUsPerRpc)
-        P99=[Math]::Max($b1.P99Us,$b2.P99Us)/[Math]::Min($a1.P99Us,$a2.P99Us)
-        P999=[Math]::Max($b1.P999Us,$b2.P999Us)/[Math]::Min($a1.P999Us,$a2.P999Us)
+        CvsBThroughput=@($c1.Qps/$b1.Qps,$c2.Qps/$b2.Qps)
+        CvsBCpu=@($c1.CpuUsPerRpc/$b1.CpuUsPerRpc,$c2.CpuUsPerRpc/$b2.CpuUsPerRpc)
+        CvsBBytes=@($c1.BPerRpc-$b1.BPerRpc,$c2.BPerRpc-$b2.BPerRpc)
     }
     $requiredSaving = [Math]::Max($limits.MinSavingBPerRpc, 2 * $aa.StockWindowBPerRpcRange)
     $aa.RequiredSavingBPerRpc = $requiredSaving
@@ -251,17 +300,38 @@ try {
     $aa.P99WithinBudget = ([Math]::Max($a1.P99Us,$a2.P99Us)/[Math]::Min($a1.P99Us,$a2.P99Us) -le $limits.MaxTailRatio)
     $aa.P999WithinBudget = ([Math]::Max($a1.P999Us,$a2.P999Us)/[Math]::Min($a1.P999Us,$a2.P999Us) -le $limits.MaxTailRatio)
     $aa.Stable = $aa.QpsWithinBudget -and $aa.CpuWithinBudget -and $aa.P99WithinBudget -and $aa.P999WithinBudget
-    $decision='HOSTED_PAIRED_DIAGNOSTIC'
-    if (@($paired | Where-Object { !$_.Comparable }).Count) { $decision='HOSTED_PATH_EXPOSURE_MISMATCH' }
-    elseif (!$aa.Stable) { $decision='HOSTED_AA_UNSTABLE' }
-    elseif (@($paired | Where-Object {
-        $_.SavedBPerRpc -le $requiredSaving -or !$_.PerformanceWithinBudget -or !$_.TailWithinBudget
-    }).Count -eq 0) { $decision='HOSTED_PINNED_QUALIFIED' }
+    $keepsSaving = $paired[2].SavedBPerRpc -gt $requiredSaving -and
+        $paired[3].SavedBPerRpc -gt $requiredSaving -and
+        $paired[2].SavedBPerRpc -ge $paired[0].SavedBPerRpc-$requiredSaving -and
+        $paired[3].SavedBPerRpc -ge $paired[1].SavedBPerRpc-$requiredSaving
+    $coreStable = $aa.QpsWithinBudget -and $aa.CpuWithinBudget
+    $cCore = $paired[2].PerformanceWithinBudget -and $paired[3].PerformanceWithinBudget
+    $decision = if(!$coreStable){'HOSTED_AA_CORE_UNSTABLE'}
+                elseif(!$keepsSaving){'DIAGNOSTIC_C_DOES_NOT_KEEP_SAVING'}
+                elseif(!$cCore){'DIAGNOSTIC_C_STILL_MISSES_CPU_OR_QPS'}
+                elseif(!$aa.Stable -or !$paired[2].TailWithinBudget -or !$paired[3].TailWithinBudget){'DIAGNOSTIC_C_RECOVERS_CORE_TAIL_UNQUALIFIED'}
+                else{'DIAGNOSTIC_C_RECOVERS_CORE'}
+    Save-Json 'classification.json' ([ordered]@{KeepsAllocation=$keepsSaving;CWithinCpuAndQps=$cCore
+        AaCoreStable=$coreStable;AaAllStable=$aa.Stable;ProductEligible=$false})
+    $jit=@(foreach($arm in 'A','B','C'){
+        try {
+            $jp=Invoke-Peers $score[$arm] "jit-$arm" $spec.Profile 'hosted-jit-only'
+            $log=Join-Path $jp.Folder 'client-jit.txt'
+            $lines=@(Select-String -LiteralPath $log -Pattern 'Assembly listing for method.*InvokeOneWayPlainCoreAsync')
+            $actual=Get-Content -Raw -LiteralPath (Join-Path $jp.Folder 'client.json') | ConvertFrom-Json
+            $valid=$actual.Meta.Runtime -eq $a1.Runtime -and $actual.Meta.Pid -eq $jp.ClientPid -and
+                $actual.Windows[0].Success -eq 4096 -and $actual.Windows[0].Valid
+            [pscustomobject]@{Arm=$arm;Runtime=$actual.Meta.Runtime;Calls=$actual.Windows[0].Success;ExactFixture=$valid
+                Bodies=@($lines | ForEach-Object {$_.Line});Listing=$log
+                HasMoveNext=[bool]($lines | Where-Object {$_.Line -match ':MoveNext'});Error=$null}
+        } catch { [pscustomobject]@{Arm=$arm;ExactFixture=$false;Bodies=@();HasMoveNext=$false;Error=$_.ToString()} }
+    })
+    Save-Json 'jit-receipts.json' $jit
 } catch {
     $failure=$_.ToString()
     throw
 } finally {
-    Save-Json 'batch.json' ([ordered]@{Decision=$decision; Lane=$Lane; Base=$base; Candidate=$candidate; Profile=$spec.Profile
+    Save-Json 'batch.json' ([ordered]@{Decision=$decision; Lane=$Lane; Base=$base; Custom=$candidate; Bcl=$bcl; Profile=$spec.Profile
         HostClass=if ($hosted) {'github-hosted'} else {'prepare-only'}
         Aa=$aa; Paired=$paired; WorstCandidateVsBestStock=$envelope; Cells=$cells.ToArray(); Witnesses=$witnesses.ToArray(); Error=$failure})
     Write-Host "$decision; receipts: $receipts"

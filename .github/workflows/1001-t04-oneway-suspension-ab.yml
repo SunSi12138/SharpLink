@@ -1,4 +1,4 @@
-name: T04 timed plain OneWay builder against current dev
+name: T04 timed plain OneWay BCL builder diagnosis
 on:
   push:
     branches: [codex/1001-t04-oneway-suspension-ab-20261209]
@@ -22,13 +22,13 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-dotnet
-      - name: Same-runner A/A, A/B and B/A (timed plain OneWay c1)
+      - name: Same-runner stock, custom and statically pooled timed OneWay c1
         run: ./eng/perf/1001-t04-oneway-suspension/Run-Hosted.ps1 -Lane ${{ matrix.lane }}
       - name: Preserve raw successes and failures
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: transport-oneway-suspension-${{ matrix.lane }}
-          path: ${{ runner.temp }}/transport-oneway-suspension-current-${{ matrix.lane }}/receipts/
+          name: transport-oneway-suspension-abc-${{ matrix.lane }}
+          path: ${{ runner.temp }}/transport-oneway-suspension-abc-${{ matrix.lane }}/receipts/
           if-no-files-found: warn
           retention-days: 14

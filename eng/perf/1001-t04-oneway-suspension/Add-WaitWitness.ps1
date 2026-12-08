@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$Root,[Parameter(Mandatory)][ValidateSet('A','B')][string]$Arm)
+param([Parameter(Mandatory)][string]$Root,[Parameter(Mandatory)][ValidateSet('A','B','C')][string]$Arm)
 $ErrorActionPreference='Stop'
 $lf=[string][char]10
 $crlf=[string][char]13+$lf

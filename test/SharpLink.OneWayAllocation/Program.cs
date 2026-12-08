@@ -53,7 +53,8 @@ internal static partial class Program
             var mask = unchecked((ulong)process.ProcessorAffinity.ToInt64());
             var shortCensus = args[5] is "hosted-short-witness" or "local-short-witness";
             var localCensus = args[5] == "local-short-witness";
-            var recognised = shortCensus || args[5] == "hosted-formal";
+            var jitOnly = args[5] == "hosted-jit-only";
+            var recognised = shortCensus || jitOnly || args[5] == "hosted-formal";
             var actions = Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true";
             if (!recognised || (localCensus ? actions :
                 !actions || Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") != "github-hosted"))
@@ -76,7 +77,9 @@ internal static partial class Program
                     new Slot("census-1", 4096 / shape.Concurrency, true, false, false),
                     new Slot("census-2", 4096 / shape.Concurrency, true, false, false)
                 }
-                : WindowPlan(shape);
+                : jitOnly
+                    ? new[] { new Slot("jit-latency", 4096, true, false, true) }
+                    : WindowPlan(shape);
             if (isServer) await ServerAsync(shape, output, windows, events, process, mask, shortCensus).ConfigureAwait(false);
             else await ClientAsync(shape, output, windows, events, process, mask, capture, shortCensus).ConfigureAwait(false);
             return 0;

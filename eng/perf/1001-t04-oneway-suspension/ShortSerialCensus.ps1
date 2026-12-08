@@ -1,6 +1,6 @@
 # Count-only companion: verify real serial send suspension without timing it.
 $shortRules = [ordered]@{
-    PendingMin=0.95; PendingDeltaMax=0.01; DirectMin=0.99
+    PendingMin=0.99; PendingDeltaMax=0.01; DirectMin=0.99
     CensusWindow=4096; Warmup=2048
 }
 
