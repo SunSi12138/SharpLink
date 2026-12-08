@@ -423,6 +423,11 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
         }
 
         var request = CreateRequest(context, partitionLease);
+        // A configured policy with no matching limiter still owns a logical permit until completion.
+        if (request is null)
+            return ValueTask.FromResult(AdmissionDecision.Accept(
+                new AdmissionLease(_kernel, Array.Empty<RateLimitLease?>(), partition: null)));
+
         if (request.TryAcquire(_kernel, out var lease, out var failedSlot))
             return ValueTask.FromResult(AdmissionDecision.Accept(lease!));
 
@@ -456,7 +461,7 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
         _partitions?.GrantConcurrencyWaitersAfterTargetCommit();
     }
 
-    private AdmissionRequest CreateRequest(
+    private AdmissionRequest? CreateRequest(
         SharpLinkAdmissionContext context,
         AdmissionPartitionLease? partitionLease)
     {
@@ -466,6 +471,9 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                     (contract?.SlotCount ?? 0) +
                     (method?.SlotCount ?? 0) +
                     (partitionLease?.Runtime.SlotCount ?? 0);
+        if (count == 0 && partitionLease is null)
+            return null;
+
         var slots = count == 0 ? Array.Empty<AdmissionLimiterSlot>() : new AdmissionLimiterSlot[count];
         count = 0;
         _global?.AppendTo(slots, ref count);

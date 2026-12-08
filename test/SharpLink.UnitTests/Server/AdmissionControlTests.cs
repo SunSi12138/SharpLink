@@ -181,11 +181,21 @@ public sealed class AdmissionControlTests
     [Test]
     public async Task DisposeAsyncShouldLazilyWaitForTheLastActivePermit()
     {
+        var context = CreateContext();
+        await VerifyLastPermitDrainAsync(context, static options => options.Global.UseConcurrency(1));
+        await VerifyLastPermitDrainAsync(context, options =>
+            options.AddMethod(context.ContractId, context.MethodId + 1, static rule => rule.UseConcurrency(1)));
+    }
+
+    private static async Task VerifyLastPermitDrainAsync(
+        SharpLinkAdmissionContext context,
+        Action<SharpLinkAdmissionControlOptions> configure)
+    {
         var options = new SharpLinkAdmissionControlOptions();
-        options.Global.UseConcurrency(1);
+        configure(options);
         var controller = SharpLinkAdmissionController.Create(options, []);
         var active = await controller.AcquireAsync(
-            CreateContext(), 1, allowQueue: false, CancellationToken.None);
+            context, 1, allowQueue: false, CancellationToken.None);
         Ensure(active.IsAcquired && controller.ActivePermits == 1,
             "dispose drain test must start with one active permit");
 
