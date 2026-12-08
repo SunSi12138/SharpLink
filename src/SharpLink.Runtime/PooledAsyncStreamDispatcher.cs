@@ -827,6 +827,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
                         Volatile.Read(ref _producerOperations) != 0 ||
                         Volatile.Read(ref _dispatchState)?.HasActiveDispatches == true)
                     {
+                        EnsureSlowConsumerOperation(consumerLeaseState, ref ownsConsumerOperation);
                         await Task.Yield();
                         continue;
                     }
@@ -839,23 +840,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
                 }
 
                 ThrowIfEnumerationCanceled();
-                if (!ownsConsumerOperation)
-                {
-                    InvokeTestHook(5);
-                    Interlocked.Increment(ref _consumerOperations);
-                    var currentLeaseState = Volatile.Read(ref _leaseState);
-                    if (!IsSameLeaseGeneration(currentLeaseState, consumerLeaseState) ||
-                        GetLeaseStatus(currentLeaseState) is not LeaseActive and not LeaseDisposing)
-                    {
-                        if (Interlocked.Decrement(ref _consumerOperations) < 0)
-                            throw new InvalidOperationException("Stream dispatcher consumer lease underflowed.");
-                        TryReturnToPool();
-                        throw new ObjectDisposedException(
-                            typeof(PooledAsyncStreamDispatcher<T>).FullName,
-                            "The stream dispatcher was returned before its wait owner was acquired.");
-                    }
-                    ownsConsumerOperation = true;
-                }
+                EnsureSlowConsumerOperation(consumerLeaseState, ref ownsConsumerOperation);
                 await WaitForDataAsync().ConfigureAwait(false);
                 InvokeTestHook(6);
             }
@@ -869,6 +854,28 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
                 TryReturnToPool();
             }
         }
+    }
+
+    private void EnsureSlowConsumerOperation(long consumerLeaseState, ref bool ownsConsumerOperation)
+    {
+        if (ownsConsumerOperation)
+            return;
+
+        // A terminal yield still resumes to read this generation's buffer and error.
+        InvokeTestHook(5);
+        Interlocked.Increment(ref _consumerOperations);
+        var currentLeaseState = Volatile.Read(ref _leaseState);
+        if (!IsSameLeaseGeneration(currentLeaseState, consumerLeaseState) ||
+            GetLeaseStatus(currentLeaseState) is not LeaseActive and not LeaseDisposing)
+        {
+            if (Interlocked.Decrement(ref _consumerOperations) < 0)
+                throw new InvalidOperationException("Stream dispatcher consumer lease underflowed.");
+            TryReturnToPool();
+            throw new ObjectDisposedException(
+                typeof(PooledAsyncStreamDispatcher<T>).FullName,
+                "The stream dispatcher was returned before its wait owner was acquired.");
+        }
+        ownsConsumerOperation = true;
     }
 
     /// <inheritdoc />
