@@ -40,9 +40,14 @@ internal readonly partial struct ServiceLease
                 throw new AggregateException(serviceFailure, exception);
             throw;
         }
-        return serviceFailure is null
-            ? AwaitLastScopeAsync(pendingScope, scope, Service)
-            : FinishCallDisposalAsync(scope, Service, pendingScope, awaitingService: false, serviceFailure);
+        if (serviceFailure is not null)
+            return FinishCallDisposalAsync(scope, Service, pendingScope, awaitingService: false, serviceFailure);
+
+        // The default receipt is already a successful disposal. Non-default
+        // receipts still observe GetResult in the provider's original context.
+        return pendingScope.Equals(default(ValueTask))
+            ? ValueTask.CompletedTask
+            : AwaitLastScopeAsync(pendingScope, scope, Service);
     }
 #pragma warning restore CS1998
 
