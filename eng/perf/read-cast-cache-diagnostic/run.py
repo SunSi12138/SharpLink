@@ -59,7 +59,9 @@ def main():
         code = log(label, ["dotnet", "--fx-version", "10.0.15", ASSEMBLY,
                            "--treenode-filter", FILTER, "--results-directory", str(out / (label + "-results"))],
                    cwd=raw, env=env, timeout=75)
-        text = (out / f"{label}.log").read_text(encoding="utf-8")
+        # TUnit leaves an ANSI reset at the beginning of the "total" line.
+        text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "",
+                      (out / f"{label}.log").read_text(encoding="utf-8-sig"))
         rows = [line for line in text.splitlines() if line.startswith("READ_CAST_CACHE|")]
         if len(rows) != 1 or re.search(r"^\s+total:\s+1\s*$", text, re.MULTILINE) is None:
             raise RuntimeError(f"{label} did not produce exactly one receipt from the targeted test, exit={code}")
@@ -116,14 +118,11 @@ def main():
         require("apply", ["pwsh", "-NoProfile", "-File", str(fixture / "Apply-ReadCastCache.ps1"),
                           str(raw), str(fixture / "ReadCastCacheAttribution.cs")])
         require("build", ["dotnet", "build", PROJECT, "-c", "Release", "--disable-build-servers", "--nologo"], cwd=raw)
-        original = run_test("cold-original", "cold", "original")
-        chosen = original
-        if not cold_match(original):
-            # One deliberately adapted setup. It never allocates a cast inside the sample.
-            alternate = run_test("cold-after-warmup", "cold", "after-warmup")
-            if cold_match(alternate) or same_reset(alternate):
-                chosen = alternate
-        layout = chosen["layout"]
+        # 48141001570 already measured cold-original. The original warmup
+        # reconstructed the table before the window; do not repeat that case.
+        outcome["originalLayoutRun"] = 48141001570
+        layout = "after-warmup"
+        chosen = run_test("cold-after-warmup", "cold", layout)
         warm = run_test("warm", "warm", layout)
         positive = run_test("positive", "positive", layout)
         outcome["selectedLayout"] = layout
