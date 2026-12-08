@@ -1,4 +1,3 @@
-using System.Runtime.ExceptionServices;
 using System.Threading.RateLimiting;
 
 namespace SharpLink.Server;
@@ -407,7 +406,8 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
         int retainedBytes,
         bool allowQueue,
         RpcDeadline deadline,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool reuseSingleRatePublisher = false)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentOutOfRangeException.ThrowIfNegative(retainedBytes);
@@ -438,6 +438,11 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
             return ValueTask.FromResult(queueReason == "draining"
                 ? AdmissionDecision.Reject(queueReason, SharpLinkErrorCode.Unavailable)
                 : AdmissionDecision.Reject(queueReason));
+        }
+        if (reuseSingleRatePublisher && partitionLease is null && request.HasSingleSlot &&
+            failedSlot.Limiter is AdmissionRateState && ReferenceEquals(_timeProvider, TimeProvider.System))
+        {
+            return PublishSingleRateWait(request, failedSlot, retainedBytes, deadline, cancellationToken);
         }
         return WaitForAdmissionAsync(
             request,
@@ -473,164 +478,6 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
         method?.AppendTo(slots, ref count);
         partitionLease?.Runtime.AppendTo(slots, ref count);
         return new AdmissionRequest(slots, count, partitionLease);
-    }
-
-    private async ValueTask<AdmissionDecision> WaitForAdmissionAsync(
-        AdmissionRequest request,
-        AdmissionLimiterSlot failedSlot,
-        int retainedBytes,
-        RpcDeadline deadline,
-        CancellationToken cancellationToken)
-    {
-        long started = 0;
-        CancellationTokenSource? timeoutCancellation = null;
-        CancellationTokenSource? waitCancellation = null;
-        AdmissionLease? acceptedLease = null;
-        try
-        {
-            // The retained queue slot belongs to this method before it samples
-            // the clock or arms a potentially user-supplied timer.
-            started = _timeProvider.GetTimestamp();
-            var queueDeadline = RpcDeadline.Create(
-                _maxQueueDelay,
-                started,
-                _timeProvider.TimestampFrequency);
-            var deadlineLimitsWait =
-                deadline.HasValue && deadline.WouldExpireBeforeOrAt(_maxQueueDelay, _timeProvider);
-            var waitDeadline = deadlineLimitsWait ? deadline : queueDeadline;
-            var waitDelay = waitDeadline.GetRemaining(_timeProvider);
-            timeoutCancellation = waitDelay <= TimeSpan.Zero
-                ? new CancellationTokenSource()
-                : new CancellationTokenSource(waitDelay, _timeProvider);
-            if (waitDelay <= TimeSpan.Zero)
-                timeoutCancellation.Cancel();
-            waitCancellation = CancellationTokenSource.CreateLinkedTokenSource(
-                cancellationToken,
-                _kernel.DrainingToken,
-                timeoutCancellation.Token);
-
-            while (true)
-            {
-                RateLimitLease waitedLease;
-                try
-                {
-                    waitedLease = failedSlot.Limiter is ResizableConcurrencyState concurrency
-                        ? await concurrency.AcquireAsyncForAdmission(
-                            request.TracksConcurrencyTargetVersion,
-                            waitCancellation.Token).ConfigureAwait(false)
-                        : await failedSlot.Limiter
-                            .AcquireAsync(1, waitCancellation.Token)
-                            .ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (
-                    _kernel.IsDraining && !cancellationToken.IsCancellationRequested)
-                {
-                    if (waitDeadline.IsExpired(_timeProvider))
-                        return RejectExpiredAdmissionWait(failedSlot, deadlineLimitsWait);
-                    return AdmissionDecision.Reject("draining", SharpLinkErrorCode.Unavailable);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    if (waitDeadline.IsExpired(_timeProvider))
-                        return RejectExpiredAdmissionWait(failedSlot, deadlineLimitsWait);
-                    throw;
-                }
-                catch (OperationCanceledException) when (timeoutCancellation.IsCancellationRequested)
-                {
-                    return RejectExpiredAdmissionWait(failedSlot, deadlineLimitsWait);
-                }
-
-                bool expired;
-                try
-                {
-                    expired = waitDeadline.IsExpired(_timeProvider);
-                }
-                catch
-                {
-                    // The limiter has returned ownership, but the request has not taken it yet.
-                    waitedLease.Dispose();
-                    throw;
-                }
-
-                if (expired)
-                {
-                    waitedLease.Dispose();
-                    return RejectExpiredAdmissionWait(failedSlot, deadlineLimitsWait);
-                }
-                if (_kernel.IsDraining)
-                {
-                    waitedLease.Dispose();
-                    return AdmissionDecision.Reject("draining", SharpLinkErrorCode.Unavailable);
-                }
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    waitedLease.Dispose();
-                    cancellationToken.ThrowIfCancellationRequested();
-                }
-
-                if (!waitedLease.IsAcquired)
-                {
-                    waitedLease.Dispose();
-                    return AdmissionDecision.Reject(failedSlot.Reason, failedSlot.Scope);
-                }
-                if (request.TryAcquireUsing(
-                        _kernel,
-                        failedSlot.Limiter,
-                        waitedLease,
-                        out acceptedLease,
-                        out failedSlot))
-                {
-                    return AdmissionDecision.Accept(acceptedLease!);
-                }
-            }
-        }
-        finally
-        {
-            Exception? queueDurationClockFailure = null;
-            try
-            {
-                using var timeoutToDispose = timeoutCancellation;
-                using var waitToDispose = waitCancellation;
-                try
-                {
-                    _kernel.ReleaseQueue(retainedBytes);
-                    if (waitCancellation is not null)
-                    {
-                        TimeSpan elapsed;
-                        try
-                        {
-                            elapsed = _timeProvider.GetElapsedTime(started);
-                        }
-                        catch (Exception exception) when (acceptedLease is not null)
-                        {
-                            queueDurationClockFailure = exception;
-                            throw;
-                        }
-
-                        SharpLinkTelemetry.RecordAdmissionQueueDuration(elapsed);
-                    }
-                }
-                finally
-                {
-                    request.Dispose();
-                }
-            }
-            catch (Exception) when (waitCancellation is null)
-            {
-                // Initialization is already faulting. Do not let a second provider
-                // failure from request or timer teardown replace that exception.
-            }
-            finally
-            {
-                if (queueDurationClockFailure is not null)
-                {
-                    // The fault prevents the pending return from publishing this
-                    // lease. Teardown must return it without replacing that fault.
-                    try { acceptedLease!.Dispose(); }
-                    finally { ExceptionDispatchInfo.Throw(queueDurationClockFailure); }
-                }
-            }
-        }
     }
 
     private static AdmissionDecision RejectExpiredAdmissionWait(
@@ -803,6 +650,8 @@ internal sealed class AdmissionRequest(
         slotCount > 1 && HasRetainedSlot(slots, slotCount) ? new RateLimitLease?[slotCount] : null;
     private readonly bool _tracksConcurrencyTargetVersion =
         slotCount > 1 && HasMultipleVersionedConcurrencySlots(slots, slotCount);
+
+    internal bool HasSingleSlot => slotCount == 1;
 
     internal bool TracksConcurrencyTargetVersion => _tracksConcurrencyTargetVersion;
 
