@@ -4,26 +4,18 @@ internal sealed partial class SharpLinkServer
 {
     private const int UnresolvedClientStreamCount = -1;
 
-    private bool TryCopyAdmissionPayload(
+    private bool TryCopyCompressedAdmissionPayload(
         ReadOnlySequence<byte> payload,
-        ProtocolV2FrameFlags flags,
-        out ServerRetainedAdmissionPayload? retainedPayload)
+        [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out ServerRetainedAdmissionPayload? retainedPayload)
     {
         retainedPayload = null;
-        ServerRetainedCompressedPermit? retainedPermit = null;
-        var isCompressed = (flags & ProtocolV2FrameFlags.Compressed) != 0;
-        if (isCompressed &&
-            !ResourceGovernor.TryAcquireRetained(payload.Length, out retainedPermit))
-        {
+        if (!ResourceGovernor.TryAcquireRetained(payload.Length, out var retainedPermit))
             return false;
-        }
 
         IRpcByteBufferWriter? owner = null;
         try
         {
-            owner = _runtimeContext.Buffers.Rent(checked((int)payload.Length));
-            foreach (var segment in payload)
-                owner.Write(segment.Span);
+            owner = CopyAdmissionPayload(payload);
             retainedPayload = new ServerRetainedAdmissionPayload(
                 _runtimeContext.Buffers,
                 owner,
@@ -37,6 +29,23 @@ internal sealed partial class SharpLinkServer
             if (owner is not null)
                 _runtimeContext.Buffers.Return(owner);
             retainedPermit?.Dispose();
+        }
+    }
+
+    private IRpcByteBufferWriter CopyAdmissionPayload(ReadOnlySequence<byte> payload)
+    {
+        var pool = _runtimeContext.Buffers;
+        var owner = pool.Rent(checked((int)payload.Length));
+        try
+        {
+            foreach (var segment in payload)
+                owner.Write(segment.Span);
+            return owner;
+        }
+        catch
+        {
+            pool.Return(owner);
+            throw;
         }
     }
 

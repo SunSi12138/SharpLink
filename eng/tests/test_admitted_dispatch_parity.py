@@ -27,15 +27,24 @@ def resource_skeleton(source: str, name: str, start: str = '            var admi
 
 
 class AdmittedDispatchParityTests(unittest.TestCase):
-    def test_queued_and_decode_preparation_share_the_byte_owner(self):
+    def test_queued_and_decode_preparation_share_the_compressed_owner(self):
         for suffix, dispatch in (
             ('AdmissionDispatch', 'DispatchOneWayRpc'),
             ('InvocationDispatch', 'DispatchRpcCore'),
-            ('PersistentDecodeDispatch', 'DispatchRpcWithPersistentDecodeAsync'),
         ):
             with self.subTest(dispatch=dispatch):
                 source = (SERVER / f'SharpLinkServer.{suffix}.cs').read_text()
-                self.assertIn('TryCopyAdmissionPayload(payload, flags, out ', method(source, dispatch))
+                self.assertIn('TryCopyQueuedAdmissionPayload(payload, flags, out ', method(source, dispatch))
+
+        queued = (SERVER / 'SharpLinkServer.QueuedAdmission.cs').read_text()
+        detached_decode = (SERVER / 'SharpLinkServer.PersistentDecodeDispatch.cs').read_text()
+        # The queued plain writer has one owner, but either route to compressed
+        # decode must take the same retained-byte budget and borrowable owner.
+        copy = method(queued, 'TryCopyQueuedAdmissionPayload')
+        self.assertIn('TryCopyCompressedAdmissionPayload(payload, out var compressed)', copy)
+        self.assertIn('new QueuedAdmissionPayload(compressed)', copy)
+        self.assertIn('TryCopyCompressedAdmissionPayload(payload, out retainedPayload)',
+                      method(detached_decode, 'DispatchRpcWithPersistentDecodeAsync'))
 
     def test_one_way_resource_skeleton(self):
         self.assert_pair('AdmissionDispatch', 'AdmittedOneWayDispatch', 'DispatchOneWayRpc')

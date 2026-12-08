@@ -167,7 +167,7 @@ internal sealed partial class SharpLinkServer
                 }
                 if (!admissionTask.IsCompletedSuccessfully)
                 {
-                    if (!TryCopyAdmissionPayload(payload, flags, out var queuedRetainedPayload))
+                    if (!TryCopyQueuedAdmissionPayload(payload, flags, out var queuedRetainedPayload))
                     {
                         admittedCallState.TryCancel(ServerCallCancellationReason.AdmissionResourceExhausted);
                         return RejectQueuedAdmissionForRetainedBudgetAsync(
@@ -179,14 +179,15 @@ internal sealed partial class SharpLinkServer
                             oneWay: false);
                     }
 
-                    ReservePreAdmissionRequestStreams(
+                    ReserveQueuedAdmissionRequestStreams(
                         connection,
                         requestId,
                         descriptor.ClientStreamCount,
-                        admittedCallState);
+                        admittedCallState,
+                        queuedRetainedPayload);
                     return AwaitRpcAdmissionAsync(
                         admissionTask,
-                        queuedRetainedPayload!,
+                        queuedRetainedPayload,
                         connection,
                         requestId,
                         flags,

@@ -2,9 +2,54 @@ namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
 {
+    private bool TryCopyQueuedAdmissionPayload(
+        ReadOnlySequence<byte> payload,
+        ProtocolV2FrameFlags flags,
+        out QueuedAdmissionPayload retainedPayload)
+    {
+        if ((flags & ProtocolV2FrameFlags.Compressed) == 0)
+        {
+            retainedPayload = new QueuedAdmissionPayload(CopyAdmissionPayload(payload));
+            return true;
+        }
+
+        if (TryCopyCompressedAdmissionPayload(payload, out var compressed))
+        {
+            retainedPayload = new QueuedAdmissionPayload(compressed);
+            return true;
+        }
+
+        retainedPayload = default;
+        return false;
+    }
+
+    private void ReserveQueuedAdmissionRequestStreams(
+        ServerConnectionState connection,
+        long requestId,
+        int clientStreamCount,
+        ServerCallCancellationState callState,
+        QueuedAdmissionPayload retainedPayload,
+        bool retainUntilLocalCompletion = false)
+    {
+        if (clientStreamCount == 0)
+            return;
+
+        try
+        {
+            ReservePreAdmissionRequestStreamsCore(
+                connection, requestId, clientStreamCount, callState, retainUntilLocalCompletion);
+        }
+        catch
+        {
+            // The caller still owns the buffer until it starts the queued continuation.
+            retainedPayload.Release(_runtimeContext.Buffers);
+            throw;
+        }
+    }
+
     private async Task AwaitOneWayAdmissionAsync(
         ValueTask<AdmissionDecision> admissionTask,
-        ServerRetainedAdmissionPayload retainedPayload,
+        QueuedAdmissionPayload retainedPayload,
         ServerConnectionState connection,
         long requestId,
         ProtocolV2FrameFlags flags,
@@ -48,14 +93,14 @@ internal sealed partial class SharpLinkServer
                 requestCancellationMap,
                 serverLoopToken,
                 admissionProgram,
-                callState, true, retainedPayload);
+                callState, true, retainedPayload.Compressed);
             transferred = true;
             if (!dispatchTask.IsCompletedSuccessfully)
                 await dispatchTask.ConfigureAwait(false);
         }
         finally
         {
-            retainedPayload.Dispose();
+            retainedPayload.Release(_runtimeContext.Buffers);
             if (!transferred)
             {
                 try { DrainRejectedOneWayStreams(connection.Session, requestId, facts.Descriptor.ClientStreamCount); }
@@ -66,7 +111,7 @@ internal sealed partial class SharpLinkServer
 
     private async ValueTask AwaitRpcAdmissionAsync(
         ValueTask<AdmissionDecision> admissionTask,
-        ServerRetainedAdmissionPayload retainedPayload,
+        QueuedAdmissionPayload retainedPayload,
         ServerConnectionState connection,
         long requestId,
         ProtocolV2FrameFlags flags,
@@ -120,18 +165,42 @@ internal sealed partial class SharpLinkServer
                 requestCancellationMap,
                 serverLoopToken,
                 admissionProgram,
-                callState, true, retainedPayload);
+                callState, true, retainedPayload.Compressed);
             transferred = true;
-            if ((flags & ProtocolV2FrameFlags.Compressed) != 0)
-                retainedPayload.Dispose();
+            retainedPayload.Compressed?.Dispose();
             if (!TryConsumeCompletedDispatch(dispatchTask))
                 await dispatchTask.ConfigureAwait(false);
         }
         finally
         {
-            retainedPayload.Dispose();
+            retainedPayload.Release(_runtimeContext.Buffers);
             if (!transferred)
                 ReleasePendingAdmissionState(connection.Session, requestCancellationMap, requestId, callState);
+        }
+    }
+
+    // The plain writer moves to one continuation and is returned in its finally.
+    // Only compressed dispatch can lend a use to a detached decoder.
+    private readonly struct QueuedAdmissionPayload
+    {
+        private readonly IRpcByteBufferWriter? _plainOwner;
+
+        internal QueuedAdmissionPayload(IRpcByteBufferWriter owner) => _plainOwner = owner;
+
+        internal QueuedAdmissionPayload(ServerRetainedAdmissionPayload owner) => Compressed = owner;
+
+        internal ServerRetainedAdmissionPayload? Compressed { get; }
+
+        internal ReadOnlySequence<byte> Payload => _plainOwner is { } owner
+            ? new ReadOnlySequence<byte>(owner.WrittenMemory)
+            : Compressed!.Payload;
+
+        internal void Release(SharpLinkBufferWriterPool pool)
+        {
+            if (_plainOwner is { } owner)
+                pool.Return(owner);
+            else
+                Compressed!.Dispose();
         }
     }
 }
