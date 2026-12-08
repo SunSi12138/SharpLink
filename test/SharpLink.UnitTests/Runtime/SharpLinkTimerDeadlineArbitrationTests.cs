@@ -118,17 +118,35 @@ public class SharpLinkTimerDeadlineArbitrationTests
     }
 
     [Test]
-    public async Task DeadlineAwareDelayShouldLetDeadlineWinAnExactBoundaryTie()
+    public async Task DeadlineAwareDelayShouldHonorFrozenDeadlineAndReleaseOwnedTimers()
     {
         var provider = new ManualTimeProvider();
-        var deadline = RpcDeadline.Create(TimeSpan.FromSeconds(5), provider);
+        var backoff = TimeSpan.FromSeconds(5);
+        var deadline = RpcDeadline.Create(backoff, provider);
         var delay = SharpLinkTimer.DelayAsync(
-            TimeSpan.FromSeconds(5), deadline, provider, CancellationToken.None).AsTask();
+            backoff, deadline, provider, CancellationToken.None).AsTask();
 
-        provider.Advance(TimeSpan.FromSeconds(5));
+        provider.Advance(backoff);
 
         Ensure(!await delay,
             "a blocking delay that reaches the exact deadline must not start another attempt");
+
+        // Exercise the owned-delay path with both timers armed, not the deadline-only path above.
+        using var shutdown = new CancellationTokenSource();
+        var budget = TimeSpan.FromSeconds(10);
+        deadline = RpcDeadline.Create(budget, provider);
+        delay = SharpLinkTimer.DelayAsync(
+            backoff, deadline, provider, shutdown.Token, useDirectWaitSignal: true).AsTask();
+        Ensure(!delay.IsCompleted && provider.ActiveTimerCount == 2,
+            "the relative delay and independent deadline must both be armed");
+
+        provider.AdvanceWithoutRunningTimers(budget);
+        shutdown.Cancel();
+
+        Ensure(!await delay.WaitAsync(TimeSpan.FromSeconds(3)),
+            "the frozen deadline must win over later shutdown even before its callback fires");
+        Ensure(provider.ActiveTimerCount == 0,
+            "neither the physical delay timer nor the deadline timer may survive the wait");
     }
 
     [Test]
