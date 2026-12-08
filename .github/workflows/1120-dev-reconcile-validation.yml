@@ -1,0 +1,85 @@
+name: SharpLink #1120 dev reconcile validation
+on:
+  push:
+    branches: [codex/1120-dev-reconcile-20261208]
+permissions:
+  contents: read
+jobs:
+  linux:
+    name: Exact merged OneWay ownership and Linux census
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '8'
+      SUBJECT_SHA: d3393ffccc7c79c3186d01a698eac7b1c9b20413
+      SUBJECT_TREE: 441aff555e6afd2c890d985d5fb9982651624e0c
+      ORIGINAL_HEAD: 255bf6bfb3705f70f99143b8341d37e20cb89a90
+      PINNED_DEV: 4eae0294b1c17ca97450b9b62fb674a7abbd91c2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-dotnet
+      - name: Check out the pure merge tree, without this workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "$SUBJECT_SHA^{tree}")" = "$SUBJECT_TREE"
+          test "$(git rev-parse "$SUBJECT_SHA^1")" = "$ORIGINAL_HEAD"
+          test "$(git rev-parse "$SUBJECT_SHA^2")" = "$PINNED_DEV"
+          test "$(git diff --name-only "$SUBJECT_SHA" HEAD)" = ".github/workflows/1120-dev-reconcile-validation.yml"
+          git worktree add --detach "$RUNNER_TEMP/sharplink-1120-subject" "$SUBJECT_SHA"
+          mkdir -p "$RUNNER_TEMP/sharplink-1120-evidence"
+          printf '%s\n' "$SUBJECT_SHA" "$SUBJECT_TREE" "$ORIGINAL_HEAD" "$PINNED_DEV" > "$RUNNER_TEMP/sharplink-1120-evidence/subject.txt"
+      - name: Census constants and Release build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/sharplink-1120-subject"
+          out="$RUNNER_TEMP/sharplink-1120-evidence"
+          python3 eng/tests/test_regression_full_suite_counts.py 2>&1 | tee "$out/census-constants.log"
+          dotnet build test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release -v minimal 2>&1 | tee "$out/build.log"
+      - name: OneWay deadline ownership, timeout and pooled wake/flush
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/sharplink-1120-subject"
+          out="$RUNNER_TEMP/sharplink-1120-evidence"
+          for suite in PlainOneWayDeadlineWaiterTests SharpLinkClientDeadlinePublicationTests SharpLinkClientTimeBudgetTests WakeupSignalTests SendPumpPooledFlushTests RpcSessionRuntimeFlushPolicyTests; do
+            dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release --no-build \
+              --treenode-filter "/*/*/$suite/*" \
+              --results-directory "$out/$suite-results" 2>&1 | tee "$out/$suite.log"
+            grep -Eiq 'total:[[:space:]]*[1-9][0-9]*' "$out/$suite.log"
+          done
+      - name: Verify exact unmodified Linux UnitTests census
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/sharplink-1120-subject"
+          out="$RUNNER_TEMP/sharplink-1120-evidence"
+          dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release --no-build \
+            --results-directory "$out/full-results" 2>&1 | tee "$out/full.log"
+          python3 - "$out/full.log" <<'PY'
+          import pathlib
+          import re
+          import sys
+          text = re.sub(r"\x1b\[[0-9;]*m", "", pathlib.Path(sys.argv[1]).read_text())
+          expected = dict(total=2426, failed=0, succeeded=2426, skipped=0)
+          actual = {}
+          for key in expected:
+              found = re.findall(r"\b" + key + r":\s*(\d+)\b", text)
+              actual[key] = int(found[-1]) if found else (0 if key == "failed" else None)
+          print(f"Exact merged full Linux test census: {actual}")
+          if actual != expected:
+              raise SystemExit(f"Expected {expected}")
+          PY
+      - name: Retain exact subject identity and reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sharplink-1120-dev-reconcile-evidence
+          path: ${{ runner.temp }}/sharplink-1120-evidence
+          if-no-files-found: warn
+          retention-days: 14
