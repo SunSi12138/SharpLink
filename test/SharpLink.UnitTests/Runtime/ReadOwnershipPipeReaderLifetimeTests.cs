@@ -527,6 +527,7 @@ public class ReadOwnershipPipeReaderLifetimeTests
     // check alone does not establish that all collection activity is absent.
     // Reserve once, fail closed if the region cannot be entered or is broken,
     // and never retry/select a zero or subtract a counter offset.
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
     private static long MeasureWarmSuspensionsWithoutCollection(Action round)
     {
         var diagnostic = Environment.GetEnvironmentVariable(AllocationDiagnosticVariable) == "1";
