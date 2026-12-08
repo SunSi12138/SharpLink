@@ -130,7 +130,8 @@ internal sealed partial class SharpLinkServer
                 }
                 if (!admissionTask.IsCompletedSuccessfully)
                 {
-                    if (!TryCopyAdmissionPayload(payload, flags, out var retainedPayload))
+                    if (!TryCopyAdmissionPayload(payload, flags, out var retainedPayload,
+                            GetSmallQueuedMetadata(in request, payload.Length)))
                     {
                         admittedCallState.TryCancel(ServerCallCancellationReason.AdmissionResourceExhausted);
                         return new ValueTask(RejectQueuedAdmissionForRetainedBudgetAsync(
