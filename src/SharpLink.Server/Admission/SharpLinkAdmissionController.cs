@@ -422,19 +422,23 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                 return ValueTask.FromResult(AdmissionDecision.Reject("partition_capacity"));
         }
 
-        var request = CreateRequest(context, partitionLease);
-        if (request.TryAcquire(_kernel, out var lease, out var failedSlot))
+        var request = CreateRequestOrResolveSingleSlot(context, partitionLease, out var singleSlot);
+        var acquired = request is null
+            ? AdmissionSingleSlot.TryAcquire(
+                _kernel, singleSlot, null, null, ref partitionLease, out var lease, out var failedSlot)
+            : request.TryAcquire(_kernel, out lease, out failedSlot);
+        if (acquired)
             return ValueTask.FromResult(AdmissionDecision.Accept(lease!));
 
         if (!allowQueue || _maxQueuedCalls == 0)
         {
-            request.Dispose();
+            request?.Dispose();
             return ValueTask.FromResult(AdmissionDecision.Reject(failedSlot.Reason, failedSlot.Scope));
         }
 
         if (!_kernel.TryReserveQueue(retainedBytes, _maxQueuedCalls, _maxQueuedBytes, out var queueReason))
         {
-            request.Dispose();
+            request?.Dispose();
             return ValueTask.FromResult(queueReason == "draining"
                 ? AdmissionDecision.Reject(queueReason, SharpLinkErrorCode.Unavailable)
                 : AdmissionDecision.Reject(queueReason));
@@ -456,27 +460,8 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
         _partitions?.GrantConcurrencyWaitersAfterTargetCommit();
     }
 
-    private AdmissionRequest CreateRequest(
-        SharpLinkAdmissionContext context,
-        AdmissionPartitionLease? partitionLease)
-    {
-        _contracts.TryGetValue(context.ContractId, out var contract);
-        _methods.TryGetValue((context.ContractId, context.MethodId), out var method);
-        var count = (_global?.SlotCount ?? 0) +
-                    (contract?.SlotCount ?? 0) +
-                    (method?.SlotCount ?? 0) +
-                    (partitionLease?.Runtime.SlotCount ?? 0);
-        var slots = count == 0 ? Array.Empty<AdmissionLimiterSlot>() : new AdmissionLimiterSlot[count];
-        count = 0;
-        _global?.AppendTo(slots, ref count);
-        contract?.AppendTo(slots, ref count);
-        method?.AppendTo(slots, ref count);
-        partitionLease?.Runtime.AppendTo(slots, ref count);
-        return new AdmissionRequest(slots, count, partitionLease);
-    }
-
     private async ValueTask<AdmissionDecision> WaitForAdmissionAsync(
-        AdmissionRequest request,
+        AdmissionRequest? request,
         AdmissionLimiterSlot failedSlot,
         int retainedBytes,
         RpcDeadline deadline,
@@ -516,7 +501,7 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                 {
                     waitedLease = failedSlot.Limiter is ResizableConcurrencyState concurrency
                         ? await concurrency.AcquireAsyncForAdmission(
-                            request.TracksConcurrencyTargetVersion,
+                            request?.TracksConcurrencyTargetVersion ?? false,
                             waitCancellation.Token).ConfigureAwait(false)
                         : await failedSlot.Limiter
                             .AcquireAsync(1, waitCancellation.Token)
@@ -573,6 +558,13 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                     waitedLease.Dispose();
                     return AdmissionDecision.Reject(failedSlot.Reason, failedSlot.Scope);
                 }
+                // The single-slot wait already owns the only permit, with no partition to transfer.
+                if (request is null)
+                {
+                    acceptedLease = new AdmissionLease(_kernel, waitedLease, partition: null);
+                    return AdmissionDecision.Accept(acceptedLease);
+                }
+
                 if (request.TryAcquireUsing(
                         _kernel,
                         failedSlot.Limiter,
@@ -612,7 +604,7 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                 }
                 finally
                 {
-                    request.Dispose();
+                    request?.Dispose();
                 }
             }
             catch (Exception) when (waitCancellation is null)
@@ -1037,6 +1029,8 @@ internal sealed class AdmissionRuleRuntime : IDisposable
     }
 
     internal int SlotCount => _slots.Length;
+
+    internal AdmissionLimiterSlot SingleSlot => _slots[0];
 
     internal ResizableConcurrencyState? ConcurrencyState { get; }
 
