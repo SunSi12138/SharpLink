@@ -504,7 +504,7 @@ internal sealed class ConnectionServiceInstance : IAsyncDisposable
     }
 }
 
-internal readonly struct ServiceLease : IAsyncDisposable
+internal readonly partial struct ServiceLease : IAsyncDisposable
 {
     private readonly IServiceScope? _scope;
     private readonly bool _disposeService;

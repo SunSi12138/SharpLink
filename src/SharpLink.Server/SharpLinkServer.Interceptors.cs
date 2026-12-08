@@ -447,7 +447,7 @@ internal sealed partial class SharpLinkServer
 
         try
         {
-            await lease.DisposeAsync().ConfigureAwait(false);
+            await lease.DisposeForAwaitingCallAsync().ConfigureAwait(false);
         }
         catch (Exception exception)
         {
