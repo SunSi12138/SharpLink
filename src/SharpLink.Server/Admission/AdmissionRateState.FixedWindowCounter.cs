@@ -194,7 +194,16 @@ internal sealed partial class AdmissionRateState
 
                 waiter = new AdmissionRateWaiter(this, cancellationToken);
                 _waiters.Enqueue(waiter);
-                ScheduleTimerLocked(now);
+                try
+                {
+                    ScheduleTimerLocked(now);
+                }
+                catch
+                {
+                    // The caller never received this waiter. Do not let it consume a later grant.
+                    _waiters.Remove(waiter);
+                    throw;
+                }
             }
 
             waiter.RegisterCancellation();
