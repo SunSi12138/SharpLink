@@ -59,6 +59,7 @@ class AdmittedDispatchParityTests(unittest.TestCase):
         )
         inline = resource_skeleton(immediate, 'DispatchRpcCore', inline_reservation)
         queued = resource_skeleton(admitted, 'DispatchAdmittedRpcAsync', queued_reservation)
+        self.assertNotIn('var requestOwner = new ServerDispatchPermit(', queued)
         # Both paths reserve the same physical permit. Only their eligibility
         # for the reusable slot and the read-loop-only handoff differ.
         queued = queued.replace(queued_reservation, inline_reservation, 1)
