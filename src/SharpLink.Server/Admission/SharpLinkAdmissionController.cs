@@ -742,8 +742,16 @@ internal sealed class AdmissionLease : IDisposable
             for (var index = leases.Length - 1; index >= 0; index--)
                 leases[index]?.Dispose();
         }
-        Interlocked.Exchange(ref _partition, null)?.Dispose();
-        owner.OnLeaseDisposed();
+        try
+        {
+            Interlocked.Exchange(ref _partition, null)?.Dispose();
+        }
+        finally
+        {
+            // Partition cleanup can read a user-supplied clock. A fault cannot
+            // keep the owner's final permit counted after it has been released.
+            owner.OnLeaseDisposed();
+        }
     }
 }
 
