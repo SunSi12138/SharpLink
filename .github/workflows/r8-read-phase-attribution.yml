@@ -12,7 +12,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     env:
-      DOTNET_INSTALL_DIR: ${{ runner.temp }}/dual-sdk-install
       DOTNET_MULTILEVEL_LOOKUP: '0'
       DOTNET_NOLOGO: '1'
     steps:
@@ -22,7 +21,9 @@ jobs:
       - name: Check that the isolated SDK root does not exist
         shell: bash
         run: |
+          DOTNET_INSTALL_DIR="$RUNNER_TEMP/dual-sdk-install"
           test ! -e "$DOTNET_INSTALL_DIR"
+          printf 'DOTNET_INSTALL_DIR=%s\n' "$DOTNET_INSTALL_DIR" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/dual-sdk-receipt"
           printf 'clean_before_install=%s\n' "$DOTNET_INSTALL_DIR" | tee "$RUNNER_TEMP/dual-sdk-receipt/initial.log"
       - name: Recreate the repository runner SDK without system SDK fallback
