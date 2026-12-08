@@ -13,7 +13,7 @@ internal static class AdmissionSingleSlot
         IAdmissionLimiter? suppliedLimiter,
         RateLimitLease? suppliedLease,
         ref AdmissionPartitionLease? partition,
-        out AdmissionLease? admissionLease,
+        out IAdmissionLease? admissionLease,
         out AdmissionLimiterSlot failedSlot)
     {
         if (suppliedLease is not null && !ReferenceEquals(slot.Limiter, suppliedLimiter))
@@ -23,7 +23,11 @@ internal static class AdmissionSingleSlot
                 "The supplied admission limiter is not part of this request.");
         }
 
-        var lease = suppliedLease ?? slot.Limiter.AttemptAcquire(1);
+        var lease = suppliedLease ?? (partition is null &&
+            slot.Limiter is ResizableConcurrencyState concurrency &&
+            concurrency.CanCombineAdmissionLease(owner)
+            ? concurrency.AttemptAcquireSingleAdmission()
+            : slot.Limiter.AttemptAcquire(1));
         if (!lease.IsAcquired)
         {
             lease.Dispose();
@@ -32,7 +36,7 @@ internal static class AdmissionSingleSlot
             return false;
         }
 
-        admissionLease = new AdmissionLease(
+        admissionLease = ResizableConcurrencyState.TakeSingleAdmissionLease(lease) ?? new AdmissionLease(
             owner,
             lease,
             Interlocked.Exchange(ref partition, null));

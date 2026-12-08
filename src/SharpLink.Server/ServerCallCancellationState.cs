@@ -74,7 +74,7 @@ internal sealed partial class ServerCallCancellationState : IDisposable
     private int _externalUsers;
     private long _leaseGeneration;
     private AdmissionProgram? _admissionProgramUse;
-    private AdmissionLease? _admissionLease;
+    private IAdmissionLease? _admissionLease;
     private SharpLinkDynamicModuleLease _executionLease;
     private SharpLinkBufferWriterPool? _payloadPool;
     private IRpcByteBufferWriter? _payloadOwner;
@@ -228,7 +228,7 @@ internal sealed partial class ServerCallCancellationState : IDisposable
             SharpLinkServer.CompleteDeferredServerMetrics(ref _deferredMetrics, exception);
     }
 
-    internal void AttachAdmissionLease(AdmissionLease lease)
+    internal void AttachAdmissionLease(IAdmissionLease lease)
     {
         ArgumentNullException.ThrowIfNull(lease);
         if (Interlocked.CompareExchange(ref _admissionLease, lease, null) is not null)

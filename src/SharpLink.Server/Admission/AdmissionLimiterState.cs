@@ -59,6 +59,18 @@ internal sealed class ResizableConcurrencyState : RateLimiter
 
     internal bool TracksTargetVersion => _targetVersionOwner is not null;
 
+    internal bool CanCombineAdmissionLease(AdmissionStateKernel owner)
+        => ReferenceEquals(_targetVersionOwner, owner);
+
+    internal static IAdmissionLease? TakeSingleAdmissionLease(RateLimitLease lease)
+    {
+        if (lease is not SingleAdmissionConcurrencyLease combined)
+            return null;
+
+        combined.Accept();
+        return combined;
+    }
+
     /// <summary>Deterministic test seam before an immediate acquisition inspects this state.</summary>
     internal Action? BeforeAttemptAcquireForTests { get; set; }
 
@@ -84,10 +96,15 @@ internal sealed class ResizableConcurrencyState : RateLimiter
         if (Volatile.Read(ref _fastRejectUnavailable) != 0)
             return FailedLease.Instance;
 
-        return AttemptAcquireStableCore();
+        return AttemptAcquireStableCore(singleAdmission: false);
     }
 
-    private RateLimitLease AttemptAcquireStableCore()
+    internal RateLimitLease AttemptAcquireSingleAdmission()
+        => Volatile.Read(ref _fastRejectUnavailable) != 0
+            ? FailedLease.Instance
+            : AttemptAcquireStableCore(singleAdmission: true);
+
+    private RateLimitLease AttemptAcquireStableCore(bool singleAdmission)
     {
         BeforeAttemptAcquireForTests?.Invoke();
 
@@ -101,16 +118,17 @@ internal sealed class ResizableConcurrencyState : RateLimiter
 
             _active++;
             RefreshFastRejectStateLocked();
-            return new ConcurrencyLease(this);
+            return singleAdmission ? new SingleAdmissionConcurrencyLease(this) : new ConcurrencyLease(this);
         }
     }
 
     internal ValueTask<RateLimitLease> AcquireAsyncForAdmission(
         bool captureTargetVersion,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool singleAdmission = false)
     {
         if (!captureTargetVersion || _targetVersionOwner is null)
-            return AcquireAsyncUnversioned(cancellationToken);
+            return AcquireAsyncUnversioned(cancellationToken, singleAdmission);
         return AcquireAsyncVersioned(cancellationToken);
     }
 
@@ -157,7 +175,7 @@ internal sealed class ResizableConcurrencyState : RateLimiter
                 }
                 else
                 {
-                    waiter = new Waiter(this, cancellationToken, captureTargetVersion: true);
+                    waiter = new Waiter(this, cancellationToken, GrantKind.Versioned);
                     EnqueueWaiterLocked(waiter);
                 }
             }
@@ -178,7 +196,8 @@ internal sealed class ResizableConcurrencyState : RateLimiter
         }
     }
 
-    private ValueTask<RateLimitLease> AcquireAsyncUnversioned(CancellationToken cancellationToken)
+    private ValueTask<RateLimitLease> AcquireAsyncUnversioned(
+        CancellationToken cancellationToken, bool singleAdmission = false)
     {
         Waiter waiter;
         lock (_gate)
@@ -190,10 +209,13 @@ internal sealed class ResizableConcurrencyState : RateLimiter
             {
                 _active++;
                 RefreshFastRejectStateLocked();
-                return ValueTask.FromResult<RateLimitLease>(new ConcurrencyLease(this));
+                return ValueTask.FromResult<RateLimitLease>(singleAdmission
+                    ? new SingleAdmissionConcurrencyLease(this)
+                    : new ConcurrencyLease(this));
             }
 
-            waiter = new Waiter(this, cancellationToken, captureTargetVersion: false);
+            waiter = new Waiter(this, cancellationToken,
+                singleAdmission ? GrantKind.SingleAdmission : GrantKind.Concurrency);
             EnqueueWaiterLocked(waiter);
         }
 
@@ -433,10 +455,17 @@ internal sealed class ResizableConcurrencyState : RateLimiter
             throw new ArgumentOutOfRangeException(nameof(permitCount), "Admission limiters acquire exactly one permit.");
     }
 
+    private enum GrantKind : byte
+    {
+        Concurrency,
+        Versioned,
+        SingleAdmission
+    }
+
     private sealed class Waiter(
         ResizableConcurrencyState owner,
         CancellationToken cancellationToken,
-        bool captureTargetVersion)
+        GrantKind grantKind)
         : TaskCompletionSource<RateLimitLease>(TaskCreationOptions.RunContinuationsAsynchronously)
     {
         private CancellationTokenRegistration _registration;
@@ -447,7 +476,6 @@ internal sealed class ResizableConcurrencyState : RateLimiter
         internal Waiter? Previous { get; set; }
         internal Waiter? Next { get; set; }
         internal bool IsQueued { get; set; }
-        internal bool CaptureTargetVersion { get; } = captureTargetVersion;
 
         internal void SetRegistration(CancellationTokenRegistration registration)
         {
@@ -461,9 +489,12 @@ internal sealed class ResizableConcurrencyState : RateLimiter
             if (Interlocked.Exchange(ref _completed, 1) != 0)
                 return;
             _registration.Dispose();
-            TrySetResult(CaptureTargetVersion
-                ? new VersionedConcurrencyLease(state, targetVersion)
-                : new ConcurrencyLease(state));
+            TrySetResult(grantKind switch
+            {
+                GrantKind.Versioned => new VersionedConcurrencyLease(state, targetVersion),
+                GrantKind.SingleAdmission => new SingleAdmissionConcurrencyLease(state),
+                _ => new ConcurrencyLease(state)
+            });
         }
 
         internal void CompleteCanceled()
@@ -499,6 +530,41 @@ internal sealed class ResizableConcurrencyState : RateLimiter
 
         protected override void Dispose(bool disposing)
             => Interlocked.Exchange(ref _owner, null)?.ReleasePermit();
+    }
+
+    // The physical grant can be returned before the controller accepts it,
+    // for example when its frozen deadline wins immediately after a queue wake.
+    private sealed class SingleAdmissionConcurrencyLease(ResizableConcurrencyState state)
+        : RateLimitLease, IAdmissionLease
+    {
+        private ResizableConcurrencyState? _owner = state;
+        private bool _accepted;
+
+        public override bool IsAcquired => true;
+        public override IEnumerable<string> MetadataNames => [];
+
+        public override bool TryGetMetadata(string metadataName, out object? metadata)
+        {
+            metadata = null;
+            return false;
+        }
+
+        internal void Accept()
+        {
+            _owner!._targetVersionOwner!.OnLeaseCreated();
+            _accepted = true;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            var owner = Interlocked.Exchange(ref _owner, null);
+            if (owner is null)
+                return;
+
+            owner.ReleasePermit();
+            if (_accepted)
+                owner._targetVersionOwner!.OnLeaseDisposed();
+        }
     }
 
     private sealed class VersionedConcurrencyLease(

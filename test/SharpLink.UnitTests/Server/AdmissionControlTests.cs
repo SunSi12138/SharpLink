@@ -628,8 +628,9 @@ public sealed class AdmissionControlTests
 
         using (var recovered = (await controller.AcquireAsync(context, 1, allowQueue: false, CancellationToken.None)).Lease)
         {
+            holder.Dispose();
             Ensure(recovered is not null && controller.ActivePermits == 1 && limiter.ActiveCount == 1,
-                "the same limiter must admit another call without waiting");
+                "a late duplicate release must not touch the next call admitted by the same limiter");
         }
         Ensure(controller.ActivePermits == 0 && limiter.ActiveCount == 0,
             "the recovery call must release its permit normally");

@@ -485,7 +485,7 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
         long started = 0;
         CancellationTokenSource? timeoutCancellation = null;
         CancellationTokenSource? waitCancellation = null;
-        AdmissionLease? acceptedLease = null;
+        IAdmissionLease? acceptedLease = null;
         try
         {
             // The retained queue slot belongs to this method before it samples
@@ -517,7 +517,8 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                     waitedLease = failedSlot.Limiter is ResizableConcurrencyState concurrency
                         ? await concurrency.AcquireAsyncForAdmission(
                             request.TracksConcurrencyTargetVersion,
-                            waitCancellation.Token).ConfigureAwait(false)
+                            waitCancellation.Token,
+                            request.IsSingleUnpartitioned && concurrency.CanCombineAdmissionLease(_kernel)).ConfigureAwait(false)
                         : await failedSlot.Limiter
                             .AcquireAsync(1, waitCancellation.Token)
                             .ConfigureAwait(false);
@@ -722,13 +723,13 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
 }
 
 internal readonly record struct AdmissionDecision(
-    AdmissionLease? Lease,
+    IAdmissionLease? Lease,
     string? Reason,
     string? Scope,
     SharpLinkErrorCode ErrorCode)
 {
     internal bool IsAcquired => Lease is not null;
-    internal static AdmissionDecision Accept(AdmissionLease lease)
+    internal static AdmissionDecision Accept(IAdmissionLease lease)
         => new(lease, null, null, SharpLinkErrorCode.Unknown);
     internal static AdmissionDecision Reject(
         string reason,
@@ -739,7 +740,9 @@ internal readonly record struct AdmissionDecision(
         => new(null, reason, "server", errorCode);
 }
 
-internal sealed class AdmissionLease : IDisposable
+internal interface IAdmissionLease : IDisposable;
+
+internal sealed class AdmissionLease : IAdmissionLease
 {
     private AdmissionStateKernel? _owner;
     private RateLimitLease? _singleLease;
@@ -805,10 +808,11 @@ internal sealed class AdmissionRequest(
         slotCount > 1 && HasMultipleVersionedConcurrencySlots(slots, slotCount);
 
     internal bool TracksConcurrencyTargetVersion => _tracksConcurrencyTargetVersion;
+    internal bool IsSingleUnpartitioned => slotCount == 1 && _partition is null;
 
     internal bool TryAcquire(
         AdmissionStateKernel owner,
-        out AdmissionLease? admissionLease,
+        out IAdmissionLease? admissionLease,
         out AdmissionLimiterSlot failedSlot)
         => TryAcquireCore(owner, null, null, out admissionLease, out failedSlot);
 
@@ -816,7 +820,7 @@ internal sealed class AdmissionRequest(
         AdmissionStateKernel owner,
         IAdmissionLimiter suppliedLimiter,
         RateLimitLease suppliedLease,
-        out AdmissionLease? admissionLease,
+        out IAdmissionLease? admissionLease,
         out AdmissionLimiterSlot failedSlot)
         => TryAcquireCore(owner, suppliedLimiter, suppliedLease, out admissionLease, out failedSlot);
 
@@ -824,7 +828,7 @@ internal sealed class AdmissionRequest(
         AdmissionStateKernel owner,
         IAdmissionLimiter? suppliedLimiter,
         RateLimitLease? suppliedLease,
-        out AdmissionLease? admissionLease,
+        out IAdmissionLease? admissionLease,
         out AdmissionLimiterSlot failedSlot)
     {
         var retainedLeases = _retainedLeases;

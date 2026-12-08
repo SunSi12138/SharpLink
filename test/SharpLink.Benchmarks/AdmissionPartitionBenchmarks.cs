@@ -23,7 +23,7 @@ public class AdmissionPartitionUpdateBenchmarks
     private SharpLinkAdmissionController _partitionPermit = null!;
     private SharpLinkAdmissionController _partitionReject = null!;
     private SharpLinkAdmissionController _partitionQueue = null!;
-    private AdmissionLease _partitionRejectBlocker = null!;
+    private IAdmissionLease _partitionRejectBlocker = null!;
     private ProgramEnvironment _afterMaxIdleUpdates = null!;
     private ProgramEnvironment _afterConcurrencyUpdates = null!;
     private ProgramEnvironment _afterRateUpdates = null!;

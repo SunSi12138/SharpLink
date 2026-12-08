@@ -10,7 +10,7 @@ internal sealed partial class SharpLinkServer
         CancellationToken moduleDrainingToken,
         bool supportsCooperativeCancellation,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
-        AdmissionLease? admissionLease = null)
+        IAdmissionLease? admissionLease = null)
     {
         if (!supportsCooperativeCancellation && !moduleDrainingToken.CanBeCanceled && admissionLease is null)
             return null;
