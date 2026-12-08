@@ -26,30 +26,36 @@ internal static class Program
 
     // Allocate the actual closed CLR class, not a guessed object header.
     // An uninitialized box is never consumed as a task and never runs MoveNext.
-    // Two warmed runs must each give one integral, identical size.
+    // Require repeated identical charges; isolated positive runtime charges are not object bytes.
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static int ObjectBytes(Type t)
     {
-        static int Sample(Type type)
+        const int count = 4096;
+        static long Sample(Type type)
         {
             object? keepAlive = null;
-            const int count = 4096;
             var before = GC.GetAllocatedBytesForCurrentThread();
             for (int i = 0; i < count; i++)
                 keepAlive = RuntimeHelpers.GetUninitializedObject(type);
             var bytes = GC.GetAllocatedBytesForCurrentThread() - before;
             GC.KeepAlive(keepAlive);
-            if (bytes <= 0 || bytes % count != 0)
-                throw new InvalidOperationException($"Unstable charged allocation {bytes} for {type}");
-            return checked((int)(bytes / count));
+            return bytes;
         }
         for (int i = 0; i < 32; i++)
             GC.KeepAlive(RuntimeHelpers.GetUninitializedObject(t));
         _ = Sample(t);
-        int observed = Sample(t);
-        if (Sample(t) != observed)
-            throw new InvalidOperationException($"Repeats disagree for {t}");
-        return observed;
+        Span<long> samples = stackalloc long[9];
+        for (int i = 0; i < samples.Length; i++)
+            samples[i] = Sample(t);
+        long minimum = long.MaxValue;
+        foreach (var bytes in samples)
+            minimum = Math.Min(minimum, bytes);
+        int repeats = 0;
+        foreach (var bytes in samples)
+            repeats += bytes == minimum ? 1 : 0;
+        if (minimum <= 0 || minimum % count != 0 || repeats < 5)
+            throw new InvalidOperationException($"No stable charge for {t}: {string.Join(",", samples.ToArray())}");
+        return checked((int)(minimum / count));
     }
 
     private static object Inspect(string role, MethodInfo source, Type[] genericArguments, Type result)

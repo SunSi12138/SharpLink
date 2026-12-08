@@ -9,6 +9,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 10
     env:
+      DOTNET_TieredCompilation: '0'
       BASE: 00f5252867c40efd92c2674d55848e9b6fc2e0c1
       BASE_TREE: be9e25813af38f6a2e12e2622cb64b85e67a776c
       CANDIDATE: f5bac5944b85247a80f650add3a8781d7f8fb56a
