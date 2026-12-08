@@ -98,6 +98,11 @@ internal sealed partial class SharpLinkServer
         {
             terminalException = exception;
         }
+        finally
+        {
+            // The consumed handler may hold user state. Keep only the cleanup owners.
+            invocation = default;
+        }
 
         try
         {
