@@ -1,0 +1,66 @@
+name: SharpLink 1133 composed direct OneWay correctness
+on:
+  push:
+    branches: [codex/1133-direct-oneway-correctness-20261208]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '8'
+      SUBJECT_SHA: ec31cd9d685d770fe2161d771dc725ed8492255e
+      SUBJECT_TREE: cc37e62d9974534247adb19125990f82b8582b10
+      ORIGINAL_HEAD: 0f6a324731ee388060494ba55512ae073dd75e21
+      PINNED_DEV: 79814d140ef10945b999e4fad9e59f64137e24ec
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-dotnet
+      - name: Verify exact candidate and run pooled/direct ownership controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "$SUBJECT_SHA^{tree}")" = "$SUBJECT_TREE"
+          test "$(git rev-parse "$SUBJECT_SHA^1")" = "$ORIGINAL_HEAD"
+          test "$(git rev-parse "$SUBJECT_SHA^2")" = "$PINNED_DEV"
+          test "$(git diff --name-only "$SUBJECT_SHA" HEAD)" = ".github/workflows/1133-composed-oneway-correctness.yml"
+          git worktree add --detach "$RUNNER_TEMP/sharplink-1133-subject" "$SUBJECT_SHA"
+          cd "$RUNNER_TEMP/sharplink-1133-subject"
+          out="$RUNNER_TEMP/sharplink-1133-correctness"
+          mkdir -p "$out"
+          printf '%s\n' "$SUBJECT_SHA" "$SUBJECT_TREE" "$ORIGINAL_HEAD" "$PINNED_DEV" > "$out/subject.txt"
+          python3 eng/tests/test_regression_full_suite_counts.py 2>&1 | tee "$out/census-constants.log"
+          project=test/SharpLink.UnitTests/SharpLink.UnitTests.csproj
+          dotnet build "$project" -c Release -v minimal 2>&1 | tee "$out/build.log"
+          for suite in PlainOneWayDeadlineWaiterTests SharpLinkClientDeadlinePublicationTests SharpLinkClientTimeBudgetTests SendPumpPooledFlushTests SendPumpUnobservedTaskTests; do
+            dotnet test --project "$project" -c Release --no-build --treenode-filter "/*/*/$suite/*" --results-directory "$out/$suite-results" 2>&1 | tee "$out/$suite.log"
+            grep -Eiq 'total:[[:space:]]*[1-9][0-9]*' "$out/$suite.log"
+          done
+          dotnet test --project "$project" -c Release --no-build --results-directory "$out/full-results" 2>&1 | tee "$out/full.log"
+          python3 - "$out/full.log" <<'PY'
+          import pathlib
+          import re
+          import sys
+          text = re.sub(r"\x1b\[[0-9;]*m", "", pathlib.Path(sys.argv[1]).read_text())
+          expected = dict(total=2427, failed=0, succeeded=2427, skipped=0)
+          actual = {}
+          for key in expected:
+              found = re.findall(r"\b" + key + r":\s*(\d+)\b", text)
+              actual[key] = int(found[-1]) if found else (0 if key == "failed" else None)
+          print(f"Exact merged full Linux test census: {actual}")
+          if actual != expected:
+              raise SystemExit(f"Expected {expected}")
+          PY
+      - name: Retain exact subject and full receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sharplink-1133-composed-correctness
+          path: ${{ runner.temp }}/sharplink-1133-correctness
+          if-no-files-found: warn
+          retention-days: 14
