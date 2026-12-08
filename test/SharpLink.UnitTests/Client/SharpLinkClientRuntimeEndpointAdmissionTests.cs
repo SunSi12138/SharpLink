@@ -29,20 +29,31 @@ public sealed class SharpLinkClientRuntimeEndpointAdmissionTests
         Ensure(updated.Generation == 1 && updated.Kind == SharpLinkEndpointAdmissionPolicyKind.Custom,
             "replacement must publish one custom admission generation");
 
-        await transport.Connection.InjectInt32ResponseAsync(unchecked((long)firstRequest.RequestId));
-        Ensure(await firstInvocation == 0, "first invocation result");
-        Ensure(first.ReportCount == 1 && first.LastReportedToken == 11,
-            "the old attempt must report to the exact policy/token that admitted it");
-        Ensure(second.ReportCount == 0,
-            "the replacement policy must not receive the old attempt report");
-
-        var secondInvocation = ClientInvokerTestHelper.InvokeUnaryAsync(client, prepared).AsTask();
+        // Let both policies have physical requests before either result is published.
+        // Keep the second ValueTask unconsumed while its logical count and physical request drain.
+        var secondInvocation = ClientInvokerTestHelper.InvokeUnaryAsync(client, prepared);
         var secondRequest = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
+        var logical = (ISharpLinkClientDrainInspector)client;
+        Ensure(!secondInvocation.IsCompleted && logical.ActiveCallCount == 2 && client.PendingCallCount == 2,
+            "both physical requests must own one live logical call");
         Ensure(second.AcquireCount == 1, "the next attempt must use the replacement policy");
+
         await transport.Connection.InjectInt32ResponseAsync(unchecked((long)secondRequest.RequestId));
-        Ensure(await secondInvocation == 0, "second invocation result");
+        using (var wait = new CancellationTokenSource(TimeSpan.FromSeconds(3)))
+        {
+            while (!secondInvocation.IsCompleted || client.PendingCallCount != 1)
+                await Task.Delay(1, wait.Token);
+        }
+        Ensure(logical.ActiveCallCount == 1 && first.ReportCount == 0,
+            "an unconsumed result must release only its own logical/physical request");
         Ensure(second.ReportCount == 1 && second.LastReportedToken == 22,
             "the replacement policy must own its own attempt report");
+
+        await transport.Connection.InjectInt32ResponseAsync(unchecked((long)firstRequest.RequestId));
+        Ensure(await firstInvocation == 0, "first invocation result");
+        Ensure(first.ReportCount == 1 && first.LastReportedToken == 11 && second.ReportCount == 1,
+            "the old attempt must report only to the exact policy/token that admitted it");
+        Ensure(await secondInvocation == 0 && logical.ActiveCallCount == 0, "retained response and fully drained logical count");
     }
 
     [Test]
