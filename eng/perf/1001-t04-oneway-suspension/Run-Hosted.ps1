@@ -289,9 +289,9 @@ try {
         (Compare-Pair $a1 $c1 $w['01-A'] $w['03-C'] 'AC'),
         (Compare-Pair $a2 $c2 $w['06-A'] $w['04-C'] 'CA'))
     $envelope=[ordered]@{
-        CvsBThroughput=@($c1.Qps/$b1.Qps,$c2.Qps/$b2.Qps)
-        CvsBCpu=@($c1.CpuUsPerRpc/$b1.CpuUsPerRpc,$c2.CpuUsPerRpc/$b2.CpuUsPerRpc)
-        CvsBBytes=@($c1.BPerRpc-$b1.BPerRpc,$c2.BPerRpc-$b2.BPerRpc)
+        CvsBThroughput=@(($c1.Qps / $b1.Qps), ($c2.Qps / $b2.Qps))
+        CvsBCpu=@(($c1.CpuUsPerRpc / $b1.CpuUsPerRpc), ($c2.CpuUsPerRpc / $b2.CpuUsPerRpc))
+        CvsBBytes=@(($c1.BPerRpc - $b1.BPerRpc), ($c2.BPerRpc - $b2.BPerRpc))
     }
     $requiredSaving = [Math]::Max($limits.MinSavingBPerRpc, 2 * $aa.StockWindowBPerRpcRange)
     $aa.RequiredSavingBPerRpc = $requiredSaving
@@ -302,8 +302,8 @@ try {
     $aa.Stable = $aa.QpsWithinBudget -and $aa.CpuWithinBudget -and $aa.P99WithinBudget -and $aa.P999WithinBudget
     $keepsSaving = $paired[2].SavedBPerRpc -gt $requiredSaving -and
         $paired[3].SavedBPerRpc -gt $requiredSaving -and
-        $paired[2].SavedBPerRpc -ge $paired[0].SavedBPerRpc-$requiredSaving -and
-        $paired[3].SavedBPerRpc -ge $paired[1].SavedBPerRpc-$requiredSaving
+        $paired[2].SavedBPerRpc -ge ($paired[0].SavedBPerRpc - $requiredSaving) -and
+        $paired[3].SavedBPerRpc -ge ($paired[1].SavedBPerRpc - $requiredSaving)
     $coreStable = $aa.QpsWithinBudget -and $aa.CpuWithinBudget
     $cCore = $paired[2].PerformanceWithinBudget -and $paired[3].PerformanceWithinBudget
     $decision = if(!$coreStable){'HOSTED_AA_CORE_UNSTABLE'}
