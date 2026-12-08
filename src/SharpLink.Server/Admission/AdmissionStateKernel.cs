@@ -615,7 +615,7 @@ internal sealed partial class AdmissionStateKernel : IAsyncDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
 
-        CloseQueueWaitSources();
+        CloseQueueWaitTimers();
         StopAccepting();
         while (true)
         {

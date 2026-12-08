@@ -21,7 +21,8 @@ internal struct AdmissionQueueCancellation
     {
         if (singleUnpartitionedRate && ReferenceEquals(timeProvider, TimeProvider.System))
         {
-            var rate = new AdmissionRateQueueTimer(kernel, deadline, caller);
+            var rate = kernel.RentQueueWaitTimer();
+            rate.Arm(deadline, caller);
             _timeout = rate;
             _source = rate.Source;
             return;

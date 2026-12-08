@@ -2,9 +2,9 @@ using SharpLink.Runtime;
 
 namespace SharpLink.Server;
 
-// Each wait owns a fresh physical timer and parent links. Only an accepted wait
-// whose private token was never canceled can return that plain source.
-internal sealed class AdmissionRateQueueTimer : IDisposable
+// Each wait owns a fresh physical timer and parent links. An idle holder has
+// neither. It can keep its uncanceled private source and registration storage.
+internal sealed class AdmissionRateQueueTimer(AdmissionStateKernel kernel) : IDisposable
 {
     private const int Canceling = 1;
     private const int CancelFinished = 2;
@@ -13,16 +13,14 @@ internal sealed class AdmissionRateQueueTimer : IDisposable
     private static readonly Action<object?> OnParent = static state => ((AdmissionRateQueueTimer)state!).Cancel();
     private static readonly TimerCallback OnTimeout = static state => ((AdmissionRateQueueTimer)state!).Expire();
 
-    private readonly AdmissionStateKernel _kernel;
-    private readonly CancellationTokenRegistration _caller;
-    private readonly CancellationTokenRegistration _drain;
-    private readonly ITimer? _timer;
+    private CancellationTokenRegistration _caller;
+    private CancellationTokenRegistration _drain;
+    private ITimer? _timer;
     private int _state;
 
-    internal AdmissionRateQueueTimer(AdmissionStateKernel kernel, RpcDeadline deadline, CancellationToken caller)
+    internal void Arm(RpcDeadline deadline, CancellationToken caller)
     {
-        _kernel = kernel;
-        Source = kernel.RentQueueWaitSource();
+        _state = 0;
         try
         {
             // Sample the original frozen deadline after the cache access.
@@ -41,7 +39,7 @@ internal sealed class AdmissionRateQueueTimer : IDisposable
         }
     }
 
-    internal CancellationTokenSource Source { get; }
+    internal CancellationTokenSource Source { get; } = new();
 
     internal bool TimedOut => (Volatile.Read(ref _state) & TimeoutReached) != 0;
 
@@ -83,7 +81,18 @@ internal sealed class AdmissionRateQueueTimer : IDisposable
     {
         _caller.Dispose();
         _drain.Dispose();
-        _timer?.Dispose();
+        var timer = _timer;
+        bool timerRetired = false;
+        if (accepted && timer is not null)
+        {
+            // Never wait for a running callback to free an otherwise successful
+            // admission. That holder follows the non-retained retirement path.
+            timerRetired = timer.DisposeAsync().IsCompletedSuccessfully;
+        }
+        else
+        {
+            timer?.Dispose();
+        }
 
         // A callback already queued by the old timer must not get to a source
         // that has been handed off. If the callback won, the last owner disposes
@@ -93,10 +102,17 @@ internal sealed class AdmissionRateQueueTimer : IDisposable
             return;
         if ((previous & Canceling) == 0)
         {
-            if (accepted && Source.TryReset())
-                _kernel.ReturnQueueWaitSource(Source);
+            if (timerRetired && Source.TryReset())
+            {
+                _timer = null;
+                _caller = default;
+                _drain = default;
+                kernel.ReturnQueueWaitTimer(this);
+            }
             else
+            {
                 Source.Dispose();
+            }
         }
         else if ((previous & CancelFinished) != 0)
         {
