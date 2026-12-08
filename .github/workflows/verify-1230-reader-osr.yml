@@ -1,16 +1,20 @@
-name: "Verify #1230 reader allocation cause"
+name: "Verify #1230 reader in full Fast context"
 
 on:
   push:
     branches: ['codex/verify-1230-reader-osr-20261208']
+    paths:
+      - .github/workflows/verify-1230-reader-osr.yml
+      - eng/verify-1230-reader/full_fast.py
+      - eng/verify-1230-reader/full_overlay.py
 
 permissions:
   contents: read
 
 jobs:
-  reader-attribution:
+  full-fast:
     runs-on: ubuntu-latest
-    timeout-minutes: 18
+    timeout-minutes: 25
     env:
       TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
       TUNIT_MAX_PARALLEL_TESTS: '8'
@@ -20,13 +24,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Use the existing Fast SDK and test runtime
         uses: ./.github/actions/setup-dotnet
-      - name: Isolate the exact failing reader test
-        run: python3 eng/verify-1230-reader/run.py
-      - name: Save all runs, including nonzero and incomplete receipts
+      - name: Run matched full-suite Fast arms on this runner
+        run: python3 eng/verify-1230-reader/full_fast.py
+      - name: Save exact commands, outcomes, and case receipts
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: read-allocation-attribution-1230
-          path: read-osr-evidence/
+          name: fast-reader-context-1230
+          path: read-fast-evidence/
           if-no-files-found: error
           retention-days: 14
