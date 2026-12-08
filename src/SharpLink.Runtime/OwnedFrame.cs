@@ -6,6 +6,13 @@ internal interface IRequestEmissionFailureObserver
     void OnRequestEmissionFailure(long requestId, Exception exception);
 }
 
+/// <summary>Receives a physical flush result without exposing or owning the frame.</summary>
+internal interface IFrameFlushCompletion
+{
+    // The pump calls this on the same boundary as its other receipts. Do not run user code here.
+    void Complete(Exception? exception);
+}
+
 /// <summary>
 /// Transfers one encoded frame and its backing writer to the session send pump.
 /// Only the pump may return the owner after the frame has been flushed or drained.
@@ -21,6 +28,15 @@ internal readonly struct OwnedFrame
         bool isProtocolProgress,
         IRequestEmissionFailureObserver? failureObserver = null,
         InputHeadEmission? inputHead = null)
+        : this(owner, forceFlush, (object?)flushCompletion ?? (object?)inputHead ?? failureObserver, isProtocolProgress)
+    {
+    }
+
+    internal static OwnedFrame WithDirectCompletion(
+        IRpcByteBufferWriter owner, bool forceFlush, IFrameFlushCompletion completion, bool isProtocolProgress)
+        => new(owner, forceFlush, (object)completion, isProtocolProgress);
+
+    private OwnedFrame(IRpcByteBufferWriter owner, bool forceFlush, object? completion, bool isProtocolProgress)
     {
         Owner = owner;
         Memory = owner.WrittenMemory;
@@ -28,7 +44,7 @@ internal readonly struct OwnedFrame
         ForceFlush = forceFlush;
         IsProtocolProgress = isProtocolProgress;
 
-        _completionState = (object?)flushCompletion ?? (object?)inputHead ?? failureObserver;
+        _completionState = completion;
     }
 
     public IRpcByteBufferWriter Owner { get; }
@@ -61,6 +77,10 @@ internal readonly struct OwnedFrame
         else if (_completionState is InputHeadEmission inputHead)
         {
             inputHead.CompletePhysical(failure);
+        }
+        else if (_completionState is IFrameFlushCompletion directCompletion)
+        {
+            directCompletion.Complete(failure);
         }
     }
 
