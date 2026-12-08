@@ -1,0 +1,28 @@
+name: C09 no-CTS shared-client qualification
+on:
+  push:
+    branches: [codex/1001-c09-1186-shared-client-20261209]
+permissions:
+  contents: read
+jobs:
+  pair:
+    runs-on: windows-latest
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-dotnet
+      - name: Compare admitted successful Unary calls with one stock client and distinct server peers
+        shell: pwsh
+        run: >-
+          ./eng/perf/Run-PacedAdmissionPair.ps1
+          -OutputDirectory "$env:RUNNER_TEMP/admitted-cts-shared-client"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: admitted-cts-shared-client
+          path: ${{ runner.temp }}/admitted-cts-shared-client
+          retention-days: 14
+          if-no-files-found: error
