@@ -1,4 +1,3 @@
-using System.Collections;
 using System.Reflection;
 
 namespace SharpLink.IntegrationTests;
@@ -16,13 +15,8 @@ internal sealed class OneWayDrainObservation(ISharpLinkClient client, ISharpLink
     internal Task WaitForCreditBlockAsync(TimeSpan timeout)
     {
         var flow = Flow;
-        var gate = Field<Lock>(flow, "_gate");
-        var waiters = Field<ICollection>(flow, "_waiters");
-        return WaitUntilAsync(() =>
-        {
-            lock (gate)
-                return waiters.Count == 1;
-        }, timeout, "The OneWay producer never blocked on SendCredit.");
+        return WaitUntilAsync(() => flow.PendingSendCreditWaiterCount == 1,
+            timeout, "The OneWay producer never blocked on SendCredit.");
     }
 
     internal async Task WaitForDrainAsync(TimeSpan timeout)

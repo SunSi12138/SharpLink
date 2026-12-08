@@ -27,6 +27,8 @@ internal sealed partial class RpcSession
         }
     }
 
+    // The bridge consumes this receipt once; physical tails retain their own work and CTS.
+    [AsyncMethodBuilder(typeof(CollectibleAwarePoolingAsyncValueTaskMethodBuilder))]
     internal async ValueTask PumpGeneratedOutboundStreamAsync<T>(
         long requestId,
         ushort streamId,
