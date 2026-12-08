@@ -166,9 +166,19 @@ public static class SharpLinkTelemetry
             activity.SetTag("rpc.sharplink.contract_id", method.ContractId);
             activity.SetTag("rpc.sharplink.method_id", method.MethodId);
             activity.SetTag("rpc.sharplink.method_kind", GetActivityMethodKindName(method.Kind));
-            activity.SetTag("rpc.sharplink.attempt", attempt);
+            var attemptNumbers = AttemptNumberTags.Values;
+            var attemptIndex = unchecked((uint)(attempt - 1));
+            activity.SetTag("rpc.sharplink.attempt",
+                attemptIndex < (uint)attemptNumbers.Length ? attemptNumbers[attemptIndex] : attempt);
         }
         return new AttemptScope(activity);
+    }
+
+    private static class AttemptNumberTags
+    {
+        // Retry policy validation caps attempts at ten. Keep the fallback for
+        // direct callers, without paying for these boxes until full sampling.
+        internal static readonly object[] Values = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
     }
 
     internal static CallScope StartServerCall(RpcMethodDescriptor method, long requestId, RpcMetricIdentity? metricIdentity = null)

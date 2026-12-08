@@ -531,7 +531,7 @@ public sealed class SharpLinkClientDeadlinePublicationTests
     {
         var manualClock = useSystemClock ? null : new ManualTimeProvider();
         var timeProvider = (TimeProvider?)manualClock ?? TimeProvider.System;
-        var transport = new TestClientTransportFactory();
+        var transport = new TestClientTransportFactory(ProtocolV2Capabilities.CancellationReason);
         await using var client = ClientBuilderTestHelper.Build(
             transport,
             builder => builder.UseTimeProvider(timeProvider));
@@ -582,8 +582,15 @@ public sealed class SharpLinkClientDeadlinePublicationTests
             // The Request was published before the deadline won, so the transport still owns it: the
             // local deadline stops the caller from blocking, it does not retract the frame.
             stall.Set();
-            var sent = await transport.Connection.WaitForSentFrame(ProtocolV2FrameType.Request).WaitAsync(TimeSpan.FromSeconds(5));
-            var publishedBudget = ReadTimeBudget(sent);
+            var sent = await transport.Connection.TryReadNextSentFrameAsync(TimeSpan.FromSeconds(5));
+            var cancelled = await transport.Connection.TryReadNextSentFrameAsync(TimeSpan.FromSeconds(5));
+            Ensure(sent?.Header.Type == ProtocolV2FrameType.Request &&
+                   cancelled?.Header.Type == ProtocolV2FrameType.Cancel &&
+                   sent.Value.Header.RequestId == cancelled.Value.Header.RequestId,
+                "the deadline Cancel must follow the accepted Request it targets");
+            Ensure(ProtocolV2PayloadCodec.ReadCancelReason(new ReadOnlySequence<byte>(cancelled!.Value.Payload))
+                    == ProtocolV2CancelReason.DeadlineExceeded, "the peer must receive the deadline reason");
+            var publishedBudget = ReadTimeBudget(sent!.Value);
             Ensure(useSystemClock
                     ? publishedBudget > TimeSpan.Zero && publishedBudget <= timeout
                     : publishedBudget == timeout,
@@ -594,6 +601,39 @@ public sealed class SharpLinkClientDeadlinePublicationTests
             stall.Set();
             await client.StopAsync();
         }
+    }
+
+    [Test]
+    public async Task TimedPlainOneWayShouldReleaseItsDirectSlotWhenSendQueueRefusesTheRequest()
+    {
+        var transport = new TestClientTransportFactory(ProtocolV2Capabilities.CancellationReason);
+        await using var client = ClientBuilderTestHelper.Build(transport,
+            builder => builder.UseRuntime(static options => options.FlowControl.MaxSendQueueBytes = 32 * 1024));
+        await client.ConnectAsync();
+        var prepared = await PrepareCallAsync(client, transport);
+
+        var method = MethodWithTimeout(RpcMethodKind.OneWay, methodId: 309, TimeSpan.FromSeconds(5));
+        var request = default(RpcEmptyRequest);
+        var streams = default(RpcNoClientStreams);
+        // The frame fits the wire size limit but would occupy protocol-progress queue reserve.
+        var codec = new SizedPayloadCodec(30 * 1024);
+        var invocation = client.InvokeOneWay(method, in request, codec, in streams,
+            metadata: null, cancellationToken: default, prepared).AsTask();
+
+        var failure = await CaptureSharpLinkExceptionAsync(invocation).WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(failure.Code == SharpLinkErrorCode.ResourceExhausted, "the normal send queue must refuse the frame");
+        var field = typeof(ClientConnection).GetField("_oneWayDeadlineWaiter",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        var waiter = field?.GetValue(GetOnlyReadyConnection(client)) as PlainOneWayDeadlineWaiter
+            ?? throw new Exception("the system-clock call did not select the direct completion slot");
+        Ensure(waiter.TryReserve(RpcDeadline.Create(TimeSpan.FromSeconds(5), TimeProvider.System)),
+            "a refused Request must not leave the reusable slot held by the pump");
+        waiter.SkipWait(frameAccepted: false);
+
+        var frames = await ReadSentFramesAsync(transport, TimeSpan.FromMilliseconds(200));
+        Ensure(frames.TrueForAll(static frame => !NStudyWire.IsRequestFrame(frame.Header.Type)
+                && frame.Header.Type is not ProtocolV2FrameType.Cancel),
+            "a refused Request and its Cancel must both stay off the wire");
     }
 
     [Test]
@@ -815,6 +855,17 @@ public sealed class SharpLinkClientDeadlinePublicationTests
     /// Writes the requested payload, but only after letting the call's own deadline elapse - what a
     /// slow user codec does while a Request is still being built.
     /// </summary>
+    private sealed class SizedPayloadCodec(int bytes) : IRpcCodec<RpcEmptyRequest>
+    {
+        public void Serialize(in RpcEmptyRequest value, IBufferWriter<byte> buffer)
+        {
+            buffer.GetSpan(bytes)[..bytes].Clear();
+            buffer.Advance(bytes);
+        }
+
+        public RpcEmptyRequest Deserialize(in ReadOnlySequence<byte> buffer) => default;
+    }
+
     private sealed class DeadlineAdvancingPayloadCodec : IRpcCodec<RpcEmptyRequest>
     {
         private readonly ManualTimeProvider _timeProvider;
