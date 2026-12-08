@@ -65,5 +65,12 @@ internal struct PlainOneWayValueTaskMethodBuilder
     private bool CanPool<TStateMachine>() =>
         // The closed state machine includes the request and codec type argument.
         // A pooled box in the runtime's thread-static cache could keep the ALC alive.
-        _usesPooling || (_usesPooling = !typeof(TStateMachine).IsCollectible);
+        _usesPooling || (_usesPooling = PoolEligibility<TStateMachine>.CanPool);
+
+    // Only the Boolean is retained with the closed generic. Do not cache Type
+    // instances or trigger the lookup for a synchronously completed call.
+    private static class PoolEligibility<TStateMachine>
+    {
+        internal static readonly bool CanPool = !typeof(TStateMachine).IsCollectible;
+    }
 }
