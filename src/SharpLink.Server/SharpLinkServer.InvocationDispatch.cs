@@ -140,9 +140,9 @@ internal sealed partial class SharpLinkServer
                         allowQueue: true,
                         deadline: request.RpcDeadline,
                         cancellationToken: admittedCallState.InvocationToken,
-                        reuseSingleRatePublisher: handoff.Enabled && !isCompressed &&
+                        queuedPlainCall: handoff.Enabled && !isCompressed &&
                             descriptor.Kind == RpcMethodKind.Unary && descriptor.ClientStreamCount == 0 &&
-                            !moduleCancellation.CanBeCanceled);
+                            !moduleCancellation.CanBeCanceled ? admittedCallState : null);
                 }
                 catch (Exception exception)
                 {
@@ -232,7 +232,8 @@ internal sealed partial class SharpLinkServer
                     }
                     return rejectionSend;
                 }
-                admittedCallState.AttachAdmissionLease(decision.Lease!);
+                if (!decision.HasBoundLogicalPermit)
+                    admittedCallState.AttachAdmissionLease(decision.Lease!);
             }
 
             if (!binding.CanPrepareDispatch())

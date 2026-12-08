@@ -407,7 +407,7 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
         bool allowQueue,
         RpcDeadline deadline,
         CancellationToken cancellationToken,
-        bool reuseSingleRatePublisher = false)
+        ServerCallCancellationState? queuedPlainCall = null)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentOutOfRangeException.ThrowIfNegative(retainedBytes);
@@ -439,10 +439,11 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                 ? AdmissionDecision.Reject(queueReason, SharpLinkErrorCode.Unavailable)
                 : AdmissionDecision.Reject(queueReason));
         }
-        if (reuseSingleRatePublisher && partitionLease is null && request.HasSingleSlot &&
+        if (queuedPlainCall is not null && partitionLease is null && request.HasSingleSlot &&
             failedSlot.Limiter is AdmissionRateState && ReferenceEquals(_timeProvider, TimeProvider.System))
         {
-            return PublishSingleRateWait(request, failedSlot, retainedBytes, deadline, cancellationToken);
+            return PublishSingleRateWait(request, failedSlot, retainedBytes, deadline, cancellationToken,
+                queuedPlainCall.CaptureLease(queuedPlainCall.RequestId));
         }
         return WaitForAdmissionAsync(
             request,
@@ -574,9 +575,12 @@ internal readonly record struct AdmissionDecision(
     string? Scope,
     SharpLinkErrorCode ErrorCode)
 {
-    internal bool IsAcquired => Lease is not null;
+    internal bool HasBoundLogicalPermit { get; private init; }
+    internal bool IsAcquired => Lease is not null || HasBoundLogicalPermit;
     internal static AdmissionDecision Accept(AdmissionLease lease)
         => new(lease, null, null, SharpLinkErrorCode.Unknown);
+    internal static AdmissionDecision AcceptBoundLogicalPermit()
+        => new(null, null, null, SharpLinkErrorCode.Unknown) { HasBoundLogicalPermit = true };
     internal static AdmissionDecision Reject(
         string reason,
         string scope = "queue",

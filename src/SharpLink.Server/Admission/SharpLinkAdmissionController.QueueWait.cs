@@ -42,7 +42,7 @@ internal sealed partial class SharpLinkAdmissionController
 
     private ValueTask<AdmissionDecision> PublishSingleRateWait(
         AdmissionRequest request, AdmissionLimiterSlot failedSlot, int retainedBytes, RpcDeadline deadline,
-        CancellationToken caller)
+        CancellationToken caller, ServerCallCancellationLease logicalOwner)
     {
         var wait = new AdmissionQueueWait(this, request, failedSlot, retainedBytes, caller);
         ValueTask<RateLimitLease> pending;
@@ -58,7 +58,7 @@ internal sealed partial class SharpLinkAdmissionController
 
         if (pending.IsCompleted)
             return ConsumeReadyAsValueTask(wait, pending);
-        return RentRateWaitPublisher().Start(wait, pending);
+        return RentRateWaitPublisher().Start(wait, pending, logicalOwner);
     }
 
     private static async ValueTask<AdmissionDecision> ConsumeReadyAsValueTask(
@@ -70,7 +70,8 @@ internal sealed partial class SharpLinkAdmissionController
     }
 
     private static AdmissionDecision ConsumeReadyWait(
-        AdmissionQueueWait wait, ValueTask<RateLimitLease> pending, Exception? startupFailure = null)
+        AdmissionQueueWait wait, ValueTask<RateLimitLease> pending, Exception? startupFailure = null,
+        ServerCallCancellationLease logicalOwner = default)
     {
         try
         {
@@ -92,14 +93,25 @@ internal sealed partial class SharpLinkAdmissionController
                 throw;
             }
 
-            if (wait.TryComplete(lease, out var decision))
+            if (wait.TryComplete(lease, out var decision, logicalOwner))
                 return decision;
 
             throw new InvalidOperationException("A single-slot rate wait must settle its admission.");
         }
         finally
         {
-            wait.Release();
+            try { wait.Release(); }
+            catch
+            {
+                // A failed teardown must not leave an unpublished logical
+                // count attached to the call (or to a reused generation).
+                if (wait.HasBoundLogicalPermit && logicalOwner.TryAcquire())
+                {
+                    try { logicalOwner.State.ReleaseBoundLogicalAdmission(); }
+                    finally { logicalOwner.ReleaseUse(); }
+                }
+                throw;
+            }
         }
     }
 
@@ -116,6 +128,7 @@ internal sealed partial class SharpLinkAdmissionController
         private bool _deadlineLimitsWait;
 
         internal readonly bool IsArmed => _waitCancellation is not null;
+        internal bool HasBoundLogicalPermit { get; private set; }
 
         internal void Arm(RpcDeadline deadline)
         {
@@ -169,7 +182,8 @@ internal sealed partial class SharpLinkAdmissionController
             return false;
         }
 
-        internal bool TryComplete(RateLimitLease waitedLease, out AdmissionDecision decision)
+        internal bool TryComplete(
+            RateLimitLease waitedLease, out AdmissionDecision decision, ServerCallCancellationLease logicalOwner = default)
         {
             bool expired;
             try
@@ -206,6 +220,21 @@ internal sealed partial class SharpLinkAdmissionController
                 decision = AdmissionDecision.Reject(_failedSlot.Reason, _failedSlot.Scope);
                 return true;
             }
+            // Only the detached single-native-rate wait supplies a call owner.
+            // Its singleton grant has no physical lease to dispose; the rate
+            // debit has already happened. Other grants keep their existing lease.
+            if (ReferenceEquals(waitedLease, AdmissionRateLeases.Acquired) && logicalOwner.TryAcquire())
+            {
+                try
+                {
+                    logicalOwner.State.BindLogicalAdmission(owner._kernel);
+                    HasBoundLogicalPermit = true;
+                    decision = AdmissionDecision.AcceptBoundLogicalPermit();
+                    return true;
+                }
+                finally { logicalOwner.ReleaseUse(); }
+            }
+
             if (request.TryAcquireUsing(
                     owner._kernel, _failedSlot.Limiter, waitedLease, out _acceptedLease, out _failedSlot))
             {
