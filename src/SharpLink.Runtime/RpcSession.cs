@@ -37,6 +37,7 @@ internal sealed partial class RpcSession
     internal TimeSpan TimeSinceLastActivity
         => RuntimeContext.TimeProvider.GetElapsedTime(Volatile.Read(ref _lastActiveTimestamp));
     internal PipeReader Input => _transport.Input;
+    internal bool HasBuiltInSharedMemoryInput => _transport is SharedMemoryTransportConnection;
     private PipeWriter Output => _transport.Output;
 
     private readonly CancellationTokenSource _cts = new();

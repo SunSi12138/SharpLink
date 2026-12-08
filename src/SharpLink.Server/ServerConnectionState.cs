@@ -23,6 +23,7 @@ internal sealed partial class ServerConnectionState
     private readonly ConcurrentDictionary<ServiceRegistration, ConnectionServiceEntry> _services = [];
     private SharpLinkAuthenticationContext? _authenticationContext;
     private SharpLinkCallContextSnapshot? _defaultCallContext;
+    private SharedReadLoopMetadataCache? _sharedReadLoopMetadata;
     private long _lastAcceptedRequestId;
     private int _activeCalls;
     private int _lifecycleState = (int)ServerConnectionLifecycleState.Handshaking;
@@ -91,6 +92,59 @@ internal sealed partial class ServerConnectionState
             metadata);
     }
 
+    // Only the original shared-memory read loop calls this before dispatch can suspend.
+    internal SharpLinkMetadata DecodeSharedReadLoopMetadata(ReadOnlySequence<byte> payload)
+        => payload.Length <= SharedReadLoopMetadataCache.MaxWireBytes
+            ? (_sharedReadLoopMetadata ??= new()).Decode(payload)
+            : ProtocolV2PayloadCodec.ReadMetadata(payload);
+
+    private sealed class SharedReadLoopMetadataCache
+    {
+        // The bound limits retained bytes, not the configured metadata allowance.
+        internal const int MaxWireBytes = 128;
+        private readonly byte[] _wire = new byte[2 * MaxWireBytes];
+        private int _activeOffset;
+        private int _activeLength;
+        private SharpLinkMetadata? _metadata;
+
+        internal SharpLinkMetadata Decode(ReadOnlySequence<byte> payload)
+        {
+            var nextOffset = MaxWireBytes - _activeOffset;
+            var staged = _wire.AsMemory(nextOffset, (int)payload.Length);
+            var retainStaged = false;
+            try
+            {
+                // Shared input can change underneath a read lease. Both checks use
+                // the same private bytes, including when the ring result is split.
+                payload.CopyTo(staged.Span);
+                var active = _wire.AsSpan(_activeOffset, _activeLength);
+                if (_metadata is { } previous && staged.Span.SequenceEqual(active))
+                    return previous;
+
+                var decoded = ProtocolV2PayloadCodec.ReadMetadata(new ReadOnlySequence<byte>(staged));
+                // Promote only validated private bytes; the older slot can now be
+                // wiped instead of copying the staged bytes a second time.
+                active.Clear();
+                _activeOffset = nextOffset;
+                _activeLength = staged.Length;
+                _metadata = decoded;
+                retainStaged = true;
+                return decoded;
+            }
+            finally
+            {
+                if (!retainStaged)
+                    staged.Span.Clear();
+            }
+        }
+
+        internal void Clear()
+        {
+            _wire.AsSpan().Clear();
+            _metadata = null;
+        }
+    }
+
     internal StripedLongMap<ServerCallCancellationState> CallCancellations { get; }
 
     internal ServerCallDeadlineScheduler DeadlineScheduler { get; }
@@ -143,7 +197,11 @@ internal sealed partial class ServerConnectionState
     internal void MarkSessionLoopCompleted()
     {
         if (Interlocked.Exchange(ref _sessionLoopState, 2) == 1)
+        {
+            _sharedReadLoopMetadata?.Clear();
+            _sharedReadLoopMetadata = null;
             _sessionLoopCompleted.TrySetResult();
+        }
     }
 
     internal bool MarkReady(SharpLinkAuthenticationContext? authenticationContext)

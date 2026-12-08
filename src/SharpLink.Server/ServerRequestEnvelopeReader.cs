@@ -46,6 +46,24 @@ internal static class ServerRequestEnvelopeReader
         int maxMetadataBytes,
         TimeProvider timeProvider,
         RpcDeadline resolvedDeadline = default)
+        => ReadCore(session, payload, flags, maxMetadataBytes, timeProvider, resolvedDeadline, null);
+
+    internal static ServerRequestEnvelope ReadFromLoop(
+        ServerConnectionState connection,
+        ReadOnlySequence<byte> payload,
+        ProtocolV2FrameFlags flags,
+        int maxMetadataBytes,
+        TimeProvider timeProvider)
+        => ReadCore(connection.Session, payload, flags, maxMetadataBytes, timeProvider, default, connection);
+
+    private static ServerRequestEnvelope ReadCore(
+        RpcSession session,
+        ReadOnlySequence<byte> payload,
+        ProtocolV2FrameFlags flags,
+        int maxMetadataBytes,
+        TimeProvider timeProvider,
+        RpcDeadline resolvedDeadline,
+        ServerConnectionState? readLoopConnection)
     {
         ArgumentNullException.ThrowIfNull(timeProvider);
         var reader = new SequenceReader<byte>(payload);
@@ -93,8 +111,11 @@ internal static class ServerRequestEnvelopeReader
                     ProtocolViolationReason.MalformedFrame,
                     "Request metadata length is invalid.");
             }
-            metadata = ProtocolV2PayloadCodec.ReadMetadata(
-                reader.Sequence.Slice(reader.Position, metadataLength));
+            var metadataPayload = reader.Sequence.Slice(reader.Position, metadataLength);
+            metadata = readLoopConnection is not null && session.HasBuiltInSharedMemoryInput &&
+                       (flags & ProtocolV2FrameFlags.Compressed) == 0
+                ? readLoopConnection.DecodeSharedReadLoopMetadata(metadataPayload)
+                : ProtocolV2PayloadCodec.ReadMetadata(metadataPayload);
             reader.Advance(metadataLength);
         }
 
