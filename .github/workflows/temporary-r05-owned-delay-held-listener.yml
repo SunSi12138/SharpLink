@@ -1,0 +1,26 @@
+name: R05 owned delay held-listener qualification
+on:
+  push:
+    branches: [codex/1071-r05-1136-held-listener-20261209]
+permissions:
+  contents: read
+jobs:
+  pair:
+    runs-on: windows-latest
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-dotnet
+      - name: Compare named TCP with one held stock listener
+        shell: pwsh
+        run: ./eng/perf/r05-held-stock/Run-HeldPair.ps1 -OutputDirectory "$env:RUNNER_TEMP/r05-held-listener"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: r05-held-stock-listener
+          path: ${{ runner.temp }}/r05-held-listener
+          retention-days: 14
+          if-no-files-found: error
