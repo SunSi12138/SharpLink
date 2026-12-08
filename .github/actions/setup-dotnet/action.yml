@@ -12,5 +12,5 @@ runs:
       uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
       with:
         global-json-file: global.json
-        # Tests, demos and existing smoke projects still run on the .NET 10 runtime.
-        dotnet-version: '10.0.115'
+        # Install .NET 10 reference and apphost packs for the test runtime.
+        dotnet-version: '10.0.116'
