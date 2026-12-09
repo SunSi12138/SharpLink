@@ -10,6 +10,7 @@ using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Threading;
+using System.Threading.Tasks.Sources;
 
 namespace SharpLink.UnitTests.Server;
 
@@ -18,6 +19,13 @@ public partial class SharpLinkServerInvocationTests
     [Test]
     public async Task FailedInvocationShouldPreserveLeaseCleanupFailure()
     {
+        await VerifyFailedLeasedInvocation(synchronousThrow: false, sourceThrowsOnConsume: false);
+        await VerifyFailedLeasedInvocation(synchronousThrow: true, sourceThrowsOnConsume: false);
+        await VerifyFailedLeasedInvocation(synchronousThrow: false, sourceThrowsOnConsume: true);
+    }
+
+    private static async Task VerifyFailedLeasedInvocation(bool synchronousThrow, bool sourceThrowsOnConsume)
+    {
         await using var server = SharpLinkServerBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .DisableAutomaticServiceRegistration()
             .UseTransport(new IdleListener())
@@ -25,15 +33,16 @@ public partial class SharpLinkServerInvocationTests
         await using var session = new RpcSession(
             new TestTransportConnection(),
             RpcSessionTestFixture.ServerOptions());
-        var lease = new ServiceLease(
-            new ThrowingService(),
-            new ThrowingScope(),
-            disposeService: true);
+        var service = new CountedFaultingLeaseService();
+        var lease = new ServiceLease(service, new ThrowingScope(), disposeService: true);
         var method = typeof(SharpLinkServer).GetMethod(
             "InvokeAcquiredServiceAsync",
             BindingFlags.Instance | BindingFlags.NonPublic)
             ?? throw new Exception("cannot find leased invocation path");
-        Ensure(new ThrowingStub().TryPrepareMethod(1, out var prepared), "the fixture exposes its executor");
+        IRpcStub stub = synchronousThrow ? new SynchronouslyThrowingStub() : new ThrowingStub();
+        Ensure(stub.TryPrepareMethod(1, out var prepared), "the fixture exposes its executor");
+        var source = sourceThrowsOnConsume ? new ThrowingCompletedLeaseInvocation() : null;
+        RpcGeneratedMethodExecutor execute = source is null ? prepared.Execute : source.Execute;
 
         // Exercise the actual post-acquisition handoff, not the private cleanup frame.
         var invocationMethod = Activator.CreateInstance(method.GetParameters()[^2].ParameterType,
@@ -46,7 +55,7 @@ public partial class SharpLinkServerInvocationTests
         {
             var invocation = (ValueTask)method.Invoke(server,
             [
-                prepared.Execute,
+                execute,
                 lease,
                 session,
                 new RpcSessionGeneratedServerBridge(session),
@@ -69,10 +78,45 @@ public partial class SharpLinkServerInvocationTests
                 : exception;
         }
 
-        Ensure(ContainsMessage(failure, "handler failed"),
-            "leased invocation must retain the handler failure");
-        Ensure(ContainsMessage(failure, "lease cleanup failed"),
-            "leased invocation must retain the lease cleanup failure");
+        var expectedHandlerMessage = synchronousThrow ? "handler failed synchronously" : "handler failed";
+        Ensure(failure is AggregateException aggregate && aggregate.InnerExceptions is
+            [var handlerError, { Message: "lease cleanup failed" }] && handlerError.Message == expectedHandlerMessage,
+            "the handler failure precedes the cleanup failure");
+        Ensure(service.DisposeCalls == 1, "the leased service is disposed exactly once");
+        if (source is not null)
+            Ensure(source.Consumptions == 1, "the completed source must not be consumed again after GetResult throws");
+    }
+
+    private sealed class CountedFaultingLeaseService : IAsyncDisposable
+    {
+        internal int DisposeCalls { get; private set; }
+
+        public ValueTask DisposeAsync()
+        {
+            DisposeCalls++;
+            return ValueTask.FromException(new InvalidOperationException("lease cleanup failed"));
+        }
+    }
+
+    private sealed class ThrowingCompletedLeaseInvocation : IValueTaskSource
+    {
+        internal int Consumptions { get; private set; }
+
+        internal ValueTask Execute(object service, IRpcGeneratedServerBridge bridge, in RpcMethodDescriptor method,
+            long requestId, ReadOnlySequence<byte> arguments, IBufferWriter<byte>? output,
+            CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)
+            => new(this, 0);
+
+        public ValueTaskSourceStatus GetStatus(short token) => ValueTaskSourceStatus.Succeeded;
+
+        public void GetResult(short token)
+        {
+            Consumptions++;
+            throw new InvalidOperationException("handler failed");
+        }
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => throw new InvalidOperationException("A completed value must not register its continuation.");
     }
 
     [Test]
