@@ -6,6 +6,7 @@ namespace SharpLink.IntegrationTests;
 
 public sealed partial class ServiceLifetimeIntegrationTests
 {
+    private const int HandlerAmbientMarker = 3;
     private static readonly AsyncLocal<int> SReadyDisposalMarker = new();
     private static readonly FieldInfo SReadyDisposalScope = typeof(ServerCallCancellationState)
         .GetField("_readyServiceScope", BindingFlags.Instance | BindingFlags.NonPublic)!;
@@ -104,6 +105,9 @@ public sealed partial class ServiceLifetimeIntegrationTests
                 Ensure(original is not null && ReferenceEquals(original, ownedEntry.Ambient) && ownedEntry.Marker == 1 &&
                     !witness.ProviderEntered.Task.IsCompleted && owned.Consumptions == 0,
                     "the owned service suspends in the original context before provider cleanup starts");
+                if (witness.VerifyHandlerAmbient)
+                    Ensure(ownedEntry.InheritedMarker == HandlerAmbientMarker,
+                        "owned cleanup inherits the marker written by the pending handler before it awaited");
                 Ensure(owned.RegistrationFlowSuppressed == witness.SuppressOwnedFlow,
                     "the already-started source is registered with suppressed flow only on the fallback");
                 EnsureCallIsStillOwned("service");
@@ -196,9 +200,10 @@ public sealed partial class ServiceLifetimeIntegrationTests
     private sealed class ProviderCleanupWitness(bool suspendHandler, OwnedDisposalMode ownedMode, bool providerFaults)
     {
         internal readonly bool SuspendHandler = suspendHandler;
+        internal readonly bool VerifyHandlerAmbient = suspendHandler && ownedMode == OwnedDisposalMode.Faulting && providerFaults;
         internal readonly TaskCompletionSource<SharpLinkCallContextSnapshot?> HandlerEntered =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal readonly TaskCompletionSource<(SharpLinkCallContextSnapshot? Ambient, int Marker)> OwnedEntered =
+        internal readonly TaskCompletionSource<(SharpLinkCallContextSnapshot? Ambient, int Marker, int InheritedMarker)> OwnedEntered =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource<(SharpLinkCallContextSnapshot? Ambient, int Marker)> ProviderEntered =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -270,13 +275,20 @@ public sealed partial class ServiceLifetimeIntegrationTests
             _gated = true;
             if (!witness.SuppressOwnedFlow)
                 _ = scope.GetRequiredService<GatedProviderResource>();
+            if (witness.VerifyHandlerAmbient)
+                SReadyDisposalMarker.Value = HandlerAmbientMarker;
             witness.HandlerEntered.SetResult(context);
-            return witness.SuspendHandler ? WaitForReleaseAsync(witness.ReleaseHandler.Task) : ValueTask.FromResult(1);
+            return witness.SuspendHandler
+                ? WaitForReleaseAsync(witness.ReleaseHandler.Task, witness.VerifyHandlerAmbient ? context : null)
+                : ValueTask.FromResult(1);
         }
 
-        private static async ValueTask<int> WaitForReleaseAsync(Task release)
+        private static async ValueTask<int> WaitForReleaseAsync(Task release, SharpLinkCallContextSnapshot? expectedAmbient)
         {
             await release.ConfigureAwait(false);
+            if (expectedAmbient is not null)
+                Ensure(ReferenceEquals(expectedAmbient, SharpLinkCallContext.Current) &&
+                    SReadyDisposalMarker.Value == HandlerAmbientMarker, "the pending handler retains its ambient marker");
             return 1;
         }
 
@@ -288,6 +300,7 @@ public sealed partial class ServiceLifetimeIntegrationTests
             if (_gated)
             {
                 Interlocked.Increment(ref witness.ServiceDisposals);
+                var inheritedMarker = SReadyDisposalMarker.Value;
                 SReadyDisposalMarker.Value = 1;
                 var disposal = witness.Owned?.Pending ?? default;
                 if (witness.SuppressOwnedFlow)
@@ -297,7 +310,7 @@ public sealed partial class ServiceLifetimeIntegrationTests
                     // The framework receives the original pending receipt while flow is suppressed.
                     _ = ExecutionContext.SuppressFlow();
                 }
-                witness.OwnedEntered.SetResult((SharpLinkCallContext.Current, SReadyDisposalMarker.Value));
+                witness.OwnedEntered.SetResult((SharpLinkCallContext.Current, SReadyDisposalMarker.Value, inheritedMarker));
                 return disposal;
             }
             return default;
