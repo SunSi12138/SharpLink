@@ -1,24 +1,25 @@
-namespace SharpLink.Client;
+using System.Runtime.CompilerServices;
 
-// Only the private retry loop uses this builder. Keep one compiler-generated retry
-// algorithm while selecting the stock non-pooling builder for collectible closures.
+namespace SharpLink.Abstractions;
+
+// Use one async implementation while selecting the stock non-pooling builder for
+// collectible closures. The other path uses the runtime's built-in pooling builder.
 // The compiler calls Start on the builder field before executing the state machine.
-internal struct RetryValueTaskMethodBuilder<TResult>
+internal struct CollectibleAwarePoolingAsyncValueTaskMethodBuilder<TResult>
 {
     private AsyncValueTaskMethodBuilder<TResult> _ordinary;
     private PoolingAsyncValueTaskMethodBuilder<TResult> _pooled;
     private bool _usePooling;
 
-    public static RetryValueTaskMethodBuilder<TResult> Create() => default;
+    public static CollectibleAwarePoolingAsyncValueTaskMethodBuilder<TResult> Create() => default;
 
     public ValueTask<TResult> Task => _usePooling ? _pooled.Task : _ordinary.Task;
 
     public void Start<TStateMachine>(ref TStateMachine stateMachine)
         where TStateMachine : IAsyncStateMachine
     {
-        // The closed state machine includes the request and result generic types.
-        // Do not instantiate a pooled state-machine box for collectible types:
-        // the runtime's thread-static cache can otherwise keep their ALC alive.
+        // The runtime builder stores state-machine boxes in a thread-static cache.
+        // Do not use it for collectible generic closures (dotnet/runtime#134983).
         _usePooling = !typeof(TStateMachine).IsCollectible && !typeof(TResult).IsCollectible;
         if (_usePooling)
             _pooled.Start(ref stateMachine);

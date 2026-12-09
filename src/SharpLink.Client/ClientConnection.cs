@@ -24,6 +24,8 @@ internal sealed class ClientConnection :
     private readonly TimeProvider _timeProvider;
     private readonly CancellationTokenSource _cancellation;
     private readonly Func<long, IStreamDispatchState?, ValueTask> _consumerAbandonedCallback;
+    private PlainOneWayDeadlineWaiter? _oneWayDeadlineWaiter;
+    private PlainOneWayDeadlineOverflow? _oneWayDeadlineOverflow;
     private LateResponseLogLimiter _lateResponseLogLimiter;
     private int _state = (int)ClientConnectionState.Ready;
     private int _auxiliaryActiveCallCount;
@@ -359,6 +361,56 @@ internal sealed class ClientConnection :
 
     public void EndUntrackedCall() => ReleaseAuxiliaryActiveCall();
 
+    internal PlainOneWayDeadlineWaiter? TryReservePlainOneWayDeadlineWaiter(RpcDeadline deadline)
+    {
+        if (!ReferenceEquals(_timeProvider, TimeProvider.System))
+            return null;
+        var remaining = deadline.GetRemaining(_timeProvider);
+        if (remaining < PlainOneWayDeadlineWaiter.MinimumTimeout || remaining > SharpLinkTimer.MaximumDelay)
+            return null;
+        var waiter = Volatile.Read(ref _oneWayDeadlineWaiter) ?? CreateOneWayDeadlineWaiter();
+        if (waiter is null || waiter.TryReserve(deadline, skipWaitingSlot: true))
+            return waiter;
+        return (Volatile.Read(ref _oneWayDeadlineOverflow) ?? CreateOneWayDeadlineOverflow())?.TryReserve(deadline);
+    }
+
+    private PlainOneWayDeadlineWaiter? CreateOneWayDeadlineWaiter()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            return null;
+        var created = new PlainOneWayDeadlineWaiter(_timeProvider);
+        var existing = Interlocked.CompareExchange(ref _oneWayDeadlineWaiter, created, null);
+        if (existing is not null)
+        {
+            created.Dispose();
+            return existing;
+        }
+        if (Volatile.Read(ref _disposed) == 0)
+            return created;
+
+        // Disposal can cross lazy publication. Only the side which removes the slot closes it.
+        Interlocked.Exchange(ref _oneWayDeadlineWaiter, null)?.Dispose();
+        return null;
+    }
+
+    private PlainOneWayDeadlineOverflow? CreateOneWayDeadlineOverflow()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            return null;
+        var created = new PlainOneWayDeadlineOverflow(_timeProvider);
+        var existing = Interlocked.CompareExchange(ref _oneWayDeadlineOverflow, created, null);
+        if (existing is not null)
+        {
+            created.Dispose();
+            return existing;
+        }
+        if (Volatile.Read(ref _disposed) == 0)
+            return created;
+
+        Interlocked.Exchange(ref _oneWayDeadlineOverflow, null)?.Dispose();
+        return null;
+    }
+
     public async Task SendClientStreamAsync<T>(
         long requestId,
         ushort streamId,
@@ -626,6 +678,10 @@ internal sealed class ClientConnection :
         try { Fail(new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "Client connection is disposed.")); }
         catch (Exception exception) { (failures ??= []).Add(exception); }
         try { _cancellation.Dispose(); }
+        catch (Exception exception) { (failures ??= []).Add(exception); }
+        try { Interlocked.Exchange(ref _oneWayDeadlineWaiter, null)?.Dispose(); }
+        catch (Exception exception) { (failures ??= []).Add(exception); }
+        try { Interlocked.Exchange(ref _oneWayDeadlineOverflow, null)?.Dispose(); }
         catch (Exception exception) { (failures ??= []).Add(exception); }
         try { PendingCalls.Dispose(); }
         catch (Exception exception) { (failures ??= []).Add(exception); }

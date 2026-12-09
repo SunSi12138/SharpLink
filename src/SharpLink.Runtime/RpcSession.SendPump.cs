@@ -516,13 +516,8 @@ internal sealed partial class RpcSession
             {
                 Interlocked.Add(ref _queuedBytes, -frame.Length);
                 SharpLinkTelemetry.AddSendQueueBytes(-frame.Length);
-                if (completeFlushWaiter)
-                {
-                    if (exception is null)
-                        frame.FlushCompletion?.TrySetResult(true);
-                    else
-                        frame.FlushCompletion?.TrySetException(exception);
-                }
+                if (completeFlushWaiter && frame.HasEmissionObservation)
+                    frame.CompleteEmission(exception);
                 PulseCapacityWaiters();
                 // This belongs to the pump's existing lifetime. There is no detached task,
                 // and no admission lock is held while the pending-call owner completes it.

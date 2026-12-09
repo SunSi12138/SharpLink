@@ -303,6 +303,9 @@ internal sealed partial class RpcSession
         }
     }
 
+    // Each generated input pump consumes the pending receipt once, before
+    // moving its source or ending its lifetime. The frame itself is non-generic.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask AwaitClientPreCreditBudgetAndFlowCreditAsync(
         ValueTask pendingBudget,
         IRpcByteBufferWriter writer,

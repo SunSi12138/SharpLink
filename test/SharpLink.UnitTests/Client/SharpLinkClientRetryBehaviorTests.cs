@@ -125,7 +125,7 @@ public sealed class SharpLinkClientRetryBehaviorTests
         Ensure(await fallbackTask == 23, "ordinary builder forwards result");
     }
 
-    [AsyncMethodBuilder(typeof(RetryValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(CollectibleAwarePoolingAsyncValueTaskMethodBuilder<>))]
     private static async ValueTask<int> ProbeRetryBuilderAsync<TRequest>(TRequest request, Task<int> pending)
     {
         var result = await pending.ConfigureAwait(false);
@@ -217,6 +217,19 @@ public sealed class SharpLinkClientRetryBehaviorTests
         var request = await WaitForBoundRequestAsync(transport, slot: 0);
         await InjectErrorAsync(transport, request, SharpLinkErrorCode.Unavailable);
         await policy.EvaluationStarted.WaitAsync(TimeSpan.FromSeconds(2));
+
+        // Retry policy evaluation can start after the result is set but before
+        // the receive loop releases the old attempt's capacity. A Pong from the
+        // same receive loop fences that cleanup without advancing retry backoff.
+        const long fenceTag = 0x52545259;
+        var timestamp = new byte[sizeof(long)];
+        BinaryPrimitives.WriteInt64LittleEndian(timestamp, fenceTag);
+        await transport.Connection.InjectFrameAsync(
+            ProtocolV2FrameType.Ping, ProtocolV2FrameFlags.None, 0, timestamp);
+        var pong = await transport.Connection.WaitForSentFrame(ProtocolV2FrameType.Pong)
+            .WaitAsync(TimeSpan.FromSeconds(2));
+        Ensure(BinaryPrimitives.ReadInt64LittleEndian(pong.Payload) == fenceTag,
+            "Pong must follow the retry attempt's response on the same receive loop");
 
         Ensure(client.ActiveClientCallCount == 0,
             "no connection-level attempt should remain active during retry backoff");

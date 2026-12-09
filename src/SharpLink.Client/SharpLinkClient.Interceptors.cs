@@ -194,13 +194,17 @@ internal sealed partial class SharpLinkClient
         private ValueTask<SharpLinkClientInvocationResult> AwaitInvocationWithinFrozenDeadlineAsync(
             ValueTask<SharpLinkClientInvocationResult> invocation)
         {
-            if (_context.Method.Kind == RpcMethodKind.Unary)
+            var kind = _context.Method.Kind;
+            if (kind == RpcMethodKind.Unary)
             {
                 if (!_control.Deadline.HasValue)
                     return AwaitUntimedUnaryInvocationAsync(invocation);
                 if (ReferenceEquals(_client._runtimeContext.TimeProvider, TimeProvider.System))
                     return AwaitSystemUnaryDeadlineAsync(invocation);
             }
+
+            if (kind == RpcMethodKind.ClientStreaming && !_control.Deadline.HasValue)
+                return AwaitUntimedClientStreamingInvocationAsync(invocation);
 
             return AwaitTaskInvocationWithinFrozenDeadlineAsync(invocation);
         }
@@ -210,6 +214,13 @@ internal sealed partial class SharpLinkClient
         // ExecutionContext isolation around a user-provided ValueTask source.
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
         private static async ValueTask<SharpLinkClientInvocationResult> AwaitUntimedUnaryInvocationAsync(
+            ValueTask<SharpLinkClientInvocationResult> invocation)
+            => await invocation.ConfigureAwait(false);
+
+        // Keep the streaming state-machine cache separate: a pending stream
+        // must not take the cached frame from an unrelated Unary call.
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        private static async ValueTask<SharpLinkClientInvocationResult> AwaitUntimedClientStreamingInvocationAsync(
             ValueTask<SharpLinkClientInvocationResult> invocation)
             => await invocation.ConfigureAwait(false);
 

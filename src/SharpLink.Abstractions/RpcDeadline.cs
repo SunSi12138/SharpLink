@@ -6,20 +6,20 @@ namespace SharpLink.Abstractions;
 internal readonly struct RpcDeadline
 {
     private static readonly UInt128 TimestampHalfRing = (UInt128)1 << 63;
+    private const long AbsoluteTimestampMode = -1;
 
     private readonly long _timestampOrigin;
+    // Zero is the default (absent) deadline, -1 identifies a raw absolute
+    // timestamp, and Create validates a strictly positive budget frequency.
     private readonly long _timestampFrequency;
     private readonly TimeSpan _timeBudget;
-    private readonly bool _usesTimeBudget;
 
     private RpcDeadline(long timestamp)
     {
         _timestampUnits = unchecked((ulong)timestamp);
-        HasValue = true;
         _timestampOrigin = 0;
-        _timestampFrequency = 0;
+        _timestampFrequency = AbsoluteTimestampMode;
         _timeBudget = default;
-        _usesTimeBudget = false;
     }
 
     private RpcDeadline(
@@ -29,14 +29,13 @@ internal readonly struct RpcDeadline
         TimeSpan timeBudget)
     {
         _timestampUnits = timestampUnits;
-        HasValue = true;
         _timestampOrigin = timestampOrigin;
         _timestampFrequency = timestampFrequency;
         _timeBudget = timeBudget;
-        _usesTimeBudget = true;
     }
 
-    internal bool HasValue { get; }
+    internal bool HasValue => _timestampFrequency != 0;
+    private bool UsesTimeBudget => _timestampFrequency > 0;
 
     /// <summary>
     /// Saturating projection retained for diagnostics and legacy internal tests. Expiry and ordering
@@ -48,7 +47,7 @@ internal readonly struct RpcDeadline
     {
         get
         {
-            if (!_usesTimeBudget)
+            if (!UsesTimeBudget)
                 return unchecked((long)_timestampUnits);
             var projected = (Int128)_timestampOrigin + _timestampUnits;
             return projected >= long.MaxValue ? long.MaxValue : (long)projected;
@@ -86,7 +85,7 @@ internal readonly struct RpcDeadline
         ArgumentNullException.ThrowIfNull(timeProvider);
         if (!HasValue)
             return false;
-        return _usesTimeBudget
+        return UsesTimeBudget
             ? unchecked((ulong)(timeProvider.GetTimestamp() - _timestampOrigin)) >= _timestampUnits
             : Timestamp <= timeProvider.GetTimestamp();
     }
@@ -95,7 +94,7 @@ internal readonly struct RpcDeadline
     {
         if (!HasValue)
             return false;
-        return _usesTimeBudget
+        return UsesTimeBudget
             ? unchecked((ulong)(timestamp - _timestampOrigin)) >= _timestampUnits
             : Timestamp <= timestamp;
     }
@@ -117,7 +116,7 @@ internal readonly struct RpcDeadline
             return false;
         if (!other.HasValue)
             return true;
-        if (_usesTimeBudget && other._usesTimeBudget)
+        if (UsesTimeBudget && other.UsesTimeBudget)
             return GetBudgetRemaining(timestampNow) <= other.GetBudgetRemaining(timestampNow);
         return Timestamp <= other.Timestamp;
     }
@@ -127,7 +126,7 @@ internal readonly struct RpcDeadline
         ArgumentNullException.ThrowIfNull(timeProvider);
         if (!HasValue)
             return TimeSpan.MaxValue;
-        return _usesTimeBudget
+        return UsesTimeBudget
             ? GetBudgetRemaining(timeProvider.GetTimestamp())
             : GetRemaining(Timestamp, timeProvider.GetTimestamp(), timeProvider.TimestampFrequency);
     }
