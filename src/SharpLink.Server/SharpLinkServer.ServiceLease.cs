@@ -195,6 +195,12 @@ internal sealed partial class SharpLinkServer
     {
         try { await invocation.ConfigureAwait(false); }
         catch (Exception exception) { failure = exception; }
+        finally
+        {
+            // The consumed handler or owned-disposal receipt is not part of the provider's remaining cleanup.
+            invocation = default;
+        }
+
         try { await lease.DisposeAsync().ConfigureAwait(false); }
         catch (Exception exception) { failure = CombineTerminalExceptions(failure, exception); }
         if (failure is not null)

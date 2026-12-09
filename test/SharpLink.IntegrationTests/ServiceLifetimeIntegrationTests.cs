@@ -5,7 +5,7 @@ using SharpLink.UnitTests.Runtime;
 
 namespace SharpLink.IntegrationTests;
 
-public sealed class ServiceLifetimeIntegrationTests
+public sealed partial class ServiceLifetimeIntegrationTests
 {
     [Test]
     [NotInParallel]
