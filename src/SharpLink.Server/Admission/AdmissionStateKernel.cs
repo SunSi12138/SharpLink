@@ -18,7 +18,7 @@ internal sealed class AdmissionStateKernel : IAsyncDisposable
     private readonly HashSet<AdmissionProgram> _retiredPrograms = new(ReferenceEqualityComparer.Instance);
     private readonly CancellationTokenSource _draining = new();
     private readonly TimeProvider _timeProvider;
-    private TaskCompletionSource<bool> _queueDrained = CompletedSignal();
+    private TaskCompletionSource<bool>? _queueDrainWaiter;
     private TaskCompletionSource<bool>? _permitsDrainWaiter;
     private TaskCompletionSource<bool> _programsDrained = CompletedSignal();
     private int _queuedCalls;
@@ -540,11 +540,7 @@ internal sealed class AdmissionStateKernel : IAsyncDisposable
                 reason = "queue_bytes";
                 return false;
             }
-            if (_queuedCalls++ == 0)
-            {
-                _queueDrained = new TaskCompletionSource<bool>(
-                    TaskCreationOptions.RunContinuationsAsynchronously);
-            }
+            _queuedCalls++;
             _queuedBytes += retainedBytes;
         }
         SharpLinkTelemetry.AddAdmissionQueuedCalls(1);
@@ -563,7 +559,10 @@ internal sealed class AdmissionStateKernel : IAsyncDisposable
             if (_queuedBytes < 0)
                 throw new InvalidOperationException("Admission queued byte accounting underflowed.");
             if (_queuedCalls == 0)
-                drained = _queueDrained;
+            {
+                drained = _queueDrainWaiter;
+                _queueDrainWaiter = null;
+            }
         }
         drained?.TrySetResult(true);
         SharpLinkTelemetry.AddAdmissionQueuedCalls(-1);
@@ -623,7 +622,10 @@ internal sealed class AdmissionStateKernel : IAsyncDisposable
             Task programsDrained;
             lock (_accountingGate)
             {
-                queueDrained = _queueDrained.Task;
+                queueDrained = _queuedCalls == 0
+                    ? Task.CompletedTask
+                    : (_queueDrainWaiter ??= new TaskCompletionSource<bool>(
+                        TaskCreationOptions.RunContinuationsAsynchronously)).Task;
                 permitsDrained = _activePermits == 0
                     ? Task.CompletedTask
                     : (_permitsDrainWaiter ??= new TaskCompletionSource<bool>(
