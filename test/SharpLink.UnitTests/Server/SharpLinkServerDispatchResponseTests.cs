@@ -237,11 +237,15 @@ public partial class SharpLinkServerInvocationTests
             catch (Exception error) when (ReferenceEquals(error, clock.Failure)) { }
 
             Ensure(connectionToken.IsCancellationRequested && harness.Connection.SessionTask.IsCompletedSuccessfully &&
-                harness.Connection.ServiceCleanupTask.IsCompletedSuccessfully && barrier.IsCompleted &&
+                harness.Connection.ServiceCleanupTask.IsCompletedSuccessfully &&
                 clock.FailedTimerDisposals == 1 && clock.Time.ActiveTimerCount == 0,
                 $"after flush-wait fault: connectionCanceled={connectionToken.IsCancellationRequested}, " +
                 $"session={harness.Connection.SessionTask.Status}, cleanup={harness.Connection.ServiceCleanupTask.Status}, " +
-                $"barrier={barrier.Status}, failedTimerDisposals={clock.FailedTimerDisposals}, timers={clock.Time.ActiveTimerCount}");
+                $"failedTimerDisposals={clock.FailedTimerDisposals}, timers={clock.Time.ActiveTimerCount}");
+
+            // Stop joins its own flush marker. The test's separate marker still needs
+            // its own asynchronous continuation to publish the completed task.
+            await Task.WhenAny(barrier).WaitAsync(TimeSpan.FromSeconds(5));
             await barrier.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
         finally
