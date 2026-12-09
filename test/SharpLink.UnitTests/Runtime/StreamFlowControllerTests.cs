@@ -45,14 +45,25 @@ public partial class StreamFlowControllerTests
         await controller.AcquireSendCreditAsync(1, 0, 1, CancellationToken.None);
 
         using var cancellation = new CancellationTokenSource();
-        var canceled = controller.AcquireSendCreditAsync(2, 0, 1, cancellation.Token);
+        var head = controller.AcquireSendCreditAsync(2, 0, 1, CancellationToken.None);
+        var canceled = controller.AcquireSendCreditAsync(3, 0, 1, cancellation.Token);
+        var tail = controller.AcquireSendCreditAsync(4, 0, 1, CancellationToken.None);
+        Ensure(controller.PendingSendCreditWaiterCount == 3, "all three waiters must join the queue");
         cancellation.Cancel();
-        await ExpectCancellation(canceled);
+        try
+        {
+            await canceled.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            throw new InvalidOperationException("Expected the middle waiter to cancel.");
+        }
+        catch (OperationCanceledException exception) when (exception.CancellationToken == cancellation.Token) { }
+        Ensure(controller.PendingSendCreditWaiterCount == 2 && !head.IsCompleted && !tail.IsCompleted,
+            "canceling the middle waiter should not remove or complete either neighbor");
 
-        var closed = controller.AcquireSendCreditAsync(3, 0, 1, CancellationToken.None);
-        var exception = new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "closed");
-        controller.Complete(exception);
-        await ExpectSameException(closed, exception);
+        var shutdown = new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "closed");
+        controller.Complete(shutdown);
+        await ExpectSameException(new ValueTask(head.AsTask().WaitAsync(TimeSpan.FromSeconds(5))), shutdown);
+        await ExpectSameException(new ValueTask(tail.AsTask().WaitAsync(TimeSpan.FromSeconds(5))), shutdown);
+        Ensure(controller.PendingSendCreditWaiterCount == 0, "termination must detach all pending waiters");
     }
 
     [Test]
@@ -62,13 +73,22 @@ public partial class StreamFlowControllerTests
         await controller.AcquireSendCreditAsync(1, 1, 4, CancellationToken.None);
         var second = controller.AcquireSendCreditAsync(2, 1, 2, CancellationToken.None);
         var third = controller.AcquireSendCreditAsync(3, 1, 1, CancellationToken.None);
+        var fourth = controller.AcquireSendCreditAsync(4, 1, 2, CancellationToken.None);
+        var fifth = controller.AcquireSendCreditAsync(5, 1, 1, CancellationToken.None);
 
         controller.ApplyWindowUpdate(1, 1, 2);
-        await second;
+        await second.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         Ensure(!third.IsCompleted, "FIFO waiter should not bypass exhausted connection credit");
 
-        controller.ApplyWindowUpdate(1, 1, 1);
-        await third;
+        controller.ApplyWindowUpdate(2, 1, 2);
+        await third.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(controller.PendingSendCreditWaiterCount == 2 && controller.SendConnectionCredit == 1,
+            "the one-byte waiter must not bypass the earlier two-byte waiter");
+        controller.ApplyWindowUpdate(1, 1, 2);
+        await fourth.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        await fifth.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(controller.PendingSendCreditWaiterCount == 0 && controller.SendConnectionCredit == 0,
+            "one update must release the eligible batch in order without losing credit");
     }
 
     [Test]
@@ -77,10 +97,14 @@ public partial class StreamFlowControllerTests
         var controller = new StreamFlowController(2, 4, 1024);
         await controller.AcquireSendCreditAsync(1, 0, 2, CancellationToken.None);
         using var cancellation = new CancellationTokenSource();
+        using var grantedCancellation = new CancellationTokenSource();
         var head = controller.AcquireSendCreditAsync(1, 0, 1, cancellation.Token);
-        var next = controller.AcquireSendCreditAsync(2, 0, 1, CancellationToken.None);
+        var next = controller.AcquireSendCreditAsync(2, 0, 1, grantedCancellation.Token);
         Ensure(next.IsCompletedSuccessfully,
             "a stream-credit-blocked head must not stall an independent eligible stream");
+        grantedCancellation.Cancel();
+        Ensure(next.IsCompletedSuccessfully && !head.IsCompleted && controller.SendConnectionCredit == 1,
+            "canceling an already admitted waiter must not complete its neighbor or refund granted credit");
 
         cancellation.Cancel();
         await ExpectCancellation(head);
