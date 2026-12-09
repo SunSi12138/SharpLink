@@ -44,8 +44,13 @@ class AdmittedDispatchParityTests(unittest.TestCase):
         immediate = (SERVER / 'SharpLinkServer.InvocationDispatch.cs').read_text()
         admitted = (SERVER / 'SharpLinkServer.AdmittedRpcDispatch.cs').read_text()
         entry = method(immediate, 'DispatchRpcCore')
+        inline_eligibility = (
+            '            var plainDispatch = !isCompressed && admissionProgram is null;\n'
+            '            var reusePlainPermit = plainDispatch && facts.Descriptor.Kind == RpcMethodKind.Unary;\n'
+            '            var hasModuleCancellation = moduleCancellation.CanBeCanceled;\n'
+            '            handoff.MayUseSessionDefaultCallScope = handoff.Enabled && reusePlainPermit && hasModuleCancellation;\n\n'
+        )
         inline_reservation = (
-            '            var reusePlainPermit = !isCompressed && admissionProgram is null && facts.Descriptor.Kind == RpcMethodKind.Unary;\n'
             '            var admission = _callAdmission.TryReserveDispatchCall(\n'
             '                connection, mayDecode: isCompressed, reusePlainPermit, out var requestOwner);\n'
             '            if (admission != ServerCallAdmissionResult.Acquired)\n'
@@ -55,6 +60,7 @@ class AdmittedDispatchParityTests(unittest.TestCase):
             '            if (admission != ServerCallAdmissionResult.Acquired || requestPermit is null)\n'
         )
         queued_wrap = '            var requestOwner = new ServerDispatchPermit(requestPermit);\n'
+        self.assertEqual(entry.count(inline_eligibility + inline_reservation), 1)
         inline = resource_skeleton(immediate, 'DispatchRpcCore', inline_reservation)
         queued = resource_skeleton(admitted, 'DispatchAdmittedRpcAsync', queued_reservation)
         # Reservation API, heap-to-dispatch owner conversion and the read-loop-only
@@ -76,8 +82,8 @@ class AdmittedDispatchParityTests(unittest.TestCase):
         self.assertNotIn('SetEarlyInputStreamCount(', queued)
         detach_gate = (
             '            handoff.Enabled &= (reusePlainPermit ||\n'
-            '                (!isCompressed && admissionProgram is null && (flags & ProtocolV2FrameFlags.HasReturn) == 0)) &&\n'
-            '                !moduleCancellation.CanBeCanceled;\n'
+            '                (plainDispatch && (flags & ProtocolV2FrameFlags.HasReturn) == 0)) &&\n'
+            '                !hasModuleCancellation;\n'
         )
         detach_call = '            return ContinueRpcDispatchCore(\n'
         detach_argument = '                decodedRequestOwner,\n                ref handoff);'

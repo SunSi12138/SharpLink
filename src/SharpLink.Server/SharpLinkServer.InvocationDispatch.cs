@@ -230,9 +230,12 @@ internal sealed partial class SharpLinkServer
                     requestId, NStudyBindingRetiredError(), connection.ConnectionToken);
             }
 
-            // Reuse only on ordinary, uncompressed unary. Other shapes and admission/decode
-            // paths keep their existing unique heap permit.
-            var reusePlainPermit = !isCompressed && admissionProgram is null && facts.Descriptor.Kind == RpcMethodKind.Unary;
+            // Select the read-loop optimizations before the shared resource work.
+            var plainDispatch = !isCompressed && admissionProgram is null;
+            var reusePlainPermit = plainDispatch && facts.Descriptor.Kind == RpcMethodKind.Unary;
+            var hasModuleCancellation = moduleCancellation.CanBeCanceled;
+            handoff.MayUseSessionDefaultCallScope = handoff.Enabled && reusePlainPermit && hasModuleCancellation;
+
             var admission = _callAdmission.TryReserveDispatchCall(
                 connection, mayDecode: isCompressed, reusePlainPermit, out var requestOwner);
             if (admission != ServerCallAdmissionResult.Acquired)
@@ -397,11 +400,9 @@ internal sealed partial class SharpLinkServer
                 throw;
             }
 
-            // The direct runtime Unary may reuse the session ambient scope without changing response ownership.
-            handoff.MayUseSessionDefaultCallScope = handoff.Enabled && reusePlainPermit && moduleCancellation.CanBeCanceled;
             handoff.Enabled &= (reusePlainPermit ||
-                (!isCompressed && admissionProgram is null && (flags & ProtocolV2FrameFlags.HasReturn) == 0)) &&
-                !moduleCancellation.CanBeCanceled;
+                (plainDispatch && (flags & ProtocolV2FrameFlags.HasReturn) == 0)) &&
+                !hasModuleCancellation;
             return ContinueRpcDispatchCore(
                 connection,
                 requestId,
