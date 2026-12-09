@@ -25,6 +25,7 @@ internal sealed class ClientConnection :
     private readonly CancellationTokenSource _cancellation;
     private readonly Func<long, IStreamDispatchState?, ValueTask> _consumerAbandonedCallback;
     private PlainOneWayDeadlineWaiter? _oneWayDeadlineWaiter;
+    private PlainOneWayDeadlineOverflow? _oneWayDeadlineOverflow;
     private LateResponseLogLimiter _lateResponseLogLimiter;
     private int _state = (int)ClientConnectionState.Ready;
     private int _auxiliaryActiveCallCount;
@@ -368,7 +369,9 @@ internal sealed class ClientConnection :
         if (remaining < PlainOneWayDeadlineWaiter.MinimumTimeout || remaining > SharpLinkTimer.MaximumDelay)
             return null;
         var waiter = Volatile.Read(ref _oneWayDeadlineWaiter) ?? CreateOneWayDeadlineWaiter();
-        return waiter is not null && waiter.TryReserve(deadline) ? waiter : null;
+        if (waiter is null || waiter.TryReserve(deadline, skipWaitingSlot: true))
+            return waiter;
+        return (Volatile.Read(ref _oneWayDeadlineOverflow) ?? CreateOneWayDeadlineOverflow())?.TryReserve(deadline);
     }
 
     private PlainOneWayDeadlineWaiter? CreateOneWayDeadlineWaiter()
@@ -387,6 +390,24 @@ internal sealed class ClientConnection :
 
         // Disposal can cross lazy publication. Only the side which removes the slot closes it.
         Interlocked.Exchange(ref _oneWayDeadlineWaiter, null)?.Dispose();
+        return null;
+    }
+
+    private PlainOneWayDeadlineOverflow? CreateOneWayDeadlineOverflow()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            return null;
+        var created = new PlainOneWayDeadlineOverflow(_timeProvider);
+        var existing = Interlocked.CompareExchange(ref _oneWayDeadlineOverflow, created, null);
+        if (existing is not null)
+        {
+            created.Dispose();
+            return existing;
+        }
+        if (Volatile.Read(ref _disposed) == 0)
+            return created;
+
+        Interlocked.Exchange(ref _oneWayDeadlineOverflow, null)?.Dispose();
         return null;
     }
 
@@ -659,6 +680,8 @@ internal sealed class ClientConnection :
         try { _cancellation.Dispose(); }
         catch (Exception exception) { (failures ??= []).Add(exception); }
         try { Interlocked.Exchange(ref _oneWayDeadlineWaiter, null)?.Dispose(); }
+        catch (Exception exception) { (failures ??= []).Add(exception); }
+        try { Interlocked.Exchange(ref _oneWayDeadlineOverflow, null)?.Dispose(); }
         catch (Exception exception) { (failures ??= []).Add(exception); }
         try { PendingCalls.Dispose(); }
         catch (Exception exception) { (failures ??= []).Add(exception); }
