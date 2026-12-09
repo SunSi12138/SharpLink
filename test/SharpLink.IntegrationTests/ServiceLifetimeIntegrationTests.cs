@@ -223,7 +223,7 @@ public sealed partial class ServiceLifetimeIntegrationTests
                 "each invocation disposes exactly once and the same session recovers");
         }
 
-        Ensure(await log.ScopeExited(requestId).WaitAsync(guard.Token) is null,
+        Ensure(await log.ScopeExited(requestId).WaitAsync(guard.Token) is { Ambient: null },
             "the outer request log scope is released outside the response call context");
         await WaitUntilAsync(() => server.ActiveCallCountForDiagnostics == 0 && connection.ActiveCalls == 0 &&
             connection.NStudyBindings.Snapshot().Users == 0 && !connection.CallCancellations.TryGetValue(requestId, out _));
@@ -305,25 +305,26 @@ public sealed partial class ServiceLifetimeIntegrationTests
         await IgnoreStopAsync(serverTask);
     }
 
-    private sealed class LeaseTailExceptionMapper : IRpcExceptionMapper
+    private sealed class LeaseTailExceptionMapper(Func<int>? readMarker = null) : IRpcExceptionMapper
     {
-        internal TaskCompletionSource<(Exception Error, SharpLinkCallContextSnapshot? Ambient)> Observed { get; } =
+        internal TaskCompletionSource<(Exception Error, SharpLinkCallContextSnapshot? Ambient, int Marker)> Observed { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public SharpLinkException Map(Exception error, SharpLinkServerInvocationContext context)
         {
-            Observed.TrySetResult((error, SharpLinkCallContext.Current));
+            Observed.TrySetResult((error, SharpLinkCallContext.Current, readMarker?.Invoke() ?? 0));
             return new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "lease tail failed");
         }
     }
 
-    private sealed class LeaseTailScopeLogger : ILoggerFactory, ILogger
+    private sealed class LeaseTailScopeLogger(Func<int>? readMarker = null) : ILoggerFactory, ILogger
     {
-        private readonly ConcurrentDictionary<long, TaskCompletionSource<SharpLinkCallContextSnapshot?>> _scopes = new();
+        private readonly ConcurrentDictionary<long, TaskCompletionSource<(SharpLinkCallContextSnapshot? Ambient, int Marker)>>
+            _scopes = new();
 
-        internal Task<SharpLinkCallContextSnapshot?> ScopeExited(long requestId) => Signal(requestId).Task;
+        internal Task<(SharpLinkCallContextSnapshot? Ambient, int Marker)> ScopeExited(long requestId) => Signal(requestId).Task;
 
-        private TaskCompletionSource<SharpLinkCallContextSnapshot?> Signal(long requestId)
+        private TaskCompletionSource<(SharpLinkCallContextSnapshot? Ambient, int Marker)> Signal(long requestId)
             => _scopes.GetOrAdd(requestId, static _ => new(TaskCreationOptions.RunContinuationsAsynchronously));
 
         public ILogger CreateLogger(string categoryName) => this;
@@ -340,14 +341,15 @@ public sealed partial class ServiceLifetimeIntegrationTests
             {
                 foreach (var value in values)
                     if (value is { Key: "RequestId", Value: long requestId })
-                        return new RequestScope(Signal(requestId));
+                        return new RequestScope(Signal(requestId), readMarker);
             }
             return null;
         }
 
-        private sealed class RequestScope(TaskCompletionSource<SharpLinkCallContextSnapshot?> signal) : IDisposable
+        private sealed class RequestScope(
+            TaskCompletionSource<(SharpLinkCallContextSnapshot? Ambient, int Marker)> signal, Func<int>? readMarker) : IDisposable
         {
-            public void Dispose() => signal.SetResult(SharpLinkCallContext.Current);
+            public void Dispose() => signal.SetResult((SharpLinkCallContext.Current, readMarker?.Invoke() ?? 0));
         }
     }
 
