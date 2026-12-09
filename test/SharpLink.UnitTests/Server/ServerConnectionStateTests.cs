@@ -33,6 +33,7 @@ public class ServerConnectionStateTests
         Ensure(callContext.Metadata is null, "default call context metadata");
         Ensure(ReferenceEquals(callContext, state.GetCallContextSnapshot(default, null)),
             "plain calls must reuse the default call context");
+        VerifyDefaultAmbientScopes(state, callContext);
 
         var deadline = RpcDeadline.Create(TimeSpan.FromSeconds(30), TimeProvider.System);
         var deadlineContext = state.GetCallContextSnapshot(deadline, null);
@@ -63,6 +64,65 @@ public class ServerConnectionStateTests
         Ensure(state.AuthenticationContext is null, "closed connection must release authentication context");
         Ensure(state.DefaultCallContext is null, "closed connection must release default call context");
         Ensure(disconnectCount == 1, "session should disconnect exactly once");
+    }
+
+    private static void VerifyDefaultAmbientScopes(ServerConnectionState connection, SharpLinkCallContextSnapshot snapshot)
+    {
+        var original = ExecutionContext.Capture()!;
+        var parent = new SharpLinkCallContextSnapshot("outer scope", authentication: null);
+        var notifications = 0;
+        var marker = new AsyncLocal<string?>(change =>
+        {
+            if (change.ThreadContextChanged)
+                notifications++;
+        });
+        connection.MarkSessionLoopStarted();
+        try
+        {
+            using var outer = SharpLinkCallContext.Push(parent);
+            marker.Value = "session";
+            connection.CaptureDefaultCallScopeParent();
+            ExecutionContext? installed;
+            using (connection.PushDirectUnaryCallScope(snapshot, canUseSessionDefault: true))
+            {
+                installed = ExecutionContext.Capture();
+                Ensure(ReferenceEquals(SharpLinkCallContext.Current, snapshot) && marker.Value == "session",
+                    "the default scope adds the snapshot without replacing the connection's ambient values");
+            }
+            Ensure(ReferenceEquals(SharpLinkCallContext.Current, parent) && marker.Value == "session",
+                "the default scope restores its parent");
+            using (connection.PushDirectUnaryCallScope(snapshot, canUseSessionDefault: true))
+            {
+                Ensure(ReferenceEquals(ExecutionContext.Capture(), installed), "same parent uses the installed session context");
+                marker.Value = "user";
+            }
+            Ensure(ReferenceEquals(SharpLinkCallContext.Current, parent) && marker.Value == "user",
+                "restoration must not discard a change made inside the cached scope");
+
+            using (connection.PushDirectUnaryCallScope(snapshot, canUseSessionDefault: true))
+            {
+                Ensure(ReferenceEquals(SharpLinkCallContext.Current, snapshot) && marker.Value == "user",
+                    "a different request context does not inherit the cached session context");
+            }
+
+            using (ExecutionContext.SuppressFlow())
+            {
+                using (connection.PushDirectUnaryCallScope(snapshot, canUseSessionDefault: true))
+                {
+                    Ensure(ExecutionContext.IsFlowSuppressed() && ReferenceEquals(SharpLinkCallContext.Current, snapshot) &&
+                           marker.Value == "user", "suppressed flow must keep the ordinary scope behavior");
+                }
+                Ensure(ExecutionContext.IsFlowSuppressed() && ReferenceEquals(SharpLinkCallContext.Current, parent) &&
+                       marker.Value == "user", "popping the ordinary scope must not enable flow");
+            }
+            Ensure(notifications == 0 && ReferenceEquals(SharpLinkCallContext.Current, parent) && marker.Value == "user",
+                "scope changes do not signal or erase an unrelated AsyncLocal");
+        }
+        finally
+        {
+            connection.MarkSessionLoopCompleted();
+            ExecutionContext.Restore(original);
+        }
     }
 
     [Test]
