@@ -25,23 +25,32 @@ public sealed partial class ServiceLifetimeIntegrationTests
     [Arguments(false, OwnedDisposalMode.Pending)]
     [Arguments(true, OwnedDisposalMode.Pending)]
     [Arguments(false, OwnedDisposalMode.Faulting)]
+    [Arguments(true, OwnedDisposalMode.Faulting)]
     public Task ReadyCallRetainsCapacityAndBindingUntilProviderFault(bool suspendHandler, OwnedDisposalMode ownedMode)
         => VerifyProviderScopeCleanupAsync(suspendHandler, ownedMode);
 
     [Test]
     [NotInParallel]
-    public Task ReadyCallConsumesOriginalOwnedDisposalWhenDisposerSuppressesFlow()
-        => VerifyProviderScopeCleanupAsync(suspendHandler: false, OwnedDisposalMode.SuppressesFlow);
+    [Arguments(false)]
+    [Arguments(true)]
+    public Task ReadyCallConsumesOriginalOwnedDisposalWhenDisposerSuppressesFlow(bool suspendHandler)
+        => VerifyProviderScopeCleanupAsync(suspendHandler, OwnedDisposalMode.SuppressesFlow);
 
-    private async Task VerifyProviderScopeCleanupAsync(bool suspendHandler, OwnedDisposalMode ownedMode)
+    [Test]
+    [NotInParallel]
+    public Task ReadyCallPreservesOriginalOwnedDisposalFailureWhenProviderSucceeds()
+        => VerifyProviderScopeCleanupAsync(suspendHandler: true, OwnedDisposalMode.Faulting, providerFaults: false);
+
+    private async Task VerifyProviderScopeCleanupAsync(bool suspendHandler, OwnedDisposalMode ownedMode,
+        bool providerFaults = true)
     {
-        var witness = new ProviderCleanupWitness(suspendHandler, ownedMode);
+        var witness = new ProviderCleanupWitness(suspendHandler, ownedMode, providerFaults);
         var mapper = new LeaseTailExceptionMapper(static () => SReadyDisposalMarker.Value);
         using var log = new LeaseTailScopeLogger(static () => SReadyDisposalMarker.Value);
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(12));
         using var stop = new CancellationTokenSource();
         await using var provider = new ServiceCollection()
-            .AddScoped(_ => new FaultingProviderResource(witness)).BuildServiceProvider(validateScopes: true);
+            .AddScoped(_ => new GatedProviderResource(witness)).BuildServiceProvider(validateScopes: true);
         var builder = SharpLinkServerBuilder.Create()
             .UseServiceProvider(provider)
             .UseLoggerFactory(log)
@@ -64,14 +73,22 @@ public sealed partial class ServiceLifetimeIntegrationTests
         var invocation = service.RunAsync().AsTask();
         SharpLinkCallContextSnapshot? original;
         long id;
+        ServerCallCancellationState? handlerOwner = null;
         try
         {
             original = await witness.HandlerEntered.Task.WaitAsync(guard.Token);
             id = connection.LastAcceptedRequestId;
             if (suspendHandler)
             {
-                await WaitUntilAsync(() => connection.CallCancellations.TryGetValue(id, out var owner) &&
-                    ReadReadyDisposalPhase(owner) == SharpLinkServer.ServiceScopePhase.Handler);
+                await WaitUntilAsync(() =>
+                {
+                    if (!connection.CallCancellations.TryGetValue(id, out var owner) ||
+                        !owner.HasReadyInvocationForDiagnostics ||
+                        ReadReadyDisposalPhase(owner) != SharpLinkServer.ServiceScopePhase.Handler)
+                        return false;
+                    handlerOwner = owner;
+                    return true;
+                });
                 Ensure(!witness.OwnedEntered.Task.IsCompleted && !invocation.IsCompleted,
                     "the owned service cannot dispose before the genuinely pending handler");
             }
@@ -105,7 +122,7 @@ public sealed partial class ServiceLifetimeIntegrationTests
                     (witness.Owned is null || witness.Owned.Consumptions == 1),
                     "the real Microsoft DI provider sees the owned service's original cleanup context");
 
-                Ensure(witness.Provider.Consumptions == 0, "the provider fault is still gated after registration");
+                Ensure(witness.Provider.Consumptions == 0, "the provider result is still gated after registration");
                 EnsureCallIsStillOwned("provider");
 
                 try
@@ -118,10 +135,16 @@ public sealed partial class ServiceLifetimeIntegrationTests
                     "rejecting the sibling cannot complete or repeat the provider disposal");
             }
 
-            void EnsureCallIsStillOwned(string phase) => Ensure(
-                !invocation.IsCompleted && !log.ScopeExited(id).IsCompleted && connection.ActiveCalls == 1 &&
-                server.ActiveCallCountForDiagnostics == 1 && connection.NStudyBindings.Snapshot().Users == 1,
-                $"the suspended {phase} retains the physical call, capacity, binding and log scope");
+            void EnsureCallIsStillOwned(string phase)
+            {
+                Ensure(!invocation.IsCompleted && !log.ScopeExited(id).IsCompleted && connection.ActiveCalls == 1 &&
+                    server.ActiveCallCountForDiagnostics == 1 && connection.NStudyBindings.Snapshot().Users == 1,
+                    $"the suspended {phase} retains the physical call, capacity, binding and log scope");
+                if (suspendHandler)
+                    Ensure(handlerOwner is not null && handlerOwner.HasReadyInvocationForDiagnostics &&
+                        connection.CallCancellations.TryGetValue(id, out var owner) && ReferenceEquals(owner, handlerOwner),
+                        $"the suspended {phase} still belongs to the original handler's ready owner");
+            }
         }
         finally
         {
@@ -134,7 +157,7 @@ public sealed partial class ServiceLifetimeIntegrationTests
         if (witness.SuppressOwnedFlow)
         {
             Ensure(await invocation.WaitAsync(guard.Token) == 1 && !mapper.Observed.Task.IsCompleted,
-                "the fallback publishes the inline handler result after the original owned disposal");
+                "the fallback publishes the handler result after the original owned disposal");
         }
         else
         {
@@ -146,10 +169,10 @@ public sealed partial class ServiceLifetimeIntegrationTests
             catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.FailedPrecondition)
             {
                 var mapped = await mapper.Observed.Task.WaitAsync(guard.Token);
-                var sameFailures = witness.OwnedFault is { } ownedFault
+                var sameFailures = witness.OwnedFault is { } ownedFault && witness.ProviderFault is { } providerFault
                     ? mapped.Error is AggregateException { InnerExceptions: [var first, var second] } &&
-                        ReferenceEquals(first, ownedFault) && ReferenceEquals(second, witness.ProviderFault)
-                    : ReferenceEquals(mapped.Error, witness.ProviderFault);
+                        ReferenceEquals(first, ownedFault) && ReferenceEquals(second, providerFault)
+                    : ReferenceEquals(mapped.Error, witness.OwnedFault ?? witness.ProviderFault);
                 Ensure(sameFailures && ReferenceEquals(mapped.Ambient, original) && mapped.Marker == 0,
                     "mapping keeps owned then provider fault identity and does not see cleanup-only ambient state");
             }
@@ -170,7 +193,7 @@ public sealed partial class ServiceLifetimeIntegrationTests
         await IgnoreStopAsync(serverTask);
     }
 
-    private sealed class ProviderCleanupWitness(bool suspendHandler, OwnedDisposalMode ownedMode)
+    private sealed class ProviderCleanupWitness(bool suspendHandler, OwnedDisposalMode ownedMode, bool providerFaults)
     {
         internal readonly bool SuspendHandler = suspendHandler;
         internal readonly TaskCompletionSource<SharpLinkCallContextSnapshot?> HandlerEntered =
@@ -184,7 +207,7 @@ public sealed partial class ServiceLifetimeIntegrationTests
         internal readonly GatedCleanupSource Provider = new();
         internal readonly InvalidOperationException? OwnedFault = ownedMode == OwnedDisposalMode.Faulting
             ? new("gated owned disposal failed") : null;
-        internal readonly InvalidOperationException ProviderFault = new("gated provider failed");
+        internal readonly InvalidOperationException? ProviderFault = providerFaults ? new("gated provider failed") : null;
         internal readonly bool SuppressOwnedFlow = ownedMode == OwnedDisposalMode.SuppressesFlow;
         internal int ServiceDisposals, ProviderStarts;
     }
@@ -224,7 +247,7 @@ public sealed partial class ServiceLifetimeIntegrationTests
         }
     }
 
-    private sealed class FaultingProviderResource(ProviderCleanupWitness witness) : IAsyncDisposable
+    private sealed class GatedProviderResource(ProviderCleanupWitness witness) : IAsyncDisposable
     {
         public ValueTask DisposeAsync()
         {
@@ -246,7 +269,7 @@ public sealed partial class ServiceLifetimeIntegrationTests
                 "generated and ambient contexts must agree");
             _gated = true;
             if (!witness.SuppressOwnedFlow)
-                _ = scope.GetRequiredService<FaultingProviderResource>();
+                _ = scope.GetRequiredService<GatedProviderResource>();
             witness.HandlerEntered.SetResult(context);
             return witness.SuspendHandler ? WaitForReleaseAsync(witness.ReleaseHandler.Task) : ValueTask.FromResult(1);
         }
