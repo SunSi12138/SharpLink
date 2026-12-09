@@ -154,7 +154,7 @@ internal static partial class Program
                 var time = Stopwatch.GetTimestamp();
                 var before = Alloc();
                 events.Send("ack");
-                events.Wait("logical");
+                events.Wait("logical", w.Latency ? LatencyBlocks.WatchdogSeconds + 10 : 75);
                 var logical = Alloc();
                 if (w.Inject) Inject(w.Count * s.Concurrency);
                 var final = WaitDrain(capture);
@@ -561,9 +561,9 @@ internal static partial class Program
                     EventWaitHandle.OpenExisting(prefix + name));
         }
         internal void Send(string name) { if (!_items[name].Set()) throw new InvalidOperationException(name); }
-        internal void Wait(string name)
+        internal void Wait(string name, int seconds = 75)
         {
-            if (!_items[name].WaitOne(TimeSpan.FromSeconds(75))) throw new TimeoutException(name);
+            if (!_items[name].WaitOne(TimeSpan.FromSeconds(seconds))) throw new TimeoutException(name);
         }
         public void Dispose() { foreach (var e in _items.Values) e.Dispose(); }
     }

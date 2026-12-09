@@ -33,8 +33,14 @@ internal sealed class Workers : IAsyncDisposable
         _atBoundary = false;
         _parked.Reset(_workers.Length);
         foreach (var worker in _workers) worker.Start(count, invoke, latency);
-        if (!_parked.Wait(TimeSpan.FromSeconds(65)))
-            throw new TimeoutException("Worker did not return to its logical boundary.");
+        var watchdog = TimeSpan.FromSeconds(latency is null ? 65 : LatencyBlocks.WatchdogSeconds);
+        if (!_parked.Wait(watchdog))
+        {
+            var completed = 0;
+            foreach (var worker in _workers)
+                completed += Volatile.Read(ref worker.Completed);
+            throw new TimeoutException($"Worker did not return to its logical boundary (completed {completed}/{checked(count * _workers.Length)} within {watchdog.TotalSeconds}s).");
+        }
         _atBoundary = true;
         var result = new Outcomes();
         foreach (var w in _workers)

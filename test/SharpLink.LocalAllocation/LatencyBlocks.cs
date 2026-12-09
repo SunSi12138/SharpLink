@@ -10,6 +10,9 @@ internal sealed class LatencyBlocks
     internal const int BlockCount = 12;
     internal const int DiagnosticBlockCount = 4;
     internal const int SamplesPerBlock = 32_768;
+    // Hosted stock 48234769410 ran the three 98,304-RPC raw windows at 4.65–4.72k QPS.
+    // Its 393,216-RPC tail needs ~84 s on that guest, beyond the ordinary-worker 65 s watchdog.
+    internal const int WatchdogSeconds = 150;
     private readonly int[][] _bins = new int[BlockCount][];
     private readonly int _blockSize;
 

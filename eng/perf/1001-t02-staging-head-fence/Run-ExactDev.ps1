@@ -107,7 +107,7 @@ function Invoke-Cell([string]$exe, [string]$name, [string]$arm) {
             Start-Sleep -Milliseconds 35
         }
         $c = Start-Peer $exe client $folder $prefix
-        if (!$c.WaitForExit(220000) -or $c.ExitCode -ne 0) { throw "$name client failed" }
+        if (!$c.WaitForExit(320000) -or $c.ExitCode -ne 0) { throw "$name client failed" }
         if (!$s.WaitForExit(15000) -or $s.ExitCode -ne 0) { throw "$name server did not drain and exit" }
         $cp = $c.Id; $sp = $s.Id
     } finally {
@@ -304,12 +304,16 @@ try {
     $controller = Get-Process -Id $PID
     try { $guestMask = $controller.ProcessorAffinity.ToInt64() } finally { $controller.Dispose() }
     if ($guestMask -le 0) { throw 'No guest affinity readback.' }
-    $guest = @(Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors)
+    $guest = @()
+    if (!$PrepareOnly) {
+        $guest = @(Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors)
+    }
     Save-Json 'host.json' ([ordered]@{
         Scope=if ($PrepareOnly) {'Build and functional preflight only'} else {'GitHub-hosted Windows'}
         Lane=$Lane; Base=$base; BaseTree=$tree; ProductHead=$product; CandidateTree=$candidateTree; Spec=$spec; RunId=$env:GITHUB_RUN_ID
         RunAttempt=$env:GITHUB_RUN_ATTEMPT; ImageOS=$env:ImageOS; ImageVersion=$env:ImageVersion; RunnerName=$env:RUNNER_NAME
         GuestProcessorInventory=$guest; GuestControllerAffinity=$guestMask
+        Watchdog='Fixture only: usual worker 65s, long tail worker 150s, server long-tail logical handoff 160s and cell client 320s.'
         Placement='Both roles inherit the same guest affinity and verify it for each cell. The hosted VM cannot verify or reserve host CCD placement; this is not native 7950X 4+4 evidence.'
         Plan='Exact A1-A2 first; stop before B if stock gates fail. B1-B2-A3 only after a pass. Compare nearest opposite-order pairs, verify all three stock cells. Keep all 12 tail blocks, score merged 5-12.'
         Limits=$limits; AllocationRule='Saving > max(8 B/RPC, 2 x all-stock warmed-window spread)'; RuntimeList=@(dotnet --list-runtimes); Sdk=(dotnet --version); CpuTiming='Sum of two Process.TotalProcessorTime deltas per raw window'
