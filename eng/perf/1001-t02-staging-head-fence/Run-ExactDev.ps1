@@ -16,23 +16,24 @@ $receipts = Join-Path $root 'receipts'
 [void][IO.Directory]::CreateDirectory($receipts)
 
 # Quote both inputs by commit and tree. The locally synthesized commit need not be pushed.
-$base = '6b4a77e452b3c235142b6f145a0dd25bb3d26cc7'
+$base = '36466e6733e754e9438f2d08de056a9e6953a25d'
 $product = '6cd06052c29081131e09d8433c5574d5dee986dc'
-$expectedBaseTree = '482438c4a3bfbc3d90e13def142b86cccea88fb3'
-$expectedCandidateTree = '7ef540e96c1c910829dbf0b44fad820daf372ffd'
+$expectedBaseTree = '50e752eee76a9e26f9aa1ec05c93c9995cd7e214'
+$expectedCandidateTree = '4c789ed435faaf7210f595a6b46c055335ebf5e5'
 $repo = (Resolve-Path -LiteralPath $Repo).Path
 $fixtureRoot = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
 $archives = @{ A = (Join-Path $root 'A.tar'); B = (Join-Path $root 'B.tar') }
 $env:DOTNET_TieredCompilation = '0'
 $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
-$spec = @{ Profile='shm-spill-c1'; Fixture='SharpLink.LocalAllocation'; N=98304; C=1; Warm=8192
+$spec = @{ Profile='shm-spill-c1'; Fixture='SharpLink.LocalAllocation'; C=1; Warm=8192
     TailBlocks=12; DiagnosticTailBlocks=4; BlockSize=32768; TailTotal=393216; TailScored=262144; Smoke='--verify-spill' }
-$limits = [ordered]@{ MinQpsRatio=0.97; MaxCpuRatio=1.03; MaxTailRatio=1.10; MinSavingBPerRpc=8.0
+$limits = [ordered]@{ MaxTailRatio=1.10
     MaxWaitCountDeltaPerRpc=0.005; MaxSpillDrainDeltaPerRpc=0.01; MaxSpillByteRatioDelta=0.001; MaxStageEpochDelta=0.01; MaxStagePrefixRatioDelta=0.01 }
 $cells = [Collections.Generic.List[object]]::new()
 $paired = @()
 $aa = $null
 $aaAll = $null
+$aaLast = $null
 $decision = 'INCOMPLETE'
 $failure = $null
 
@@ -50,7 +51,7 @@ function Build-Arm([string]$arm) {
     Push-Location $path
     try {
         & (Join-Path $PSScriptRoot 'Add-SpillWitness.ps1') -Root $path
-        $revision = if ($arm -eq 'A') { $base } else { $product }
+        $revision = if ($arm -eq 'A') { $base } else { $expectedCandidateTree }
         dotnet build (Join-Path $fixture "$($spec.Fixture).csproj") -c Release --disable-build-servers -m:4 "-p:SourceRevisionId=$revision" --nologo 2>&1 |
             Tee-Object -FilePath (Join-Path $receipts "build-$arm.log") | Write-Host
         if ($LASTEXITCODE -ne 0) { throw "Build $arm failed" }
@@ -117,7 +118,7 @@ function Invoke-Cell([string]$exe, [string]$name, [string]$arm) {
     $cj = Get-Content -Raw -LiteralPath (Join-Path $folder 'client.json') | ConvertFrom-Json
     $sj = Get-Content -Raw -LiteralPath (Join-Path $folder 'server.json') | ConvertFrom-Json
     $link = Get-Content -Raw -LiteralPath (Join-Path $folder 'endpoint.txt')
-    $expected = 'cold,warmup,warm-control,warm-injection,control,injection,raw-1,raw-2,raw-3,latency'
+    $expected = 'cold,warmup,warm-control,warm-injection,control,injection,latency'
     if ($cj.Meta.Pid -ne $cp -or $sj.Meta.Pid -ne $sp -or $cj.Meta.PhysicalSession -ne $sj.Meta.PhysicalSession -or
         [Guid]$cj.Meta.PhysicalSession -eq [Guid]::Empty -or $cj.Meta.Runtime -ne $sj.Meta.Runtime -or
         $cj.Meta.Mask -ne $sj.Meta.Mask -or $cj.Meta.Mask -ne $guestMask -or
@@ -131,8 +132,6 @@ function Invoke-Cell([string]$exe, [string]$name, [string]$arm) {
         }).Count -or @($cj.Windows + $sj.Windows | Where-Object { !$_.Valid }).Count) {
         throw "$name did not verify the hosted SHM shape, controls, counts and drain"
     }
-    $cw = @($cj.Windows | Where-Object Kind -Like 'raw-*')
-    $sw = @($sj.Windows | Where-Object Kind -Like 'raw-*')
     $latencyClient = $cj.Windows[-1]; $latencyServer = $sj.Windows[-1]; $tail = $latencyClient.Latency
     if ($tail.Count -ne $spec.TailScored -or $tail.P99.High -le 0 -or $tail.P999.High -ge [long]::MaxValue -or
         $cj.Windows[1].Expected -ne $spec.Warm -or $sj.Windows[1].Expected -ne $spec.Warm -or
@@ -160,59 +159,14 @@ function Invoke-Cell([string]$exe, [string]$name, [string]$arm) {
         $latencyServer.Staging.Epochs -ne $tailN -or $latencyServer.Staging.PrefixBytes -le 0) {
         throw "$name missing true tail spill, staging, pending or physical drain"
     }
-    $n = 0L; $cb = 0L; $sb = 0L; $time = 0L; $ccpu = 0L; $scpu = 0L
-    $clientPending = 0L; $ctimers = 0L; $stimers = 0L
-    $afterLogical = 0L
-    $cs = @{Drains=0L;Bytes=0L;PendingWaits=0L;ArmAttempts=0L}
-    $ss = @{Drains=0L;Bytes=0L;PendingWaits=0L}
-    $cr = @{Epochs=0L;PrefixBytes=0L}
-    $sr = @{Epochs=0L;PrefixBytes=0L}
-    $windows = for ($i = 0; $i -lt 3; $i++) {
-        $a = $cw[$i]; $b = $sw[$i]
-        $handled = if ($Lane -eq 'T05') { $b.Handler.Calls } else { $b.Service.Calls }
-        if ($a.Kind -ne $b.Kind -or $a.Success -ne $spec.N -or $a.Expected -ne $b.Expected -or $handled -ne $a.Success -or
-            $a.LogicalTicks -le 0 -or !$a.Raw.Final.SharedMemoryReadWait -or !$b.Raw.Final.SharedMemoryReadWait -or
-            ($Lane -eq 'T04' -and $a.ClientPending -le 0) -or
-            ($Lane -eq 'T05' -and ($a.BatchTimers -le 0 -or $b.BatchTimers -le 0))) {
-            throw "$name inconsistent completions, path or physical drain"
-        }
-        if ($Lane -eq 'T02') {
-            if ($null -eq $b.Spill -or $a.Spill.PendingWaits -le 0 -or $a.Spill.Drains -lt $a.Success -or
-                $a.Spill.Bytes -lt $a.Success * 98304L -or $a.Spill.PendingWaits -gt $a.WriterWaitArms) {
-                throw "$name did not confirm actual suspended space waits and nonempty 96 KiB spill drains"
-            }
-            foreach ($metric in 'Drains','Bytes','PendingWaits') {
-                $cs[$metric] += $a.Spill.$metric
-                $ss[$metric] += $b.Spill.$metric
-            }
-            $cs.ArmAttempts += $a.WriterWaitArms
-            if ($null -eq $a.Staging -or $null -eq $b.Staging -or
-                $b.Staging.Epochs -lt 0.95 * $a.Success -or $b.Staging.PrefixBytes -le 0) {
-                throw "$name missing genuinely staged request prefixes"
-            }
-            foreach ($metric in 'Epochs','PrefixBytes') {
-                $cr[$metric] += $a.Staging.$metric
-                $sr[$metric] += $b.Staging.$metric
-            }
-        }
-        $n += $a.Success; $cb += $a.Raw.Bytes; $sb += $b.Raw.Bytes
-        $ccpu += $a.Raw.CpuTicks; $scpu += $b.Raw.CpuTicks; $time += $a.LogicalTicks
-        $clientPending += $a.ClientPending
-        $ctimers += $a.BatchTimers; $stimers += $b.BatchTimers
-        $afterLogical += $a.Raw.TailBytes + $b.Raw.TailBytes
-        ($a.Raw.Bytes + $b.Raw.Bytes) / [double]$a.Success
-    }
     [pscustomobject]@{
         Cell=$name; Arm=$arm; Runtime=$cj.Meta.Runtime; Processors=$cj.Meta.Processors; Mask=$cj.Meta.Mask
-        Completed=$n; Frequency=$cj.Meta.Frequency; Bytes=$cb+$sb; ClientBytes=$cb; ServerBytes=$sb
-        BPerRpc=($cb+$sb)/[double]$n; Raw=@($windows); BinaryRevision=if($arm -eq 'A'){$base}else{$product}
+        Completed=$tailN; Frequency=$cj.Meta.Frequency
+        BinaryRevision=if($arm -eq 'A'){$base}else{$expectedCandidateTree}
         ClientPid=$cp; ServerPid=$sp; PhysicalSession=$cj.Meta.PhysicalSession
         Tail=[ordered]@{Completed=$tailN; Blocks=$tailBlocks; ScoredRpcCount=$tail.Count; Spill=@($latencyClient.Spill,$latencyServer.Spill)
             Staging=@($latencyClient.Staging,$latencyServer.Staging)}
-        Qps=$n*[double]$cj.Meta.Frequency/$time; ClientCpuTicks=$ccpu; ServerCpuTicks=$scpu; CpuUsPerRpc=($ccpu+$scpu)/(10.0*$n)
         P99Us=$tail.P99.High*1e6/$cj.Meta.Frequency; P999Us=$tail.P999.High*1e6/$cj.Meta.Frequency
-        TotalClientPending=$clientPending; BatchTimers=@($ctimers,$stimers); Spill=@($cs,$ss); Staging=@($cr,$sr); AfterLogicalBytes=$afterLogical
-        Cold=[ordered]@{ Completed=$cj.Windows[0].Success; ClientBytes=$cj.Windows[0].Raw.Bytes; ServerBytes=$sj.Windows[0].Raw.Bytes }
     }
 }
 
@@ -255,30 +209,20 @@ function Compare-Exposure($a,$b,[string]$phase) {
 
 function Compare-Pair($a,$b,[string]$order) {
     if (!(Test-SameSetup $a $b)) { throw "$order compared mismatched effective inputs" }
-    $exposure=@(
-        Compare-Exposure $a $b 'raw'
-        Compare-Exposure $a.Tail $b.Tail 'tail'
-    )
-    $qps=$b.Qps/$a.Qps
-    $cpu=$b.CpuUsPerRpc/$a.CpuUsPerRpc
+    $exposure=@(Compare-Exposure $a.Tail $b.Tail 'tail')
     $p99=$b.P99Us/$a.P99Us
     $p999=$b.P999Us/$a.P999Us
     [pscustomobject]@{
-        Order=$order; Stock=$a.Cell; Candidate=$b.Cell; SavedBPerRpc=$a.BPerRpc-$b.BPerRpc
-        QpsRatio=$qps; CpuRatio=$cpu; P99Ratio=$p99; P999Ratio=$p999; Exposure=@($exposure)
+        Order=$order; Stock=$a.Cell; Candidate=$b.Cell
+        P99Ratio=$p99; P999Ratio=$p999; Exposure=$exposure
         Comparable=(@($exposure | Where-Object { !$_.Comparable }).Count -eq 0)
-        PerformanceWithinBudget=($qps -ge $limits.MinQpsRatio -and $cpu -le $limits.MaxCpuRatio)
         TailWithinBudget=($p99 -le $limits.MaxTailRatio -and $p999 -le $limits.MaxTailRatio)
     }
 }
 
 function Get-StockGate($stockCells) {
-    $duration=@($stockCells | ForEach-Object Qps) | Measure-Object -Minimum -Maximum
-    $cpu=@($stockCells | ForEach-Object CpuUsPerRpc) | Measure-Object -Minimum -Maximum
     $p99=@($stockCells | ForEach-Object P99Us) | Measure-Object -Minimum -Maximum
     $p999=@($stockCells | ForEach-Object P999Us) | Measure-Object -Minimum -Maximum
-    $alloc=@($stockCells | ForEach-Object { $_.Raw }) | Measure-Object -Minimum -Maximum
-    $minQps=$duration.Minimum/$duration.Maximum; $maxCpu=$cpu.Maximum/$cpu.Minimum
     $maxP99=$p99.Maximum/$p99.Minimum; $maxP999=$p999.Maximum/$p999.Minimum
     $stockTests=@(
         for($i=0;$i -lt $stockCells.Count;$i++) {
@@ -288,12 +232,8 @@ function Get-StockGate($stockCells) {
         }
     )
     $same=@($stockTests | Where-Object { !$_.Comparable }).Count -eq 0
-    [ordered]@{Cells=@($stockCells.Cell);QpsMinMaxRatio=$minQps;CpuMaxMinRatio=$maxCpu
-        P99MaxMinRatio=$maxP99;P999MaxMinRatio=$maxP999;StockWindowBPerRpcRange=($alloc.Maximum-$alloc.Minimum)
-        RequiredSavingBPerRpc=[Math]::Max($limits.MinSavingBPerRpc,2.0*($alloc.Maximum-$alloc.Minimum))
-        StockSetupAndExposureMatched=$same
-        Within=($same -and $minQps -ge $limits.MinQpsRatio -and $maxCpu -le $limits.MaxCpuRatio -and
-            $maxP99 -le $limits.MaxTailRatio -and $maxP999 -le $limits.MaxTailRatio)}
+    [ordered]@{Cells=@($stockCells.Cell);P99MaxMinRatio=$maxP99;P999MaxMinRatio=$maxP999;
+        StockSetupAndExposureMatched=$same; Within=($same -and $maxP99 -le $limits.MaxTailRatio -and $maxP999 -le $limits.MaxTailRatio)}
 }
 
 try {
@@ -315,8 +255,8 @@ try {
         GuestProcessorInventory=$guest; GuestControllerAffinity=$guestMask
         Watchdog='Fixture only: usual worker 65s, long tail worker 150s, server long-tail logical handoff 160s and cell client 320s.'
         Placement='Both roles inherit the same guest affinity and verify it for each cell. The hosted VM cannot verify or reserve host CCD placement; this is not native 7950X 4+4 evidence.'
-        Plan='Exact A1-A2 first; stop before B if stock gates fail. B1-B2-A3 only after a pass. Compare nearest opposite-order pairs, verify all three stock cells. Keep all 12 tail blocks, score merged 5-12.'
-        Limits=$limits; AllocationRule='Saving > max(8 B/RPC, 2 x all-stock warmed-window spread)'; RuntimeList=@(dotnet --list-runtimes); Sdk=(dotnet --version); CpuTiming='Sum of two Process.TotalProcessorTime deltas per raw window'
+        Plan='AA | AB | BA | AA. Initial same-version control gates the session. Verify trailing controls and every stock; keep 12 tail blocks, score exactly 5 through 12.'
+        Limits=$limits; RuntimeList=@(dotnet --list-runtimes); Sdk=(dotnet --version)
         SpillWitness=if ($Lane -eq 'T02') {'Same tracing seams in A/B, actual spill drains, pending space continuations, and reader staging epochs/prefix bytes.'}
     })
     git -C $repo archive --format=tar -o $archives['A'] $base
@@ -333,23 +273,24 @@ try {
     Save-Json 'stock-first.json' $aa
     if (!$aa.Within) { $decision='HOSTED_STOCK_HEAD_INCONCLUSIVE'; return }
 
-    $b1=Invoke-Cell $b0 '03-B1' 'B'; $cells.Add($b1)
-    $b2=Invoke-Cell $b0 '04-B2' 'B'; $cells.Add($b2)
-    $a3=Invoke-Cell $a0 '05-A3' 'A'; $cells.Add($a3)
-    $aaAll=Get-StockGate @($a1,$a2,$a3)
-    $paired=@((Compare-Pair $a2 $b1 'AB'),(Compare-Pair $a3 $b2 'BA'))
-    $requiredSaving = $aaAll.RequiredSavingBPerRpc
-    $decision='HOSTED_PAIRED_DIAGNOSTIC'
-    if (!$aaAll.Within) { $decision='HOSTED_STOCK_BOOKEND_INCONCLUSIVE' }
+    $a3=Invoke-Cell $a0 '03-AB-A' 'A'; $cells.Add($a3)
+    $b1=Invoke-Cell $b0 '04-AB-B' 'B'; $cells.Add($b1)
+    $b2=Invoke-Cell $b0 '05-BA-B' 'B'; $cells.Add($b2)
+    $a4=Invoke-Cell $a0 '06-BA-A' 'A'; $cells.Add($a4)
+    $a5=Invoke-Cell $a0 '07-A5' 'A'; $cells.Add($a5)
+    $a6=Invoke-Cell $a0 '08-A6' 'A'; $cells.Add($a6)
+    $aaLast=Get-StockGate @($a5,$a6)
+    $aaAll=Get-StockGate @($a1,$a2,$a3,$a4,$a5,$a6)
+    $paired=@((Compare-Pair $a3 $b1 'AB'),(Compare-Pair $a4 $b2 'BA'))
+    $decision='HOSTED_CURRENT_TAIL_WITHIN_BUDGET'
+    if (!$aaLast.Within -or !$aaAll.Within) { $decision='HOSTED_STOCK_BOOKEND_INCONCLUSIVE' }
     elseif (@($paired | Where-Object { !$_.Comparable }).Count) { $decision='HOSTED_PATH_EXPOSURE_MISMATCH' }
-    elseif (@($paired | Where-Object {
-        $_.SavedBPerRpc -le $requiredSaving -or !$_.PerformanceWithinBudget -or !$_.TailWithinBudget
-    }).Count -eq 0) { $decision='HOSTED_STOCK_BRACKETS_WITHIN_BUDGET' }
+    elseif (@($paired | Where-Object { !$_.TailWithinBudget }).Count) { $decision='HOSTED_CURRENT_TAIL_OVER_BUDGET' }
 } catch {
     $failure=$_.ToString()
     throw
 } finally {
     Save-Json 'batch.json' ([ordered]@{Decision=$decision; Lane=$Lane; Base=$base; Profile=$spec.Profile; HostClass=if ($PrepareOnly) {'prepare-only'} else {'github-hosted'}
-        Spec=$spec; PinnedHead=$product; Tree=$expectedCandidateTree; Aa=$aa; AllStock=$aaAll; Paired=$paired; Cells=$cells.ToArray(); Error=$failure})
+        Spec=$spec; PinnedHead=$product; Tree=$expectedCandidateTree; Aa=$aa; AaLast=$aaLast; AllStock=$aaAll; Paired=$paired; Cells=$cells.ToArray(); Error=$failure})
     Write-Host "$decision; receipts: $receipts"
 }

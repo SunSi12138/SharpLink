@@ -22,7 +22,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-dotnet
-      - name: One SHM shape, stock gate then A1-A2-B1-B2-A3
+      - name: One SHM tail-only shape with bookended AA, AB and BA
         run: ./eng/perf/1001-t02-staging-head-fence/Run-ExactDev.ps1 -Repo $env:GITHUB_WORKSPACE
       - name: Preserve raw successes and failures
         if: always()

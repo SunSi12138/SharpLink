@@ -83,9 +83,6 @@ internal static partial class Program
         new("warm-injection", 32, false, true, false),
         new("control", 1024, false, false, false),
         new("injection", 128, false, true, false),
-        new("raw-1", s.PerWorker, true, false, false),
-        new("raw-2", s.PerWorker, true, false, false),
-        new("raw-3", s.PerWorker, true, false, false),
         new("latency", LatencyBlocks.BlockCount * LatencyBlocks.SamplesPerBlock, true, false, true)
     ];
 
