@@ -1,4 +1,4 @@
-name: "T02 #1144 exact-dev hosted SHM paired"
+name: "T02 #1144 exact-dev hosted SHM stock brackets"
 on:
   push:
     branches: [codex/1001-t02-staging-head-fence-ab-20261208]
@@ -22,13 +22,13 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-dotnet
-      - name: Same-runner A/B and B/A
+      - name: One SHM shape, stock gate then A1-A2-B1-B2-A3
         run: ./eng/perf/1001-t02-staging-head-fence/Run-ExactDev.ps1 -Repo $env:GITHUB_WORKSPACE
       - name: Preserve raw successes and failures
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: transport-staging-fence-${{ matrix.lane }}
-          path: ${{ runner.temp }}/transport-staging-fence-${{ matrix.lane }}/receipts/
+          name: transport-staging-brackets-${{ matrix.lane }}
+          path: ${{ runner.temp }}/transport-staging-brackets-${{ matrix.lane }}/receipts/
           if-no-files-found: warn
           retention-days: 14

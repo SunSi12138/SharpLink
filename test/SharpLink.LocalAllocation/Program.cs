@@ -31,6 +31,11 @@ internal static partial class Program
     {
         if (args is ["--alloc-only", var profile])
             return await AllocOnlyAsync(profile).ConfigureAwait(false);
+        if (args is ["--verify-tail-blocks", var rawPath])
+        {
+            LatencyBlocks.Verify(rawPath);
+            return 0;
+        }
         if (args is ["--verify-spill"])
         {
             await VerifySpillAsync().ConfigureAwait(false);
@@ -56,7 +61,9 @@ internal static partial class Program
                 Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") != "github-hosted")
                 throw new InvalidOperationException("Timed peer roles require the GitHub-hosted runner.");
             using var events = new PeerEvents(args[3], isServer);
-            var windows = WindowPlan(shape, args[5] == "smoke");
+            if (shape.Name != "shm-spill-c1")
+                throw new InvalidOperationException("This tail protocol is for the original c1 spill only.");
+            var windows = WindowPlan(shape);
             if (isServer) await ServerAsync(shape, output, windows, events, process, mask).ConfigureAwait(false);
             else await ClientAsync(shape, output, windows, events, process, mask).ConfigureAwait(false);
             return 0;
@@ -68,19 +75,19 @@ internal static partial class Program
         }
     }
 
-    private static Slot[] WindowPlan(Shape s, bool smoke) =>
-        new[] {
-            new Slot("cold", s.HasFailure ? 0 : 1, true, false, false),
-            new Slot("warmup", smoke ? 16 : s.WarmPerWorker, true, false, false),
-            new Slot("warm-control", 32, false, false, false),
-            new Slot("warm-injection", 32, false, true, false),
-            new Slot("control", smoke ? 32 : 1024, false, false, false),
-            new Slot("injection", 128, false, true, false),
-            new Slot("raw-1", smoke ? 32 : s.PerWorker, true, false, false),
-            new Slot("raw-2", smoke ? 32 : s.PerWorker, true, false, false),
-            new Slot("raw-3", smoke ? 32 : s.PerWorker, true, false, false),
-            new Slot("latency", smoke ? 32 : s.LatencyPerWorker, true, false, true)
-        }.Where(w => w.Count != 0).ToArray();
+    private static Slot[] WindowPlan(Shape s) =>
+    [
+        new("cold", 1, true, false, false),
+        new("warmup", s.WarmPerWorker, true, false, false),
+        new("warm-control", 32, false, false, false),
+        new("warm-injection", 32, false, true, false),
+        new("control", 1024, false, false, false),
+        new("injection", 128, false, true, false),
+        new("raw-1", s.PerWorker, true, false, false),
+        new("raw-2", s.PerWorker, true, false, false),
+        new("raw-3", s.PerWorker, true, false, false),
+        new("latency", LatencyBlocks.BlockCount * LatencyBlocks.SamplesPerBlock, true, false, true)
+    ];
 
     private static async Task ServerAsync(Shape s, string path, Slot[] slots, PeerEvents events, Process p, ulong mask)
     {
@@ -134,6 +141,7 @@ internal static partial class Program
                 var initial = WaitDrain(capture);
                 events.Send("ready");
                 events.Wait("start");
+                var gcBefore = GcCounts();
                 var cpu = Cpu(p);
                 var handlersStart = baseline.GetCounts();
                 var serviceStart = service.Capture();
@@ -153,6 +161,7 @@ internal static partial class Program
                 var end = Alloc();
                 var stop = Stopwatch.GetTimestamp();
                 var cpuEnd = Cpu(p);
+                var gcAfter = GcCounts();
 
                 var h = baseline.GetCounts().Since(handlersStart);
                 var svc = service.Capture().Since(serviceStart);
@@ -186,7 +195,7 @@ internal static partial class Program
                 receipts.Add(new { w.Kind, Expected = n, Valid = valid && ValidRaw(s, w, before, logical, end, initial, final),
                     Raw = Raw(time, stop, cpu, cpuEnd, before, logical, end, initial, final),
                     Handler = counts, Service = svc, Interceptor = inter, Activity = activities, Meter = ms,
-                    BatchTimers = batchTimers, Spill = spill, Staging = stages });
+                    BatchTimers = batchTimers, Spill = spill, Staging = stages, Gc = GcDelta(gcBefore, gcAfter) });
                 events.Send("drained");
             }
             Save(path, "server.json", new { Meta = meta, Windows = receipts });
@@ -244,7 +253,8 @@ internal static partial class Program
         using var trace = new TraceWitness(s, server: false);
         using var writerWait = s.Spill ? new WriterWaitWitness() : null;
         await using var workers = new Workers(s, plain, modes);
-        if (slots[^1].Latency) LatencyHistogram.ValidateLayout();
+        LatencyHistogram.ValidateLayout();
+        var latencyBlocks = new LatencyBlocks();
         Drain DrainClient()
         {
             var same = client.ReadyConnectionCount == 1 && selector.TryGetConnection(out var current) &&
@@ -273,22 +283,34 @@ internal static partial class Program
                 var batchStart = batchTimer?.Created ?? 0;
                 var spillStart = captureSpill?.Invoke() ?? default;
                 var stageStart = shmReader?.CaptureExperimentStaging() ?? default;
+                var gcBefore = GcCounts();
                 var cpu = Cpu(p);
                 var before = Alloc();
                 events.Send("start");
                 events.Wait("ack");
                 var time = Stopwatch.GetTimestamp();
-                var work = workers.Run(w.Count, w.Rpc, w.Latency);
+                var work = workers.Run(w.Count, w.Rpc, w.Latency ? latencyBlocks : null);
                 var logical = Alloc();
                 var logicalStop = Stopwatch.GetTimestamp();
                 events.Send("logical");
                 if (w.Inject) Inject(w.Count * s.Concurrency);
-                var final = WaitDrain(capture);
-                events.Wait("drained");
-                final = final.Empty ? WaitDrain(capture) : final;
+                Drain final;
+                if (w.Latency)
+                {
+                    // All twelve blocks finished in the same worker run. Both sides reconcile once.
+                    events.Wait("drained");
+                    final = WaitDrain(capture);
+                }
+                else
+                {
+                    final = WaitDrain(capture);
+                    events.Wait("drained");
+                    final = final.Empty ? WaitDrain(capture) : final;
+                }
                 var end = Alloc();
                 var stop = Stopwatch.GetTimestamp();
                 var cpuEnd = Cpu(p);
+                var gcAfter = GcCounts();
 
                 var taps = interceptor?.Capture() ?? default;
                 var custom = retry?.Capture() ?? default;
@@ -323,20 +345,19 @@ internal static partial class Program
                     activities.Exported == (s.IsOtel ? n : 0) && activities.Tagged == activities.Stopped &&
                     ms.Matches(s.IsMeter ? n : 0, s.IsMeter ? calc : 0) && (!s.Spill || n == 0 || writerArms > 0) &&
                     ValidBatchTimers(s, w, batchTimers);
-                LatencyHistogram.Summary? latency = null;
-                if (valid && w.Latency)
+                LatencyBlocks.Result? latency = null;
+                if (w.Latency)
                 {
-                    var bins = workers.Histogram();
-                    latency = LatencyHistogram.Summarize(bins, n);
-                    using var histogram = new BinaryWriter(File.Create(Path.Combine(path, "latency.histogram.bin")));
-                    foreach (var count in bins) histogram.Write(count);
+                    latencyBlocks.Save(Path.Combine(path, "latency.blocks.bin"));
+                    if (valid)
+                        latency = latencyBlocks.Summarize();
                 }
                 receipts.Add(new { w.Kind, Expected = n, Valid = valid && ValidRaw(s, w, before, logical, end, initial, final),
                     Raw = Raw(time, stop, cpu, cpuEnd, before, logical, end, initial, final),
                     LogicalTicks = logicalStop - time, work.Completed, work.Success, work.Deadline, work.CallerCancel, work.ClientPending,
                     work.Items, WriterWaitArms = writerArms, BatchTimers = batchTimers, Spill = spill, Staging = stages, Error = work.Error?.ToString(),
                     Interceptor = inter, Policy = policy, Admission = admission,
-                    Activity = activities, Meter = ms, Latency = latency });
+                    Activity = activities, Meter = ms, Latency = latency?.Scored, Blocks = latency?.Blocks, Gc = GcDelta(gcBefore, gcAfter) });
             }
             Save(path, "client.json", new { Meta = meta, Windows = receipts });
             events.Wait("saved");
@@ -424,6 +445,19 @@ internal static partial class Program
         Console.WriteLine($"shape={shape.Name} ring_bytes=65536 payload_bytes=98304 calls={roundtrips.Length}" +
             $" request_staging_epochs={epochs} request_staging_prefix_bytes={prefixBytes}" +
             $" request_spill_drains={drains} request_spill_bytes={spillBytes} pending_space_continuations={spaceContinuations}");
+
+        var small = new LatencyBlocks(8);
+        await using var workers = new Workers(shape, null, rpc);
+        var work = workers.Run(small.RpcCount, invoke: true, latency: small);
+        if (work.Error is not null || work.Success != 96 || work.Completed != 96 ||
+            !selector.TryGetConnection(out var afterConn) || !ReferenceEquals(conn, afterConn) ||
+            reader.CaptureExperimentStaging().Epochs - afterRead.Epochs != 96 ||
+            captureSpill().Drains - afterWrite.Drains != 96)
+            throw new InvalidOperationException("c1 tail rollover did not preserve the real SHM session", work.Error);
+        var score = small.Summarize();
+        if (score.Blocks.Length != 12 || score.Scored.Count != 64)
+            throw new InvalidOperationException("c1 SHM smoke did not account for all twelve/eight blocks");
+        Console.WriteLine("tail smoke: 96 true spill RPCs on the same session, 12 x 8 recorded, 8 x 8 scored; no timing reported");
     }
 
     private static SharedMemoryPipeReader? GetSharedMemoryReader(Shape shape, RpcSession session)
@@ -479,6 +513,10 @@ internal static partial class Program
 
     private static void Save(string path, string file, object value) =>
         File.WriteAllText(Path.Combine(path, file), JsonSerializer.Serialize(value, s_json));
+    private static (int Gen0, int Gen1, int Gen2) GcCounts()
+        => (GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2));
+    private static object GcDelta((int Gen0, int Gen1, int Gen2) before, (int Gen0, int Gen1, int Gen2) after)
+        => new { Gen0 = after.Gen0 - before.Gen0, Gen1 = after.Gen1 - before.Gen1, Gen2 = after.Gen2 - before.Gen2 };
     private static long Alloc() => GC.GetTotalAllocatedBytes(precise: true);
     private static long Cpu(Process p) { p.Refresh(); return p.TotalProcessorTime.Ticks; }
     private static void Inject(int n) { for (var i = 0; i < n; i++) Workers.Inject(Injection); }

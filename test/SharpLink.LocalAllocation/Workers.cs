@@ -26,8 +26,10 @@ internal sealed class Workers : IAsyncDisposable
     internal readonly record struct Outcomes(int Completed, int Success, int Deadline, int CallerCancel,
         int ClientPending, int Items, Exception? Error);
 
-    internal Outcomes Run(int count, bool invoke, bool latency)
+    internal Outcomes Run(int count, bool invoke, LatencyBlocks? latency = null)
     {
+        if (latency is not null && (_workers.Length != 1 || !invoke || count != latency.RpcCount))
+            throw new ArgumentException("a tail window must be one complete c1 RPC sequence", nameof(latency));
         _atBoundary = false;
         _parked.Reset(_workers.Length);
         foreach (var worker in _workers) worker.Start(count, invoke, latency);
@@ -39,15 +41,6 @@ internal sealed class Workers : IAsyncDisposable
             result = new(result.Completed + w.Completed, result.Success + w.Success, result.Deadline + w.Deadline,
                 result.CallerCancel + w.CallerCancel, result.ClientPending + w.ClientPending, result.Items + w.Items,
                 result.Error ?? w.Error);
-        return result;
-    }
-
-    internal int[] Histogram()
-    {
-        var result = new int[LatencyHistogram.BucketCount];
-        foreach (var w in _workers)
-            for (var i = 0; i < result.Length; i++)
-                result[i] += w.Histogram[i];
         return result;
     }
 
@@ -67,10 +60,10 @@ internal sealed class Workers : IAsyncDisposable
         private static readonly string s_payload = new('p', 1024);
         private readonly WorkerSignal _signal;
         private int _iterations;
-        private bool _invoke, _latency;
+        private bool _invoke;
+        private LatencyBlocks? _latency;
         internal int Completed, Success, Deadline, CallerCancel, ClientPending, Items;
         internal Exception? Error;
-        internal int[] Histogram { get; } = new int[LatencyHistogram.BucketCount];
         internal Task Completion { get; }
 
         internal Worker(Shape shape, IRpcAllocationBaseline? plain, ILocalModes? modes, int slot, CountdownEvent parked)
@@ -79,10 +72,9 @@ internal sealed class Workers : IAsyncDisposable
             Completion = WorkAsync(shape, plain, modes, slot);
         }
 
-        internal void Start(int iterations, bool invoke, bool latency)
+        internal void Start(int iterations, bool invoke, LatencyBlocks? latency)
         {
             (_iterations, _invoke, _latency) = (iterations, invoke, latency);
-            if (latency) Array.Clear(Histogram);
             _signal.Release(true);
         }
         internal void Stop() => _signal.Release(false);
@@ -95,6 +87,8 @@ internal sealed class Workers : IAsyncDisposable
                 Error = null;
                 try
                 {
+                    var latency = _latency;
+                    var recorder = latency?.StartRecording() ?? default;
                     for (var i = 0; i < _iterations; i++)
                     {
                         if (!_invoke)
@@ -103,7 +97,7 @@ internal sealed class Workers : IAsyncDisposable
                             Completed++;
                             continue;
                         }
-                        var t = _latency ? Stopwatch.GetTimestamp() : 0;
+                        var t = latency is not null ? Stopwatch.GetTimestamp() : 0;
                         if (shape.IsExpiry)
                         {
                             try
@@ -164,7 +158,7 @@ internal sealed class Workers : IAsyncDisposable
                                 throw new InvalidOperationException("wrong integer result");
                             Success++;
                         }
-                        if (_latency) Histogram[LatencyHistogram.Index(Stopwatch.GetTimestamp() - t)]++;
+                        if (latency is not null) recorder.Record(Stopwatch.GetTimestamp() - t);
                         Completed++;
                     }
                 }

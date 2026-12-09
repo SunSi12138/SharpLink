@@ -87,7 +87,7 @@ internal static partial class Program
             var clientStart = clientClock?.Created ?? 0;
             var serverStart = serverClock?.Created ?? 0;
             var before = Alloc();
-            var work = workers.Run(perWorker, rpc, latency: false);
+            var work = workers.Run(perWorker, rpc);
             var drained = WaitDrain(capture).Empty;
             var after = Alloc();
             var handled = (shape.Plain ? plain.GetCounts().Calls : modes.Capture().Calls) - handledStart;
