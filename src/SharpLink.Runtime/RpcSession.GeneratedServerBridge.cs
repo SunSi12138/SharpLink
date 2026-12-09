@@ -115,7 +115,10 @@ internal sealed partial class RpcSession
                     {
                         var lifetimeToken = lifetimeCancellation.Token;
                         var systemClock = ReferenceEquals(deadlineTimeProvider, TimeProvider.System);
-                        var sendTask = systemClock && exactSizeCodec is null && !send.IsCompleted
+                        // The unsized helper is non-generic; sized receipts are
+                        // source-backed only when their state machine is noncollectible.
+                        var sendTask = systemClock && !send.IsCompleted &&
+                            (exactSizeCodec is null || !typeof(T).IsCollectible)
                             ? null
                             : send.AsTask();
                         try
@@ -350,7 +353,7 @@ internal sealed partial class RpcSession
             deadlineTimeProvider);
     }
 
-    internal async ValueTask SendStreamChunkKnownSizeAsync<T>(
+    internal ValueTask SendStreamChunkKnownSizeAsync<T>(
         long requestId,
         ushort streamId,
         T item,
@@ -362,19 +365,62 @@ internal sealed partial class RpcSession
         TimeProvider? deadlineTimeProvider = null)
     {
         var creditBytes = Math.Max(1, encodedBytes);
-        var creditAcquired = false;
-        IRpcByteBufferWriter? writer = null;
-        var ownsWriter = true;
-        Exception? operationError = null;
+        ValueTask credit;
         try
         {
-            await AcquireStreamSendCreditAsync(
-                requestId,
-                streamId,
-                creditBytes,
-                cancellationToken).ConfigureAwait(false);
-            creditAcquired = true;
+            credit = AcquireStreamSendCreditAsync(requestId, streamId, creditBytes, cancellationToken);
+        }
+        catch (Exception failure)
+        {
+            credit = ValueTask.FromException(failure);
+        }
 
+        // The ordinary async builder still isolates user codec changes to the
+        // execution context. Only genuinely pending credit needs the pooled frame.
+        return credit.IsCompleted
+            ? SendSizedAfterCompletedCreditAsync(credit, requestId, streamId, item, sizedCodec,
+                encodedBytes, creditBytes, sizedSnapshot, deadline, deadlineTimeProvider)
+            : SendSizedAfterPendingCreditAsync(credit, requestId, streamId, item, sizedCodec,
+                encodedBytes, creditBytes, sizedSnapshot, deadline, deadlineTimeProvider);
+    }
+
+    private async ValueTask SendSizedAfterCompletedCreditAsync<T>(
+        ValueTask credit, long requestId, ushort streamId, T item, IRpcSizedCodec<T> codec,
+        int encodedBytes, int creditBytes, IRpcSizedCodecSnapshot? snapshot, RpcDeadline deadline,
+        TimeProvider? timeProvider)
+    {
+        try { await credit.ConfigureAwait(false); }
+        catch
+        {
+            ReleaseFailedSizedSnapshot(codec, snapshot);
+            throw;
+        }
+        SendSizedWithCredit(requestId, streamId, item, codec, encodedBytes, creditBytes, snapshot, deadline, timeProvider);
+    }
+
+    [AsyncMethodBuilder(typeof(CollectibleAwarePoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask SendSizedAfterPendingCreditAsync<T>(
+        ValueTask credit, long requestId, ushort streamId, T item, IRpcSizedCodec<T> codec,
+        int encodedBytes, int creditBytes, IRpcSizedCodecSnapshot? snapshot, RpcDeadline deadline,
+        TimeProvider? timeProvider)
+    {
+        try { await credit.ConfigureAwait(false); }
+        catch
+        {
+            ReleaseFailedSizedSnapshot(codec, snapshot);
+            throw;
+        }
+        SendSizedWithCredit(requestId, streamId, item, codec, encodedBytes, creditBytes, snapshot, deadline, timeProvider);
+    }
+
+    private void SendSizedWithCredit<T>(
+        long requestId, ushort streamId, T item, IRpcSizedCodec<T> sizedCodec, int encodedBytes,
+        int creditBytes, IRpcSizedCodecSnapshot? sizedSnapshot, RpcDeadline deadline, TimeProvider? deadlineTimeProvider)
+    {
+        IRpcByteBufferWriter? writer = null;
+        var ownsWriter = true;
+        try
+        {
             writer = RuntimeContext.Buffers.Rent(
                 checked(ProtocolV2Constants.HeaderBytes + NegotiatedMaxFramePayloadBytes + 4));
             using (writer.BeginPacketScope(
@@ -407,37 +453,25 @@ internal sealed partial class RpcSession
             ownsWriter = false;
             SendPacket(writer);
         }
-        catch (Exception exception)
+        catch
         {
-            operationError = exception;
-            if (creditAcquired)
-                ReturnUnsentStreamCredit(requestId, streamId, creditBytes);
+            try { ReturnUnsentStreamCredit(requestId, streamId, creditBytes); }
+            finally { ReleaseFailedSizedSnapshot(sizedCodec, sizedSnapshot); }
             throw;
         }
         finally
         {
-            try
-            {
-                if (sizedSnapshot is not null)
-                {
-                    var snapshotToRelease = sizedSnapshot;
-                    sizedSnapshot = null;
-                    try
-                    {
-                        sizedCodec.ReleaseSnapshot(snapshotToRelease);
-                    }
-                    catch when (operationError is not null)
-                    {
-                        // Preserve the operation failure when snapshot cleanup also fails.
-                    }
-                }
-            }
-            finally
-            {
-                if (ownsWriter && writer is not null)
-                    RuntimeContext.Buffers.Return(writer);
-            }
+            if (ownsWriter && writer is not null)
+                RuntimeContext.Buffers.Return(writer);
         }
+    }
+
+    private static void ReleaseFailedSizedSnapshot<T>(IRpcSizedCodec<T> codec, IRpcSizedCodecSnapshot? snapshot)
+    {
+        if (snapshot is null)
+            return;
+        try { codec.ReleaseSnapshot(snapshot); }
+        catch { /* Preserve the primary failure, as in the combined send path. */ }
     }
 }
 
