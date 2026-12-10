@@ -167,7 +167,6 @@ namespace SharpLink.Abstractions
         SharpLink.Abstractions.RpcLocalContract GetLocalContract(System.Reflection.Assembly registeredAssembly, long contractId);
         SharpLink.Abstractions.RpcLocalContract GetLocalContract<TContract>()
             where TContract : SharpLink.Sdk.IService;
-        SharpLink.Abstractions.SharpLinkClientReadinessSnapshot GetReadinessSnapshot();
         SharpLink.Abstractions.SharpLinkReconnectPolicy GetReconnectPolicy();
         SharpLink.Abstractions.SharpLinkRequestTimeoutPolicySnapshot GetRequestTimeoutPolicySnapshot();
         SharpLink.Abstractions.SharpLinkRetryPolicySnapshot GetRetryPolicySnapshot();
@@ -186,10 +185,7 @@ namespace SharpLink.Abstractions
         void UpdateRetryPolicy(SharpLink.Abstractions.ISharpLinkRetryOptions options);
         void UpdateRetryPolicy(SharpLink.Abstractions.ISharpLinkRetryPolicy policy);
         void UpdateRetryPolicy(SharpLink.Abstractions.ISharpLinkRetryPolicy policy, SharpLink.Abstractions.ISharpLinkRetryOptions limits);
-        System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkClientReadinessSnapshot> WaitForReadinessAsync(int minimumReadyEndpoints, System.Threading.CancellationToken cancellationToken = default);
         System.Threading.Tasks.ValueTask WaitForReadyAsync(System.Threading.CancellationToken cancellationToken = default);
-        System.Threading.Tasks.ValueTask WaitForRemoteContractAsync(long contractId, SharpLink.Abstractions.RpcHash128 rpcAssemblyHash, System.Threading.CancellationToken cancellationToken = default);
-        System.Threading.Tasks.ValueTask WaitForRemoteContractAsync(long contractId, SharpLink.Abstractions.RpcHash128 rpcAssemblyHash, SharpLink.Abstractions.RpcHash128 previousRpcAssemblyHash, System.Threading.CancellationToken cancellationToken = default);
         System.Threading.Tasks.Task WaitForShutdownAsync(System.Threading.CancellationToken cancellationToken = default);
     }
     public interface ISharpLinkClientAuthenticator
@@ -199,6 +195,19 @@ namespace SharpLink.Abstractions
     public interface ISharpLinkClientInterceptor
     {
         System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkClientInvocationResult> InvokeAsync(SharpLink.Abstractions.SharpLinkClientInvocationContext context, SharpLink.Abstractions.SharpLinkClientInvocationDelegate next);
+    }
+    public interface ISharpLinkClientTopologyReadiness
+    {
+        SharpLink.Abstractions.SharpLinkClientReadinessSnapshot GetReadinessSnapshot();
+        System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkClientReadinessSnapshot> WaitForReadinessAsync(int minimumReadyEndpoints, System.Threading.CancellationToken cancellationToken = default);
+    }
+    public interface ISharpLinkClusterRemoteContractReadiness
+    {
+        System.Threading.Tasks.ValueTask WaitForRemoteContractAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, long contractId, SharpLink.Abstractions.RpcHash128 rpcAssemblyHash, System.Threading.CancellationToken cancellationToken = default);
+    }
+    public interface ISharpLinkClusterRemoteContractReplacementReadiness
+    {
+        System.Threading.Tasks.ValueTask WaitForRemoteContractAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, long contractId, SharpLink.Abstractions.RpcHash128 rpcAssemblyHash, SharpLink.Abstractions.RpcHash128 previousRpcAssemblyHash, System.Threading.CancellationToken cancellationToken = default);
     }
     public interface ISharpLinkEndpointAdmissionPolicy
     {
@@ -268,13 +277,19 @@ namespace SharpLink.Abstractions
         System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkAssemblyUnregisterResult> UnregisterAssemblyAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, System.Reflection.Assembly assembly, System.TimeSpan gracefulTimeout, System.Threading.CancellationToken cancellationToken = default);
         System.Threading.Tasks.ValueTask WaitForReadyAsync(System.Threading.CancellationToken cancellationToken = default);
         System.Threading.Tasks.ValueTask WaitForReadyAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, System.Threading.CancellationToken cancellationToken = default);
-        System.Threading.Tasks.ValueTask WaitForRemoteContractAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, long contractId, SharpLink.Abstractions.RpcHash128 rpcAssemblyHash, System.Threading.CancellationToken cancellationToken = default);
-        System.Threading.Tasks.ValueTask WaitForRemoteContractAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, long contractId, SharpLink.Abstractions.RpcHash128 rpcAssemblyHash, SharpLink.Abstractions.RpcHash128 previousRpcAssemblyHash, System.Threading.CancellationToken cancellationToken = default);
         System.Threading.Tasks.Task WaitForShutdownAsync(System.Threading.CancellationToken cancellationToken = default);
     }
     public interface ISharpLinkReferencedCodecDependencyManifest
     {
         System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.SharpLinkReferencedCodecDependency> ReferencedCodecDependencies { get; }
+    }
+    public interface ISharpLinkRemoteContractReadiness
+    {
+        System.Threading.Tasks.ValueTask WaitForRemoteContractAsync(long contractId, SharpLink.Abstractions.RpcHash128 rpcAssemblyHash, System.Threading.CancellationToken cancellationToken = default);
+    }
+    public interface ISharpLinkRemoteContractReplacementReadiness
+    {
+        System.Threading.Tasks.ValueTask WaitForRemoteContractAsync(long contractId, SharpLink.Abstractions.RpcHash128 rpcAssemblyHash, SharpLink.Abstractions.RpcHash128 previousRpcAssemblyHash, System.Threading.CancellationToken cancellationToken = default);
     }
     public interface ISharpLinkRequestInterceptor
     {
@@ -837,6 +852,11 @@ namespace SharpLink.Abstractions
         public int ReadyEndpoints { get; init; }
         public int TargetReadyEndpoints { get; init; }
     }
+    public static class SharpLinkClientTopologyReadinessExtensions
+    {
+        public static SharpLink.Abstractions.SharpLinkClientReadinessSnapshot GetReadinessSnapshot(this SharpLink.Abstractions.ISharpLinkClient client) { }
+        public static System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkClientReadinessSnapshot> WaitForReadinessAsync(this SharpLink.Abstractions.ISharpLinkClient client, int minimumReadyEndpoints, System.Threading.CancellationToken cancellationToken = default) { }
+    }
     public readonly struct SharpLinkClientVersionChangeResult : System.IEquatable<SharpLink.Abstractions.SharpLinkClientVersionChangeResult>
     {
         public SharpLinkClientVersionChangeResult(SharpLink.Abstractions.SharpLinkVersionChange Change, SharpLink.Abstractions.SharpLinkVersionDeclineReason DeclineReason, System.Guid? LocalRegistrationId) { }
@@ -1185,6 +1205,13 @@ namespace SharpLink.Abstractions
         public SharpLinkReferencedCodecDependency(System.Type TargetType, SharpLink.Abstractions.RpcHash128 ExpectedCodecHash) { }
         public SharpLink.Abstractions.RpcHash128 ExpectedCodecHash { get; init; }
         public System.Type TargetType { get; init; }
+    }
+    public static class SharpLinkRemoteContractReadinessExtensions
+    {
+        public static System.Threading.Tasks.ValueTask WaitForRemoteContractAsync(this SharpLink.Abstractions.ISharpLinkClient client, long contractId, SharpLink.Abstractions.RpcHash128 rpcAssemblyHash, System.Threading.CancellationToken cancellationToken = default) { }
+        public static System.Threading.Tasks.ValueTask WaitForRemoteContractAsync(this SharpLink.Abstractions.ISharpLinkClient client, long contractId, SharpLink.Abstractions.RpcHash128 rpcAssemblyHash, SharpLink.Abstractions.RpcHash128 previousRpcAssemblyHash, System.Threading.CancellationToken cancellationToken = default) { }
+        public static System.Threading.Tasks.ValueTask WaitForRemoteContractAsync(this SharpLink.Abstractions.ISharpLinkMultiClusterClient client, SharpLink.Abstractions.SharpLinkClusterKey cluster, long contractId, SharpLink.Abstractions.RpcHash128 rpcAssemblyHash, System.Threading.CancellationToken cancellationToken = default) { }
+        public static System.Threading.Tasks.ValueTask WaitForRemoteContractAsync(this SharpLink.Abstractions.ISharpLinkMultiClusterClient client, SharpLink.Abstractions.SharpLinkClusterKey cluster, long contractId, SharpLink.Abstractions.RpcHash128 rpcAssemblyHash, SharpLink.Abstractions.RpcHash128 previousRpcAssemblyHash, System.Threading.CancellationToken cancellationToken = default) { }
     }
     public readonly struct SharpLinkRequestTimeoutPolicySnapshot : System.IEquatable<SharpLink.Abstractions.SharpLinkRequestTimeoutPolicySnapshot>
     {

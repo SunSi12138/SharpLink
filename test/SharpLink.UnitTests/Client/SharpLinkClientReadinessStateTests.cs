@@ -56,22 +56,23 @@ public sealed class SharpLinkClientReadinessStateTests
     }
 
     [Test]
-    public async Task LegacyThirdPartyClientShouldUseExplicitReadinessDefaultsAndValidateTheMinimum()
+    public async Task ClientWithoutTopologyCapabilityShouldReportUnsupportedAndValidateTheMinimum()
     {
         ISharpLinkClient client = new LegacyThirdPartyClient();
 
+        Ensure(client is not ISharpLinkClientTopologyReadiness, "an external client need not fabricate topology");
         var snapshotFailure = CaptureException(() => client.GetReadinessSnapshot());
         var waitFailure = await CaptureExceptionAsync(client.WaitForReadinessAsync(1).AsTask());
         var validationFailure = CaptureException(() => client.WaitForReadinessAsync(0));
 
         Ensure(snapshotFailure is NotSupportedException snapshotNotSupported &&
                snapshotNotSupported.Message.Contains("does not expose endpoint readiness", StringComparison.Ordinal),
-            "the default snapshot member must reject unknown third-party topology data explicitly");
+            "the optional snapshot adapter must reject unknown third-party topology data explicitly");
         Ensure(waitFailure is NotSupportedException waitNotSupported &&
                waitNotSupported.Message.Contains("does not support endpoint readiness waits", StringComparison.Ordinal),
-            "the default wait member must reject unsupported third-party waits explicitly");
+            "the optional wait adapter must reject unsupported third-party waits explicitly");
         Ensure(validationFailure is ArgumentOutOfRangeException { ParamName: "minimumReadyEndpoints" },
-            "the default wait member must validate its positive minimum before reporting unsupported readiness");
+            "the optional wait adapter must validate its positive minimum before reporting unsupported readiness");
 
         await client.DisposeAsync();
     }
