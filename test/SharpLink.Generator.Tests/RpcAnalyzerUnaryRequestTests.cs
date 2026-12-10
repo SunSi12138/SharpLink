@@ -224,30 +224,46 @@ namespace Naming;
 public interface IPairs : IService
 {
     ValueTask<int> ApplyAsync(int getType, int _GetType, int offset, CancellationToken ct);
-    ValueTask<int> OtherAsync(int toString, int equals, int getHashCode, int finalize, int memberwiseClone, CancellationToken ct);
+    ValueTask<int> OtherAsync(int toString, int equals, int getHashCode, int finalize, int memberwiseClone,
+        int referenceEquals, CancellationToken ct);
 }
 """;
         var abstractions = RealAbstractionsCompilationReference.Create();
-        var compilation = GeneratorTestHarness.CreateCompilation("Naming.Contract", source, [abstractions]);
-        compilation = compilation.WithOptions(compilation.Options.WithSpecificDiagnosticOptions(
-            compilation.Options.SpecificDiagnosticOptions.SetItem("CS0108", ReportDiagnostic.Error)));
-        CSharpGeneratorDriver.Create(new RpcGenerator()).RunGeneratorsAndUpdateCompilation(
-            compilation, out var output, out var diagnostics);
-        var failures = diagnostics.Concat(output.GetDiagnostics()).Where(static d => d.Severity == DiagnosticSeverity.Error).ToArray();
-        Ensure(failures.Length == 0, FormatDiagnostics(failures));
+        static Compilation GenerateWithMemberHidingAsError(string assembly, string code, MetadataReference[] references)
+        {
+            var compilation = GeneratorTestHarness.CreateCompilation(assembly, code, references);
+            compilation = compilation.WithOptions(compilation.Options.WithSpecificDiagnosticOptions(
+                compilation.Options.SpecificDiagnosticOptions.SetItem("CS0108", ReportDiagnostic.Error)));
+            CSharpGeneratorDriver.Create(new RpcGenerator()).RunGeneratorsAndUpdateCompilation(
+                compilation, out var generated, out var diagnostics);
+            var failures = diagnostics.Concat(generated.GetDiagnostics()).Where(static d => d.Severity == DiagnosticSeverity.Error).ToArray();
+            Ensure(failures.Length == 0, FormatDiagnostics(failures));
+            return generated;
+        }
+
+        var output = GenerateWithMemberHidingAsError("Naming.Contract", source, [abstractions]);
 
         var request = output.GetTypeByMetadataName("Naming.IPairs_ApplyAsync_Int32_Int32_Int32")!;
         Ensure(request.GetMembers().OfType<IFieldSymbol>().Select(static f => f.Name)
                 .SequenceEqual(["__GetType", "_GetType", "Offset"]),
             "reserve the inherited member, keep the unaffected names, and retry past an occupied prefix");
+        var other = output.GetTypeByMetadataName("Naming.IPairs_OtherAsync_Int32_Int32_Int32_Int32_Int32_Int32")!;
+        Ensure(other.GetMembers().OfType<IFieldSymbol>().Select(static f => f.Name)
+                .SequenceEqual(["_ToString", "_Equals", "_GetHashCode", "_Finalize", "_MemberwiseClone", "_ReferenceEquals"]),
+            "inherited instance and static members use the same stable naming rule");
         using var bytes = new MemoryStream();
         var emit = output.Emit(bytes);
         Ensure(emit.Success, FormatDiagnostics(emit.Diagnostics));
         var contract = MetadataReference.CreateFromImage(bytes.ToArray());
-        EnsureGeneratorOutputCompiles("""
+        _ = GenerateWithMemberHidingAsError("Naming.Consumer", """
 using SharpLink.Sdk;
 [RpcContract] public interface IDownstream : Naming.IPairs { }
-""", abstractions, contract);
+internal static class UseRequest
+{
+    internal static int Read(Naming.IPairs_OtherAsync_Int32_Int32_Int32_Int32_Int32_Int32 request)
+        => request._ReferenceEquals;
+}
+""", [abstractions, contract]);
         return Task.CompletedTask;
     }
 

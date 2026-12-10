@@ -109,7 +109,7 @@ public partial class RpcGenerator
 
     private static bool IsReservedRequestMember(string member, string wrapper)
         => member == wrapper || member is nameof(object.Equals) or nameof(object.GetHashCode) or
-            nameof(object.GetType) or nameof(object.ToString) or "Finalize" or "MemberwiseClone";
+            nameof(object.GetType) or nameof(object.ReferenceEquals) or nameof(object.ToString) or "Finalize" or "MemberwiseClone";
 
     private static bool CanUseShortUnaryRequestName(
         INamedTypeSymbol owner, IMethodSymbol method, IParameterSymbol[] payload)
