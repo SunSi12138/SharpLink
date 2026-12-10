@@ -135,12 +135,13 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>
 
         private void Publish(TResponse result, Exception? failure)
         {
+            var token = _result.Version;
             try
             {
                 if (failure is null) _result.SetResult(result);
                 else _result.SetException(failure);
             }
-            finally { Exit(ProducerExited); }
+            finally { Exit(ProducerExited, token); }
         }
 
         TResponse IValueTaskSource<TResponse>.GetResult(short token)
@@ -153,7 +154,7 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>
                 _claimed = true;
             }
             try { return _result.GetResult(token); }
-            finally { Exit(ConsumerExited); }
+            finally { Exit(ConsumerExited, token); }
         }
 
         ValueTaskSourceStatus IValueTaskSource<TResponse>.GetStatus(short token)
@@ -194,18 +195,23 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>
                 throw new InvalidOperationException("This Unary result belongs to an expired observation.");
         }
 
-        private void Exit(int reached)
+        private void Exit(int reached, short token)
         {
+            var previous = Interlocked.Or(ref _lifetime, reached);
+            if ((previous | reached) != (ProducerExited | ConsumerExited))
+                return;
+
             lock (_gate)
             {
-                Volatile.Write(ref _lifetime, _lifetime | reached);
-                ResetIfQuiescent();
+                // Registration can finish and recycle this receipt between the OR and this lock.
+                if (token == _result.Version)
+                    ResetIfQuiescent();
             }
         }
 
         private void ResetIfQuiescent()
         {
-            if (_registering || _lifetime != (ProducerExited | ConsumerExited))
+            if (_registering || Volatile.Read(ref _lifetime) != (ProducerExited | ConsumerExited))
                 return;
             // Never issue the same short token twice from the same public receipt.
             var retire = _result.Version == -1;
