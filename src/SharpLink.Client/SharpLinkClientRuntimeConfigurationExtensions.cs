@@ -137,29 +137,43 @@ public static class SharpLinkClientRuntimeConfigurationExtensions
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateEndpointAdmissionPolicy(
         this ISharpLinkClient client,
         ISharpLinkEndpointAdmissionPolicy policy)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryUpdateEndpointAdmissionPolicyCore(policy)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentNullException.ThrowIfNull(policy);
+        return client is ISharpLinkClientEndpointAdmissionControl runtime
+            ? runtime.TryUpdateEndpointAdmissionPolicy(policy)
             : Unsupported(nameof(TryUpdateEndpointAdmissionPolicy));
+    }
 
     /// <summary>Attempts to disable custom endpoint admission.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryDisableEndpointAdmissionPolicy(this ISharpLinkClient client)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryDisableEndpointAdmissionPolicyCore()
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        return client is ISharpLinkClientEndpointAdmissionControl runtime
+            ? runtime.TryDisableEndpointAdmissionPolicy()
             : Unsupported(nameof(TryDisableEndpointAdmissionPolicy));
+    }
 
-    /// <summary>Attempts to publish the built-in circuit-breaker configuration.</summary>
+    /// <summary>Attempts to publish the endpoint circuit-breaker configuration.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateCircuitBreaker(
         this ISharpLinkClient client,
         ISharpLinkCircuitBreakerOptions options)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryUpdateCircuitBreakerCore(options)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentNullException.ThrowIfNull(options);
+        return client is ISharpLinkClientCircuitBreakerControl runtime
+            ? runtime.TryUpdateCircuitBreaker(SharpLinkCircuitBreakerOptions.CaptureValidated(options))
             : Unsupported(nameof(TryUpdateCircuitBreaker));
+    }
 
-    /// <summary>Attempts to disable the built-in circuit breaker.</summary>
+    /// <summary>Attempts to disable the endpoint circuit breaker.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryDisableCircuitBreaker(this ISharpLinkClient client)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryDisableCircuitBreakerCore()
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        return client is ISharpLinkClientCircuitBreakerControl runtime
+            ? runtime.TryDisableCircuitBreaker()
             : Unsupported(nameof(TryDisableCircuitBreaker));
+    }
 
     /// <summary>Attempts to publish the request-compression send policy.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateRequestCompressionPolicy(

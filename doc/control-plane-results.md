@@ -103,6 +103,14 @@ Server 也使用生命周期边界：Stop 封口前成功提交完整代次，�
 
 成功更新仅唤醒已挂起的重连延时，不取消正在拨号的连接，也不发起首次 Connect。正在拨号的重连在返回后按最新完整策略结算，原退避位置、失败连续次数和 Ready 计时历史保留。逻辑 RPC 重试和 heartbeat 调度不变。
 
+### Live client endpoint admission and circuit breaker
+
+可选的 `SharpLink.Abstractions.ISharpLinkClientEndpointAdmissionControl` 和 `ISharpLinkClientCircuitBreakerControl` 分别提供快照、`TryUpdate...` 和 `TryDisable...`。实现自定义准入并不要求实现熔断器（反之亦然）；扩展方法先校验空引用，缺失能力返回 `UnsupportedByImplementation`。为配置熔断器，支持时只读取应用 options 的五个属性各一次，校验后把不可变值传给能力；无效值和用户 getter 异常照常传播。缺失能力时不会调用 options getter。
+
+内建 Client 的两组操作使用同一个发布锁和 generation：两种模式互斥，必须用匹配的入口停用当前模式再启用另一种，否则返回 `ModeConflict`；同一对象的自定义策略、等值熔断配置或停用已停用模式不推进代次。Stop 封口后返回 `LifecycleClosed`，保持最后快照；连接上的瞬态 Faulted 本身不封锁仍开放的本地生命周期。2.0.3 的 throwing 写入口暂留，仅转发到唯一 typed 实现并转回拒绝异常。
+
+自定义策略不在发布时执行。已开始的 attempt 继续与自己捕获的 admission owner 结算；更新已启用的熔断器仍保留既有状态和样本，停用后重新启用才创建全新的熔断器。重试、deadline、物理连接和热路本身不变。
+
 ### Live client outbound request compression
 
 可选的 `SharpLink.Abstractions.ISharpLinkClientRequestCompressionControl` 只控制 Client 本地出站的 Request / StreamData。使用 `TryUpdateRequestCompressionPolicy(policy)` 时先校验参数，再返回 `UnsupportedByImplementation` 或调用该能力；已封口的内建 Client 返回 `LifecycleClosed`。2.0.3 的旧 throwing 写入口暂留并转发到同一份发布逻辑。重连期间的瞬态连接 Faulted 不是 Client 生命周期封口，只要 lifecycle 允许，旧写入口现在也可以更新本地策略。

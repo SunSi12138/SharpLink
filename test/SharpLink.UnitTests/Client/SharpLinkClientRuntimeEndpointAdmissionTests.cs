@@ -125,14 +125,22 @@ public sealed class SharpLinkClientRuntimeEndpointAdmissionTests
             Endpoint("runtime-admission-stop", 5004),
             transport);
         client.UpdateEndpointAdmissionPolicy(policy);
-        var before = client.GetEndpointAdmissionPolicySnapshot();
+        var control = (ISharpLinkClientEndpointAdmissionControl)client;
+        var before = control.GetEndpointAdmissionPolicySnapshot();
+        Ensure(client.TryUpdateEndpointAdmissionPolicy(policy).Succeeded &&
+               control.GetEndpointAdmissionPolicySnapshot() == before && policy.AcquireCount == 0,
+            "typed same-policy publication is a no-op and does not execute attempt policy code");
 
         await client.StopAsync();
 
         EnsureThrowsInvalidOperation(() => client.UpdateEndpointAdmissionPolicy(new RecordingAdmissionPolicy(52)));
         EnsureThrowsInvalidOperation(client.DisableEndpointAdmissionPolicy);
-        Ensure(client.GetEndpointAdmissionPolicySnapshot() == before,
-            "failed publication after Stop must leave the current generation unchanged");
+        Ensure(control.TryUpdateEndpointAdmissionPolicy(new RecordingAdmissionPolicy(53)).FailureCode ==
+               SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
+               client.TryDisableEndpointAdmissionPolicy().FailureCode ==
+               SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
+               control.GetEndpointAdmissionPolicySnapshot() == before,
+            "Stop closes typed and legacy writers without changing the current generation");
     }
 
     private static void EnsureThrowsInvalidOperation(Action action)

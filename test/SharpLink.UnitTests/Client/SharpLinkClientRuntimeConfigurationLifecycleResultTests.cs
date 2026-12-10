@@ -99,6 +99,13 @@ public sealed class SharpLinkClientRuntimeConfigurationLifecycleResultTests
                    retry.TryDisableRetry().Succeeded &&
                    retry.GetRetryPolicySnapshot().Kind == SharpLinkRetryPolicyKind.Disabled,
                 "legacy and typed retry updates accept an open lifecycle during transient connectivity Faulted");
+
+            var breaker = (ISharpLinkClientCircuitBreakerControl)client;
+            client.UpdateCircuitBreaker(new SharpLinkCircuitBreakerOptions());
+            Ensure(breaker.GetCircuitBreakerPolicySnapshot().Enabled &&
+                   breaker.TryDisableCircuitBreaker().Succeeded &&
+                   !breaker.GetCircuitBreakerPolicySnapshot().Enabled,
+                "legacy and typed endpoint circuit controls use true lifecycle, not physical Faulted");
         }
         finally
         {

@@ -192,6 +192,18 @@ namespace SharpLink.Abstractions
     {
         System.Threading.Tasks.ValueTask<System.ReadOnlyMemory<byte>> CreatePayloadAsync(System.Threading.CancellationToken cancellationToken);
     }
+    public interface ISharpLinkClientCircuitBreakerControl
+    {
+        SharpLink.Abstractions.SharpLinkCircuitBreakerPolicySnapshot GetCircuitBreakerPolicySnapshot();
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryDisableCircuitBreaker();
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateCircuitBreaker(SharpLink.Abstractions.ISharpLinkCircuitBreakerOptions options);
+    }
+    public interface ISharpLinkClientEndpointAdmissionControl
+    {
+        SharpLink.Abstractions.SharpLinkEndpointAdmissionPolicySnapshot GetEndpointAdmissionPolicySnapshot();
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryDisableEndpointAdmissionPolicy();
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateEndpointAdmissionPolicy(SharpLink.Abstractions.ISharpLinkEndpointAdmissionPolicy policy);
+    }
     public interface ISharpLinkClientHeartbeatControl
     {
         SharpLink.Abstractions.SharpLinkHeartbeatConfigurationSnapshot GetHeartbeatConfigurationSnapshot();

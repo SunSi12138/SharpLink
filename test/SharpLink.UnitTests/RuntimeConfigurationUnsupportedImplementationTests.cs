@@ -12,6 +12,17 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
     {
         ISharpLinkClient client = new CustomClient();
 
+        var breaker = client.TryUpdateCircuitBreaker(new UnobservedBreakerOptions());
+        var disableBreaker = client.TryDisableCircuitBreaker();
+        var disableAdmission = client.TryDisableEndpointAdmissionPolicy();
+        var nullBreaker = CaptureException(() => client.TryUpdateCircuitBreaker(null!));
+        var nullAdmission = CaptureException(() => client.TryUpdateEndpointAdmissionPolicy(null!));
+        Ensure(breaker.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
+               disableBreaker.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
+               disableAdmission.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
+               nullBreaker is ArgumentNullException && nullAdmission is ArgumentNullException,
+            "optional endpoint groups validate null and never touch unsupported user getters");
+
         var retry = client.TryUpdateRetryPolicy(new UnobservedRetryOptions());
         var disableRetry = client.TryDisableRetry();
         var nullRetry = CaptureException(() => client.TryUpdateRetryPolicy((ISharpLinkRetryOptions)null!));
@@ -135,6 +146,15 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
     {
         if (!condition)
             throw new Exception($"assert failed: {message}");
+    }
+
+    private sealed class UnobservedBreakerOptions : ISharpLinkCircuitBreakerOptions
+    {
+        public int MinimumThroughput => throw new InvalidOperationException("must not read unsupported options");
+        public double FailureRatio => throw new InvalidOperationException("must not read unsupported options");
+        public TimeSpan SamplingDuration => throw new InvalidOperationException("must not read unsupported options");
+        public TimeSpan BreakDuration => throw new InvalidOperationException("must not read unsupported options");
+        public int HalfOpenMaxCalls => throw new InvalidOperationException("must not read unsupported options");
     }
 
     private sealed class UnobservedRetryOptions : ISharpLinkRetryOptions

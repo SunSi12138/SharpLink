@@ -172,7 +172,7 @@ internal sealed partial class SharpLinkClient
         return SharpLinkRuntimeConfigurationUpdateResult.Success();
     }
 
-    internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateEndpointAdmissionPolicyCore(
+    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateEndpointAdmissionPolicyCore(
         ISharpLinkEndpointAdmissionPolicy policy)
     {
         ArgumentNullException.ThrowIfNull(policy);
@@ -205,7 +205,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    internal SharpLinkRuntimeConfigurationUpdateResult TryDisableEndpointAdmissionPolicyCore()
+    private SharpLinkRuntimeConfigurationUpdateResult TryDisableEndpointAdmissionPolicyCore()
     {
         lock (_stateGate)
         {
@@ -229,7 +229,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateCircuitBreakerCore(
+    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateCircuitBreakerCore(
         ISharpLinkCircuitBreakerOptions options)
     {
         var candidate = SharpLinkCircuitBreakerOptions.CopyValidated(options);
@@ -263,7 +263,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    internal SharpLinkRuntimeConfigurationUpdateResult TryDisableCircuitBreakerCore()
+    private SharpLinkRuntimeConfigurationUpdateResult TryDisableCircuitBreakerCore()
     {
         lock (_stateGate)
         {
