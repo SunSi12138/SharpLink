@@ -9,7 +9,8 @@ public sealed class DynamicAdmissionRuntimeControlTests
         await using var harness = await Harness.CreateAsync();
         var service = await harness.ClientA.PrepareTestServiceAsync<ITestService>();
         var publicServer = (ISharpLinkServer)harness.Server;
-        publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(1));
+        Ensure(publicServer.TryEnableAdmissionControl(options => options.Global.UseConcurrency(1)).Succeeded,
+            "typed enable must publish a generation for future RPCs");
         var program = harness.Server.CurrentAdmissionProgramForTests
             ?? throw new Exception("public enable must publish an admission program");
         var held = await program.Controller.AcquireAsync(
@@ -106,7 +107,8 @@ public sealed class DynamicAdmissionRuntimeControlTests
         try
         {
             await TestService.WaitForBlockingAddStartedAsync().WaitAsync(TimeSpan.FromSeconds(5));
-            publicServer.DisableAdmissionControl();
+            Ensure(publicServer.TryDisableAdmissionControl().Succeeded,
+                "typed disable must succeed during an active invocation");
             publicServer.DisableAdmissionControl();
             Ensure(original.IsRetired && !original.IsReclaimed && original.ActiveUses == 1,
                 "disable must retire the current program without cancelling its captured active request");

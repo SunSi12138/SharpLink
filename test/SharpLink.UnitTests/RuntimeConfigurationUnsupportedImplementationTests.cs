@@ -40,6 +40,16 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
         ISharpLinkServer server = new CustomServer();
 
         var result = server.TryDisableAdmissionControl();
+        var admissionConfigureCalls = 0;
+        var admissionEnable = server.TryEnableAdmissionControl(_ => admissionConfigureCalls++);
+        var admissionUpdate = server.TryUpdateAdmissionControl(_ => admissionConfigureCalls++);
+        var nullAdmissionConfigure = CaptureException(() => server.TryUpdateAdmissionControl(null!));
+        var legacyAdmission = CaptureException(() => server.EnableAdmissionControl(_ => admissionConfigureCalls++));
+        Ensure(admissionEnable.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
+               admissionUpdate.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
+               nullAdmissionConfigure is ArgumentNullException && legacyAdmission is NotSupportedException &&
+               admissionConfigureCalls == 0, "unsupported business admission validates null but never runs user code");
+
         var compression = server.TryUpdateResponseCompressionPolicy(new SharpLinkCompressionSendPolicy());
         var invalidCompression = CaptureException(() => server.TryUpdateResponseCompressionPolicy(
             new SharpLinkCompressionSendPolicy { MinimumSavingsRatio = double.NaN }));

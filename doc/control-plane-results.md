@@ -73,6 +73,12 @@ Server 也使用生命周期边界：Stop 封口前成功提交完整代次，�
 
 旧 `UpdateConnectionAdmission` 是同一发布的 throwing 转发。正常 Stop 的封口继续拒绝后续发布；内建实现也使 terminal Faulted 和发布串行，避免终止后还推进旧候选。更新目标不关闭或取消已有连接/握手，accept 与 handshake 仍使用原有原子读取和 lease 归还点。
 
+### Live business admission
+
+可选的 `SharpLink.Server.ISharpLinkServerAdmissionControl` 负责整份业务 admission policy 的启用、替换和停用，独立于连接、握手和 active-RPC 硬容量。原有 `TryEnableAdmissionControl`、`TryUpdateAdmissionControl` 和 `TryDisableAdmissionControl` 扩展通过该能力分派，不再要求 concrete Server。空 configure 是参数错误；未支持能力时返回 `UnsupportedByImplementation`，不会执行 configure。内建 Update 先确认已启用且未封口；Enable 与 Update 都在 registry 锁外执行 configure，配置校验和 configure 自身的异常仍会传播。
+
+更新只在捕获的启用代次仍然是当前代次时发布。更新遇到停用返回 `ModeConflict`，被另一启用代次取代返回 `PublicationConflict`；重复停用成功，重复启用冲突。正常 Stop 已封口时不允许写入：若 configure 执行期间 kernel 已封口，返回 `LifecycleClosed` 而不创建候选；若关闭发生在绑定或注册中，只处理 kernel 自身的关闭并回收未发布绑定；若候选已建，则在现有发布门拒绝并回收候选。2.0.3 的旧 throwing 写入口暂留，转发到同一 writer：已封口的旧 Update 现在也在准备候选之前拒绝。已开始的 RPC 仍持原 generation，未来捕获才观察到变更；速率、并发额度与分区 lineage 继续遵循原有所有权和发布顺序。
+
 ### Live client request-timeout fallback
 
 可选的 `SharpLink.Abstractions.ISharpLinkClientRequestTimeoutControl` 同时提供快照、`TryUpdateRequestTimeout` 和 `TryDisableRequestTimeout`。扩展方法先做公共参数检查，再返回 `UnsupportedByImplementation` 或调用相应能力。内建的旧 throwing 写入口只转发到同一份 typed 发布；在重连的连接瞬态 Faulted 中，只要真实 Client lifecycle 仍允许发布，旧写入口现在也可以写入。Stop 封口后拒绝，不改变当前 generation。

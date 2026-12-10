@@ -1,5 +1,11 @@
 namespace SharpLink.Server
 {
+    public interface ISharpLinkServerAdmissionControl
+    {
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryDisableAdmissionControl();
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryEnableAdmissionControl(System.Action<SharpLink.Server.SharpLinkAdmissionControlOptions> configure);
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateAdmissionControl(System.Action<SharpLink.Server.SharpLinkAdmissionControlOptions> configure);
+    }
     public interface ISharpLinkServerBuilder
     {
         SharpLink.Abstractions.ISharpLinkServer Build();

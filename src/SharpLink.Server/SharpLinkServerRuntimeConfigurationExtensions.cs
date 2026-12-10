@@ -62,23 +62,34 @@ public static class SharpLinkServerRuntimeConfigurationExtensions
     public static SharpLinkRuntimeConfigurationUpdateResult TryEnableAdmissionControl(
         this ISharpLinkServer server,
         Action<SharpLinkAdmissionControlOptions> configure)
-        => GetRuntime(server) is { } runtime
-            ? runtime.TryEnableAdmissionControlCore(configure)
+    {
+        ArgumentNullException.ThrowIfNull(server);
+        ArgumentNullException.ThrowIfNull(configure);
+        return server is ISharpLinkServerAdmissionControl runtime
+            ? runtime.TryEnableAdmissionControl(configure)
             : Unsupported(nameof(TryEnableAdmissionControl));
+    }
 
     /// <summary>Attempts to replace the enabled admission-control generation.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateAdmissionControl(
         this ISharpLinkServer server,
         Action<SharpLinkAdmissionControlOptions> configure)
-        => GetRuntime(server) is { } runtime
-            ? runtime.TryUpdateAdmissionControlCore(configure)
+    {
+        ArgumentNullException.ThrowIfNull(server);
+        ArgumentNullException.ThrowIfNull(configure);
+        return server is ISharpLinkServerAdmissionControl runtime
+            ? runtime.TryUpdateAdmissionControl(configure)
             : Unsupported(nameof(TryUpdateAdmissionControl));
+    }
 
     /// <summary>Attempts to disable admission control.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryDisableAdmissionControl(this ISharpLinkServer server)
-        => GetRuntime(server) is { } runtime
-            ? runtime.TryDisableAdmissionControlCore()
+    {
+        ArgumentNullException.ThrowIfNull(server);
+        return server is ISharpLinkServerAdmissionControl runtime
+            ? runtime.TryDisableAdmissionControl()
             : Unsupported(nameof(TryDisableAdmissionControl));
+    }
 
     /// <summary>Attempts to publish the server telemetry detail policy.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateTelemetryDetailPolicy(
