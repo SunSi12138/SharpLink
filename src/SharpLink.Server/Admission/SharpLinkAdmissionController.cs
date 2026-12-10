@@ -402,11 +402,32 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
             return ValueTask.FromResult(AdmissionDecision.Reject("draining", SharpLinkErrorCode.Unavailable));
 
         AdmissionPartitionRuntimeGeneration? partition = null;
+        var triedPartitionSlot = false;
+        AdmissionLimiterSlot failedSlot = default;
         if (_partitions is not null)
         {
             partition = _partitions.TryPin(context.Materialize(), _partitionStateBinding!.Value.Policy);
             if (partition is null)
                 return ValueTask.FromResult(AdmissionDecision.Reject("partition_capacity"));
+
+            // The pinned generation already owns its sole concurrency slot.
+            // Construct an AdmissionRequest only if this attempt needs the queue.
+            if (_global is null && _contracts.Count == 0 && _methods.Count == 0 &&
+                partition.Runtime is { SlotCount: 1, ConcurrencyState: not null } partitionRule)
+            {
+                var slot = partitionRule.SingleSlot;
+                if (AdmissionSingleSlot.TryAcquirePinnedPartition(_kernel, slot, ref partition, out var accepted))
+                    return ValueTask.FromResult(AdmissionDecision.Accept(accepted!));
+
+                if (!allowQueue || !CanQueueCalls)
+                {
+                    AdmissionPartitionRuntimeGeneration.ReleasePin(ref partition);
+                    return ValueTask.FromResult(AdmissionDecision.Reject(slot.Reason, slot.Scope));
+                }
+
+                triedPartitionSlot = true;
+                failedSlot = slot;
+            }
         }
 
         AdmissionRuleRuntime? singleRule = null;
@@ -417,11 +438,11 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
             return ValueTask.FromResult(AdmissionDecision.Accept(
                 new AdmissionLease(_kernel, Array.Empty<RateLimitLease?>(), partition: null)));
 
-        var acquired = request is null
+        AdmissionLease? lease = null;
+        if (!triedPartitionSlot && (request is null
             ? AdmissionSingleSlot.TryAcquire(_kernel, singleRule!.SingleSlot, null, null,
-                ref partition, out var lease, out var failedSlot)
-            : request.TryAcquire(_kernel, out lease, out failedSlot);
-        if (acquired)
+                ref partition, out lease, out failedSlot)
+            : request.TryAcquire(_kernel, out lease, out failedSlot)))
             return ValueTask.FromResult(AdmissionDecision.Accept(lease!));
 
         if (!allowQueue || !CanQueueCalls)

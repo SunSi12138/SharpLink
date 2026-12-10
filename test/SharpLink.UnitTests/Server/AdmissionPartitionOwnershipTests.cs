@@ -64,6 +64,40 @@ public sealed class AdmissionPartitionOwnershipTests
 
         await VerifyClockFailureDoesNotStallFinalPermitDrainAsync();
         await VerifyFailedRetirementReturnsUnpublishedPinAsync();
+        await VerifyPartitionOnlyQueueRetainsExactlyOneOwnerAsync();
+    }
+
+    private static async Task VerifyPartitionOnlyQueueRetainsExactlyOneOwnerAsync()
+    {
+        var options = new SharpLinkAdmissionControlOptions
+        {
+            MaxQueuedCalls = 1,
+            MaxQueuedBytes = 128,
+            MaxQueueDelay = TimeSpan.FromSeconds(5)
+        };
+        options.UsePartition(_ => "only", partition =>
+        {
+            partition.MaxPartitions = 1;
+            partition.UseConcurrency(1);
+        });
+        var context = new SharpLinkAdmissionContext(1, 2, RpcMethodKind.Unary, "connection", null, null);
+        await using var controller = SharpLinkAdmissionController.Create(options, []);
+        using var held = (await controller.AcquireAsync(context, 1, allowQueue: false, CancellationToken.None)).Lease
+            ?? throw new InvalidOperationException("A fresh partition must grant its first permit.");
+        var denied = await controller.AcquireAsync(context, 1, allowQueue: false, CancellationToken.None);
+        Ensure(!denied.IsAcquired && denied.Reason == "concurrency" && controller.ActivePermits == 1 &&
+               controller.QueuedCalls == 0, "a direct denial cannot steal the held permit or reserve a queue slot");
+
+        var pending = controller.AcquireAsync(context, 64, allowQueue: true, CancellationToken.None);
+        Ensure(!pending.IsCompleted && controller.QueuedCalls == 1 && controller.QueuedBytes == 64,
+            "a failed partition attempt can still link the original tracked request");
+        held.Dispose();
+        using var granted = (await pending.AsTask().WaitAsync(TimeSpan.FromSeconds(5))).Lease
+            ?? throw new InvalidOperationException("The queued request must acquire the released partition permit.");
+        Ensure(controller.ActivePermits == 1 && controller.QueuedCalls == 0 && controller.QueuedBytes == 0,
+            "the formerly queued call holds the only permit and leaves no queued accounting");
+        granted.Dispose();
+        Ensure(controller.ActivePermits == 0, "the last raw pin and logical permit both leave the owner");
     }
 
     private static async Task VerifyClockFailureDoesNotStallFinalPermitDrainAsync()

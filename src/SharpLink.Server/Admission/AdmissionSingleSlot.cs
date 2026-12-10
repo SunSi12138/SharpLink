@@ -6,6 +6,40 @@ namespace SharpLink.Server;
 
 internal static class AdmissionSingleSlot
 {
+    internal static bool TryAcquirePinnedPartition(
+        AdmissionStateKernel owner,
+        AdmissionLimiterSlot slot,
+        ref AdmissionPartitionRuntimeGeneration? partition,
+        out AdmissionLease? admissionLease)
+    {
+        RateLimitLease? physical = null;
+        try
+        {
+            physical = slot.Limiter.AttemptAcquire(1);
+            if (!physical.IsAcquired)
+            {
+                physical.Dispose();
+                admissionLease = null;
+                return false;
+            }
+
+            // Construct the new owner before transferring the raw pin out of the caller.
+            admissionLease = new AdmissionLease(owner, physical, partition);
+            partition = null;
+            return true;
+        }
+        catch
+        {
+            if (physical is { IsAcquired: true })
+            {
+                try { physical.Dispose(); }
+                catch { /* Keep the first failure while returning the unpublished pin. */ }
+            }
+            AdmissionPartitionRuntimeGeneration.ReleasePinPreservingFailure(ref partition);
+            throw;
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static bool TryAcquire(
         AdmissionStateKernel owner,
