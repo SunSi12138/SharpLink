@@ -181,7 +181,7 @@ public sealed class DynamicClusterRuntimeCharacterizationTests
 
             await client.StopAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(3));
 
-            Ensure(((SharpLinkClient)client).State == SharpLinkConnectionState.Stopped,
+            Ensure(client.ClusterState == SharpLinkClusterState.Stopped,
                 "stop must complete only after the reconnect worker exits");
             Ensure(factory.ConnectCount == 2,
                 "stop must prevent a cancelled reconnect worker from scheduling another dial");

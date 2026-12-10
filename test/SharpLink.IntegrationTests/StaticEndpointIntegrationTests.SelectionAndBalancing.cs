@@ -65,7 +65,7 @@ public sealed partial class StaticEndpointIntegrationTests
             Ensure(await service.PingAsync(1) == 2 && await service.GetEndpointIdAsync() == "second" &&
                    first.OpenBindings == 0 && second.OpenBindings == 1,
                 "later RPC uses the original prepared endpoint without implicitly binding the newly Ready endpoint");
-            Ensure(client.State == SharpLinkConnectionState.Ready, "selector failure must not change client state");
+            Ensure(client.ClusterState == SharpLinkClusterState.Ready, "selector failure must not change client state");
         }
         finally
         {
@@ -108,7 +108,7 @@ public sealed partial class StaticEndpointIntegrationTests
         await client.ConnectAsync();
         EnsureReadiness(
             await client.WaitForReadinessAsync(2).AsTask().WaitAsync(TimeSpan.FromSeconds(2)),
-            SharpLinkConnectionState.Ready,
+            SharpLinkClusterState.Ready,
             activeEndpoints: 2,
             readyEndpoints: 2,
             readyConnections: 2,
@@ -133,7 +133,7 @@ public sealed partial class StaticEndpointIntegrationTests
             $"cluster should fill only the configured global budget; observed {implementation.ReadyConnectionCount}");
         EnsureReadiness(
             client.GetReadinessSnapshot(),
-            SharpLinkConnectionState.Ready,
+            SharpLinkClusterState.Ready,
             activeEndpoints: 2,
             readyEndpoints: 2,
             readyConnections: 4,

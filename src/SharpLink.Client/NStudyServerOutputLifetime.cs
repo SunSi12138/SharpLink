@@ -11,6 +11,16 @@ internal sealed class NStudyServerOutputLifetime(
     private bool _dispatcherClaimed;
     private Func<ValueTask>? _closeDispatcher;
 
+    internal void RetainTypedExecution()
+    {
+        lock (_gate)
+        {
+            if (_consumerClosed)
+                throw new OperationCanceledException("The prepared output consumer has already exited.");
+            _owners++;
+        }
+    }
+
     internal void ClaimDispatcher()
     {
         lock (_gate)
