@@ -12,6 +12,14 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
     {
         ISharpLinkClient client = new CustomClient();
 
+        var retry = client.TryUpdateRetryPolicy(new UnobservedRetryOptions());
+        var disableRetry = client.TryDisableRetry();
+        var nullRetry = CaptureException(() => client.TryUpdateRetryPolicy((ISharpLinkRetryOptions)null!));
+        Ensure(retry.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
+               disableRetry.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
+               nullRetry is ArgumentNullException,
+            "retry opt-out checks null but never evaluates an unsupported implementation's options getters");
+
         var heartbeat = client.TryUpdateHeartbeat(TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10));
         var interval = client.TryUpdateHeartbeatInterval(TimeSpan.FromSeconds(5));
         var timeout = client.TryUpdateHeartbeatTimeout(TimeSpan.FromSeconds(10));
@@ -127,6 +135,14 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
     {
         if (!condition)
             throw new Exception($"assert failed: {message}");
+    }
+
+    private sealed class UnobservedRetryOptions : ISharpLinkRetryOptions
+    {
+        public int MaxAttempts => throw new InvalidOperationException("must not read unsupported options");
+        public TimeSpan InitialBackoff => throw new InvalidOperationException("must not read unsupported options");
+        public TimeSpan MaxBackoff => throw new InvalidOperationException("must not read unsupported options");
+        public double JitterRatio => throw new InvalidOperationException("must not read unsupported options");
     }
 
     private sealed class CustomClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient

@@ -218,6 +218,14 @@ namespace SharpLink.Abstractions
         SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryDisableRequestTimeout();
         SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateRequestTimeout(System.TimeSpan timeout);
     }
+    public interface ISharpLinkClientRetryControl
+    {
+        SharpLink.Abstractions.SharpLinkRetryPolicySnapshot GetRetryPolicySnapshot();
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryDisableRetry();
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateRetryPolicy(SharpLink.Abstractions.ISharpLinkRetryOptions options);
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateRetryPolicy(SharpLink.Abstractions.ISharpLinkRetryPolicy policy);
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateRetryPolicy(SharpLink.Abstractions.ISharpLinkRetryPolicy policy, SharpLink.Abstractions.ISharpLinkRetryOptions limits);
+    }
     public interface ISharpLinkClientTopologyReadiness
     {
         SharpLink.Abstractions.SharpLinkClientReadinessSnapshot GetReadinessSnapshot();

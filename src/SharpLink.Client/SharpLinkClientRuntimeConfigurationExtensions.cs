@@ -41,32 +41,48 @@ public static class SharpLinkClientRuntimeConfigurationExtensions
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateRetryPolicy(
         this ISharpLinkClient client,
         ISharpLinkRetryOptions options)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryUpdateRetryPolicyCore(options)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentNullException.ThrowIfNull(options);
+        return client is ISharpLinkClientRetryControl runtime
+            ? runtime.TryUpdateRetryPolicy(SharpLinkClient.ClientRetrySettings.CopyValidated(options))
             : Unsupported(nameof(TryUpdateRetryPolicy));
+    }
 
     /// <summary>Attempts to publish a custom retry policy with default limits.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateRetryPolicy(
         this ISharpLinkClient client,
         ISharpLinkRetryPolicy policy)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryUpdateRetryPolicyCore(policy)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentNullException.ThrowIfNull(policy);
+        return client is ISharpLinkClientRetryControl runtime
+            ? runtime.TryUpdateRetryPolicy(policy)
             : Unsupported(nameof(TryUpdateRetryPolicy));
+    }
 
     /// <summary>Attempts to publish a custom retry policy with explicit limits.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateRetryPolicy(
         this ISharpLinkClient client,
         ISharpLinkRetryPolicy policy,
         ISharpLinkRetryOptions limits)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryUpdateRetryPolicyCore(policy, limits)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentNullException.ThrowIfNull(policy);
+        ArgumentNullException.ThrowIfNull(limits);
+        return client is ISharpLinkClientRetryControl runtime
+            ? runtime.TryUpdateRetryPolicy(policy, SharpLinkClient.ClientRetrySettings.CopyValidated(limits))
             : Unsupported(nameof(TryUpdateRetryPolicy));
+    }
 
     /// <summary>Attempts to disable retry publication.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryDisableRetry(this ISharpLinkClient client)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryDisableRetryCore()
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        return client is ISharpLinkClientRetryControl runtime
+            ? runtime.TryDisableRetry()
             : Unsupported(nameof(TryDisableRetry));
+    }
 
     /// <summary>Attempts to publish the complete heartbeat configuration.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeat(

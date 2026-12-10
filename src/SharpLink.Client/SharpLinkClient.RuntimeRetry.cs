@@ -1,6 +1,6 @@
 namespace SharpLink.Client;
 
-internal sealed partial class SharpLinkClient
+internal sealed partial class SharpLinkClient : ISharpLinkClientRetryControl
 {
     private ClientRetryGeneration? _retryGeneration;
 
@@ -25,68 +25,35 @@ internal sealed partial class SharpLinkClient
     }
 
     public void UpdateRetryPolicy(ISharpLinkRetryOptions options)
-    {
-        var settings = ClientRetrySettings.CopyValidated(options);
-        PublishRetryGeneration(SharpLinkRetryPolicyKind.BuiltIn, settings, policy: null);
-    }
+        => ThrowIfRetryPublicationRejected(TryUpdateRetryPolicyCore(options));
 
     public void UpdateRetryPolicy(ISharpLinkRetryPolicy policy)
-    {
-        ArgumentNullException.ThrowIfNull(policy);
-        PublishRetryGeneration(
-            SharpLinkRetryPolicyKind.Custom,
-            ClientRetrySettings.Default,
-            policy);
-    }
+        => ThrowIfRetryPublicationRejected(TryUpdateRetryPolicyCore(policy));
 
     public void UpdateRetryPolicy(ISharpLinkRetryPolicy policy, ISharpLinkRetryOptions limits)
-    {
-        ArgumentNullException.ThrowIfNull(policy);
-        var settings = ClientRetrySettings.CopyValidated(limits);
-        PublishRetryGeneration(SharpLinkRetryPolicyKind.Custom, settings, policy);
-    }
+        => ThrowIfRetryPublicationRejected(TryUpdateRetryPolicyCore(policy, limits));
 
     public void DisableRetry()
-        => PublishRetryGeneration(
-            SharpLinkRetryPolicyKind.Disabled,
-            default,
-            policy: null);
+        => ThrowIfRetryPublicationRejected(TryDisableRetryCore());
 
-    private void PublishRetryGeneration(
-        SharpLinkRetryPolicyKind kind,
-        ClientRetrySettings settings,
-        ISharpLinkRetryPolicy? policy)
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientRetryControl.TryUpdateRetryPolicy(ISharpLinkRetryOptions options)
+        => TryUpdateRetryPolicyCore(options);
+
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientRetryControl.TryUpdateRetryPolicy(ISharpLinkRetryPolicy policy)
+        => TryUpdateRetryPolicyCore(policy);
+
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientRetryControl.TryUpdateRetryPolicy(
+        ISharpLinkRetryPolicy policy,
+        ISharpLinkRetryOptions limits)
+        => TryUpdateRetryPolicyCore(policy, limits);
+
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientRetryControl.TryDisableRetry()
+        => TryDisableRetryCore();
+
+    private static void ThrowIfRetryPublicationRejected(SharpLinkRuntimeConfigurationUpdateResult result)
     {
-        lock (_stateGate)
-        {
-            var state = DialPhase;
-            if (Volatile.Read(ref _stopStarted) != 0 ||
-                state is ClientDialPhase.Draining or
-                    ClientDialPhase.Stopped or
-                    ClientDialPhase.Faulted)
-            {
-                throw new InvalidOperationException(
-                    $"Retry policy cannot be updated while the client is {state}.");
-            }
-
-            var current = CaptureRetryGeneration();
-            if (current.Kind == kind &&
-                current.Settings == settings &&
-                ReferenceEquals(current.Policy, policy))
-            {
-                return;
-            }
-            if (current.Generation == ulong.MaxValue)
-                throw new InvalidOperationException("Retry policy generation is exhausted.");
-
-            Volatile.Write(
-                ref _retryGeneration,
-                new ClientRetryGeneration(
-                    current.Generation + 1,
-                    kind,
-                    settings,
-                    policy));
-        }
+        if (!result.Succeeded)
+            throw new InvalidOperationException(result.Message ?? "Retry policy publication was rejected.");
     }
 
     private ClientRetryGeneration CaptureRetryGeneration()
@@ -128,7 +95,7 @@ internal sealed partial class SharpLinkClient
         int MaxAttempts,
         TimeSpan InitialBackoff,
         TimeSpan MaxBackoff,
-        double JitterRatio)
+        double JitterRatio) : ISharpLinkRetryOptions
     {
         internal static ClientRetrySettings Default { get; } = new(
             3,

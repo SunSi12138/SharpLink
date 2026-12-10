@@ -92,6 +92,13 @@ public sealed class SharpLinkClientRuntimeConfigurationLifecycleResultTests
             Ensure(heartbeatPolicy.Interval == TimeSpan.FromSeconds(8) &&
                    heartbeatPolicy.Timeout == TimeSpan.FromSeconds(25),
                 "legacy heartbeat publication uses the same open lifecycle and preserves the other value");
+
+            var retry = (ISharpLinkClientRetryControl)client;
+            client.UpdateRetryPolicy(new SharpLinkRetryOptions { MaxAttempts = 2 });
+            Ensure(retry.GetRetryPolicySnapshot().Kind == SharpLinkRetryPolicyKind.BuiltIn &&
+                   retry.TryDisableRetry().Succeeded &&
+                   retry.GetRetryPolicySnapshot().Kind == SharpLinkRetryPolicyKind.Disabled,
+                "legacy and typed retry updates accept an open lifecycle during transient connectivity Faulted");
         }
         finally
         {
