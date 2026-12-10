@@ -100,6 +100,7 @@ internal sealed partial class SharpLinkClient
                     SharpLinkTelemetry.RecordClientAttempt();
                 }
                 var attemptScope = StartClientAttemptTelemetry(control, method, attempt);
+                SharpLinkRetryDecision decision;
                 try
                 {
                     var response = await InvokeUnaryRetryAttemptAsync(
@@ -125,7 +126,6 @@ internal sealed partial class SharpLinkClient
                     if (attempt == generation.Settings.MaxAttempts)
                         throw;
 
-                    SharpLinkRetryDecision decision;
                     try
                     {
                         decision = outcome is null
@@ -140,26 +140,29 @@ internal sealed partial class SharpLinkClient
                     EnsureLogicalCallProgress(control);
                     if (!decision.ShouldRetry)
                         throw;
-                    SharpLinkTelemetry.RecordClientRetry();
-                    if (decision.Delay < TimeSpan.Zero)
-                    {
-                        throw new SharpLinkException(
-                            SharpLinkErrorCode.FailedPrecondition,
-                            "The retry policy returned a negative delay.");
-                    }
-                    var delay = decision.Delay;
-                    if (outcome?.RetryAfter is { } admissionDelay && admissionDelay > delay)
-                        delay = admissionDelay;
-                    if (delay == TimeSpan.Zero)
-                    {
-                        EnsureLogicalCallProgress(control);
-                        continue;
-                    }
-
-                    await DelayForRetryOrAdmissionAsync(
-                        delay, control.Deadline, cancellationToken).ConfigureAwait(false);
-                    EnsureLogicalCallProgress(control);
                 }
+
+                // Only the decision crosses the asynchronous wait. Terminal errors are
+                // rethrown in the synchronous handler that caught them.
+                SharpLinkTelemetry.RecordClientRetry();
+                if (decision.Delay < TimeSpan.Zero)
+                {
+                    throw new SharpLinkException(
+                        SharpLinkErrorCode.FailedPrecondition,
+                        "The retry policy returned a negative delay.");
+                }
+                var delay = decision.Delay;
+                if (outcome?.RetryAfter is { } admissionDelay && admissionDelay > delay)
+                    delay = admissionDelay;
+                if (delay == TimeSpan.Zero)
+                {
+                    EnsureLogicalCallProgress(control);
+                    continue;
+                }
+
+                await DelayForRetryOrAdmissionAsync(
+                    delay, control.Deadline, cancellationToken).ConfigureAwait(false);
+                EnsureLogicalCallProgress(control);
             }
 
             throw new SharpLinkException(SharpLinkErrorCode.Internal, "Retry exhausted without an attempt result.");
