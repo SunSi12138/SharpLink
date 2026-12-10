@@ -4,7 +4,7 @@ namespace SharpLink.Server;
 
 internal sealed partial class AdmissionRateState
 {
-    private sealed class Counter : IAdmissionRateWaiterOwner
+    private sealed partial class Counter : IAdmissionRateWaiterOwner
     {
         private readonly Lock _gate = new();
         private readonly TimeProvider _timeProvider;
@@ -130,7 +130,7 @@ internal sealed partial class AdmissionRateState
             if (!ReferenceEquals(source._fixedCounter, this) || !ReferenceEquals(target._fixedCounter, this))
                 throw new InvalidOperationException("Dynamic FixedWindow transition crossed logical counters.");
 
-            AdmissionRateWaiter? granted = null;
+            IAdmissionRateWaiter? granted = null;
             try
             {
                 lock (_gate)
@@ -153,7 +153,7 @@ internal sealed partial class AdmissionRateState
             if (Volatile.Read(ref policy._fixedLifecycleState) == FixedPublished)
                 return;
 
-            AdmissionRateWaiter? granted = null;
+            IAdmissionRateWaiter? granted = null;
             try
             {
                 lock (_gate)
@@ -185,12 +185,14 @@ internal sealed partial class AdmissionRateState
             }
         }
 
-        internal ValueTask<RateLimitLease> AcquireAsync(CancellationToken cancellationToken)
+        internal ValueTask<RateLimitLease> AcquireAsync(
+            CancellationToken cancellationToken,
+            bool forAdmission)
         {
             if (cancellationToken.IsCancellationRequested)
                 return ValueTask.FromCanceled<RateLimitLease>(cancellationToken);
 
-            AdmissionRateWaiter waiter;
+            IAdmissionRateWaiter waiter;
             lock (_gate)
             {
                 if (_disposed != 0)
@@ -204,7 +206,9 @@ internal sealed partial class AdmissionRateState
                     return ValueTask.FromResult<RateLimitLease>(AdmissionRateLeases.Acquired);
                 }
 
-                waiter = new AdmissionRateWaiter(this, cancellationToken);
+                waiter = forAdmission
+                    ? RentAdmissionWaiterLocked(cancellationToken)
+                    : new AdmissionRateWaiter(this, cancellationToken);
                 _waiters.Enqueue(waiter);
                 try
                 {
@@ -218,13 +222,14 @@ internal sealed partial class AdmissionRateState
                 }
             }
 
-            waiter.RegisterCancellation();
-            return new ValueTask<RateLimitLease>(waiter.Task);
+            if (forAdmission)
+                BeforeWaiterRegistrationForTests?.Invoke();
+            return waiter.RegisterAndGetReceipt();
         }
 
         internal void ReleaseView()
         {
-            AdmissionRateWaiter? failed = null;
+            IAdmissionRateWaiter? failed = null;
             ITimer? timer = null;
             lock (_gate)
             {
@@ -235,6 +240,8 @@ internal sealed partial class AdmissionRateState
 
                 _disposed = 1;
                 _pendingPolicy = null;
+                _idleAdmissionWaiters = null;
+                _idleAdmissionWaiterCount = 0;
                 failed = _waiters.DetachAll();
                 timer = _timer;
                 _timer = null;
@@ -267,7 +274,7 @@ internal sealed partial class AdmissionRateState
             return TimeSpan.FromTicks(Math.Max(1, (long)Math.Ceiling(scaled)));
         }
 
-        private void PublishLocked(AdmissionRateState policy, long now, out AdmissionRateWaiter? granted)
+        private void PublishLocked(AdmissionRateState policy, long now, out IAdmissionRateWaiter? granted)
         {
             granted = null;
             var lifecycleState = Volatile.Read(ref policy._fixedLifecycleState);
@@ -358,11 +365,11 @@ internal sealed partial class AdmissionRateState
             }
         }
 
-        private void GrantWaitersLocked(long now, out AdmissionRateWaiter? grantedHead)
+        private void GrantWaitersLocked(long now, out IAdmissionRateWaiter? grantedHead)
         {
             grantedHead = null;
             AdvanceLocked(now);
-            AdmissionRateWaiter? grantedTail = null;
+            IAdmissionRateWaiter? grantedTail = null;
             while (!_waiters.IsEmpty && _consumed < _activeLimit)
             {
                 var waiter = _waiters.Dequeue();
@@ -404,7 +411,7 @@ internal sealed partial class AdmissionRateState
 
         private void OnTimer()
         {
-            AdmissionRateWaiter? granted = null;
+            IAdmissionRateWaiter? granted = null;
             try
             {
                 lock (_gate)
@@ -420,9 +427,9 @@ internal sealed partial class AdmissionRateState
             }
         }
 
-        void IAdmissionRateWaiterOwner.CancelRateWaiter(AdmissionRateWaiter waiter) => CancelWaiter(waiter);
+        void IAdmissionRateWaiterOwner.CancelRateWaiter(IAdmissionRateWaiter waiter) => CancelWaiter(waiter);
 
-        private void CancelWaiter(AdmissionRateWaiter waiter)
+        private void CancelWaiter(IAdmissionRateWaiter waiter)
         {
             var removed = false;
             try

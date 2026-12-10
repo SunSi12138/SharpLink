@@ -561,7 +561,7 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
             }
 
             var services = registrationsByContract.ToFrozenDictionary();
-            var logger = plan.LoggerFactory.CreateLogger<SharpLinkServer>();
+            var logger = ResolveServerLogger(plan.LoggerFactory);
             var connectionAdmission = new ServerConnectionAdmission(
                 plan.ConnectionAdmissionOptions.MaxConcurrentConnections,
                 plan.ConnectionAdmissionOptions.MaxConcurrentHandshakes);
@@ -608,6 +608,11 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
             throw new System.Diagnostics.UnreachableException();
         }
     }
+
+    internal static ILogger<SharpLinkServer> ResolveServerLogger(ILoggerFactory factory)
+        => ReferenceEquals(factory, NullLoggerFactory.Instance)
+            ? NullLogger<SharpLinkServer>.Instance
+            : factory.CreateLogger<SharpLinkServer>();
 
     private static ServerServiceRegistrationPlanEntry[] CompileServicePlan(
         IReadOnlyList<ISharpLinkGeneratedAssemblyManifest> manifests,
