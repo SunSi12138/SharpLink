@@ -1,0 +1,62 @@
+name: Temporary PR 1177 configured endpoint observer pressure
+on:
+  push:
+    branches: [validation/pr1177-endpoint-cas-2f8a309c]
+permissions:
+  contents: read
+jobs:
+  same-machine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      STOCK: eb34e234666f30b9ea3cf4871b6fb70731f528ed
+      CANDIDATE: 2f8a309cb2526a0e266d60fd8b6651930c2c6d2a
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Build exact stock and candidate with the same temporary fixture
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/endpoint-observer-evidence"
+          mkdir -p "$out"
+          { echo "$STOCK $CANDIDATE"; uname -a; lscpu; dotnet --list-runtimes; } > "$out/host.txt"
+          git worktree add --detach "$RUNNER_TEMP/product-A" "$STOCK"
+          git worktree add --detach "$RUNNER_TEMP/product-B" "$CANDIDATE"
+          for arm in A B; do
+            tree="$RUNNER_TEMP/product-$arm"
+            proj="$tree/test/SharpLink.Benchmarks"
+            cp eng/perf/tmp-pr1177-observer/EndpointObserverPaired.cs "$proj/"
+            python3 - "$proj/Program.cs" <<'PY'
+          import sys
+          import pathlib
+          p = pathlib.Path(sys.argv[1])
+          s = p.read_text()
+          old = "public static async Task Main(string[] args)\n    {"
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, old + """
+                  if (args is ["--validate-endpoint-observer", ..])
+                  {
+                      await EndpointObserverPaired.RunAsync(args[1..]);
+                      return;
+                  }
+          """))
+          PY
+            (cd "$tree" && dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -f net10.0 -c Release)
+          done
+      - name: Same affinity and endpoint admission at c24 and beyond the 32 cached observers
+        run: |
+          set -euo pipefail
+          python3 eng/perf/tmp-pr1177-observer/run_paired.py \
+            --stock "$RUNNER_TEMP/product-A/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" \
+            --candidate "$RUNNER_TEMP/product-B/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" \
+            --output "$RUNNER_TEMP/endpoint-observer-evidence"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: pr1177-same-runner-c24-c64
+          path: ${{ runner.temp }}/endpoint-observer-evidence
+          retention-days: 14
