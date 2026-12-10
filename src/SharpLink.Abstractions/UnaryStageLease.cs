@@ -23,11 +23,11 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
     private bool _abandoned;
     private bool _detachedResults;
     private TaskCompletionSource? _drained;
-    private ISharpLinkUnaryInterceptor[]? _stages;
+    private UnaryInterceptorStage[]? _stages;
     private SharpLinkUnaryCallContext _context;
     private TTerminal _terminal;
 
-    internal static ValueTask<TResponse> Run(ISharpLinkUnaryInterceptor[] stages,
+    internal static ValueTask<TResponse> Run(UnaryInterceptorStage[] stages,
         TRequest request, SharpLinkUnaryCallContext context, TTerminal terminal, bool detachedResults)
     {
         var lease = Rent(stages.Length + 1);
@@ -130,7 +130,7 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
                 completed = pending.IsCompleted;
             }
             if (completed)
-                result = pending.GetAwaiter().GetResult();
+                result = TransformResponse(stage, pending.GetAwaiter().GetResult());
         }
         catch (Exception failure)
         {
@@ -159,6 +159,20 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private static async ValueTask<TResponse> AwaitPooledTerminalAsync(ValueTask<TResponse> pending)
         => await pending.ConfigureAwait(false);
+
+    private TResponse TransformResponse(int stage, TResponse result)
+    {
+        var stages = _stages!;
+        if (stage == stages.Length || stages[stage].Response is not { } interceptor)
+            return result;
+
+        var context = _context;
+        // A late physical success still drains, but must not call a success hook after the call stopped waiting.
+        if (context.CancellationToken.IsCancellationRequested ||
+            (context.Call.Deadline.HasValue && context.Call.Clock is { } clock && context.Call.Deadline.IsExpired(clock)))
+            return result;
+        return interceptor.OnResponse(result, context);
+    }
 
     private ValueTask<TResponse> CompleteInline(int stage, TResponse result, Exception? failure)
     {

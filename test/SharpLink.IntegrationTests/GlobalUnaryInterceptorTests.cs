@@ -3,7 +3,7 @@ using System.Threading.Tasks.Sources;
 
 namespace SharpLink.IntegrationTests;
 
-public sealed class GlobalUnaryInterceptorTests
+public sealed partial class GlobalUnaryInterceptorTests
 {
     [Test]
     [Arguments(false)]

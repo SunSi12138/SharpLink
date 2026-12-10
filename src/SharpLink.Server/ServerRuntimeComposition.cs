@@ -8,7 +8,7 @@ namespace SharpLink.Server;
 internal sealed class ServerRuntimeComposition
 {
     private readonly ISharpLinkServerInterceptor[] _interceptors;
-    internal ISharpLinkUnaryInterceptor[] UnaryInterceptors { get; init; } = [];
+    internal UnaryInterceptorStage[] UnaryInterceptors { get; init; } = [];
     private readonly IReadOnlyList<ISharpLinkGeneratedAssemblyManifest> _staticManifests;
 
     internal ServerRuntimeComposition(

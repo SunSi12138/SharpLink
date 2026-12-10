@@ -1,6 +1,7 @@
 namespace SharpLink.Abstractions;
 
-/// <summary>Intercepts generated Unary calls on the Client or Server where it is registered.</summary>
+/// <summary>Compatibility interface for the original typed Unary registration.</summary>
+/// <remarks>New interceptors can implement <see cref="ISharpLinkInterceptor"/>.</remarks>
 public interface ISharpLinkUnaryInterceptor
 {
     /// <summary>Returns a local result, or returns or awaits the continuation result.</summary>

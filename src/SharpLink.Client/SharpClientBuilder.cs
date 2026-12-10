@@ -9,7 +9,7 @@ public sealed partial class SharpClientBuilder
     private readonly object _configurationGate = new();
     private readonly SharpLinkRuntimeContextBuilder _runtimeContextBuilder = new();
     private readonly List<ISharpLinkClientInterceptor> _interceptors = [];
-    private readonly List<ISharpLinkUnaryInterceptor> _unaryInterceptors = [];
+    private readonly List<UnaryInterceptorStage> _unaryInterceptors = [];
     private readonly SharpLinkConnectionPoolOptions _connectionPool = new();
     private readonly SharpLinkClusterOptions _cluster = new();
     private readonly SharpLinkRetryOptions _retry = new();
@@ -89,7 +89,31 @@ public sealed partial class SharpClientBuilder
     public SharpClientBuilder AddUnaryInterceptor(ISharpLinkUnaryInterceptor interceptor)
     {
         ArgumentNullException.ThrowIfNull(interceptor);
-        Configure(() => _unaryInterceptors.Add(interceptor));
+        Configure(() => _unaryInterceptors.Add(new(interceptor)));
+        return this;
+    }
+
+    /// <summary>Adds a typed around interceptor to all generated Unary calls on the built Client.</summary>
+    public SharpClientBuilder AddTypedInterceptor(ISharpLinkInterceptor interceptor)
+    {
+        ArgumentNullException.ThrowIfNull(interceptor);
+        Configure(() => _unaryInterceptors.Add(new(interceptor)));
+        return this;
+    }
+
+    /// <summary>Adds a request transform to all generated Unary calls on the built Client.</summary>
+    public SharpClientBuilder AddRequestInterceptor(ISharpLinkRequestInterceptor interceptor)
+    {
+        ArgumentNullException.ThrowIfNull(interceptor);
+        Configure(() => _unaryInterceptors.Add(new(interceptor)));
+        return this;
+    }
+
+    /// <summary>Adds a response transform to generated Unary calls with a successful payload on the built Client.</summary>
+    public SharpClientBuilder AddResponseInterceptor(ISharpLinkResponseInterceptor interceptor)
+    {
+        ArgumentNullException.ThrowIfNull(interceptor);
+        Configure(() => _unaryInterceptors.Add(new(interceptor)));
         return this;
     }
 

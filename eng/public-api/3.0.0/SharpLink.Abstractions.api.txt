@@ -232,6 +232,10 @@ namespace SharpLink.Abstractions
         System.Reflection.Assembly OwnerAssembly { get; }
         System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.SharpLinkGeneratedClusterAssemblyRoute> Routes { get; }
     }
+    public interface ISharpLinkInterceptor
+    {
+        System.Threading.Tasks.ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(TRequest request, SharpLink.Abstractions.SharpLinkUnaryCallContext context, SharpLink.Abstractions.SharpLinkUnaryNext<TRequest, TResponse> next);
+    }
     public interface ISharpLinkMultiClusterClient : System.IAsyncDisposable
     {
         SharpLink.Abstractions.SharpLinkClientLifecycleState LifecycleState { get; }
@@ -259,6 +263,14 @@ namespace SharpLink.Abstractions
     public interface ISharpLinkReferencedCodecDependencyManifest
     {
         System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.SharpLinkReferencedCodecDependency> ReferencedCodecDependencies { get; }
+    }
+    public interface ISharpLinkRequestInterceptor
+    {
+        TRequest OnRequest<TRequest>(TRequest request, SharpLink.Abstractions.SharpLinkUnaryCallContext context);
+    }
+    public interface ISharpLinkResponseInterceptor
+    {
+        TResponse OnResponse<TResponse>(TResponse response, SharpLink.Abstractions.SharpLinkUnaryCallContext context);
     }
     public interface ISharpLinkRetryOptions
     {

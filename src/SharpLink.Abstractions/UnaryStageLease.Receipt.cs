@@ -94,7 +94,7 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>
 
             TResponse result = default!;
             Exception? failure = null;
-            try { result = invocation.GetAwaiter().GetResult(); }
+            try { result = owner.TransformResponse(stage, invocation.GetAwaiter().GetResult()); }
             catch (Exception exception) { failure = exception; }
 
             owner.CloseStage(stage);

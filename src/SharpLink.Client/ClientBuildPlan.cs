@@ -168,7 +168,7 @@ internal sealed class ClientRuntimeResources
 internal sealed class ClientBuildPlan
 {
     private readonly ISharpLinkClientInterceptor[] _interceptors;
-    internal ISharpLinkUnaryInterceptor[] UnaryInterceptors { get; init; } = [];
+    internal UnaryInterceptorStage[] UnaryInterceptors { get; init; } = [];
     private int _materializationState;
 
     internal ClientBuildPlan(

@@ -81,6 +81,9 @@ namespace SharpLink.Server
         public SharpLinkServerBuilder() { }
         public SharpLink.Abstractions.IServerTransportListener? Transport { get; }
         public SharpLink.Server.SharpLinkServerBuilder AddInterceptor(SharpLink.Abstractions.ISharpLinkServerInterceptor interceptor) { }
+        public SharpLink.Server.SharpLinkServerBuilder AddRequestInterceptor(SharpLink.Abstractions.ISharpLinkRequestInterceptor interceptor) { }
+        public SharpLink.Server.SharpLinkServerBuilder AddResponseInterceptor(SharpLink.Abstractions.ISharpLinkResponseInterceptor interceptor) { }
+        public SharpLink.Server.SharpLinkServerBuilder AddTypedInterceptor(SharpLink.Abstractions.ISharpLinkInterceptor interceptor) { }
         public SharpLink.Server.SharpLinkServerBuilder AddUnaryInterceptor(SharpLink.Abstractions.ISharpLinkUnaryInterceptor interceptor) { }
         public SharpLink.Server.SharpLinkServerBuilder AllowUnauthenticated() { }
         public SharpLink.Server.SharpLinkServerBuilder AllowUnencrypted() { }

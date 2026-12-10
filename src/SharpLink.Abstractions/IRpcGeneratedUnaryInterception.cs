@@ -38,17 +38,26 @@ public interface IRpcGeneratedUnaryTerminal<TRequest, TResponse>
 [EditorBrowsable(EditorBrowsableState.Never)]
 public sealed class RpcGeneratedUnaryInterceptors
 {
-    private readonly ISharpLinkUnaryInterceptor[] _stages;
+    private readonly UnaryInterceptorStage[] _stages;
+    private readonly UnaryInterceptorStage[] _acknowledgementStages;
     private readonly bool _detachedResults;
 
-    internal RpcGeneratedUnaryInterceptors(ISharpLinkUnaryInterceptor[] stages, bool detachedResults = false)
-        => (_stages, _detachedResults) = (stages, detachedResults);
+    internal RpcGeneratedUnaryInterceptors(UnaryInterceptorStage[] stages, bool detachedResults = false)
+    {
+        _stages = stages;
+        // An ACK has no business response. Omit response-only stages altogether, even for an ACK with a request payload.
+        _acknowledgementStages = Array.Exists(stages, static stage => stage.IsResponseOnly)
+            ? Array.FindAll(stages, static stage => !stage.IsResponseOnly) : stages;
+        _detachedResults = detachedResults;
+    }
 
     /// <summary>Runs the registered chain with the generated request and terminal types.</summary>
     public ValueTask<TResponse> InvokeAsync<TRequest, TResponse, TTerminal>(
         TRequest request, SharpLinkUnaryCallContext context, TTerminal terminal)
         where TTerminal : struct, IRpcGeneratedUnaryTerminal<TRequest, TResponse>
-        => UnaryStageLease<TRequest, TResponse, TTerminal>.Run(_stages, request, context, terminal, _detachedResults);
+        => UnaryStageLease<TRequest, TResponse, TTerminal>.Run(
+            context.Method.HasResponsePayload ? _stages : _acknowledgementStages,
+            request, context, terminal, _detachedResults);
 
     /// <summary>Projects an acknowledgement into the Unary result slot without adding a wire payload.</summary>
     public static async ValueTask<byte> ReadAcknowledgementAsync(ValueTask completion)

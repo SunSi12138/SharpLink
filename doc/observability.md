@@ -14,30 +14,56 @@ Server interceptor 可做授权、审计、租户策略或异常边界。带响�
 
 Interceptor 按注册顺序进入、逆序退出。不要在单例 interceptor 中保存某次调用 context；context 生命周期只覆盖调用。
 
-## 全局泛型 Unary Interceptor
+## 全局强类型拦截器
 
-在 Client 或 Server 的 builder 上依次调用 `AddUnaryInterceptor`，该实例的所有生成式 Unary 调用都使用这条链。
-RPC 契约不需要加标注或逐方法注册。旧鉴权、审计拦截器在外层，拒绝时不会进入内层 typed 链。
+Client 和 Server 使用同一组接口。只需要改请求或成功响应时，分别用 `AddRequestInterceptor` 或
+`AddResponseInterceptor`；需要等待、短路或同时处理两端时，用 `AddTypedInterceptor`。
+配置对该实例的所有生成式 Unary 生效，不改 RPC 契约，也不逐方法注册。
 
 ```csharp
-public sealed class ForwardUnary : ISharpLinkUnaryInterceptor
+using System.Runtime.CompilerServices;
+using SharpLink.Abstractions;
+
+// Both builders expose the same three typed registration methods.
+clientBuilder.AddRequestInterceptor(new TrimText())
+    .AddTypedInterceptor(new Forward())
+    .AddResponseInterceptor(new TrimText());
+serverBuilder.AddResponseInterceptor(new TrimText());
+
+public sealed class Forward : ISharpLinkInterceptor
 {
     public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
         TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         => next.InvokeAsync(request);
 }
 
-clientBuilder.AddUnaryInterceptor(new ForwardUnary());
-serverBuilder.AddUnaryInterceptor(new ForwardUnary());
+public sealed class TrimText : ISharpLinkRequestInterceptor, ISharpLinkResponseInterceptor
+{
+    public TRequest OnRequest<TRequest>(TRequest request, SharpLinkUnaryCallContext context) => Trim(request);
+    public TResponse OnResponse<TResponse>(TResponse response, SharpLinkUnaryCallContext context) => Trim(response);
+
+    private static T Trim<T>(T value)
+    {
+        if (typeof(T) == typeof(string))
+        {
+            ref var text = ref Unsafe.As<T, string?>(ref value);
+            text = text?.Trim();
+        }
+        return value;
+    }
+}
 ```
 
-透明阶段直接返回 `next.InvokeAsync(request)`。阶段也可以传入同类型的替换请求，或不调用 `next`，直接返回本地结果。
-拦截器负责保证在本阶段结束前最多调用一次 `next`；调用后须返回或等待其结果，不要丢弃。方法、metadata、取消令牌和
-剩余期限由 `context` 提供，不能通过替换请求改写。
+请求 hook 同步返回原请求或同类型替换，框架自动继续。响应 hook 只处理下游正常返回的业务结果，自动返回原值或同类型替换；
+不接收错误、已取消或超过期限的结果，也不接收没有业务响应的 ACK。混合注册时按注册顺序进入、逆序返回。已进入的外层
+响应 hook 可以处理成功的本地短路结果；短路之后的内层不会进入。
 
-单业务参数保留原类型；多个业务参数保持内部值类型，不进入公共契约。启用 typed 链的一端需要用同版生成器
-重新生成本地代理或服务桩，wire 不变，也不要求另一端启用。ACK 仍没有响应 payload；OneWay 和流式调用继续
-使用原调用路径。
+只有 `ISharpLinkInterceptor` 有 `next`；它由使用者保证在本阶段结束前最多调用一次，调用后须返回或等待其结果。
+三个接口使用相同的只读调用上下文，替换 payload 不会改写原方法、metadata、取消令牌或期限。
+旧的 `AddUnaryInterceptor` 继续可用，在同一条强类型链中按注册位置执行；旧 `AddInterceptor` 的鉴权、审计等仍在外层，拒绝时不进入内层。
+
+单业务参数保留原类型；多参数仍由内部值类型承载。启用强类型链的一端使用支持它的生成代理或服务桩，wire 不变，
+也不要求另一端启用。ACK 可以有业务请求，但没有业务响应；OneWay 和流式调用继续走原调用路径。
 
 ## 业务异常
 
