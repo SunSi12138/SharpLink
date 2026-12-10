@@ -170,16 +170,23 @@ internal sealed partial class SharpLinkServer
         }
 
         var lease = acquisition.Result;
-        if (allowScopedContinuation && !registration.HasModule &&
-            registration.Lifetime == SharpLinkServiceLifetime.Call && lease.RequiresDisposal &&
+        if (allowScopedContinuation && registration.Lifetime == SharpLinkServiceLifetime.Call && lease.RequiresDisposal &&
             !hasRequestStreams && inputDrain.IsEmpty && !ExecutionContext.IsFlowSuppressed() &&
             !registration.ContractType.IsCollectible && !lease.Service.GetType().IsCollectible)
         {
-            var started = StartStaticCallWithLeaseAsync(execute, lease, session, connection.GeneratedBridge,
-                requestId, arguments, output, cancellationToken, context, invocationMethod).GetAwaiter().GetResult();
-            handoff.DeferredStaticScope = started.Scope;
-            handoff.HasStaticCallScope = started.Scope.Context is not null || !started.Invocation.IsCompleted;
-            return started.Invocation;
+            var runtimeScope = registration.HasModule;
+            if (!runtimeScope || (invocationMethod.TypedInterceptors is null &&
+                callState is not null && executionLease.IsAcquired &&
+                registration.Module is { Assembly.IsCollectible: false }))
+            {
+                var started = StartScopedCallWithLeaseAsync(execute, lease, session, connection.GeneratedBridge,
+                    requestId, arguments, output, cancellationToken, context, invocationMethod).GetAwaiter().GetResult();
+                handoff.DeferredServiceScope = started.Scope;
+                var hasScopeTail = started.Scope.Context is not null || !started.Invocation.IsCompleted;
+                handoff.HasStaticCallScope = !runtimeScope && hasScopeTail;
+                handoff.HasRuntimeCallScope = runtimeScope && hasScopeTail;
+                return started.Invocation;
+            }
         }
 
         return InvokeAcquiredServiceAsync(
