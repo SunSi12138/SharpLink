@@ -80,12 +80,12 @@ public sealed class Temporary1179OwnershipTests
         for (var iteration = 0; iteration < 2; iteration++)
         {
             var invocation = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(preparedClient, prepared: prepared);
-            var first = await WaitForBoundRequestAsync(transport, slot: 0);
+            var first = await WaitForProbeRequestAsync(transport);
             Check(!invocation.IsCompleted && ReferenceEquals(predecessor, Activity.Current), "launch mutated caller context or was not truly pending");
             Check(Volatile.Read(ref preparedClient.Temporary1179SampledLaunches) == 1,
                 "the product preparation path did not distinguish the two sampling modes");
             await InjectErrorAsync(transport, first, SharpLinkErrorCode.Unavailable);
-            var second = await WaitForBoundRequestAsync(transport, slot: 0);
+            var second = await WaitForProbeRequestAsync(transport);
             await transport.Connection.InjectInt32ResponseAsync(unchecked((long)second.RequestId));
             var timeout = Stopwatch.StartNew();
             while (!invocation.IsCompleted && timeout.Elapsed < TimeSpan.FromSeconds(5)) await Task.Delay(1);
@@ -95,6 +95,13 @@ public sealed class Temporary1179OwnershipTests
             _ = await invocation;
             Volatile.Write(ref sample, (int)ActivitySamplingResult.PropagationData);
         }
+    }
+
+    private static async Task<ProtocolV2FrameHeader> WaitForProbeRequestAsync(TestClientTransportFactory transport)
+    {
+        var frame = await transport.Connection.WaitForSentFrame(ProtocolV2FrameType.Request)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        return frame.Header;
     }
 
     private static void Check(bool condition, string message)
