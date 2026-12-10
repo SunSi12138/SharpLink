@@ -323,7 +323,10 @@ internal sealed partial class RpcSession
                             // rechecks the original batch window; only the last timer slice
                             // under the same policy can expire it.
                             var delay = remaining > MaximumTimerDelay ? MaximumTimerDelay : remaining;
-                            var woke = await _wakeup.WaitForPumpAsync(_timeProvider, delay).ConfigureAwait(false);
+                            var wait = _wakeup.WaitForBatchAsync(_timeProvider, delay, policy.MaxLatency, out var reusable);
+                            var woke = await wait.ConfigureAwait(false);
+                            if (reusable && woke)
+                                _wakeup.DisarmReusablePositiveWait();
                             if (ReferenceEquals(policy, _flushPolicyState.Capture()) &&
                                 !woke && remaining <= MaximumTimerDelay)
                             {
@@ -363,6 +366,7 @@ internal sealed partial class RpcSession
                 _progressQueue.Writer.TryComplete();
                 _normalQueue.Writer.TryComplete();
                 _flushPolicyState.UnregisterChanged(_flushPolicyChanged);
+                _wakeup.DisposeReusablePositiveWait();
                 try { DrainTerminalFrames(pending, terminalException); }
                 catch (Exception ex) when (flushCleanupFailure is not null)
                 {
@@ -516,13 +520,8 @@ internal sealed partial class RpcSession
             {
                 Interlocked.Add(ref _queuedBytes, -frame.Length);
                 SharpLinkTelemetry.AddSendQueueBytes(-frame.Length);
-                if (completeFlushWaiter)
-                {
-                    if (exception is null)
-                        frame.FlushCompletion?.TrySetResult(true);
-                    else
-                        frame.FlushCompletion?.TrySetException(exception);
-                }
+                if (completeFlushWaiter && frame.HasEmissionObservation)
+                    frame.CompleteEmission(exception);
                 PulseCapacityWaiters();
                 // This belongs to the pump's existing lifetime. There is no detached task,
                 // and no admission lock is held while the pending-call owner completes it.

@@ -133,7 +133,8 @@ internal sealed class ServiceRegistration : IAsyncDisposable
                 prepared.Descriptor != method)
                 throw new InvalidOperationException("The private registration needs exact generated method facts.");
             methods.Add(method.MethodId, new(method, slot, !HasModule && Lifetime == SharpLinkServiceLifetime.Singleton &&
-                method.Kind == RpcMethodKind.Unary && prepared.CanOmitCallContext, prepared.UsesCallContextValue));
+                method.Kind == RpcMethodKind.Unary && prepared.CanOmitCallContext,
+                prepared.UsesCallContextValue, prepared.SupportsUnaryInterception));
             metricIdentities[slot] = new RpcMetricIdentity(method);
             executors[slot++] = prepared.Execute;
         }
@@ -525,7 +526,7 @@ internal readonly struct ServiceLease : IAsyncDisposable
     internal object Service { get; }
     internal bool RequiresDisposal => _scope is not null || _moduleLease.IsAcquired;
 
-    // Each lease's cleanup is consumed once by its physical owner, even after cancellation.
+    // The physical owner consumes each cleanup receipt once, including after cancellation.
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     public async ValueTask DisposeAsync()
     {

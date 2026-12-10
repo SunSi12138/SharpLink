@@ -201,7 +201,7 @@ public sealed class SharpLinkClientSessionRefreshTests
         catch (TimeoutException exception)
         {
             throw new InvalidOperationException(
-                $"{topology} refresh did not start a replacement; ready={client.ReadyConnectionCount}, connects={factory.ConnectCount}, state={client.State}",
+                $"{topology} refresh did not start a replacement; ready={client.ReadyConnectionCount}, connects={factory.ConnectCount}, state={client.ClusterState}",
                 exception);
         }
     }
@@ -221,7 +221,7 @@ public sealed class SharpLinkClientSessionRefreshTests
         catch (TimeoutException exception)
         {
             throw new InvalidOperationException(
-                $"{topology} replacement became transport-ready but did not commit its eligibility cut; ready={client.ReadyConnectionCount}, connects={factory.ConnectCount}, state={client.State}",
+                $"{topology} replacement became transport-ready but did not commit its eligibility cut; ready={client.ReadyConnectionCount}, connects={factory.ConnectCount}, state={client.ClusterState}",
                 exception);
         }
         finally
@@ -244,7 +244,7 @@ public sealed class SharpLinkClientSessionRefreshTests
         }
 
         throw new InvalidOperationException(
-            $"{topology} topology did not publish the expected Ready connection count; expected={expected}, actual={client.ReadyConnectionCount}, state={client.State}");
+            $"{topology} topology did not publish the expected Ready connection count; expected={expected}, actual={client.ReadyConnectionCount}, state={client.ClusterState}");
     }
 
     private static void Ensure(bool condition, string message)

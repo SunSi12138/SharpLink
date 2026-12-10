@@ -119,6 +119,8 @@ public sealed partial class RpcGenerator : IIncrementalGenerator
                     InvalidRpcMethodKind.ContractMember => UnsupportedContractMemberRule,
                     InvalidRpcMethodKind.OnewayReturn => InvalidOnewayReturnRule,
                     InvalidRpcMethodKind.InheritedSignatureConflict => ConflictingInheritedRpcSignatureRule,
+                    InvalidRpcMethodKind.UnaryRequestProjection => InvalidUnaryRequestProjectionRule,
+                    InvalidRpcMethodKind.WireOverloadCollision => ConflictingWireOverloadsRule,
                     _ => InvalidReturnTypeRule
                 };
                 var diagnostic = Diagnostic.Create(

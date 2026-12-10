@@ -137,6 +137,7 @@ internal readonly record struct ServerServiceRegistrationPlanEntry(
 internal sealed class ServerBuildPlan
 {
     private readonly ISharpLinkServerInterceptor[] _interceptors;
+    internal UnaryInterceptorStage[] UnaryInterceptors { get; init; } = [];
     private readonly ServerServiceRegistrationPlanEntry[] _services;
     private int _materializationState;
 

@@ -60,6 +60,9 @@ internal sealed partial class RpcSession
     /// Set when the frame never reached the queue. The packet has already been returned to the pool
     /// on that path, so the caller must not return it again.
     /// </param>
+    /// <param name="useInputHeadReceipt">Uses the single-consumer receipt of a generated input pump.</param>
+    /// <param name="directCompletion">Exclusive physical completion owner for a plain timed OneWay.
+    /// The caller waits on that owner instead of the returned value.</param>
     /// <returns><c>true</c> when the frame is in the send queue.</returns>
     internal bool TryEnqueuePreparedFrame(
         IRpcByteBufferWriter packet,
@@ -67,7 +70,9 @@ internal sealed partial class RpcSession
         CancellationToken cancellationToken,
         IRequestEmissionFailureObserver? failureObserver,
         out ValueTask emission,
-        out Exception? rejection)
+        out Exception? rejection,
+        bool useInputHeadReceipt = false,
+        IFrameFlushCompletion? directCompletion = null)
     {
         emission = default;
         rejection = null;
@@ -83,21 +88,31 @@ internal sealed partial class RpcSession
             return false;
         }
 
-        var completion = observeEmission
+        // A queued frame owns exactly one receipt. Only generated input heads can
+        // use the cancellable receipt; a plain timed OneWay already owns its direct slot.
+        var inputHead = directCompletion is null && observeEmission && useInputHeadReceipt &&
+                         cancellationToken.CanBeCanceled && failureObserver is null
+            ? new InputHeadEmission()
+            : null;
+        var completion = observeEmission && inputHead is null && directCompletion is null
             ? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)
             : null;
-        var result = pump.TryEnqueue(CreateFrame(
-            packet,
-            forceFlush: false,
-            flushCompletion: completion,
-            failureObserver));
+        var frame = directCompletion is null
+            ? CreateFrame(packet, forceFlush: false, flushCompletion: completion, failureObserver, inputHead)
+            : OwnedFrame.WithDirectCompletion(
+                packet, forceFlush: false, directCompletion, IsProtocolProgressFrame(packet.WrittenSpan));
+        var result = pump.TryEnqueue(frame);
         if (result != SendEnqueueResult.Accepted)
         {
             rejection = CreateSendEnqueueFailure(result);
             return false;
         }
 
-        if (completion is not null)
+        if (inputHead is not null)
+        {
+            emission = inputHead.Wait(cancellationToken);
+        }
+        else if (completion is not null)
         {
             // The pump already owns completion; only a cancellable caller needs a separate wait.
             emission = cancellationToken.CanBeCanceled

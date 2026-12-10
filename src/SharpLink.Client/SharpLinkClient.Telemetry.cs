@@ -16,7 +16,8 @@ internal sealed partial class SharpLinkClient
         ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
         CancellationToken cancellationToken,
-        RpcMetricIdentity? metricIdentity)
+        RpcMetricIdentity? metricIdentity,
+        UnaryModuleLifetime? unaryLifetime)
     {
         var detailMode = control.TelemetryDetailMode;
         var scope = SharpLinkTelemetry.StartClientCall(method, metricIdentity);
@@ -28,14 +29,15 @@ internal sealed partial class SharpLinkClient
             {
                 invocation = InvokeUnaryInterceptedAsync(
                     method, request, requestCodec, responseCodec, interceptors, control, cancellationToken,
-                    CanPoolUnaryInterceptorChain<TRequest, TResponse>(control.Deadline, _runtimeContext.TimeProvider));
+                    CanPoolUnaryInterceptorChain<TRequest, TResponse>(control.Deadline, _runtimeContext.TimeProvider),
+                    unaryLifetime);
                 // ObserveCallAsync below always consumes the inner result, even
                 // if it has already completed or the public caller abandons it.
             }
             else
             {
-                invocation = InvokeUnaryWithOptionalRetryAsync(
-                    method, request, requestCodec, responseCodec, control, cancellationToken);
+                invocation = InvokeConfiguredUnaryAsync(
+                    method, request, requestCodec, responseCodec, control, cancellationToken, unaryLifetime);
                 // Only the result type closes the pooled state machine. A collectible result
                 // must not enter the builder's thread-static cache (dotnet/runtime#134983).
                 // Reuse the existing observer for an enabled retry with no actual Activity.
