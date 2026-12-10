@@ -222,7 +222,10 @@ internal sealed partial class RpcSession
         var ownsWriter = true;
         try
         {
-            await AcquireStreamSendCreditAsync(requestId, streamId, creditBytes, terminalToken).ConfigureAwait(false);
+            // This qualified serial producer consumes the inner receipt before
+            // publishing or advancing, independently of the outer pooled receipt.
+            await AcquireStreamSendCreditAsync(requestId, streamId, creditBytes, terminalToken,
+                allowSizedCreditSlot: true).ConfigureAwait(false);
             creditAcquired = true;
             PublishClientSizedChunkCore(requestId, streamId, item, sizedCodec, encodedBytes,
                 deadline, timeProvider, terminalToken, ref sizedSnapshot, ref writer, ref ownsWriter);

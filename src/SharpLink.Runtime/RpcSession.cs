@@ -111,12 +111,13 @@ internal sealed partial class RpcSession
         long requestId,
         ushort streamId,
         int encodedBytes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allowSizedCreditSlot = false)
     {
         var controller = Volatile.Read(ref _protocolState).FlowController;
         return controller is null
             ? ValueTask.CompletedTask
-            : controller.AcquireSendCreditAsync(requestId, streamId, encodedBytes, cancellationToken);
+            : controller.AcquireSendCreditAsync(requestId, streamId, encodedBytes, cancellationToken, allowSizedCreditSlot);
     }
 
     internal void ReturnUnsentStreamCredit(long requestId, ushort streamId, int encodedBytes)

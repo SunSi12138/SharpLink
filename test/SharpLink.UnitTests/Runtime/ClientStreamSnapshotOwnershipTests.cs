@@ -103,11 +103,12 @@ public class ClientStreamSnapshotOwnershipTests
                 default, TimeProvider.System, cancellation.Token,
                 RpcSession.ClientSizedCreditMode<int>.ForSerialGeneratedProducer(creditPath != CreditPath.Ordinary));
             if (expectPublished && !holdCredit)
-                Ensure(send.IsCompletedSuccessfully, "immediate credit must publish without suspending");
+                Ensure(send.IsCompletedSuccessfully && ChargedSlots(controller) == 0,
+                    "immediate credit must publish without renting either pending owner");
             if (holdCredit)
             {
                 Ensure(!send.IsCompleted && controller.PendingSendCreditWaiterCount == 1 &&
-                    codec.Writer is null && codec.ReleaseCalls == 0,
+                    ChargedSlots(controller) == 1 && codec.Writer is null && codec.ReleaseCalls == 0,
                     "a real pending send must retain its snapshot without renting a writer");
                 if (creditPath == CreditPath.CancelPending)
                     cancellation.Cancel();
@@ -178,6 +179,10 @@ public class ClientStreamSnapshotOwnershipTests
             await input.Writer.CompleteAsync();
         }
     }
+
+    private static int ChargedSlots(StreamFlowController controller)
+        => (int)typeof(StreamFlowController).GetField("_chargedSizedCreditSlots", BindingFlags.Instance |
+            BindingFlags.NonPublic)!.GetValue(controller)!;
 
     private static StreamFlowController GetFlowController(RpcSession session)
     {
