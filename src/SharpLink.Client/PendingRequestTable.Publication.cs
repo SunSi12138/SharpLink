@@ -41,6 +41,7 @@ partial class PendingRequestTable
     /// frame on every other path.
     /// </param>
     /// <param name="binding">Private N-profile route captured before building the frame, when present.</param>
+    /// <param name="useInputHeadReceipt">Uses the single-consumer receipt of a generated input pump.</param>
     /// <returns><c>true</c> when the frame reached the send queue.</returns>
     public bool TryPublishRequest(
         long id,
@@ -51,7 +52,8 @@ partial class PendingRequestTable
         IRequestEmissionFailureObserver? failureObserver,
         out ValueTask emission,
         out Exception? rejection,
-        NStudyClientRoute? binding = null)
+        NStudyClientRoute? binding = null,
+        bool useInputHeadReceipt = false)
     {
         emission = default;
         rejection = null;
@@ -84,9 +86,9 @@ partial class PendingRequestTable
                 // or deferred send is what produced a cancel for a Request the peer never received.
                 var published = binding is not null
                     ? session.TryEnqueueNStudyRequest(binding, writer, observeEmission, cancellationToken,
-                        failureObserver, out emission, out rejection)
+                        failureObserver, out emission, out rejection, useInputHeadReceipt)
                     : session.TryEnqueuePreparedFrame(writer, observeEmission, cancellationToken,
-                        failureObserver, out emission, out rejection);
+                        failureObserver, out emission, out rejection, useInputHeadReceipt);
                 if (!published)
                 {
                     emission = default;

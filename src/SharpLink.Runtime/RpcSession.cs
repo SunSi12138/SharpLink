@@ -44,6 +44,7 @@ internal sealed partial class RpcSession
     private readonly ITransportConnection _transport;
     internal EndPoint? LocalEndPoint => _transport.LocalEndPoint;
     internal EndPoint? RemoteEndPoint => _transport.RemoteEndPoint;
+    internal bool IsPlainTcp => _transport is StreamTransportConnection { IsPlainTcp: true };
     private SessionTerminal? _terminal;
     private int _cleanupStarted;
     private int _stopped;
@@ -110,12 +111,13 @@ internal sealed partial class RpcSession
         long requestId,
         ushort streamId,
         int encodedBytes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allowSizedCreditSlot = false)
     {
         var controller = Volatile.Read(ref _protocolState).FlowController;
         return controller is null
             ? ValueTask.CompletedTask
-            : controller.AcquireSendCreditAsync(requestId, streamId, encodedBytes, cancellationToken);
+            : controller.AcquireSendCreditAsync(requestId, streamId, encodedBytes, cancellationToken, allowSizedCreditSlot);
     }
 
     internal void ReturnUnsentStreamCredit(long requestId, ushort streamId, int encodedBytes)
@@ -361,13 +363,15 @@ internal sealed partial class RpcSession
         IRpcByteBufferWriter packet,
         bool forceFlush,
         TaskCompletionSource<bool>? flushCompletion,
-        IRequestEmissionFailureObserver? failureObserver = null)
+        IRequestEmissionFailureObserver? failureObserver = null,
+        InputHeadEmission? inputHead = null)
         => new(
             packet,
             forceFlush,
             flushCompletion,
             IsProtocolProgressFrame(packet.WrittenSpan),
-            failureObserver);
+            failureObserver,
+            inputHead);
 
     private static void ObserveAbandonedFlushCompletion(Task flushCompletion)
         => _ = ObserveAbandonedFlushCompletionAsync(flushCompletion);
