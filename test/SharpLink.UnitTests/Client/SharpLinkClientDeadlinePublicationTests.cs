@@ -459,10 +459,13 @@ public sealed class SharpLinkClientDeadlinePublicationTests
                 cancellationToken: default, prepared).AsTask();
 
             await emissionEntered.WaitAsync(TimeSpan.FromSeconds(5));
+            var drain = (ISharpLinkClientDrainInspector)client;
+            Ensure(!invocation.IsCompleted && drain.ActiveCallCount == 1, "the stalled send still owns the logical count");
             timeProvider.Advance(TimeSpan.FromSeconds(5));
             var failure = await CaptureSharpLinkExceptionAsync(invocation).WaitAsync(TimeSpan.FromSeconds(5));
             Ensure(failure.Code == SharpLinkErrorCode.DeadlineExceeded,
                 "a timed plain OneWay must fail its caller at its own deadline");
+            Ensure(drain.ActiveCallCount == 0, "deadline releases the logical count while the pump still owns the frame");
 
             // Nothing else tracks this shape, so the caller owns telling the peer to stop. The Request is
             // already in the send queue ahead of the cancel, so the peer reads them in that order.
@@ -486,6 +489,43 @@ public sealed class SharpLinkClientDeadlinePublicationTests
             stall.Set();
             await client.StopAsync();
         }
+        await VerifyTimedPlainOneWayReleasesAfterPhysicalEmissionAsync();
+    }
+
+    private static async Task VerifyTimedPlainOneWayReleasesAfterPhysicalEmissionAsync()
+    {
+        var transport = new TestClientTransportFactory();
+        await using var client = ClientBuilderTestHelper.Build(transport);
+        await client.ConnectAsync();
+        var prepared = await PrepareCallAsync(client, transport);
+        var drain = (ISharpLinkClientDrainInspector)client;
+        var method = MethodWithTimeout(RpcMethodKind.OneWay, methodId: 311, TimeSpan.FromSeconds(30));
+        var request = default(RpcEmptyRequest);
+        var streams = default(RpcNoClientStreams);
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        try
+        {
+            _ = client.InvokeOneWay(method, in request, RpcEmptyRequestCodec.Instance, in streams,
+                metadata: null, cancellationToken: cancelled.Token, prepared);
+            throw new InvalidOperationException("A pre-cancelled caller must never enter the send path.");
+        }
+        catch (OperationCanceledException exception) when (exception.CancellationToken == cancelled.Token) { }
+        Ensure(drain.ActiveCallCount == 0, "cancellation before entry must not take logical ownership");
+
+        using var stall = new ManualResetEventSlim(initialState: false);
+        var entered = StallNextEmission(transport, stall);
+        try
+        {
+            var invocation = client.InvokeOneWay(method, in request, RpcEmptyRequestCodec.Instance, in streams,
+                metadata: null, cancellationToken: default, prepared).AsTask();
+            await entered.WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(!invocation.IsCompleted && drain.ActiveCallCount == 1, "the accepted frame has not physically emitted");
+            stall.Set();
+            await invocation.WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(drain.ActiveCallCount == 0, "physical success releases the logical count exactly once");
+        }
+        finally { stall.Set(); }
     }
 
     [Test]
@@ -623,6 +663,8 @@ public sealed class SharpLinkClientDeadlinePublicationTests
 
         var failure = await CaptureSharpLinkExceptionAsync(invocation).WaitAsync(TimeSpan.FromSeconds(5));
         Ensure(failure.Code == SharpLinkErrorCode.ResourceExhausted, "the normal send queue must refuse the frame");
+        Ensure(((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0,
+            "early publication failure releases the logical count exactly once");
         var field = typeof(ClientConnection).GetField("_oneWayDeadlineWaiter",
             BindingFlags.Instance | BindingFlags.NonPublic);
         var waiter = field?.GetValue(GetOnlyReadyConnection(client)) as PlainOneWayDeadlineWaiter
