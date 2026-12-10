@@ -22,6 +22,7 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
     private long _version;
     private bool _abandoned;
     private bool _detachedResults;
+    private bool _needsProgressCheck;
     private TaskCompletionSource? _drained;
     private UnaryInterceptorStage[]? _stages;
     private SharpLinkUnaryCallContext _context;
@@ -38,6 +39,10 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
             lease._detachedResults = detachedResults;
             lease._stages = stages;
             lease._context = context;
+            // Only skip checks whose constraints are absent from the immutable call snapshot.
+            lease._needsProgressCheck = context.CancellationToken.CanBeCanceled ||
+                (context.Call.Clock is not null && context.Call.Deadline.HasValue) ||
+                context.Call.Authentication?.ExpiresAt.HasValue == true;
             lease._terminal = terminal;
             lease._liveStages[0] = true;
         }
@@ -117,7 +122,8 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
         bool completed;
         try
         {
-            _context.EnsureProgress();
+            if (_needsProgressCheck)
+                _context.EnsureProgress();
             var stages = _stages!;
             pending = stage == stages.Length
                 ? _terminal.InvokeAsync(request)
