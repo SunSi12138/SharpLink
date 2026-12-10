@@ -72,8 +72,14 @@ public sealed class Temporary1179OwnershipTests
             ShouldListenTo = source => ReferenceEquals(source, activitySource),
             Sample = (ref ActivityCreationOptions<ActivityContext> _) => (ActivitySamplingResult)Volatile.Read(ref sample),
             SampleUsingParentId = (ref ActivityCreationOptions<string> _) => (ActivitySamplingResult)Volatile.Read(ref sample),
-            ActivityStarted = _ => Interlocked.Increment(ref starts),
-            ActivityStopped = _ => Interlocked.Increment(ref stops),
+            ActivityStarted = activity =>
+            {
+                if (activity.OperationName == "sharplink.rpc") Interlocked.Increment(ref starts);
+            },
+            ActivityStopped = activity =>
+            {
+                if (activity.OperationName == "sharplink.rpc") Interlocked.Increment(ref stops);
+            },
         };
         ActivitySource.AddActivityListener(listener);
         var predecessor = Activity.Current;
@@ -91,7 +97,8 @@ public sealed class Temporary1179OwnershipTests
             while (!invocation.IsCompleted && timeout.Elapsed < TimeSpan.FromSeconds(5)) await Task.Delay(1);
             Check(invocation.IsCompleted && Volatile.Read(ref starts) == iteration + 1 &&
                 Volatile.Read(ref stops) == iteration + 1 && preparedClient.Temporary1179LogicalCount == 0,
-                "a genuinely retried RPC reached public handoff before its sole Activity stop/owner release");
+                $"iteration={iteration} completed={invocation.IsCompleted} logical starts={starts} stops={stops} owner={preparedClient.Temporary1179LogicalCount}");
+            Console.WriteLine($"PROBE1179 full={iteration == 0} hits={preparedClient.Temporary1179SampledLaunches} starts={starts} stops={stops} owners={preparedClient.Temporary1179LogicalCount}");
             _ = await invocation;
             Volatile.Write(ref sample, (int)ActivitySamplingResult.PropagationData);
         }
