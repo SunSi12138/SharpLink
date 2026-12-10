@@ -119,16 +119,23 @@ internal sealed partial class SharpLinkServer
             var moduleCancellation = preparation.ModuleCancellation;
             if (admissionProgram is not null && !admissionGranted)
             {
+                var descriptor = facts.Descriptor;
+                // Inline plain unary has neither an admission wait nor a consumer of
+                // the private invocation token. Still track the original terminal state.
+                bool needsInvocationToken = admissionProgram.Controller.CanQueueCalls ||
+                    descriptor.Kind != RpcMethodKind.Unary || descriptor.HasClientStreams ||
+                    isCompressed || (flags & ProtocolV2FrameFlags.Cancellable) != 0 ||
+                    moduleCancellation.CanBeCanceled;
                 admittedCallState = CreateAdmissionWaitState(
                     connection,
                     requestId,
                     request.RpcDeadline,
                     serverLoopToken,
                     moduleCancellation,
-                    requestCancellationMap);
+                    requestCancellationMap,
+                    needsInvocationToken);
                 admittedCallState.AttachAdmissionProgramUse(admissionProgram);
                 ownsAdmissionProgramUse = false;
-                var descriptor = facts.Descriptor;
                 if (descriptor.HasClientStreams)
                     admittedCallState.SetEarlyInputStreamCount(descriptor.ClientStreamCount);
                 ValueTask<AdmissionDecision> admissionTask;
