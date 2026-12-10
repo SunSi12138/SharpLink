@@ -51,6 +51,12 @@ Runtime update 的 publication 不变量与 throwing API 相同：候选必须�
 
 Custom implementation 不会因为调用 structured path 而抛 `NotSupportedException` 作为正常分支。扩展方法会返回 `UnsupportedByImplementation`；如果 custom implementation 需要自己的 live-update capability，应提供对应的显式 contract，而不是依赖 built-in runtime 类型转换或异常消息。
 
+### Live session flush policy
+
+Client 和 Server 使用同一个可选能力 `SharpLink.Runtime.ISharpLinkRpcSessionFlushControl`。它与生命周期接口分离：第三方实现只在确实能原子更新自己管理的 session 时才实现它。仅用 Client / Server 包的应用可以通过它们依赖的 Runtime 包访问此接口及快照类型；不必引用 concrete runtime 类型。如果只持有 `ISharpLinkClient` 或 `ISharpLinkServer`，继续用对应的 `TryUpdateRpcSessionFlushPolicy` 扩展方法；未实现能力时返回 `UnsupportedByImplementation`。读取快照前可用 `is ISharpLinkRpcSessionFlushControl` 检查能力，原读取扩展仍对不支持的实现抛 `NotSupportedException`。
+
+从 2.0.3 迁移时，将 throwing 的 `UpdateRpcSessionFlushPolicy(size, latency)` 换成 `TryUpdateRpcSessionFlushPolicy(size, latency)`，并按 `FailureCode` 处理拒绝；旧写入口本阶段仍保留，仅转发到同一份 publication 实现。size/latency 不为正时仍抛参数异常；同一组配置不推进 generation，封口后的拒绝也不改变快照。Client 正在重连时，短暂的连接 `State.Faulted` 并不是 lifecycle 封口；若 lifecycle 仍为 Running，可以继续发布配置。旧 throwing 写入口现在也遵循同一个边界，不再因连接的瞬态 Faulted 单独拒绝。
+
 ## Desired-session publication and rolling refresh
 
 Desired-session publication 同样遵循上述边界。`ISharpLinkServer.PublishDesiredSessionAsync(...)` 保留为 throwing convenience API；对 orchestration 来说，canonical path 是 `TryPublishDesiredSessionAsync(...)`，返回 `SharpLinkServerDesiredSessionPublicationResult`：

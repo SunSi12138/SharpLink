@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging;
 using SharpLink.Client;
+using SharpLink.Runtime;
 
 namespace SharpLink.UnitTests.Client;
 
@@ -39,6 +40,18 @@ public sealed class SharpLinkClientRuntimeConfigurationLifecycleResultTests
                    after.Enabled &&
                    after.Timeout == TimeSpan.FromSeconds(3),
                 "accepted publication should advance exactly one complete request-timeout generation");
+
+            Ensure(client is ISharpLinkRpcSessionFlushControl, "built-in client exposes optional flush control");
+            var flush = (ISharpLinkRpcSessionFlushControl)client;
+            var oldFlush = flush.GetRpcSessionFlushPolicySnapshot();
+            client.UpdateRpcSessionFlushPolicy(4096, TimeSpan.FromMilliseconds(2));
+            var firstFlush = flush.GetRpcSessionFlushPolicySnapshot();
+            Ensure(firstFlush.Generation == oldFlush.Generation + 1 &&
+                   firstFlush.FlushSizeThreshold == 4096 && firstFlush.MaxLatency == TimeSpan.FromMilliseconds(2),
+                "legacy forwarding uses the canonical Running-lifecycle rule even with transient connectivity Faulted");
+            var nextFlush = flush.TryUpdateRpcSessionFlushPolicy(8192, TimeSpan.FromMilliseconds(3));
+            Ensure(nextFlush.Succeeded && flush.GetRpcSessionFlushPolicySnapshot().Generation == firstFlush.Generation + 1,
+                "explicit capability publication uses the same generation and lifecycle as the adapter");
         }
         finally
         {
