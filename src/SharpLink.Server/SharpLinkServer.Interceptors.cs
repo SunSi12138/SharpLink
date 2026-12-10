@@ -13,8 +13,6 @@ internal sealed partial class SharpLinkServer
         internal SharpLinkTelemetry.CallScope DeferredMetrics;
         internal PendingServiceScope DeferredStaticScope;
         internal bool HasStaticCallScope;
-        internal bool HasRuntimeCallScope;
-        internal bool HasDeferredServiceScope;
     }
 
     private ValueTask InvokeServiceAsync(
@@ -184,22 +182,7 @@ internal sealed partial class SharpLinkServer
         }
 
         var lease = acquisition.Result;
-        if (allowScopedContinuation && executionLease.IsAcquired &&
-            registration.Lifetime == SharpLinkServiceLifetime.Call && lease.RequiresDisposal &&
-            registration.Module is { Assembly.IsCollectible: false } &&
-            !hasRequestStreams && inputDrain.IsEmpty && !ExecutionContext.IsFlowSuppressed() &&
-            !registration.ContractType.IsCollectible && !lease.Service.GetType().IsCollectible && callState is not null)
-        {
-            // The response owner already holds the execution lease. Its ready path
-            // can join the handler and scope without a separate cleanup observer.
-            var invocation = StartRuntimeCallWithLeaseAsync(execute, lease, session, connection.GeneratedBridge,
-                requestId, arguments, output, cancellationToken, context, invocationMethod, callState).GetAwaiter().GetResult();
-            handoff.HasDeferredServiceScope = callState.HasDeferredServiceScope;
-            handoff.HasRuntimeCallScope = handoff.HasDeferredServiceScope || !invocation.IsCompleted;
-            return invocation;
-        }
-
-        if (allowScopedContinuation && registration.Module is null &&
+        if (allowScopedContinuation && !registration.HasModule &&
             registration.Lifetime == SharpLinkServiceLifetime.Call && lease.RequiresDisposal &&
             !hasRequestStreams && inputDrain.IsEmpty && !ExecutionContext.IsFlowSuppressed() &&
             !registration.ContractType.IsCollectible && !lease.Service.GetType().IsCollectible)
@@ -211,7 +194,7 @@ internal sealed partial class SharpLinkServer
             return started.Invocation;
         }
 
-        var scopedInvocation = InvokeAcquiredServiceAsync(
+        return InvokeAcquiredServiceAsync(
             execute,
             lease,
             session,
@@ -224,8 +207,6 @@ internal sealed partial class SharpLinkServer
             hasRequestStreams,
             invocationMethod,
             inputDrain);
-        return scopedInvocation;
-
     }
 
     private static async ValueTask DisposeUnusedAcquisitionAsync(
@@ -439,6 +420,62 @@ internal sealed partial class SharpLinkServer
         catch (Exception exception) { failure = CombineTerminalExceptions(failure, exception); }
         if (failure is not null)
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+    }
+
+    private async ValueTask InvokeServiceWithLeaseAsync(
+        RpcGeneratedMethodExecutor execute,
+        ServiceLease lease,
+        RpcSession session,
+        IRpcGeneratedServerBridge generatedBridge,
+        long requestId,
+        ReadOnlySequence<byte> arguments,
+        IRpcByteBufferWriter? output,
+        CancellationToken cancellationToken,
+        SharpLinkCallContextSnapshot context,
+        bool hasRequestStreams,
+        InvocationMethod method)
+    {
+        Exception? terminalException = null;
+        try
+        {
+            await InvokeServiceTrackedAsync(
+                execute,
+                lease.Service,
+                session,
+                generatedBridge,
+                requestId,
+                arguments,
+                output,
+                cancellationToken,
+                context,
+                method, out _).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            terminalException = exception;
+        }
+
+        try
+        {
+            await CompleteDynamicRequestStreamsAsync(session, requestId, hasRequestStreams)
+                .ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            terminalException = CombineTerminalExceptions(terminalException, exception);
+        }
+
+        try
+        {
+            await lease.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            terminalException = CombineTerminalExceptions(terminalException, exception);
+        }
+
+        if (terminalException is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(terminalException).Throw();
     }
 
     private static Exception CombineTerminalExceptions(Exception? first, Exception next)

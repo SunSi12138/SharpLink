@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace SharpLink.Server;
 
 internal abstract class ServerGeneratedInputOwner
@@ -176,12 +178,13 @@ internal sealed class ServerGeneratedBridge(
         }
     }
 
-    private sealed class OutputInvocation<T>(
-        ServerGeneratedBridge bridge, long requestId, IAsyncEnumerable<T> stream)
-        : IAsyncEnumerable<T>, IGeneratedOutputPhysicalLifetime
+    private abstract class OutputInvocationLifetime(ServerGeneratedBridge bridge, long requestId, object stream)
+        : IGeneratedOutputPhysicalLifetime
     {
-        // Replaces the existing output-wrapper stream reference only on abandon.
         private object _streamOrTail = stream;
+        protected ServerGeneratedBridge Bridge { get; } = bridge;
+        protected long RequestId { get; } = requestId;
+        protected object Source => _streamOrTail;
 
         public GeneratedOutputPhysicalTail GetPhysicalTail()
         {
@@ -192,34 +195,43 @@ internal sealed class ServerGeneratedBridge(
             return tail;
         }
 
-        private ValueTask JoinPhysicalOutputAsync()
-            => _streamOrTail is GeneratedOutputPhysicalTail tail ? tail.JoinAsync() : ValueTask.CompletedTask;
-
-        internal async ValueTask PumpAsync(
-            ushort streamId, IRpcCodec<T> codec, RpcMethodDescriptor method, CancellationToken cancellationToken)
+        // This observer's state type must not close over a collectible application T.
+        // Its one caller consumes the internal ValueTask once after the physical join.
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        protected async ValueTask ObservePumpAsync(ValueTask pump, ushort streamId, RpcMethodDescriptor method)
         {
             try
             {
-                await bridge._protocolBridge.PumpOutboundStreamAsync(
-                    requestId, streamId, this, codec, method, cancellationToken).ConfigureAwait(false);
+                await pump.ConfigureAwait(false);
             }
             catch (Exception exception) when (exception is not OutOfMemoryException and not StackOverflowException)
             {
-                bridge.CompleteFailedOutput(requestId, streamId, method, exception);
+                Bridge.CompleteFailedOutput(RequestId, streamId, method, exception);
             }
             finally
             {
-                // Existing invocation ownership encloses this physical join, retaining
-                // the exact service/module lease, scope and original call-state CTS.
-                await JoinPhysicalOutputAsync().ConfigureAwait(false);
+                // Retain the exact service/module lease, scope and invocation CTS until
+                // the original protocol work has physically exited.
+                if (_streamOrTail is GeneratedOutputPhysicalTail tail)
+                    await tail.JoinAsync().ConfigureAwait(false);
             }
         }
+    }
+
+    private sealed class OutputInvocation<T>(
+        ServerGeneratedBridge bridge, long requestId, IAsyncEnumerable<T> stream)
+        : OutputInvocationLifetime(bridge, requestId, stream), IAsyncEnumerable<T>
+    {
+        internal ValueTask PumpAsync(
+            ushort streamId, IRpcCodec<T> codec, RpcMethodDescriptor method, CancellationToken cancellationToken)
+            => ObservePumpAsync(Bridge._protocolBridge.PumpOutboundStreamAsync(
+                RequestId, streamId, this, codec, method, cancellationToken), streamId, method);
 
         public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
         {
-            bridge.EnsureUserCodeEntry(requestId);
-            return new UserCodeEntryAsyncEnumerator<T>(bridge, requestId,
-                ((IAsyncEnumerable<T>)_streamOrTail).GetAsyncEnumerator(cancellationToken));
+            Bridge.EnsureUserCodeEntry(RequestId);
+            return new UserCodeEntryAsyncEnumerator<T>(Bridge, RequestId,
+                ((IAsyncEnumerable<T>)Source).GetAsyncEnumerator(cancellationToken));
         }
     }
 

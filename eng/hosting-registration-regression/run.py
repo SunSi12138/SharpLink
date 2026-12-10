@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Verify identical Hosting fixtures against fixed old products and the actual PR head.
 
-Only the test fixture is overlaid. Production sources stay untouched in every arm.
+The same test fixture is overlaid in every arm. The audited patch to restore dependencies
+applies only to the historical controls. Production sources stay untouched.
 Failed attempts, logs, reports, fixture bytes and binary identities are retained.
 """
 
@@ -24,11 +25,33 @@ BIN = "test/SharpLink.UnitTests/bin/Release/net10.0"
 CORE_FILTER = "/*/*/HostingBuilderRegistrationTests/Repeated*"
 HEALTH_FILTER = "/*/*/HostingBuilderRegistrationTests/PreRegistered*"
 ALL_FILTER = "/*/*/HostingBuilderRegistrationTests/*"
-FULL_COUNT = 2417  # Linux candidate suite; historical focused controls unchanged.
+FULL_COUNT = 2445  # Linux candidate suite; historical focused controls unchanged.
+HISTORICAL_RESTORE_PATCH = {
+    "path": "Directory.Packages.props",
+    "package": "System.Text.Json",
+    "from": "10.0.12",
+    "to": "10.0.16",
+    "advisory": "GHSA-jhxf-6qff-p2jg",
+}
 
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def patch_historical_restore(work, out, arm):
+    patch = HISTORICAL_RESTORE_PATCH
+    path = work / patch["path"]
+    original = path.read_bytes()
+    old = f'<PackageVersion Include="{patch["package"]}" Version="{patch["from"]}" />'.encode()
+    new = f'<PackageVersion Include="{patch["package"]}" Version="{patch["to"]}" />'.encode()
+    if original.count(old) != 1:
+        raise RuntimeError("Historical dependency no longer matches the audited declaration")
+    path.write_bytes(original.replace(old, new, 1))
+    receipt = out / (arm + "-restore-dependencies.patch")
+    receipt.write_bytes(subprocess.check_output(
+        ["git", "diff", "--binary", "HEAD", "--", patch["path"]], cwd=work))
+    return {**patch, "receipt": receipt.name, "patchSha256": digest(receipt)}
 
 
 def binaries(work):
@@ -118,6 +141,11 @@ def main():
                 ["git", "diff", "--binary", revision, current, "--", "src"], cwd=repo))
             (out / (arm + "-tracked-overlay.patch")).write_bytes(subprocess.check_output(
                 ["git", "diff", "--binary", "HEAD"], cwd=work))
+            restore_overlay = None
+            if arm in ("baseline", "coupled"):
+                restore_overlay = patch_historical_restore(work, out, arm)
+                provenance["arms"][arm] = {"subjectSha": revision, "historicalRestoreDependencyOverlay": restore_overlay}
+                save()
             require(["dotnet", "build", PROJECT, "-c", "Release", "-v", "minimal"], "build-" + arm, work)
             hashes = binaries(work)
             for required in ("SharpLink.UnitTests.dll", "SharpLink.Hosting.dll"):
@@ -125,6 +153,7 @@ def main():
                     raise RuntimeError("Missing binary: " + required)
             (out / (arm + "-binaries.sha256.json")).write_text(json.dumps(hashes, indent=2) + "\n")
             provenance["arms"][arm] = {"subjectSha": revision, "fixtureSha256": digest(target),
+                                        "historicalRestoreDependencyOverlay": restore_overlay,
                                         "hostingAssemblySha256": hashes["SharpLink.Hosting.dll"],
                                         "testAssemblySha256": hashes["SharpLink.UnitTests.dll"]}
             save()
