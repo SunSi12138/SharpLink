@@ -25,7 +25,7 @@ BIN = "test/SharpLink.UnitTests/bin/Release/net10.0"
 CORE_FILTER = "/*/*/HostingBuilderRegistrationTests/Repeated*"
 HEALTH_FILTER = "/*/*/HostingBuilderRegistrationTests/PreRegistered*"
 ALL_FILTER = "/*/*/HostingBuilderRegistrationTests/*"
-FULL_COUNT = 2450  # Linux candidate suite; historical focused controls unchanged.
+FULL_COUNT = 2457  # Linux candidate suite; historical focused controls unchanged.
 HISTORICAL_RESTORE_PATCH = {
     "path": "Directory.Packages.props",
     "package": "System.Text.Json",
