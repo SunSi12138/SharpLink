@@ -508,7 +508,7 @@ public static class Program
         int expectedTargetReadyEndpoints)
     {
         if (!snapshot.MeetsTarget ||
-            snapshot.State != SharpLinkConnectionState.Ready ||
+            snapshot.ClusterState != SharpLinkClusterState.Ready ||
             snapshot.ActiveEndpoints != expectedActiveEndpoints ||
             snapshot.ReadyEndpoints != expectedActiveEndpoints ||
             snapshot.ReadyConnections < snapshot.ReadyEndpoints ||

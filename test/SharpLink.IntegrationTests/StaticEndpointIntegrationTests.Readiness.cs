@@ -32,7 +32,7 @@ public sealed partial class StaticEndpointIntegrationTests
 
         EnsureReadiness(
             twoEndpointClient.GetReadinessSnapshot(),
-            SharpLinkConnectionState.Created,
+            SharpLinkClusterState.Inactive,
             activeEndpoints: 2,
             readyEndpoints: 0,
             readyConnections: 0,
@@ -41,7 +41,7 @@ public sealed partial class StaticEndpointIntegrationTests
             "two-endpoint Created readiness");
         EnsureReadiness(
             threeEndpointClient.GetReadinessSnapshot(),
-            SharpLinkConnectionState.Created,
+            SharpLinkClusterState.Inactive,
             activeEndpoints: 3,
             readyEndpoints: 0,
             readyConnections: 0,
@@ -79,7 +79,7 @@ public sealed partial class StaticEndpointIntegrationTests
 
             EnsureReadiness(
                 client.GetReadinessSnapshot(),
-                SharpLinkConnectionState.Ready,
+                SharpLinkClusterState.Ready,
                 activeEndpoints: 2,
                 readyEndpoints: 1,
                 readyConnections: 1,
@@ -88,7 +88,7 @@ public sealed partial class StaticEndpointIntegrationTests
                 "ConnectAsync first-connectivity readiness");
             EnsureReadiness(
                 await client.WaitForReadinessAsync(1),
-                SharpLinkConnectionState.Ready,
+                SharpLinkClusterState.Ready,
                 activeEndpoints: 2,
                 readyEndpoints: 1,
                 readyConnections: 1,
@@ -102,7 +102,7 @@ public sealed partial class StaticEndpointIntegrationTests
             gatedSecond.Release();
             EnsureReadiness(
                 await waitForTwo.WaitAsync(TimeSpan.FromSeconds(2)),
-                SharpLinkConnectionState.Ready,
+                SharpLinkClusterState.Ready,
                 activeEndpoints: 2,
                 readyEndpoints: 2,
                 readyConnections: 2,
@@ -151,7 +151,7 @@ public sealed partial class StaticEndpointIntegrationTests
 
             EnsureReadiness(
                 await client.WaitForReadinessAsync(2).AsTask().WaitAsync(TimeSpan.FromSeconds(2)),
-                SharpLinkConnectionState.Ready,
+                SharpLinkClusterState.Ready,
                 activeEndpoints: 3,
                 readyEndpoints: 2,
                 readyConnections: 2,
@@ -164,7 +164,7 @@ public sealed partial class StaticEndpointIntegrationTests
             gatedThird.Release();
             EnsureReadiness(
                 await waitForThree.WaitAsync(TimeSpan.FromSeconds(2)),
-                SharpLinkConnectionState.Ready,
+                SharpLinkClusterState.Ready,
                 activeEndpoints: 3,
                 readyEndpoints: 3,
                 readyConnections: 3,

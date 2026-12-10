@@ -295,7 +295,7 @@ internal sealed partial class SharpLinkClient
                         endpointKey: null);
                     SharpLinkTelemetry.RecordClientResolverFailure();
                 }
-                _client.TransitionTo(SharpLinkConnectionState.Reconnecting);
+                _client.TransitionTo(ClientDialPhase.Reconnecting);
                 _lifecycle.StartResolverWorker(resolveBeforeWatch: true);
                 throw new SharpLinkException(
                     SharpLinkErrorCode.Unavailable,
@@ -863,11 +863,11 @@ internal sealed partial class SharpLinkClient
             if (ReadyConnectionCount != 0)
             {
                 _client._readyTimestamp = _client._runtimeContext.TimeProvider.GetTimestamp();
-                _client.TransitionTo(SharpLinkConnectionState.Ready);
+                _client.TransitionTo(ClientDialPhase.Ready);
                 return;
             }
             if (!_lifecycle.IsStopping && !_client._shutdownCts.IsCancellationRequested)
-                _client.TransitionTo(SharpLinkConnectionState.Reconnecting);
+                _client.TransitionTo(ClientDialPhase.Reconnecting);
         }
 
         private void PublishReadySnapshotLocked(bool force = false)

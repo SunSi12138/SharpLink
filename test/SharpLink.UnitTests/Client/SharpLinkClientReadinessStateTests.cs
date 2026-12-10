@@ -17,20 +17,20 @@ public sealed class SharpLinkClientReadinessStateTests
     {
         var defaultSnapshot = default(SharpLinkClientReadinessSnapshot);
         var satisfied = new SharpLinkClientReadinessSnapshot(
-            SharpLinkConnectionState.Ready,
+            SharpLinkClusterState.Ready,
             ActiveEndpoints: 3,
             ReadyEndpoints: 2,
             ReadyConnections: 4,
             TargetReadyEndpoints: 2);
         var equal = new SharpLinkClientReadinessSnapshot(
-            SharpLinkConnectionState.Ready,
+            SharpLinkClusterState.Ready,
             ActiveEndpoints: 3,
             ReadyEndpoints: 2,
             ReadyConnections: 4,
             TargetReadyEndpoints: 2);
 
         Ensure(defaultSnapshot == new SharpLinkClientReadinessSnapshot(
-                SharpLinkConnectionState.Created, 0, 0, 0, 0),
+                SharpLinkClusterState.Inactive, 0, 0, 0, 0),
             "the default value must be the empty Created snapshot");
         Ensure(!defaultSnapshot.MeetsTarget,
             "an empty topology must not meet a zero target");
@@ -44,8 +44,8 @@ public sealed class SharpLinkClientReadinessStateTests
         var unsatisfied = new[]
         {
             satisfied with { ReadyEndpoints = 1 },
-            satisfied with { State = SharpLinkConnectionState.Reconnecting },
-            satisfied with { State = SharpLinkConnectionState.Draining },
+            satisfied with { ClusterState = SharpLinkClusterState.Reconnecting },
+            satisfied with { ClusterState = SharpLinkClusterState.Draining },
             satisfied with { TargetReadyEndpoints = 0 },
             satisfied with { ReadyConnections = 0 }
         };
@@ -84,7 +84,7 @@ public sealed class SharpLinkClientReadinessStateTests
 
         var created = client.GetReadinessSnapshot();
         Ensure(created == new SharpLinkClientReadinessSnapshot(
-                SharpLinkConnectionState.Created,
+                SharpLinkClusterState.Inactive,
                 ActiveEndpoints: 1,
                 ReadyEndpoints: 0,
                 ReadyConnections: 0,
@@ -96,7 +96,7 @@ public sealed class SharpLinkClientReadinessStateTests
 
         var connected = client.GetReadinessSnapshot();
         Ensure(connected == new SharpLinkClientReadinessSnapshot(
-                SharpLinkConnectionState.Ready,
+                SharpLinkClusterState.Ready,
                 ActiveEndpoints: 1,
                 ReadyEndpoints: 1,
                 ReadyConnections: 1,
@@ -120,7 +120,7 @@ public sealed class SharpLinkClientReadinessStateTests
 
         var snapshot = client.GetReadinessSnapshot();
         Ensure(snapshot == new SharpLinkClientReadinessSnapshot(
-                SharpLinkConnectionState.Ready,
+                SharpLinkClusterState.Ready,
                 ActiveEndpoints: 1,
                 ReadyEndpoints: 1,
                 ReadyConnections: 2,
@@ -149,11 +149,11 @@ public sealed class SharpLinkClientReadinessStateTests
         var disconnected = await WaitForReadinessSnapshotAsync(
             client,
             static snapshot =>
-                snapshot.State == SharpLinkConnectionState.Reconnecting &&
+                snapshot.ClusterState == SharpLinkClusterState.Reconnecting &&
                 snapshot.ReadyEndpoints == 0 &&
                 snapshot.ReadyConnections == 0);
         Ensure(disconnected == new SharpLinkClientReadinessSnapshot(
-                SharpLinkConnectionState.Reconnecting,
+                SharpLinkClusterState.Reconnecting,
                 ActiveEndpoints: 1,
                 ReadyEndpoints: 0,
                 ReadyConnections: 0,
@@ -183,7 +183,7 @@ public sealed class SharpLinkClientReadinessStateTests
         var reconnected = await readiness.WaitAsync(TimeSpan.FromSeconds(2));
         await reconnect.WaitAsync(TimeSpan.FromSeconds(2));
         Ensure(reconnected == new SharpLinkClientReadinessSnapshot(
-                SharpLinkConnectionState.Ready,
+                SharpLinkClusterState.Ready,
                 ActiveEndpoints: 1,
                 ReadyEndpoints: 1,
                 ReadyConnections: 1,
@@ -214,7 +214,7 @@ public sealed class SharpLinkClientReadinessStateTests
                ReferenceEquals(readinessFailure, expectedFailure),
             "the readiness wait must propagate the exact shared ConnectAsync failure instance unchanged");
         Ensure(client.GetReadinessSnapshot() == new SharpLinkClientReadinessSnapshot(
-                SharpLinkConnectionState.Faulted,
+                SharpLinkClusterState.Unavailable,
                 ActiveEndpoints: 1,
                 ReadyEndpoints: 0,
                 ReadyConnections: 0,
@@ -231,7 +231,7 @@ public sealed class SharpLinkClientReadinessStateTests
         await recoveryConnect.WaitAsync(TimeSpan.FromSeconds(2));
         var recovered = await recoveryWait.WaitAsync(TimeSpan.FromSeconds(2));
         Ensure(recovered == new SharpLinkClientReadinessSnapshot(
-                SharpLinkConnectionState.Ready,
+                SharpLinkClusterState.Ready,
                 ActiveEndpoints: 1,
                 ReadyEndpoints: 1,
                 ReadyConnections: 1,
@@ -248,42 +248,42 @@ public sealed class SharpLinkClientReadinessStateTests
         await using var client = ClientBuilderTestHelper.Build(transport);
 
         client.PublishReadinessFacts(ReadyFacts);
-        client.TransitionTo(SharpLinkConnectionState.Ready);
+        client.TransitionTo(ClientDialPhase.Ready);
         var ready = client.ReadinessPublicationForTesting;
         Ensure(ready.Snapshot == new SharpLinkClientReadinessSnapshot(
-                SharpLinkConnectionState.Ready, 1, 1, 1, 1),
+                SharpLinkClusterState.Ready, 1, 1, 1, 1),
             "ready facts followed by Ready must publish one coherent Ready snapshot");
 
         client.PublishReadinessFacts(NotReadyFacts);
         var staleReadyInput = client.ReadinessPublicationForTesting;
         Ensure(ready.Changed.Task.IsCompleted,
             "publishing zero-ready facts must wake the prior Ready generation");
-        client.TransitionTo(SharpLinkConnectionState.Ready);
+        client.TransitionTo(ClientDialPhase.Ready);
         var reconnecting = client.ReadinessPublicationForTesting;
         Ensure(staleReadyInput.Changed.Task.IsCompleted &&
                reconnecting.Snapshot == new SharpLinkClientReadinessSnapshot(
-                   SharpLinkConnectionState.Reconnecting, 1, 0, 0, 1),
+                   SharpLinkClusterState.Reconnecting, 1, 0, 0, 1),
             "a stale Ready request with zero ready facts must normalize to Reconnecting");
 
         client.PublishReadinessFacts(ReadyFacts);
         var staleUnavailableInput = client.ReadinessPublicationForTesting;
         Ensure(reconnecting.Changed.Task.IsCompleted,
             "publishing restored ready facts must wake the Reconnecting generation");
-        client.TransitionTo(SharpLinkConnectionState.Reconnecting);
+        client.TransitionTo(ClientDialPhase.Reconnecting);
         var restoredReady = client.ReadinessPublicationForTesting;
         Ensure(staleUnavailableInput.Changed.Task.IsCompleted &&
                restoredReady.Snapshot == new SharpLinkClientReadinessSnapshot(
-                   SharpLinkConnectionState.Ready, 1, 1, 1, 1),
+                   SharpLinkClusterState.Ready, 1, 1, 1, 1),
             "a stale Reconnecting request with ready facts must normalize back to Ready");
 
-        client.TransitionTo(SharpLinkConnectionState.Faulted);
+        client.TransitionTo(ClientDialPhase.Faulted);
         Ensure(ReferenceEquals(restoredReady, client.ReadinessPublicationForTesting) &&
                !restoredReady.Changed.Task.IsCompleted,
             "a stale Faulted request with ready facts must preserve Ready without a redundant publication");
-        client.TransitionTo(SharpLinkConnectionState.Connecting);
-        client.TransitionTo(SharpLinkConnectionState.Draining);
+        client.TransitionTo(ClientDialPhase.Connecting);
+        client.TransitionTo(ClientDialPhase.Draining);
         Ensure(ReferenceEquals(restoredReady, client.ReadinessPublicationForTesting) &&
-               restoredReady.Snapshot.State == SharpLinkConnectionState.Ready,
+               restoredReady.Snapshot.ClusterState == SharpLinkClusterState.Ready,
             "stale non-stop Connecting or Draining requests cannot hide a currently routable connection");
 
         transport.BlockDispose();
@@ -295,7 +295,7 @@ public sealed class SharpLinkClientReadinessStateTests
             draining = client.ReadinessPublicationForTesting;
             Ensure(restoredReady.Changed.Task.IsCompleted &&
                    draining.Snapshot == new SharpLinkClientReadinessSnapshot(
-                       SharpLinkConnectionState.Draining, 1, 0, 0, 1),
+                       SharpLinkClusterState.Draining, 1, 0, 0, 1),
                 "Stop must publish terminal Draining zero-readiness and wake the normalized Ready generation");
         }
         finally
@@ -305,13 +305,13 @@ public sealed class SharpLinkClientReadinessStateTests
         await stop.WaitAsync(TimeSpan.FromSeconds(2));
         var stopped = client.ReadinessPublicationForTesting;
         Ensure(draining is not null && draining.Changed.Task.IsCompleted &&
-               stopped.Snapshot.State == SharpLinkConnectionState.Stopped &&
+               stopped.Snapshot.ClusterState == SharpLinkClusterState.Stopped &&
                !stopped.Changed.Task.IsCompleted,
             "Stopped must publish after Draining and own the next readiness generation");
-        client.TransitionTo(SharpLinkConnectionState.Draining);
-        client.TransitionTo(SharpLinkConnectionState.Ready);
-        client.TransitionTo(SharpLinkConnectionState.Reconnecting);
-        client.TransitionTo(SharpLinkConnectionState.Faulted);
+        client.TransitionTo(ClientDialPhase.Draining);
+        client.TransitionTo(ClientDialPhase.Ready);
+        client.TransitionTo(ClientDialPhase.Reconnecting);
+        client.TransitionTo(ClientDialPhase.Faulted);
         Ensure(ReferenceEquals(stopped, client.ReadinessPublicationForTesting) &&
                client.ClusterState == SharpLinkClusterState.Stopped,
             "late lifecycle requests must never move a terminal Client back from Stopped");

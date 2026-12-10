@@ -136,7 +136,6 @@ internal static class SharpLinkClientReadinessStateSupport
 
     internal sealed class LegacyThirdPartyClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient
     {
-        public SharpLinkConnectionState State => SharpLinkConnectionState.Created;
 
         public SharpLinkAssemblyRegistrationResult RegisterAssembly(Assembly assembly)
             => throw new NotSupportedException();

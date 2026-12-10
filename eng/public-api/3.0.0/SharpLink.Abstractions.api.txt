@@ -829,12 +829,12 @@ namespace SharpLink.Abstractions
     }
     public readonly struct SharpLinkClientReadinessSnapshot : System.IEquatable<SharpLink.Abstractions.SharpLinkClientReadinessSnapshot>
     {
-        public SharpLinkClientReadinessSnapshot(SharpLink.Abstractions.SharpLinkConnectionState State, int ActiveEndpoints, int ReadyEndpoints, int ReadyConnections, int TargetReadyEndpoints) { }
+        public SharpLinkClientReadinessSnapshot(SharpLink.Abstractions.SharpLinkClusterState ClusterState, int ActiveEndpoints, int ReadyEndpoints, int ReadyConnections, int TargetReadyEndpoints) { }
         public int ActiveEndpoints { get; init; }
+        public SharpLink.Abstractions.SharpLinkClusterState ClusterState { get; init; }
         public bool MeetsTarget { get; }
         public int ReadyConnections { get; init; }
         public int ReadyEndpoints { get; init; }
-        public SharpLink.Abstractions.SharpLinkConnectionState State { get; init; }
         public int TargetReadyEndpoints { get; init; }
     }
     public readonly struct SharpLinkClientVersionChangeResult : System.IEquatable<SharpLink.Abstractions.SharpLinkClientVersionChangeResult>
@@ -878,16 +878,6 @@ namespace SharpLink.Abstractions
         public int MinimumPayloadBytes { get; init; }
         public int MinimumSavingsBytes { get; init; }
         public double MinimumSavingsRatio { get; init; }
-    }
-    public enum SharpLinkConnectionState
-    {
-        Created = 0,
-        Connecting = 1,
-        Ready = 2,
-        Draining = 3,
-        Reconnecting = 4,
-        Stopped = 5,
-        Faulted = 6,
     }
     public sealed class SharpLinkEndpoint
     {

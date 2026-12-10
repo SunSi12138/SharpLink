@@ -226,7 +226,7 @@ public class SharpLinkClientAccessorTests
 
         Ensure(first.ConnectCompleted.Task.IsCompleted && !second.ConnectCompleted.Task.IsCompleted,
             "one endpoint may become usable without releasing the second endpoint gate");
-        Ensure(snapshot.State == SharpLinkConnectionState.Ready &&
+        Ensure(snapshot.ClusterState == SharpLinkClusterState.Ready &&
                snapshot.ActiveEndpoints == 2 &&
                snapshot.ReadyEndpoints == 1 &&
                snapshot.ReadyConnections == 1 &&
@@ -346,7 +346,6 @@ public class SharpLinkClientAccessorTests
 
     private class FakeSharpLinkClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient
     {
-        public SharpLinkConnectionState State => SharpLinkConnectionState.Ready;
 
         public ValueTask ConnectAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
 
@@ -439,7 +438,6 @@ public class SharpLinkClientAccessorTests
         internal TaskCompletionSource StopStarted { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public SharpLinkConnectionState State => SharpLinkConnectionState.Draining;
         public ValueTask ConnectAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
 
         public ValueTask StopAsync(CancellationToken cancellationToken = default)
@@ -478,7 +476,6 @@ public class SharpLinkClientAccessorTests
         private int _disposeCount;
 
         internal int DisposeCount => Volatile.Read(ref _disposeCount);
-        public SharpLinkConnectionState State => SharpLinkConnectionState.Draining;
         public ValueTask ConnectAsync(CancellationToken cancellationToken = default)
             => ValueTask.CompletedTask;
         public ValueTask StopAsync(CancellationToken cancellationToken = default)

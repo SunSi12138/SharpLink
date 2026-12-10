@@ -231,7 +231,7 @@ public sealed class SharpLinkMultiClusterLifecycleTests : SharpLinkMultiClusterC
 
         child.ReleaseStop();
         await coordinatorStop.WaitAsync(TimeSpan.FromSeconds(2));
-        Ensure(child.State == SharpLinkConnectionState.Stopped,
+        Ensure(child.SimulatedConnectivity == SharpLinkClusterState.Stopped,
             "retired child cleanup must finish before coordinator StopAsync completes");
     }
 

@@ -66,11 +66,11 @@ internal sealed partial class SharpLinkClient
 
     private void EnsureEndpointAdmissionPublicationAllowed()
     {
-        var state = State;
+        var state = DialPhase;
         if (Volatile.Read(ref _stopStarted) != 0 ||
-            state is SharpLinkConnectionState.Draining or
-                SharpLinkConnectionState.Stopped or
-                SharpLinkConnectionState.Faulted)
+            state is ClientDialPhase.Draining or
+                ClientDialPhase.Stopped or
+                ClientDialPhase.Faulted)
         {
             throw new InvalidOperationException(
                 $"Client state '{state}' does not accept endpoint admission policy updates.");

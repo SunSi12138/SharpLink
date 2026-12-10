@@ -108,7 +108,7 @@ public sealed partial class StaticEndpointIntegrationTests
         await client.ConnectAsync();
         EnsureReadiness(
             await client.WaitForReadinessAsync(2).AsTask().WaitAsync(TimeSpan.FromSeconds(2)),
-            SharpLinkConnectionState.Ready,
+            SharpLinkClusterState.Ready,
             activeEndpoints: 2,
             readyEndpoints: 2,
             readyConnections: 2,
@@ -133,7 +133,7 @@ public sealed partial class StaticEndpointIntegrationTests
             $"cluster should fill only the configured global budget; observed {implementation.ReadyConnectionCount}");
         EnsureReadiness(
             client.GetReadinessSnapshot(),
-            SharpLinkConnectionState.Ready,
+            SharpLinkClusterState.Ready,
             activeEndpoints: 2,
             readyEndpoints: 2,
             readyConnections: 4,

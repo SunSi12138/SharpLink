@@ -558,7 +558,7 @@ public sealed partial class DynamicEndpointIntegrationTests
 
     private static void EnsureReadiness(
         SharpLinkClientReadinessSnapshot actual,
-        SharpLinkConnectionState state,
+        SharpLinkClusterState state,
         int activeEndpoints,
         int readyEndpoints,
         int readyConnections,

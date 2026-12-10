@@ -79,11 +79,11 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientRpcSessionFlushR
         RpcSessionFlushOptions.Validate(flushSizeThreshold, maxLatency);
         lock (_stateGate)
         {
-            var state = State;
+            var state = DialPhase;
             if (Volatile.Read(ref _stopStarted) != 0 ||
-                state is SharpLinkConnectionState.Draining or
-                    SharpLinkConnectionState.Stopped or
-                    SharpLinkConnectionState.Faulted)
+                state is ClientDialPhase.Draining or
+                    ClientDialPhase.Stopped or
+                    ClientDialPhase.Faulted)
             {
                 throw new InvalidOperationException(
                     $"RPC session flush configuration cannot be updated while the client is {state}.");
@@ -99,7 +99,7 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientRpcSessionFlushR
         RpcSessionFlushOptions.Validate(flushSizeThreshold, maxLatency);
         lock (_stateGate)
         {
-            var state = State;
+            var state = DialPhase;
             if (IsRuntimeConfigurationPublicationClosed(state))
             {
                 return LifecycleClosed(

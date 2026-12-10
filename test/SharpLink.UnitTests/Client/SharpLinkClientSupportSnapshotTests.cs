@@ -61,23 +61,21 @@ public sealed class SharpLinkClientSupportSnapshotTests
         var snapshot = client.GetDiagnosticSnapshot();
         Ensure(snapshot.SchemaVersion == SharpLinkClientSupportSnapshot.CurrentSchemaVersion,
             "lifecycle snapshot schema version");
-        Ensure(snapshot.SchemaVersion == 1, "the first published support snapshot uses schema v1");
+        Ensure(snapshot.SchemaVersion == 2, "the canonical state shape uses schema v2");
         Ensure(snapshot.LifecycleState == SharpLinkClientLifecycleState.Running,
             "runtime remains running while remote is unavailable");
         Ensure(snapshot.ReadinessState == SharpLinkReadinessState.NotReady,
             "remote unavailability is reported independently as not ready");
         Ensure(snapshot.ClusterState == client.ClusterState,
             "cluster state uses the independent connectivity domain");
-        Ensure(snapshot.ConnectionState == SharpLinkConnectionState.Reconnecting,
-            "failed initial connectivity is reported as reconnecting");
         Ensure(snapshot.ClusterState == SharpLinkClusterState.Reconnecting,
             "cluster connectivity is reported as reconnecting");
 
         var json = client.ExportDiagnosticSnapshotJson();
         using var document = JsonDocument.Parse(json);
         var root = document.RootElement;
-        Ensure(root.GetProperty("schemaVersion").GetInt32() == 1,
-            "JSON exports the first published support schema v1");
+        Ensure(root.GetProperty("schemaVersion").GetInt32() == 2,
+            "JSON exports the canonical support schema v2");
         Ensure(Enum.Parse<SharpLinkClientLifecycleState>(
                 root.GetProperty("lifecycleState").GetString()!, ignoreCase: true) == snapshot.LifecycleState,
             "JSON exports lifecycle state value");
@@ -87,9 +85,13 @@ public sealed class SharpLinkClientSupportSnapshotTests
         Ensure(Enum.Parse<SharpLinkClusterState>(
                 root.GetProperty("clusterState").GetString()!, ignoreCase: true) == snapshot.ClusterState,
             "JSON exports cluster state value");
-        Ensure(Enum.Parse<SharpLinkConnectionState>(
-                root.GetProperty("connectionState").GetString()!, ignoreCase: true) == snapshot.ConnectionState,
-            "JSON exports legacy connection state value");
+        var topologyReadiness = root.GetProperty("readiness");
+        Ensure(!root.TryGetProperty("connectionState", out _) &&
+               !topologyReadiness.TryGetProperty("state", out _) &&
+               Enum.Parse<SharpLinkClusterState>(
+                   topologyReadiness.GetProperty("clusterState").GetString()!, ignoreCase: true) ==
+                   snapshot.Readiness.ClusterState,
+            "schema v2 removes mixed state and reports topology connectivity separately");
         Ensure(!json.Contains(secret, StringComparison.Ordinal),
             "new diagnostic state fields do not weaken failure redaction");
     }
@@ -107,6 +109,18 @@ public sealed class SharpLinkClientSupportSnapshotTests
             "ready connection inventory");
         var connection = snapshot.Topology.Connections[0];
         Ensure(connection.State == SharpLinkSupportConnectionState.Ready, "ready connection state");
+        using var export = JsonDocument.Parse(client.ExportDiagnosticSnapshotJson());
+        var root = export.RootElement;
+        var observed = root.GetProperty("readiness");
+        Ensure(root.GetProperty("schemaVersion").GetInt32() == 2 &&
+               root.GetProperty("lifecycleState").GetString() == nameof(SharpLinkClientLifecycleState.Created) &&
+               root.GetProperty("readinessState").GetString() == nameof(SharpLinkReadinessState.NotReady) &&
+               observed.GetProperty("clusterState").GetString() == nameof(SharpLinkClusterState.Ready) &&
+               observed.GetProperty("readyConnections").GetInt32() == 1 &&
+               observed.GetProperty("readyEndpoints").GetInt32() == 1 &&
+               root.GetProperty("topology").GetProperty("connections")[0].GetProperty("state").GetString() ==
+                   nameof(SharpLinkSupportConnectionState.Ready),
+            "schema v2 preserves physical connectivity and counters without implying local RPC readiness");
         Ensure(connection.CanAcceptCalls, "ready connection acceptance");
         Ensure(connection.Resources.PendingRequestCapacity > 0, "pending request capacity");
         Ensure(connection.Resources.SendQueueLimitBytes > 0, "send queue limit");

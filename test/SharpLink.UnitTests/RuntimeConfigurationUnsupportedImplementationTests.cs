@@ -72,7 +72,6 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
 
     private sealed class CustomClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient
     {
-        public SharpLinkConnectionState State => SharpLinkConnectionState.Created;
 
         public ValueTask ConnectAsync(CancellationToken cancellationToken = default)
             => ValueTask.CompletedTask;

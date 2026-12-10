@@ -119,7 +119,7 @@ public sealed class SharpLinkClientReadinessWaitTests
         Ensure(client.ReadySignalForTesting.IsCompleted,
             "Stop must leave the ready signal permanently completed so terminal waiters cannot miss its pulse");
         Ensure(client.GetReadinessSnapshot() == new SharpLinkClientReadinessSnapshot(
-                SharpLinkConnectionState.Stopped, 1, 0, 0, 1),
+                SharpLinkClusterState.Stopped, 1, 0, 0, 1),
             "the fixed client must retain topology configuration while publishing terminal zero readiness");
     }
 
@@ -129,7 +129,7 @@ public sealed class SharpLinkClientReadinessWaitTests
         await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory());
         await client.ConnectAsync();
         client.CloseStopAdmissionForTesting();
-        Ensure(client.GetReadinessSnapshot().State == SharpLinkConnectionState.Ready,
+        Ensure(client.GetReadinessSnapshot().ClusterState == SharpLinkClusterState.Ready,
             "closing Stop admission alone must leave the pre-Draining publication observable");
 
         var waiter = client.WaitForReadinessAsync(1).AsTask();

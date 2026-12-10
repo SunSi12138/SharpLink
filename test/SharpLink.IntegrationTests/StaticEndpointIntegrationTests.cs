@@ -151,7 +151,7 @@ public sealed partial class StaticEndpointIntegrationTests
         await client.ConnectAsync();
         EnsureReadiness(
             await client.WaitForReadinessAsync(2).AsTask().WaitAsync(TimeSpan.FromSeconds(2)),
-            SharpLinkConnectionState.Ready,
+            SharpLinkClusterState.Ready,
             activeEndpoints: 2,
             readyEndpoints: 2,
             readyConnections: 2,
@@ -169,7 +169,7 @@ public sealed partial class StaticEndpointIntegrationTests
             TimeSpan.FromSeconds(2));
         EnsureReadiness(
             client.GetReadinessSnapshot(),
-            SharpLinkConnectionState.Ready,
+            SharpLinkClusterState.Ready,
             activeEndpoints: 2,
             readyEndpoints: 1,
             readyConnections: 1,
@@ -181,7 +181,7 @@ public sealed partial class StaticEndpointIntegrationTests
         await using var replacement = await TcpServerScope.StartAsync("first-reconnected", port);
         EnsureReadiness(
             await client.WaitForReadinessAsync(2).AsTask().WaitAsync(TimeSpan.FromSeconds(3)),
-            SharpLinkConnectionState.Ready,
+            SharpLinkClusterState.Ready,
             activeEndpoints: 2,
             readyEndpoints: 2,
             readyConnections: 2,
@@ -640,7 +640,7 @@ public sealed partial class StaticEndpointIntegrationTests
 
     private static void EnsureReadiness(
         SharpLinkClientReadinessSnapshot snapshot,
-        SharpLinkConnectionState state,
+        SharpLinkClusterState state,
         int activeEndpoints,
         int readyEndpoints,
         int readyConnections,
@@ -648,7 +648,7 @@ public sealed partial class StaticEndpointIntegrationTests
         bool meetsTarget,
         string name)
     {
-        Ensure(snapshot.State == state, $"{name}: expected state {state}, observed {snapshot.State}");
+        Ensure(snapshot.ClusterState == state, $"{name}: expected state {state}, observed {snapshot.ClusterState}");
         Ensure(snapshot.ActiveEndpoints == activeEndpoints,
             $"{name}: expected {activeEndpoints} active endpoints, observed {snapshot.ActiveEndpoints}");
         Ensure(snapshot.ReadyEndpoints == readyEndpoints,

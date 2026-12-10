@@ -196,7 +196,6 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         private TaskCompletionSource<SharpLinkAssemblyUnregisterResult> RejectedUnregisterCompletion { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public SharpLinkConnectionState State => SharpLinkConnectionState.Ready;
 
         public SharpLinkAssemblyRegistrationResult RegisterAssembly(Assembly assembly)
         {

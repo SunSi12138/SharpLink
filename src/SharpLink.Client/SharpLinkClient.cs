@@ -30,7 +30,7 @@ internal sealed partial class SharpLinkClient :
     private int _stopStarted;
     private TaskCompletionSource<bool> _readySignal = CreateReadySignal();
     private int _activeLogicalInvocations;
-    private int _state = (int)SharpLinkConnectionState.Created;
+    private int _state = (int)ClientDialPhase.Created;
     private long _reconnectDelayTicks;
     private long _readyTimestamp;
     private bool _hasReconnectReadyTimestamp;
@@ -66,8 +66,7 @@ internal sealed partial class SharpLinkClient :
             ReadyEndpoints: 0,
             ReadyConnections: 0,
             composition.Readiness.InitialTargetReadyEndpoints);
-        _readinessPublication = new ClientReadinessPublication(
-            CreateReadinessSnapshotLocked());
+        _readinessPublication = new ClientReadinessPublication(DialPhase, _readinessFacts);
         transportFactory = composition.TransportFactory;
         _runtimeContext = composition.RuntimeContext;
         _requestCompressionPolicy = CompressionSendPolicyState.CreateInitial(composition.RequestCompressionPolicy);
@@ -96,7 +95,7 @@ internal sealed partial class SharpLinkClient :
             _runtimeContext,
             composition.StaticManifests,
             _proxies,
-            () => State,
+            () => DialPhase,
             TrackFrameworkTask);
 
         // Builder has already selected and materialized exactly one tagged topology. Creating the
@@ -134,8 +133,8 @@ internal sealed partial class SharpLinkClient :
         => _runtimeContext.TimeProvider;
 
     // Physical dial ownership is not the public runtime lifecycle or RPC readiness.
-    internal SharpLinkConnectionState State
-        => (SharpLinkConnectionState)Volatile.Read(ref _state);
+    private ClientDialPhase DialPhase
+        => (ClientDialPhase)Volatile.Read(ref _state);
 
     public ValueTask DisposeAsync() => StopAsync();
 
@@ -168,7 +167,7 @@ internal sealed partial class SharpLinkClient :
 
         var cleanupFailures = new List<Exception>();
         lock (_stateGate)
-            TransitionTo(SharpLinkConnectionState.Draining);
+            TransitionTo(ClientDialPhase.Draining);
         _assemblyRegistry.BeginShutdown();
         lock (_poolGate)
         {
@@ -209,7 +208,7 @@ internal sealed partial class SharpLinkClient :
         catch (Exception exception) { cleanupFailures.Add(exception); }
         try { _runtimeContext.Dispose(); }
         catch (Exception exception) { cleanupFailures.Add(exception); }
-        TransitionTo(SharpLinkConnectionState.Stopped);
+        TransitionTo(ClientDialPhase.Stopped);
         ThrowStopCleanupFailures(cleanupFailures);
     }
 
@@ -217,7 +216,7 @@ internal sealed partial class SharpLinkClient :
     {
         var cleanupFailures = new List<Exception>();
         lock (_stateGate)
-            TransitionTo(SharpLinkConnectionState.Draining);
+            TransitionTo(ClientDialPhase.Draining);
         _assemblyRegistry.BeginShutdown();
         _cluster!.BeginStop();
         lock (_poolGate)
@@ -244,7 +243,7 @@ internal sealed partial class SharpLinkClient :
         catch (Exception exception) { cleanupFailures.Add(exception); }
         try { _runtimeContext.Dispose(); }
         catch (Exception exception) { cleanupFailures.Add(exception); }
-        TransitionTo(SharpLinkConnectionState.Stopped);
+        TransitionTo(ClientDialPhase.Stopped);
         ThrowStopCleanupFailures(cleanupFailures);
     }
 
@@ -281,18 +280,18 @@ internal sealed partial class SharpLinkClient :
     private static SharpLinkException CreateProtocolViolationException(string message)
         => new(SharpLinkErrorCode.ProtocolViolation, message);
 
-    internal void TransitionTo(SharpLinkConnectionState state)
+    internal void TransitionTo(ClientDialPhase state)
     {
         TaskCompletionSource? changed;
         lock (_readinessGate)
         {
-            var currentState = (SharpLinkConnectionState)Volatile.Read(ref _state);
-            if (currentState == SharpLinkConnectionState.Stopped)
+            var currentState = (ClientDialPhase)Volatile.Read(ref _state);
+            if (currentState == ClientDialPhase.Stopped)
                 return;
 
             var stopStarted = Volatile.Read(ref _stopStarted) != 0;
             if (stopStarted &&
-                state is not SharpLinkConnectionState.Draining and not SharpLinkConnectionState.Stopped)
+                state is not ClientDialPhase.Draining and not ClientDialPhase.Stopped)
             {
                 return;
             }
@@ -310,9 +309,9 @@ internal sealed partial class SharpLinkClient :
         PulseRemoteContractWaiters();
     }
 
-    private static SharpLinkConnectionState NormalizeAvailabilityState(
-        SharpLinkConnectionState requestedState,
-        SharpLinkConnectionState currentState,
+    private static ClientDialPhase NormalizeAvailabilityState(
+        ClientDialPhase requestedState,
+        ClientDialPhase currentState,
         int readyConnections,
         bool stopStarted)
     {
@@ -321,19 +320,19 @@ internal sealed partial class SharpLinkClient :
         // availability-derived state request. Resolve those requests against
         // the latest serialized facts so an older continuation cannot leave the public state and
         // the routable connection snapshot in conflict.
-        if (readyConnections == 0 && requestedState == SharpLinkConnectionState.Ready)
+        if (readyConnections == 0 && requestedState == ClientDialPhase.Ready)
         {
-            return currentState == SharpLinkConnectionState.Ready
-                ? SharpLinkConnectionState.Reconnecting
+            return currentState == ClientDialPhase.Ready
+                ? ClientDialPhase.Reconnecting
                 : currentState;
         }
         if (readyConnections != 0 && !stopStarted &&
-            (requestedState is SharpLinkConnectionState.Connecting or
-                SharpLinkConnectionState.Reconnecting or
-                SharpLinkConnectionState.Faulted or
-                SharpLinkConnectionState.Draining))
+            (requestedState is ClientDialPhase.Connecting or
+                ClientDialPhase.Reconnecting or
+                ClientDialPhase.Faulted or
+                ClientDialPhase.Draining))
         {
-            return SharpLinkConnectionState.Ready;
+            return ClientDialPhase.Ready;
         }
         return requestedState;
     }
