@@ -468,6 +468,21 @@ public sealed class SharpLinkClientRetryBehaviorTests
             "each rejected call offers its first local error to the policy");
         Ensure(rejects.AcquireCount == 4 && rejects.ReportCount == 0,
             "rejected attempts never own a lease");
+
+        client.UpdateRetryPolicy(RetryOptions(2, TimeSpan.Zero));
+        var previousFailure = laterFailure;
+        for (var i = 0; i < 2; i++)
+        {
+            var defaultFailure = await EnsureThrows<SharpLinkException>(
+                ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared: prepared).AsTask());
+            Ensure(defaultFailure.Code == failure.Code && defaultFailure.Message == failure.Message &&
+                !ReferenceEquals(previousFailure, defaultFailure),
+                "each built-in exhaustion preserves the local terminal with a fresh exception");
+            previousFailure = defaultFailure;
+        }
+        Ensure(retry.Count == 2, "built-in retry must not consult the replaced policy");
+        Ensure(rejects.AcquireCount == 8 && rejects.ReportCount == 0,
+            "the built-in attempts also reject without acquiring a reportable lease");
         Ensure(client.ActiveClientCallCount == 0 && ((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0 &&
             !await transport.Connection.TryWaitForSentPacket(ProtocolV2FrameType.Request, TimeSpan.FromMilliseconds(100)),
             "local exhaustion releases the invocation without sending a request");
