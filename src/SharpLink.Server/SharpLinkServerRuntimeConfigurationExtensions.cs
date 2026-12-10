@@ -67,9 +67,10 @@ public static class SharpLinkServerRuntimeConfigurationExtensions
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateTelemetryDetailPolicy(
         this ISharpLinkServer server,
         SharpLinkTelemetryDetailMode mode)
-        => GetRuntime(server) is { } runtime
-            ? runtime.TryUpdateTelemetryDetailPolicyCore(mode)
-            : Unsupported(nameof(TryUpdateTelemetryDetailPolicy));
+    {
+        ArgumentNullException.ThrowIfNull(server);
+        return SharpLinkTelemetryDetailExtensions.TryPublishTelemetryDetailPolicy(server, mode);
+    }
 
     /// <summary>
     /// Attempts to publish the immutable desired configuration captured by future sessions and,

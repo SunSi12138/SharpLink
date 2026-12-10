@@ -106,29 +106,6 @@ internal sealed partial class SharpLinkClient
             return SharpLinkRuntimeConfigurationUpdateResult.Success();
         }
     }
-
-    internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateTelemetryDetailPolicyCore(
-        SharpLinkTelemetryDetailMode mode)
-    {
-        SharpLinkTelemetryDetailExtensions.Validate(mode);
-        lock (_stateGate)
-        {
-            var state = State;
-            if (IsRuntimeConfigurationPublicationClosed(state))
-                return LifecycleClosed($"Telemetry detail policy cannot be updated while the client is {state}.");
-
-            var current = CaptureTelemetryDetailGeneration();
-            if (current.Mode == mode)
-                return SharpLinkRuntimeConfigurationUpdateResult.Success();
-            if (current.Generation == ulong.MaxValue)
-                throw new InvalidOperationException("Telemetry detail policy generation is exhausted.");
-
-            Volatile.Write(
-                ref _telemetryDetailGeneration,
-                new SharpLinkTelemetryDetailGeneration(current.Generation + 1, mode));
-            return SharpLinkRuntimeConfigurationUpdateResult.Success();
-        }
-    }
 }
 
 /// <summary>Structured expected-rejection paths for Client topology and telemetry runtime controls.</summary>
@@ -172,9 +149,10 @@ public static class SharpLinkClientTopologyRuntimeConfigurationExtensions
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateTelemetryDetailPolicy(
         this ISharpLinkClient client,
         SharpLinkTelemetryDetailMode mode)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryUpdateTelemetryDetailPolicyCore(mode)
-            : Unsupported(nameof(TryUpdateTelemetryDetailPolicy));
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        return SharpLinkTelemetryDetailExtensions.TryPublishTelemetryDetailPolicy(client, mode);
+    }
 
     private static SharpLinkClient? GetRuntime(ISharpLinkClient client)
     {

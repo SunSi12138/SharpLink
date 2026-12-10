@@ -57,6 +57,12 @@ Client 和 Server 使用同一个可选能力 `SharpLink.Runtime.ISharpLinkRpcSe
 
 从 2.0.3 迁移时，将 throwing 的 `UpdateRpcSessionFlushPolicy(size, latency)` 换成 `TryUpdateRpcSessionFlushPolicy(size, latency)`，并按 `FailureCode` 处理拒绝；旧写入口本阶段仍保留，仅转发到同一份 publication 实现。size/latency 不为正时仍抛参数异常；同一组配置不推进 generation，封口后的拒绝也不改变快照。Client 正在重连时，短暂的连接 `State.Faulted` 并不是 lifecycle 封口；若 lifecycle 仍为 Running，可以继续发布配置。旧 throwing 写入口现在也遵循同一个边界，不再因连接的瞬态 Faulted 单独拒绝。
 
+### Live telemetry detail policy
+
+可选的 `SharpLink.Abstractions.ISharpLinkTelemetryDetailControl` 让 Client、Server 和第三方实现共用控制契约。继续通过 Client/Server 的 `TryUpdateTelemetryDetailPolicy(mode)` 扩展写入；未实现该能力时返回 `UnsupportedByImplementation`，无效 mode 在检查能力前抛出参数异常。2.0.3 的 `UpdateTelemetryDetailPolicy` 还可用，但只转发到同一发布逻辑并将预期拒绝转回异常。Client 只在实际 lifecycle 封口时拒绝，不再因重连时的瞬态连接 Faulted 拒绝旧写入口。
+
+Server 也使用生命周期边界：Stop 封口前成功提交完整代次，封口后返回 `LifecycleClosed` 而不改快照。相同模式不推进代次。已开始调用的 telemetry 捕获点、事件字段与基本模式的行为不变，普通 RPC 照常读已发布快照，不拿控制面锁。
+
 ## Desired-session publication and rolling refresh
 
 Desired-session publication 同样遵循上述边界。`ISharpLinkServer.PublishDesiredSessionAsync(...)` 保留为 throwing convenience API；对 orchestration 来说，canonical path 是 `TryPublishDesiredSessionAsync(...)`，返回 `SharpLinkServerDesiredSessionPublicationResult`：

@@ -327,6 +327,11 @@ namespace SharpLink.Abstractions
     {
         System.Threading.Tasks.ValueTask InvokeAsync(SharpLink.Abstractions.SharpLinkServerInvocationContext context, SharpLink.Abstractions.SharpLinkServerInvocationDelegate next);
     }
+    public interface ISharpLinkTelemetryDetailControl
+    {
+        SharpLink.Abstractions.SharpLinkTelemetryDetailPolicySnapshot GetTelemetryDetailPolicySnapshot();
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateTelemetryDetailPolicy(SharpLink.Abstractions.SharpLinkTelemetryDetailMode mode);
+    }
     public interface ISharpLinkUnaryInterceptor
     {
         System.Threading.Tasks.ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(TRequest request, SharpLink.Abstractions.SharpLinkUnaryCallContext context, SharpLink.Abstractions.SharpLinkUnaryNext<TRequest, TResponse> next);
