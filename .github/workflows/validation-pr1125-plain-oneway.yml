@@ -14,14 +14,14 @@ jobs:
       - run: dotnet build -c Release --framework net10.0 test/SharpLink.IntegrationTests
       - name: Timed physical release, deadline and earlier caller cancellation
         run: >-
-          dotnet run -c Release --no-build --framework net10.0
-          --project test/SharpLink.UnitTests --
+          dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj
+          --framework net10.0 -c Release
           --treenode-filter "/*/*/SharpLinkClientDeadlinePublicationTests/TimedPlainOneWayShouldCancelTheRemoteCallWhenItsDeadlineWinsTheEmissionRace"
       - name: Refused frame returns the reusable timer receipt and logical count
         if: always()
         run: >-
-          dotnet run -c Release --no-build --framework net10.0
-          --project test/SharpLink.UnitTests --
+          dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj
+          --framework net10.0 -c Release --no-build
           --treenode-filter "/*/*/SharpLinkClientDeadlinePublicationTests/TimedPlainOneWayShouldReleaseItsDirectSlotWhenSendQueueRefusesTheRequest"
       - name: Typed calls and messages retain the original generated transports
         if: always()
