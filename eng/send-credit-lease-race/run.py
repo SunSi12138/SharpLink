@@ -24,7 +24,15 @@ TEST = "test/SharpLink.UnitTests/Runtime/StreamFlowControllerLeaseRaceTests.cs"
 BIN = "test/SharpLink.UnitTests/bin/Release/net10.0"
 FOCUSED_FILTER = "/*/*/StreamFlowControllerLeaseRaceTests/*"
 FOCUSED_COUNT = 8
-FULL_COUNT = 2438  # 2430 Linux candidate cases + 8 unchanged injected controls.
+FULL_COUNT = 2453  # 2445 Linux candidate cases + 8 unchanged injected controls.
+
+HISTORICAL_RESTORE_PATCH = {
+    "path": "Directory.Packages.props",
+    "package": "System.Text.Json",
+    "from": "10.0.12",
+    "to": "10.0.16",
+    "advisory": "GHSA-jhxf-6qff-p2jg",
+}
 
 
 def digest(path):
@@ -36,6 +44,17 @@ def binary_hashes(work):
     return {str(path.relative_to(root)): digest(path) for path in sorted(root.rglob("*"))
             if path.is_file() and path.suffix in (".dll", ".pdb", ".json")
             and "TestResults" not in path.relative_to(root).parts}
+
+
+def patch_historical_restore(work):
+    patch = HISTORICAL_RESTORE_PATCH
+    path = work / patch["path"]
+    original = path.read_bytes()
+    old = f'<PackageVersion Include="{patch["package"]}" Version="{patch["from"]}" />'.encode()
+    new = f'<PackageVersion Include="{patch["package"]}" Version="{patch["to"]}" />'.encode()
+    if original.count(old) != 1:
+        raise RuntimeError("Historical dependency no longer matches the audited declaration")
+    path.write_bytes(original.replace(old, new))
 
 
 def inspect_test_log(text, focused, old):
@@ -148,6 +167,14 @@ def main():
             if added.returncode != 1 or added.stderr:
                 raise RuntimeError("Unable to record the exact added regression source")
             (out / (arm + "-instrumentation.patch")).write_bytes(patch + added.stdout)
+            if arm == "old":
+                patch_historical_restore(work)
+                receipt = "old-restore-dependencies.patch"
+                (out / receipt).write_bytes(subprocess.check_output(
+                    ["git", "diff", "--binary", "HEAD", "--", HISTORICAL_RESTORE_PATCH["path"]], cwd=work))
+                provenance["historicalRestoreDependencyOverlay"] = {**HISTORICAL_RESTORE_PATCH,
+                    "receipt": receipt, "patchSha256": digest(out / receipt)}
+                save()
             require(["dotnet", "build", PROJECT, "-c", "Release", "-v", "minimal"],
                     "build-" + arm, work)
             hashes = binary_hashes(work)
