@@ -1,0 +1,32 @@
+name: Temporary PR 1164 isolate red integration checks against dev
+on:
+  push:
+    branches: [validation/pr1164-ci-red-isolation-11260456]
+permissions:
+  contents: read
+env:
+  STOCK: 742516400e727cd39b213e70865ee29fc79a6121
+  CANDIDATE: 112604569c15611b01ca20c3e3c6bec9283670b1
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+jobs:
+  same-runner-a-b:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Interleave exact products in separate processes, with identical split test assertions
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/stock" "$STOCK"
+          git worktree add --detach "$RUNNER_TEMP/candidate" "$CANDIDATE"
+          python3 eng/testing/tmp-pr1164-ci-isolation/repro.py "$RUNNER_TEMP/stock" "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/ci-red-proof"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: pr1164-ci-red-isolation
+          path: ${{ runner.temp }}/ci-red-proof
+          retention-days: 14
