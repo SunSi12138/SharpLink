@@ -1,0 +1,19 @@
+name: Temporary PR 1098 composite static program ownership
+on:
+  push:
+    branches: [validation/pr1098-composite-program-8bec55ce]
+permissions:
+  contents: read
+jobs:
+  captured-static-program:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-dotnet
+      - run: dotnet build -c Release --framework net10.0 test/SharpLink.IntegrationTests
+      - name: Two static slots retain the exact captured program across a concurrent replacement
+        run: >-
+          dotnet run -c Release --no-build --framework net10.0
+          --project test/SharpLink.IntegrationTests --
+          --treenode-filter "/*/*/DynamicAdmissionStateKernelIntegrationTests/QueuedOneWayShouldUseCapturedPolicyAcrossCompatiblePublication"
