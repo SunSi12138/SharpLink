@@ -181,11 +181,21 @@ public sealed class AdmissionControlTests
     [Test]
     public async Task DisposeAsyncShouldLazilyWaitForTheLastActivePermit()
     {
+        var context = CreateContext();
+        await VerifyLastPermitDrainAsync(context, static options => options.Global.UseConcurrency(1));
+        await VerifyLastPermitDrainAsync(context, options =>
+            options.AddMethod(context.ContractId, context.MethodId + 1, static rule => rule.UseConcurrency(1)));
+    }
+
+    private static async Task VerifyLastPermitDrainAsync(
+        SharpLinkAdmissionContext context,
+        Action<SharpLinkAdmissionControlOptions> configure)
+    {
         var options = new SharpLinkAdmissionControlOptions();
-        options.Global.UseConcurrency(1);
+        configure(options);
         var controller = SharpLinkAdmissionController.Create(options, []);
         var active = await controller.AcquireAsync(
-            CreateContext(), 1, allowQueue: false, CancellationToken.None);
+            context, 1, allowQueue: false, CancellationToken.None);
         Ensure(active.IsAcquired && controller.ActivePermits == 1,
             "dispose drain test must start with one active permit");
 
@@ -198,6 +208,41 @@ public sealed class AdmissionControlTests
         await disposeTask;
         Ensure(controller.ActivePermits == 0,
             "last permit release must complete the lazily-created drain waiter");
+
+        await VerifyDisposalWaitsForTheFinalQueueChargeAsync();
+    }
+
+    private static async Task VerifyDisposalWaitsForTheFinalQueueChargeAsync()
+    {
+        await using var kernel = new AdmissionStateKernel(TimeProvider.System);
+        bool first = kernel.TryReserveQueue(32, 2, 96, out _);
+        bool second = kernel.TryReserveQueue(64, 2, 96, out _);
+        try
+        {
+            Ensure(first && second, "the kernel must hold both queue reservations");
+            var draining = kernel.DisposeAsync().AsTask();
+            Ensure(!draining.IsCompleted && kernel.ActivePermits == 0 && kernel.QueuedBytes == 96,
+                "retained queue charges alone must block disposal");
+
+            kernel.ReleaseQueue(64);
+            second = false;
+            await Task.Yield();
+            Ensure(!draining.IsCompleted && kernel.QueuedCalls == 1 && kernel.QueuedBytes == 32,
+                "the first release cannot complete the drain while another real charge remains");
+
+            kernel.ReleaseQueue(32);
+            first = false;
+            await draining.WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(kernel.QueuedCalls == 0 && kernel.QueuedBytes == 0,
+                "the last charge must complete the lazily-created queue drain waiter");
+        }
+        finally
+        {
+            if (second)
+                kernel.ReleaseQueue(64);
+            if (first)
+                kernel.ReleaseQueue(32);
+        }
     }
 
     [Test]

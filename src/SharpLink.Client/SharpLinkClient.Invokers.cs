@@ -118,7 +118,13 @@ internal sealed partial class SharpLinkClient
             else if (interceptors.Count != 0)
                 invocation = InvokeClientStreamingInterceptedAsync(method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken);
             else
+            {
                 invocation = InvokeClientStreamingCoreAsync(method, request, requestCodec, responseCodec, streams, control, cancellationToken);
+                // Consume the pooled source in the logical observer, even if it is already complete.
+                return invocation.IsCompleted || typeof(TResponse).IsCollectible
+                    ? AwaitLogicalInvocationAsync(invocation)
+                    : AwaitPooledLogicalInvocationAsync(invocation);
+            }
             return CompleteLogicalInvocation(invocation);
         }
         catch
@@ -278,8 +284,7 @@ internal sealed partial class SharpLinkClient
             var reservationOwned = false;
             try
             {
-                // Connection selection is the first step that can block, so the pre-registration
-                // checkpoint below is the first place a fresh sample carries new information.
+                // Refresh progress after connection selection, the first step that can block.
                 connection = GetReadyConnection(method, retrySelection: default, outcome, control.SiteForDispatch);
                 reservationOwned = true;
                 EnsureLogicalCallProgress(control);
@@ -701,6 +706,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
+    [AsyncMethodBuilder(typeof(CollectibleAwarePoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<TResponse> InvokeClientStreamingCoreAsync<TRequest, TResponse, TStreams>(
         RpcMethodDescriptor method,
         TRequest request,
@@ -774,7 +780,9 @@ internal sealed partial class SharpLinkClient
                     cancellationToken: streamCancellationToken,
                     publicationTable: connection.PendingCalls,
                     useInputHeadReceipt: true).ConfigureAwait(false);
-                var producerTask = RunGeneratedClientStreamsAsync(connection, streams, requestId, admission, producerLease);
+                var producerTask = RunGeneratedClientStreamsAsync(connection, streams, requestId, admission, producerLease,
+                    poolPendingSizedCredit: method.ClientStreamCount == 1 && moduleProducerLifetime is null &&
+                        connection.Session.IsPlainTcp && connection.Session.CompressionProfile is null);
                 producerLease = default;
                 admission = null;
                 TrackFrameworkTask(producerTask, "ClientStreamingProducer");
@@ -795,33 +803,6 @@ internal sealed partial class SharpLinkClient
         }
 
         return await operation.AsValueTask().ConfigureAwait(false);
-    }
-
-    private async Task RunGeneratedClientStreamsAsync<TStreams>(
-        ClientConnection connection,
-        TStreams streams,
-        long requestId,
-        PendingInputProducer admission,
-        SharpLinkDynamicModuleLease producerLease)
-        where TStreams : struct, IRpcClientStreamWriter
-    {
-        try
-        {
-            // The caller must get its result handle without running the synchronously
-            // executing prefix of the application's input iterator.
-            await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
-            if (connection.PendingCalls.TryStartNStudyProducer(requestId, admission))
-                await streams.WriteAsync(connection, requestId, admission.Token).ConfigureAwait(false);
-        }
-        catch (Exception exception)
-        {
-            connection.PendingCalls.TryComplete(requestId, PendingCallCompletionReason.SendFailure, exception);
-        }
-        finally
-        {
-            try { producerLease.Dispose(); }
-            finally { connection.PendingCalls.ReleaseNStudyProducer(admission); }
-        }
     }
 
     private async Task StartServerStreamingInvokerAsync<TRequest, TResponse>(

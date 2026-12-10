@@ -98,7 +98,7 @@ producer 必须等 consumer 已真实注册 continuation 后才可发布完成�
 
 主 profile 的完整范围：B0 `750.0093–750.0422`，A `364.2595–364.3252`，R1 `142.2859–142.3635 B/item`。对应 timer 数为 `32,768 → 1,024 → 1,024`；每流 512 项时为 `32,768 → 64 → 64`；单项短流均为 `32,768`；空批次均为 0。所有最终样本的注册、消费和 timer oracle 均通过。
 
-当前 probe SHA-256 为 `49125e0ed3b4e0948e8900ce93afb159c42ea93230773ed7f62fea46b8bd1019`。五个最终 profile 均使用这份完全相同的 C# probe。未取整数字和每个独立进程见 [statistics.json](../eng/generated-move-deadline-study/evidence/2026-12-01/statistics.json) 与 [主 profile 原始样本](../eng/generated-move-deadline-study/evidence/2026-12-01/allocations/source-32-final.json)。
+当前 probe SHA-256 为 `49125e0ed3b4e0948e8900ce93afb159c42ea93230773ed7f62fea46b8bd1019`。五个最终 profile 均使用这份完全相同的 C# probe。未取整数字和每个独立进程见 [statistics.json](https://github.com/SunSi12138/SharpLink/blob/2d9f23009d81fba0cc4e1e7d81b8ceed0f1d1d35/eng/generated-move-deadline-study/evidence/2026-12-01/statistics.json) 与 [主 profile 原始样本](https://github.com/SunSi12138/SharpLink/blob/2d9f23009d81fba0cc4e1e7d81b8ceed0f1d1d35/eng/generated-move-deadline-study/evidence/2026-12-01/allocations/source-32-final.json)。
 
 ### 组件结论的适用范围
 
@@ -129,13 +129,13 @@ R1 新增案例覆盖实际 Task 已完成但 callback 被阻塞时的成功/异
 
 完整 Linux suite 的声明 census 从 B0 的 2,300 增至 A 的 2,316、R1 的 2,325；有 8 个注入控制的 lease runner 对应 2,324 / 2,333。更新的是新增参数化案例的精确期望，没有减少既有控制。尚未运行 stock discovery，不能把声明计数写成 full suite 已通过。
 
-实际构建命令 `dotnet build Sharplink.slnx -c Release -m:1 /nodeReuse:false` 在 .NET 首次配置阶段退出 1：`NuGet-Migrations` named mutex 调用 `stat("/tmp/")` 返回 `ENOENT`。没有改变外部目录或伪造 migration 状态。完整日志见 [stock-release-build/stderr.txt](../eng/generated-move-deadline-study/evidence/2026-12-01/gates-final/stock-release-build/stderr.txt)。
+实际构建命令 `dotnet build Sharplink.slnx -c Release -m:1 /nodeReuse:false` 在 .NET 首次配置阶段退出 1：`NuGet-Migrations` named mutex 调用 `stat("/tmp/")` 返回 `ENOENT`。没有改变外部目录或伪造 migration 状态。完整日志见 [stock-release-build/stderr.txt](https://github.com/SunSi12138/SharpLink/blob/2d9f23009d81fba0cc4e1e7d81b8ceed0f1d1d35/eng/generated-move-deadline-study/evidence/2026-12-01/gates-final/stock-release-build/stderr.txt)。
 
-[源码一致性证据](../eng/generated-move-deadline-study/evidence/2026-12-01/gates-final/source-parity.json) 记录 send 区块 1,673 bytes、SHA-256 `1811e4fbe6b7064300812152a1602a120799b810b8c419a42d44d7a96409c4e1`；physical-tail 全文件 2,764 bytes、SHA-256 `e335dde5ef56f80f834ef856841cc53e71ce2e2d54075fc4ef851467a6648bfe`，三版均一致。
+[源码一致性证据](https://github.com/SunSi12138/SharpLink/blob/2d9f23009d81fba0cc4e1e7d81b8ceed0f1d1d35/eng/generated-move-deadline-study/evidence/2026-12-01/gates-final/source-parity.json) 记录 send 区块 1,673 bytes、SHA-256 `1811e4fbe6b7064300812152a1602a120799b810b8c419a42d44d7a96409c4e1`；physical-tail 全文件 2,764 bytes、SHA-256 `e335dde5ef56f80f834ef856841cc53e71ce2e2d54075fc4ef851467a6648bfe`，三版均一致。
 
 ## 7. 保留的失败与修正记录
 
-全部证据索引见 [index.json](../eng/generated-move-deadline-study/evidence/2026-12-01/index.json)。原始数字、日志和失败没有被后续成功样本覆盖。部分日志、response file 和 send 区块使用可逆 JSON text envelope 保存原字节；`sourceSha256` 可核对解码内容，未标准化空白。
+全部证据索引见 [index.json](https://github.com/SunSi12138/SharpLink/blob/2d9f23009d81fba0cc4e1e7d81b8ceed0f1d1d35/eng/generated-move-deadline-study/evidence/2026-12-01/index.json)。原始数字、日志和失败没有被后续成功样本覆盖。部分日志、response file 和 send 区块使用可逆 JSON text envelope 保存原字节；`sourceSha256` 可核对解码内容，未标准化空白。
 
 - `A-source` 是已废弃的早期探索：未覆盖正常 lifetime cancellation，且未保证消费 continuation 已注册。它保留用于审计，不参与最终结论。
 - `source-*-verified` / `task-32-verified` 使用已修正注册/关闭计量的旧版本，包含 A 短流约 80 B/stream 回退；最终版本另存为 `*-final`。

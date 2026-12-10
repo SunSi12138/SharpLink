@@ -2,11 +2,11 @@ namespace SharpLink.Abstractions;
 
 internal static partial class SharpLinkTimer
 {
-    // The pump awaits readiness itself; the original Task is still the physical send.
-    // Keep per-send registration on the lazy system signal, not in the pump's state machine.
+    // A pump never needs both system-clock owner kinds; keep one reference in the pump's
+    // state machine. Default, untimed and custom-clock calls do not allocate an owner.
     internal struct GeneratedSendDeadlineScope : IDisposable
     {
-        private GeneratedSendDeadlineSignal? _systemSignal;
+        private object? _owner;
 
         internal bool TryStartWait(
             Task task, RpcDeadline deadline, CancellationToken cancellationToken, out ValueTask readiness)
@@ -18,7 +18,7 @@ internal static partial class SharpLinkTimer
                 return true;
 
             cancellationToken.ThrowIfCancellationRequested();
-            var signal = _systemSignal ??= new GeneratedSendDeadlineSignal(deadline);
+            var signal = (GeneratedSendDeadlineSignal)(_owner ??= new GeneratedSendDeadlineSignal(deadline));
             if (signal.IsCompleted)
                 return false;
 
@@ -29,20 +29,42 @@ internal static partial class SharpLinkTimer
             return true;
         }
 
-        internal bool Claim(Task task, RpcDeadline deadline, CancellationToken cancellationToken)
-            => ClaimGeneratedSendCompletion(task, deadline, TimeProvider.System,
-                cancellationToken, _systemSignal?.Completion);
+        internal bool TryStartWait(
+            ValueTask source, RpcDeadline deadline, CancellationToken cancellationToken, out ValueTask readiness)
+            => ((GeneratedSourceSendScope)(_owner ??= new GeneratedSourceSendScope(deadline, cancellationToken)))
+                .TryStartWait(source, out readiness);
 
-        internal void EndWait() => _systemSignal?.EndWait();
+        // A null Task represents a send whose physical receipt was not materialized.
+        internal bool Claim(Task? task, RpcDeadline deadline, CancellationToken cancellationToken)
+            => task is null
+                ? ((GeneratedSourceSendScope)_owner!).Claim()
+                : ClaimGeneratedSendCompletion(task, deadline, TimeProvider.System,
+                    cancellationToken, (_owner as GeneratedSendDeadlineSignal)?.Completion);
+
+        internal Task? RetainPendingSource() => (_owner as GeneratedSourceSendScope)?.RetainPendingSource();
+
+        internal void EndWait()
+        {
+            if (_owner is GeneratedSourceSendScope direct)
+                direct.EndWait();
+            else
+                (_owner as GeneratedSendDeadlineSignal)?.EndWait();
+        }
 
         public void Dispose()
         {
-            var signal = _systemSignal;
-            _systemSignal = null;
-            if (signal is null)
+            var owner = _owner;
+            _owner = null;
+            if (owner is GeneratedSourceSendScope direct)
+            {
+                direct.Dispose();
                 return;
-            try { signal.EndWait(); }
-            finally { signal.Dispose(); }
+            }
+            if (owner is GeneratedSendDeadlineSignal signal)
+            {
+                try { signal.EndWait(); }
+                finally { signal.Dispose(); }
+            }
         }
     }
 
