@@ -50,9 +50,19 @@ internal static class EndpointObserverPaired
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var policy = new CountingAdmissionPolicy();
         await using var client = SharpClientBuilder.Create()
-            .UseTcp("127.0.0.1", port).UseEndpointAdmission(policy).DisableRequestTimeout().Build();
+            .UseEndpoint(new SharpLinkEndpoint
+            {
+                Id = "local-configured-admission",
+                Address = new SharpLinkTcpAddress(IPAddress.Loopback.ToString(), port)
+            }, SharpLinkTransportFactories.Sockets())
+            .UseEndpointAdmission(policy).DisableRequestTimeout().Build();
         await client.ConnectAsync(timeout.Token);
         var service = await BenchmarkEnvironment.PrepareServiceAsync<IBenchmarkRpc>(client, timeout.Token);
+        if (await service.AddAsync(11, 6) != 17)
+            throw new InvalidOperationException("Wrong Unary setup result.");
+        await WaitForReportsAsync();
+        if (policy.Acquired != 1 || policy.Reported != 1 || policy.Errors != 0)
+            throw new InvalidOperationException("Configured endpoint admission was not actually traversed.");
         await RunAsync(warmSeconds);
         await WaitForReportsAsync();
         Console.WriteLine("BENCH_READY");
