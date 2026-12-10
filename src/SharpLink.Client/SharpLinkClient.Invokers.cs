@@ -906,7 +906,9 @@ internal sealed partial class SharpLinkClient
                     useInputHeadReceipt: true);
                 // Only the producer's live owners cross the asynchronous boundary.
                 var pump = RunDuplexProducerAsync(dispatcher, registrationLease, connection, requestId,
-                    admission, producerLease, streams, emission);
+                    admission, producerLease, streams, emission,
+                    poolPendingSizedCredit: method.ClientStreamCount == 1 && control.InputLifetime is null &&
+                        connection.Session.IsPlainTcp && connection.Session.CompressionProfile is null);
                 handedOff = true;
                 return pump;
             }
@@ -936,7 +938,8 @@ internal sealed partial class SharpLinkClient
         PendingInputProducer admission,
         SharpLinkDynamicModuleLease producerLease,
         TStreams streams,
-        ValueTask emission)
+        ValueTask emission,
+        bool poolPendingSizedCredit)
         where TStreams : struct, IRpcClientStreamWriter
     {
         try
@@ -945,7 +948,7 @@ internal sealed partial class SharpLinkClient
             // A duplex handler may respond before reading any input. Keep that
             // output observable even when the producer has a synchronous prefix.
             await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
-            if (connection.PendingCalls.TryStartNStudyProducer(requestId, admission))
+            if (connection.PendingCalls.TryStartNStudyProducer(requestId, admission, poolPendingSizedCredit))
                 await streams.WriteAsync(connection, requestId, admission.Token).ConfigureAwait(false);
         }
         catch (Exception exception)

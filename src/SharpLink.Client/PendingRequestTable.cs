@@ -486,7 +486,7 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
             }
 
             deadline = current.Deadline;
-            poolPendingSizedCredit = current.Kind == PendingCallKind.ClientStreaming &&
+            poolPendingSizedCredit = current.Kind is (PendingCallKind.ClientStreaming or PendingCallKind.DuplexStreaming) &&
                 current.NStudyAdmission is { PoolPendingSizedCredit: true };
             return true;
         }

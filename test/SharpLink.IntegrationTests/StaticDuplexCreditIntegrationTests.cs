@@ -1,0 +1,291 @@
+using System.Reflection;
+
+[assembly: RpcCodec(typeof(SharpLink.IntegrationTests.DirectionalCreditValue), typeof(SharpLink.IntegrationTests.DirectionalCreditCodec))]
+
+namespace SharpLink.IntegrationTests;
+
+public sealed class StaticDuplexCreditIntegrationTests
+{
+    private const BindingFlags PrivateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
+    private const int ItemWindow = sizeof(int);
+    private const int ConnectionWindow = 16 * 1024 * 1024;
+    private const int UploadItems = 4;
+    private const int DownloadItems = 3;
+
+    [Test]
+    public async Task SizedDuplexUploadKeepsItsIndependentCreditAcrossHalfCloseAndTermination()
+    {
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = budget.Token;
+        var scenarios = new[] { new Scenario(), new Scenario(), new Scenario(EarlyOutput: true), new Scenario() };
+        var builder = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
+            .UseRuntime(options => options.FlowControl.StreamReceiveWindowBytes = ItemWindow);
+        builder.ReplaceService<IStaticDuplexCreditProbe>(new ProbeService(scenarios));
+        var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
+        await using var server = (SharpLinkServer)builder.Build();
+        await server.StartAsync(ct);
+        await using var client = (SharpLinkClient)SharpClientBuilder.Create().UseTcp("127.0.0.1", port)
+            .UseRuntime(options => options.FlowControl.StreamReceiveWindowBytes = ItemWindow)
+            .DisableRequestTimeout().Build();
+        await client.ConnectAsync(ct);
+        var proxy = client.CreateProxy<IStaticDuplexCreditProbe>();
+        await proxy.PrepareAsync(TimeSpan.FromSeconds(5), ct);
+        var selector = client.GetVersionConnections().Single();
+        if (!selector.TryGetConnection(out var clientConnection))
+            throw new InvalidOperationException("Missing original client connection.");
+
+        var registry = (ServerConnectionRegistry)typeof(SharpLinkServer)
+            .GetField("_connectionRegistry", PrivateInstance)!.GetValue(server)!;
+        var serverConnection = registry.SnapshotActive().Single();
+        var clientSession = clientConnection.Session;
+        var serverSession = serverConnection.Session;
+        var clientFlow = FlowOf(clientSession);
+        var serverFlow = FlowOf(serverSession);
+
+        for (var index = 0; index < scenarios.Length; index++)
+        {
+            var scenario = scenarios[index];
+            var input = new Upload();
+            using var cancel = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            await using (var output = proxy.Service.ExchangeAsync(index, input.Items(), cancel.Token)
+                .GetAsyncEnumerator(cancel.Token))
+            {
+                try
+                {
+                    Require(await output.MoveNextAsync() && output.Current.Number == 100, "Missing first output.");
+                    var up = await FindWaiterAsync(clientFlow, ct);
+                    Require(up.Direction == 1 && up.Owner.GetType().Name == "SizedCreditWaiter",
+                        "Expected the generated duplex upload to use the bounded sized-credit slot.");
+                    Require(NoBudgetWait(clientSession), "The upload waited on staged serialization budget.");
+                    if (scenario.EarlyOutput)
+                    {
+                        scenario.Proceed.TrySetResult();
+                        Require(!await output.MoveNextAsync(), "Expected the peer's early EOF.");
+                    }
+                    else
+                    {
+                        // The first read returns four bytes asynchronously. Wait for the producer
+                        // to advance past item 1 so the waiter we capture necessarily belongs to item 2.
+                        await scenario.LastOutputOffered.Task.WaitAsync(ct);
+                        var down = await FindWaiterAsync(serverFlow, ct);
+                        Require(down.Direction == 0 && up.Request == down.Request && NoBudgetWait(serverSession)
+                            && ReferenceEquals(FirstWaiter(clientFlow)?.Owner, up.Owner),
+                            "Both directions must be independently wire-credit blocked on the same call.");
+                        if (index == 1)
+                        {
+                            cancel.Cancel();
+                            try
+                            {
+                                await output.MoveNextAsync();
+                                throw new InvalidOperationException("The cancelled duplex read still completed normally.");
+                            }
+                            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+                        }
+                        else
+                        {
+                            scenario.Proceed.TrySetResult();
+                            await scenario.UploadEof.Task.WaitAsync(ct);
+                            Require(Volatile.Read(ref input.Exits) == 1 &&
+                                ReferenceEquals(FirstWaiter(serverFlow)?.Owner, down.Owner),
+                                "Upload EOF retired or changed the separately credit-blocked output.");
+                            for (var item = 1; item < DownloadItems; item++)
+                                Require(await output.MoveNextAsync() && output.Current.Number == 100 + item,
+                                    "Output lost order after the upload half-closed.");
+                            Require(!await output.MoveNextAsync(), "Extra output after EOF.");
+                        }
+                    }
+                }
+                finally
+                {
+                    scenario.Proceed.TrySetResult();
+                }
+            }
+
+            await scenario.OutputExit.Task.WaitAsync(ct);
+            await UntilAsync(() =>
+                selector.TryGetConnection(out var current) && ReferenceEquals(current, clientConnection) &&
+                ReferenceEquals(registry.SnapshotActive().SingleOrDefault(), serverConnection) &&
+                clientConnection.ActiveCallCount == 0 && clientConnection.PendingCalls.ActiveCount == 0 &&
+                clientConnection.PendingCalls.NStudyProducerCount == 0 && serverConnection.ActiveCalls == 0 &&
+                serverConnection.CallCancellations.Count == 0 && serverConnection.NStudyBindings.Snapshot().Users == 0 &&
+                WholeCredit(clientSession, clientFlow) && WholeCredit(serverSession, serverFlow), ct);
+            Require(input.Exits == 1, "An early EOF or cancellation did not retire its original input once.");
+        }
+    }
+
+    private static StreamFlowController FlowOf(RpcSession session)
+    {
+        Require(session.IsPlainTcp && session.CompressionProfile is null &&
+            session.NegotiatedOptions?.StreamReceiveWindowBytes == ItemWindow &&
+            session.NegotiatedOptions?.ConnectionReceiveWindowBytes == ConnectionWindow, "Unexpected TCP credit configuration.");
+        return ((RpcSessionProtocolState)typeof(RpcSession).GetField("_protocolState", PrivateInstance)!
+            .GetValue(session)!).FlowController!;
+    }
+
+    private static Waiter? FirstWaiter(StreamFlowController flow)
+    {
+        var gate = (Lock)typeof(StreamFlowController).GetField("_gate", PrivateInstance)!.GetValue(flow)!;
+        using var hold = gate.EnterScope();
+        var queue = typeof(StreamFlowController).GetField("_waiters", PrivateInstance)!.GetValue(flow)!;
+        var owner = queue.GetType().GetProperty("First")!.GetValue(queue);
+        if (owner is null) return null;
+        var key = owner.GetType().GetProperty("Key")!.GetValue(owner)!;
+        var keyType = key.GetType();
+        return new((long)keyType.GetProperty("RequestId")!.GetValue(key)!,
+            (ushort)keyType.GetProperty("StreamId")!.GetValue(key)!, owner);
+    }
+
+    private static async Task<Waiter> FindWaiterAsync(StreamFlowController flow, CancellationToken ct)
+    {
+        Waiter? result = null;
+        await UntilAsync(() => (result = FirstWaiter(flow)) is not null, ct);
+        return result!;
+    }
+
+    private static bool NoBudgetWait(RpcSession session)
+        => session.PreCreditSerializedWaiterCount == 0 && session.PreCreditSerializedBytes == 0;
+
+    private static bool WholeCredit(RpcSession session, StreamFlowController flow)
+        => session.HasPendingSendPumpIdleWait && session.QueuedSendBytes == 0 && session.StreamManager.ActiveStreamCount == 0 &&
+            flow.RetainedSendStreamCount == 0 && flow.RetainedReceiveStreamCount == 0 &&
+            flow.PendingSendCreditWaiterCount == 0 && flow.SendConnectionCredit == ConnectionWindow &&
+            Volatile.Read(ref ReceiveCredit(flow)) == ConnectionWindow && NoBudgetWait(session);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_receiveConnectionCredit")]
+    private static extern ref long ReceiveCredit(StreamFlowController flow);
+
+    private static async Task UntilAsync(Func<bool> ready, CancellationToken ct)
+    {
+        while (!ready())
+            await Task.Delay(1, ct);
+    }
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition)
+            throw new InvalidOperationException(message);
+    }
+
+    private sealed record Waiter(long Request, ushort Direction, object Owner);
+    private sealed record Scenario(bool EarlyOutput = false)
+    {
+        internal TaskCompletionSource Proceed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource UploadEof { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource LastOutputOffered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource OutputExit { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    private sealed class Upload
+    {
+        internal int Exits;
+        internal async IAsyncEnumerable<DirectionalCreditValue> Items(
+            [EnumeratorCancellation] CancellationToken ct = default)
+        {
+            await Task.CompletedTask;
+            try
+            {
+                for (var i = 0; i < UploadItems; i++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    yield return new(i);
+                }
+            }
+            finally { Interlocked.Increment(ref Exits); }
+        }
+    }
+
+    private sealed class ProbeService(Scenario[] scenarios) : IStaticDuplexCreditProbe
+    {
+        public async IAsyncEnumerable<DirectionalCreditValue> ExchangeAsync(int id,
+            IAsyncEnumerable<DirectionalCreditValue> input, [EnumeratorCancellation] CancellationToken ct)
+        {
+            var scenario = scenarios[id];
+            using var stopRead = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var upload = scenario.EarlyOutput ? Task.CompletedTask : ReadAsync(scenario, input, stopRead.Token);
+            try
+            {
+                for (var i = 0; i < (scenario.EarlyOutput ? 1 : DownloadItems); i++)
+                {
+                    if (i == DownloadItems - 1)
+                        scenario.LastOutputOffered.TrySetResult();
+                    yield return new(100 + i);
+                }
+                if (scenario.EarlyOutput)
+                    await scenario.Proceed.Task.WaitAsync(ct);
+                else
+                    await upload;
+            }
+            finally
+            {
+                stopRead.Cancel();
+                try { await upload; }
+                catch (OperationCanceledException) when (stopRead.IsCancellationRequested) { }
+                finally { scenario.OutputExit.TrySetResult(); }
+            }
+        }
+
+        private static async Task ReadAsync(Scenario scenario, IAsyncEnumerable<DirectionalCreditValue> input,
+            CancellationToken ct)
+        {
+            await scenario.Proceed.Task.WaitAsync(ct);
+            var count = 0;
+            await foreach (var value in input.WithCancellation(ct))
+                Require(value.Number == count++ && count <= UploadItems, "Upload item order or bound failed.");
+            Require(count == UploadItems, "Upload half-closed without sending all items.");
+            scenario.UploadEof.TrySetResult();
+        }
+    }
+}
+
+[RpcContract]
+public interface IStaticDuplexCreditProbe : IService
+{
+    IAsyncEnumerable<DirectionalCreditValue> ExchangeAsync(int id,
+        IAsyncEnumerable<DirectionalCreditValue> input, CancellationToken cancellationToken);
+}
+
+public readonly record struct DirectionalCreditValue(int Number);
+
+[RpcCodecSemanticIdentity(0x4449524352454449UL, 0x5457495245344231UL)]
+public sealed class DirectionalCreditCodec : IRpcCodec<DirectionalCreditValue>, IRpcSizedCodec<DirectionalCreditValue>
+{
+    public bool CanExactSize => true;
+    public bool TryGetEncodedSize(in DirectionalCreditValue value, out int size)
+    {
+        size = sizeof(int);
+        return true;
+    }
+
+    public bool TryGetEncodedSize(in DirectionalCreditValue value, out int size, out IRpcSizedCodecSnapshot? snapshot)
+    {
+        snapshot = null;
+        return TryGetEncodedSize(in value, out size);
+    }
+
+    public void ReleaseSnapshot(IRpcSizedCodecSnapshot? snapshot)
+    {
+        if (snapshot is not null)
+            throw new InvalidOperationException("The fixed-size credit witness cannot allocate snapshots.");
+    }
+
+    public void Serialize(in DirectionalCreditValue value, IBufferWriter<byte> buffer)
+        => throw new InvalidOperationException("The directional credit witness requires a sized send.");
+
+    public void SerializeSized(in DirectionalCreditValue value, IBufferWriter<byte> buffer, int size,
+        IRpcSizedCodecSnapshot? snapshot)
+    {
+        if (size != sizeof(int) || snapshot is not null)
+            throw new InvalidOperationException("Expected fixed four-byte payloads.");
+        BinaryPrimitives.WriteInt32LittleEndian(buffer.GetSpan(sizeof(int)), value.Number);
+        buffer.Advance(sizeof(int));
+    }
+
+    public DirectionalCreditValue Deserialize(in ReadOnlySequence<byte> buffer)
+    {
+        if (buffer.Length != sizeof(int))
+            throw new InvalidOperationException("Invalid credit witness payload size.");
+        Span<byte> bytes = stackalloc byte[sizeof(int)];
+        buffer.CopyTo(bytes);
+        return new(BinaryPrimitives.ReadInt32LittleEndian(bytes));
+    }
+}
