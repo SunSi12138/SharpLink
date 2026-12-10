@@ -184,6 +184,12 @@ internal sealed partial class SharpLinkServer
                         requestId,
                         descriptor.ClientStreamCount,
                         admittedCallState);
+                    if (handoff.Enabled && !isCompressed && descriptor.Kind == RpcMethodKind.Unary &&
+                        !moduleCancellation.CanBeCanceled && !admissionTask.IsCompleted)
+                    {
+                        admittedCallState.ArmDetachedResponse();
+                        handoff.State = admittedCallState;
+                    }
                     return AwaitRpcAdmissionAsync(
                         admissionTask,
                         queuedRetainedPayload!,
@@ -397,7 +403,9 @@ internal sealed partial class SharpLinkServer
                 throw;
             }
 
-            handoff.Enabled &= reusePlainPermit && !moduleCancellation.CanBeCanceled;
+            handoff.Enabled &= (reusePlainPermit ||
+                (!isCompressed && admissionProgram is null && (flags & ProtocolV2FrameFlags.HasReturn) == 0)) &&
+                !moduleCancellation.CanBeCanceled;
             return ContinueRpcDispatchCore(
                 connection,
                 requestId,
@@ -455,6 +463,9 @@ internal sealed partial class SharpLinkServer
                 requestCancellationMap, connection, callContext, metadata, method,
                 cancellationToken, requestPermit);
 
+    // Both concrete permit types are server-owned. The read loop, queued admission
+    // and persistent decode consume the resulting receipt exactly once.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask AwaitDispatchRpcNoReturnCoreAsync<TOwner>(
         ValueTask invokeTask,
         RpcSession session,

@@ -11,10 +11,18 @@ internal sealed class GeneratedMoveDeadlineScope(
     TimeProvider timeProvider,
     CancellationToken cancellationToken) : IDisposable, IValueTaskSource, IThreadPoolWorkItem
 {
-    private readonly Lock _gate = new();
-    private TaskCompletionSource? _signal;
+    private enum Control : byte { Pending, Expired, Canceled }
+
+    // A custom provider receives this scope as its timer state. Keep its
+    // synchronization separate; the trusted system provider needs no gate object.
+    private readonly object? _externalClockGate = ReferenceEquals(timeProvider, TimeProvider.System) ? null : new();
+    private object Gate => _externalClockGate ?? this;
+
     private ITimer? _timer;
     private CancellationTokenRegistration _registration;
+    // Only the neutral readiness source is awaited. The control state is
+    // sticky for the stream and needs no separate Task to publish it.
+    private int _control;
     private bool _closed;
     private ManualResetValueTaskSourceCore<bool> _readiness = new()
     {
@@ -37,7 +45,7 @@ internal sealed class GeneratedMoveDeadlineScope(
 
     internal bool HasPendingSourceCallbackForTests
     {
-        get { lock (_gate) return _sourceCallbackPending; }
+        get { lock (Gate) return _sourceCallbackPending; }
     }
 
     internal ValueTask WaitForReadyAsync(Task source)
@@ -48,19 +56,19 @@ internal sealed class GeneratedMoveDeadlineScope(
         // A pre-existing cancellation precedes timer creation, which may itself
         // advance a custom provider. An already completed source still wins above.
         cancellationToken.ThrowIfCancellationRequested();
-        var signal = EnsureSignal();
+        var observeCancellation = EnsureTimer();
         // Arm after this MoveNext, so later-item application callbacks cannot
         // hold up our notification while cancellation unwinds in LIFO order.
-        var registration = signal.IsCompleted ? default : cancellationToken.UnsafeRegister(
-            static (state, token) => ((GeneratedMoveDeadlineScope)state!).OnCancellation(token), this);
+        var registration = observeCancellation ? cancellationToken.UnsafeRegister(
+            static state => ((GeneratedMoveDeadlineScope)state!).OnCancellation(), this) : default;
         try
         {
-            lock (_gate)
+            lock (Gate)
             {
                 ObjectDisposedException.ThrowIf(_closed, this);
                 _registration = registration;
                 registration = default;
-                if (source.IsCompleted || signal.IsCompleted)
+                if (source.IsCompleted || _control != (int)Control.Pending)
                     return ValueTask.CompletedTask;
 
                 // Task.IsCompleted does not prove that our notification callback has
@@ -92,7 +100,7 @@ internal sealed class GeneratedMoveDeadlineScope(
     internal bool Claim(Task source)
     {
         CancellationTokenRegistration registration;
-        lock (_gate)
+        lock (Gate)
         {
             registration = _registration;
             _registration = default;
@@ -101,7 +109,7 @@ internal sealed class GeneratedMoveDeadlineScope(
         {
             if (source.IsCompleted)
                 return ClaimCompletedSource(source);
-            if (_signal?.Task.IsCanceled == true && !deadline.IsExpired(timeProvider))
+            if (Volatile.Read(ref _control) == (int)Control.Canceled && !deadline.IsExpired(timeProvider))
                 cancellationToken.ThrowIfCancellationRequested();
             return false;
         }
@@ -119,22 +127,21 @@ internal sealed class GeneratedMoveDeadlineScope(
         return true;
     }
 
-    private Task EnsureSignal()
+    private bool EnsureTimer()
     {
         try
         {
-            lock (_gate)
+            lock (Gate)
             {
                 ObjectDisposedException.ThrowIf(_closed, this);
-                if (_signal is not null)
-                    return _signal.Task;
-
-                _signal = new(TaskCreationOptions.RunContinuationsAsynchronously);
-                _timer = timeProvider.CreateTimer(
-                    static state => ((GeneratedMoveDeadlineScope)state!).OnTimer(),
-                    this, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
-                ArmFromAbsoluteDeadline();
-                return _signal.Task;
+                if (_timer is null)
+                {
+                    _timer = timeProvider.CreateTimer(
+                        static state => ((GeneratedMoveDeadlineScope)state!).OnTimer(),
+                        this, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+                    ArmFromAbsoluteDeadline();
+                }
+                return _control == (int)Control.Pending;
             }
         }
         catch
@@ -144,18 +151,18 @@ internal sealed class GeneratedMoveDeadlineScope(
         }
     }
 
-    private void OnCancellation(CancellationToken token)
+    private void OnCancellation()
     {
-        lock (_gate)
+        lock (Gate)
         {
-            if (!_closed && _signal!.TrySetCanceled(token))
-                PublishReadinessUnderGate();
+            if (!_closed)
+                SignalUnderGate(Control.Canceled);
         }
     }
 
     private void OnTimer()
     {
-        lock (_gate)
+        lock (Gate)
         {
             if (!_closed && _timer is not null)
                 ArmFromAbsoluteDeadline();
@@ -169,15 +176,22 @@ internal sealed class GeneratedMoveDeadlineScope(
         var remaining = deadline.GetRemaining(timeProvider);
         if (remaining == TimeSpan.Zero)
         {
-            if (_signal!.TrySetResult())
-                PublishReadinessUnderGate();
+            SignalUnderGate(Control.Expired);
             return;
         }
 
         var dueTime = remaining > SharpLinkTimer.MaximumDelay ? SharpLinkTimer.MaximumDelay : remaining;
         _timer!.Change(dueTime, Timeout.InfiniteTimeSpan);
-        if (deadline.IsExpired(timeProvider) && _signal!.TrySetResult())
-            PublishReadinessUnderGate();
+        if (deadline.IsExpired(timeProvider))
+            SignalUnderGate(Control.Expired);
+    }
+
+    private void SignalUnderGate(Control control)
+    {
+        if (_control != (int)Control.Pending)
+            return;
+        Volatile.Write(ref _control, (int)control);
+        PublishReadinessUnderGate();
     }
 
     private void OnSourceCompleted()
@@ -186,7 +200,7 @@ internal sealed class GeneratedMoveDeadlineScope(
         BeforeSourceCallbackForTests?.Invoke();
         try
         {
-            lock (_gate)
+            lock (Gate)
             {
                 _sourceCallbackPending = false;
                 if (_closed)
@@ -228,13 +242,13 @@ internal sealed class GeneratedMoveDeadlineScope(
 
     ValueTaskSourceStatus IValueTaskSource.GetStatus(short token)
     {
-        lock (_gate)
+        lock (Gate)
             return _readiness.GetStatus(token);
     }
 
     void IValueTaskSource.GetResult(short token)
     {
-        lock (_gate)
+        lock (Gate)
         {
             _ = _readiness.GetResult(token);
             if (_readinessConsumed)
@@ -250,7 +264,7 @@ internal sealed class GeneratedMoveDeadlineScope(
         ValueTaskSourceOnCompletedFlags flags)
     {
         ArgumentNullException.ThrowIfNull(continuation);
-        lock (_gate)
+        lock (Gate)
         {
             _ = _readiness.GetStatus(token);
             if (_readinessConsumed || _consumerRegistered)
@@ -278,7 +292,7 @@ internal sealed class GeneratedMoveDeadlineScope(
     {
         Action<object?> continuation;
         object? state;
-        lock (_gate)
+        lock (Gate)
         {
             continuation = _consumerContinuation!;
             state = _consumerState;
@@ -295,7 +309,7 @@ internal sealed class GeneratedMoveDeadlineScope(
     {
         ITimer? timer;
         CancellationTokenRegistration registration;
-        lock (_gate)
+        lock (Gate)
         {
             if (_closed)
                 return;

@@ -621,6 +621,11 @@ internal sealed partial class AdmissionRateState : RateLimiter
             ? AttemptAcquireFixed(permitCount)
             : _state!.AttemptAcquire(permitCount);
 
+    internal ValueTask<RateLimitLease> AcquireAsyncForAdmission(CancellationToken cancellationToken)
+        => _fixedCounter is null || cancellationToken.IsCancellationRequested
+            ? AcquireAsync(1, cancellationToken)
+            : AcquireFixedAsync(1, cancellationToken, forAdmission: true);
+
     protected override ValueTask<RateLimitLease> AcquireAsyncCore(
         int permitCount,
         CancellationToken cancellationToken)

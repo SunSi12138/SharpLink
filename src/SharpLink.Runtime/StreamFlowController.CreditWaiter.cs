@@ -2,27 +2,40 @@ namespace SharpLink.Runtime;
 
 internal sealed partial class StreamFlowController
 {
-    private sealed class CreditWaiter(
-        StreamFlowController owner,
-        StreamKey key,
-        int encodedBytes,
-        bool canCreateState = false)
+    private class CreditWaiter
     {
         private const int RegistrationInstalled = 1;
         private const int Retired = 2;
-        private readonly TaskCompletionSource<bool> _completion =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<bool>? _completion;
         private CancellationTokenRegistration _registration;
         private int _registrationState;
-        public readonly StreamFlowController Owner = owner;
-        public readonly StreamKey Key = key;
-        public readonly int EncodedBytes = encodedBytes;
-        public bool CanCreateState = canCreateState;
+        public readonly StreamFlowController Owner;
+        public StreamKey Key { get; private set; }
+        public int EncodedBytes { get; private set; }
+        public bool CanCreateState;
         public CreditWaiter? Previous;
         public CreditWaiter? Next;
         public Exception? Rejection;
 
-        public Task WaitAsync(CancellationToken cancellationToken)
+        internal CreditWaiter(StreamFlowController owner, StreamKey key, int encodedBytes, bool canCreateState)
+            : this(owner)
+        {
+            Prepare(key, encodedBytes, canCreateState);
+            _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        protected CreditWaiter(StreamFlowController owner) => Owner = owner;
+
+        protected void Prepare(StreamKey key, int encodedBytes, bool canCreateState)
+        {
+            Key = key;
+            EncodedBytes = encodedBytes;
+            CanCreateState = canCreateState;
+            Rejection = null;
+            _registrationState = 0;
+        }
+
+        public ValueTask WaitAsync(CancellationToken cancellationToken)
         {
             if (cancellationToken.CanBeCanceled && Volatile.Read(ref _registrationState) == 0)
             {
@@ -40,28 +53,32 @@ internal sealed partial class StreamFlowController
                 if (Interlocked.CompareExchange(ref _registrationState, RegistrationInstalled, 0) != 0)
                 {
                     _registration = default;
-                    registration.Unregister();
+                    if (!registration.Unregister())
+                        RejectReuse();
                 }
             }
-            return _completion.Task;
+            return Completion;
         }
 
-        public void Complete(Exception? rejection)
+        protected virtual ValueTask Completion => new(_completion!.Task);
+        protected virtual void RejectReuse() { }
+
+        public virtual void Complete(Exception? rejection)
         {
             RetireRegistration();
             if (rejection is not null)
-                _completion.TrySetException(rejection);
+                _completion!.TrySetException(rejection);
             else
-                _completion.TrySetResult(true);
+                _completion!.TrySetResult(true);
         }
 
-        public void CompleteCanceled(CancellationToken cancellationToken)
+        public virtual void CompleteCanceled(CancellationToken cancellationToken)
         {
             RetireRegistration();
-            _completion.TrySetCanceled(cancellationToken);
+            _completion!.TrySetCanceled(cancellationToken);
         }
 
-        private void RetireRegistration()
+        protected void RetireRegistration()
         {
             if (Interlocked.Exchange(ref _registrationState, Retired) == RegistrationInstalled)
             {
@@ -69,7 +86,8 @@ internal sealed partial class StreamFlowController
                 _registration = default;
                 // An in-flight callback has already lost queue membership. Do not
                 // wait for it on the publisher that is returning credit.
-                registration.Unregister();
+                if (!registration.Unregister())
+                    RejectReuse();
             }
         }
     }

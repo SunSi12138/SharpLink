@@ -447,8 +447,8 @@ public partial class SharpLinkServerInvocationTests
             if (_output is BlockingFlushPipeWriter blocking)
                 blocking.ReleaseFlush();
             await Connection.CloseAsync();
-            await Server.DisposeAsync();
-            await _input.Writer.CompleteAsync();
+            try { await Server.DisposeAsync(); }
+            finally { await _input.Writer.CompleteAsync(); }
         }
     }
 

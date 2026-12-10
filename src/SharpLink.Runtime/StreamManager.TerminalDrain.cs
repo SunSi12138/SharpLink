@@ -121,11 +121,8 @@ internal sealed partial class StreamManager
             {
                 lock (NamedRouteGate)
                 {
-                    var named = _byStreamId;
-                    if (named is null || !named.TryGetValue(streamId, out var current) ||
-                        !ReferenceEquals(current, expected))
+                    if (RemoveNamedUnderGate(streamId, expected) is null)
                         return false;
-                    named.Remove(streamId);
                 }
             }
             expected.MarkPeerTerminalReceived();
