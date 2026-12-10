@@ -286,13 +286,16 @@ internal sealed partial class SharpLinkServer
                 request.Arguments, writer, invokeToken, responseCallContext, out invocationHandoff,
                 allowMetricsHandoff: true, request.RpcDeadline, request.Metadata,
                 allowScopedContinuation: handoff.Enabled &&
+                    responseCallContext is not (null or SharpLinkServerInvocationContext),
+                allowRuntimeScopedContinuation: handoff.MayDeferRuntimeScope &&
+                    method.Kind == RpcMethodKind.Unary && !supportsCooperativeCancellation &&
                     responseCallContext is not (null or SharpLinkServerInvocationContext));
             // The generated inline response returns default. A suspended writer may already have
             // finished by this check; consume its source before transferring ownership of the frame.
             if (invokeTask != ValueTask.CompletedTask)
             {
-                var staticScope = invocationHandoff.DeferredStaticScope;
-                var hasDeferredScope = staticScope.Context is not null;
+                var serviceScope = invocationHandoff.DeferredServiceScope;
+                var hasDeferredScope = serviceScope.Context is not null;
                 if (hasDeferredScope || !invokeTask.IsCompletedSuccessfully)
                 {
                     try
@@ -303,10 +306,10 @@ internal sealed partial class SharpLinkServer
                     }
                     catch
                     {
-                        if (staticScope.Context is { } failedTrackingScope)
+                        if (serviceScope.Context is { } failedTrackingScope)
                         {
                             // Tracking could not be established; the independent tail still joins the handler and disposal.
-                            var tail = RestoreDeferredServiceScope(invokeTask, staticScope.Lease, failedTrackingScope);
+                            var tail = RestoreDeferredServiceScope(invokeTask, serviceScope.Lease, failedTrackingScope);
                             _ = ObserveServerCallAsync(tail, default);
                         }
                         // If response ownership cannot be established, retain the old independent
@@ -321,19 +324,22 @@ internal sealed partial class SharpLinkServer
                     // The pending response already owns callState. Retain the metric scope
                     // there, not in every pooled response state machine (including Meter Off).
                     callState.AttachDeferredMetrics(ref invocationHandoff.DeferredMetrics);
-                    if (staticScope.Context is { } scopeContext)
-                        callState.DeferServiceScope(staticScope.Lease, scopeContext);
-                    if (handoff.Enabled && (hasDeferredScope ||
-                        !supportsCooperativeCancellation && !invokeTask.IsCompleted))
+                    if (serviceScope.Context is { } scopeContext)
+                        callState.DeferServiceScope(serviceScope.Lease, scopeContext);
+                    var runtimeReadyContext = invocationHandoff.HasRuntimeCallScope &&
+                        (hasDeferredScope || !invokeTask.IsCompleted) ? ExecutionContext.Capture() : null;
+                    if (runtimeReadyContext is not null || (handoff.Enabled &&
+                        (hasDeferredScope || !supportsCooperativeCancellation && !invokeTask.IsCompleted)))
                     {
                         // Arm before the inner response can clean up/return the state.
                         // Cooperative Unary may join only an actually deferred static scope
                         // on its existing cancellation owner.
                         callState.ArmDetachedResponse();
                         handoff.State = callState;
-                        // A detached static scope is joined by this owner before the response starts.
-                        if ((responseCallContext is null || invocationHandoff.HasStaticCallScope) &&
-                            ExecutionContext.Capture() is { } readyContext)
+                        // A detached scope is joined by the existing owner before the response starts.
+                        if ((runtimeReadyContext is not null || responseCallContext is null ||
+                            invocationHandoff.HasStaticCallScope) &&
+                            (runtimeReadyContext ?? ExecutionContext.Capture()) is { } readyContext)
                         {
                             callState.PrepareReadyInvocation(
                                 invokeTask, connection, requestCancellationMap, writer,
