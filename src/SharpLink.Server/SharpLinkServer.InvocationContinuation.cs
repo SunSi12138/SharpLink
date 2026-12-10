@@ -293,8 +293,8 @@ internal sealed partial class SharpLinkServer
             // finished by this check; consume its source before transferring ownership of the frame.
             if (invokeTask != ValueTask.CompletedTask)
             {
-                var staticScope = invocationHandoff.DeferredStaticScope;
-                var hasDeferredScope = staticScope.Context is not null;
+                var serviceScope = invocationHandoff.DeferredServiceScope;
+                var hasDeferredScope = serviceScope.Context is not null;
                 if (hasDeferredScope || !invokeTask.IsCompletedSuccessfully)
                 {
                     try
@@ -305,10 +305,10 @@ internal sealed partial class SharpLinkServer
                     }
                     catch
                     {
-                        if (staticScope.Context is { } failedTrackingScope)
+                        if (serviceScope.Context is { } failedTrackingScope)
                         {
                             // Tracking could not be established; the independent tail still joins the handler and disposal.
-                            var tail = RestoreDeferredServiceScope(invokeTask, staticScope.Lease, failedTrackingScope);
+                            var tail = RestoreDeferredServiceScope(invokeTask, serviceScope.Lease, failedTrackingScope);
                             _ = ObserveServerCallAsync(tail, default);
                         }
                         // If response ownership cannot be established, retain the old independent
@@ -323,10 +323,10 @@ internal sealed partial class SharpLinkServer
                     // The pending response already owns callState. Retain the metric scope
                     // there, not in every pooled response state machine (including Meter Off).
                     callState.AttachDeferredMetrics(ref invocationHandoff.DeferredMetrics);
-                    if (staticScope.Context is { } scopeContext)
-                        callState.DeferServiceScope(staticScope.Lease, scopeContext);
-                    var runtimeReadyContext = invocationHandoff.HasRuntimeCallScope && !invokeTask.IsCompleted
-                        ? ExecutionContext.Capture() : null;
+                    if (serviceScope.Context is { } scopeContext)
+                        callState.DeferServiceScope(serviceScope.Lease, scopeContext);
+                    var runtimeReadyContext = invocationHandoff.HasRuntimeCallScope &&
+                        (hasDeferredScope || !invokeTask.IsCompleted) ? ExecutionContext.Capture() : null;
                     if (runtimeReadyContext is not null ||
                         (handoff.Enabled && !supportsCooperativeCancellation && (hasDeferredScope || !invokeTask.IsCompleted)))
                     {
@@ -335,7 +335,7 @@ internal sealed partial class SharpLinkServer
                         // payload Unary path selected by DispatchRpcCore.
                         callState.ArmDetachedResponse();
                         handoff.State = callState;
-                        // The owner joins the static scope, or the original runtime scope-aware tail.
+                        // The existing call owner joins the handler and its original service scope.
                         if ((runtimeReadyContext is not null || responseCallContext is null ||
                             invocationHandoff.HasStaticCallScope) &&
                             (runtimeReadyContext ?? ExecutionContext.Capture()) is { } readyContext)

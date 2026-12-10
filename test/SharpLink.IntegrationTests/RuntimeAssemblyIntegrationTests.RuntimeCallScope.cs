@@ -27,7 +27,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await plugin.GetServiceStaticTask(probe, "HandlerEntered").WaitAsync(guard.Token);
             requestId = connection.LastAcceptedRequestId;
             await WaitUntilAsync(() => connection.CallCancellations.TryGetValue(requestId, out var pending) &&
-                pending.HasReadyInvocationForDiagnostics != collectible);
+                pending.HasReadyInvocationForDiagnostics != collectible && pending.HasDeferredServiceScope != collectible);
             Ensure(module.RemainingCalls == 1 && !call.IsCompleted, "the suspended invocation retains its original module");
 
             plugin.InvokeServiceStatic(probe, "ReleaseHandler");

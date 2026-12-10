@@ -7,7 +7,7 @@ internal sealed partial class SharpLinkServer
     private struct ServiceInvocationHandoff
     {
         internal SharpLinkTelemetry.CallScope DeferredMetrics;
-        internal PendingServiceScope DeferredStaticScope;
+        internal PendingServiceScope DeferredServiceScope;
         internal bool HasStaticCallScope;
         internal bool HasRuntimeCallScope;
     }
@@ -28,14 +28,14 @@ internal sealed partial class SharpLinkServer
     }
 
     private readonly record struct PendingServiceScope(ServiceLease Lease, ExecutionContext? Context);
-    private readonly record struct StaticScopeLaunch(ValueTask Invocation, PendingServiceScope Scope = default);
+    private readonly record struct ScopedLeaseLaunch(ValueTask Invocation, PendingServiceScope Scope = default);
 
     // Keep the existing async entry's ExecutionContext boundary, but do not
     // store the dispatch arguments, writer or context in the pending state.
 #pragma warning disable CS1998 // The launcher always returns the observable tail synchronously.
-    // Static calls have no execution lease and may not yet have a physical call
-    // state. Leave tracker creation to the response owner after a real suspension.
-    private async ValueTask<StaticScopeLaunch> StartStaticCallWithLeaseAsync(
+    // Return the handler result and captured scope together. The dispatcher
+    // transfers both to the same physical owner only after a genuine suspension.
+    private async ValueTask<ScopedLeaseLaunch> StartScopedCallWithLeaseAsync(
         RpcGeneratedMethodExecutor execute,
         ServiceLease lease,
         RpcSession session,
@@ -60,7 +60,7 @@ internal sealed partial class SharpLinkServer
                 invocationCompleted = true;
             }
             else if (ExecutionContext.Capture() is { } scopeContext)
-                return new StaticScopeLaunch(invocation, new PendingServiceScope(lease, scopeContext));
+                return new ScopedLeaseLaunch(invocation, new PendingServiceScope(lease, scopeContext));
         }
         catch (Exception exception)
         {
@@ -68,7 +68,7 @@ internal sealed partial class SharpLinkServer
             failure = exception;
         }
 
-        return new StaticScopeLaunch(invocationCompleted ? lease.DisposeAsync() : FinishCallWithLeaseAsync(invocation, lease, failure));
+        return new ScopedLeaseLaunch(invocationCompleted ? lease.DisposeAsync() : FinishCallWithLeaseAsync(invocation, lease, failure));
     }
 #pragma warning restore CS1998
 
