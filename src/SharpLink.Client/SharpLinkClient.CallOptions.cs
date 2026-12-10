@@ -200,8 +200,16 @@ internal sealed partial class SharpLinkClient
         using var linkedCancellation = LinkRetryDelayCancellation(cancellationToken);
         try
         {
-            return await SharpLinkTimer.DelayAsync(delay, deadline, _runtimeContext.TimeProvider, linkedCancellation.Token)
-                .ConfigureAwait(false);
+            var timeProvider = _runtimeContext.TimeProvider;
+            // The original caller has no independently cancellable wait in this window.
+            // Reuse the absolute signal and retain the existing shutdown/deadline arbitration.
+            var useOwnedSignal = deadline.HasValue && !cancellationToken.CanBeCanceled &&
+                ReferenceEquals(timeProvider, TimeProvider.System) &&
+                delay.Ticks >= TimeSpan.TicksPerMillisecond && delay <= SharpLinkTimer.MaximumDelay;
+            var wait = useOwnedSignal
+                ? SharpLinkTimer.DelaySingleOwnedWithDeadlineAsync(delay, deadline, timeProvider, linkedCancellation.Token)
+                : SharpLinkTimer.DelayAsync(delay, deadline, timeProvider, linkedCancellation.Token);
+            return await wait.ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (WasRetryDelayStoppedByClient(cancellationToken))
         {
