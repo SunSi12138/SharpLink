@@ -39,14 +39,16 @@ public interface IRpcGeneratedUnaryTerminal<TRequest, TResponse>
 public sealed class RpcGeneratedUnaryInterceptors
 {
     private readonly ISharpLinkUnaryInterceptor[] _stages;
+    private readonly bool _detachedResults;
 
-    internal RpcGeneratedUnaryInterceptors(ISharpLinkUnaryInterceptor[] stages) => _stages = stages;
+    internal RpcGeneratedUnaryInterceptors(ISharpLinkUnaryInterceptor[] stages, bool detachedResults = false)
+        => (_stages, _detachedResults) = (stages, detachedResults);
 
     /// <summary>Runs the registered chain with the generated request and terminal types.</summary>
     public ValueTask<TResponse> InvokeAsync<TRequest, TResponse, TTerminal>(
         TRequest request, SharpLinkUnaryCallContext context, TTerminal terminal)
         where TTerminal : struct, IRpcGeneratedUnaryTerminal<TRequest, TResponse>
-        => UnaryStageLease<TRequest, TResponse, TTerminal>.Run(_stages, request, context, terminal);
+        => UnaryStageLease<TRequest, TResponse, TTerminal>.Run(_stages, request, context, terminal, _detachedResults);
 
     /// <summary>Projects an acknowledgement into the Unary result slot without adding a wire payload.</summary>
     public static async ValueTask<byte> ReadAcknowledgementAsync(ValueTask completion)

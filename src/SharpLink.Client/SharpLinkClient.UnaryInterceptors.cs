@@ -5,6 +5,70 @@ internal sealed partial class SharpLinkClient
     private readonly RpcGeneratedUnaryInterceptors? _unaryInterceptors;
     internal bool HasUnaryInterceptors => _unaryInterceptors is not null;
 
+    internal ValueTask<TResponse> InvokeUnary<TRequest, TResponse>(RpcMethodDescriptor method,
+        in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
+        SharpLinkMetadata? metadata, CancellationToken cancellationToken, NStudyPreparedSite prepared,
+        in SharpLinkCallContextValue parent = default, RpcMetricIdentity? metricIdentity = null,
+        UnaryModuleLifetime? unaryLifetime = null)
+    {
+        ArgumentNullException.ThrowIfNull(requestCodec);
+        ArgumentNullException.ThrowIfNull(responseCodec);
+        cancellationToken.ThrowIfCancellationRequested();
+        RequireNStudyShape(method);
+        var interceptors = CaptureInterceptorGenerationForInvocation();
+        var control = ResolveCallControlForInvocation(
+            method, metadata, includeClientDefault: true, interceptors, in parent, metricIdentity) with
+        { PreparedSite = prepared };
+        var telemetryEnabled = SharpLinkTelemetry.ClientCallsEnabled;
+        Interlocked.Increment(ref _activeLogicalInvocations);
+        // A bare one-attempt Unary releases its logical count with the pending result.
+        // A prepared idempotent call can use that path with its captured disabled generation.
+        if (!telemetryEnabled && _unaryInterceptors is null && interceptors.Count == 0 && _endpointAdmissionPolicy is null &&
+            (!method.IsIdempotent ||
+             (control.RetryGeneration is { Enabled: false } &&
+              !ReferenceEquals(control.SiteForDispatch, NStudyPreparedSite.Unprepared))))
+            return InvokeUnaryCoreAsync(method, request, requestCodec, responseCodec, control, cancellationToken,
+                completeLogicalWithResult: true);
+        try
+        {
+            ValueTask<TResponse> invocation;
+            if (telemetryEnabled)
+                invocation = StartObservedUnary(method, request, requestCodec, responseCodec, interceptors, control,
+                    cancellationToken, metricIdentity, unaryLifetime)
+                    .GetAwaiter().GetResult();
+            else if (interceptors.Count != 0)
+            {
+                var poolChain = CanPoolUnaryInterceptorChain<TRequest, TResponse>(
+                    control.Deadline, _runtimeContext.TimeProvider);
+                invocation = InvokeUnaryInterceptedAsync(method, request, requestCodec, responseCodec,
+                    interceptors, control, cancellationToken, poolChain, unaryLifetime);
+                // CompleteLogicalInvocation may return an already-completed
+                // invocation directly. Consume the new inner pooled frame
+                // here in both cases. Keep the ordinary completed observer
+                // for synchronous results/errors; pending public results
+                // retain the existing pooled logical observer policy.
+                if (poolChain)
+                    return invocation.IsCompleted
+                        ? AwaitLogicalInvocationAsync(invocation)
+                        : AwaitPooledLogicalInvocationAsync(invocation);
+            }
+            else if (_unaryInterceptors is not null)
+                invocation = InvokeConfiguredUnaryAsync(method, request, requestCodec, responseCodec, control,
+                    cancellationToken, unaryLifetime);
+            else if (GetEnabledUnaryRetryGeneration(in method, in control) is { } generation)
+                return InvokeDirectUnaryRetryAndCompleteAsync(
+                    in method, in request, requestCodec, responseCodec, in control, generation, cancellationToken);
+            else
+                invocation = InvokeUnaryCoreAsync(method, request, requestCodec, responseCodec, control, cancellationToken);
+            return CompleteLogicalInvocation(invocation);
+        }
+        catch
+        {
+            Interlocked.Decrement(ref _activeLogicalInvocations);
+            throw;
+        }
+    }
+
     private ValueTask<TResponse> InvokeConfiguredUnaryAsync<TRequest, TResponse>(RpcMethodDescriptor method,
         TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
         ResolvedCallControl control, CancellationToken cancellationToken,

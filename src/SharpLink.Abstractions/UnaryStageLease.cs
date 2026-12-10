@@ -23,19 +23,21 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
     private int _active;
     private long _version;
     private bool _abandoned;
+    private bool _detachedResults;
     private TaskCompletionSource? _drained;
     private ISharpLinkUnaryInterceptor[]? _stages;
     private SharpLinkUnaryCallContext _context;
     private TTerminal _terminal;
 
     internal static ValueTask<TResponse> Run(ISharpLinkUnaryInterceptor[] stages,
-        TRequest request, SharpLinkUnaryCallContext context, TTerminal terminal)
+        TRequest request, SharpLinkUnaryCallContext context, TTerminal terminal, bool detachedResults)
     {
         var lease = Rent(stages.Length + 1);
         lock (lease._gate)
         {
             lease._version++;
             lease._active = 1;
+            lease._detachedResults = detachedResults;
             lease._stages = stages;
             lease._context = context;
             lease._terminal = terminal;
@@ -134,6 +136,9 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
         if (completed)
             return CompleteInline(stage, result, null);
 
+        if (_detachedResults)
+            return StageReceipt.RentDetached().Attach(this, stage, pending, detached: true);
+
         StageReceipt receipt;
         lock (_gate)
         {
@@ -141,7 +146,7 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
             receipt = receipts[stage] is { CanReuse: true } ready
                 ? ready : (receipts[stage] = new StageReceipt());
         }
-        return receipt.Attach(this, stage, pending);
+        return receipt.Attach(this, stage, pending, detached: false);
     }
 
     private ValueTask<TResponse> CompleteInline(int stage, TResponse result, Exception? failure)

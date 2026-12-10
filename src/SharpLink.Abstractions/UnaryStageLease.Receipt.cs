@@ -25,14 +25,35 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>
         private bool _registered;
         private bool _registering;
         private bool _claimed;
+        private bool _detached;
+
+        private static class DetachedReceipts
+        {
+            // Bound the idle receipts independently of the eight physical lease slots.
+            internal static readonly StageReceipt?[] Slots = new StageReceipt?[RetainedLeases * 4];
+        }
 
         internal StageReceipt() => _resume = Resume;
+
+        internal static StageReceipt RentDetached()
+        {
+            if (CanPool)
+            {
+                var slots = DetachedReceipts.Slots;
+                for (var i = 0; i < slots.Length; i++)
+                    if (Volatile.Read(ref slots[i]) is not null &&
+                        Interlocked.Exchange(ref slots[i], null) is { } receipt)
+                        return receipt;
+            }
+            return new StageReceipt();
+        }
 
         internal bool CanReuse => Volatile.Read(ref _lifetime) == Ready;
         internal bool ConsumerStillOutstanding
             => (Volatile.Read(ref _lifetime) & (ConsumerExited | Ready | Retired)) == 0;
 
-        internal ValueTask<TResponse> Attach(UnaryStageLease<TRequest, TResponse, TTerminal> owner, int stage, ValueTask<TResponse> invocation)
+        internal ValueTask<TResponse> Attach(UnaryStageLease<TRequest, TResponse, TTerminal> owner, int stage,
+            ValueTask<TResponse> invocation, bool detached)
         {
             ValueTask<TResponse> result;
             lock (_gate)
@@ -40,6 +61,7 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>
                 _lifetime = 0;
                 _registered = false;
                 _claimed = false;
+                _detached = detached;
                 _owner = owner;
                 _stage = stage;
                 _invocation = invocation;
@@ -96,8 +118,17 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>
 
         private void PublishRoot(TResponse result, Exception? failure)
         {
-            if (_owner!.ClearCall() && failure is null)
+            var owner = _owner!;
+            if (owner.ClearCall() && failure is null)
                 failure = AbandonedNext();
+
+            if (_detached)
+            {
+                // All stages have physically exited. The result receipt now owns only
+                // its result, so an inline consumer can start another call using the lease.
+                _owner = null;
+                owner.ReturnSlot();
+            }
             Publish(result, failure);
         }
 
@@ -182,6 +213,17 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>
             _owner = null;
             Volatile.Write(ref _lifetime, retire ? Retired : Ready);
             root?.ReturnSlot();
+            if (_detached && !retire && CanPool)
+                ReturnDetached();
+        }
+
+        private void ReturnDetached()
+        {
+            var slots = DetachedReceipts.Slots;
+            for (var i = 0; i < slots.Length; i++)
+                if (Volatile.Read(ref slots[i]) is null &&
+                    Interlocked.CompareExchange(ref slots[i], this, null) is null)
+                    return;
         }
     }
 }

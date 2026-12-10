@@ -1,3 +1,5 @@
+using System.Threading.Tasks.Sources;
+
 namespace SharpLink.IntegrationTests;
 
 public sealed class GlobalUnaryInterceptorTests
@@ -88,6 +90,62 @@ public sealed class GlobalUnaryInterceptorTests
         Check(await prepared.Service.EchoAsync(3) == 3, "the prepared connection serves the next invocation");
     }
 
+    [Test]
+    [NotInParallel]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task PendingUnaryKeepsSingleConsumptionWhenItsLeaseIsReused(bool cancel)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var caller = new CancellationTokenSource();
+        var source = new PendingReply();
+        var capture = new CaptureFirstContinuation();
+        var service = new GlobalUnaryProbe { FirstReply = source.Start };
+        var serverBuilder = SharpLinkServerBuilder.Create()
+            .ReplaceService<IGlobalUnaryProbe>(service).AddUnaryInterceptor(new CaptureFirstContinuation());
+        var clientBuilder = SharpClientBuilder.Create().DisableRequestTimeout().AddUnaryInterceptor(capture);
+        ConnectTransports(serverBuilder, clientBuilder, sharedMemory: false);
+        await using var server = serverBuilder.Build();
+        await using var client = clientBuilder.Build();
+        await server.StartAsync(guard.Token);
+        await client.ConnectAsync(guard.Token);
+        var prepared = client.CreateProxy<IGlobalUnaryProbe>();
+        await prepared.PrepareAsync(TimeSpan.FromSeconds(5), guard.Token);
+
+        var pending = prepared.Service.EchoAsync(7, cancellationToken: cancel ? caller.Token : default);
+        try
+        {
+            await source.Registered.Task.WaitAsync(guard.Token);
+            Check(!pending.IsCompleted, "the generated call is actually waiting on the service source");
+            if (cancel)
+            {
+                caller.Cancel();
+                try
+                {
+                    _ = await pending.AsTask().WaitAsync(guard.Token);
+                    throw new InvalidOperationException("the caller should observe cancellation before physical exit");
+                }
+                catch (OperationCanceledException error) when (error.CancellationToken == caller.Token) { }
+            }
+        }
+        finally { source.Complete(17); }
+        await source.Consumed.Task.WaitAsync(guard.Token);
+
+        // Keep the first successful receipt unread while new calls use the same generated path.
+        for (var i = 1; i <= 16; i++)
+            Check(await prepared.Service.EchoAsync(i) == i, "later invocations get only their own results");
+        if (!cancel)
+            Check(await pending == 17, "the previous receipt remains valid after the next calls");
+        Check(source.Consumptions == 1, "the original pending source is consumed once, including after cancellation");
+
+        try
+        {
+            capture.InvokeOldNext!();
+            throw new InvalidOperationException("a retained next handle must expire");
+        }
+        catch (InvalidOperationException error) when (error.Message.Contains("continue once", StringComparison.Ordinal)) { }
+    }
+
     private static void ConnectTransports(SharpLinkServerBuilder server, SharpClientBuilder client, bool sharedMemory)
     {
         if (sharedMemory)
@@ -150,6 +208,45 @@ public sealed class GlobalUnaryInterceptorTests
             finally { Exited.TrySetResult(); }
         }
     }
+
+    private sealed class CaptureFirstContinuation : ISharpLinkUnaryInterceptor
+    {
+        internal Action? InvokeOldNext;
+
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+        {
+            InvokeOldNext ??= () => _ = next.InvokeAsync(request);
+            return next.InvokeAsync(request);
+        }
+    }
+
+    private sealed class PendingReply : IValueTaskSource<int>
+    {
+        private ManualResetValueTaskSourceCore<int> _completion = new() { RunContinuationsAsynchronously = true };
+        internal TaskCompletionSource Registered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Consumed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int Consumptions;
+
+        internal ValueTask<int> Start() => new(this, _completion.Version);
+        internal void Complete(int value) => _completion.SetResult(value);
+
+        public ValueTaskSourceStatus GetStatus(short token) => _completion.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+        {
+            _completion.OnCompleted(continuation, state, token, flags);
+            Registered.TrySetResult();
+        }
+
+        public int GetResult(short token)
+        {
+            Check(Interlocked.Increment(ref Consumptions) == 1, "pending reply was consumed twice");
+            var value = _completion.GetResult(token);
+            Consumed.TrySetResult();
+            return value;
+        }
+    }
 }
 
 [RpcContract]
@@ -163,11 +260,12 @@ public interface IGlobalUnaryProbe : IService
 public sealed class GlobalUnaryProbe : IGlobalUnaryProbe
 {
     internal int Entries;
+    internal Func<ValueTask<int>>? FirstReply { get; init; }
 
     public ValueTask<int> EchoAsync(int value, CancellationToken cancellationToken = default)
     {
-        Interlocked.Increment(ref Entries);
-        return ValueTask.FromResult(value);
+        return Interlocked.Increment(ref Entries) == 1 && FirstReply is { } reply
+            ? reply() : ValueTask.FromResult(value);
     }
 
     public Task<int> SumAsync(int left, int right, CancellationToken cancellationToken = default)
