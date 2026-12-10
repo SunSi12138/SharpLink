@@ -193,6 +193,125 @@ public sealed class DirectionalCreditIntegrationTests
             => options.FlowControl.StreamReceiveWindowBytes = ItemWindow;
     }
 
+    [Test]
+    public async Task NamedInputsRetireTheRightDirectionWithoutUnblockingOrRetiringTheLeft()
+    {
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = budget.Token;
+        NamedScenario[] scenarios = [new(), new(CancelLeft: true), new()];
+        var builder = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
+            .UseRuntime(options => options.FlowControl.StreamReceiveWindowBytes = ItemWindow);
+        builder.ReplaceService<INamedSizedInputCreditProbe>(new NamedInputService(scenarios));
+        var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
+        await using var server = (SharpLinkServer)builder.Build();
+        await server.StartAsync(ct);
+        await using var client = (SharpLinkClient)SharpClientBuilder.Create().UseTcp("127.0.0.1", port)
+            .UseRuntime(options => options.FlowControl.StreamReceiveWindowBytes = ItemWindow)
+            .DisableRequestTimeout().Build();
+        await client.ConnectAsync(ct);
+        var proxy = client.CreateProxy<INamedSizedInputCreditProbe>();
+        await proxy.PrepareAsync(TimeSpan.FromSeconds(5), ct);
+        var selector = client.GetVersionConnections().Single();
+        if (!selector.TryGetConnection(out var clientConnection))
+            throw new InvalidOperationException("Missing original named-input connection.");
+        var registry = (ServerConnectionRegistry)typeof(SharpLinkServer)
+            .GetField("_connectionRegistry", PrivateInstance)!.GetValue(server)!;
+        var serverConnection = registry.SnapshotActive().Single();
+        var clientSession = clientConnection.Session;
+        var serverSession = serverConnection.Session;
+        var clientFlow = FlowOf(clientSession);
+        var serverFlow = FlowOf(serverSession);
+
+        for (var index = 0; index < scenarios.Length; index++)
+        {
+            var scenario = scenarios[index];
+            var left = new Upload();
+            var right = new Upload(first: 100);
+            using var cancel = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var call = proxy.Service.UploadAsync(index, left.Items(), right.Items(), cancel.Token).AsTask();
+            try
+            {
+                List<Waiter> both = [];
+                await UntilAsync(() => (both = ReadWaiting(clientFlow)).Count == 2, ct);
+                var pendingLeft = both.Single(w => w.Direction == 1);
+                var pendingRight = both.Single(w => w.Direction == 2);
+                Require(pendingLeft.Request == pendingRight.Request &&
+                    !ReferenceEquals(pendingLeft.Owner, pendingRight.Owner) &&
+                    both.All(w => w.Owner.GetType().Name == "SizedCreditWaiter") &&
+                    clientFlow.SendConnectionCredit == ConnectionWindow - 2 * ItemWindow && NoBudgetWait(clientSession),
+                    "Both named directions must concurrently own distinct sized wire-credit waits.");
+
+                scenario.ReadRight.TrySetResult();
+                await scenario.RightEof.Task.WaitAsync(ct);
+                var pending = ReadWaiting(clientFlow).SingleOrDefault();
+                Require(right.Exits == 1 && left.Exits == 0 && !call.IsCompleted &&
+                    pending?.Direction == 1 && ReferenceEquals(pending.Owner, pendingLeft.Owner),
+                    "The right EOF changed or retired the still-blocked left direction.");
+
+                if (scenario.CancelLeft)
+                {
+                    cancel.Cancel();
+                    try
+                    {
+                        await call;
+                        throw new InvalidOperationException("The left credit wait survived the caller's cancellation.");
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+                }
+                else
+                {
+                    scenario.ReadLeft.TrySetResult();
+                    Require(await call == 2 * UploadItems, "The original named inputs did not reach both EOFs.");
+                }
+            }
+            finally
+            {
+                scenario.ReadLeft.TrySetResult();
+                scenario.ReadRight.TrySetResult();
+            }
+
+            await UntilAsync(() => selector.TryGetConnection(out var current) && ReferenceEquals(current, clientConnection) &&
+                ReferenceEquals(registry.SnapshotActive().SingleOrDefault(), serverConnection) &&
+                clientConnection.ActiveCallCount == 0 && clientConnection.PendingCalls.ActiveCount == 0 &&
+                clientConnection.PendingCalls.NStudyProducerCount == 0 && serverConnection.ActiveCalls == 0 &&
+                serverConnection.CallCancellations.Count == 0 && serverConnection.NStudyBindings.Snapshot().Users == 0 &&
+                WholeCredit(clientSession, clientFlow) && WholeCredit(serverSession, serverFlow), ct);
+            Require(left.Exits == 1 && right.Exits == 1, "Named producers did not retire exactly once.");
+        }
+    }
+
+    private sealed record NamedScenario(bool CancelLeft = false)
+    {
+        internal TaskCompletionSource ReadLeft { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource ReadRight { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource RightEof { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    private sealed class NamedInputService(NamedScenario[] scenarios) : INamedSizedInputCreditProbe
+    {
+        public async ValueTask<int> UploadAsync(int index, IAsyncEnumerable<DirectionalCreditValue> left,
+            IAsyncEnumerable<DirectionalCreditValue> right, CancellationToken ct)
+        {
+            var scenario = scenarios[index];
+            var leftRead = ReadNamedAsync(left, 0, scenario.ReadLeft.Task, null, ct);
+            var rightRead = ReadNamedAsync(right, 100, scenario.ReadRight.Task, scenario.RightEof, ct);
+            var counts = await Task.WhenAll(leftRead, rightRead);
+            return counts[0] + counts[1];
+        }
+
+        private static async Task<int> ReadNamedAsync(IAsyncEnumerable<DirectionalCreditValue> source,
+            int first, Task go, TaskCompletionSource? eof, CancellationToken ct)
+        {
+            await go.WaitAsync(ct);
+            var count = 0;
+            await foreach (var item in source.WithCancellation(ct))
+                Require(item.Number == first + count++ && count <= UploadItems, "Named payload jumped directions or order.");
+            Require(count == UploadItems, "Named input reached EOF early.");
+            eof?.TrySetResult();
+            return count;
+        }
+    }
+
     private static StreamFlowController FlowOf(RpcSession session)
     {
         Require(session.IsPlainTcp && session.CompressionProfile is null &&
@@ -202,17 +321,24 @@ public sealed class DirectionalCreditIntegrationTests
             .GetValue(session)!).FlowController!;
     }
 
-    private static Waiter? FirstWaiter(StreamFlowController flow)
+    private static Waiter? FirstWaiter(StreamFlowController flow) => ReadWaiting(flow).FirstOrDefault();
+
+    private static List<Waiter> ReadWaiting(StreamFlowController flow)
     {
         var gate = (Lock)typeof(StreamFlowController).GetField("_gate", PrivateInstance)!.GetValue(flow)!;
         using var hold = gate.EnterScope();
         var queue = typeof(StreamFlowController).GetField("_waiters", PrivateInstance)!.GetValue(flow)!;
-        var owner = queue.GetType().GetProperty("First")!.GetValue(queue);
-        if (owner is null) return null;
-        var key = owner.GetType().GetProperty("Key")!.GetValue(owner)!;
-        var keyType = key.GetType();
-        return new((long)keyType.GetProperty("RequestId")!.GetValue(key)!,
-            (ushort)keyType.GetProperty("StreamId")!.GetValue(key)!, owner);
+        var waiting = new List<Waiter>();
+        for (var owner = queue.GetType().GetProperty("First")!.GetValue(queue); owner is not null;)
+        {
+            var ownerType = owner.GetType();
+            var key = ownerType.GetProperty("Key")!.GetValue(owner)!;
+            var keyType = key.GetType();
+            waiting.Add(new((long)keyType.GetProperty("RequestId")!.GetValue(key)!,
+                (ushort)keyType.GetProperty("StreamId")!.GetValue(key)!, owner));
+            owner = ownerType.GetField("Next")!.GetValue(owner);
+        }
+        return waiting;
     }
 
     private static async Task<Waiter> FindWaiterAsync(StreamFlowController flow, CancellationToken ct)
@@ -255,7 +381,7 @@ public sealed class DirectionalCreditIntegrationTests
         internal TaskCompletionSource OutputExit { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
-    private sealed class Upload
+    private sealed class Upload(int first = 0)
     {
         internal int Exits;
         internal async IAsyncEnumerable<DirectionalCreditValue> Items(
@@ -267,7 +393,7 @@ public sealed class DirectionalCreditIntegrationTests
                 for (var i = 0; i < UploadItems; i++)
                 {
                     ct.ThrowIfCancellationRequested();
-                    yield return new(i);
+                    yield return new(first + i);
                 }
             }
             finally { Interlocked.Increment(ref Exits); }
@@ -315,6 +441,13 @@ public sealed class DirectionalCreditIntegrationTests
             scenario.UploadEof.TrySetResult();
         }
     }
+}
+
+[RpcContract]
+public interface INamedSizedInputCreditProbe : IService
+{
+    ValueTask<int> UploadAsync(int index, IAsyncEnumerable<DirectionalCreditValue> left,
+        IAsyncEnumerable<DirectionalCreditValue> right, CancellationToken cancellationToken);
 }
 
 [RpcContract]

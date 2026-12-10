@@ -781,8 +781,7 @@ internal sealed partial class SharpLinkClient
                     publicationTable: connection.PendingCalls,
                     useInputHeadReceipt: true).ConfigureAwait(false);
                 var producerTask = RunGeneratedClientStreamsAsync(connection, streams, requestId, admission, producerLease,
-                    poolPendingSizedCredit: method.ClientStreamCount == 1 && moduleProducerLifetime is null &&
-                        connection.Session.IsPlainTcp && connection.Session.CompressionProfile is null);
+                    GetPooledSizedCreditInputCount(connection, method, in control));
                 producerLease = default;
                 admission = null;
                 TrackFrameworkTask(producerTask, "ClientStreamingProducer");
@@ -907,8 +906,7 @@ internal sealed partial class SharpLinkClient
                 // Only the producer's live owners cross the asynchronous boundary.
                 var pump = RunDuplexProducerAsync(dispatcher, registrationLease, connection, requestId,
                     admission, producerLease, streams, emission,
-                    poolPendingSizedCredit: method.ClientStreamCount == 1 && control.InputLifetime is null &&
-                        connection.Session.IsPlainTcp && connection.Session.CompressionProfile is null);
+                    GetPooledSizedCreditInputCount(connection, method, in control));
                 handedOff = true;
                 return pump;
             }
@@ -939,7 +937,7 @@ internal sealed partial class SharpLinkClient
         SharpLinkDynamicModuleLease producerLease,
         TStreams streams,
         ValueTask emission,
-        bool poolPendingSizedCredit)
+        int pooledSizedCreditInputCount)
         where TStreams : struct, IRpcClientStreamWriter
     {
         try
@@ -948,7 +946,7 @@ internal sealed partial class SharpLinkClient
             // A duplex handler may respond before reading any input. Keep that
             // output observable even when the producer has a synchronous prefix.
             await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
-            if (connection.PendingCalls.TryStartNStudyProducer(requestId, admission, poolPendingSizedCredit))
+            if (connection.PendingCalls.TryStartNStudyProducer(requestId, admission, pooledSizedCreditInputCount))
                 await streams.WriteAsync(connection, requestId, admission.Token).ConfigureAwait(false);
         }
         catch (Exception exception)
