@@ -285,7 +285,9 @@ internal sealed partial class SharpLinkServer
                 connection, session, facts, binding, callState, requestId,
                 request.Arguments, writer, invokeToken, responseCallContext, out invocationHandoff,
                 allowMetricsHandoff: true, request.RpcDeadline, request.Metadata,
-                allowScopedContinuation: handoff.Enabled && !supportsCooperativeCancellation &&
+                allowScopedContinuation: (handoff.Enabled ||
+                    (handoff.MayDeferRuntimeScope && method.Kind == RpcMethodKind.Unary)) &&
+                    !supportsCooperativeCancellation &&
                     responseCallContext is not (null or SharpLinkServerInvocationContext));
             // The generated inline response returns default. A suspended writer may already have
             // finished by this check; consume its source before transferring ownership of the frame.
@@ -323,16 +325,20 @@ internal sealed partial class SharpLinkServer
                     callState.AttachDeferredMetrics(ref invocationHandoff.DeferredMetrics);
                     if (staticScope.Context is { } scopeContext)
                         callState.DeferServiceScope(staticScope.Lease, scopeContext);
-                    if (handoff.Enabled && !supportsCooperativeCancellation && (hasDeferredScope || !invokeTask.IsCompleted))
+                    var runtimeReadyContext = invocationHandoff.HasRuntimeCallScope && !invokeTask.IsCompleted
+                        ? ExecutionContext.Capture() : null;
+                    if (runtimeReadyContext is not null ||
+                        (handoff.Enabled && !supportsCooperativeCancellation && (hasDeferredScope || !invokeTask.IsCompleted)))
                     {
                         // Arm before the inner response can clean up/return the state.
                         // This is the ordinary uncompressed, unqueued, non-cooperative
                         // payload Unary path selected by DispatchRpcCore.
                         callState.ArmDetachedResponse();
                         handoff.State = callState;
-                        // A detached static scope is joined by this owner before the response starts.
-                        if ((responseCallContext is null || invocationHandoff.HasStaticCallScope) &&
-                            ExecutionContext.Capture() is { } readyContext)
+                        // The owner joins the static scope, or the original runtime scope-aware tail.
+                        if ((runtimeReadyContext is not null || responseCallContext is null ||
+                            invocationHandoff.HasStaticCallScope) &&
+                            (runtimeReadyContext ?? ExecutionContext.Capture()) is { } readyContext)
                         {
                             callState.PrepareReadyInvocation(
                                 invokeTask, connection, requestCancellationMap, writer,

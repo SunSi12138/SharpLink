@@ -187,7 +187,7 @@ internal sealed partial class SharpLinkServer
             return started.Invocation;
         }
 
-        return InvokeAcquiredServiceAsync(
+        var scopedInvocation = InvokeAcquiredServiceAsync(
             execute,
             lease,
             session,
@@ -200,6 +200,16 @@ internal sealed partial class SharpLinkServer
             hasRequestStreams,
             invocationMethod,
             inputDrain);
+        if (allowScopedContinuation && registration.Module is { } module &&
+            registration.Lifetime == SharpLinkServiceLifetime.Call &&
+            lease.RequiresDisposal && !scopedInvocation.IsCompleted &&
+            executionLease.IsAcquired && !module.Assembly.IsCollectible &&
+            !registration.ContractType.IsCollectible && !lease.Service.GetType().IsCollectible)
+        {
+            // The existing module lease and scoped invocation still own all cleanup.
+            handoff.HasRuntimeCallScope = true;
+        }
+        return scopedInvocation;
     }
 
     private static async ValueTask CompleteDynamicInputAsync(

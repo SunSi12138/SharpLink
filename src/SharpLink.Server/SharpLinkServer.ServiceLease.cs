@@ -9,6 +9,7 @@ internal sealed partial class SharpLinkServer
         internal SharpLinkTelemetry.CallScope DeferredMetrics;
         internal PendingServiceScope DeferredStaticScope;
         internal bool HasStaticCallScope;
+        internal bool HasRuntimeCallScope;
     }
 
     private static async ValueTask DisposeUnusedAcquisitionAsync(

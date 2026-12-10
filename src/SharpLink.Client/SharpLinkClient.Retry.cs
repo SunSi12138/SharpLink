@@ -100,16 +100,27 @@ internal sealed partial class SharpLinkClient
                     SharpLinkTelemetry.RecordClientAttempt();
                 }
                 var attemptScope = StartClientAttemptTelemetry(control, method, attempt);
-                SharpLinkRetryDecision decision;
+                var deferAdmissionDenial = _cluster is not null && outcome is not null &&
+                    control.SiteForDispatch.IsBalanced && attempt < generation.Settings.MaxAttempts &&
+                    generation.Policy is null && !attemptScope.HasActivity &&
+                    ReferenceEquals(_runtimeContext.TimeProvider, TimeProvider.System);
+                var deniedBeforeReservation = false;
+                SharpLinkRetryDecision decision = default;
                 try
                 {
-                    var response = await InvokeUnaryRetryAttemptAsync(
+                    var invocation = InvokeUnaryRetryAttemptAsync(
                         method,
                         method.MethodId, method.HasResponsePayload,
-                        request, requestCodec, responseCodec, control, ref selection, outcome, cancellationToken).ConfigureAwait(false);
-                    EnsureLogicalCallProgress(control);
-                    attemptScope.Complete();
-                    return response;
+                        request, requestCodec, responseCodec, control, ref selection, outcome, cancellationToken,
+                        deferAdmissionDenial);
+                    if (invocation is { } pending)
+                    {
+                        var response = await pending.ConfigureAwait(false);
+                        EnsureLogicalCallProgress(control);
+                        attemptScope.Complete();
+                        return response;
+                    }
+                    deniedBeforeReservation = true;
                 }
                 catch (OperationCanceledException exception)
                 {
@@ -126,24 +137,22 @@ internal sealed partial class SharpLinkClient
                     if (attempt == generation.Settings.MaxAttempts)
                         throw;
 
-                    try
-                    {
-                        decision = outcome is null
-                            ? EvaluateDefaultRetryDecision(attempt, GetErrorCode(exception), generation.Settings)
-                            : EvaluateRetryDecision(outcome.CreateRetryContext(attempt, exception), generation);
-                    }
-                    catch
-                    {
-                        EnsureLogicalCallProgress(control);
-                        throw;
-                    }
-                    EnsureLogicalCallProgress(control);
+                    decision = DecideRetryAfterAttemptFailure(attempt, GetErrorCode(exception), outcome, generation, control);
                     if (!decision.ShouldRetry)
                         throw;
                 }
 
-                // Only the decision crosses the asynchronous wait. Terminal errors are
-                // rethrown in the synchronous handler that caught them.
+                if (deniedBeforeReservation)
+                {
+                    // A policy-only denial owned no physical attempt. The built-in Retry
+                    // policy classifies Unavailable without materializing the intermediate error.
+                    EnsureLogicalCallProgress(control);
+                    decision = DecideRetryAfterAttemptFailure(
+                        attempt, SharpLinkErrorCode.Unavailable, outcome, generation, control);
+                    if (!decision.ShouldRetry)
+                        throw CreateUnadmittedClusterException();
+                }
+
                 SharpLinkTelemetry.RecordClientRetry();
                 if (decision.Delay < TimeSpan.Zero)
                 {
@@ -217,6 +226,26 @@ internal sealed partial class SharpLinkClient
         return IsDeadlineElapsed(control) ? CreateDeadlineExceededException() : exception;
     }
 
+    private static SharpLinkRetryDecision DecideRetryAfterAttemptFailure(
+        int attempt, SharpLinkErrorCode? code, AttemptOutcomeState? outcome,
+        ClientRetryGeneration generation, in ResolvedCallControl control)
+    {
+        SharpLinkRetryDecision decision;
+        try
+        {
+            decision = outcome is null
+                ? EvaluateDefaultRetryDecision(attempt, code, generation.Settings)
+                : EvaluateRetryDecision(outcome.CreateRetryContext(attempt, code), generation);
+        }
+        catch
+        {
+            EnsureLogicalCallProgress(control);
+            throw;
+        }
+        EnsureLogicalCallProgress(control);
+        return decision;
+    }
+
     private static SharpLinkRetryDecision EvaluateRetryDecision(
         in SharpLinkRetryContext context,
         ClientRetryGeneration generation)
@@ -266,7 +295,7 @@ internal sealed partial class SharpLinkClient
         return TimeSpan.FromTicks(clampedTicks);
     }
 
-    private ValueTask<TResponse> InvokeUnaryRetryAttemptAsync<TRequest, TResponse>(
+    private ValueTask<TResponse>? InvokeUnaryRetryAttemptAsync<TRequest, TResponse>(
         RpcMethodDescriptor method,
         long methodId,
         bool hasResponsePayload,
@@ -276,14 +305,24 @@ internal sealed partial class SharpLinkClient
         ResolvedCallControl control,
         scoped ref EndpointRetrySelectionState selection,
         AttemptOutcomeState? outcome,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool deferAdmissionDenial)
     {
         ClientConnection? connection = null;
         try
         {
             EnsureLogicalCallProgress(control);
-            connection = GetReadyConnection(method, new Span<EndpointRetrySelectionState>(ref selection),
-                outcome, control.SiteForDispatch);
+            var selectionState = new Span<EndpointRetrySelectionState>(ref selection);
+            // Only enabled, prepared, balanced cluster calls can request a denial result.
+            connection = deferAdmissionDenial
+                ? _cluster!.GetReadyConnection(method, selectionState, outcome, prepared: control.SiteForDispatch,
+                    deferAdmissionDenial: true)
+                : GetReadyConnection(method, selectionState, outcome, control.SiteForDispatch);
+            if (connection is null)
+            {
+                EnsureLogicalCallProgress(control);
+                return null;
+            }
             try
             {
                 EnsureLogicalCallProgress(control);
