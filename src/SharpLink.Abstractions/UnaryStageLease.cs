@@ -4,6 +4,8 @@ namespace SharpLink.Abstractions;
 
 internal abstract class UnaryStageOwner<TRequest, TResponse>
 {
+    internal abstract bool CanPoolLogicalObservations { get; }
+
     internal abstract ValueTask<TResponse> InvokeNext(long version, int stage, TRequest request);
 }
 
@@ -14,6 +16,7 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
     private const int RetainedLeases = 8;
     private static readonly bool CanPool = !typeof(UnaryStageLease<TRequest, TResponse, TTerminal>).IsCollectible;
     private static UnaryStageLease<TRequest, TResponse, TTerminal>?[]? _slots;
+    internal override bool CanPoolLogicalObservations => CanPool;
     private readonly Lock _gate = new();
     private bool[] _liveStages = new bool[count];
     private StageReceipt?[]? _receipts;

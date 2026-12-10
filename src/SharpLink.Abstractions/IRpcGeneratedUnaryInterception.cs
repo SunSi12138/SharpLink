@@ -76,6 +76,21 @@ public sealed partial class RpcGeneratedUnaryInterceptors
                 foreach (var shape in plans.Keys)
                     _plans[shape] = BuildPlan(shape);
         }
+        else
+        {
+            var all = _stages;
+            var ack = _acknowledgementStages;
+            var nonUnary = _nonUnaryStages;
+            var nonUnaryAck = _nonUnaryAcknowledgementStages;
+            _stages = UnaryInterceptorStage.GroupRequests(all);
+            _acknowledgementStages = ReferenceEquals(ack, all)
+                ? _stages : UnaryInterceptorStage.GroupRequests(ack);
+            _nonUnaryStages = ReferenceEquals(nonUnary, all)
+                ? _stages : UnaryInterceptorStage.GroupRequests(nonUnary);
+            _nonUnaryAcknowledgementStages = ReferenceEquals(nonUnaryAck, ack)
+                ? _acknowledgementStages : ReferenceEquals(nonUnaryAck, nonUnary)
+                    ? _nonUnaryStages : UnaryInterceptorStage.GroupRequests(nonUnaryAck);
+        }
     }
 
     /// <summary>Runs the registered chain with the generated request and terminal types.</summary>
@@ -136,8 +151,8 @@ public sealed partial class RpcGeneratedUnaryInterceptors
     private UnaryInterceptorStage[] BuildPlan(CallShape shape)
     {
         var hasResponse = shape.Response != typeof(NoResponse);
-        return Array.FindAll(GetCallStages(hasResponse, shape.IncludeLegacy),
-            stage => stage.Matches(shape.Request, hasResponse ? shape.Response : null));
+        return UnaryInterceptorStage.GroupRequests(Array.FindAll(GetCallStages(hasResponse, shape.IncludeLegacy),
+            stage => stage.Matches(shape.Request, hasResponse ? shape.Response : null)));
     }
 
     private static UnaryInterceptorStage[] WithoutResponseStages(UnaryInterceptorStage[] stages)

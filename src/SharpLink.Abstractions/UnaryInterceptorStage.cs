@@ -9,6 +9,35 @@ internal readonly struct UnaryInterceptorStage
     private readonly Kind _kind;
     internal MessageDirection Messages { get; }
 
+    internal static UnaryInterceptorStage[] GroupRequests(UnaryInterceptorStage[] stages)
+    {
+        List<UnaryInterceptorStage>? grouped = null;
+        for (var first = 0; first < stages.Length; first++)
+        {
+            var end = first + 1;
+            if (stages[first].IsGroupableRequest)
+                while (end < stages.Length && stages[end].IsGroupableRequest)
+                    end++;
+            if (end == first + 1)
+            {
+                grouped?.Add(stages[first]);
+                continue;
+            }
+            if (grouped is null)
+            {
+                grouped = new(stages.Length);
+                for (var index = 0; index < first; index++)
+                    grouped.Add(stages[index]);
+            }
+            grouped.Add(new(new UnaryRequestGroup(stages[first..end])));
+            first = end - 1;
+        }
+
+        return grouped?.ToArray() ?? stages;
+    }
+
+    private bool IsGroupableRequest => _kind == Kind.Request && Messages == MessageDirection.None;
+
     internal enum MessageDirection : byte { None, Request, Response }
 
     internal UnaryInterceptorStage(ISharpLinkInterceptor interceptor) => (_interceptor, _kind) = (interceptor, Kind.Typed);

@@ -47,6 +47,8 @@ public readonly struct SharpLinkUnaryNext<TRequest, TResponse>
     internal SharpLinkUnaryNext(UnaryStageOwner<TRequest, TResponse> owner, long version, int stage)
         => (_owner, _version, _stage) = (owner, version, stage);
 
+    internal bool CanPoolLogicalObservations => _owner.CanPoolLogicalObservations;
+
     /// <summary>Continues this stage with the supplied request.</summary>
     /// <remarks>The caller must invoke this at most once before its stage completes and return or await the result once.</remarks>
     public ValueTask<TResponse> InvokeAsync(TRequest request)
