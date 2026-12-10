@@ -6,7 +6,7 @@ using SharpLink.UnitTests.Runtime;
 
 namespace SharpLink.UnitTests.Server;
 
-public sealed class AdmissionControlTests
+public sealed partial class AdmissionControlTests
 {
     [Test]
     public void QueueBoundsMustBeConfiguredTogether()
@@ -546,6 +546,8 @@ public sealed class AdmissionControlTests
         Ensure(controller.ActivePermits == 0, "race active permits");
         Ensure(controller.QueuedCalls == 0, "race queued calls");
         Ensure(controller.QueuedBytes == 0, "race queued bytes");
+
+        await VerifyAdmissionWaiterRetentionBoundariesAsync();
 
         using var held = (await controller.AcquireAsync(context, 1, true, CancellationToken.None)).Lease!;
         using var caller = new CancellationTokenSource();
