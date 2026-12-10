@@ -15,9 +15,24 @@ internal abstract class ServerGeneratedInputOwner
 internal sealed class ServerGeneratedBridge(
     SharpLinkServer server,
     RpcSession session,
-    StripedLongMap<ServerCallCancellationState> callCancellations) : IRpcGeneratedServerBridge
+    StripedLongMap<ServerCallCancellationState> callCancellations) : IRpcGeneratedServerBridge, IRpcGeneratedUnaryServerBridge
 {
     private readonly RpcSessionGeneratedServerBridge _protocolBridge = new(session);
+
+    // Older generated stubs query this property after legacy middleware. Once a
+    // chain has existed, these stubs must not skip a captured generation on disable.
+    public bool HasUnaryInterceptors => server.TypedInterceptors.EverEnabled;
+
+    public ValueTask<TResponse> InvokeUnary<TRequest, TResponse, TTerminal>(in RpcMethodDescriptor method, TRequest request,
+        CancellationToken cancellationToken, in RpcGeneratedEntryDeadline deadline,
+        TTerminal terminal)
+        where TTerminal : struct, IRpcGeneratedUnaryTerminal<TRequest, TResponse>
+    {
+        if (deadline.TypedInterceptors is not { } interceptors)
+            return terminal.InvokeAsync(request);
+        var context = new SharpLinkUnaryCallContext(method, deadline.GetCallContextValue(), cancellationToken);
+        return interceptors.InvokeAsync<TRequest, TResponse, TTerminal>(request, context, terminal);
+    }
 
     public void EnsureUserCodeEntry(long requestId)
     {

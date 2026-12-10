@@ -251,5 +251,6 @@ internal sealed partial class SharpLinkClient
         SharpLinkClientStreamModuleLeaseOwner? InputLifetime = null)
     {
         internal NStudyPreparedSite SiteForDispatch => PreparedSite ?? NStudyPreparedSite.Unprepared;
+        internal RpcGeneratedUnaryInterceptors? TypedInterceptors { get; init; }
     }
 }

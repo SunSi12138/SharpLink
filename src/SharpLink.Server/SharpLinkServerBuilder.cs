@@ -458,7 +458,8 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
             _serviceProvider,
             _admissionControlOptions?.CloneValidated(),
             _connectionAdmissionOptions?.CloneValidated() ??
-                new SharpLinkConnectionAdmissionOptions().CloneValidated());
+                new SharpLinkConnectionAdmissionOptions().CloneValidated())
+        { UnaryInterceptors = [.. _unaryInterceptors] };
     }
 
     private void ValidateTransportSecurity(IServerTransportListener transport)
@@ -584,7 +585,8 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
                 admissionController,
                 connectionAdmission,
                 ServerShutdownPlan.Default,
-                SharpLinkServer.CreateFrameworkTaskSupervisor(logger));
+                SharpLinkServer.CreateFrameworkTaskSupervisor(logger))
+            { UnaryInterceptors = plan.UnaryInterceptors };
             var server = new SharpLinkServer(composition);
             transaction.Commit();
             plan.Resources.MarkTransferred();

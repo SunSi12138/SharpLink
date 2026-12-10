@@ -126,9 +126,9 @@ def main():
         if args.arm == "current":
             run(["dotnet", "test", "--project", UNIT, "-c", "Release", "--no-build",
                  "--results-directory", str(out / "unit-reports")],
-                "full-unit", expected_count=dict(total=2450, failed=0, succeeded=2450, skipped=0))
+                "full-unit", expected_count=dict(total=2455, failed=0, succeeded=2455, skipped=0))
             run(["dotnet", "run", "--project", INTEGRATION, "-c", "Release"],
-                "full-integration", expected_count=dict(total=785, failed=0, succeeded=785, skipped=0))
+                "full-integration", expected_count=dict(total=816, failed=0, succeeded=816, skipped=0))
         receipt["status"] = "EXPECTED_OLD_RED" if failed else "CURRENT_GREEN"
         save()
         return 0
