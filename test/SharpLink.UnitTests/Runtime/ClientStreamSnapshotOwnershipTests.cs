@@ -100,7 +100,10 @@ public class ClientStreamSnapshotOwnershipTests
             if (holdCredit)
                 await controller.AcquireSendCreditAsync(71, 1, 16, CancellationToken.None);
             var send = session.SendClientStreamChunkAsync(71, 1, 7, codec, codec,
-                default, TimeProvider.System, cancellation.Token, creditPath != CreditPath.Ordinary);
+                default, TimeProvider.System, cancellation.Token,
+                RpcSession.ClientSizedCreditMode<int>.ForSerialGeneratedProducer(creditPath != CreditPath.Ordinary));
+            if (expectPublished && !holdCredit)
+                Ensure(send.IsCompletedSuccessfully, "immediate credit must publish without suspending");
             if (holdCredit)
             {
                 Ensure(!send.IsCompleted && controller.PendingSendCreditWaiterCount == 1 &&

@@ -120,8 +120,7 @@ internal sealed partial class SharpLinkClient
             else
             {
                 invocation = InvokeClientStreamingCoreAsync(method, request, requestCodec, responseCodec, streams, control, cancellationToken);
-                // The core can have suspended and published its pooled source by now.
-                // Consume that source inside the logical observer even on the completed path.
+                // Consume the pooled source in the logical observer, even if it is already complete.
                 return invocation.IsCompleted || typeof(TResponse).IsCollectible
                     ? AwaitLogicalInvocationAsync(invocation)
                     : AwaitPooledLogicalInvocationAsync(invocation);
@@ -285,8 +284,7 @@ internal sealed partial class SharpLinkClient
             var reservationOwned = false;
             try
             {
-                // Connection selection is the first step that can block, so the pre-registration
-                // checkpoint below is the first place a fresh sample carries new information.
+                // Refresh progress after connection selection, the first step that can block.
                 connection = GetReadyConnection(method, retrySelection: default, outcome, control.SiteForDispatch);
                 reservationOwned = true;
                 EnsureLogicalCallProgress(control);

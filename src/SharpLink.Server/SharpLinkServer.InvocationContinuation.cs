@@ -160,7 +160,7 @@ internal sealed partial class SharpLinkServer
                 var invokeTask = InvokeServiceAsync(
                     connection, session, facts, binding, callState, requestId,
                     request.Arguments, output: null, invokeToken, callContext, request.RpcDeadline, request.Metadata);
-                if (!invokeTask.IsCompletedSuccessfully)
+                if (!TryConsumeCompletedDispatch(invokeTask))
                 {
                     callState = EnsureTrackedCallState(
                         connection, callState, requestId, request.RpcDeadline,

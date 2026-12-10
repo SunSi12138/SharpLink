@@ -11,7 +11,7 @@ internal sealed partial class RpcSession
         RpcDeadline deadline,
         TimeProvider timeProvider,
         CancellationToken terminalToken,
-        bool poolPendingSizedCredit = false)
+        ClientSizedCreditMode<T> sizedCreditMode = default)
     {
         ArgumentNullException.ThrowIfNull(codec);
         ArgumentNullException.ThrowIfNull(timeProvider);
@@ -20,18 +20,14 @@ internal sealed partial class RpcSession
         if (exactSizeCodec is not null &&
             exactSizeCodec.TryGetEncodedSize(item, out var knownEncodedBytes, out var sizedSnapshot))
         {
-            if (!poolPendingSizedCredit)
+            if (!sizedCreditMode.PoolOnSuspension)
                 return SendClientStreamChunkKnownSizeAsync(requestId, streamId, item, exactSizeCodec,
                     knownEncodedBytes, sizedSnapshot, deadline, timeProvider, terminalToken);
 
-            // The generated upload producer consumes this receipt exactly once
-            // before advancing. Use a pooled frame only if credit is still pending.
-            var credit = PrepareClientSizedCredit(requestId, streamId, knownEncodedBytes, terminalToken);
-            return credit.IsCompleted
-                ? SendClientChunkAfterReadySizedCreditAsync(credit, requestId, streamId, item, exactSizeCodec,
-                    knownEncodedBytes, sizedSnapshot, deadline, timeProvider, terminalToken)
-                : SendClientChunkAfterPendingSizedCreditAsync(credit, requestId, streamId, item, exactSizeCodec,
-                    knownEncodedBytes, sizedSnapshot, deadline, timeProvider, terminalToken);
+            // The producer consumes the receipt before moving to the next item.
+            // Keep acquisition inside the method: synchronous credit never rents a box.
+            return SendEligibleClientSizedChunkAsync(requestId, streamId, item, exactSizeCodec,
+                knownEncodedBytes, sizedSnapshot, deadline, timeProvider, terminalToken);
         }
 
         return SendClientUnsizedStreamChunkAsync(
@@ -137,18 +133,6 @@ internal sealed partial class RpcSession
         }
     }
 
-    private ValueTask PrepareClientSizedCredit(
-        long requestId, ushort streamId, int encodedBytes, CancellationToken terminalToken)
-    {
-        try { return AcquireStreamSendCreditAsync(requestId, streamId, Math.Max(1, encodedBytes), terminalToken); }
-        catch (Exception failure)
-        {
-            // Keep snapshot cleanup within the ordinary async receipt, even
-            // when acquisition itself throws before returning a ValueTask.
-            return ValueTask.FromException(failure);
-        }
-    }
-
     private async ValueTask SendClientStreamChunkKnownSizeAsync<T>(
         long requestId,
         ushort streamId,
@@ -210,52 +194,46 @@ internal sealed partial class RpcSession
         }
     }
 
-    private async ValueTask SendClientChunkAfterReadySizedCreditAsync<T>(
-        ValueTask credit, long requestId, ushort streamId, T item, IRpcSizedCodec<T> sizedCodec,
-        int encodedBytes, IRpcSizedCodecSnapshot? sizedSnapshot, RpcDeadline deadline,
-        TimeProvider timeProvider, CancellationToken terminalToken)
+    internal readonly struct ClientSizedCreditMode<T>
     {
-        try { await credit.ConfigureAwait(false); }
-        catch
-        {
-            ReleaseFailedClientSizedSnapshot(sizedCodec, sizedSnapshot);
-            throw;
-        }
-        PublishClientSizedChunk(requestId, streamId, item, sizedCodec, encodedBytes, sizedSnapshot,
-            deadline, timeProvider, terminalToken);
+        // The compiler's state machine is declared in this assembly and closes
+        // over T only. Do not give BCL caches a collectible closed state machine.
+        private static readonly bool CanPool = typeof(T).IsValueType &&
+            !typeof(RpcSession).Assembly.IsCollectible && !typeof(T).IsCollectible;
+
+        private ClientSizedCreditMode(bool poolOnSuspension) => PoolOnSuspension = poolOnSuspension;
+
+        internal bool PoolOnSuspension { get; }
+
+        // Resolve this once when starting the serial generated producer, not per item.
+        internal static ClientSizedCreditMode<T> ForSerialGeneratedProducer(bool eligible)
+            => eligible && CanPool ? new(true) : default;
     }
 
-    [AsyncMethodBuilder(typeof(CollectibleAwarePoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask SendClientChunkAfterPendingSizedCreditAsync<T>(
-        ValueTask credit, long requestId, ushort streamId, T item, IRpcSizedCodec<T> sizedCodec,
-        int encodedBytes, IRpcSizedCodecSnapshot? sizedSnapshot, RpcDeadline deadline,
-        TimeProvider timeProvider, CancellationToken terminalToken)
-    {
-        try { await credit.ConfigureAwait(false); }
-        catch
-        {
-            ReleaseFailedClientSizedSnapshot(sizedCodec, sizedSnapshot);
-            throw;
-        }
-        PublishClientSizedChunk(requestId, streamId, item, sizedCodec, encodedBytes, sizedSnapshot,
-            deadline, timeProvider, terminalToken);
-    }
-
-    private void PublishClientSizedChunk<T>(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask SendEligibleClientSizedChunkAsync<T>(
         long requestId, ushort streamId, T item, IRpcSizedCodec<T> sizedCodec, int encodedBytes,
         IRpcSizedCodecSnapshot? sizedSnapshot, RpcDeadline deadline, TimeProvider timeProvider,
         CancellationToken terminalToken)
     {
+        var creditBytes = Math.Max(1, encodedBytes);
+        var creditAcquired = false;
         IRpcByteBufferWriter? writer = null;
         var ownsWriter = true;
         try
         {
+            await AcquireStreamSendCreditAsync(requestId, streamId, creditBytes, terminalToken).ConfigureAwait(false);
+            creditAcquired = true;
             PublishClientSizedChunkCore(requestId, streamId, item, sizedCodec, encodedBytes,
                 deadline, timeProvider, terminalToken, ref sizedSnapshot, ref writer, ref ownsWriter);
         }
         catch
         {
-            try { ReturnUnsentStreamCredit(requestId, streamId, Math.Max(1, encodedBytes)); }
+            try
+            {
+                if (creditAcquired)
+                    ReturnUnsentStreamCredit(requestId, streamId, creditBytes);
+            }
             finally { ReleaseFailedClientSizedSnapshot(sizedCodec, sizedSnapshot); }
             throw;
         }
