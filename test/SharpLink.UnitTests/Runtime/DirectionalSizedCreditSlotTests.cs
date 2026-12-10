@@ -67,7 +67,8 @@ public sealed class DirectionalSizedCreditSlotTests
                 }
             }
             catch (Exception error) { fault = error; }
-        }) { IsBackground = true };
+        })
+        { IsBackground = true };
         publisher.Start();
         Ensure(publisher.Join(Bound), "credit publication blocked behind X registration retirement");
         if (fault is not null) throw new InvalidOperationException("batched grant failed", fault);
@@ -194,7 +195,8 @@ public sealed class DirectionalSizedCreditSlotTests
         {
             try { flow.ApplyWindowUpdate(1, 1, 4); }
             catch (Exception error) { publisherError = error; }
-        }) { IsBackground = true };
+        })
+        { IsBackground = true };
         ValueTask pending = default;
         publisher.Start();
         try
