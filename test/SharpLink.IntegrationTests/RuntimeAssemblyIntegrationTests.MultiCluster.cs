@@ -77,7 +77,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
         child.ReleaseConnect();
         await survivingWaiter.WaitAsync(TimeSpan.FromSeconds(2));
-        Ensure(child.State == SharpLinkConnectionState.Ready && client.LifecycleState == SharpLinkClientLifecycleState.Created,
+        Ensure(child.ClusterState == SharpLinkClusterState.Ready && client.LifecycleState == SharpLinkClientLifecycleState.Created,
             "shared connect reaches ready after the first caller cancels its wait");
     }
 

@@ -59,7 +59,7 @@ public sealed class SharpLinkClientReadinessWaitTests
 
         Ensure(failure is OperationCanceledException canceled && canceled.CancellationToken == cancellation.Token,
             "entry cancellation must be observed before the satisfied fast path");
-        Ensure(client.State == SharpLinkConnectionState.Ready && transport.ConnectCount == 1,
+        Ensure(client.ClusterState == SharpLinkClusterState.Ready && transport.ConnectCount == 1,
             "canceling a readiness observation must not disturb the ready client");
     }
 
@@ -78,7 +78,7 @@ public sealed class SharpLinkClientReadinessWaitTests
         var cancellationFailure = await CaptureExceptionAsync(canceledWaiter);
         Ensure(cancellationFailure is OperationCanceledException,
             "the canceled readiness waiter must observe only its caller cancellation");
-        Ensure(!survivingWaiter.IsCompleted && client.State == SharpLinkConnectionState.Connecting,
+        Ensure(!survivingWaiter.IsCompleted && client.ClusterState == SharpLinkClusterState.Connecting,
             "another waiter and the shared client-owned connect must remain pending");
         Ensure(transport.ConnectCount == 1,
             "concurrent readiness waiters must join one shared initial connection attempt");
@@ -87,7 +87,7 @@ public sealed class SharpLinkClientReadinessWaitTests
         var observed = await survivingWaiter.WaitAsync(TimeSpan.FromSeconds(2));
         Ensure(observed.MeetsTarget && observed.ReadyConnections == 1,
             "the surviving waiter must complete from the shared connection publication");
-        Ensure(client.State == SharpLinkConnectionState.Ready,
+        Ensure(client.ClusterState == SharpLinkClusterState.Ready,
             "caller cancellation must not stop or fault the client");
     }
 
@@ -157,7 +157,7 @@ public sealed class SharpLinkClientReadinessWaitTests
         Ensure(failure is SharpLinkException { Code: SharpLinkErrorCode.ConnectionClosed },
             "Client-owned shutdown cancellation during the joined ConnectAsync phase must use the readiness connection-closed taxonomy");
         await stop.WaitAsync(TimeSpan.FromSeconds(2));
-        Ensure(client.State == SharpLinkConnectionState.Stopped,
+        Ensure(client.ClusterState == SharpLinkClusterState.Stopped,
             "the mapped readiness failure must not interrupt the shared Stop operation");
     }
 }

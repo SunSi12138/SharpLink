@@ -189,7 +189,7 @@ public sealed class SharpLinkClientReadinessStateTests
                 ReadyConnections: 1,
                 TargetReadyEndpoints: 1),
             "the pending wait must complete from the same client's replacement connection");
-        Ensure(reconnected.MeetsTarget && client.State == SharpLinkConnectionState.Ready,
+        Ensure(reconnected.MeetsTarget && client.ClusterState == SharpLinkClusterState.Ready,
             "the replacement publication must restore fixed-client readiness");
     }
 
@@ -313,7 +313,7 @@ public sealed class SharpLinkClientReadinessStateTests
         client.TransitionTo(SharpLinkConnectionState.Reconnecting);
         client.TransitionTo(SharpLinkConnectionState.Faulted);
         Ensure(ReferenceEquals(stopped, client.ReadinessPublicationForTesting) &&
-               client.State == SharpLinkConnectionState.Stopped,
+               client.ClusterState == SharpLinkClusterState.Stopped,
             "late lifecycle requests must never move a terminal Client back from Stopped");
     }
 }

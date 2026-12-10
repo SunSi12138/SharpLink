@@ -344,7 +344,7 @@ public sealed partial class StaticEndpointIntegrationTests
             await Task.WhenAll(stops);
 
             var implementation = (SharpLinkClient)client;
-            Ensure(implementation.State == SharpLinkConnectionState.Stopped, "static cluster must stop");
+            Ensure(implementation.ClusterState == SharpLinkClusterState.Stopped, "static cluster must stop");
             Ensure(implementation.ReadyConnectionCount == 0, "static cluster connections must converge to zero");
             await EnsureThrows<SharpLinkException>(client.ConnectAsync().AsTask(), "Connect after Stop");
         }
@@ -380,7 +380,7 @@ public sealed partial class StaticEndpointIntegrationTests
 
             blocking.Release();
             await stop.WaitAsync(TimeSpan.FromSeconds(2));
-            Ensure(((SharpLinkClient)client).State == SharpLinkConnectionState.Stopped,
+            Ensure(client.ClusterState == SharpLinkClusterState.Stopped,
                 "cluster must stop after the sibling dial finishes");
         }
         finally

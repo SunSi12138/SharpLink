@@ -151,7 +151,6 @@ namespace SharpLink.Abstractions
         SharpLink.Abstractions.SharpLinkClientLifecycleState LifecycleState { get; }
         SharpLink.Abstractions.SharpLinkReadinessState Readiness { get; }
         SharpLink.Abstractions.IRpcRuntimeContext RuntimeContext { get; }
-        SharpLink.Abstractions.SharpLinkConnectionState State { get; }
         SharpLink.Abstractions.SharpLinkInterceptorRegistry TypedInterceptors { get; }
         System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkHealthCheckResult> CheckHealthAsync(System.Threading.CancellationToken cancellationToken = default);
         System.Threading.Tasks.ValueTask ConnectAsync(System.Threading.CancellationToken cancellationToken = default);

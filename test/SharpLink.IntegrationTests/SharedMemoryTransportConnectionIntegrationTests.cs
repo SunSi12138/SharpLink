@@ -465,7 +465,7 @@ public partial class SharedMemoryTransportConnectionIntegrationTests
         await using var harness = await SharedMemoryHarness.CreateAsync();
         await Task.Delay(TimeSpan.FromSeconds(2));
 
-        Ensure(harness.Client.State == SharpLinkConnectionState.Ready,
+        Ensure(harness.Client.ClusterState == SharpLinkClusterState.Ready,
             "shared-memory idle heartbeat connection state");
         Ensure(await harness.Proxy.Service.PingAsync(50) == 51,
             "shared-memory ping after idle heartbeat interval");

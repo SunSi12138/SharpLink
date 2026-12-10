@@ -6,13 +6,6 @@ public interface ISharpLinkClient : ISharpLinkAssemblyRegistry, IAsyncDisposable
     /// <summary>Gets the typed interceptor registry for this Client instance.</summary>
     SharpLinkInterceptorRegistry TypedInterceptors => throw new NotSupportedException("This Client does not expose a typed interceptor registry.");
 
-    /// <summary>
-    /// Gets the legacy connection-oriented state projection.
-    /// Use <see cref="LifecycleState"/>, <see cref="Readiness"/>, and <see cref="ClusterState"/>
-    /// when lifecycle and remote availability must be distinguished.
-    /// </summary>
-    SharpLinkConnectionState State { get; }
-
     /// <summary>Gets the lifecycle of the local client runtime.</summary>
     SharpLinkClientLifecycleState LifecycleState { get; }
 

@@ -65,7 +65,7 @@ public sealed partial class StaticEndpointIntegrationTests
             Ensure(await service.PingAsync(1) == 2 && await service.GetEndpointIdAsync() == "second" &&
                    first.OpenBindings == 0 && second.OpenBindings == 1,
                 "later RPC uses the original prepared endpoint without implicitly binding the newly Ready endpoint");
-            Ensure(client.State == SharpLinkConnectionState.Ready, "selector failure must not change client state");
+            Ensure(client.ClusterState == SharpLinkClusterState.Ready, "selector failure must not change client state");
         }
         finally
         {

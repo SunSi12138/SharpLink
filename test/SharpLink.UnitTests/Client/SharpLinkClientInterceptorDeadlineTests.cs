@@ -40,7 +40,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
 
         Ensure(failure.Code == SharpLinkErrorCode.DeadlineExceeded,
             "a short-circuit result returned after the frozen deadline must be rejected");
-        Ensure(client.State == SharpLinkConnectionState.Created,
+        Ensure(client.ClusterState == SharpLinkClusterState.Inactive,
             "deadline validation of a short circuit must not establish a transport connection");
         Ensure(!await transport.Connection.TryWaitForSentPacket(
                 ProtocolV2FrameType.Request, TimeSpan.FromMilliseconds(25)),
@@ -264,7 +264,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
                         }
                         Ensure(((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0,
                             "logical invocation count is balanced");
-                        Ensure(client.State == SharpLinkConnectionState.Created,
+                        Ensure(client.ClusterState == SharpLinkClusterState.Inactive,
                             "short circuit must not create a transport connection");
                     }
                     finally

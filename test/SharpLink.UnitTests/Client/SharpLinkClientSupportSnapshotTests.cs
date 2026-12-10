@@ -55,7 +55,7 @@ public sealed class SharpLinkClientSupportSnapshotTests
             new FailingTransportFactory(new InvalidOperationException(secret)));
 
         await client.StartAsync();
-        for (var attempt = 0; attempt < 100 && client.State != SharpLinkConnectionState.Reconnecting; attempt++)
+        for (var attempt = 0; attempt < 100 && client.ClusterState != SharpLinkClusterState.Reconnecting; attempt++)
             await Task.Delay(10);
 
         var snapshot = client.GetDiagnosticSnapshot();
@@ -68,8 +68,6 @@ public sealed class SharpLinkClientSupportSnapshotTests
             "remote unavailability is reported independently as not ready");
         Ensure(snapshot.ClusterState == client.ClusterState,
             "cluster state uses the independent connectivity domain");
-        Ensure(snapshot.ConnectionState == client.State,
-            "legacy connection state remains available independently");
         Ensure(snapshot.ConnectionState == SharpLinkConnectionState.Reconnecting,
             "failed initial connectivity is reported as reconnecting");
         Ensure(snapshot.ClusterState == SharpLinkClusterState.Reconnecting,

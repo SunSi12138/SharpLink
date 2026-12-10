@@ -133,7 +133,8 @@ internal sealed partial class SharpLinkClient :
     TimeProvider ISharpLinkClientTimeProvider.TimeProvider
         => _runtimeContext.TimeProvider;
 
-    public SharpLinkConnectionState State
+    // Physical dial ownership is not the public runtime lifecycle or RPC readiness.
+    internal SharpLinkConnectionState State
         => (SharpLinkConnectionState)Volatile.Read(ref _state);
 
     public ValueTask DisposeAsync() => StopAsync();

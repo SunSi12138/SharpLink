@@ -8,7 +8,7 @@ public abstract class UnobservedClientLifecycle
 {
     public SharpLinkClientLifecycleState LifecycleState => throw Unobserved();
     public SharpLinkReadinessState Readiness => throw Unobserved();
-    public SharpLinkClusterState ClusterState => throw Unobserved();
+    public virtual SharpLinkClusterState ClusterState => throw Unobserved();
     public ValueTask StartAsync(CancellationToken cancellationToken = default) => throw Unobserved();
     public ValueTask WaitForReadyAsync(CancellationToken cancellationToken = default) => throw Unobserved();
     public Task WaitForShutdownAsync(CancellationToken cancellationToken = default) => throw Unobserved();
