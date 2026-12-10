@@ -106,6 +106,11 @@ public sealed class SharpLinkClientRuntimeConfigurationLifecycleResultTests
                    breaker.TryDisableCircuitBreaker().Succeeded &&
                    !breaker.GetCircuitBreakerPolicySnapshot().Enabled,
                 "legacy and typed endpoint circuit controls use true lifecycle, not physical Faulted");
+
+            client.ReplaceInterceptors([]);
+            var replacement = (ISharpLinkClientInterceptorReplacementControl)client;
+            Ensure(replacement.TryReplaceInterceptors([]).Succeeded,
+                "transient physical Faulted with a Running client accepts both replacement inputs");
         }
         finally
         {

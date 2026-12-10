@@ -51,6 +51,12 @@ Runtime update 的 publication 不变量与 throwing API 相同：候选必须�
 
 Custom implementation 不会因为调用 structured path 而抛 `NotSupportedException` 作为正常分支。扩展方法会返回 `UnsupportedByImplementation`；如果 custom implementation 需要自己的 live-update capability，应提供对应的显式 contract，而不是依赖 built-in runtime 类型转换或异常消息。
 
+### Live replacement of the original interceptor chain
+
+`SharpLink.Abstractions.ISharpLinkClientInterceptorReplacementControl` 与 `ISharpLinkServerInterceptorReplacementControl` 分别提供两端原有 interceptor 链的快照替换。扩展方法先校验空引用，再检查对应能力；不支持时不枚举调用方提供的序列。内建实现保留原有锁外枚举、完整校验和单次不可变快照发布；枚举故障或空元素仍是异常，不写入局部结果。已经捕获旧快照的 RPC 保留旧链；替换不会主动处置旧拦截器。这两个能力不涉及 `TypedInterceptors` 注册表。
+
+2.0.3 的 throwing `ReplaceInterceptors` 仍留作同一份 typed 发布的转发。Client 保留首次显式 Connect 失败时尚处 `Created` 的旧拒绝；此前的 Try 也统一到该边界。若本地生命周期仍 `Running`，物理重连的瞬态 Faulted 不会单独拒绝；此前的 throwing 入口也统一到该边界。实际 Stop/Dispose 和 Server 生命周期封口后拒绝，不替换原快照。
+
 ### Live session flush policy
 
 Client 和 Server 使用同一个可选能力 `SharpLink.Runtime.ISharpLinkRpcSessionFlushControl`。它与生命周期接口分离：第三方实现只在确实能原子更新自己管理的 session 时才实现它。仅用 Client / Server 包的应用可以通过它们依赖的 Runtime 包访问此接口及快照类型；不必引用 concrete runtime 类型。如果只持有 `ISharpLinkClient` 或 `ISharpLinkServer`，继续用对应的 `TryUpdateRpcSessionFlushPolicy` 扩展方法；未实现能力时返回 `UnsupportedByImplementation`。读取快照前可用 `is ISharpLinkRpcSessionFlushControl` 检查能力，原读取扩展仍对不支持的实现抛 `NotSupportedException`。

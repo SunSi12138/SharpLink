@@ -2,22 +2,6 @@ namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
 {
-    internal SharpLinkRuntimeConfigurationUpdateResult TryReplaceInterceptorsCore(
-        IEnumerable<ISharpLinkServerInterceptor> interceptors)
-    {
-        var candidate = ServerInterceptorGeneration.Create(CreateInterceptorSnapshot(interceptors));
-        lock (_stateGate)
-        {
-            Volatile.Read(ref _replacementStateGateEnteredForTesting)?.Invoke();
-            var state = CurrentState;
-            if (_lifecycle.HasStopStarted || IsRuntimeConfigurationPublicationClosed(state))
-                return LifecycleClosed($"Server state '{state}' does not accept runtime interceptor replacement.");
-
-            Volatile.Write(ref _serverInterceptorGeneration, candidate);
-            return SharpLinkRuntimeConfigurationUpdateResult.Success();
-        }
-    }
-
     private SharpLinkRuntimeConfigurationUpdateResult TryUpdateResponseCompressionPolicyCore(
         SharpLinkCompressionSendPolicy policy)
     {

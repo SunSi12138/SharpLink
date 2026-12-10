@@ -12,6 +12,12 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
     {
         ISharpLinkClient client = new CustomClient();
 
+        var replacement = client.TryReplaceInterceptors(UnobservedInterceptors<ISharpLinkClientInterceptor>());
+        var nullReplacement = CaptureException(() => client.TryReplaceInterceptors(null!));
+        Ensure(replacement.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
+               nullReplacement is ArgumentNullException,
+            "client replacement checks null but does not enumerate for an unsupported implementation");
+
         var breaker = client.TryUpdateCircuitBreaker(new UnobservedBreakerOptions());
         var disableBreaker = client.TryDisableCircuitBreaker();
         var disableAdmission = client.TryDisableEndpointAdmissionPolicy();
@@ -85,6 +91,12 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
     {
         ISharpLinkServer server = new CustomServer();
 
+        var replacement = server.TryReplaceInterceptors(UnobservedInterceptors<ISharpLinkServerInterceptor>());
+        var nullReplacement = CaptureException(() => server.TryReplaceInterceptors(null!));
+        Ensure(replacement.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
+               nullReplacement is ArgumentNullException,
+            "server replacement checks null but does not enumerate for an unsupported implementation");
+
         var result = server.TryDisableAdmissionControl();
         var admissionConfigureCalls = 0;
         var admissionEnable = server.TryEnableAdmissionControl(_ => admissionConfigureCalls++);
@@ -128,6 +140,10 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
         Ensure(invalidFlush is ArgumentOutOfRangeException,
             "invalid custom-server flush input must remain a parameter exception");
     }
+
+    private static IEnumerable<T> UnobservedInterceptors<T>()
+        => System.Linq.Enumerable.Select<int, T>([0], static _ =>
+            throw new InvalidOperationException("an unsupported implementation must not read the iterator"));
 
     private static Exception CaptureException(Action action)
     {

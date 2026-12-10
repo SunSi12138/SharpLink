@@ -1,29 +1,34 @@
 namespace SharpLink.Server;
 
-internal sealed partial class SharpLinkServer
+internal sealed partial class SharpLinkServer : ISharpLinkServerInterceptorReplacementControl
 {
     // Test-only handshake used to order lifecycle races without relying on lock waiter fairness.
     private Action? _replacementStateGateEnteredForTesting = null;
 
     public void ReplaceInterceptors(IEnumerable<ISharpLinkServerInterceptor> interceptors)
     {
+        var result = TryReplaceInterceptorsCore(interceptors);
+        if (!result.Succeeded)
+            throw new InvalidOperationException(result.Message ?? "Runtime interceptor replacement was rejected.");
+    }
+
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkServerInterceptorReplacementControl.TryReplaceInterceptors(
+        IEnumerable<ISharpLinkServerInterceptor> interceptors)
+        => TryReplaceInterceptorsCore(interceptors);
+
+    private SharpLinkRuntimeConfigurationUpdateResult TryReplaceInterceptorsCore(
+        IEnumerable<ISharpLinkServerInterceptor> interceptors)
+    {
         var candidate = ServerInterceptorGeneration.Create(CreateInterceptorSnapshot(interceptors));
         lock (_stateGate)
         {
             Volatile.Read(ref _replacementStateGateEnteredForTesting)?.Invoke();
-            if (_lifecycle.HasStopStarted)
-            {
-                throw new InvalidOperationException(
-                    $"Server state '{CurrentState}' does not accept runtime interceptor replacement.");
-            }
-
-            if (CurrentState is ServerState.Draining or ServerState.Stopped or ServerState.Faulted)
-            {
-                throw new InvalidOperationException(
-                    $"Server state '{CurrentState}' does not accept runtime interceptor replacement.");
-            }
+            var state = CurrentState;
+            if (_lifecycle.HasStopStarted || IsRuntimeConfigurationPublicationClosed(state))
+                return LifecycleClosed($"Server state '{state}' does not accept runtime interceptor replacement.");
 
             Volatile.Write(ref _serverInterceptorGeneration, candidate);
+            return SharpLinkRuntimeConfigurationUpdateResult.Success();
         }
     }
 

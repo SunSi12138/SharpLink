@@ -13,7 +13,8 @@ public class DynamicInterceptorIntegrationTests
         var b = new RecordingClientInterceptor("B", log);
         ISharpLinkClientInterceptor[] source = [a];
 
-        harness.Client.ReplaceInterceptors(source);
+        Ensure(harness.Client.TryReplaceInterceptors(source).Succeeded,
+            "client optional control must publish a complete copied candidate");
         source[0] = b;
         Ensure(await harness.Service.DescribeNumberAsync(1) == 2, "client enabled result");
         EnsureSequence(log, "A:before", "A:after");
@@ -25,15 +26,21 @@ public class DynamicInterceptorIntegrationTests
 
         harness.Client.ReplaceInterceptors([b]);
         ISharpLinkClientInterceptor[] invalid = [a, null!];
-        Ensure(Capture(() => harness.Client.ReplaceInterceptors(invalid)) is ArgumentException,
+        Ensure(Capture(() => harness.Client.TryReplaceInterceptors(invalid)) is ArgumentException,
             "client null candidate rejection");
+        var enumerationFailure = new InvalidOperationException("injected client interceptor enumeration failure");
+        Ensure(ReferenceEquals(Capture(() => harness.Client.TryReplaceInterceptors(
+                   ThrowAfterOne(a, enumerationFailure))), enumerationFailure),
+            "a user enumerator exception must escape unchanged without a partial client publication");
         Clear(log);
         Ensure(await harness.Service.DescribeNumberAsync(3) == 4, "client old snapshot after invalid update");
         EnsureSequence(log, "B:before", "B:after");
 
         await harness.Client.StopAsync();
-        Ensure(Capture(() => harness.Client.ReplaceInterceptors([a])) is InvalidOperationException,
-            "client replacement after stop");
+        Ensure(Capture(() => harness.Client.ReplaceInterceptors([a])) is InvalidOperationException &&
+               harness.Client.TryReplaceInterceptors([a]).FailureCode ==
+                   SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
+            "client old and typed replacement reject after stop");
     }
 
     [Test]
@@ -45,7 +52,8 @@ public class DynamicInterceptorIntegrationTests
         var b = new RecordingServerInterceptor("B", log);
         ISharpLinkServerInterceptor[] source = [a];
 
-        harness.Server.ReplaceInterceptors(source);
+        Ensure(harness.Server.TryReplaceInterceptors(source).Succeeded,
+            "server optional control must publish a complete copied candidate");
         source[0] = b;
         Ensure(await harness.Service.DescribeNumberAsync(1) == 2, "server enabled result");
         EnsureSequence(log, "A:before", "A:after");
@@ -57,15 +65,21 @@ public class DynamicInterceptorIntegrationTests
 
         harness.Server.ReplaceInterceptors([b]);
         ISharpLinkServerInterceptor[] invalid = [a, null!];
-        Ensure(Capture(() => harness.Server.ReplaceInterceptors(invalid)) is ArgumentException,
+        Ensure(Capture(() => harness.Server.TryReplaceInterceptors(invalid)) is ArgumentException,
             "server null candidate rejection");
+        var enumerationFailure = new InvalidOperationException("injected server interceptor enumeration failure");
+        Ensure(ReferenceEquals(Capture(() => harness.Server.TryReplaceInterceptors(
+                   ThrowAfterOne(a, enumerationFailure))), enumerationFailure),
+            "a user enumerator exception must escape unchanged without a partial server publication");
         Clear(log);
         Ensure(await harness.Service.DescribeNumberAsync(3) == 4, "server old snapshot after invalid update");
         EnsureSequence(log, "B:before", "B:after");
 
         await harness.Server.StopAsync(TimeSpan.Zero);
-        Ensure(Capture(() => harness.Server.ReplaceInterceptors([a])) is InvalidOperationException,
-            "server replacement after stop");
+        Ensure(Capture(() => harness.Server.ReplaceInterceptors([a])) is InvalidOperationException &&
+               harness.Server.TryReplaceInterceptors([a]).FailureCode ==
+                   SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
+            "server old and typed replacement reject after stop");
     }
 
     [Test]
@@ -251,6 +265,12 @@ public class DynamicInterceptorIntegrationTests
         Ensure(failures.IsEmpty, failures.TryPeek(out var failure)
             ? $"concurrent replacement failure: {failure}"
             : "concurrent replacement failure");
+    }
+
+    private static IEnumerable<T> ThrowAfterOne<T>(T value, Exception failure)
+    {
+        yield return value;
+        throw failure;
     }
 
     private static async Task InvokeShapeAsync(

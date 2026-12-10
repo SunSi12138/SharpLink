@@ -215,6 +215,10 @@ namespace SharpLink.Abstractions
     {
         System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkClientInvocationResult> InvokeAsync(SharpLink.Abstractions.SharpLinkClientInvocationContext context, SharpLink.Abstractions.SharpLinkClientInvocationDelegate next);
     }
+    public interface ISharpLinkClientInterceptorReplacementControl
+    {
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryReplaceInterceptors(System.Collections.Generic.IEnumerable<SharpLink.Abstractions.ISharpLinkClientInterceptor> interceptors);
+    }
     public interface ISharpLinkClientReconnectControl
     {
         SharpLink.Abstractions.SharpLinkReconnectPolicy GetReconnectPolicy();
@@ -406,6 +410,10 @@ namespace SharpLink.Abstractions
     public interface ISharpLinkServerInterceptor
     {
         System.Threading.Tasks.ValueTask InvokeAsync(SharpLink.Abstractions.SharpLinkServerInvocationContext context, SharpLink.Abstractions.SharpLinkServerInvocationDelegate next);
+    }
+    public interface ISharpLinkServerInterceptorReplacementControl
+    {
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryReplaceInterceptors(System.Collections.Generic.IEnumerable<SharpLink.Abstractions.ISharpLinkServerInterceptor> interceptors);
     }
     public interface ISharpLinkServerResponseCompressionControl
     {

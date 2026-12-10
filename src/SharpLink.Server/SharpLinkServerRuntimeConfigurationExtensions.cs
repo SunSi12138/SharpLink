@@ -12,9 +12,13 @@ public static class SharpLinkServerRuntimeConfigurationExtensions
     public static SharpLinkRuntimeConfigurationUpdateResult TryReplaceInterceptors(
         this ISharpLinkServer server,
         IEnumerable<ISharpLinkServerInterceptor> interceptors)
-        => GetRuntime(server) is { } runtime
-            ? runtime.TryReplaceInterceptorsCore(interceptors)
+    {
+        ArgumentNullException.ThrowIfNull(server);
+        ArgumentNullException.ThrowIfNull(interceptors);
+        return server is ISharpLinkServerInterceptorReplacementControl runtime
+            ? runtime.TryReplaceInterceptors(interceptors)
             : Unsupported(nameof(TryReplaceInterceptors));
+    }
 
     /// <summary>Attempts to publish the response-compression send policy.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateResponseCompressionPolicy(
@@ -133,12 +137,6 @@ public static class SharpLinkServerRuntimeConfigurationExtensions
             : ValueTask.FromResult(SharpLinkServerDesiredSessionPublicationResult.Failure(
                 SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation,
                 "This ISharpLinkServer implementation does not expose structured desired-session publication."));
-    }
-
-    private static SharpLinkServer? GetRuntime(ISharpLinkServer server)
-    {
-        ArgumentNullException.ThrowIfNull(server);
-        return server as SharpLinkServer;
     }
 
     private static SharpLinkRuntimeConfigurationUpdateResult Unsupported(string operation)

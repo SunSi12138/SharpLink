@@ -12,9 +12,13 @@ public static class SharpLinkClientRuntimeConfigurationExtensions
     public static SharpLinkRuntimeConfigurationUpdateResult TryReplaceInterceptors(
         this ISharpLinkClient client,
         IEnumerable<ISharpLinkClientInterceptor> interceptors)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryReplaceInterceptorsCore(interceptors)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentNullException.ThrowIfNull(interceptors);
+        return client is ISharpLinkClientInterceptorReplacementControl runtime
+            ? runtime.TryReplaceInterceptors(interceptors)
             : Unsupported(nameof(TryReplaceInterceptors));
+    }
 
     /// <summary>Attempts to publish a custom request timeout.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateRequestTimeout(

@@ -2,25 +2,6 @@ namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkClient
 {
-    internal SharpLinkRuntimeConfigurationUpdateResult TryReplaceInterceptorsCore(
-        IEnumerable<ISharpLinkClientInterceptor> interceptors)
-    {
-        var candidate = ClientInterceptorGeneration.Create(CreateInterceptorSnapshot(interceptors));
-        lock (_stateGate)
-        {
-            Volatile.Read(ref _replacementStateGateEnteredForTesting)?.Invoke();
-            lock (_readinessGate)
-            {
-                var state = DialPhase;
-                if (IsRuntimeConfigurationPublicationClosed(state))
-                    return LifecycleClosed($"Client state '{state}' does not accept runtime interceptor replacement.");
-
-                Volatile.Write(ref _clientInterceptorGeneration, candidate);
-                return SharpLinkRuntimeConfigurationUpdateResult.Success();
-            }
-        }
-    }
-
     internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateRequestTimeoutCore(TimeSpan timeout)
         => TryPublishRequestTimeoutPolicy(ClientRequestTimeoutPolicy.Custom(timeout));
 

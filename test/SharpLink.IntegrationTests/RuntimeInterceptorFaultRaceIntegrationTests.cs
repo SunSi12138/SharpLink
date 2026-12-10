@@ -38,8 +38,9 @@ public class RuntimeInterceptorFaultRaceIntegrationTests
             var connectFailure = await CaptureAsync(connectTask);
             Ensure(connectFailure is InvalidOperationException { Message: "client connect failed" },
                 "client connect failure must surface");
-            Ensure(client.ClusterState == SharpLinkClusterState.Unavailable,
-                "client fault must publish while replacement is paused before the readiness gate");
+            Ensure(client.ClusterState == SharpLinkClusterState.Unavailable &&
+                   client.LifecycleState == SharpLinkClientLifecycleState.Created,
+                "explicit first-dial fault must publish while the local lifecycle is still Created");
         }
         finally
         {
@@ -48,7 +49,10 @@ public class RuntimeInterceptorFaultRaceIntegrationTests
 
         var replacementFailure = await replacementTask.WaitAsync(TimeSpan.FromSeconds(3));
         Ensure(replacementFailure is InvalidOperationException,
-            "replacement must reject the Faulted state published before its readiness-gate check");
+            "legacy replacement must reject the Faulted state published before its readiness-gate check");
+        Ensure(client.TryReplaceInterceptors([new PassThroughClientInterceptor()]).FailureCode ==
+               SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
+            "typed replacement must now report the same Created/first-dial rejection");
     }
 
     [Test]
@@ -91,6 +95,9 @@ public class RuntimeInterceptorFaultRaceIntegrationTests
         Ensure(Capture(() => server.ReplaceInterceptors([new PassThroughServerInterceptor()]))
                 is InvalidOperationException,
             "server replacement after fault must be rejected");
+        Ensure(server.TryReplaceInterceptors([new PassThroughServerInterceptor()]).FailureCode ==
+               SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
+            "typed replacement must share the same terminal Server seal");
 
         var disposeFailure = await CaptureAsync(server.DisposeAsync().AsTask());
         Ensure(disposeFailure is InvalidOperationException { Message: "server accept failed" },
