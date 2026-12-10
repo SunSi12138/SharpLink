@@ -213,7 +213,7 @@ public static class Program
                 expectedActiveEndpoints: 1,
                 expectedTargetReadyEndpoints: 1);
 
-            var rpc = client.CreateProxy<IPackageSmokeService>();
+            var rpc = ExternalPreparedClient.Create<IPackageSmokeService>(client);
             await rpc.PrepareAsync(TimeSpan.FromSeconds(5), cancellationToken);
             var proxy = rpc.Service;
             var result = await proxy.AddAsync(20, 22);

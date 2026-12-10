@@ -306,21 +306,21 @@ public interface ISharpLinkClient : ISharpLinkAssemblyRegistry, IAsyncDisposable
     /// <param name="options">Metadata to attach to the proxy's calls.</param>
     /// <typeparam name="TContract">The registered RPC contract interface.</typeparam>
     RpcProxy<TContract> CreateProxy<TContract>(RpcProxyOptions? options = null) where TContract : IService
-        => throw new NotSupportedException("This client does not support prepared RPC proxies.");
+        => PreparedClientCapabilities.Proxy(this).CreateProxy<TContract>(options);
 
     /// <summary>Gets the runtime context used by this client and its contract channels.</summary>
     IRpcRuntimeContext RuntimeContext
-        => throw new NotSupportedException("This client does not expose a runtime context.");
+        => PreparedClientCapabilities.Binding(this).RuntimeContext;
 
     /// <summary>Captures the current local registration of the specified generated contract.</summary>
     RpcLocalContract GetLocalContract<TContract>() where TContract : IService
-        => throw new NotSupportedException("This client does not support local RPC contract selection.");
+        => PreparedClientCapabilities.Binding(this).GetLocalContract<TContract>();
 
     /// <summary>Captures the contract belonging to this exact registered assembly instance.</summary>
     RpcLocalContract GetLocalContract(System.Reflection.Assembly registeredAssembly, long contractId)
-        => throw new NotSupportedException("This client does not support local RPC contract selection.");
+        => PreparedClientCapabilities.Binding(this).GetLocalContract(registeredAssembly, contractId);
 
     /// <summary>Creates a local channel for the selected registration, without connecting or preparing a route.</summary>
     IRpcContractChannel CreateContractChannel(RpcLocalContract local, RpcProxyOptions? options = null)
-        => throw new NotSupportedException("This client does not support prepared RPC contract channels.");
+        => PreparedClientCapabilities.Binding(this).CreateContractChannel(local, options);
 }

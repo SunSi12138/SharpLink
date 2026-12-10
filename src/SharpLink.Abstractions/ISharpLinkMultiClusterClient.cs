@@ -46,7 +46,7 @@ public interface ISharpLinkMultiClusterClient : IAsyncDisposable
     /// <summary>Creates a local proxy on the child currently routed for the contract.</summary>
     /// <remarks>Preparing or calling the returned proxy never moves it to a replacement child.</remarks>
     RpcProxy<TContract> CreateProxy<TContract>(RpcProxyOptions? options = null) where TContract : IService
-        => throw new NotSupportedException("This multi-cluster client does not support prepared RPC proxies.");
+        => PreparedClientCapabilities.Proxy(this).CreateProxy<TContract>(options);
 
     /// <summary>Attempts to capture the current status values for a configured cluster slot.</summary>
     /// <remarks>

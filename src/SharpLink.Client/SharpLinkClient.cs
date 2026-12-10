@@ -3,6 +3,8 @@ namespace SharpLink.Client;
 internal sealed partial class SharpLinkClient :
     ISharpLinkClient,
     ISharpLinkClientTopologyReadiness,
+    ISharpLinkPreparedProxyFactory,
+    ISharpLinkLocalContractBinding,
     ISharpLinkRemoteContractReadiness,
     ISharpLinkRemoteContractReplacementReadiness,
     IDynamicAssemblyRegistrationInspector,

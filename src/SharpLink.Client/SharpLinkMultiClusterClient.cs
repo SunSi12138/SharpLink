@@ -4,7 +4,7 @@ using System.Runtime.ExceptionServices;
 namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClusterClient,
-    ISharpLinkMultiClusterLifecycleControl, ISharpLinkClusterRemoteContractReadiness,
+    ISharpLinkMultiClusterLifecycleControl, ISharpLinkPreparedProxyFactory, ISharpLinkClusterRemoteContractReadiness,
     ISharpLinkClusterRemoteContractReplacementReadiness
 {
     private readonly SharpLinkMultiClusterOptions _options;
