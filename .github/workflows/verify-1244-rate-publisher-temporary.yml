@@ -1,0 +1,36 @@
+name: Verify repaired queued rate publisher and fallback on PR 1244
+on:
+  push:
+    branches: [validation/pr1244-preserve-rate-dispatch-dd416de2]
+permissions:
+  contents: read
+jobs:
+  single-rate-publisher:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+      - uses: ./.github/actions/setup-dotnet
+      - name: Check only temporary tests overlay the exact production tree
+        run: |
+          set -euo pipefail
+          git diff --exit-code dd416de2273b912bf63f77075b515e40a02c4c3f HEAD -- src
+      - name: One System rate queue, unconsumed receipt and custom-clock control
+        run: |
+          set -euo pipefail
+          dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release --treenode-filter '/*/*/AdmissionControlTests/SingleRateQueuePublisherReleasesQuotaBeforeReceiptObservationAndPreservesFallback' 2>&1 | tee "$RUNNER_TEMP/publisher.txt"
+      - name: Actual TCP FixedWindow queued path
+        run: |
+          set -euo pipefail
+          dotnet run --project test/SharpLink.IntegrationTests -c Release -- --treenode-filter '/*/*/DynamicAdmissionGenerationTests/NativeFixedWindowUsesTheAdmissionWaiterForQueuedUnaryTcp' --maximum-parallel-tests 1 --timeout 180s 2>&1 | tee "$RUNNER_TEMP/tcp-fixed-window.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: pr1244-exact-rate-publisher-and-fallback
+          path: ${{ runner.temp }}/*.txt
+          if-no-files-found: warn
+          retention-days: 7

@@ -4,6 +4,33 @@ public class DynamicAdmissionGenerationTests
 {
     [Test]
     [NotInParallel]
+    public async Task NativeFixedWindowUsesTheAdmissionWaiterForQueuedUnaryTcp()
+    {
+        await using var harness = await Harness.CreateAsync(admissionConfigure: options =>
+        {
+            options.MaxQueuedCalls = 1;
+            options.MaxQueuedBytes = 64 * 1024;
+            options.MaxQueueDelay = TimeSpan.FromSeconds(8);
+            options.Global.UseFixedWindow(rate =>
+            {
+                rate.PermitLimit = 1;
+                rate.Window = TimeSpan.FromSeconds(1);
+            });
+        });
+        var program = harness.OwnedProgram ?? throw new InvalidOperationException("missing admission program");
+        var service = await harness.ClientA.PrepareTestServiceAsync<ITestService>();
+        Ensure(await service.AddAsync(1, 2) == 3, "consume native FixedWindow token over TCP");
+        var pending = service.AddAsync(19, 23).AsTask();
+        await WaitUntilAsync(() => program.Controller.QueuedCalls == 1, "real TCP request must queue");
+        Ensure(await pending.WaitAsync(TimeSpan.FromSeconds(5)) == 42, "queued call uses its original connection");
+        await WaitUntilAsync(() => program.Controller.QueuedCalls == 0 &&
+            program.Controller.ActivePermits == 0 &&
+            program.Controller.GlobalRateStateForTests!.RetainedFixedWaitersForTests == 1,
+            "raw limiter fallback would not return the admission-only waiter");
+    }
+
+    [Test]
+    [NotInParallel]
     [Arguments(true)]
     [Arguments(false)]
     public async Task EnabledCaptureShouldRemainEnabledWhenCurrentBecomesDisabled(bool oneWay)

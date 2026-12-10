@@ -9,6 +9,68 @@ namespace SharpLink.UnitTests.Server;
 public sealed class AdmissionControlTests
 {
     [Test]
+    public async Task SingleRateQueuePublisherReleasesQuotaBeforeReceiptObservationAndPreservesFallback()
+    {
+        var options = new SharpLinkAdmissionControlOptions
+        {
+            MaxQueuedCalls = 1,
+            MaxQueuedBytes = 1024,
+            MaxQueueDelay = TimeSpan.FromSeconds(10)
+        };
+        var window = TimeSpan.FromSeconds(1);
+        options.Global.UseFixedWindow(rate =>
+        {
+            rate.PermitLimit = 1;
+            rate.Window = window;
+        });
+        var context = CreateContext();
+
+        await using (var native = SharpLinkAdmissionController.Create(options, []))
+        {
+            var lead = await native.AcquireAsync(context, 1, false, CancellationToken.None);
+            Ensure(lead.IsAcquired, "consume initial native window");
+            lead.Lease!.Dispose();
+            var first = native.AcquireAsync(context, 1, true, default, CancellationToken.None,
+                reuseSingleRatePublisher: true);
+            Ensure(!first.IsCompleted && native.QueuedCalls == 1, "first native rate wait links once");
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+            while (!first.IsCompleted || native.GlobalRateStateForTests!.RetainedFixedWaitersForTests != 1)
+                await Task.Delay(5, limit.Token);
+            Ensure(native.QueuedCalls == 0 && native.QueuedBytes == 0,
+                "native publisher must release the slot and bytes before its receipt is consumed");
+
+            var second = native.AcquireAsync(context, 1, true, default, CancellationToken.None,
+                reuseSingleRatePublisher: true);
+            Ensure(!second.IsCompleted && native.QueuedCalls == 1,
+                "a new wait takes the only queue slot while the first completed result remains unobserved");
+            var firstResult = await first;
+            Ensure(firstResult.IsAcquired, "first publication remains acquired");
+            firstResult.Lease!.Dispose();
+            var secondResult = await second.AsTask().WaitAsync(limit.Token);
+            Ensure(secondResult.IsAcquired && native.QueuedCalls == 0 &&
+                native.GlobalRateStateForTests!.RetainedFixedWaitersForTests == 1,
+                "second grant also uses and returns the admission-only node");
+            secondResult.Lease!.Dispose();
+            Ensure(native.ActivePermits == 0, "both native logical permits are returned");
+        }
+
+        var clock = new ManualTimeProvider();
+        await using var fallback = SharpLinkAdmissionController.Create(options, [], clock);
+        var initial = await fallback.AcquireAsync(context, 1, false, CancellationToken.None);
+        Ensure(initial.IsAcquired, "consume the custom-clock window");
+        initial.Lease!.Dispose();
+        var pending = fallback.AcquireAsync(context, 1, true, default, CancellationToken.None,
+            reuseSingleRatePublisher: true);
+        Ensure(!pending.IsCompleted && fallback.QueuedCalls == 1,
+            "custom-clock fallback must wait using its original provider");
+        clock.Advance(window);
+        var granted = await pending.AsTask().WaitAsync(TimeSpan.FromSeconds(4));
+        Ensure(granted.IsAcquired && fallback.QueuedCalls == 0,
+            "custom-clock fallback still settles the single physical admission");
+        granted.Lease!.Dispose();
+    }
+
+    [Test]
     public void QueueBoundsMustBeConfiguredTogether()
     {
         var options = new SharpLinkAdmissionControlOptions
