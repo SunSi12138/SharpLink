@@ -518,9 +518,9 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                         ? await concurrency.AcquireAsyncForAdmission(
                             request.TracksConcurrencyTargetVersion,
                             waitCancellation.Token).ConfigureAwait(false)
-                        : await failedSlot.Limiter
-                            .AcquireAsync(1, waitCancellation.Token)
-                            .ConfigureAwait(false);
+                        : failedSlot.Limiter is AdmissionRateState rate
+                            ? await rate.AcquireAsyncForAdmission(waitCancellation.Token).ConfigureAwait(false)
+                            : await failedSlot.Limiter.AcquireAsync(1, waitCancellation.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (
                     _kernel.IsDraining && !cancellationToken.IsCancellationRequested)
