@@ -603,6 +603,8 @@ public interface ICallLifetimeProbe : IService
 
     ValueTask<int> GetCooperativeGatedInstanceIdAsync(CancellationToken token);
 
+    ValueTask AcknowledgeAsync(CancellationToken token = default);
+
     [NonCancellable]
     IAsyncEnumerable<int> StreamInstanceIdAsync();
 }
@@ -651,7 +653,10 @@ public sealed class CallLifetimeProbe : ICallLifetimeProbe, IAsyncDisposable
 
     public ValueTask<int> GetCooperativeGatedInstanceIdAsync(CancellationToken token) => RunGatedAsync(token);
 
-    private async ValueTask<int> RunGatedAsync(CancellationToken token)
+    public async ValueTask AcknowledgeAsync(CancellationToken token = default)
+        => _ = await RunGatedAsync(token, failInHandler: false).ConfigureAwait(false);
+
+    private async ValueTask<int> RunGatedAsync(CancellationToken token, bool failInHandler = true)
     {
         var tail = _tail = Interlocked.Exchange(ref _armedTail, null)
             ?? throw new InvalidOperationException("No gated call was requested.");
@@ -662,7 +667,7 @@ public sealed class CallLifetimeProbe : ICallLifetimeProbe, IAsyncDisposable
             await tail.ReleaseHandler.Task.ConfigureAwait(false);
         if (!ReferenceEquals(context, SharpLinkCallContext.Current))
             throw new InvalidOperationException("The handler lost its call context.");
-        if (tail.Fault)
+        if (failInHandler && tail.Fault)
             throw new InvalidOperationException("gated handler failed");
         return _id;
     }
