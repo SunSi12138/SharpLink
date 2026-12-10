@@ -1,3 +1,0 @@
-Unhandled exception. System.InvalidOperationException: Timer/source-consumption oracle failed.
-   at SharpLink.GeneratedMoveDeadlineStudy.Program.Main(String[] args)
-   at SharpLink.GeneratedMoveDeadlineStudy.Program.<Main>(String[] args)
