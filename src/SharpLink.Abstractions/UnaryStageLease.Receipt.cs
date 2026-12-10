@@ -97,29 +97,30 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>
             try { result = owner.TransformResponse(stage, invocation.GetAwaiter().GetResult()); }
             catch (Exception exception) { failure = exception; }
 
-            owner.CloseStage(stage);
             if (stage == 0)
             {
-                if (owner.FindPhysicalDrain() is { } drain)
+                if (owner.CloseRootAndFindDrain(out var abandoned) is { } drain)
                     _ = PublishAfterDrainAsync(drain, result, failure);
                 else
-                    PublishRoot(result, failure);
+                    PublishClearedRoot(owner, result, failure, abandoned);
                 return;
             }
 
+            owner.CloseStage(stage);
             Publish(result, failure);
         }
 
         private async Task PublishAfterDrainAsync(Task drain, TResponse result, Exception? failure)
         {
             await drain.ConfigureAwait(false);
-            PublishRoot(result, failure);
+            var owner = _owner!;
+            PublishClearedRoot(owner, result, failure, owner.ClearCall());
         }
 
-        private void PublishRoot(TResponse result, Exception? failure)
+        private void PublishClearedRoot(UnaryStageLease<TRequest, TResponse, TTerminal> owner,
+            TResponse result, Exception? failure, bool abandoned)
         {
-            var owner = _owner!;
-            if (owner.ClearCall() && failure is null)
+            if (abandoned && failure is null)
                 failure = AbandonedNext();
 
             if (_detached)

@@ -176,23 +176,26 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
 
     private ValueTask<TResponse> CompleteInline(int stage, TResponse result, Exception? failure)
     {
-        CloseStage(stage);
         if (stage != 0)
+        {
+            CloseStage(stage);
             return Finish(result, failure);
-        return FindPhysicalDrain() is { } drain
+        }
+
+        return CloseRootAndFindDrain(out var abandoned) is { } drain
             ? FinishAfterDrainAsync(drain, result, failure)
-            : FinishRoot(result, failure);
+            : FinishClearedRoot(result, failure, abandoned);
     }
 
     private async ValueTask<TResponse> FinishAfterDrainAsync(Task drain, TResponse result, Exception? failure)
     {
         await drain.ConfigureAwait(false);
-        return await FinishRoot(result, failure).ConfigureAwait(false);
+        return await FinishClearedRoot(result, failure, ClearCall()).ConfigureAwait(false);
     }
 
-    private ValueTask<TResponse> FinishRoot(TResponse result, Exception? failure)
+    private ValueTask<TResponse> FinishClearedRoot(TResponse result, Exception? failure, bool abandoned)
     {
-        if (ClearCall() && failure is null)
+        if (abandoned && failure is null)
             failure = AbandonedNext();
         ReturnSlot();
         return Finish(result, failure);
@@ -219,32 +222,46 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
         drained?.SetResult();
     }
 
-    private Task? FindPhysicalDrain()
+    private Task? CloseRootAndFindDrain(out bool abandoned)
     {
         lock (_gate)
-            return _active == 0 ? null :
-                (_drained ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+        {
+            if (_liveStages.Length > 1 && _liveStages[1])
+                _abandoned = true;
+            _liveStages[0] = false;
+            if (--_active == 0)
+            {
+                abandoned = ClearCallLocked();
+                return null;
+            }
+
+            abandoned = false;
+            return (_drained ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+        }
     }
 
     private bool ClearCall()
     {
         lock (_gate)
+            return ClearCallLocked();
+    }
+
+    private bool ClearCallLocked()
+    {
+        var abandoned = _abandoned;
+        _abandoned = false;
+        _stages = null;
+        _context = default;
+        _terminal = default;
+        _drained = null;
+        if (_receipts is { } receipts)
         {
-            var abandoned = _abandoned;
-            _abandoned = false;
-            _stages = null;
-            _context = default;
-            _terminal = default;
-            _drained = null;
-            if (_receipts is { } receipts)
-            {
-                // A late reader owns its own receipt, not the next call's lease.
-                for (var i = 1; i < receipts.Length; i++)
-                    if (receipts[i] is { ConsumerStillOutstanding: true })
-                        receipts[i] = null;
-            }
-            return abandoned;
+            // A late reader owns its own receipt, not the next call's lease.
+            for (var i = 1; i < receipts.Length; i++)
+                if (receipts[i] is { ConsumerStillOutstanding: true })
+                    receipts[i] = null;
         }
+        return abandoned;
     }
 
     private void ReturnSlot()
