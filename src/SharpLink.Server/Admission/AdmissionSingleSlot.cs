@@ -8,31 +8,30 @@ internal static class AdmissionSingleSlot
 {
     internal static bool TryAcquirePinnedPartition(
         AdmissionStateKernel owner,
-        AdmissionLimiterSlot slot,
+        ResizableConcurrencyState concurrency,
         ref AdmissionPartitionRuntimeGeneration? partition,
         out AdmissionLease? admissionLease)
     {
-        RateLimitLease? physical = null;
+        var reserved = false;
         try
         {
-            physical = slot.Limiter.AttemptAcquire(1);
-            if (!physical.IsAcquired)
+            reserved = concurrency.TryReservePinnedPartitionPermit();
+            if (!reserved)
             {
-                physical.Dispose();
                 admissionLease = null;
                 return false;
             }
 
-            // Construct the new owner before transferring the raw pin out of the caller.
-            admissionLease = new AdmissionLease(owner, physical, partition);
+            // The single admission receipt now owns both the permit and the raw pin.
+            admissionLease = new AdmissionLease(owner, concurrency, partition);
             partition = null;
             return true;
         }
         catch
         {
-            if (physical is { IsAcquired: true })
+            if (reserved)
             {
-                try { physical.Dispose(); }
+                try { concurrency.ReleasePinnedPartitionPermit(); }
                 catch { /* Keep the first failure while returning the unpublished pin. */ }
             }
             AdmissionPartitionRuntimeGeneration.ReleasePinPreservingFailure(ref partition);

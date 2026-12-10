@@ -96,6 +96,8 @@ public sealed class AdmissionPartitionOwnershipTests
             ?? throw new InvalidOperationException("The queued request must acquire the released partition permit.");
         Ensure(controller.ActivePermits == 1 && controller.QueuedCalls == 0 && controller.QueuedBytes == 0,
             "the formerly queued call holds the only permit and leaves no queued accounting");
+        held.Dispose();
+        Ensure(controller.ActivePermits == 1, "re-disposing the direct owner cannot release a later queued grant");
         granted.Dispose();
         Ensure(controller.ActivePermits == 0, "the last raw pin and logical permit both leave the owner");
     }

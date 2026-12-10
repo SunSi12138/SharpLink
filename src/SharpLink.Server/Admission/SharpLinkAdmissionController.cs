@@ -416,7 +416,7 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                 partition.Runtime is { SlotCount: 1, ConcurrencyState: not null } partitionRule)
             {
                 var slot = partitionRule.SingleSlot;
-                if (AdmissionSingleSlot.TryAcquirePinnedPartition(_kernel, slot, ref partition, out var accepted))
+                if (AdmissionSingleSlot.TryAcquirePinnedPartition(_kernel, partitionRule.ConcurrencyState!, ref partition, out var accepted))
                     return ValueTask.FromResult(AdmissionDecision.Accept(accepted!));
 
                 if (!allowQueue || !CanQueueCalls)
@@ -643,7 +643,8 @@ internal readonly record struct AdmissionDecision(
 internal sealed class AdmissionLease : IDisposable
 {
     private AdmissionStateKernel? _owner;
-    private RateLimitLease? _singleLease;
+    // The existing single-resource slot carries either a normal lease or a reserved partition permit.
+    private object? _singleResource;
     private RateLimitLease?[]? _leases;
     private AdmissionPartitionRuntimeGeneration? _partition;
 
@@ -653,7 +654,18 @@ internal sealed class AdmissionLease : IDisposable
         AdmissionPartitionRuntimeGeneration? partition)
     {
         _owner = owner;
-        _singleLease = singleLease;
+        _singleResource = singleLease;
+        _partition = partition;
+        owner.OnLeaseCreated();
+    }
+
+    internal AdmissionLease(
+        AdmissionStateKernel owner,
+        ResizableConcurrencyState reservedPartitionPermit,
+        AdmissionPartitionRuntimeGeneration? partition)
+    {
+        _owner = owner;
+        _singleResource = reservedPartitionPermit;
         _partition = partition;
         owner.OnLeaseCreated();
     }
@@ -674,7 +686,29 @@ internal sealed class AdmissionLease : IDisposable
         var owner = Interlocked.Exchange(ref _owner, null);
         if (owner is null)
             return;
-        Interlocked.Exchange(ref _singleLease, null)?.Dispose();
+        var single = Interlocked.Exchange(ref _singleResource, null);
+        if (single is ResizableConcurrencyState reservedPartitionPermit)
+        {
+            try
+            {
+                try
+                {
+                    reservedPartitionPermit.ReleasePinnedPartitionPermit();
+                }
+                catch
+                {
+                    AdmissionPartitionRuntimeGeneration.ReleasePinPreservingFailure(ref _partition);
+                    throw;
+                }
+                AdmissionPartitionRuntimeGeneration.ReleasePin(ref _partition);
+            }
+            finally
+            {
+                owner.OnLeaseDisposed();
+            }
+            return;
+        }
+        ((RateLimitLease?)single)?.Dispose();
         var leases = Interlocked.Exchange(ref _leases, null);
         if (leases is not null)
         {
