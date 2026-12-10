@@ -79,8 +79,10 @@ Desired-session publication 同样遵循上述边界。`ISharpLinkServer.Publish
 
 - 成功时 `Succeeded=true`，并携带当前 immutable `SharpLinkServerDesiredSessionSnapshot`；
 - Server 已 Draining/Stopped/Faulted 或 stop seal 已建立时返回 `LifecycleClosed`；
-- custom `ISharpLinkServer` 未实现 built-in desired-session capability 时返回 `UnsupportedByImplementation`；
+- 未实现可选 `SharpLink.Abstractions.ISharpLinkServerDesiredSessionControl` 时返回 `UnsupportedByImplementation`；第三方实现可以通过该契约提供 typed 发布和 desired 快照，无需 concrete Server。
 - 非法 `MaxFramePayloadBytes`、非法 rollout mode、caller cancellation、generation overflow/invariant failure 继续抛异常。
+
+调用开始时 token 已取消则不写配置。旧 throwing 写入口继续沿用同一发布核心；可选契约只替换 structured 扩展的分派，不改变 session 固定配置、worker 生命周期或等待语义。
 
 Desired configuration generation 与 rolling-refresh intent 是两个不同的 control-plane state。`FutureOnly` 可以推进 desired generation，但不会创建 rolling intent；因此 accept 时固定在旧 generation、之后才完成 handshake 的 session 不会因为 FutureOnly publication 被 catch-up refresh。`RollingRefresh` 才会把当前 desired generation 标记为 rolling target。
 

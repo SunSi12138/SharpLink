@@ -112,8 +112,9 @@ public static class SharpLinkServerRuntimeConfigurationExtensions
             throw new ArgumentOutOfRangeException(nameof(configuration));
         }
 
-        return GetRuntime(server) is { } runtime
-            ? runtime.TryPublishDesiredSessionCoreAsync(configuration, rolloutMode, cancellationToken)
+        ArgumentNullException.ThrowIfNull(server);
+        return server is ISharpLinkServerDesiredSessionControl runtime
+            ? runtime.TryPublishDesiredSessionAsync(configuration, rolloutMode, cancellationToken)
             : ValueTask.FromResult(SharpLinkServerDesiredSessionPublicationResult.Failure(
                 SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation,
                 "This ISharpLinkServer implementation does not expose structured desired-session publication."));

@@ -331,6 +331,11 @@ namespace SharpLink.Abstractions
     {
         SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateConnectionAdmission(int maxConcurrentConnections, int maxConcurrentHandshakes);
     }
+    public interface ISharpLinkServerDesiredSessionControl
+    {
+        SharpLink.Abstractions.SharpLinkServerDesiredSessionSnapshot DesiredSession { get; }
+        System.Threading.Tasks.ValueTask<SharpLink.SharpLinkServerDesiredSessionPublicationResult> TryPublishDesiredSessionAsync(SharpLink.Abstractions.SharpLinkServerDesiredSessionConfiguration configuration, SharpLink.Abstractions.SharpLinkSessionRolloutMode rolloutMode = 0, System.Threading.CancellationToken cancellationToken = default);
+    }
     public interface ISharpLinkServerInterceptor
     {
         System.Threading.Tasks.ValueTask InvokeAsync(SharpLink.Abstractions.SharpLinkServerInvocationContext context, SharpLink.Abstractions.SharpLinkServerInvocationDelegate next);
