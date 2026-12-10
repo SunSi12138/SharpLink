@@ -35,10 +35,10 @@ public partial class SharpLinkServerInvocationTests
             ?? throw new Exception("cannot find leased invocation path");
         Ensure(new ThrowingStub().TryPrepareMethod(1, out var prepared), "the fixture exposes its executor");
 
-        // The invocation entry now carries its registered numeric metric identity.
+        // This direct lease-cleanup test has no typed interceptor snapshot.
         var invocationMethod = Activator.CreateInstance(method.GetParameters()[^1].ParameterType,
             BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, binder: null,
-            args: [prepared.Descriptor, new RpcMetricIdentity(prepared.Descriptor)], culture: null)
+            args: [prepared.Descriptor, new RpcMetricIdentity(prepared.Descriptor), null], culture: null)
             ?? throw new Exception("cannot construct the registered invocation method");
 
         Exception failure;
@@ -237,11 +237,15 @@ public partial class SharpLinkServerInvocationTests
             catch (Exception error) when (ReferenceEquals(error, clock.Failure)) { }
 
             Ensure(connectionToken.IsCancellationRequested && harness.Connection.SessionTask.IsCompletedSuccessfully &&
-                harness.Connection.ServiceCleanupTask.IsCompletedSuccessfully && barrier.IsCompleted &&
+                harness.Connection.ServiceCleanupTask.IsCompletedSuccessfully &&
                 clock.FailedTimerDisposals == 1 && clock.Time.ActiveTimerCount == 0,
                 $"after flush-wait fault: connectionCanceled={connectionToken.IsCancellationRequested}, " +
                 $"session={harness.Connection.SessionTask.Status}, cleanup={harness.Connection.ServiceCleanupTask.Status}, " +
-                $"barrier={barrier.Status}, failedTimerDisposals={clock.FailedTimerDisposals}, timers={clock.Time.ActiveTimerCount}");
+                $"failedTimerDisposals={clock.FailedTimerDisposals}, timers={clock.Time.ActiveTimerCount}");
+
+            // Stop joins its own flush marker. The test's separate marker still needs
+            // its own asynchronous continuation to publish the completed task.
+            await Task.WhenAny(barrier).WaitAsync(TimeSpan.FromSeconds(5));
             await barrier.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
         finally

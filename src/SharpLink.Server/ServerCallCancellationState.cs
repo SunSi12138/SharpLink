@@ -74,7 +74,7 @@ internal sealed partial class ServerCallCancellationState : IDisposable
     private int _externalUsers;
     private long _leaseGeneration;
     private AdmissionProgram? _admissionProgramUse;
-    private AdmissionLease? _admissionLease;
+    private object? _admissionPermit;
     private SharpLinkDynamicModuleLease _executionLease;
     private SharpLinkBufferWriterPool? _payloadPool;
     private IRpcByteBufferWriter? _payloadOwner;
@@ -104,6 +104,10 @@ internal sealed partial class ServerCallCancellationState : IDisposable
     public bool IsAbandoned => Reason is not (ServerCallCancellationReason.None or ServerCallCancellationReason.Completed);
 
     internal bool HasPayloadOwnerForDiagnostics => Volatile.Read(ref _payloadOwner) is not null;
+
+    // Read under this generation's acquired call lease. Dynamic execution attaches
+    // before admission to user code and cannot detach while the call is pinned.
+    internal bool HasDynamicExecutionLease => _executionLease.IsAcquired;
 
     internal static Action<ServerCallCancellationState>? BeforeRequestActivationForTests
     {
@@ -146,7 +150,7 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         state._abandonedRecorded = 0;
         state._moduleDrainResponseClaimed = 0;
         state._admissionProgramUse = null;
-        state._admissionLease = null;
+        state._admissionPermit = null;
         state._payloadPool = null;
         state._payloadOwner = null;
         state._decodedBytesPermit = null;
@@ -231,8 +235,38 @@ internal sealed partial class ServerCallCancellationState : IDisposable
     internal void AttachAdmissionLease(AdmissionLease lease)
     {
         ArgumentNullException.ThrowIfNull(lease);
-        if (Interlocked.CompareExchange(ref _admissionLease, lease, null) is not null)
+        AttachAdmissionPermit(lease);
+    }
+
+    private void AttachAdmissionPermit(object permit)
+    {
+        if (Interlocked.CompareExchange(ref _admissionPermit, permit, null) is not null)
             throw new InvalidOperationException("An admission lease is already attached to this call.");
+    }
+
+    // The producer holds a generation use until the count and its owner agree.
+    // It drops that use before publication, so response cleanup does not wait
+    // for the producer's separate result-source acknowledgement.
+    internal void BindLogicalAdmission(AdmissionStateKernel kernel)
+    {
+        AttachAdmissionPermit(kernel);
+        kernel.OnLeaseCreated();
+    }
+
+    internal void ReleaseBoundLogicalAdmission()
+    {
+        var kernel = Volatile.Read(ref _admissionPermit) as AdmissionStateKernel;
+        if (kernel is not null && ReferenceEquals(Interlocked.CompareExchange(ref _admissionPermit, null, kernel), kernel))
+            kernel.OnLeaseDisposed();
+    }
+
+    private void ReleaseAdmissionPermit()
+    {
+        var permit = Interlocked.Exchange(ref _admissionPermit, null);
+        if (permit is AdmissionLease lease)
+            lease.Dispose();
+        else
+            ((AdmissionStateKernel?)permit)?.OnLeaseDisposed();
     }
 
     // Dispatch transfers its one original execution lease. The call owner
@@ -613,7 +647,7 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         _connectionClosedRegistration.Dispose();
         _serverStoppingRegistration.Dispose();
         _invocationCancellation?.Dispose();
-        Interlocked.Exchange(ref _admissionLease, null)?.Dispose();
+        ReleaseAdmissionPermit();
         Interlocked.Exchange(ref _admissionProgramUse, null)?.ReleaseUse();
         var payloadOwner = Interlocked.Exchange(ref _payloadOwner, null);
         var payloadPool = Interlocked.Exchange(ref _payloadPool, null);

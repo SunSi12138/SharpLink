@@ -4,7 +4,7 @@ using System.Reflection;
 
 namespace SharpLink.UnitTests.Runtime;
 
-// Both pools are process-wide. Keep allocation/capacity checks isolated from
+// These pools are process-wide. Keep allocation/capacity checks isolated from
 // other shared-memory tests, while exercising concurrency explicitly below.
 [NotInParallel]
 public sealed class SharedMemorySegmentPoolTests
@@ -87,7 +87,7 @@ public sealed class SharedMemorySegmentPoolTests
         for (var index = 0; index < held.Length; index++)
             held[index] = pool.Rent(256);
 
-        IDisposable? owner = null;
+        object? owner = null;
         object? reused = null;
         object? next = null;
         try
@@ -96,26 +96,39 @@ public sealed class SharedMemorySegmentPoolTests
             var first = pool.FirstSegment(owner);
             var last = pool.LastSegment(owner);
             Require(!ReferenceEquals(first, last), "The owner did not contain multiple segments.");
-            owner.Dispose();
+            pool.ReturnOwner(owner);
             pool.RequireReleased(first);
             pool.RequireReleased(last);
-            pool.RequireRetainedCount(2);
+            pool.RequireRetainedCount(staging ? 1 : 2);
+            if (staging)
+                pool.RequireHeadRetainedExactlyOnce(first);
 
             reused = pool.Rent(256);
-            var returned = new HashSet<object> { first, last };
+            var returned = new HashSet<object> { last };
+            if (!staging)
+                returned.Add(first);
             Require(returned.Remove(reused), "A just-returned segment was not retained.");
             var activeBuffer = pool.Buffer(reused);
             activeBuffer[0] = 0x7b;
-            owner.Dispose();
+            pool.ReturnOwner(owner);
             Require(ReferenceEquals(activeBuffer, pool.Buffer(reused)) && activeBuffer[0] == 0x7b,
                 "A repeated owner disposal released a segment belonging to a new owner.");
-            pool.RequireRetainedCount(1);
-            next = pool.Rent(256);
-            Require(returned.Remove(next), "Repeated disposal duplicated the reused segment.");
+            if (staging)
+            {
+                pool.RequireHeadRetainedExactlyOnce(first);
+                pool.RequireRetainedCount(0);
+            }
+            else
+            {
+                pool.RequireRetainedCount(1);
+                next = pool.Rent(256);
+                Require(returned.Remove(next), "Repeated disposal duplicated the reused segment.");
+            }
         }
         finally
         {
-            owner?.Dispose();
+            if (owner is not null)
+                pool.ReturnOwner(owner);
             if (reused is not null)
                 pool.Return(reused);
             if (next is not null)
@@ -238,7 +251,9 @@ public sealed class SharedMemorySegmentPoolTests
             _staging = staging;
             _ownerType = (staging ? typeof(SharedMemoryPipeReader) : typeof(SharedMemoryPipeWriter))
                 .GetNestedType(staging ? "PooledReadBuffer" : "PooledSpillBuffer", BindingFlags.NonPublic)!;
-            _segmentType = _ownerType.GetNestedType(staging ? "StagingSegment" : "SpillSegment", BindingFlags.NonPublic)!;
+            _segmentType = staging
+                ? typeof(SharedMemoryPipeReader).GetNestedType("StagingSegment", BindingFlags.NonPublic)!
+                : _ownerType.GetNestedType("SpillSegment", BindingFlags.NonPublic)!;
 
             // Compile once outside measurement. Reflection.Invoke would add argument
             // arrays and value boxing to every measured rent/return operation.
@@ -266,10 +281,10 @@ public sealed class SharedMemorySegmentPoolTests
         internal object LastSegment(object owner)
             => _ownerType.GetField("_last", Instance)!.GetValue(owner)!;
 
-        internal IDisposable CreatePopulatedOwner()
+        internal object CreatePopulatedOwner()
         {
             var owner = _staging
-                ? Activator.CreateInstance(_ownerType, [256])!
+                ? _ownerType.GetMethod("Rent", Static)!.Invoke(null, [256])!
                 : Activator.CreateInstance(_ownerType, nonPublic: true)!;
             if (_staging)
             {
@@ -293,7 +308,29 @@ public sealed class SharedMemorySegmentPoolTests
                 memory.Span.Fill(0x72);
                 advance(memory.Length);
             }
-            return (IDisposable)owner;
+            return owner;
+        }
+
+        internal void ReturnOwner(object owner)
+        {
+            if (_staging)
+                _ownerType.GetMethod("Return", Instance)!.Invoke(owner, null);
+            else
+                ((IDisposable)owner).Dispose();
+        }
+
+        internal void RequireHeadRetainedExactlyOnce(object head)
+        {
+            var pool = _ownerType.GetField("HeadPool", Static)!.GetValue(null)!;
+            var slots = (Array)pool.GetType().GetField("_slots", Instance)!.GetValue(pool)!;
+            Require(slots.Length == 32, "The staging heads are not bounded.");
+            var occurrences = 0;
+            foreach (var retained in slots)
+            {
+                if (ReferenceEquals(retained, head))
+                    occurrences++;
+            }
+            Require(occurrences == 1, "The head must be returned empty exactly once.");
         }
 
         internal void RequireReleased(object segment)

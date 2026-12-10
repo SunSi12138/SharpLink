@@ -20,8 +20,17 @@ public partial class RpcGenerator
                 "inherited declarations with the same CLR signature must agree on semantics and resolve to a single C# member; if multiple parents declare it independently, redeclare the method explicitly on the derived contract",
                 method.Locations.FirstOrDefault() ?? symbol.Locations.FirstOrDefault()));
         }
+        foreach (var method in GetConflictingWireOverloads(symbol))
+            list.Add(new InvalidRpcMethodModel(InvalidRpcMethodKind.WireOverloadCollision, method.Name,
+                "the wire cannot distinguish overloads that have the same business parameter signature; use distinct RPC names or business parameter types",
+                method.Locations.FirstOrDefault()));
         foreach (var method in GetContractMethods(symbol))
         {
+            GetUnaryRequestProjection(symbol, method, out var projectionError);
+            if (projectionError is not null)
+                list.Add(new InvalidRpcMethodModel(InvalidRpcMethodKind.UnaryRequestProjection, method.Name,
+                    projectionError, method.Locations.FirstOrDefault()));
+
             var isOneWay = false;
             if (method.IsStatic)
             {
@@ -132,7 +141,8 @@ public partial class RpcGenerator
 
     private static bool HasInvalidRpcMethodShape(INamedTypeSymbol interfaceSymbol)
     {
-        if (GetConflictingInheritedRpcSignatures(interfaceSymbol).Any())
+        if (GetConflictingInheritedRpcSignatures(interfaceSymbol).Any() ||
+            GetConflictingWireOverloads(interfaceSymbol).Any())
             return true;
 
         return GetContractMethods(interfaceSymbol)
@@ -147,6 +157,7 @@ public partial class RpcGenerator
                 m.Parameters.Count(IsCancellationTokenParameter) > 1 ||
                 !HasValidControlParameterOrder(m) || !HasValidCallContextParameter(m) ||
                 HasContextOverloadCollision(interfaceSymbol, m) ||
+                HasInvalidUnaryRequestProjection(interfaceSymbol, m) ||
                 HasInvalidMethodAttributes(m));
     }
 

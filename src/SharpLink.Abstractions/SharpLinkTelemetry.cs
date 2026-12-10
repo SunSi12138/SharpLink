@@ -593,10 +593,11 @@ public static class SharpLinkTelemetry
             return scope;
         }
 
-        internal readonly bool IsEnabled => _side is not null;
-        internal readonly bool HasActivity => _activity is not null;
         internal readonly bool HasCurrentFullActivity =>
             _activity is { IsAllDataRequested: true } activity && ReferenceEquals(Activity.Current, activity);
+
+        internal readonly bool IsEnabled => _side is not null;
+        internal readonly bool HasActivity => _activity is not null;
 
         internal readonly void SetTag(string key, object? value)
         {
@@ -687,6 +688,8 @@ public static class SharpLinkTelemetry
         {
             _activity = activity;
         }
+
+        internal readonly bool HasActivity => _activity is not null;
 
         internal void Complete(Exception? exception = null)
         {

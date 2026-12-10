@@ -25,8 +25,8 @@ internal sealed partial class SharpLinkServer
             var session = connection.Session;
             var isCompressed = (flags & ProtocolV2FrameFlags.Compressed) != 0;
 
-            var request = ReadRequestEnvelope(
-                session, payload, flags, admittedCallState?.Deadline ?? default);
+            var request = ReadRetainedAdmissionEnvelope(
+                session, payload, flags, admittedCallState?.Deadline ?? default, retainedAdmissionPayload?.TakeMetadata());
             if (IsDeadlineExceeded(request.RpcDeadline))
             {
                 ValueTask responseSend;
@@ -66,31 +66,15 @@ internal sealed partial class SharpLinkServer
                 return responseSend;
             }
 
-            var admission = TryReserveCall(connection, mayDecode: isCompressed, out var requestPermit);
-            if (admission != ServerCallAdmissionResult.Acquired || requestPermit is null)
+            var reusePlainPermit = !isCompressed && facts.Descriptor.Kind == RpcMethodKind.Unary;
+            var admission = _callAdmission.TryReserveDispatchCall(
+                connection, mayDecode: isCompressed, reusePlainPermit, out var requestOwner);
+            if (admission != ServerCallAdmissionResult.Acquired)
             {
                 if (admittedCallState is not null)
                     ReleasePendingAdmissionState(session, requestCancellationMap, requestId, admittedCallState);
-                SharpLinkException rejection;
-                if (admission is ServerCallAdmissionResult.PerConnectionCapacityExhausted or
-                    ServerCallAdmissionResult.ServerCapacityExhausted)
-                {
-                    var reason = GetCallCapacityExhaustionReason(admission);
-                    SharpLinkTelemetry.RecordResourceExhausted("server", reason);
-                    rejection = SharpLinkResourceExhaustion.CreateWire(
-                        reason,
-                        $"Server call capacity is exhausted ({reason}).");
-                }
-                else
-                {
-                    rejection = new SharpLinkException(
-                        SharpLinkErrorCode.Unavailable,
-                        "Server is draining.");
-                }
-                return session.SendRpcErrorWithBackpressureAsync(
-                    requestId, rejection, connection.ConnectionToken);
+                return SendCallReservationRejectionAsync(connection, requestId, admission);
             }
-            var requestOwner = new ServerDispatchPermit(requestPermit);
 
             if (isCompressed && ShouldUsePersistentDecode(flags, payload))
             {

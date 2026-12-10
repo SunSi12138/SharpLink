@@ -3,11 +3,22 @@ namespace SharpLink.Server;
 internal sealed partial class SharpLinkServer
 {
     private const int UnresolvedClientStreamCount = -1;
+    private const int MaxQueuedMetadataEntries = 4;
+    private const int MaxQueuedMetadataPrefixBytes = 128;
+
+    // Only pending, uncompressed calls without input streams can retain this
+    // bounded immutable snapshot. The byte charge still covers the whole frame.
+    private static SharpLinkMetadata? GetSmallQueuedMetadata(in ServerRequestEnvelope request, long payloadLength)
+        => request.Metadata is { Count: > 0 and <= MaxQueuedMetadataEntries } metadata &&
+           payloadLength - request.Arguments.Length <= MaxQueuedMetadataPrefixBytes
+            ? metadata
+            : null;
 
     private bool TryCopyAdmissionPayload(
         ReadOnlySequence<byte> payload,
         ProtocolV2FrameFlags flags,
-        out ServerRetainedAdmissionPayload? retainedPayload)
+        out ServerRetainedAdmissionPayload? retainedPayload,
+        SharpLinkMetadata? retainedMetadata = null)
     {
         retainedPayload = null;
         ServerRetainedCompressedPermit? retainedPermit = null;
@@ -21,13 +32,12 @@ internal sealed partial class SharpLinkServer
         IRpcByteBufferWriter? owner = null;
         try
         {
-            owner = _runtimeContext.Buffers.Rent(checked((int)payload.Length));
-            foreach (var segment in payload)
-                owner.Write(segment.Span);
-            retainedPayload = new ServerRetainedAdmissionPayload(
+            owner = CopyAdmissionPayload(payload);
+            retainedPayload = ServerRetainedAdmissionPayload.Create(
                 _runtimeContext.Buffers,
                 owner,
-                retainedPermit);
+                retainedPermit,
+                retainedMetadata);
             owner = null;
             retainedPermit = null;
             return true;
@@ -37,6 +47,23 @@ internal sealed partial class SharpLinkServer
             if (owner is not null)
                 _runtimeContext.Buffers.Return(owner);
             retainedPermit?.Dispose();
+        }
+    }
+
+    private IRpcByteBufferWriter CopyAdmissionPayload(ReadOnlySequence<byte> payload)
+    {
+        var pool = _runtimeContext.Buffers;
+        var owner = pool.Rent(checked((int)payload.Length));
+        try
+        {
+            foreach (var segment in payload)
+                owner.Write(segment.Span);
+            return owner;
+        }
+        catch
+        {
+            pool.Return(owner);
+            throw;
         }
     }
 
@@ -255,7 +282,7 @@ internal sealed partial class SharpLinkServer
     }
 }
 
-internal sealed class ServerRetainedAdmissionPayload : IDisposable
+internal class ServerRetainedAdmissionPayload : IDisposable
 {
     private readonly SharpLinkBufferWriterPool _pool;
     private readonly IRpcByteBufferWriter _owner;
@@ -274,6 +301,18 @@ internal sealed class ServerRetainedAdmissionPayload : IDisposable
         _owner = owner;
         _retainedPermit = retainedPermit;
     }
+
+    internal static ServerRetainedAdmissionPayload Create(
+        SharpLinkBufferWriterPool pool,
+        IRpcByteBufferWriter owner,
+        ServerRetainedCompressedPermit? retainedPermit,
+        SharpLinkMetadata? retainedMetadata)
+        => retainedMetadata is null
+            ? new ServerRetainedAdmissionPayload(pool, owner, retainedPermit)
+            : new WithMetadata(pool, owner, retainedPermit, retainedMetadata);
+
+    internal SharpLinkMetadata? TakeMetadata()
+        => this is WithMetadata copy ? Interlocked.Exchange(ref copy.Metadata, null) : null;
 
     internal ReadOnlySequence<byte> Payload
     {
@@ -346,8 +385,19 @@ internal sealed class ServerRetainedAdmissionPayload : IDisposable
             ReleaseCore();
     }
 
+    private sealed class WithMetadata(
+        SharpLinkBufferWriterPool pool,
+        IRpcByteBufferWriter owner,
+        ServerRetainedCompressedPermit? retainedPermit,
+        SharpLinkMetadata metadata) : ServerRetainedAdmissionPayload(pool, owner, retainedPermit)
+    {
+        internal SharpLinkMetadata? Metadata = metadata;
+    }
+
     private void ReleaseCore()
     {
+        // A rejected or retired call never dispatched this snapshot.
+        _ = TakeMetadata();
         try
         {
             _pool.Return(_owner);

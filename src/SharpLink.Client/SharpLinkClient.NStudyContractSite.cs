@@ -46,7 +46,7 @@ internal sealed partial class SharpLinkClient
 
     private void EnsureNStudyFactoryAvailable()
     {
-        if (Volatile.Read(ref _stopStarted) != 0 || State is SharpLinkConnectionState.Faulted)
+        if (Volatile.Read(ref _stopStarted) != 0 || DialPhase is ClientDialPhase.Faulted)
             throw CreateConnectionClosedException("Client is not accepting new contract sites.");
     }
 
@@ -651,7 +651,7 @@ internal sealed partial class SharpLinkClient
 
         private void EnsureLocalReady()
         {
-            if (_client._shutdownCts.IsCancellationRequested || _client.State == SharpLinkConnectionState.Stopped)
+            if (_client._shutdownCts.IsCancellationRequested || _client.DialPhase == ClientDialPhase.Stopped)
                 throw CreateConnectionClosedException("Client is not accepting new calls.");
             if (_registration.Module is { State: not SharpLinkDynamicModuleState.Running })
                 throw NStudyPreparedSite.Unavailable();

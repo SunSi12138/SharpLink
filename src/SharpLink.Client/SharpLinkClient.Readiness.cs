@@ -8,13 +8,20 @@ internal readonly record struct ClientReadinessFacts(
 
 internal sealed class ClientReadinessPublication
 {
-    internal ClientReadinessPublication(SharpLinkClientReadinessSnapshot snapshot)
+    internal ClientReadinessPublication(ClientDialPhase phase, ClientReadinessFacts facts)
     {
-        Snapshot = snapshot;
+        Phase = phase;
+        Facts = facts;
         Changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
-    internal SharpLinkClientReadinessSnapshot Snapshot { get; }
+    internal ClientDialPhase Phase { get; }
+
+    internal ClientReadinessFacts Facts { get; }
+
+    internal SharpLinkClientReadinessSnapshot Snapshot => new(
+        SharpLinkClient.ToClusterState(Phase), Facts.ActiveEndpoints, Facts.ReadyEndpoints,
+        Facts.ReadyConnections, Facts.TargetReadyEndpoints);
 
     internal TaskCompletionSource Changed { get; }
 }
@@ -98,7 +105,7 @@ internal sealed partial class SharpLinkClient
             if (IsReadinessSatisfied(snapshot, minimumReadyEndpoints))
                 return snapshot;
 
-            ThrowIfReadinessWaitCannotContinue(snapshot.State);
+            ThrowIfReadinessWaitCannotContinue(publication.Phase);
             await publication.Changed.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
     }
@@ -118,16 +125,16 @@ internal sealed partial class SharpLinkClient
     private bool IsReadinessSatisfied(
         SharpLinkClientReadinessSnapshot snapshot,
         int minimumReadyEndpoints)
-        => snapshot.State == SharpLinkConnectionState.Ready &&
+        => snapshot.ClusterState == SharpLinkClusterState.Ready &&
            snapshot.ReadyConnections > 0 &&
            snapshot.ReadyEndpoints >= minimumReadyEndpoints &&
            Volatile.Read(ref _stopStarted) == 0;
 
-    private static void ThrowIfReadinessWaitCannotContinue(SharpLinkConnectionState state)
+    private static void ThrowIfReadinessWaitCannotContinue(ClientDialPhase state)
     {
-        if (state is SharpLinkConnectionState.Draining or SharpLinkConnectionState.Stopped)
+        if (state is ClientDialPhase.Draining or ClientDialPhase.Stopped)
             throw CreateConnectionClosedException("Client stopped before the requested readiness level was observed.");
-        if (state == SharpLinkConnectionState.Faulted)
+        if (state == ClientDialPhase.Faulted)
         {
             throw new SharpLinkException(
                 SharpLinkErrorCode.Unavailable,
@@ -138,11 +145,11 @@ internal sealed partial class SharpLinkClient
     private TaskCompletionSource? PublishReadinessLocked()
     {
         var current = _readinessPublication;
-        var snapshot = CreateReadinessSnapshotLocked();
-        if (snapshot == current.Snapshot)
+        var phase = DialPhase;
+        if (phase == current.Phase && _readinessFacts == current.Facts)
             return null;
 
-        var next = new ClientReadinessPublication(snapshot);
+        var next = new ClientReadinessPublication(phase, _readinessFacts);
         Volatile.Write(ref _readinessPublication, next);
         return current.Changed;
     }
@@ -150,7 +157,7 @@ internal sealed partial class SharpLinkClient
     private void UpdateReadySignalLevelLocked()
     {
         var readyOrStopping = Volatile.Read(ref _stopStarted) != 0 ||
-                              ((SharpLinkConnectionState)Volatile.Read(ref _state) == SharpLinkConnectionState.Ready &&
+                              ((ClientDialPhase)Volatile.Read(ref _state) == ClientDialPhase.Ready &&
                                _readinessFacts.ReadyConnections != 0);
         lock (_readySignalGate)
         {
@@ -164,14 +171,6 @@ internal sealed partial class SharpLinkClient
             }
         }
     }
-
-    private SharpLinkClientReadinessSnapshot CreateReadinessSnapshotLocked()
-        => new(
-            (SharpLinkConnectionState)Volatile.Read(ref _state),
-            _readinessFacts.ActiveEndpoints,
-            _readinessFacts.ReadyEndpoints,
-            _readinessFacts.ReadyConnections,
-            _readinessFacts.TargetReadyEndpoints);
 
     private static void ValidateReadinessFacts(ClientReadinessFacts facts)
     {
