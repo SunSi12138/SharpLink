@@ -1,6 +1,7 @@
 
 
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 
 namespace SharpLink.Server;
 
@@ -19,6 +20,30 @@ internal sealed partial class SharpLinkServer
     private static IDisposable? BeginSessionLogScope(ILogger logger, string sessionId) => SSessionScope(logger, sessionId);
 
     private static IDisposable? BeginRequestLogScope(ILogger logger, long requestId) => SRequestScope(logger, requestId);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static IDisposable? BeginDispatchRequestLogScope(
+        ILogger logger, long requestId, bool probeAmbient, out bool ambientChanged)
+    {
+        // The default factory is resolved to this singleton. Its scope token is
+        // non-null, but it must take the original BeginScope without probing EC.
+        if (probeAmbient && !ReferenceEquals(logger, NullLogger<SharpLinkServer>.Instance))
+            return BeginRequestLogScopeAndProbeAmbient(logger, requestId, out ambientChanged);
+
+        ambientChanged = false;
+        return BeginRequestLogScope(logger, requestId);
+    }
+
+    private static IDisposable? BeginRequestLogScopeAndProbeAmbient(
+        ILogger logger, long requestId, out bool ambientChanged)
+    {
+        var before = ExecutionContext.Capture();
+        var scope = BeginRequestLogScope(logger, requestId);
+        // A configured factory can also return a non-null, no-op scope.
+        ambientChanged = before is not null && scope is not null &&
+            ExecutionContext.Capture() is { } after && !ReferenceEquals(before, after);
+        return scope;
+    }
 
     [LoggerMessage(EventId = LogEvents.Connection.ClientConnected, Level = LogLevel.Information, Message = "Client connected.")]
     private static partial void LogClientConnected(ILogger logger);

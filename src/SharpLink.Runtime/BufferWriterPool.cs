@@ -25,16 +25,21 @@ public sealed class SharpLinkBufferWriterPool : IRpcBufferWriterPool, IDisposabl
 
     /// <inheritdoc />
     public IRpcByteBufferWriter Rent()
-        => RentCore(int.MaxValue);
+        => RentCore(int.MaxValue, _initialCapacity);
 
     /// <inheritdoc />
     public IRpcByteBufferWriter Rent(int maxWrittenBytes)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxWrittenBytes);
-        return RentCore(maxWrittenBytes);
+        return RentCore(maxWrittenBytes, Math.Min(_initialCapacity, maxWrittenBytes));
     }
 
-    private IRpcByteBufferWriter RentCore(int maxWrittenBytes)
+    // A known-size frame only needs a small first slab; the negotiated write limit
+    // remains unchanged so codecs may request scratch span larger than their output.
+    internal IRpcByteBufferWriter RentForKnownFrame(int maxWrittenBytes, int expectedBytes)
+        => RentCore(maxWrittenBytes, Math.Min(_initialCapacity, Math.Min(maxWrittenBytes, expectedBytes)));
+
+    private IRpcByteBufferWriter RentCore(int maxWrittenBytes, int initialCapacity)
     {
         var pool = Volatile.Read(ref _pool);
         ObjectDisposedException.ThrowIf(pool is null, this);
@@ -43,7 +48,7 @@ public sealed class SharpLinkBufferWriterPool : IRpcBufferWriterPool, IDisposabl
         else
             Interlocked.Decrement(ref _pooledCount);
 
-        writer.Activate(Math.Min(_initialCapacity, maxWrittenBytes), maxWrittenBytes);
+        writer.Activate(initialCapacity, maxWrittenBytes);
         return writer;
     }
 

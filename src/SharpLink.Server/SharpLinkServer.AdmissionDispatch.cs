@@ -130,7 +130,11 @@ internal sealed partial class SharpLinkServer
                 }
                 if (!admissionTask.IsCompletedSuccessfully)
                 {
-                    if (!TryCopyQueuedAdmissionPayload(payload, flags, out var retainedPayload))
+                    var canUsePlainOwner = !isCompressed && descriptor.ClientStreamCount == 0 &&
+                        !admissionTask.IsCompleted;
+                    if (!TryCopyQueuedAdmissionPayload(payload, flags, canUsePlainOwner,
+                            canUsePlainOwner ? GetSmallQueuedMetadata(in request, payload.Length) : null,
+                            out var retainedPayload))
                     {
                         admittedCallState.TryCancel(ServerCallCancellationReason.AdmissionResourceExhausted);
                         return new ValueTask(RejectQueuedAdmissionForRetainedBudgetAsync(
@@ -523,7 +527,10 @@ internal sealed partial class SharpLinkServer
         try
         {
             var decision = await admissionTask.ConfigureAwait(false);
-            decision.Lease?.Dispose();
+            if (decision.HasBoundLogicalPermit)
+                callState.ReleaseBoundLogicalAdmission();
+            else
+                decision.Lease?.Dispose();
         }
         catch (OperationCanceledException)
         {
@@ -543,7 +550,8 @@ internal sealed partial class SharpLinkServer
         RpcDeadline deadline,
         CancellationToken serverLoopToken,
         CancellationToken moduleDrainingToken,
-        StripedLongMap<ServerCallCancellationState> requestCancellationMap)
+        StripedLongMap<ServerCallCancellationState> requestCancellationMap,
+        bool supportsCooperativeCancellation = true)
     {
         var callState = ServerCallCancellationState.Rent(
             requestId,
@@ -552,13 +560,13 @@ internal sealed partial class SharpLinkServer
             serverLoopToken,
             _forceStopCts.Token,
             moduleDrainingToken,
-            supportsCooperativeCancellation: true);
+            supportsCooperativeCancellation);
         requestCancellationMap.Set(requestId, callState);
         connection.DeadlineScheduler.Register(callState);
         return callState;
     }
 
-    private static SharpLinkAdmissionContext CreateAdmissionContext(
+    private static AdmissionRequestContext CreateAdmissionContext(
         ServerConnectionState connection,
         RpcMethodDescriptor descriptor,
         ServerRequestEnvelope request)
@@ -615,16 +623,19 @@ internal sealed partial class SharpLinkServer
             return ValueTask.CompletedTask;
         }
 
-        var rejection = decision.ErrorCode == SharpLinkErrorCode.ResourceExhausted
-            ? SharpLinkResourceExhaustion.CreateWire(
-                resourceExhaustionReason,
-                $"Server admission rejected the call ({resourceExhaustionReason}; {scope}/{reason}).")
-            : new SharpLinkException(
+        if (decision.ErrorCode == SharpLinkErrorCode.ResourceExhausted)
+        {
+            return session.SendRpcErrorWithBackpressureAsync(
+                requestId,
                 decision.ErrorCode,
-                "Server stopped accepting new calls.");
+                SharpLinkResourceExhaustion.GetDetailCode(resourceExhaustionReason),
+                $"Server admission rejected the call ({resourceExhaustionReason}; {scope}/{reason}).",
+                cancellationToken);
+        }
+
         return session.SendRpcErrorWithBackpressureAsync(
             requestId,
-            rejection,
+            new SharpLinkException(decision.ErrorCode, "Server stopped accepting new calls."),
             cancellationToken);
     }
 
@@ -685,9 +696,8 @@ internal sealed partial class SharpLinkServer
     {
         session.StreamManager.CompleteRequestStreams(
             requestId,
-            new SharpLinkException(
-                SharpLinkErrorCode.ResourceExhausted,
-                "Call ended before stream admission completed."));
+            SharpLinkErrorCode.ResourceExhausted,
+            "Call ended before stream admission completed.");
         ReleaseAdmissionCallState(requestCancellationMap, requestId, callState);
     }
 

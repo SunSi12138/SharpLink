@@ -5,21 +5,25 @@ internal sealed partial class SharpLinkServer
     private bool TryCopyQueuedAdmissionPayload(
         ReadOnlySequence<byte> payload,
         ProtocolV2FrameFlags flags,
-        out QueuedAdmissionPayload retainedPayload)
+        bool canUsePlainOwner,
+        SharpLinkMetadata? metadata,
+        out QueuedAdmissionPayload owner)
     {
-        if ((flags & ProtocolV2FrameFlags.Compressed) == 0)
+        if (canUsePlainOwner && metadata is null)
         {
-            retainedPayload = new QueuedAdmissionPayload(CopyAdmissionPayload(payload));
+            owner = new QueuedAdmissionPayload(CopyAdmissionPayload(payload));
             return true;
         }
 
-        if (TryCopyCompressedAdmissionPayload(payload, out var compressed))
+        // The same retained owner still protects compression and carries the #1220
+        // snapshot on eligible metadata calls. No extra field in the queued state.
+        if (TryCopyAdmissionPayload(payload, flags, out var retained, metadata))
         {
-            retainedPayload = new QueuedAdmissionPayload(compressed);
+            owner = new QueuedAdmissionPayload(retained!);
             return true;
         }
 
-        retainedPayload = default;
+        owner = default;
         return false;
     }
 
@@ -28,7 +32,7 @@ internal sealed partial class SharpLinkServer
         long requestId,
         int clientStreamCount,
         ServerCallCancellationState callState,
-        QueuedAdmissionPayload retainedPayload,
+        QueuedAdmissionPayload owner,
         bool retainUntilLocalCompletion = false)
     {
         if (clientStreamCount == 0)
@@ -41,8 +45,8 @@ internal sealed partial class SharpLinkServer
         }
         catch
         {
-            // The caller still owns the buffer until it starts the queued continuation.
-            retainedPayload.Release(_runtimeContext.Buffers);
+            // The caller still owns this writer before the queued handoff.
+            owner.Release(_runtimeContext.Buffers);
             throw;
         }
     }
@@ -93,7 +97,7 @@ internal sealed partial class SharpLinkServer
                 requestCancellationMap,
                 serverLoopToken,
                 admissionProgram,
-                callState, true, retainedPayload.Compressed);
+                callState, true, retainedPayload.Retained);
             transferred = true;
             if (!dispatchTask.IsCompletedSuccessfully)
                 await dispatchTask.ConfigureAwait(false);
@@ -109,7 +113,7 @@ internal sealed partial class SharpLinkServer
         }
     }
 
-    private async ValueTask AwaitRpcAdmissionAsync(
+    internal async ValueTask AwaitRpcAdmissionAsync(
         ValueTask<AdmissionDecision> admissionTask,
         QueuedAdmissionPayload retainedPayload,
         ServerConnectionState connection,
@@ -147,7 +151,8 @@ internal sealed partial class SharpLinkServer
                 return;
             }
 
-            callState.AttachAdmissionLease(decision.Lease!);
+            if (!decision.HasBoundLogicalPermit)
+                callState.AttachAdmissionLease(decision.Lease!);
             if (!binding.CanPrepareDispatch())
             {
                 await PublishAdmissionError(connection.Session, requestId, callState, NStudyBindingRetiredError(),
@@ -165,9 +170,10 @@ internal sealed partial class SharpLinkServer
                 requestCancellationMap,
                 serverLoopToken,
                 admissionProgram,
-                callState, true, retainedPayload.Compressed);
+                callState, true, retainedPayload.Retained);
             transferred = true;
-            retainedPayload.Compressed?.Dispose();
+            if ((flags & ProtocolV2FrameFlags.Compressed) != 0)
+                retainedPayload.Retained!.Dispose();
             if (!TryConsumeCompletedDispatch(dispatchTask))
                 await dispatchTask.ConfigureAwait(false);
         }
@@ -178,29 +184,28 @@ internal sealed partial class SharpLinkServer
                 ReleasePendingAdmissionState(connection.Session, requestCancellationMap, requestId, callState);
         }
     }
+}
 
-    // The plain writer moves to one continuation and is returned in its finally.
-    // Only compressed dispatch can lend a use to a detached decoder.
-    private readonly struct QueuedAdmissionPayload
+// The value moves through the existing queued handoff with one reference. A raw
+// writer is never shared with a decoder; only the original retained owner can be.
+internal readonly struct QueuedAdmissionPayload
+{
+    private readonly object? _owner;
+
+    internal QueuedAdmissionPayload(IRpcByteBufferWriter writer) => _owner = writer;
+    internal QueuedAdmissionPayload(ServerRetainedAdmissionPayload retained) => _owner = retained;
+
+    internal ServerRetainedAdmissionPayload? Retained => _owner as ServerRetainedAdmissionPayload;
+
+    internal ReadOnlySequence<byte> Payload => _owner is IRpcByteBufferWriter writer
+        ? new ReadOnlySequence<byte>(writer.WrittenMemory)
+        : ((ServerRetainedAdmissionPayload)_owner!).Payload;
+
+    internal void Release(SharpLinkBufferWriterPool pool)
     {
-        private readonly IRpcByteBufferWriter? _plainOwner;
-
-        internal QueuedAdmissionPayload(IRpcByteBufferWriter owner) => _plainOwner = owner;
-
-        internal QueuedAdmissionPayload(ServerRetainedAdmissionPayload owner) => Compressed = owner;
-
-        internal ServerRetainedAdmissionPayload? Compressed { get; }
-
-        internal ReadOnlySequence<byte> Payload => _plainOwner is { } owner
-            ? new ReadOnlySequence<byte>(owner.WrittenMemory)
-            : Compressed!.Payload;
-
-        internal void Release(SharpLinkBufferWriterPool pool)
-        {
-            if (_plainOwner is { } owner)
-                pool.Return(owner);
-            else
-                Compressed!.Dispose();
-        }
+        if (_owner is IRpcByteBufferWriter writer)
+            pool.Return(writer);
+        else
+            ((ServerRetainedAdmissionPayload)_owner!).Dispose();
     }
 }

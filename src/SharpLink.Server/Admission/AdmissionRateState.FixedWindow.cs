@@ -95,13 +95,14 @@ internal sealed partial class AdmissionRateState
 
     private ValueTask<RateLimitLease> AcquireFixedAsync(
         int permitCount,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool forAdmission = false)
     {
         ValidateFixedPermitCount(permitCount);
         if (Volatile.Read(ref _fixedLifecycleState) == FixedDisposed)
             return ValueTask.FromResult<RateLimitLease>(AdmissionRateLeases.Failed);
         _fixedCounter!.Publish(this);
-        return _fixedCounter.AcquireAsync(cancellationToken);
+        return _fixedCounter.AcquireAsync(cancellationToken, forAdmission);
     }
 
     private void DisposeFixed()

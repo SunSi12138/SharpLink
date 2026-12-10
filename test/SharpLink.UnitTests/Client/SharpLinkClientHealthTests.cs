@@ -68,7 +68,7 @@ public class SharpLinkClientHealthTests
 
                     Ensure(client.LifecycleState == SharpLinkClientLifecycleState.Running,
                         "connection failure must not fault the local runtime lifecycle");
-                    Ensure(client.State == SharpLinkConnectionState.Faulted,
+                    Ensure(client.ClusterState == SharpLinkClusterState.Unavailable,
                         "test must observe the legacy connection Faulted window before supervisor normalization");
                     Ensure(client.Readiness == SharpLinkReadinessState.NotReady,
                         "connection failure must publish NotReady independently of local lifecycle");

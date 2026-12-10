@@ -50,7 +50,7 @@ internal sealed partial class SharpLinkServer
 
             if (retainedPayload is null)
             {
-                if (!TryCopyCompressedAdmissionPayload(payload, out retainedPayload))
+                if (!TryCopyAdmissionPayload(payload, flags, out retainedPayload))
                 {
                     reservedQueuePermit.Dispose();
                     queuePermit = null;

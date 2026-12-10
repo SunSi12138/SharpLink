@@ -13,8 +13,8 @@ internal sealed partial class SharpLinkMultiClusterClient
         {
             _ = Interlocked.CompareExchange(
                 ref _state,
-                (int)SharpLinkMultiClusterState.Degraded,
-                (int)SharpLinkMultiClusterState.Connecting);
+                (int)CoordinatorConnectionPhase.Degraded,
+                (int)CoordinatorConnectionPhase.Connecting);
             ExceptionDispatchInfo.Capture(connectException).Throw();
         }
 
@@ -24,8 +24,8 @@ internal sealed partial class SharpLinkMultiClusterClient
         // original Connecting state, never Draining or Stopped.
         _ = Interlocked.CompareExchange(
             ref _state,
-            (int)SharpLinkMultiClusterState.Faulted,
-            (int)SharpLinkMultiClusterState.Connecting);
+            (int)CoordinatorConnectionPhase.Faulted,
+            (int)CoordinatorConnectionPhase.Connecting);
         if (failures.Count == 1)
             ExceptionDispatchInfo.Capture(connectException).Throw();
         throw new AggregateException(failures);

@@ -72,7 +72,7 @@ public interface IValidatedValueService : SharpLink.Sdk.IService
         var generated = string.Join("\n", RunGeneratorAndGetSources(source));
         Ensure(CountOccurrences(generated, "marker_enabled is not (0 or 1)") == 2,
             "proxy and stub request decoders must reject non-canonical Boolean markers");
-        Ensure(generated.Contains("value.enabled ? (byte)1 : (byte)0", StringComparison.Ordinal),
+        Ensure(generated.Contains("value.Enabled ? (byte)1 : (byte)0", StringComparison.Ordinal),
             "the request encoder must canonicalize Boolean values");
         foreach (var type in new[]
                  {

@@ -55,12 +55,13 @@ internal sealed class AdmissionRateTransitionLineage
 /// quota/history are mutable under the logical lineage lock and may be conservatively translated
 /// into a prepared successor at publication time.
 /// </summary>
-internal sealed class AdmissionDynamicRateState : IDisposable, IAdmissionRateWaiterOwner
+internal sealed class AdmissionDynamicRateState : IDisposable, IAdmissionRateWaiterCacheOwner
 {
     private readonly AdmissionRateStateDefinition _definition;
     private readonly TimeProvider _timeProvider;
     private readonly long[] _slidingSegments;
     private AdmissionRateWaitQueue _waiters;
+    private AdmissionRateWaiterCache _idleAdmissionWaiters;
     private ITimer? _timer;
     private long _tokenDebt;
     private long _tokenAnchor;
@@ -110,6 +111,15 @@ internal sealed class AdmissionDynamicRateState : IDisposable, IAdmissionRateWai
         }
     }
 
+    internal int RetainedWaitersForTests
+    {
+        get
+        {
+            lock (Lineage.Gate)
+                return _idleAdmissionWaiters.Count;
+        }
+    }
+
     internal long TransitionDebtForDiagnostics
     {
         get
@@ -155,13 +165,14 @@ internal sealed class AdmissionDynamicRateState : IDisposable, IAdmissionRateWai
 
     internal ValueTask<RateLimitLease> AcquireAsync(
         int permitCount,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool forAdmission = false)
     {
         ValidatePermitCount(permitCount);
         if (cancellationToken.IsCancellationRequested)
             return ValueTask.FromCanceled<RateLimitLease>(cancellationToken);
 
-        AdmissionRateWaiter waiter;
+        IAdmissionRateWaiter waiter;
         lock (Lineage.Gate)
         {
             if (_disposed != 0)
@@ -175,13 +186,23 @@ internal sealed class AdmissionDynamicRateState : IDisposable, IAdmissionRateWai
                 return ValueTask.FromResult<RateLimitLease>(AdmissionRateLeases.Acquired);
             }
 
-            waiter = new AdmissionRateWaiter(this, cancellationToken);
+            waiter = forAdmission
+                ? _idleAdmissionWaiters.Rent(this, cancellationToken)
+                : new AdmissionRateWaiter(this, cancellationToken);
             _waiters.Enqueue(waiter);
-            ScheduleTimerLocked(now);
+            try
+            {
+                ScheduleTimerLocked(now);
+            }
+            catch
+            {
+                // The caller never received this waiter. Do not let it consume a later grant.
+                _waiters.Remove(waiter);
+                throw;
+            }
         }
 
-        waiter.RegisterCancellation();
-        return new ValueTask<RateLimitLease>(waiter.Task);
+        return waiter.RegisterAndGetReceipt();
     }
 
     internal void CommitTransitionTo(AdmissionDynamicRateState? target)
@@ -532,11 +553,11 @@ internal sealed class AdmissionDynamicRateState : IDisposable, IAdmissionRateWai
         return long.MaxValue;
     }
 
-    private void GrantWaitersLocked(long now, out AdmissionRateWaiter? grantedHead)
+    private void GrantWaitersLocked(long now, out IAdmissionRateWaiter? grantedHead)
     {
         grantedHead = null;
         AdvanceLocked(now);
-        AdmissionRateWaiter? grantedTail = null;
+        IAdmissionRateWaiter? grantedTail = null;
         while (!_waiters.IsEmpty && CanGrantLocked())
         {
             var current = ChargeGrantLocked(now);
@@ -580,7 +601,7 @@ internal sealed class AdmissionDynamicRateState : IDisposable, IAdmissionRateWai
 
     private void OnTimer()
     {
-        AdmissionRateWaiter? granted = null;
+        IAdmissionRateWaiter? granted = null;
         try
         {
             lock (Lineage.Gate)
@@ -596,9 +617,9 @@ internal sealed class AdmissionDynamicRateState : IDisposable, IAdmissionRateWai
         }
     }
 
-    void IAdmissionRateWaiterOwner.CancelRateWaiter(AdmissionRateWaiter waiter) => CancelWaiter(waiter);
+    void IAdmissionRateWaiterOwner.CancelRateWaiter(IAdmissionRateWaiter waiter) => CancelWaiter(waiter);
 
-    private void CancelWaiter(AdmissionRateWaiter waiter)
+    private void CancelWaiter(IAdmissionRateWaiter waiter)
     {
         var removed = false;
         try
@@ -617,15 +638,32 @@ internal sealed class AdmissionDynamicRateState : IDisposable, IAdmissionRateWai
         }
     }
 
+    void IAdmissionRateWaiterCacheOwner.TryRetain(PooledAdmissionRateWaiter waiter)
+    {
+        var gate = Lineage.Gate;
+        if (!gate.TryEnter())
+            return;
+        try
+        {
+            if (_disposed == 0)
+                _idleAdmissionWaiters.Retain(waiter);
+        }
+        finally
+        {
+            gate.Exit();
+        }
+    }
+
     public void Dispose()
     {
-        AdmissionRateWaiter? failed;
+        IAdmissionRateWaiter? failed;
         ITimer? timer;
         lock (Lineage.Gate)
         {
             if (_disposed != 0)
                 return;
             _disposed = 1;
+            _idleAdmissionWaiters.Clear();
             failed = _waiters.DetachAll();
             timer = _timer;
             _timer = null;

@@ -3,23 +3,41 @@ namespace SharpLink.Server;
 internal sealed partial class SharpLinkServer
 {
     private const int UnresolvedClientStreamCount = -1;
+    private const int MaxQueuedMetadataEntries = 4;
+    private const int MaxQueuedMetadataPrefixBytes = 128;
 
-    private bool TryCopyCompressedAdmissionPayload(
+    // Only pending, uncompressed calls without input streams can retain this
+    // bounded immutable snapshot. The byte charge still covers the whole frame.
+    private static SharpLinkMetadata? GetSmallQueuedMetadata(in ServerRequestEnvelope request, long payloadLength)
+        => request.Metadata is { Count: > 0 and <= MaxQueuedMetadataEntries } metadata &&
+           payloadLength - request.Arguments.Length <= MaxQueuedMetadataPrefixBytes
+            ? metadata
+            : null;
+
+    private bool TryCopyAdmissionPayload(
         ReadOnlySequence<byte> payload,
-        [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out ServerRetainedAdmissionPayload? retainedPayload)
+        ProtocolV2FrameFlags flags,
+        out ServerRetainedAdmissionPayload? retainedPayload,
+        SharpLinkMetadata? retainedMetadata = null)
     {
         retainedPayload = null;
-        if (!ResourceGovernor.TryAcquireRetained(payload.Length, out var retainedPermit))
+        ServerRetainedCompressedPermit? retainedPermit = null;
+        var isCompressed = (flags & ProtocolV2FrameFlags.Compressed) != 0;
+        if (isCompressed &&
+            !ResourceGovernor.TryAcquireRetained(payload.Length, out retainedPermit))
+        {
             return false;
+        }
 
         IRpcByteBufferWriter? owner = null;
         try
         {
             owner = CopyAdmissionPayload(payload);
-            retainedPayload = new ServerRetainedAdmissionPayload(
+            retainedPayload = ServerRetainedAdmissionPayload.Create(
                 _runtimeContext.Buffers,
                 owner,
-                retainedPermit);
+                retainedPermit,
+                retainedMetadata);
             owner = null;
             retainedPermit = null;
             return true;
@@ -264,7 +282,7 @@ internal sealed partial class SharpLinkServer
     }
 }
 
-internal sealed class ServerRetainedAdmissionPayload : IDisposable
+internal class ServerRetainedAdmissionPayload : IDisposable
 {
     private readonly SharpLinkBufferWriterPool _pool;
     private readonly IRpcByteBufferWriter _owner;
@@ -283,6 +301,18 @@ internal sealed class ServerRetainedAdmissionPayload : IDisposable
         _owner = owner;
         _retainedPermit = retainedPermit;
     }
+
+    internal static ServerRetainedAdmissionPayload Create(
+        SharpLinkBufferWriterPool pool,
+        IRpcByteBufferWriter owner,
+        ServerRetainedCompressedPermit? retainedPermit,
+        SharpLinkMetadata? retainedMetadata)
+        => retainedMetadata is null
+            ? new ServerRetainedAdmissionPayload(pool, owner, retainedPermit)
+            : new WithMetadata(pool, owner, retainedPermit, retainedMetadata);
+
+    internal SharpLinkMetadata? TakeMetadata()
+        => this is WithMetadata copy ? Interlocked.Exchange(ref copy.Metadata, null) : null;
 
     internal ReadOnlySequence<byte> Payload
     {
@@ -355,8 +385,19 @@ internal sealed class ServerRetainedAdmissionPayload : IDisposable
             ReleaseCore();
     }
 
+    private sealed class WithMetadata(
+        SharpLinkBufferWriterPool pool,
+        IRpcByteBufferWriter owner,
+        ServerRetainedCompressedPermit? retainedPermit,
+        SharpLinkMetadata metadata) : ServerRetainedAdmissionPayload(pool, owner, retainedPermit)
+    {
+        internal SharpLinkMetadata? Metadata = metadata;
+    }
+
     private void ReleaseCore()
     {
+        // A rejected or retired call never dispatched this snapshot.
+        _ = TakeMetadata();
         try
         {
             _pool.Return(_owner);
