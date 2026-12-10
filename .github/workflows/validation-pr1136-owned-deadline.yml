@@ -1,0 +1,30 @@
+name: Temporary PR 1136 owned Retry deadline boundaries
+on:
+  push:
+    branches: [validation/pr1136-owned-deadline-fc4af85e]
+permissions:
+  contents: read
+jobs:
+  owned-delay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Relative source wins, expired deadline wins shutdown, and both owned timers retire
+        run: >-
+          dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj
+          --framework net10.0 -c Release
+          --treenode-filter "/*/*/SharpLinkTimerDeadlineArbitrationTests/DeadlineAwareDelayShouldLetDeadlineWinAnExactBoundaryTie"
+      - name: Retry exact-boundary deadline retains the outer terminal semantics
+        if: always()
+        run: >-
+          dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj
+          --framework net10.0 -c Release --no-build
+          --treenode-filter "/*/*/SharpLinkClientRetryDeadlineTests/RetryDelayEndingAtTheSharedDeadlineShouldWaitForTerminalArbitration"
+      - name: Existing independent caller cancellation and custom time provider remain intact
+        if: always()
+        run: >-
+          dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj
+          --framework net10.0 -c Release --no-build
+          --treenode-filter "/*/*/SharpLinkClientRetryBehaviorTests/RetryShouldHonorDeadlineAndCancellationDuringDelay"
