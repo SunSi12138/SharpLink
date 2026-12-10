@@ -49,6 +49,7 @@ internal readonly struct UnaryInterceptorStage
     internal UnaryInterceptorStage(ClosedUnaryInterceptorStage interceptor, MessageDirection messages = default)
         => (_interceptor, _kind, Messages) = (interceptor, Kind.Closed, messages);
 
+    internal bool IsGlobalAround => _kind == Kind.Typed;
     internal bool IsLegacyUnary => _kind == Kind.LegacyUnary;
     internal bool IsClosed => _kind == Kind.Closed;
     internal bool IsResponseOnly => _kind == Kind.Response ||

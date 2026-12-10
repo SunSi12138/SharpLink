@@ -21,6 +21,8 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>
         private ValueTask<TResponse> _invocation;
         private ExecutionContext? _context;
         private int _stage;
+        private int _forwardingStage;
+        private bool _canForward;
         private int _lifetime;
         private bool _registered;
         private bool _registering;
@@ -53,7 +55,7 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>
             => (Volatile.Read(ref _lifetime) & (ConsumerExited | Ready | Retired)) == 0;
 
         internal ValueTask<TResponse> Attach(UnaryStageLease<TRequest, TResponse, TTerminal> owner, int stage,
-            ValueTask<TResponse> invocation, bool detached)
+            ValueTask<TResponse> invocation, bool detached, bool forwardablePooledTerminal = false)
         {
             ValueTask<TResponse> result;
             lock (_gate)
@@ -66,15 +68,48 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>
                 _stage = stage;
                 _invocation = invocation;
                 _context = ExecutionContext.Capture();
+                _forwardingStage = stage;
+                // Only the framework pooled terminal can be merged. Its GetResult
+                // has no user callback or result transform between context scopes.
+                _canForward = forwardablePooledTerminal && _context is not null;
                 result = new(this, _result.Version);
             }
 
+            if (_canForward)
+                Volatile.Write(ref owner._forwardingReceipt, this);
             invocation.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(_resume);
             return result;
         }
 
+        internal bool TryForward(UnaryStageLease<TRequest, TResponse, TTerminal> owner, int parent,
+            ValueTask<TResponse> result)
+        {
+            // ValueTask equality for a source includes both its identity and token.
+            var context = ExecutionContext.Capture();
+            lock (_gate)
+            {
+                if (!_canForward || !ReferenceEquals(_owner, owner) || _forwardingStage != parent + 1 ||
+                    _registered || _claimed || !ReferenceEquals(_context, context) ||
+                    !result.Equals(new ValueTask<TResponse>(this, _result.Version)))
+                    return false;
+                _forwardingStage = parent;
+                return true;
+            }
+        }
+
         private void Resume()
         {
+            if (_canForward)
+            {
+                lock (_gate)
+                {
+                    // Freeze the suffix and drop the borrow while the terminal
+                    // still holds the lease active. Synchronous roots never
+                    // publish or clear this pointer.
+                    _canForward = false;
+                    Volatile.Write(ref _owner!._forwardingReceipt, null);
+                }
+            }
             var context = _context;
             _context = null;
             if (context is null)
@@ -87,8 +122,9 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>
         {
             var owner = _owner!;
             var stage = _stage;
+            var firstStage = _forwardingStage;
             var invocation = _invocation;
-            if (stage != 0)
+            if (firstStage != 0)
                 _owner = null;
             _invocation = default;
 
@@ -97,16 +133,22 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>
             try { result = owner.TransformResponse(stage, invocation.GetAwaiter().GetResult()); }
             catch (Exception exception) { failure = exception; }
 
-            if (stage == 0)
+            if (firstStage == 0)
             {
-                if (owner.CloseRootAndFindDrain(out var abandoned) is { } drain)
+                var drain = firstStage == stage
+                    ? owner.CloseRootAndFindDrain(out var abandoned)
+                    : owner.CloseForwardedStages(firstStage, stage, out abandoned);
+                if (drain is not null)
                     _ = PublishAfterDrainAsync(drain, result, failure);
                 else
                     PublishClearedRoot(owner, result, failure, abandoned);
                 return;
             }
 
-            owner.CloseStage(stage);
+            if (firstStage == stage)
+                owner.CloseStage(stage);
+            else
+                owner.CloseForwardedStages(firstStage, stage, out _);
             Publish(result, failure);
         }
 
@@ -216,7 +258,7 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>
             // Never issue the same short token twice from the same public receipt.
             var retire = _result.Version == -1;
             _result.Reset();
-            var root = _stage == 0 ? _owner : null;
+            var root = _forwardingStage == 0 ? _owner : null;
             _owner = null;
             Volatile.Write(ref _lifetime, retire ? Retired : Ready);
             root?.ReturnSlot();

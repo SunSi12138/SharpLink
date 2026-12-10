@@ -20,6 +20,7 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
     private readonly Lock _gate = new();
     private bool[] _liveStages = new bool[count];
     private StageReceipt?[]? _receipts;
+    private StageReceipt? _forwardingReceipt;
     private int _rented = 1;
     private int _active;
     private long _version;
@@ -132,12 +133,6 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
                 ? _terminal.InvokeAsync(request)
                 : stages[stage].InvokeAsync<TRequest, TResponse>(request, _context, new(this, version, stage));
             completed = pending.IsCompleted;
-            if (!completed && stage == stages.Length && _detachedResults && CanPool &&
-                !_context.Call.Deadline.HasValue && !_context.CancellationToken.CanBeCanceled)
-            {
-                pending = AwaitPooledTerminalAsync(pending);
-                completed = pending.IsCompleted;
-            }
             if (completed)
                 result = TransformResponse(stage, pending.GetAwaiter().GetResult());
         }
@@ -150,7 +145,7 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
             return CompleteInline(stage, result, null);
 
         if (_detachedResults)
-            return StageReceipt.RentDetached().Attach(this, stage, pending, detached: true);
+            return ObserveDetachedStage(stage, pending);
 
         StageReceipt receipt;
         lock (_gate)
@@ -160,6 +155,50 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
                 ? ready : (receipts[stage] = new StageReceipt());
         }
         return receipt.Attach(this, stage, pending, detached: false);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private ValueTask<TResponse> ObserveDetachedStage(int stage, ValueTask<TResponse> pending)
+    {
+        var stages = _stages!;
+        if (stage == stages.Length)
+        {
+            if (CanPool && !_context.Call.Deadline.HasValue && !_context.CancellationToken.CanBeCanceled)
+                return ObservePooledTerminal(stage, pending);
+        }
+        else if (Volatile.Read(ref _forwardingReceipt) is { } receiptToForward &&
+            stages[stage].IsGlobalAround &&
+            receiptToForward.TryForward(this, stage, pending))
+        {
+            return pending;
+        }
+
+        return StageReceipt.RentDetached().Attach(this, stage, pending, detached: true);
+    }
+
+    private ValueTask<TResponse> ObservePooledTerminal(int stage, ValueTask<TResponse> pending)
+    {
+        bool completed;
+        TResponse result = default!;
+        try
+        {
+            // Forwarding provenance comes only from wrapping the actual terminal,
+            // never from inference about call constraints or an arbitrary source.
+            pending = AwaitPooledTerminalAsync(pending);
+            completed = pending.IsCompleted;
+            if (completed)
+                result = pending.GetAwaiter().GetResult();
+        }
+        catch (Exception failure)
+        {
+            return CompleteInline(stage, default!, failure);
+        }
+
+        if (completed)
+            return CompleteInline(stage, result, null);
+
+        return StageReceipt.RentDetached().Attach(this, stage, pending, detached: true,
+            forwardablePooledTerminal: !_needsProgressCheck && _context.Method.Kind == RpcMethodKind.Unary);
     }
 
     // The transport still dispatches asynchronously. Register the compiler's work item
@@ -247,6 +286,37 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
             abandoned = false;
             return (_drained ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
         }
+    }
+
+    private Task? CloseForwardedStages(int firstStage, int lastStage, out bool abandoned)
+    {
+        TaskCompletionSource? drained = null;
+        lock (_gate)
+        {
+            // A merged suffix ends at the terminal. Only the outermost stage
+            // selects a public result; close all absorbed descendants first.
+            for (var i = lastStage; i >= firstStage; i--)
+                _liveStages[i] = false;
+            _active -= lastStage - firstStage + 1;
+            if (firstStage == 0)
+            {
+                if (_active == 0)
+                {
+                    abandoned = ClearCallLocked();
+                    return null;
+                }
+
+                abandoned = false;
+                return (_drained ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+            }
+
+            abandoned = false;
+            if (_active == 0)
+                drained = _drained;
+        }
+
+        drained?.SetResult();
+        return null;
     }
 
     private bool ClearCall()
