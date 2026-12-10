@@ -20,6 +20,14 @@ public sealed partial class SharpLinkServerBuilder
         return this;
     }
 
+    /// <summary>Adds a global or exact-type typed interceptor in registration order.</summary>
+    public SharpLinkServerBuilder AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration registration)
+    {
+        ArgumentNullException.ThrowIfNull(registration);
+        Configure(() => _unaryInterceptors.Add(registration.Stage));
+        return this;
+    }
+
     /// <summary>Adds a request transform to all generated Unary calls on the built Server.</summary>
     public SharpLinkServerBuilder AddRequestInterceptor(ISharpLinkRequestInterceptor interceptor)
     {

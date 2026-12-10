@@ -21,11 +21,19 @@ public delegate ValueTask RpcGeneratedMethodExecutor(object service, IRpcGenerat
 public readonly struct RpcGeneratedEntryDeadline
 {
     private readonly SharpLinkCallContextValue _value;
+    internal RpcGeneratedUnaryInterceptors? TypedInterceptors { get; }
 
     internal RpcGeneratedEntryDeadline(RpcDeadline deadline, TimeProvider clock)
         : this(new SharpLinkCallContextValue(null, null, null, deadline, clock)) { }
 
-    internal RpcGeneratedEntryDeadline(in SharpLinkCallContextValue value) => _value = value;
+    internal RpcGeneratedEntryDeadline(in SharpLinkCallContextValue value, RpcGeneratedUnaryInterceptors? interceptors = null)
+        => (_value, TypedInterceptors) = (value, interceptors);
+
+    internal RpcGeneratedEntryDeadline WithTypedInterceptors(RpcGeneratedUnaryInterceptors? interceptors)
+        => new(in _value, interceptors);
+
+    /// <summary>Whether this invocation captured an instance-wide typed interceptor chain.</summary>
+    public bool HasTypedInterceptors => TypedInterceptors is not null;
 
     internal SharpLinkAuthenticationContext? Authentication => _value.Authentication;
 

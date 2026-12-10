@@ -108,7 +108,7 @@ public partial class RpcGenerator
         var terminalArguments = string.Join(", ", method.Parameters.Where(static p => p.IsControl)
             .Select(static p => p.IsCancellationToken ? "cancellationToken" : $"arg_{p.Name}")
             .Prepend("entryDeadline").Prepend("requestId").Prepend("bridge").Prepend("impl"));
-        sb.AppendLine("                if (bridge is global::SharpLink.Abstractions.IRpcGeneratedUnaryServerBridge { HasUnaryInterceptors: true } __unary)");
+        sb.AppendLine("                if (entryDeadline.HasTypedInterceptors && bridge is global::SharpLink.Abstractions.IRpcGeneratedUnaryServerBridge __unary)");
         sb.AppendLine("                {");
         sb.AppendLine($"                    var __typedPending = __unary.InvokeUnary<{type}, {GetResponseType(method)}, __UnaryTerminal_{suffix}>(in method, {value}, cancellationToken, in entryDeadline, new({terminalArguments}));");
         if (method.IsVoid)

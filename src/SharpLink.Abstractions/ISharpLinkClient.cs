@@ -3,6 +3,9 @@ namespace SharpLink.Abstractions;
 /// <summary>Owns the SharpLink client runtime, remote connections, and generated contract proxies.</summary>
 public interface ISharpLinkClient : ISharpLinkAssemblyRegistry, IAsyncDisposable
 {
+    /// <summary>Gets the typed interceptor registry for this Client instance.</summary>
+    SharpLinkInterceptorRegistry TypedInterceptors => throw new NotSupportedException("This Client does not expose a typed interceptor registry.");
+
     /// <summary>
     /// Gets the legacy connection-oriented state projection.
     /// Use <see cref="LifecycleState"/>, <see cref="Readiness"/>, and <see cref="ClusterState"/>

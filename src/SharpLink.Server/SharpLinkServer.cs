@@ -31,7 +31,7 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
     private readonly int _maxConcurrentCallsPerServer;
     private readonly RpcSessionFlushOptions? _rpcSessionFlushOptions;
     private ServerInterceptorGeneration _serverInterceptorGeneration;
-    internal RpcGeneratedUnaryInterceptors? UnaryInterceptors { get; }
+    public SharpLinkInterceptorRegistry TypedInterceptors { get; }
     private readonly IRpcExceptionMapper _exceptionMapper;
     private readonly ServerServiceCleanup _serviceCleanup;
     private readonly SharpLinkAdmissionController? _admissionController;
@@ -80,8 +80,7 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
         _protocolOptions = composition.ProtocolOptions;
         _rpcSessionFlushOptions = composition.RpcSessionFlushOptions;
         _serverInterceptorGeneration = ServerInterceptorGeneration.Create(composition.Interceptors);
-        if (composition.UnaryInterceptors.Length != 0)
-            UnaryInterceptors = new(composition.UnaryInterceptors);
+        TypedInterceptors = new(composition.UnaryInterceptors);
         _exceptionMapper = composition.ExceptionMapper;
         _serviceProvider = composition.ServiceProvider;
         _staticManifests = composition.StaticManifests;

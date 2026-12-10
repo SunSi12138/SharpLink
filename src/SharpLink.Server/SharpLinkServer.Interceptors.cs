@@ -6,7 +6,8 @@ internal sealed partial class SharpLinkServer
 {
     // Created only at invocation entry, after the scalar dispatch/admission facts
     // have crossed the queue and the exact registration has admitted execution.
-    private readonly record struct InvocationMethod(RpcMethodDescriptor Descriptor, RpcMetricIdentity MetricIdentity);
+    private readonly record struct InvocationMethod(RpcMethodDescriptor Descriptor, RpcMetricIdentity MetricIdentity,
+        RpcGeneratedUnaryInterceptors? TypedInterceptors);
 
     private ValueTask InvokeServiceAsync(
         ServerConnectionState connection,
@@ -73,17 +74,17 @@ internal sealed partial class SharpLinkServer
             callState.AttachExecutionLease(executionLease);
         }
 
-        var typedUnary = methodDescriptor.Kind == RpcMethodKind.Unary && UnaryInterceptors is not null;
-        RpcGeneratedMethodExecutor execute = typedUnary && !facts.SupportsUnaryInterception
+        var typed = methodDescriptor.Kind == RpcMethodKind.Unary ? TypedInterceptors.Capture() : null;
+        RpcGeneratedMethodExecutor execute = typed is not null && !facts.SupportsUnaryInterception
             ? RejectMissingUnaryInterception
             : registration.GetNStudyExecutor(facts.ExecutorSlot);
-        var invocationMethod = new InvocationMethod(methodDescriptor, registration.GetNStudyMetricIdentity(facts.ExecutorSlot));
+        var invocationMethod = new InvocationMethod(methodDescriptor, registration.GetNStudyMetricIdentity(facts.ExecutorSlot), typed);
         if (registration.TryGetStaticSingleton(connection.GeneratedBridge, requestId, out var singleton))
             return InvokeServiceTrackedAsync(execute, singleton, session, connection.GeneratedBridge,
                 requestId, arguments, output, cancellationToken, context, invocationMethod, out deferredMetrics,
                 allowMetricsHandoff && output is not null && methodDescriptor.Kind == RpcMethodKind.Unary &&
                     context is not SharpLinkServerInvocationContext,
-                context is not null ? default : facts.UsesCallContextValue || typedUnary
+                context is not null ? default : facts.UsesCallContextValue || typed is not null
                     ? new RpcGeneratedEntryDeadline(new SharpLinkCallContextValue(session.Id, authentication,
                         metadata, deadline, _runtimeContext.TimeProvider))
                     : new RpcGeneratedEntryDeadline(deadline, _runtimeContext.TimeProvider));
@@ -368,8 +369,9 @@ internal sealed partial class SharpLinkServer
             ValueTask invocation;
             try
             {
+                var invocationEntry = entryDeadline.WithTypedInterceptors(method.TypedInterceptors);
                 invocation = InvokeServiceCoreAsync(execute, service, session, generatedBridge,
-                    requestId, arguments, output, cancellationToken, context, methodDescriptor, in entryDeadline);
+                    requestId, arguments, output, cancellationToken, context, methodDescriptor, in invocationEntry);
             }
             catch (Exception exception) when (inputOwner is not null)
             {
@@ -519,7 +521,8 @@ internal sealed partial class SharpLinkServer
             arguments,
             output,
             cancellationToken,
-            (SharpLinkServerInvocationContext)context!);
+            (SharpLinkServerInvocationContext)context!,
+            entryDeadline.TypedInterceptors);
 
         // Validation and copying can fail before there is an invocation to observe.
         return launch.IsCompletedSuccessfully ? launch.Result : new ValueTask(launch.AsTask());
@@ -540,7 +543,7 @@ internal sealed partial class SharpLinkServer
         ReadOnlySequence<byte> arguments,
         IRpcByteBufferWriter? output,
         CancellationToken cancellationToken,
-        SharpLinkServerInvocationContext context)
+        SharpLinkServerInvocationContext context, RpcGeneratedUnaryInterceptors? typedInterceptors)
     {
         var length = checked((int)arguments.Length);
         var maxArgumentsBytes = session.NegotiatedMaxFramePayloadBytes;
@@ -571,7 +574,8 @@ internal sealed partial class SharpLinkServer
                 ownedArguments,
                 output,
                 cancellationToken,
-                context);
+                context,
+                typedInterceptors);
 
             if (invocation.IsCompletedSuccessfully)
             {
@@ -616,10 +620,11 @@ internal sealed partial class SharpLinkServer
         ReadOnlySequence<byte> arguments,
         IRpcByteBufferWriter? output,
         CancellationToken cancellationToken,
-        SharpLinkServerInvocationContext context)
+        SharpLinkServerInvocationContext context, RpcGeneratedUnaryInterceptors? typedInterceptors)
     {
         var timeProvider = _runtimeContext.TimeProvider;
         context.InterceptorExecutor = execute;
+        context.InterceptorTypedInterceptors = typedInterceptors;
         context.InterceptorService = service;
         context.InterceptorGeneratedBridge = generatedBridge;
         context.InterceptorArguments = arguments;
@@ -648,6 +653,7 @@ internal sealed partial class SharpLinkServer
         {
             context.Elapsed = timeProvider.GetElapsedTime(context.InterceptorStarted);
             context.InterceptorExecutor = null;
+            context.InterceptorTypedInterceptors = null;
             context.InterceptorService = null;
             context.InterceptorGeneratedBridge = null;
             context.InterceptorArguments = default;

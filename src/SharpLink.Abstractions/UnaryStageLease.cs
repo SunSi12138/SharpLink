@@ -163,7 +163,7 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
     private TResponse TransformResponse(int stage, TResponse result)
     {
         var stages = _stages!;
-        if (stage == stages.Length || stages[stage].Response is not { } interceptor)
+        if (stage == stages.Length || !stages[stage].IsResponseOnly)
             return result;
 
         var context = _context;
@@ -171,7 +171,7 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
         if (context.CancellationToken.IsCancellationRequested ||
             (context.Call.Deadline.HasValue && context.Call.Clock is { } clock && context.Call.Deadline.IsExpired(clock)))
             return result;
-        return interceptor.OnResponse(result, context);
+        return stages[stage].Transform(result, context);
     }
 
     private ValueTask<TResponse> CompleteInline(int stage, TResponse result, Exception? failure)

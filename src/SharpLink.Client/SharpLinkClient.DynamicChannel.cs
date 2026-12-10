@@ -13,19 +13,21 @@ internal static class SharpLinkModuleRpcChannel
         if (!module.TryAcquire(false, out var lease))
             return ValueTask.FromException<TResponse>(Draining());
         var combined = Combine(cancellationToken, module.ForcedCancellation);
-        if (inner.HasUnaryInterceptors)
+        var selection = new SharpLinkClient.TypedInterceptorSelection(inner.TypedInterceptors.Capture());
+        if (selection.Snapshot is not null)
         {
             var lifetime = new UnaryModuleLifetime(lease, combined.Source);
             try
             {
                 return AwaitTypedModuleUnaryAsync(inner.InvokeUnary(method, request, requestCodec, responseCodec,
-                    metadata, combined.Token, prepared, in parent, metricIdentity, lifetime), lifetime);
+                    metadata, combined.Token, prepared, in parent, metricIdentity, lifetime, selection), lifetime);
             }
             catch { lifetime.Release(); throw; }
         }
         try
         {
-            var call = inner.InvokeUnary(method, request, requestCodec, responseCodec, metadata, combined.Token, prepared, in parent, metricIdentity);
+            var call = inner.InvokeUnary(method, request, requestCodec, responseCodec, metadata, combined.Token,
+                prepared, in parent, metricIdentity, typedSelection: selection);
             if (call.IsCompletedSuccessfully)
             {
                 lease.Dispose();

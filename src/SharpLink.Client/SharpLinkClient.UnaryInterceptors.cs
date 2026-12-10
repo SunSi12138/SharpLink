@@ -2,14 +2,18 @@ namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkClient
 {
-    private readonly RpcGeneratedUnaryInterceptors? _unaryInterceptors;
-    internal bool HasUnaryInterceptors => _unaryInterceptors is not null;
+    public SharpLinkInterceptorRegistry TypedInterceptors { get; }
+
+    internal readonly record struct TypedInterceptorSelection(RpcGeneratedUnaryInterceptors? Snapshot)
+    {
+        internal bool Captured { get; } = true;
+    }
 
     internal ValueTask<TResponse> InvokeUnary<TRequest, TResponse>(RpcMethodDescriptor method,
         in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
         SharpLinkMetadata? metadata, CancellationToken cancellationToken, NStudyPreparedSite prepared,
         in SharpLinkCallContextValue parent = default, RpcMetricIdentity? metricIdentity = null,
-        UnaryModuleLifetime? unaryLifetime = null)
+        UnaryModuleLifetime? unaryLifetime = null, TypedInterceptorSelection typedSelection = default)
     {
         ArgumentNullException.ThrowIfNull(requestCodec);
         ArgumentNullException.ThrowIfNull(responseCodec);
@@ -17,13 +21,13 @@ internal sealed partial class SharpLinkClient
         RequireNStudyShape(method);
         var interceptors = CaptureInterceptorGenerationForInvocation();
         var control = ResolveCallControlForInvocation(
-            method, metadata, includeClientDefault: true, interceptors, in parent, metricIdentity) with
+            method, metadata, includeClientDefault: true, interceptors, in parent, metricIdentity, typedSelection) with
         { PreparedSite = prepared };
         var telemetryEnabled = SharpLinkTelemetry.ClientCallsEnabled;
         Interlocked.Increment(ref _activeLogicalInvocations);
         // A bare one-attempt Unary releases its logical count with the pending result.
         // A prepared idempotent call can use that path with its captured disabled generation.
-        if (!telemetryEnabled && _unaryInterceptors is null && interceptors.Count == 0 && _endpointAdmissionPolicy is null &&
+        if (!telemetryEnabled && control.TypedInterceptors is null && interceptors.Count == 0 && _endpointAdmissionPolicy is null &&
             (!method.IsIdempotent ||
              (control.RetryGeneration is { Enabled: false } &&
               !ReferenceEquals(control.SiteForDispatch, NStudyPreparedSite.Unprepared))))
@@ -52,7 +56,7 @@ internal sealed partial class SharpLinkClient
                         ? AwaitLogicalInvocationAsync(invocation)
                         : AwaitPooledLogicalInvocationAsync(invocation);
             }
-            else if (_unaryInterceptors is not null)
+            else if (control.TypedInterceptors is not null)
                 invocation = InvokeConfiguredUnaryAsync(method, request, requestCodec, responseCodec, control,
                     cancellationToken, unaryLifetime);
             else if (GetEnabledUnaryRetryGeneration(in method, in control) is { } generation)
@@ -74,7 +78,7 @@ internal sealed partial class SharpLinkClient
         ResolvedCallControl control, CancellationToken cancellationToken,
         UnaryModuleLifetime? lifetime, bool deadlineEnforcedOutside = false)
     {
-        if (_unaryInterceptors is not { } chain)
+        if (control.TypedInterceptors is not { } chain)
             return InvokeUnaryWithOptionalRetryAsync(method, request, requestCodec, responseCodec, control, cancellationToken);
 
         var projection = requestCodec as IRpcGeneratedUnaryClientRequest<TRequest>;
