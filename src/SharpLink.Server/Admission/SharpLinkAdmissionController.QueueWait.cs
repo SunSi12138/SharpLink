@@ -138,7 +138,9 @@ internal sealed partial class SharpLinkAdmissionController
         internal readonly ValueTask<RateLimitLease> AcquireAsync()
             => _failedSlot.Limiter is ResizableConcurrencyState concurrency
                 ? concurrency.AcquireAsyncForAdmission(request.TracksConcurrencyTargetVersion, _waitCancellation!.Token)
-                : _failedSlot.Limiter.AcquireAsync(1, _waitCancellation!.Token);
+                : _failedSlot.Limiter is AdmissionRateState rate
+                    ? rate.AcquireAsyncForAdmission(_waitCancellation!.Token)
+                    : _failedSlot.Limiter.AcquireAsync(1, _waitCancellation!.Token);
 
         internal readonly bool TryMapCancellation(out AdmissionDecision decision)
         {
