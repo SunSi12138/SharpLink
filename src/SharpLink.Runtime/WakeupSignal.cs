@@ -18,7 +18,7 @@ namespace SharpLink.Runtime;
 /// so a stale callback can never complete a later arm. The configured pump source
 /// queues its own work item, including when completion wins before registration.
 /// </remarks>
-internal sealed class WakeupSignal : IValueTaskSource<bool>, IThreadPoolWorkItem
+internal sealed partial class WakeupSignal : IValueTaskSource<bool>, IThreadPoolWorkItem
 {
     private const long Idle = 0;
     private const long Latched = 1;
@@ -31,6 +31,7 @@ internal sealed class WakeupSignal : IValueTaskSource<bool>, IThreadPoolWorkItem
     private long _generation;
     private long _state;
     private DeadlineArm? _deadline;
+    private ImmediatePumpDeadline? _immediatePumpDeadline;
     private Action<object?>? _pumpContinuation;
     private object? _pumpContinuationState;
 
@@ -41,6 +42,10 @@ internal sealed class WakeupSignal : IValueTaskSource<bool>, IThreadPoolWorkItem
             RunContinuationsAsynchronously = true,
         };
     }
+
+    // Lets the race tests hold a queued immediate deadline across a producer win and rearm.
+    internal WakeupSignal(Action<IThreadPoolWorkItem> enqueueImmediateForTests) : this()
+        => _immediatePumpDeadline = new(this, enqueueImmediateForTests);
 
     /// <summary>
     /// Test-only seam invoked on the latch path before the latch bit is written. Lets
@@ -117,8 +122,14 @@ internal sealed class WakeupSignal : IValueTaskSource<bool>, IThreadPoolWorkItem
 
         var wait = usePumpSource ? _pump.Reset() : ResetCore();
         var arm = (++_generation << GenerationShift) | DeadlineBit | (usePumpSource ? PumpSourceBit : 0);
-        var deadline = new DeadlineArm(this, timeProvider, timeout, arm);
-        Volatile.Write(ref _deadline, deadline);
+        // The system timer truncates sub-millisecond due times to zero. Preserve the
+        // asynchronous race without creating a one-shot timer for this pump-only case.
+        // Other providers may support finer timers and keep their own scheduling.
+        var immediate = usePumpSource && timeout.Ticks < TimeSpan.TicksPerMillisecond
+            && ReferenceEquals(timeProvider, TimeProvider.System);
+        var deadline = immediate ? null : new DeadlineArm(this, timeProvider, timeout, arm);
+        if (deadline is not null)
+            Volatile.Write(ref _deadline, deadline);
 
         var prev = Interlocked.Exchange(ref _state, arm);
         if (prev == Latched &&
@@ -127,9 +138,12 @@ internal sealed class WakeupSignal : IValueTaskSource<bool>, IThreadPoolWorkItem
             CompleteSignal(arm);
         }
 
-        // Arm only after the state token is visible. DeadlineArm's lock-free cancellation
-        // handshake handles a producer claim that lands between publication and Start().
-        deadline.Start();
+        // Schedule only after the state token is visible. A producer that wins first
+        // either cancels the timer or makes the immediate deadline's arm unclaimable.
+        if (deadline is not null)
+            deadline.Start();
+        else if (Volatile.Read(ref _state) == arm)
+            (_immediatePumpDeadline ??= new(this)).Schedule(arm);
         return wait;
     }
 
@@ -341,6 +355,33 @@ internal sealed class WakeupSignal : IValueTaskSource<bool>, IThreadPoolWorkItem
         {
             if (token != _version)
                 throw new InvalidOperationException("Pump wake token is no longer valid.");
+        }
+    }
+
+    private sealed class ImmediatePumpDeadline(
+        WakeupSignal owner, Action<IThreadPoolWorkItem>? enqueueForTests = null) : IThreadPoolWorkItem
+    {
+        private long _queuedArm;
+
+        internal void Schedule(long arm)
+        {
+            // Only the pump schedules. A pending item may carry a newer arm only
+            // after that arm has independently requested an immediate deadline.
+            if (Interlocked.Exchange(ref _queuedArm, arm) != Idle)
+                return;
+            if (enqueueForTests is null)
+                ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+            else
+                enqueueForTests(this);
+        }
+
+        void IThreadPoolWorkItem.Execute()
+        {
+            // Release the queue slot before the consumer can rearm. An old item
+            // cannot claim an idle, untimed, or real-timer generation.
+            var arm = Interlocked.Exchange(ref _queuedArm, Idle);
+            if (Interlocked.CompareExchange(ref owner._state, Idle, arm) == arm)
+                owner._pump.Complete(signalled: false);
         }
     }
 

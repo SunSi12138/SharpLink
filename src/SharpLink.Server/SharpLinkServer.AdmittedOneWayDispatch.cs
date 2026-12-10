@@ -26,8 +26,8 @@ internal sealed partial class SharpLinkServer
             var descriptor = facts.Descriptor;
             var isCancellable = (flags & ProtocolV2FrameFlags.Cancellable) != 0;
             var isCompressed = (flags & ProtocolV2FrameFlags.Compressed) != 0;
-            var request = ReadRequestEnvelope(
-                session, payload, flags, admittedCallState?.Deadline ?? default);
+            var request = ReadRetainedAdmissionEnvelope(
+                session, payload, flags, admittedCallState?.Deadline ?? default, retainedAdmissionPayload?.TakeMetadata());
             if (IsDeadlineExceeded(request.RpcDeadline))
             {
                 DrainRejectedOneWayStreams(session, requestId, descriptor.ClientStreamCount);

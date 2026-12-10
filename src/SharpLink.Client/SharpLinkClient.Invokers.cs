@@ -2,72 +2,10 @@ namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkClient
 {
-    internal ValueTask<TResponse> InvokeUnary<TRequest, TResponse>(RpcMethodDescriptor method,
-        in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
-        SharpLinkMetadata? metadata, CancellationToken cancellationToken, NStudyPreparedSite prepared,
-        in SharpLinkCallContextValue parent = default, RpcMetricIdentity? metricIdentity = null)
-    {
-        ArgumentNullException.ThrowIfNull(requestCodec);
-        ArgumentNullException.ThrowIfNull(responseCodec);
-        cancellationToken.ThrowIfCancellationRequested();
-        RequireNStudyShape(method);
-        var interceptors = CaptureInterceptorGenerationForInvocation();
-        var control = ResolveCallControlForInvocation(
-            method, metadata, includeClientDefault: true, interceptors, in parent, metricIdentity) with
-        { PreparedSite = prepared };
-        var telemetryEnabled = SharpLinkTelemetry.ClientCallsEnabled;
-        Interlocked.Increment(ref _activeLogicalInvocations);
-        // A bare one-attempt Unary releases its logical count with the pending result.
-        // A prepared idempotent call can use that path with its captured disabled generation.
-        if (!telemetryEnabled && interceptors.Count == 0 && _endpointAdmissionPolicy is null &&
-            (!method.IsIdempotent ||
-             (control.RetryGeneration is { Enabled: false } &&
-              !ReferenceEquals(control.SiteForDispatch, NStudyPreparedSite.Unprepared))))
-            return InvokeUnaryCoreAsync(method, request, requestCodec, responseCodec, control, cancellationToken,
-                completeLogicalWithResult: true);
-        try
-        {
-            ValueTask<TResponse> invocation;
-            if (telemetryEnabled)
-            {
-                var launch = StartObservedUnary(
-                    method, request, requestCodec, responseCodec, interceptors, control, cancellationToken, metricIdentity)
-                    .GetAwaiter().GetResult();
-                return CompleteObservedLogicalInvocation(launch);
-            }
-            if (interceptors.Count != 0)
-            {
-                var poolChain = CanPoolUnaryInterceptorChain<TRequest, TResponse>(
-                    control.Deadline, _runtimeContext.TimeProvider);
-                invocation = InvokeUnaryInterceptedAsync(method, request, requestCodec, responseCodec,
-                    interceptors, control, cancellationToken, poolChain);
-                // CompleteLogicalInvocation may return an already-completed
-                // invocation directly. Consume the new inner pooled frame
-                // here in both cases. Keep the ordinary completed observer
-                // for synchronous results/errors; pending public results
-                // retain the existing pooled logical observer policy.
-                if (poolChain)
-                    return invocation.IsCompleted
-                        ? AwaitLogicalInvocationAsync(invocation)
-                        : AwaitPooledLogicalInvocationAsync(invocation);
-            }
-            else if (GetEnabledUnaryRetryGeneration(in method, in control) is { } generation)
-                return InvokeDirectUnaryRetryAndCompleteAsync(
-                    in method, in request, requestCodec, responseCodec, in control, generation, cancellationToken);
-            else
-                invocation = InvokeUnaryCoreAsync(method, request, requestCodec, responseCodec, control, cancellationToken);
-            return CompleteLogicalInvocation(invocation);
-        }
-        catch
-        {
-            Interlocked.Decrement(ref _activeLogicalInvocations);
-            throw;
-        }
-    }
-
     internal ValueTask InvokeOneWay<TRequest, TStreams>(RpcMethodDescriptor method,
         in TRequest request, IRpcCodec<TRequest> requestCodec, in TStreams streams, SharpLinkMetadata? metadata,
-        CancellationToken cancellationToken, NStudyPreparedSite prepared, RpcMetricIdentity? metricIdentity = null)
+        CancellationToken cancellationToken, NStudyPreparedSite prepared, RpcMetricIdentity? metricIdentity = null,
+        SharpLinkClientStreamModuleLeaseOwner? typedLifetime = null, TypedInterceptorSelection typedSelection = default)
         where TStreams : struct, IRpcClientStreamWriter
     {
         ArgumentNullException.ThrowIfNull(requestCodec);
@@ -75,13 +13,21 @@ internal sealed partial class SharpLinkClient
         RequireNStudyShape(method);
         var interceptors = CaptureInterceptorGenerationForInvocation();
         var control = ResolveCallControlForInvocation(
-            method, metadata, includeClientDefault: false, interceptors, metricIdentity: metricIdentity) with
-        { PreparedSite = prepared };
+            method, metadata, includeClientDefault: false, interceptors, metricIdentity: metricIdentity,
+            typedSelection: typedSelection) with
+        { PreparedSite = prepared, InputLifetime = typedLifetime };
         Interlocked.Increment(ref _activeLogicalInvocations);
         try
         {
+            var telemetryEnabled = SharpLinkTelemetry.ClientCallsEnabled;
+            // Only bare OneWay can retain logical accounting in the existing send frame.
+            if (!telemetryEnabled && interceptors.Count == 0 && !method.HasClientStreams &&
+                control.TypedInterceptors is null && control.InputLifetime is null)
+                return InvokeOneWayPlainCoreAsync(method, request, requestCodec, control, cancellationToken,
+                    releaseLogicalInvocation: true);
+
             ValueTask invocation;
-            if (SharpLinkTelemetry.ClientCallsEnabled)
+            if (telemetryEnabled)
                 invocation = StartObservedOneWay(method, request, requestCodec, streams, interceptors, control, cancellationToken, metricIdentity)
                     .GetAwaiter().GetResult();
             else if (interceptors.Count != 0)
@@ -100,7 +46,8 @@ internal sealed partial class SharpLinkClient
     internal ValueTask<TResponse> InvokeClientStreaming<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
         in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec, in TStreams streams,
         SharpLinkMetadata? metadata, CancellationToken cancellationToken, NStudyPreparedSite prepared,
-        SharpLinkClientStreamModuleLeaseOwner? producerLifetime, RpcMetricIdentity? metricIdentity = null)
+        SharpLinkClientStreamModuleLeaseOwner? producerLifetime, RpcMetricIdentity? metricIdentity = null,
+        TypedInterceptorSelection typedSelection = default)
         where TStreams : struct, IRpcClientStreamWriter
     {
         ArgumentNullException.ThrowIfNull(requestCodec);
@@ -109,8 +56,8 @@ internal sealed partial class SharpLinkClient
         RequireNStudyShape(method);
         var interceptors = CaptureInterceptorGenerationForInvocation();
         var control = ResolveCallControlForInvocation(
-            method, metadata, includeClientDefault: false, interceptors, metricIdentity: metricIdentity)
-            with
+            method, metadata, includeClientDefault: false, interceptors, metricIdentity: metricIdentity,
+            typedSelection: typedSelection) with
         { PreparedSite = prepared, InputLifetime = producerLifetime };
         Interlocked.Increment(ref _activeLogicalInvocations);
         try
@@ -122,7 +69,13 @@ internal sealed partial class SharpLinkClient
             else if (interceptors.Count != 0)
                 invocation = InvokeClientStreamingInterceptedAsync(method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken);
             else
+            {
                 invocation = InvokeClientStreamingCoreAsync(method, request, requestCodec, responseCodec, streams, control, cancellationToken);
+                // Consume the pooled source in the logical observer, even if it is already complete.
+                return invocation.IsCompleted || typeof(TResponse).IsCollectible
+                    ? AwaitLogicalInvocationAsync(invocation)
+                    : AwaitPooledLogicalInvocationAsync(invocation);
+            }
             return CompleteLogicalInvocation(invocation);
         }
         catch
@@ -165,7 +118,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private IAsyncEnumerable<TResponse> InvokeServerStreamingCore<TRequest, TResponse>(
+    private IAsyncEnumerable<TResponse> InvokeServerStreamingTransport<TRequest, TResponse>(
         RpcMethodDescriptor method,
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
@@ -236,7 +189,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private IAsyncEnumerable<TResponse> InvokeDuplexStreamingCore<TRequest, TResponse, TStreams>(
+    private IAsyncEnumerable<TResponse> InvokeDuplexStreamingTransport<TRequest, TResponse, TStreams>(
         RpcMethodDescriptor method,
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
@@ -282,8 +235,7 @@ internal sealed partial class SharpLinkClient
             var reservationOwned = false;
             try
             {
-                // Connection selection is the first step that can block, so the pre-registration
-                // checkpoint below is the first place a fresh sample carries new information.
+                // Refresh progress after connection selection, the first step that can block.
                 connection = GetReadyConnection(method, retrySelection: default, outcome, control.SiteForDispatch);
                 reservationOwned = true;
                 EnsureLogicalCallProgress(control);
@@ -369,14 +321,15 @@ internal sealed partial class SharpLinkClient
     }
 
     private static SharpLinkException ExpirePublishedPlainOneWay(
-        Task emissionTask,
+        Task? emissionTask,
         ClientConnection connection,
         long requestId,
         ResolvedCallControl control)
     {
-        // The accepted frame remains owned by the transport; observe a fault
-        // even if the caller stops waiting before it finishes.
-        ObserveAbandonedEmission(emissionTask);
+        // The accepted frame remains owned by the transport. The direct slot
+        // observes the pump result itself; a fallback Task can still fault late.
+        if (emissionTask is not null)
+            ObserveAbandonedEmission(emissionTask);
         _ = control.LogicalCall?.TryClaimDeadline();
         // This shape has no pending entry to publish Cancel. Its Request was
         // already queued ahead of the Cancel we publish here.
@@ -399,7 +352,7 @@ internal sealed partial class SharpLinkClient
             TaskScheduler.Default);
     }
 
-    private ValueTask InvokeOneWayCoreAsync<TRequest, TStreams>(
+    private ValueTask InvokeOneWayTransportAsync<TRequest, TStreams>(
         RpcMethodDescriptor method,
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
@@ -416,8 +369,10 @@ internal sealed partial class SharpLinkClient
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
         ResolvedCallControl control,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool releaseLogicalInvocation = false)
     {
+        using var logical = new DirectLogicalInvocationRelease(releaseLogicalInvocation ? this : null);
         var outcome = _endpointAdmissionPolicy is null ? null : new AttemptOutcomeState(this, method);
         if (outcome is null)
             SharpLinkTelemetry.RecordClientAttempt();
@@ -497,32 +452,49 @@ internal sealed partial class SharpLinkClient
         {
             try
             {
-                var emission = SendRpcCall(
-                    connection.Session,
-                    control.SiteForDispatch.RequireRoute(connection),
-                    method.MethodId,
-                    requestId,
-                    flags,
-                    request,
-                    requestCodec,
-                    control.Deadline,
-                    control.Metadata,
-                    observeEmission: control.Deadline.HasValue,
-                    cancellationToken: CancellationToken.None,
-                    publicationTable: null);
-                if (control.Deadline.HasValue)
+                var timed = control.Deadline.HasValue;
+                var waiter = timed ? connection.TryReservePlainOneWayDeadlineWaiter(control.Deadline) : null;
+                ValueTask emission;
+                try
                 {
-                    // No pending entry enforces a plain OneWay deadline. Race
-                    // the original physical completion in this state machine.
-                    var emissionTask = emission.AsTask();
+                    emission = SendRpcCall(
+                        connection.Session,
+                        control.SiteForDispatch.RequireRoute(connection),
+                        method.MethodId,
+                        requestId,
+                        flags,
+                        request,
+                        requestCodec,
+                        control.Deadline,
+                        control.Metadata,
+                        observeEmission: timed,
+                        cancellationToken: CancellationToken.None,
+                        publicationTable: null,
+                        directCompletion: waiter);
+                }
+                catch
+                {
+                    waiter?.SkipWait(frameAccepted: false);
+                    throw;
+                }
+                if (timed)
+                {
+                    // No pending entry enforces a plain OneWay deadline. Arm
+                    // the wait only after the Request has entered the normal FIFO.
+                    var emissionTask = waiter is null ? emission.AsTask() : null;
                     var remaining = control.Deadline.GetRemaining(_runtimeContext.TimeProvider);
                     if (remaining <= TimeSpan.Zero)
+                    {
+                        waiter?.SkipWait(frameAccepted: true);
                         throw ExpirePublishedPlainOneWay(emissionTask, connection, requestId, control);
+                    }
 
                     try
                     {
-                        await connection.WaitForPlainOneWayEmissionAsync(emissionTask, control.Deadline, remaining)
-                            .ConfigureAwait(false);
+                        var wait = waiter is not null
+                            ? waiter.WaitForAcceptedFrameAsync()
+                            : new ValueTask(emissionTask!.WaitAsync(remaining, _runtimeContext.TimeProvider));
+                        await wait.ConfigureAwait(false);
                     }
                     catch (TimeoutException)
                     {
@@ -618,6 +590,7 @@ internal sealed partial class SharpLinkClient
             if (admission is not null)
             {
                 var streamCancellationToken = admission.Token;
+                // The pending call owns producer cancellation and request publication.
                 var emission = SendRpcCall(
                     connection.Session,
                     control.SiteForDispatch.RequireRoute(connection),
@@ -629,7 +602,6 @@ internal sealed partial class SharpLinkClient
                     control.Deadline,
                     control.Metadata,
                     observeEmission: control.Deadline.HasValue,
-                    // The pending call owns producer cancellation and request publication.
                     cancellationToken: streamCancellationToken,
                     publicationTable: table,
                     oneWayInputCount: method.ClientStreamCount);
@@ -687,7 +659,8 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private async ValueTask<TResponse> InvokeClientStreamingCoreAsync<TRequest, TResponse, TStreams>(
+    [AsyncMethodBuilder(typeof(CollectibleAwarePoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<TResponse> InvokeClientStreamingTransportAsync<TRequest, TResponse, TStreams>(
         RpcMethodDescriptor method,
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
@@ -743,6 +716,9 @@ internal sealed partial class SharpLinkClient
             {
                 var streamCancellationToken = admission.Token;
                 producerLease = moduleProducerLifetime?.TakeLease() ?? default;
+                // Same ownership rule as the one-way client-stream shape: this call is owned by
+                // its pending entry, so the emission wait has to observe the token that entry
+                // cancels when it reaches a terminal reason.
                 await SendRpcCall(
                     connection.Session,
                     control.SiteForDispatch.RequireRoute(connection),
@@ -754,12 +730,11 @@ internal sealed partial class SharpLinkClient
                     control.Deadline,
                     control.Metadata,
                     observeEmission: control.Deadline.HasValue,
-                    // Same ownership rule as the one-way client-stream shape: this call is owned by
-                    // its pending entry, so the emission wait has to observe the token that entry
-                    // cancels when it reaches a terminal reason.
                     cancellationToken: streamCancellationToken,
-                    publicationTable: connection.PendingCalls).ConfigureAwait(false);
-                var producerTask = RunGeneratedClientStreamsAsync(connection, streams, requestId, admission, producerLease);
+                    publicationTable: connection.PendingCalls,
+                    useInputHeadReceipt: true).ConfigureAwait(false);
+                var producerTask = RunGeneratedClientStreamsAsync(connection, streams, requestId, admission, producerLease,
+                    GetPooledSizedCreditInputCount(connection, method, in control));
                 producerLease = default;
                 admission = null;
                 TrackFrameworkTask(producerTask, "ClientStreamingProducer");
@@ -780,33 +755,6 @@ internal sealed partial class SharpLinkClient
         }
 
         return await operation.AsValueTask().ConfigureAwait(false);
-    }
-
-    private async Task RunGeneratedClientStreamsAsync<TStreams>(
-        ClientConnection connection,
-        TStreams streams,
-        long requestId,
-        PendingInputProducer admission,
-        SharpLinkDynamicModuleLease producerLease)
-        where TStreams : struct, IRpcClientStreamWriter
-    {
-        try
-        {
-            // The caller must get its result handle without running the synchronously
-            // executing prefix of the application's input iterator.
-            await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
-            if (connection.PendingCalls.TryStartNStudyProducer(requestId, admission))
-                await streams.WriteAsync(connection, requestId, admission.Token).ConfigureAwait(false);
-        }
-        catch (Exception exception)
-        {
-            connection.PendingCalls.TryComplete(requestId, PendingCallCompletionReason.SendFailure, exception);
-        }
-        finally
-        {
-            try { producerLease.Dispose(); }
-            finally { connection.PendingCalls.ReleaseNStudyProducer(admission); }
-        }
     }
 
     private async Task StartServerStreamingInvokerAsync<TRequest, TResponse>(
@@ -893,6 +841,7 @@ internal sealed partial class SharpLinkClient
                 if (admission is null)
                     return Task.CompletedTask;
                 producerLease = control.InputLifetime?.TakeLease() ?? default;
+                // The pending entry must release a stalled head when this call ends.
                 var emission = SendRpcCall(
                     connection.Session,
                     control.SiteForDispatch.RequireRoute(connection),
@@ -904,12 +853,13 @@ internal sealed partial class SharpLinkClient
                     control.Deadline,
                     control.Metadata,
                     observeEmission: control.Deadline.HasValue,
-                    // The pending entry must release a stalled head when this call ends.
                     cancellationToken: admission.Token,
-                    publicationTable: connection.PendingCalls);
+                    publicationTable: connection.PendingCalls,
+                    useInputHeadReceipt: true);
                 // Only the producer's live owners cross the asynchronous boundary.
                 var pump = RunDuplexProducerAsync(dispatcher, registrationLease, connection, requestId,
-                    admission, producerLease, streams, emission);
+                    admission, producerLease, streams, emission,
+                    GetPooledSizedCreditInputCount(connection, method, in control));
                 handedOff = true;
                 return pump;
             }
@@ -939,7 +889,8 @@ internal sealed partial class SharpLinkClient
         PendingInputProducer admission,
         SharpLinkDynamicModuleLease producerLease,
         TStreams streams,
-        ValueTask emission)
+        ValueTask emission,
+        int pooledSizedCreditInputCount)
         where TStreams : struct, IRpcClientStreamWriter
     {
         try
@@ -948,7 +899,7 @@ internal sealed partial class SharpLinkClient
             // A duplex handler may respond before reading any input. Keep that
             // output observable even when the producer has a synchronous prefix.
             await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
-            if (connection.PendingCalls.TryStartNStudyProducer(requestId, admission))
+            if (connection.PendingCalls.TryStartNStudyProducer(requestId, admission, pooledSizedCreditInputCount))
                 await streams.WriteAsync(connection, requestId, admission.Token).ConfigureAwait(false);
         }
         catch (Exception exception)

@@ -445,7 +445,8 @@ internal sealed partial class SharpLinkServer
         int oneWayInputCount,
         bool detachResponse)
     {
-        var requestScope = BeginRequestLogScope(_logger, requestId);
+        var requestScope = BeginDispatchRequestLogScope(_logger, requestId,
+            probeAmbient: detachResponse && (flags & ProtocolV2FrameFlags.HasReturn) != 0, out var hasRequestLogAmbient);
         NStudyServerBindings.Use bindingUse = default;
         try
         {
@@ -475,7 +476,7 @@ internal sealed partial class SharpLinkServer
             }
 
             ValueTask dispatchTask;
-            var handoff = new DetachedResponseHandoff(detachResponse);
+            var handoff = new DetachedResponseHandoff(detachResponse, hasRequestLogAmbient);
             try
             {
                 var request = ReadRequestEnvelope(connection.Session, payload, flags);
@@ -539,6 +540,8 @@ internal sealed partial class SharpLinkServer
                 // consumes the result and releases this request's original ownership.
                 if (handoff.ReadyInvocation)
                     detached.ObserveReadyInvocation(this, ref bindingUse, ref requestScope);
+                else if (handoff.QueuedAdmission)
+                    detached.ObserveQueuedRpcDispatch(this, ref bindingUse, ref requestScope);
                 else
                     detached.ObserveDetachedResponse(this, dispatchTask, ref bindingUse, ref requestScope);
                 return;

@@ -8,6 +8,9 @@ internal sealed partial class SharpLinkServer
     // the independent control RPC response. Tests release it in finally before stopping the server.
     internal Func<Task>? ContractManifestPublishBarrierForTesting { get; set; }
 
+    // Pause a selected broadcast after the connection passed its Ready check.
+    internal Func<Task>? ContractManifestSendBarrierForTesting { get; set; }
+
     private ProtocolV2ContractManifest CreateContractManifestSnapshot()
     {
         lock (_registryGate)
@@ -61,12 +64,23 @@ internal sealed partial class SharpLinkServer
                     {
                         continue;
                     }
+                    if (ContractManifestSendBarrierForTesting is { } sendBarrier)
+                        await sendBarrier().ConfigureAwait(false);
+
                     try
                     {
                         connection.Session.SendContractManifest(snapshot);
                     }
-                    catch (Exception exception) when (IsExpectedSessionShutdownException(exception))
+                    catch (Exception exception) when (
+                        IsExpectedSessionShutdownException(exception) ||
+                        exception is OutboundFramePhaseException
+                        {
+                            Phase: RpcSessionProtocolPhase.Draining,
+                            FrameType: ProtocolV2FrameType.ContractManifest
+                        })
                     {
+                        // A connection may enter drain after the Ready check. This update
+                        // is advisory; losing it must not fault the framework shutdown.
                     }
                 }
 

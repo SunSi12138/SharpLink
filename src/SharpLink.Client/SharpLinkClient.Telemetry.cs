@@ -16,7 +16,8 @@ internal sealed partial class SharpLinkClient
         ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
         CancellationToken cancellationToken,
-        RpcMetricIdentity? metricIdentity)
+        RpcMetricIdentity? metricIdentity,
+        UnaryModuleLifetime? unaryLifetime)
     {
         var detailMode = control.TelemetryDetailMode;
         var scope = SharpLinkTelemetry.StartClientCall(method, metricIdentity);
@@ -28,26 +29,34 @@ internal sealed partial class SharpLinkClient
             {
                 invocation = InvokeUnaryInterceptedAsync(
                     method, request, requestCodec, responseCodec, interceptors, control, cancellationToken,
-                    CanPoolUnaryInterceptorChain<TRequest, TResponse>(control.Deadline, _runtimeContext.TimeProvider));
+                    CanPoolUnaryInterceptorChain<TRequest, TResponse>(control.Deadline, _runtimeContext.TimeProvider),
+                    unaryLifetime);
                 // ObserveCallAsync below always consumes the inner result, even
                 // if it has already completed or the public caller abandons it.
             }
             else
             {
-                invocation = InvokeUnaryWithOptionalRetryAsync(
-                    method, request, requestCodec, responseCodec, control, cancellationToken);
+                invocation = InvokeConfiguredUnaryAsync(
+                    method, request, requestCodec, responseCodec, control, cancellationToken, unaryLifetime);
                 // Only the result type closes the pooled state machine. A collectible result
                 // must not enter the builder's thread-static cache (dotnet/runtime#134983).
-                // An enabled retry can reuse the same observer when there is no Activity
-                // or when it is fully sampled. Complete the captured scope even if listeners detach.
+                // Reuse the existing observer for an enabled retry with no actual Activity.
+                // Do not fuse it with logical invocation release or bypass it on listener detach.
                 if (method.HasResponsePayload &&
                     (!method.IsIdempotent ||
-                     (control.RetryGeneration is { Enabled: true } &&
-                      (!scope.HasActivity || scope.HasFullActivityData) &&
+                     (control.RetryGeneration is { Enabled: true } && !scope.HasActivity &&
                       !ReferenceEquals(control.SiteForDispatch, NStudyPreparedSite.Unprepared))) &&
                     !typeof(TResponse).IsCollectible)
-                    return new(ObservePooledUnaryAsync(invocation, scope),
-                        consumeBeforeHandoff: method.IsIdempotent && scope.HasActivity);
+                    return new(ObservePooledUnaryAsync(invocation, scope));
+
+                if (method.HasResponsePayload && method.IsIdempotent && scope.HasAllActivityData &&
+                    control.TypedInterceptors is null && unaryLifetime is null &&
+                    control.RetryGeneration is { Enabled: true } &&
+                    !ReferenceEquals(control.SiteForDispatch, NStudyPreparedSite.Unprepared) &&
+                    !typeof(TResponse).IsCollectible)
+                {
+                    return new(ObservePooledUnaryAsync(invocation, scope), ConsumeObserverBeforeHandoff: true);
+                }
             }
             return new(ObserveCallAsync(invocation, scope));
         }

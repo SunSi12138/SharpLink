@@ -76,7 +76,7 @@ project = Path("QuickStart.Client/QuickStart.Client.csproj")
 contents = project.read_text()
 assert contents.count("</Project>") == 1
 project.write_text(contents.replace("</Project>", """  <ItemGroup>
-    <PackageReference Include="System.Text.Json" Version="11.0.0" />
+    <PackageReference Include="System.Text.Json" Version="11.0.1" />
   </ItemGroup>
 </Project>"""))
 program = Path("QuickStart.Client/Program.cs")
@@ -171,7 +171,7 @@ assert not any(name.startswith("SharpLink.Generator/") for name in deps["librari
 assert not any("analyzers/" in path for group in deps["targets"].values()
                for package in group.values() for path in package.get("runtime", {}))
 if with_json == "true":
-    assert "System.Text.Json/11.0.0" in deps["libraries"]
+    assert "System.Text.Json/11.0.1" in deps["libraries"]
 else:
     assert not any(name.startswith("System.Text.Json/") for name in deps["libraries"])
 PYTHON

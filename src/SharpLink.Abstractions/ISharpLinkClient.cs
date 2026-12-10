@@ -3,143 +3,17 @@ namespace SharpLink.Abstractions;
 /// <summary>Owns the SharpLink client runtime, remote connections, and generated contract proxies.</summary>
 public interface ISharpLinkClient : ISharpLinkAssemblyRegistry, IAsyncDisposable
 {
-    /// <summary>
-    /// Gets the legacy connection-oriented state projection.
-    /// Use <see cref="LifecycleState"/>, <see cref="Readiness"/>, and <see cref="ClusterState"/>
-    /// when lifecycle and remote availability must be distinguished.
-    /// </summary>
-    SharpLinkConnectionState State { get; }
+    /// <summary>Gets the typed interceptor registry for this Client instance.</summary>
+    SharpLinkInterceptorRegistry TypedInterceptors => throw new NotSupportedException("This Client does not expose a typed interceptor registry.");
 
     /// <summary>Gets the lifecycle of the local client runtime.</summary>
-    /// <remarks>Legacy custom implementations receive a projection of <see cref="State"/> by default.</remarks>
-    SharpLinkClientLifecycleState LifecycleState => State switch
-    {
-        SharpLinkConnectionState.Created => SharpLinkClientLifecycleState.Created,
-        SharpLinkConnectionState.Connecting => SharpLinkClientLifecycleState.Starting,
-        SharpLinkConnectionState.Ready => SharpLinkClientLifecycleState.Running,
-        SharpLinkConnectionState.Reconnecting => SharpLinkClientLifecycleState.Running,
-        SharpLinkConnectionState.Draining => SharpLinkClientLifecycleState.Draining,
-        SharpLinkConnectionState.Stopped => SharpLinkClientLifecycleState.Stopped,
-        SharpLinkConnectionState.Faulted => SharpLinkClientLifecycleState.Faulted,
-        _ => SharpLinkClientLifecycleState.Faulted
-    };
+    SharpLinkClientLifecycleState LifecycleState { get; }
 
     /// <summary>Gets current remote-call readiness independently of the local lifecycle.</summary>
-    SharpLinkReadinessState Readiness => State == SharpLinkConnectionState.Ready
-        ? SharpLinkReadinessState.Ready
-        : SharpLinkReadinessState.NotReady;
+    SharpLinkReadinessState Readiness { get; }
 
     /// <summary>Gets current connectivity state of this client's configured cluster.</summary>
-    SharpLinkClusterState ClusterState => State switch
-    {
-        SharpLinkConnectionState.Created => SharpLinkClusterState.Inactive,
-        SharpLinkConnectionState.Connecting => SharpLinkClusterState.Connecting,
-        SharpLinkConnectionState.Ready => SharpLinkClusterState.Ready,
-        SharpLinkConnectionState.Draining => SharpLinkClusterState.Draining,
-        SharpLinkConnectionState.Reconnecting => SharpLinkClusterState.Reconnecting,
-        SharpLinkConnectionState.Stopped => SharpLinkClusterState.Stopped,
-        SharpLinkConnectionState.Faulted => SharpLinkClusterState.Unavailable,
-        _ => SharpLinkClusterState.Unavailable
-    };
-
-    /// <summary>
-    /// Gets an immutable point-in-time observation of the active endpoint topology without waiting,
-    /// locking, or traversing endpoint collections.
-    /// </summary>
-    /// <returns>The latest published topology readiness snapshot.</returns>
-    /// <exception cref="NotSupportedException">
-    /// This implementation does not expose endpoint readiness details.
-    /// </exception>
-    SharpLinkClientReadinessSnapshot GetReadinessSnapshot()
-        => throw new NotSupportedException(
-            "This ISharpLinkClient implementation does not expose endpoint readiness details.");
-
-    /// <summary>
-    /// Starts or joins the topology's existing connectivity lifecycle when necessary, then waits
-    /// until a point-in-time Ready-state observation contains at least the requested number of ready
-    /// endpoints. A successful result is not a lease or a guarantee that topology readiness will be
-    /// retained after the method returns. The wait does not raise the configured convergence target.
-    /// </summary>
-    /// <param name="minimumReadyEndpoints">The minimum number of active ready endpoints to observe.</param>
-    /// <param name="cancellationToken">Cancels only this caller's wait.</param>
-    /// <returns>The snapshot that satisfied the requested threshold.</returns>
-    /// <exception cref="ArgumentOutOfRangeException">
-    /// <paramref name="minimumReadyEndpoints"/> is less than one or exceeds this topology's configured
-    /// readiness limit.
-    /// </exception>
-    /// <exception cref="NotSupportedException">
-    /// This implementation does not support endpoint readiness waits.
-    /// </exception>
-    /// <exception cref="OperationCanceledException">
-    /// <paramref name="cancellationToken"/> was canceled. The Client-owned connectivity lifecycle continues.
-    /// </exception>
-    /// <exception cref="SharpLinkException">
-    /// The joined initial connectivity attempt failed, the observed attempt entered Faulted, or the
-    /// Client began draining or stopped.
-    /// </exception>
-    ValueTask<SharpLinkClientReadinessSnapshot> WaitForReadinessAsync(
-        int minimumReadyEndpoints,
-        CancellationToken cancellationToken = default)
-    {
-        ArgumentOutOfRangeException.ThrowIfLessThan(minimumReadyEndpoints, 1);
-        return ValueTask.FromException<SharpLinkClientReadinessSnapshot>(
-            new NotSupportedException(
-                "This ISharpLinkClient implementation does not support endpoint readiness waits."));
-    }
-
-    /// <summary>
-    /// Starts or joins connectivity and waits until every currently Ready connection advertises
-    /// the requested wire contract with the exact assembly hash, with at least one Ready connection.
-    /// </summary>
-    /// <remarks>
-    /// A missing contract waits for manifest propagation; an advertised different hash fails closed
-    /// immediately. This is a point-in-time observation, not a lease: reconnect, replacement or
-    /// unregister can change availability before a subsequent synchronous Get. Manifest generations
-    /// are ordered within each connection, never across connections. The wait does not acquire a
-    /// proxy or retain a contract Type/Assembly and does not retry RPC payloads. Cancellation affects
-    /// only this wait. Custom implementations must override this member to support the barrier.
-    /// </remarks>
-    /// <param name="contractId">The generated wire contract identifier.</param>
-    /// <param name="rpcAssemblyHash">The exact, nonempty generated RPC assembly identity.</param>
-    /// <param name="cancellationToken">Cancels only this caller's wait.</param>
-    /// <exception cref="ArgumentException"><paramref name="rpcAssemblyHash"/> is empty.</exception>
-    /// <exception cref="NotSupportedException">The client does not support this barrier.</exception>
-    /// <exception cref="OperationCanceledException">The caller canceled this wait.</exception>
-    /// <exception cref="SharpLinkException">
-    /// An advertised identity differs, connectivity faults, or the client starts stopping.
-    /// </exception>
-    ValueTask WaitForRemoteContractAsync(
-        long contractId,
-        RpcHash128 rpcAssemblyHash,
-        CancellationToken cancellationToken = default)
-    {
-        if (contractId == 0)
-            throw new ArgumentOutOfRangeException(nameof(contractId), "A nonzero wire contract ID is required.");
-        if (rpcAssemblyHash.IsEmpty)
-            throw new ArgumentException("An exact nonempty RPC assembly hash is required.", nameof(rpcAssemblyHash));
-        return ValueTask.FromException(new NotSupportedException(
-            "This ISharpLinkClient implementation does not support remote contract readiness waits."));
-    }
-
-    /// <summary>Waits for an explicitly declared wire identity replacement on every Ready connection.</summary>
-    /// <remarks>
-    /// Only a missing contract or the exact caller-supplied previous hash may remain pending.
-    /// Any third hash fails closed immediately. A matching target hash completes even if it equals
-    /// the previous hash; this API observes wire compatibility, not registry or implementation
-    /// generation. All other lifecycle and point-in-time semantics match the ordinary barrier.
-    /// </remarks>
-    /// <param name="contractId">The nonzero generated wire contract identifier.</param>
-    /// <param name="rpcAssemblyHash">The exact nonempty target assembly identity.</param>
-    /// <param name="previousRpcAssemblyHash">The exact nonempty identity being replaced.</param>
-    /// <param name="cancellationToken">Cancels only this caller's wait.</param>
-    /// <exception cref="NotSupportedException">The client does not support this barrier.</exception>
-    ValueTask WaitForRemoteContractAsync(
-        long contractId,
-        RpcHash128 rpcAssemblyHash,
-        RpcHash128 previousRpcAssemblyHash,
-        CancellationToken cancellationToken = default)
-        => ValueTask.FromException(new NotSupportedException(
-            "This ISharpLinkClient implementation does not support remote contract replacement waits."));
+    SharpLinkClusterState ClusterState { get; }
 
     /// <summary>
     /// Atomically replaces the client interceptor pipeline for logical RPCs that start after this call returns.
@@ -396,17 +270,12 @@ public interface ISharpLinkClient : ISharpLinkAssemblyRegistry, IAsyncDisposable
     /// <summary>
     /// Starts locally owned client supervisors and returns without waiting for remote readiness.
     /// </summary>
-    /// <remarks>
-    /// Built-in SharpLink clients provide non-blocking local startup. Legacy custom implementations fall back to
-    /// <see cref="ConnectAsync(CancellationToken)"/> until they override this member.
-    /// </remarks>
     /// <param name="cancellationToken">Cancels only this caller's wait for the shared start operation.</param>
-    ValueTask StartAsync(CancellationToken cancellationToken = default)
-        => ConnectAsync(cancellationToken);
+    ValueTask StartAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Runs or joins the legacy explicit connection attempt and completes after a usable remote connection exists.
-    /// This compatibility API does not define <see cref="LifecycleState"/>.
+    /// Runs or joins the explicit connection attempt and completes after a usable remote connection exists.
+    /// Establishing a connection does not define <see cref="LifecycleState"/>.
     /// </summary>
     /// <param name="cancellationToken">
     /// Cancels only this caller's wait; the shared client-owned connection attempt continues.
@@ -416,17 +285,11 @@ public interface ISharpLinkClient : ISharpLinkAssemblyRegistry, IAsyncDisposable
 
     /// <summary>Waits until this client's configured cluster has a usable remote connection.</summary>
     /// <param name="cancellationToken">Cancels only this caller's readiness wait.</param>
-    ValueTask WaitForReadyAsync(CancellationToken cancellationToken = default)
-        => ConnectAsync(cancellationToken);
+    ValueTask WaitForReadyAsync(CancellationToken cancellationToken = default);
 
     /// <summary>Waits for an independently requested shutdown to finish without initiating shutdown itself.</summary>
-    /// <remarks>Legacy custom implementations must override this member to expose a termination signal while running.</remarks>
     /// <param name="cancellationToken">Cancels only this caller's wait.</param>
-    Task WaitForShutdownAsync(CancellationToken cancellationToken = default)
-        => State == SharpLinkConnectionState.Stopped
-            ? Task.CompletedTask
-            : Task.FromException(new NotSupportedException(
-                "This custom client does not expose a shutdown completion signal."));
+    Task WaitForShutdownAsync(CancellationToken cancellationToken = default);
 
     /// <summary>Stops reconnecting, fails pending work, and releases all owned resources.</summary>
     /// <param name="cancellationToken">Cancels only this caller's wait for the shared stop operation.</param>
@@ -443,21 +306,21 @@ public interface ISharpLinkClient : ISharpLinkAssemblyRegistry, IAsyncDisposable
     /// <param name="options">Metadata to attach to the proxy's calls.</param>
     /// <typeparam name="TContract">The registered RPC contract interface.</typeparam>
     RpcProxy<TContract> CreateProxy<TContract>(RpcProxyOptions? options = null) where TContract : IService
-        => throw new NotSupportedException("This client does not support prepared RPC proxies.");
+        => PreparedClientCapabilities.Proxy(this).CreateProxy<TContract>(options);
 
     /// <summary>Gets the runtime context used by this client and its contract channels.</summary>
     IRpcRuntimeContext RuntimeContext
-        => throw new NotSupportedException("This client does not expose a runtime context.");
+        => PreparedClientCapabilities.Binding(this).RuntimeContext;
 
     /// <summary>Captures the current local registration of the specified generated contract.</summary>
     RpcLocalContract GetLocalContract<TContract>() where TContract : IService
-        => throw new NotSupportedException("This client does not support local RPC contract selection.");
+        => PreparedClientCapabilities.Binding(this).GetLocalContract<TContract>();
 
     /// <summary>Captures the contract belonging to this exact registered assembly instance.</summary>
     RpcLocalContract GetLocalContract(System.Reflection.Assembly registeredAssembly, long contractId)
-        => throw new NotSupportedException("This client does not support local RPC contract selection.");
+        => PreparedClientCapabilities.Binding(this).GetLocalContract(registeredAssembly, contractId);
 
     /// <summary>Creates a local channel for the selected registration, without connecting or preparing a route.</summary>
     IRpcContractChannel CreateContractChannel(RpcLocalContract local, RpcProxyOptions? options = null)
-        => throw new NotSupportedException("This client does not support prepared RPC contract channels.");
+        => PreparedClientCapabilities.Binding(this).CreateContractChannel(local, options);
 }
