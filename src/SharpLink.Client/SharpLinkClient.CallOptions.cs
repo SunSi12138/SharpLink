@@ -165,10 +165,17 @@ internal sealed partial class SharpLinkClient
     {
         // The relative delay is itself the only wait. Own the linked lifetime
         // here instead of waiting through separate slicing and deadline frames.
-        using var linkedCancellation = LinkRetryDelayCancellation(cancellationToken);
+        if (_shutdownCts.IsCancellationRequested)
+            throw CreateConnectionClosedException("Client has stopped.");
+        // A truly pending single relative timer already registers once on the shutdown token.
+        // Keep edge cases with caller cancellation or a sub-ms delay on the linked lifetime.
+        using var linkedCancellation = cancellationToken.CanBeCanceled || delay.Ticks < TimeSpan.TicksPerMillisecond
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdownCts.Token)
+            : null;
         try
         {
-            await Task.Delay(delay, _runtimeContext.TimeProvider, linkedCancellation.Token).ConfigureAwait(false);
+            await Task.Delay(delay, _runtimeContext.TimeProvider, linkedCancellation?.Token ?? _shutdownCts.Token)
+                .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (WasRetryDelayStoppedByClient(cancellationToken))
         {
