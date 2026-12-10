@@ -65,6 +65,7 @@ public sealed class TrimText : ISharpLinkRequestInterceptor, ISharpLinkResponseI
 单业务参数保留原类型。多参数 Unary 的请求值由声明 RPC 的 Contract 程序集生成；Client 和 Server 都接收同一个公开只读 struct。
 例如 ICalculator.AddAsync(int x, int y, CancellationToken ct) 的包装是 ICalculator_AddAsync_Int32_Int32，成员是 X、Y。
 同样规则用于非重载方法；命名可能冲突的自定义或复杂类型从一开始就使用完整签名的稳定后缀，增加重载或调整声明顺序不改已有名称。
+如果可读名称已被本 Contract 程序集的现有类型或命名空间占用，生成器保留现有声明，给包装名加稳定后缀。
 只差 CancellationToken 或服务器注入上下文、却使用同一 wire 签名的重载无法派发，生成器会报错。
 
 ### 多个方法共用同一个请求类型

@@ -49,30 +49,41 @@ public partial class RpcGenerator
         // introducing this route owns the wrapper. Marked parents retain their own wrapper.
         var declaring = method.ContainingType;
         var owner = HasRpcContractAttribute(declaring) ? declaring : contract;
-        var name = GetAutomaticUnaryRequestName(owner, method, payload);
+        var shortName = owner.Name + "_" + method.Name + "_" +
+                        string.Join("_", payload.Select(static p => ShortUnaryRequestType(p.Type)));
+        // Reserve plain primitive spellings, and qualify every potentially ambiguous
+        // custom type up front so adding an overload cannot rename an existing wrapper.
+        string? suffix = null;
+        string SignatureSuffix() => suffix ??= GetUnaryRequestSignatureSuffix(owner, method);
+        var name = CanUseShortUnaryRequestName(owner, method, payload) ? shortName : shortName + "__" + SignatureSuffix();
         var namespaceParts = new Stack<string>();
         for (var current = owner.ContainingNamespace; !current.IsGlobalNamespace; current = current.ContainingNamespace)
             namespaceParts.Push(current.Name);
-        var metadataName = string.Join(".", namespaceParts.Append(name));
-        var typeName = "global::" + string.Join(".", namespaceParts.Select(EscapeIdentifier).Append(name));
         var inSource = owner.Locations.Any(static location => location.IsInSource);
-        var existing = owner.ContainingAssembly.GetTypeByMetadataName(metadataName);
-        if (inSource)
+        if (inSource ? IsOccupied(name) : !HasGeneratedWrapper(name))
         {
-            if (existing is not null)
+            // Prefer an existing declaration over the readable name. Across a
+            // ProjectReference the conflicting declaration might be internal and
+            // invisible to the consumer, so always try the same qualified fallback.
+            name = shortName + "__SharpLink_" + SignatureSuffix();
+            if (inSource ? IsOccupied(name) : !HasGeneratedWrapper(name))
             {
-                error = $"'{metadataName}' is reserved for this generated request; rename that type or use [RpcRequest]";
+                if (inSource)
+                    error = $"'{string.Join(".", namespaceParts.Append(name))}' already exists; select a request with [RpcRequest]";
+                // An external, previous-generation contract keeps its original projection.
                 return null;
             }
         }
-        else if (existing is null || !existing.GetAttributes().Any(static a =>
-                     IsAttribute(a, "System.CodeDom.Compiler", "GeneratedCodeAttribute") &&
-                     a.ConstructorArguments.Length == 2 && a.ConstructorArguments[0].Value is UnaryRequestGeneratorMarker))
-        {
-            // A previous-generation external contract keeps its existing projection.
-            // Never fabricate the parent's public type in this consuming assembly.
-            return null;
-        }
+        var typeName = "global::" + string.Join(".", namespaceParts.Select(EscapeIdentifier).Append(name));
+
+        bool IsOccupied(string candidate) => owner.ContainingNamespace.GetMembers(candidate)
+            .Any(static member => member is INamespaceSymbol or INamedTypeSymbol { Arity: 0 });
+
+        bool HasGeneratedWrapper(string candidate)
+            => owner.ContainingAssembly.GetTypeByMetadataName(string.Join(".", namespaceParts.Append(candidate)))
+                ?.GetAttributes().Any(static a =>
+                    IsAttribute(a, "System.CodeDom.Compiler", "GeneratedCodeAttribute") &&
+                    a.ConstructorArguments.Length == 2 && a.ConstructorArguments[0].Value is UnaryRequestGeneratorMarker) == true;
 
         var members = payload.Select(static p => char.ToUpperInvariant(p.Name[0]) + p.Name.Substring(1)).ToArray();
         if (members.Distinct(StringComparer.Ordinal).Count() != members.Length)
@@ -88,22 +99,17 @@ public partial class RpcGenerator
             members.ToImmutableArray(), Enumerable.Range(0, payload.Length).ToImmutableArray());
     }
 
-    private static string GetAutomaticUnaryRequestName(
+    private static bool CanUseShortUnaryRequestName(
         INamedTypeSymbol owner, IMethodSymbol method, IParameterSymbol[] payload)
-    {
-        var name = owner.Name + "_" + method.Name + "_" +
-                   string.Join("_", payload.Select(static p => ShortUnaryRequestType(p.Type)));
-        // Short CLR primitive names have a reserved, unambiguous spelling. A user type
-        // can share any custom short name, so qualify those up front: adding an overload
-        // later must not rename a wrapper that has already been published.
-        if (owner.ContainingType is null && owner.Name.IndexOf('_') < 0 && method.Name.IndexOf('_') < 0 &&
-            payload.All(static p => p.Type is INamedTypeSymbol { Arity: 0, SpecialType: not SpecialType.None }))
-            return name;
+        => owner.ContainingType is null && owner.Name.IndexOf('_') < 0 && method.Name.IndexOf('_') < 0 &&
+           payload.All(static p => p.Type is INamedTypeSymbol { Arity: 0, SpecialType: not SpecialType.None });
 
+    private static string GetUnaryRequestSignatureSuffix(INamedTypeSymbol owner, IMethodSymbol method)
+    {
         var signature = $"{StableUnaryRequestType(owner)}::{method.MetadataName}(" +
                         string.Join(",", method.Parameters.Select(static p => $"{p.RefKind}:{StableUnaryRequestType(p.Type)}")) +
                         $"):{StableUnaryRequestType(method.ReturnType)}";
-        return name + "__" + Hashing.GetSha256(signature).Substring(0, 24);
+        return Hashing.GetSha256(signature).Substring(0, 24);
     }
 
     private static string ShortUnaryRequestType(ITypeSymbol type)

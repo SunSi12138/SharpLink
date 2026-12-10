@@ -140,6 +140,103 @@ public interface IChild : ParentContracts.IParent { }
     }
 
     [Test]
+    public Task UnaryRequestNamesDoNotBreakExistingVisibleOrHiddenDeclarations()
+    {
+        const string source = """
+using SharpLink.Sdk;
+using System.Threading;
+using System.Threading.Tasks;
+namespace Occupied
+{
+    internal sealed class ICalculator_AddAsync_Int32_Int32 { }
+    namespace IStore_SaveAsync_Int32_Int32 { internal sealed class Marker { } }
+    [RpcContract]
+    public interface ICalculator : IService
+    {
+        private int AddLocally(int x, int y) => x + y;
+        ValueTask<int> AddAsync(int x, int y, CancellationToken ct);
+    }
+    [RpcService]
+    internal sealed class Calculator : ICalculator
+    {
+        public Calculator() { }
+        public ValueTask<int> AddAsync(int x, int y, CancellationToken ct) => ValueTask.FromResult(x + y);
+    }
+    [RpcContract]
+    public interface IStore : IService
+    {
+        ValueTask<int> SaveAsync(int x, int y, CancellationToken ct);
+    }
+    public static class First
+    {
+        [RpcContract]
+        public interface INested : IService
+        {
+            ValueTask<int> AddAsync(int x, int y, CancellationToken ct);
+        }
+    }
+    public static class Second
+    {
+        [RpcContract]
+        public interface INested : IService
+        {
+            ValueTask<int> AddAsync(int x, int y, CancellationToken ct);
+        }
+    }
+}
+""";
+        var abstractions = RealAbstractionsCompilationReference.Create();
+        var reference = CompileRequestContract("Occupied.Contracts", source, abstractions);
+        var consumer = GeneratorTestHarness.CreateCompilation("Occupied.Consumer", "", [abstractions, reference]);
+        var assembly = (IAssemblySymbol)consumer.GetAssemblyOrModuleSymbol(reference)!;
+        var projections = assembly.GlobalNamespace.GetNamespaceMembers().Single(ns => ns.Name == "Occupied")
+            .GetTypeMembers().Where(type => type.IsReadOnly).Select(type => type.Name).ToArray();
+        Ensure(projections.Length == 4 && projections.Distinct(StringComparer.Ordinal).Count() == 4 &&
+            projections.Count(name => name.StartsWith("INested_AddAsync_Int32_Int32__", StringComparison.Ordinal)) == 2,
+            "both contracts and both nested declarations must keep different public request projections");
+        Ensure(projections.Count(name => name.StartsWith("ICalculator_AddAsync_Int32_Int32__", StringComparison.Ordinal)) == 1 &&
+            projections.Count(name => name.StartsWith("IStore_SaveAsync_Int32_Int32__", StringComparison.Ordinal)) == 1,
+            "existing internal type and namespace owners take precedence over the readable wrapper name");
+
+        const string derived = """
+using SharpLink.Sdk;
+namespace Downstream;
+[RpcContract]
+public interface IDerived : Occupied.ICalculator { }
+""";
+        EnsureGeneratorOutputCompiles(derived, abstractions, reference);
+        var selected = projections.Single(name => name.StartsWith("ICalculator_", StringComparison.Ordinal));
+        var generated = string.Join("\n", RunGeneratorAndGetSources(derived, abstractions, reference));
+        Ensure(generated.Contains($"IRpcGeneratedUnaryClientRequest<global::Occupied.{selected}>", StringComparison.Ordinal),
+            "an external derived contract resolves the exact fallback wrapper, not the occupied short name");
+        return Task.CompletedTask;
+    }
+
+    [Test]
+    public Task NonPublicRpcContractsStillDiagnoseWithoutGeneratingPublicTypes()
+    {
+        var source = BuildSource("""
+[SharpLink.Sdk.RpcContract]
+internal interface IInternalContract : SharpLink.Sdk.IService
+{
+    ValueTask<int> AddAsync(int x, int y, CancellationToken ct);
+}
+public class Container
+{
+    [SharpLink.Sdk.RpcContract]
+    private interface IPrivateContract : SharpLink.Sdk.IService
+    {
+        ValueTask<int> AddAsync(int x, int y, CancellationToken ct);
+    }
+}
+""");
+        EnsureRuleCount(source, "SHARPLINK055", 2);
+        Ensure(!string.Join("\n", RunGeneratorAndGetSources(source)).Contains("public readonly struct", StringComparison.Ordinal),
+            "unsupported non-public contracts must not publish request types");
+        return Task.CompletedTask;
+    }
+
+    [Test]
     public Task ExplicitOperandsMapsConstructorAndMembersIndependentlyOfWireOrder()
     {
         var source = BuildSource("""
