@@ -175,19 +175,12 @@ internal sealed partial class SharpLinkServer
                             connection, callState, requestId, request.RpcDeadline,
                             serverLoopToken, moduleCancellation, requestCancellationMap);
                     }
-                    catch
+                    catch (Exception trackingError)
                     {
-                        if (scope.Context is { } failedTrackingScope)
-                        {
-                            var tail = RestoreDeferredServiceScope(invokeTask, scope.Lease, failedTrackingScope);
-                            _ = ObserveServerCallAsync(tail, default);
-                        }
-                        else
-                        {
-                            // Tracking failed before a response owner could consume the started tail.
-                            _ = AwaitDispatchAsync(invokeTask, requestId);
-                        }
-                        throw;
+                        return CompleteFailedTrackedDispatchAsync(
+                            trackingError, invokeTask, acknowledgementHandoff, writer: null,
+                            connection, requestId, requestCancellationMap, requestOwner, request.RpcDeadline,
+                            serverLoopToken, callContext, request.Metadata, method, invokeToken);
                     }
                     if ((scope.Context is not null ||
                          (acknowledgementHandoff.HasRuntimeCallScope && !invokeTask.IsCompleted)) &&
@@ -345,27 +338,13 @@ internal sealed partial class SharpLinkServer
                             connection, callState, requestId, request.RpcDeadline,
                             serverLoopToken, moduleCancellation, requestCancellationMap);
                     }
-                    catch
+                    catch (Exception trackingError)
                     {
-                        if (serviceScope.Context is { } failedTrackingScope)
-                        {
-                            // Tracking could not be established; the independent tail still joins the handler and disposal.
-                            var tail = RestoreDeferredServiceScope(invokeTask, serviceScope.Lease, failedTrackingScope);
-                            _ = ObserveServerCallAsync(tail, default);
-                        }
-                        // If response ownership cannot be established, retain the old independent
-                        // invocation observer instead of abandoning a transferred metric scope.
-                        else if (invocationHandoff.DeferredMetrics.IsEnabled)
-                        {
-                            _ = ObserveServerCallAsync(invokeTask, invocationHandoff.DeferredMetrics);
-                            invocationHandoff.DeferredMetrics = default;
-                        }
-                        else
-                        {
-                            // No deferred scope or metrics observer owns this started tail.
-                            _ = AwaitDispatchAsync(invokeTask, requestId);
-                        }
-                        throw;
+                        // The cold owner, not the caller catch, must return the writer after the tail.
+                        return CompleteFailedTrackedDispatchAsync(
+                            trackingError, invokeTask, invocationHandoff, writer,
+                            connection, requestId, requestCancellationMap, requestOwner, request.RpcDeadline,
+                            serverLoopToken, responseCallContext, request.Metadata, method, invokeToken);
                     }
                     // The pending response already owns callState. Retain the metric scope
                     // there, not in every pooled response state machine (including Meter Off).
