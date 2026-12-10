@@ -353,6 +353,57 @@ public class WakeupSignalTests
         }
     }
 
+    [Test]
+    public async Task QueuedImmediatePumpDeadlineCannotFinishARealTimerArm()
+    {
+        var work = new Queue<IThreadPoolWorkItem>();
+        var signal = new WakeupSignal(work.Enqueue);
+        var first = signal.WaitForPumpAsync(TimeProvider.System, TimeSpan.FromTicks(1));
+        Ensure(!first.IsCompleted && work.Count == 1, "the zero-due deadline is a queued contender");
+        signal.Signal();
+        Ensure(await first.ConfigureAwait(false), "a producer can still win before that work runs");
+
+        var clock = new ManualTimeProvider();
+        var delay = TimeSpan.FromTicks(1);
+        var next = signal.WaitForPumpAsync(clock, delay);
+        Ensure(clock.ActiveTimerCount == 1, "a custom provider keeps its own sub-millisecond timer");
+        work.Dequeue().Execute();
+        Ensure(!next.IsCompleted, "an old queued item cannot expire the next real-timer arm");
+        clock.Advance(delay);
+        Ensure(!await next.ConfigureAwait(false), "only its own timer may expire the next arm");
+    }
+
+    [Test]
+    public async Task ImmediatePumpDeadlineCoalescesOnlyAnExplicitlyQueuedNewArm()
+    {
+        var work = new Queue<IThreadPoolWorkItem>();
+        var signal = new WakeupSignal(work.Enqueue);
+        var first = signal.WaitForPumpAsync(TimeProvider.System, TimeSpan.Zero);
+        signal.Signal();
+        Ensure(await first.ConfigureAwait(false), "the producer claim must win the first generation");
+
+        var next = signal.WaitForPumpAsync(TimeProvider.System, TimeSpan.Zero);
+        Ensure(!next.IsCompleted && work.Count == 1, "explicit zero-due arms share at most one queued item");
+        work.Dequeue().Execute();
+        Ensure(!await next.ConfigureAwait(false), "the work must expire the new explicitly queued arm");
+
+        var idle = signal.WaitForPumpAsync();
+        Ensure(!idle.IsCompleted && work.Count == 0, "a consumed deadline must not leak into idle");
+        signal.Signal();
+        Ensure(await idle.ConfigureAwait(false), "the idle arm still requires a real signal");
+    }
+
+    [Test]
+    public async Task LatchedSignalDoesNotScheduleAnImmediatePumpDeadline()
+    {
+        var work = new Queue<IThreadPoolWorkItem>();
+        var signal = new WakeupSignal(work.Enqueue);
+        signal.Signal();
+        var wait = signal.WaitForPumpAsync(TimeProvider.System, TimeSpan.Zero);
+        Ensure(wait.IsCompletedSuccessfully && await wait.ConfigureAwait(false), "the latched producer wins");
+        Ensure(work.Count == 0, "an already won arm requires no deadline work");
+    }
+
     private static void VerifyTimedPumpRegistration(bool deadlineWins, bool late)
     {
         var signal = new WakeupSignal();

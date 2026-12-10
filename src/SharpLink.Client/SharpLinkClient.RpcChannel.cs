@@ -198,6 +198,14 @@ internal sealed partial class SharpLinkClient
         scoped Span<EndpointRetrySelectionState> retrySelection,
         AttemptOutcomeState? attemptOutcome,
         NStudyPreparedSite prepared)
+        => GetReadyConnectionOrAdmissionDenial(method, retrySelection, attemptOutcome, prepared, deferFixedDenial: false)!;
+
+    private ClientConnection? GetReadyConnectionOrAdmissionDenial(
+        RpcMethodDescriptor method,
+        scoped Span<EndpointRetrySelectionState> retrySelection,
+        AttemptOutcomeState? attemptOutcome,
+        NStudyPreparedSite prepared,
+        bool deferFixedDenial)
     {
         // Reached only by a remote continuation, not by a local interceptor result.
         if (ReferenceEquals(prepared, NStudyPreparedSite.Unprepared))
@@ -206,7 +214,7 @@ internal sealed partial class SharpLinkClient
         if (_cluster is not null)
             return !prepared.IsBalanced
                 ? ReserveClusterPreparedSite(prepared, attemptOutcome)
-                : _cluster.GetReadyConnection(method, retrySelection, attemptOutcome, prepared: prepared);
+                : _cluster.GetReadyConnection(method, retrySelection, attemptOutcome, prepared: prepared)!;
 
         if (attemptOutcome is null || _fixedEndpoint is null || ReadyConnectionCount == 0)
             return ReservePreparedSite(prepared);
@@ -217,7 +225,11 @@ internal sealed partial class SharpLinkClient
             ActiveClientCallCount,
             generation: 0);
         if (!attemptOutcome.TryAcquire(candidate))
-            throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The configured endpoint admission policy rejected the endpoint.");
+        {
+            if (deferFixedDenial)
+                return null;
+            throw CreateFixedAdmissionRejection();
+        }
         try
         {
             return ReservePreparedSite(prepared);
@@ -228,6 +240,9 @@ internal sealed partial class SharpLinkClient
             throw;
         }
     }
+
+    private static SharpLinkException CreateFixedAdmissionRejection()
+        => new(SharpLinkErrorCode.Unavailable, "The configured endpoint admission policy rejected the endpoint.");
 
     private ClientConnection ReserveClusterPreparedSite(NStudyPreparedSite prepared, AttemptOutcomeState? outcome)
     {

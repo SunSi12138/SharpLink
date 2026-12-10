@@ -365,6 +365,22 @@ public partial class RpcGenerator
         defaultSeverity: DiagnosticSeverity.Error,
         isEnabledByDefault: true);
 
+    private static readonly DiagnosticDescriptor InvalidUnaryRequestProjectionRule = new(
+        id: "SHARPLINK065",
+        title: "Typed Unary Request Is Invalid",
+        messageFormat: "RPC method '{0}' has an invalid typed request: {1}",
+        category: "SharpLink.Generator",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor ConflictingWireOverloadsRule = new(
+        id: "SHARPLINK066",
+        title: "RPC Overloads Share a Wire Identity",
+        messageFormat: "RPC method '{0}' cannot be routed: {1}",
+        category: "SharpLink.Generator",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
     private static DiagnosticDescriptor AdapterRule(string id, string title)
         => new(
             id: id,

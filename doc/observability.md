@@ -14,6 +14,128 @@ Server interceptor 可做授权、审计、租户策略或异常边界。带响�
 
 Interceptor 按注册顺序进入、逆序退出。不要在单例 interceptor 中保存某次调用 context；context 生命周期只覆盖调用。
 
+## 全局强类型拦截器
+
+Client 和 Server 使用同一组接口。只需要改请求或成功响应时，分别用 `AddRequestInterceptor` 或
+`AddResponseInterceptor`；需要等待、短路或同时处理两端时，用 `AddTypedInterceptor`。
+配置对该实例的所有生成式 RPC 生效，不改 RPC 契约，也不逐方法注册。
+
+```csharp
+using System.Runtime.CompilerServices;
+using SharpLink.Abstractions;
+
+// Both builders expose the same three typed registration methods.
+clientBuilder.AddRequestInterceptor(new TrimText())
+    .AddTypedInterceptor(new Forward())
+    .AddResponseInterceptor(new TrimText());
+serverBuilder.AddResponseInterceptor(new TrimText());
+
+public sealed class Forward : ISharpLinkInterceptor
+{
+    public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+        TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+        => next.InvokeAsync(request);
+}
+
+public sealed class TrimText : ISharpLinkRequestInterceptor, ISharpLinkResponseInterceptor
+{
+    public TRequest OnRequest<TRequest>(TRequest request, SharpLinkUnaryCallContext context) => Trim(request);
+    public TResponse OnResponse<TResponse>(TResponse response, SharpLinkUnaryCallContext context) => Trim(response);
+
+    private static T Trim<T>(T value)
+    {
+        if (typeof(T) == typeof(string))
+        {
+            ref var text = ref Unsafe.As<T, string?>(ref value);
+            text = text?.Trim();
+        }
+        return value;
+    }
+}
+```
+
+请求 hook 同步返回原请求或同类型替换，框架自动继续。响应 hook 只处理下游正常返回的业务结果，自动返回原值或同类型替换；
+不接收错误、已取消或超过期限的结果，也不接收 ACK 或 OneWay 的完成信号。混合注册时按注册顺序进入、逆序返回。已进入的外层
+响应 hook 可以处理成功的本地短路结果；短路之后的内层不会进入。
+
+只有通用 around 接口有 `next`。由实现者保证本阶段结束前最多调用一次，并返回或等待其结果。
+所有接口使用相同的只读调用上下文，替换 payload 不会改写原方法、metadata、取消令牌或期限。
+`AddUnaryInterceptor` 仍只匹配 Unary/ACK，按注册位置进入同一条链；旧 `AddInterceptor` 的鉴权、审计等仍在外层，拒绝时不进入内层。
+
+单个非流业务参数保留原类型。多个非流业务参数由声明 RPC 的 Contract 程序集生成请求值；Client 和 Server 接收同一个公开只读 struct。
+例如 ICalculator.AddAsync(int x, int y, CancellationToken ct) 的包装是 ICalculator_AddAsync_Int32_Int32，成员是 X、Y。
+同样规则用于非重载方法；命名可能冲突的自定义或复杂类型从一开始就使用完整签名的稳定后缀，增加重载或调整声明顺序不改已有名称。
+如果可读名称已被本 Contract 程序集的现有类型或命名空间占用，生成器保留现有声明，给包装名加稳定后缀。
+只差 CancellationToken 或服务器注入上下文、却使用同一 wire 签名的重载无法派发，生成器会报错。
+
+### 多个方法共用同一个请求类型
+
+需要让一个请求 hook 以同一类型处理多个 RPC 时，在声明的方法上显式选用同一个公开 readonly struct：
+
+~~~csharp
+using SharpLink.Sdk;
+
+public readonly record struct Operands(int X, int Y);
+
+[RpcContract]
+public interface IArithmetic : IService
+{
+    [RpcRequest(typeof(Operands))]
+    ValueTask<int> AddAsync(int x, int y, CancellationToken ct);
+
+    [RpcRequest(typeof(Operands))]
+    ValueTask<int> MultiplyAsync(int x, int y, CancellationToken ct);
+}
+~~~
+
+生成器用不区分大小写的名称一一绑定业务参数与公开可读成员，并校验类型和唯一的公开构造器。
+每端只在当前调用有匹配的整次拦截器时构造该类型；仅有逐消息 hook 不会触发显式请求构造。
+RPC 签名、编解码顺序及方法标识不变；不标注的方法不会按共有形状自动合并。可取消令牌与调用上下文始终独立传递。
+要读写值类型，先检查 typeof(TRequest) == typeof(Operands)，再在匹配分支将其按精确类型解释；
+不要把泛型值转换为 object。
+
+已经支持强类型投影、但还没有共享包装的 Contract 可继续调用，拦截器仍看到原有的本地投影。需要共享 CLR 包装时重新生成声明
+Contract，不在消费者重复生成。更早的生成产物继续按原有 ABI 兼容检查处理。新旧对端的包装选择不影响 wire。
+
+### 只匹配某个类型，或在运行时调整链
+
+`Request<TRequest>` 和 `Response<TResponse>` 仅匹配相同 CLR 类型。
+`AroundRequest<TRequest>`、`AroundResponse<TResponse>` 和 `Around<TRequest,TResponse>`
+分别固定请求、响应或两者。注册仍是全局的：所有使用 `Operands` 的生成方法都复用同一项。
+
+~~~csharp
+var transform = SharpLinkInterceptorRegistration.Request(new NormalizeOperands());
+serverBuilder.AddTypedInterceptorRegistration(transform);
+
+// 已构建的 Client 或 Server 也可以发布新的配置。
+var id = client.TypedInterceptors.Add(transform);
+client.TypedInterceptors.SetEnabled(id, false);
+client.TypedInterceptors.SetEnabled(id, true);
+
+public sealed class NormalizeOperands : ISharpLinkRequestInterceptor<Operands>
+{
+    public Operands OnRequest(Operands request, SharpLinkUnaryCallContext context)
+        => request with { X = Math.Max(0, request.X) };
+}
+~~~
+
+`Move`、`Replace(id, …)`、`Remove` 按注册 ID 操作，同一个定义可有多个 ID。
+`GetSnapshot()` 返回包括已停用项的只读顺序；`Replace(registrations)`、`Clear()` 替换整链。
+每端只为一次 RPC 捕获一次快照。修改只影响该端之后受理的新调用，不切换在途回调或同一流后续消息。
+
+### 流式调用：区分整次调用与每条消息
+
+- 整次调用的请求值包含非流业务参数。请求流仍由原来的 producer 和 transport 持有。
+- Client Streaming 的结果是服务方法返回的值。Server Streaming 与 Duplex 的整次结果是 `IAsyncEnumerable<T>`，
+  可包装或替换；这一步不代表消息已发完。Client 上调用 `next` 得到未枚举的下游结果；替换它不会启动无人消费的远端流。
+- `RequestMessages` 和 `ResponseMessages` 分别注册请求项和响应项转换，可以开放泛型，也可以只匹配一个确切项类型。
+  前者按注册顺序，后者按逆序。它们不取得 `next`，只在原 producer 或 consumer 取到该项时运行，不单独缓冲。
+  逐消息 hook 仍受调用的期限和取消约束，但不会对已受理的流重新做认证；过期凭据仍无法发起新调用。
+- ACK 和 OneWay 不进入整次响应 hook；around 拿到的是 `SharpLinkNoResponse` 完成标记。OneWay 仍仅等待本地完成，
+  有流输入时可改写请求项，不会增加远端确认。
+
+未重新生成的流式 stub 不支持这套强类型策略。如果存在适用策略，旧生成产物会提示重新生成，避免静默跳过策略。
+
 ## 业务异常
 
 默认未知服务异常映射为 `Internal` 和安全消息。`IRpcExceptionMapper` 可根据 Server context 返回具体 `SharpLinkException`。Mapper 本身抛错不会破坏 session 写路径，框架退回安全 `Internal`。

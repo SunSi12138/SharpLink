@@ -86,12 +86,13 @@ internal sealed partial class SharpLinkClient
                 StartAsync,
                 WaitForRecoveryAsync);
 
-        public ClientConnection GetReadyConnection(
+        public ClientConnection? GetReadyConnection(
             RpcMethodDescriptor? method,
             scoped Span<EndpointRetrySelectionState> retrySelection,
             AttemptOutcomeState? attemptOutcome,
             bool reserveCall = true,
-            NStudyPreparedSite? prepared = null)
+            NStudyPreparedSite? prepared = null,
+            bool deferAdmissionDenial = false)
         {
             var snapshot = _current.SelectionSnapshot;
             var selectionPolicy = _current.CaptureSelectionPolicy();
@@ -111,6 +112,8 @@ internal sealed partial class SharpLinkClient
             if (!retrySelection.IsEmpty)
                 excluded |= retrySelection[0].GetExcludedMask(snapshot, endpoints.Length, unprepared);
             var all = endpoints.Length == 64 ? ulong.MaxValue : (1UL << endpoints.Length) - 1;
+            var policyDenied = false;
+            var reservationMissed = false;
             for (var attempt = 0; attempt < endpoints.Length; attempt++)
             {
                 if (prepared is not null && excluded == all)
@@ -144,6 +147,7 @@ internal sealed partial class SharpLinkClient
                 var candidate = snapshot.Candidates[selectedIndex];
                 if (method is not null && attemptOutcome is not null && !attemptOutcome.TryAcquire(candidate))
                 {
+                    policyDenied = true;
                     if (!retrySelection.IsEmpty)
                         retrySelection[0].Exclude(snapshot, selectedIndex);
                     excluded |= 1UL << selectedIndex;
@@ -160,6 +164,7 @@ internal sealed partial class SharpLinkClient
                         EnsureExpansion(endpoint);
                     return connection;
                 }
+                reservationMissed = true;
                 attemptOutcome?.CompleteWithoutPending(
                     PendingCallCompletionReason.ConnectionClosed,
                     CreateConnectionClosedException("The selected dynamic endpoint connection is no longer ready."));
@@ -168,7 +173,9 @@ internal sealed partial class SharpLinkClient
             }
 
             SharpLinkTelemetry.RecordSelectionFailure("no_admitted_connection");
-            throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "No SharpLink endpoint connection is ready.");
+            if (deferAdmissionDenial && policyDenied && !reservationMissed)
+                return null;
+            throw CreateUnadmittedClusterException();
         }
 
         public void MarkConnectionDraining(ClientConnection connection)
