@@ -8,13 +8,6 @@ internal sealed partial class SharpLinkServer
     // have crossed the queue and the exact registration has admitted execution.
     private readonly record struct InvocationMethod(RpcMethodDescriptor Descriptor, RpcMetricIdentity MetricIdentity);
 
-    private struct ServiceInvocationHandoff
-    {
-        internal SharpLinkTelemetry.CallScope DeferredMetrics;
-        internal PendingServiceScope DeferredStaticScope;
-        internal bool HasStaticCallScope;
-    }
-
     private ValueTask InvokeServiceAsync(
         ServerConnectionState connection,
         RpcSession session,
@@ -207,21 +200,6 @@ internal sealed partial class SharpLinkServer
             hasRequestStreams,
             invocationMethod,
             inputDrain);
-    }
-
-    private static async ValueTask DisposeUnusedAcquisitionAsync(
-        ValueTask<ServiceLease> acquisition, Exception failure)
-    {
-        try
-        {
-            var lease = await acquisition.ConfigureAwait(false);
-            await lease.DisposeAsync().ConfigureAwait(false);
-        }
-        catch (Exception exception)
-        {
-            throw new AggregateException(failure, exception);
-        }
-        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
     }
 
     private static async ValueTask CompleteDynamicInputAsync(

@@ -4,6 +4,28 @@ namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
 {
+    private struct ServiceInvocationHandoff
+    {
+        internal SharpLinkTelemetry.CallScope DeferredMetrics;
+        internal PendingServiceScope DeferredStaticScope;
+        internal bool HasStaticCallScope;
+    }
+
+    private static async ValueTask DisposeUnusedAcquisitionAsync(
+        ValueTask<ServiceLease> acquisition, Exception failure)
+    {
+        try
+        {
+            var lease = await acquisition.ConfigureAwait(false);
+            await lease.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            throw new AggregateException(failure, exception);
+        }
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+    }
+
     private readonly record struct PendingServiceScope(ServiceLease Lease, ExecutionContext? Context);
     private readonly record struct StaticScopeLaunch(ValueTask Invocation, PendingServiceScope Scope = default);
 
