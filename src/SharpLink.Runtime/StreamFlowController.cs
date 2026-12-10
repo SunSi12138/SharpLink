@@ -216,7 +216,8 @@ internal sealed partial class StreamFlowController
                     throw abortException;
                 if (state.Completed)
                     throw CreateStreamClosedException();
-                if (_waiters.Count == 0 && CanReserve(state.Credit, _sendConnectionCredit, encodedBytes))
+                if (CanReserve(state.Credit, _sendConnectionCredit, encodedBytes) &&
+                    (_waiters.Count == 0 || (allowSizedCreditSlot && AllPredecessorsBlockedOnOtherStreams(key))))
                 {
                     Reserve(state, encodedBytes);
                     return ValueTask.CompletedTask;

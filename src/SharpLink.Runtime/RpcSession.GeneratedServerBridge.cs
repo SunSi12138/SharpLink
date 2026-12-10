@@ -438,8 +438,7 @@ internal sealed partial class RpcSession
         var ownsWriter = true;
         try
         {
-            writer = RuntimeContext.Buffers.Rent(
-                checked(ProtocolV2Constants.HeaderBytes + NegotiatedMaxFramePayloadBytes + 4));
+            writer = RentSizedStreamItemFrameWriter(encodedBytes);
             using (writer.BeginPacketScope(
                        ProtocolV2FrameType.StreamData,
                        ProtocolV2FrameFlags.None,

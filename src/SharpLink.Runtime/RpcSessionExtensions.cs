@@ -276,7 +276,9 @@ internal static class RpcSessionExtensions
         internal void SendWindowUpdate(long requestId, ushort streamId, int credit)
         {
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(credit);
-            var writer = session.RentFrameWriter();
+            var writer = session.RuntimeContext.Buffers.RentForKnownFrame(
+                checked(ProtocolV2Constants.HeaderBytes + session.NegotiatedMaxFramePayloadBytes),
+                ProtocolV2Constants.HeaderBytes + sizeof(ushort) + sizeof(uint));
             var ownsWriter = true;
             try
             {

@@ -16,6 +16,76 @@ public sealed class DirectionalSizedCreditSlotTests
     private static readonly FieldInfo SlotCharge = typeof(StreamFlowController).GetField("_chargedSizedCreditSlots", PrivateInstance)!;
 
     [Test]
+    public async Task LongStreamBlockedQueueKeepsOrdinaryAdmissionAndAllOldReceipts()
+    {
+        var f = new StreamFlowController(4, 1024, 64, maxConcurrentStreams: 24);
+        var pending = new ValueTask[16];
+        for (ushort dir = 0; dir < pending.Length; dir++)
+        {
+            await Take(f, 1, dir, 4);
+            pending[dir] = Take(f, 1, dir, 1);
+        }
+        var later = Take(f, 2, 0, 1);
+        Ensure(later.IsCompletedSuccessfully && Owner(later) is Task &&
+            f.PendingSendCreditWaiterCount == pending.Length, "long queues must take the unchanged ordinary path");
+        await later;
+        for (ushort dir = 0; dir < pending.Length; dir++)
+        {
+            Ensure(!pending[dir].IsCompleted, "later tail must not complete a stream-blocked predecessor");
+            f.ApplyWindowUpdate(1, dir, 4);
+            await pending[dir];
+        }
+    }
+
+    [Test]
+    public async Task OlderWaiterWokenDuringEligibilityLookupHasPriorityOverTheNewTail()
+    {
+        var f = new StreamFlowController(8, 16, 1024, maxConcurrentStreams: 8);
+        await Take(f, 1, 1, 8);
+        await Take(f, 2, 1, 8);
+        var older = Take(f, 1, 2, 8);
+        Ensure(!older.IsCompleted, "old direction must first wait for connection credit");
+        var registration = new OutputRegistration(f, () => f.ApplyWindowUpdate(1, 1, 8));
+        var tail = f.AcquireSendCreditAsync(3, 1, 4, default, allowSizedCreditSlot: false, registration);
+        Ensure(registration.Reads == 1 && older.IsCompletedSuccessfully && !tail.IsCompleted,
+            "the unlocked eligibility lookup cannot let a late direction steal a newly woken grant");
+        await older;
+        f.ApplyWindowUpdate(2, 1, 8);
+        await tail;
+    }
+
+    [Test]
+    public async Task ReadySiblingReturnsInlineOnlyPastIndependentlyStreamBlockedDirections()
+    {
+        var f = new StreamFlowController(8, 32, 1024, maxConcurrentStreams: 8);
+        await Take(f, 1, 1, 8);
+        var left = Take(f, 1, 1, 8);
+        var right = Take(f, 1, 2, 4);
+        Ensure(!left.IsCompleted && right.IsCompletedSuccessfully && Owner(right) is null &&
+            f.PendingSendCreditWaiterCount == 1, "ready sibling must not buy a Task or release old credit");
+        await right;
+        f.ApplyWindowUpdate(1, 1, 8);
+        await left;
+    }
+
+    [Test]
+    public async Task ReadySiblingNeverBypassesConnectionBlockedPredecessorBehindAStreamBlockedHead()
+    {
+        var f = new StreamFlowController(8, 16, 1024, maxConcurrentStreams: 8);
+        await Take(f, 1, 1, 8);
+        var left = Take(f, 1, 1, 8); // exhausted stream; eight connection bytes remain
+        var large = Take(f, 2, 1, 12); // connection credit is insufficient
+        var small = Take(f, 3, 1, 4);
+        Ensure(!left.IsCompleted && !large.IsCompleted && !small.IsCompleted, "connection FIFO must win");
+        f.ApplyWindowUpdate(1, 1, 8);
+        await left;
+        Ensure(!small.IsCompleted, "smaller tail bypassed older connection wait");
+        f.ApplyWindowUpdate(1, 1, 8);
+        await large;
+        await small;
+    }
+
+    [Test]
     public void GrantBatchDoesNotMakeYWaitForOldXCancellationCallback()
     {
         var flow = new StreamFlowController(8, 8, 1024, maxConcurrentStreams: 8);
