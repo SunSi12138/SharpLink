@@ -71,15 +71,35 @@ public sealed class SharpLinkMultiClusterStatusQueryTests : SharpLinkMultiCluste
     }
 
     [Test]
-    public void ScopedObservationsMustBeImplementedWithoutFallingBackToAggregateConnectivity()
+    public async Task CancellingOneScopedWaitMustNotCancelTheChildOrWaitForOtherClusters()
     {
-        var contract = typeof(ISharpLinkMultiClusterClient);
-        Ensure(contract.GetMethod(nameof(ISharpLinkMultiClusterClient.WaitForReadyAsync),
-            [typeof(SharpLinkClusterKey), typeof(CancellationToken)])?.IsAbstract == true,
-            "a scoped wait cannot silently start or join every child connection");
-        Ensure(contract.GetMethod(nameof(ISharpLinkMultiClusterClient.GetClusterRuntimeState))?.IsAbstract == true &&
-               contract.GetMethod(nameof(ISharpLinkMultiClusterClient.GetClusterReadiness))?.IsAbstract == true &&
-               contract.GetMethod(nameof(ISharpLinkMultiClusterClient.TryGetClusterStatus))?.IsAbstract == true,
-            "third-party coordinators must implement the distinct status domains and presence result");
+        var orders = new ControlledMutationTransportFactory(blockConnect: true);
+        var other = new ControlledMutationTransportFactory(blockConnect: true);
+        await using var client = CreateStaticBuilder()
+            .AddCluster("orders", child => child.UseTransport(orders))
+            .AddCluster("other", child => child.UseTransport(other), slot => slot.AllowDynamicContracts = true)
+            .Build();
+        await client.StartAsync();
+        await Task.WhenAll(orders.ConnectStarted.Task, other.ConnectStarted.Task).WaitAsync(RaceCoordinationTimeout);
+
+        using var caller = new CancellationTokenSource();
+        var cancelled = client.WaitForReadyAsync("orders", caller.Token).AsTask();
+        var survivor = client.WaitForReadyAsync("orders").AsTask();
+        Ensure(!cancelled.IsCompleted && !survivor.IsCompleted, "both callers must actually wait");
+        caller.Cancel();
+        var failure = await CaptureExceptionAsync(cancelled.WaitAsync(RaceCoordinationTimeout));
+        Ensure(failure is OperationCanceledException cancelledBy && cancelledBy.CancellationToken == caller.Token,
+            "only the first caller's token should cancel its wait");
+        Ensure(!survivor.IsCompleted, "the second caller must remain attached to the selected child");
+        orders.ReleaseConnect();
+        await survivor.WaitAsync(RaceCoordinationTimeout);
+
+        Ensure(client.GetClusterReadiness("orders") == SharpLinkReadinessState.Ready &&
+               client.GetClusterReadiness("other") == SharpLinkReadinessState.NotReady &&
+               client.Readiness == SharpLinkReadinessState.Degraded,
+            "the scoped wait must not wait for another child or claim the aggregate is ready");
+        await client.StopAsync();
+        await client.WaitForShutdownAsync().WaitAsync(RaceCoordinationTimeout);
+        Ensure(orders.DisposeCount == 1 && other.DisposeCount == 1, "stop must return both transports exactly once");
     }
 }
