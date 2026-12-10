@@ -534,6 +534,9 @@ public sealed class SharpLinkClientDeadlinePublicationTests
             transport,
             builder => builder.UseTimeProvider(timeProvider));
         await client.ConnectAsync();
+        // The startup heartbeat and Bind use different send queues.
+        Ensure(await transport.Connection.TryWaitForSentPacket(ProtocolV2FrameType.Ping, TimeSpan.FromSeconds(5)),
+            "consume the startup heartbeat before preparing the request-only stall");
         var prepared = await PrepareCallAsync(client, transport);
 
         var timeout = TimeSpan.FromSeconds(useSystemClock ? 1 : 5);
