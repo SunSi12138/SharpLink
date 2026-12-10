@@ -4,10 +4,6 @@ namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
 {
-    // Created only at invocation entry, after the scalar dispatch/admission facts
-    // have crossed the queue and the exact registration has admitted execution.
-    private readonly record struct InvocationMethod(RpcMethodDescriptor Descriptor, RpcMetricIdentity MetricIdentity);
-
     private enum InvocationObservation : byte { Ordinary, PayloadMetricsHandoff, LeaseAwaited }
 
     private ValueTask InvokeServiceAsync(
@@ -22,10 +18,10 @@ internal sealed partial class SharpLinkServer
         CancellationToken cancellationToken,
         SharpLinkCallContextSnapshot? context,
         RpcDeadline deadline = default, SharpLinkMetadata? metadata = null)
-        => InvokeServiceWithMetricsHandoffAsync(connection, session, facts, binding, callState, requestId,
+        => InvokeServiceWithResponseHandoffAsync(connection, session, facts, binding, callState, requestId,
             arguments, output, cancellationToken, context, out _, allowMetricsHandoff: false, deadline, metadata);
 
-    private ValueTask InvokeServiceWithMetricsHandoffAsync(
+    private ValueTask InvokeServiceWithResponseHandoffAsync(
         ServerConnectionState connection,
         RpcSession session,
         NStudyMethodFacts facts,
@@ -36,11 +32,12 @@ internal sealed partial class SharpLinkServer
         IRpcByteBufferWriter? output,
         CancellationToken cancellationToken,
         SharpLinkCallContextSnapshot? context,
-        out SharpLinkTelemetry.CallScope deferredMetrics,
+        out ServiceInvocationHandoff handoff,
         bool allowMetricsHandoff,
-        RpcDeadline deadline = default, SharpLinkMetadata? metadata = null)
+        RpcDeadline deadline = default, SharpLinkMetadata? metadata = null,
+        bool allowScopedContinuation = false, bool allowRuntimeScopedContinuation = false)
     {
-        deferredMetrics = default;
+        handoff = default;
         var methodDescriptor = facts.Descriptor;
         var authentication = context is null ? connection.AuthenticationContext : context.Authentication;
         if (authentication?.IsExpired() == true)
@@ -75,16 +72,15 @@ internal sealed partial class SharpLinkServer
             callState.AttachExecutionLease(executionLease);
         }
 
-        var execute = registration.GetNStudyExecutor(facts.ExecutorSlot);
-        var invocationMethod = new InvocationMethod(methodDescriptor, registration.GetNStudyMetricIdentity(facts.ExecutorSlot));
+        var invocationMethod = CaptureTypedInvocation(in facts, registration, out var execute);
         if (registration.TryGetStaticSingleton(connection.GeneratedBridge, requestId, out var singleton))
             return InvokeServiceTrackedAsync(execute, singleton, session, connection.GeneratedBridge,
-                requestId, arguments, output, cancellationToken, context, invocationMethod, out deferredMetrics,
+                requestId, arguments, output, cancellationToken, context, invocationMethod, out handoff.DeferredMetrics,
                 allowMetricsHandoff && output is not null && methodDescriptor.Kind == RpcMethodKind.Unary &&
                     context is not SharpLinkServerInvocationContext
                     ? InvocationObservation.PayloadMetricsHandoff
                     : InvocationObservation.Ordinary,
-                context is not null ? default : facts.UsesCallContextValue
+                context is not null ? default : facts.UsesCallContextValue || invocationMethod.TypedInterceptors is not null
                     ? new RpcGeneratedEntryDeadline(new SharpLinkCallContextValue(session.Id, authentication,
                         metadata, deadline, _runtimeContext.TimeProvider))
                     : new RpcGeneratedEntryDeadline(deadline, _runtimeContext.TimeProvider));
@@ -177,9 +173,32 @@ internal sealed partial class SharpLinkServer
                 inputDrain);
         }
 
+        var lease = acquisition.Result;
+        if ((allowScopedContinuation || allowRuntimeScopedContinuation) &&
+            registration.Lifetime == SharpLinkServiceLifetime.Call && lease.RequiresDisposal &&
+            !hasRequestStreams && inputDrain.IsEmpty && !ExecutionContext.IsFlowSuppressed() &&
+            !registration.ContractType.IsCollectible && !lease.Service.GetType().IsCollectible)
+        {
+            var runtimeScope = registration.HasModule;
+            if (runtimeScope
+                ? allowRuntimeScopedContinuation && invocationMethod.TypedInterceptors is null &&
+                  callState is not null && executionLease.IsAcquired &&
+                  registration.Module is { Assembly.IsCollectible: false }
+                : allowScopedContinuation)
+            {
+                var started = StartScopedCallWithLeaseAsync(execute, lease, session, connection.GeneratedBridge,
+                    requestId, arguments, output, cancellationToken, context, invocationMethod).GetAwaiter().GetResult();
+                handoff.DeferredServiceScope = started.Scope;
+                var hasScopeTail = started.Scope.Context is not null || !started.Invocation.IsCompleted;
+                handoff.HasStaticCallScope = !runtimeScope && hasScopeTail;
+                handoff.HasRuntimeCallScope = runtimeScope && hasScopeTail;
+                return started.Invocation;
+            }
+        }
+
         return InvokeAcquiredServiceAsync(
             execute,
-            acquisition.Result,
+            lease,
             session,
             connection.GeneratedBridge,
             requestId,
@@ -190,22 +209,6 @@ internal sealed partial class SharpLinkServer
             hasRequestStreams,
             invocationMethod,
             inputDrain);
-
-    }
-
-    private static async ValueTask DisposeUnusedAcquisitionAsync(
-        ValueTask<ServiceLease> acquisition, Exception failure)
-    {
-        try
-        {
-            var lease = await acquisition.ConfigureAwait(false);
-            await lease.DisposeAsync().ConfigureAwait(false);
-        }
-        catch (Exception exception)
-        {
-            throw new AggregateException(failure, exception);
-        }
-        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
     }
 
     private static async ValueTask CompleteDynamicInputAsync(
@@ -361,8 +364,9 @@ internal sealed partial class SharpLinkServer
             ValueTask invocation;
             try
             {
+                var invocationEntry = entryDeadline.WithTypedInterceptors(method.TypedInterceptors);
                 invocation = InvokeServiceCoreAsync(execute, service, session, generatedBridge,
-                    requestId, arguments, output, cancellationToken, context, methodDescriptor, in entryDeadline);
+                    requestId, arguments, output, cancellationToken, context, methodDescriptor, in invocationEntry);
             }
             catch (Exception exception) when (inputOwner is not null)
             {
@@ -385,13 +389,14 @@ internal sealed partial class SharpLinkServer
                 deferredMetrics = telemetry;
                 return invocation;
             }
-            // The lease helper always consumes this private receipt before finishing cleanup.
-            // No dispatch error path, singleton caller or public handle can abandon it.
+
+            // Only the existing service-lease helper privately joins this receipt
+            // before returning its scope. A response or public handle cannot abandon it.
             if (observation == InvocationObservation.LeaseAwaited &&
-                methodDescriptor.Kind == RpcMethodKind.Unary &&
-                context is not SharpLinkServerInvocationContext &&
-                telemetry.HasCurrentFullActivity && !invocation.IsCompleted &&
-                !ExecutionContext.IsFlowSuppressed() && !service.GetType().IsCollectible)
+                methodDescriptor.Kind == RpcMethodKind.Unary && method.TypedInterceptors is null &&
+                context is not SharpLinkServerInvocationContext && !invocation.IsCompleted &&
+                !ExecutionContext.IsFlowSuppressed() && telemetry.HasCurrentFullActivity &&
+                !service.GetType().IsCollectible)
             {
                 return ObserveLeasedSampledServerCallAsync(invocation, telemetry);
             }
@@ -442,7 +447,9 @@ internal sealed partial class SharpLinkServer
                 output,
                 cancellationToken,
                 context,
-                method, out _, InvocationObservation.LeaseAwaited).ConfigureAwait(false);
+                method, out _, lease.RequiresDisposal
+                    ? InvocationObservation.LeaseAwaited
+                    : InvocationObservation.Ordinary).ConfigureAwait(false);
         }
         catch (Exception exception)
         {
@@ -522,7 +529,8 @@ internal sealed partial class SharpLinkServer
             arguments,
             output,
             cancellationToken,
-            (SharpLinkServerInvocationContext)context!);
+            (SharpLinkServerInvocationContext)context!,
+            entryDeadline.TypedInterceptors);
 
         // Validation and copying can fail before there is an invocation to observe.
         return launch.IsCompletedSuccessfully ? launch.Result : new ValueTask(launch.AsTask());
@@ -543,7 +551,7 @@ internal sealed partial class SharpLinkServer
         ReadOnlySequence<byte> arguments,
         IRpcByteBufferWriter? output,
         CancellationToken cancellationToken,
-        SharpLinkServerInvocationContext context)
+        SharpLinkServerInvocationContext context, RpcGeneratedUnaryInterceptors? typedInterceptors)
     {
         var length = checked((int)arguments.Length);
         var maxArgumentsBytes = session.NegotiatedMaxFramePayloadBytes;
@@ -574,7 +582,8 @@ internal sealed partial class SharpLinkServer
                 ownedArguments,
                 output,
                 cancellationToken,
-                context);
+                context,
+                typedInterceptors);
 
             if (invocation.IsCompletedSuccessfully)
             {
@@ -619,10 +628,11 @@ internal sealed partial class SharpLinkServer
         ReadOnlySequence<byte> arguments,
         IRpcByteBufferWriter? output,
         CancellationToken cancellationToken,
-        SharpLinkServerInvocationContext context)
+        SharpLinkServerInvocationContext context, RpcGeneratedUnaryInterceptors? typedInterceptors)
     {
         var timeProvider = _runtimeContext.TimeProvider;
         context.InterceptorExecutor = execute;
+        context.InterceptorTypedInterceptors = typedInterceptors;
         context.InterceptorService = service;
         context.InterceptorGeneratedBridge = generatedBridge;
         context.InterceptorArguments = arguments;
@@ -651,6 +661,7 @@ internal sealed partial class SharpLinkServer
         {
             context.Elapsed = timeProvider.GetElapsedTime(context.InterceptorStarted);
             context.InterceptorExecutor = null;
+            context.InterceptorTypedInterceptors = null;
             context.InterceptorService = null;
             context.InterceptorGeneratedBridge = null;
             context.InterceptorArguments = default;

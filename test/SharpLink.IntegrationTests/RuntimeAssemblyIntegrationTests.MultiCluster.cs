@@ -77,7 +77,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
         child.ReleaseConnect();
         await survivingWaiter.WaitAsync(TimeSpan.FromSeconds(2));
-        Ensure(client.State == SharpLinkMultiClusterState.Ready,
+        Ensure(child.ClusterState == SharpLinkClusterState.Ready && client.LifecycleState == SharpLinkClientLifecycleState.Created,
             "shared connect reaches ready after the first caller cancels its wait");
     }
 
@@ -100,7 +100,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         child.ReleaseConnect();
         await EnsureCancelledAsync(connecting.WaitAsync(TimeSpan.FromSeconds(2)),
             "connect that was cancelled by coordinator shutdown");
-        Ensure(client.State == SharpLinkMultiClusterState.Stopped,
+        Ensure(client.LifecycleState == SharpLinkClientLifecycleState.Stopped,
             "a post-stop child connect completion must not overwrite the coordinator terminal state");
 
         try

@@ -57,6 +57,12 @@ namespace SharpLink.Sdk
     {
     }
 
+    [AttributeUsage(AttributeTargets.Method)]
+    public sealed class RpcRequestAttribute(Type requestType) : Attribute
+    {
+        public Type RequestType { get; } = requestType;
+    }
+
     public enum SharpLinkServiceLifetime
     {
         Singleton,

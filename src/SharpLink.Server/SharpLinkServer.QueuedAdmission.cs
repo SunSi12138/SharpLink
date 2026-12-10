@@ -64,7 +64,7 @@ internal sealed partial class SharpLinkServer
         }
     }
 
-    private async ValueTask AwaitRpcAdmissionAsync(
+    internal async ValueTask AwaitRpcAdmissionAsync(
         ValueTask<AdmissionDecision> admissionTask,
         ServerRetainedAdmissionPayload retainedPayload,
         ServerConnectionState connection,
@@ -102,7 +102,8 @@ internal sealed partial class SharpLinkServer
                 return;
             }
 
-            callState.AttachAdmissionLease(decision.Lease!);
+            if (!decision.HasBoundLogicalPermit)
+                callState.AttachAdmissionLease(decision.Lease!);
             if (!binding.CanPrepareDispatch())
             {
                 await PublishAdmissionError(connection.Session, requestId, callState, NStudyBindingRetiredError(),

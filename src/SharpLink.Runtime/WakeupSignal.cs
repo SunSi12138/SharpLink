@@ -18,7 +18,7 @@ namespace SharpLink.Runtime;
 /// so a stale callback can never complete a later arm. The configured pump source
 /// queues its own work item, including when completion wins before registration.
 /// </remarks>
-internal sealed class WakeupSignal : IValueTaskSource<bool>, IThreadPoolWorkItem
+internal sealed partial class WakeupSignal : IValueTaskSource<bool>, IThreadPoolWorkItem
 {
     private const long Idle = 0;
     private const long Latched = 1;

@@ -56,8 +56,9 @@ internal sealed partial class SharpLinkServer
             try
             {
                 var method = context.Method;
+                var entry = default(RpcGeneratedEntryDeadline).WithTypedInterceptors(context.InterceptorTypedInterceptors);
                 await execute(service, generatedBridge, in method, context.RequestId, context.InterceptorArguments,
-                    output, context.CancellationToken).ConfigureAwait(false);
+                    output, context.CancellationToken, in entry).ConfigureAwait(false);
                 if (context.Status == SharpLinkInvocationStatus.Pending)
                     context.Status = SharpLinkInvocationStatus.Succeeded;
             }
