@@ -93,7 +93,7 @@ public sealed partial class SharpClientBuilder
         return this;
     }
 
-    /// <summary>Adds a typed around interceptor to all generated Unary calls on the built Client.</summary>
+    /// <summary>Adds an around interceptor to generated calls on the built Client.</summary>
     public SharpClientBuilder AddTypedInterceptor(ISharpLinkInterceptor interceptor)
     {
         ArgumentNullException.ThrowIfNull(interceptor);
@@ -109,7 +109,7 @@ public sealed partial class SharpClientBuilder
         return this;
     }
 
-    /// <summary>Adds a request transform to all generated Unary calls on the built Client.</summary>
+    /// <summary>Adds a whole-call request transform to generated calls on the built Client.</summary>
     public SharpClientBuilder AddRequestInterceptor(ISharpLinkRequestInterceptor interceptor)
     {
         ArgumentNullException.ThrowIfNull(interceptor);
@@ -117,7 +117,7 @@ public sealed partial class SharpClientBuilder
         return this;
     }
 
-    /// <summary>Adds a response transform to generated Unary calls with a successful payload on the built Client.</summary>
+    /// <summary>Adds a whole-call transform to successful generated results on the built Client.</summary>
     public SharpClientBuilder AddResponseInterceptor(ISharpLinkResponseInterceptor interceptor)
     {
         ArgumentNullException.ThrowIfNull(interceptor);

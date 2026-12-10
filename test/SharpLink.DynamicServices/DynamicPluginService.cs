@@ -188,6 +188,9 @@ public sealed class DynamicPluginService : IDynamicPluginService, IAsyncDisposab
         }
     }
 
+    public IAsyncEnumerable<int> TimedServerStreamAsync(int count, CancellationToken cancellationToken)
+        => ServerStreamAsync(count, cancellationToken);
+
     public async IAsyncEnumerable<int> ThrowingServerStreamAsync(
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {

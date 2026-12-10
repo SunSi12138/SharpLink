@@ -14,7 +14,7 @@ public interface IRpcGeneratedUnaryClientRequest<TWire>
         where TTerminal : struct, IRpcGeneratedUnaryTerminal<TWire, TResponse>;
 }
 
-/// <summary>Starts a generated Server Unary chain, when configured.</summary>
+/// <summary>Starts a generated Server typed call chain, when configured.</summary>
 [EditorBrowsable(EditorBrowsableState.Never)]
 public interface IRpcGeneratedUnaryServerBridge
 {
@@ -28,7 +28,7 @@ public interface IRpcGeneratedUnaryServerBridge
         where TTerminal : struct, IRpcGeneratedUnaryTerminal<TRequest, TResponse>;
 }
 
-/// <summary>Calls the generated Unary terminal without a per-call delegate.</summary>
+/// <summary>Calls the generated terminal without a per-call delegate.</summary>
 [EditorBrowsable(EditorBrowsableState.Never)]
 public interface IRpcGeneratedUnaryTerminal<TRequest, TResponse>
 {

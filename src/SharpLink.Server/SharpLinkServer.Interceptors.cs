@@ -4,11 +4,6 @@ namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
 {
-    // Created only at invocation entry, after the scalar dispatch/admission facts
-    // have crossed the queue and the exact registration has admitted execution.
-    private readonly record struct InvocationMethod(RpcMethodDescriptor Descriptor, RpcMetricIdentity MetricIdentity,
-        RpcGeneratedUnaryInterceptors? TypedInterceptors);
-
     private ValueTask InvokeServiceAsync(
         ServerConnectionState connection,
         RpcSession session,
@@ -74,18 +69,13 @@ internal sealed partial class SharpLinkServer
             callState.AttachExecutionLease(executionLease);
         }
 
-        var typed = TypedInterceptors.Capture();
-        if (typed is not null && !typed.AppliesTo(in methodDescriptor)) typed = null;
-        RpcGeneratedMethodExecutor execute = typed is not null && !facts.SupportsUnaryInterception
-            ? RejectMissingTypedInterception
-            : registration.GetNStudyExecutor(facts.ExecutorSlot);
-        var invocationMethod = new InvocationMethod(methodDescriptor, registration.GetNStudyMetricIdentity(facts.ExecutorSlot), typed);
+        var invocationMethod = CaptureTypedInvocation(in facts, registration, out var execute);
         if (registration.TryGetStaticSingleton(connection.GeneratedBridge, requestId, out var singleton))
             return InvokeServiceTrackedAsync(execute, singleton, session, connection.GeneratedBridge,
                 requestId, arguments, output, cancellationToken, context, invocationMethod, out deferredMetrics,
                 allowMetricsHandoff && output is not null && methodDescriptor.Kind == RpcMethodKind.Unary &&
                     context is not SharpLinkServerInvocationContext,
-                context is not null ? default : facts.UsesCallContextValue || typed is not null
+                context is not null ? default : facts.UsesCallContextValue || invocationMethod.TypedInterceptors is not null
                     ? new RpcGeneratedEntryDeadline(new SharpLinkCallContextValue(session.Id, authentication,
                         metadata, deadline, _runtimeContext.TimeProvider))
                     : new RpcGeneratedEntryDeadline(deadline, _runtimeContext.TimeProvider));
@@ -193,14 +183,6 @@ internal sealed partial class SharpLinkServer
             inputDrain);
 
     }
-
-    // Run inside legacy middleware: configuring a typed chain must not bypass authorization
-    // or silently omit the policy for an older generated service.
-    private static ValueTask RejectMissingTypedInterception(object service, IRpcGeneratedServerBridge bridge,
-        in RpcMethodDescriptor method, long requestId, ReadOnlySequence<byte> arguments, IBufferWriter<byte>? output,
-        CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)
-        => ValueTask.FromException(new SharpLinkException(SharpLinkErrorCode.FailedPrecondition,
-            "Regenerate the local service to enable typed interception."));
 
     private static async ValueTask DisposeUnusedAcquisitionAsync(
         ValueTask<ServiceLease> acquisition, Exception failure)

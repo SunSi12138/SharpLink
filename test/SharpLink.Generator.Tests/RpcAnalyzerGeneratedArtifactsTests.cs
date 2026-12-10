@@ -132,13 +132,18 @@ public interface IAbi4Service : SharpLink.Sdk.IService
         Ensure(dispatchMethods.Length == 5 &&
                dispatchMethods.All(method => CountOccurrences(method.Body!.ToString(), entryGuard) == 1),
             "all five call shapes use the same server entry guard");
-        var unaryTerminal = stubSyntax.DescendantNodes().OfType<StructDeclarationSyntax>()
-            .Single(type => type.Identifier.ValueText.StartsWith("__UnaryTerminal_", StringComparison.Ordinal)).ToString();
-        var reentry = unaryTerminal.IndexOf(entryGuard, StringComparison.Ordinal);
-        var deadline = unaryTerminal.IndexOf("deadline.ThrowIfExpired();", StringComparison.Ordinal);
-        Ensure(CountOccurrences(stub, entryGuard) == 6 && reentry >= 0 && deadline > reentry &&
-               unaryTerminal.IndexOf("impl.Unary(", StringComparison.Ordinal) > deadline,
-            "only the Unary continuation rechecks entry and the original deadline before calling user code");
+        var continuations = stubSyntax.DescendantNodes().OfType<StructDeclarationSyntax>()
+            .Where(type => type.Identifier.ValueText.StartsWith("__UnaryTerminal_", StringComparison.Ordinal))
+            .Select(type => type.ToString()).ToArray();
+        Ensure(continuations.Length == 5 && CountOccurrences(stub, entryGuard) == 10 &&
+               continuations.All(terminal =>
+               {
+                   var reentry = terminal.IndexOf(entryGuard, StringComparison.Ordinal);
+                   var deadline = terminal.IndexOf("deadline.ThrowIfExpired();", StringComparison.Ordinal);
+                   return reentry >= 0 && deadline > reentry &&
+                          terminal.IndexOf("impl.", StringComparison.Ordinal) > deadline;
+               }),
+            "each typed continuation rechecks entry and deadline before calling user code");
         var lastUploadRoute = stub.IndexOf("bridge.CreateInboundStream(requestId, (ushort)2,", StringComparison.Ordinal);
         var accepted = lastUploadRoute < 0
             ? -1
@@ -275,7 +280,8 @@ public sealed class HelloService : IHelloService
                !stub[firstBody..].Contains("TryPrepareMethod", StringComparison.Ordinal),
             "typed execution bodies never select a method again");
         Ensure(CountOccurrences(stub, "in RpcMethodDescriptor method") == 6 &&
-               CountOccurrences(stub, "method, cancellationToken);") == 2 &&
+               CountOccurrences(stub, "method, cancellationToken);") == 4 &&
+               CountOccurrences(stub, "entryDeadline.PumpInterceptedOutputAsync(__typedPending, bridge, requestId,") == 2 &&
                stub[firstBody..].Contains("method.ResponseNullable", StringComparison.Ordinal),
             "the selected executor and output bridge consume the captured facts");
         var proxy = generated.FirstOrDefault(static text => text.Contains("private sealed class __Proxy_"));

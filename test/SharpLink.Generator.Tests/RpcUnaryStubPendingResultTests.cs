@@ -75,8 +75,12 @@ public partial class RpcAnalyzerTests
                stub.Contains("Interlocked.Or(ref _lifetime, ProducerExited) == ConsumerExited", StringComparison.Ordinal) &&
                stub.Contains("Interlocked.Or(ref _lifetime, ConsumerExited) == ProducerExited", StringComparison.Ordinal),
             "use one bounded private result owner per stub/result type, with explicit context and publication/consumption join; preserve collectible fallback");
-        Ensure(CountOccurrences(stub, "if (__ClientStreamResultLifetime<int>.Poolable)") == 1 &&
-               CountOccurrences(stub, "__AwaitPooledClientStreamResultAsync_") == 2 &&
+        var eligibleUploads = dispatchBodies.Where(body =>
+            body.ToString().Contains("__AwaitPooledClientStreamResultAsync_", StringComparison.Ordinal)).ToArray();
+        Ensure(eligibleUploads.Length == 1 &&
+               eligibleUploads[0].ToString().Contains("impl.Upload(", StringComparison.Ordinal) &&
+               CountOccurrences(eligibleUploads[0].ToString(), "if (__ClientStreamResultLifetime<int>.Poolable)") == 2 &&
+               CountOccurrences(stub, "__AwaitPooledClientStreamResultAsync_") == 3 &&
                stub.Contains("!typeof(__ClientStreamResultLifetime<TResult>).IsCollectible", StringComparison.Ordinal),
             "only the pending single-input ValueTask response reuses the compiler box; keep the collectible fallback");
         foreach (var body in eligible)

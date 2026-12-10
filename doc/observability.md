@@ -18,7 +18,7 @@ Interceptor 按注册顺序进入、逆序退出。不要在单例 interceptor �
 
 Client 和 Server 使用同一组接口。只需要改请求或成功响应时，分别用 `AddRequestInterceptor` 或
 `AddResponseInterceptor`；需要等待、短路或同时处理两端时，用 `AddTypedInterceptor`。
-配置对该实例的所有生成式 Unary 生效，不改 RPC 契约，也不逐方法注册。
+配置对该实例的所有生成式 RPC 生效，不改 RPC 契约，也不逐方法注册。
 
 ```csharp
 using System.Runtime.CompilerServices;
@@ -55,14 +55,14 @@ public sealed class TrimText : ISharpLinkRequestInterceptor, ISharpLinkResponseI
 ```
 
 请求 hook 同步返回原请求或同类型替换，框架自动继续。响应 hook 只处理下游正常返回的业务结果，自动返回原值或同类型替换；
-不接收错误、已取消或超过期限的结果，也不接收没有业务响应的 ACK。混合注册时按注册顺序进入、逆序返回。已进入的外层
+不接收错误、已取消或超过期限的结果，也不接收 ACK 或 OneWay 的完成信号。混合注册时按注册顺序进入、逆序返回。已进入的外层
 响应 hook 可以处理成功的本地短路结果；短路之后的内层不会进入。
 
-只有 `ISharpLinkInterceptor` 有 `next`；它由使用者保证在本阶段结束前最多调用一次，调用后须返回或等待其结果。
-三个接口使用相同的只读调用上下文，替换 payload 不会改写原方法、metadata、取消令牌或期限。
-旧的 `AddUnaryInterceptor` 继续可用，在同一条强类型链中按注册位置执行；旧 `AddInterceptor` 的鉴权、审计等仍在外层，拒绝时不进入内层。
+只有通用 around 接口有 `next`。由实现者保证本阶段结束前最多调用一次，并返回或等待其结果。
+所有接口使用相同的只读调用上下文，替换 payload 不会改写原方法、metadata、取消令牌或期限。
+`AddUnaryInterceptor` 仍只匹配 Unary/ACK，按注册位置进入同一条链；旧 `AddInterceptor` 的鉴权、审计等仍在外层，拒绝时不进入内层。
 
-单业务参数保留原类型。多参数 Unary 的请求值由声明 RPC 的 Contract 程序集生成；Client 和 Server 都接收同一个公开只读 struct。
+单个非流业务参数保留原类型。多个非流业务参数由声明 RPC 的 Contract 程序集生成请求值；Client 和 Server 接收同一个公开只读 struct。
 例如 ICalculator.AddAsync(int x, int y, CancellationToken ct) 的包装是 ICalculator_AddAsync_Int32_Int32，成员是 X、Y。
 同样规则用于非重载方法；命名可能冲突的自定义或复杂类型从一开始就使用完整签名的稳定后缀，增加重载或调整声明顺序不改已有名称。
 如果可读名称已被本 Contract 程序集的现有类型或命名空间占用，生成器保留现有声明，给包装名加稳定后缀。
@@ -95,7 +95,44 @@ RPC 签名、编解码顺序及方法标识不变；不标注的方法不会按�
 
 已经支持强类型投影、但还没有共享包装的 Contract 可继续调用，拦截器仍看到原有的本地投影。需要共享 CLR 包装时重新生成声明
 Contract，不在消费者重复生成。更早的生成产物继续按原有 ABI 兼容检查处理。新旧对端的包装选择不影响 wire。
-ACK 可以有业务请求，但没有业务响应；OneWay 和流式调用继续走原调用路径。
+
+### 只匹配某个类型，或在运行时调整链
+
+`Request<TRequest>` 和 `Response<TResponse>` 仅匹配相同 CLR 类型。
+`AroundRequest<TRequest>`、`AroundResponse<TResponse>` 和 `Around<TRequest,TResponse>`
+分别固定请求、响应或两者。注册仍是全局的：所有使用 `Operands` 的生成方法都复用同一项。
+
+~~~csharp
+var transform = SharpLinkInterceptorRegistration.Request(new NormalizeOperands());
+serverBuilder.AddTypedInterceptorRegistration(transform);
+
+// 已构建的 Client 或 Server 也可以发布新的配置。
+var id = client.TypedInterceptors.Add(transform);
+client.TypedInterceptors.SetEnabled(id, false);
+client.TypedInterceptors.SetEnabled(id, true);
+
+public sealed class NormalizeOperands : ISharpLinkRequestInterceptor<Operands>
+{
+    public Operands OnRequest(Operands request, SharpLinkUnaryCallContext context)
+        => request with { X = Math.Max(0, request.X) };
+}
+~~~
+
+`Move`、`Replace(id, …)`、`Remove` 按注册 ID 操作，同一个定义可有多个 ID。
+`GetSnapshot()` 返回包括已停用项的只读顺序；`Replace(registrations)`、`Clear()` 替换整链。
+每端只为一次 RPC 捕获一次快照。修改只影响该端之后受理的新调用，不切换在途回调或同一流后续消息。
+
+### 流式调用：区分整次调用与每条消息
+
+- 整次调用的请求值包含非流业务参数。请求流仍由原来的 producer 和 transport 持有。
+- Client Streaming 的结果是服务方法返回的值。Server Streaming 与 Duplex 的整次结果是 `IAsyncEnumerable<T>`，
+  可包装或替换；这一步不代表消息已发完。Client 上调用 `next` 得到未枚举的下游结果；替换它不会启动无人消费的远端流。
+- `RequestMessages` 和 `ResponseMessages` 分别注册请求项和响应项转换，可以开放泛型，也可以只匹配一个确切项类型。
+  前者按注册顺序，后者按逆序。它们不取得 `next`，只在原 producer 或 consumer 取到该项时运行，不单独缓冲。
+- ACK 和 OneWay 不进入整次响应 hook；around 拿到的是 `SharpLinkNoResponse` 完成标记。OneWay 仍仅等待本地完成，
+  有流输入时可改写请求项，不会增加远端确认。
+
+未重新生成的流式 stub 不支持这套强类型策略。如果存在适用策略，旧生成产物会提示重新生成，避免静默跳过策略。
 
 ## 业务异常
 
