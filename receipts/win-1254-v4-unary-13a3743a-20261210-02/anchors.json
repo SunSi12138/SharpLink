@@ -1,0 +1,210 @@
+[
+  {
+    "OverallCpu": {
+      "Qps": 1.0822267064475124,
+      "ClientCpuUs": 1.0648945337743663,
+      "ServerCpuUs": 1.075109123264783,
+      "TotalCpuUs": 1.0700317924175335
+    },
+    "OverallTail": {
+      "P50Us": 1.0483870967741935,
+      "P90Us": 1.0545454545454545,
+      "P99Us": 1.0538243626062325,
+      "P999Us": 1.4138576779026217
+    },
+    "CpuByWindow": [
+      {
+        "Qps": 1.102733887712296,
+        "ClientCpuUs": 1.0732167134684474,
+        "ServerCpuUs": 1.0967870987105937,
+        "TotalCpuUs": 1.0850897242163542
+      },
+      {
+        "Qps": 1.062697581744534,
+        "ClientCpuUs": 1.056965854076425,
+        "ServerCpuUs": 1.054457603126993,
+        "TotalCpuUs": 1.0557063403075104
+      }
+    ],
+    "TailByWindow": [
+      {
+        "P50Us": 2.451612903225806,
+        "P90Us": 1.0779816513761467,
+        "P99Us": 1.0538243626062325,
+        "P999Us": 1.4421641791044775
+      },
+      {
+        "P50Us": 1.0161290322580645,
+        "P90Us": 1.0361990950226243,
+        "P99Us": 1.0508474576271187,
+        "P999Us": 1.3890977443609023
+      }
+    ],
+    "OldSession": "4edbf88a-b7b3-4fa8-b386-6ecf1e9abd78",
+    "NewSession": "77b1d5b4-7916-476a-bc5d-f33363acad57",
+    "Reference": "D0",
+    "Compared": "D1",
+    "CpuQuality": true,
+    "TailQuality": true,
+    "CpuWithin": false,
+    "TailWithin": false,
+    "CpuQualified": false,
+    "TailQualified": false
+  },
+  {
+    "OverallCpu": {
+      "Qps": 1.0616148807478782,
+      "ClientCpuUs": 1.026034410475812,
+      "ServerCpuUs": 1.047089411899303,
+      "TotalCpuUs": 1.0366236747968314
+    },
+    "OverallTail": {
+      "P50Us": 1.0161290322580645,
+      "P90Us": 1.0363636363636364,
+      "P99Us": 1.2011331444759208,
+      "P999Us": 1.8370786516853932
+    },
+    "CpuByWindow": [
+      {
+        "Qps": 1.10895161088544,
+        "ClientCpuUs": 1.0471895611555422,
+        "ServerCpuUs": 1.0955272986133369,
+        "TotalCpuUs": 1.071538525776607
+      },
+      {
+        "Qps": 1.0186477951137103,
+        "ClientCpuUs": 1.0068252445506543,
+        "ServerCpuUs": 1.0031132324869343,
+        "TotalCpuUs": 1.0049612642716113
+      }
+    ],
+    "TailByWindow": [
+      {
+        "P50Us": 1.0161290322580645,
+        "P90Us": 1.0596330275229358,
+        "P99Us": 1.2294617563739378,
+        "P999Us": 1.8899253731343282
+      },
+      {
+        "P50Us": 1.0161290322580645,
+        "P90Us": 1.0180995475113122,
+        "P99Us": 1.172316384180791,
+        "P999Us": 1.7913533834586464
+      }
+    ],
+    "OldSession": "77b1d5b4-7916-476a-bc5d-f33363acad57",
+    "NewSession": "e2ec4199-36e2-4ac2-931f-f0c9a0871866",
+    "Reference": "D1",
+    "Compared": "D2",
+    "CpuQuality": true,
+    "TailQuality": true,
+    "CpuWithin": false,
+    "TailWithin": false,
+    "CpuQualified": false,
+    "TailQualified": false
+  },
+  {
+    "OverallCpu": {
+      "Qps": 1.0015212828609654,
+      "ClientCpuUs": 1.0102612570408402,
+      "ServerCpuUs": 1.01097584351219,
+      "TotalCpuUs": 1.0106242748642689
+    },
+    "OverallTail": {
+      "P50Us": 1.1746031746031746,
+      "P90Us": 1.0570175438596492,
+      "P99Us": 1.0070754716981134,
+      "P999Us": 1.1354166666666665
+    },
+    "CpuByWindow": [
+      {
+        "Qps": 1.0144098691253671,
+        "ClientCpuUs": 1.0003328957678224,
+        "ServerCpuUs": 1.0037486276610543,
+        "TotalCpuUs": 1.001765000080324
+      },
+      {
+        "Qps": 1.0102819690428826,
+        "ClientCpuUs": 1.019389358391751,
+        "ServerCpuUs": 1.0248311476874328,
+        "TotalCpuUs": 1.0221169182687238
+      }
+    ],
+    "TailByWindow": [
+      {
+        "P50Us": 1.0476190476190477,
+        "P90Us": 1.013157894736842,
+        "P99Us": 1.2089136490250696,
+        "P999Us": 1.6716171617161715
+      },
+      {
+        "P50Us": 1.2380952380952381,
+        "P90Us": 1.1555555555555554,
+        "P99Us": 1.180722891566265,
+        "P999Us": 1.074579831932773
+      }
+    ],
+    "OldSession": "e2ec4199-36e2-4ac2-931f-f0c9a0871866",
+    "NewSession": "c015aec8-5be4-4061-8af9-c357dc8a4e52",
+    "Reference": "D2",
+    "Compared": "D3",
+    "CpuQuality": true,
+    "TailQuality": true,
+    "CpuWithin": true,
+    "TailWithin": false,
+    "CpuQualified": true,
+    "TailQualified": false
+  },
+  {
+    "OverallCpu": {
+      "Qps": 1.0666646077886874,
+      "ClientCpuUs": 1.0598580065342982,
+      "ServerCpuUs": 1.0632172847131725,
+      "TotalCpuUs": 1.0615634298084335
+    },
+    "OverallTail": {
+      "P50Us": 1.0161290322580645,
+      "P90Us": 1.055299539170507,
+      "P99Us": 1.087323943661972,
+      "P999Us": 1.3830935251798562
+    },
+    "CpuByWindow": [
+      {
+        "Qps": 1.0519211950002387,
+        "ClientCpuUs": 1.062768136661945,
+        "ServerCpuUs": 1.0610254700053199,
+        "TotalCpuUs": 1.061871921966826
+      },
+      {
+        "Qps": 1.08039474105887,
+        "ClientCpuUs": 1.0566363690622012,
+        "ServerCpuUs": 1.0642558403634097,
+        "TotalCpuUs": 1.0604562938961448
+      }
+    ],
+    "TailByWindow": [
+      {
+        "P50Us": 1.0161290322580645,
+        "P90Us": 1.0226244343891402,
+        "P99Us": 1.0532212885154062,
+        "P999Us": 1.3304195804195802
+      },
+      {
+        "P50Us": 1.0327868852459017,
+        "P90Us": 1.099056603773585,
+        "P99Us": 1.1278409090909092,
+        "P999Us": 1.4479553903345728
+      }
+    ],
+    "OldSession": "88c4cc45-8de9-4cfc-92b9-4d24986236b6",
+    "NewSession": "94c0a9b1-ecba-4072-b3a0-fa76f9287132",
+    "Reference": "A0",
+    "Compared": "A1",
+    "CpuQuality": true,
+    "TailQuality": true,
+    "CpuWithin": false,
+    "TailWithin": false,
+    "CpuQualified": false,
+    "TailQualified": false
+  }
+]

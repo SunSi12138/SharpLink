@@ -1,0 +1,45 @@
+{
+  "Role": "server",
+  "Pid": 64808,
+  "PhysicalSession": "4edbf88a-b7b3-4fa8-b386-6ecf1e9abd78",
+  "Formal": true,
+  "Mask": 4648,
+  "ProcessorCount": 4,
+  "QpcFrequency": 10000000,
+  "Transport": "Windows SHM",
+  "Runtime": ".NET 10.0.15",
+  "Architecture": "X64",
+  "Width": 8,
+  "SystemTextJson": "11.0.1+d203efbcc95e6e682202de9bfe890a1bfd20a3f9",
+  "SessionProtocol": 6,
+  "NegotiatedMaxFramePayloadBytes": 4194304,
+  "Compression": false,
+  "ClientCallsObserved": false,
+  "ServerCallsObserved": false,
+  "Product": [
+    {
+      "Name": "SharpLink.Client",
+      "Mvid": "67ab5d9e-1461-4e8a-a041-405bbc9bb672"
+    },
+    {
+      "Name": "SharpLink.Server",
+      "Mvid": "ee416efa-fcf9-4cf3-a7fb-fb5eef07ed15"
+    },
+    {
+      "Name": "SharpLink.Runtime",
+      "Mvid": "6dbac4e7-cd83-4545-b3b2-93a831d3e263"
+    },
+    {
+      "Name": "SharpLink.Abstractions",
+      "Mvid": "726a5545-7a82-4127-81b0-bb37db198e8e"
+    },
+    {
+      "Name": "SharpLink.Benchmarks",
+      "Mvid": "8d1ceebb-bbe2-4033-b942-70d1b158619d"
+    },
+    {
+      "Name": "System.Text.Json",
+      "Mvid": "497513c1-263a-4f30-ad7a-be7c7dc2e360"
+    }
+  ]
+}

@@ -1,0 +1,49 @@
+{
+  "Kind": "warm-tail",
+  "DurationMs": 2000,
+  "WorkerCompleted": 1464544,
+  "MinPerWorker": 183040,
+  "RunStartQpc": 7694518064237,
+  "RunCutQpc": 7694538064237,
+  "RunEndQpc": 7694538071062,
+  "BeforeBytes": 0,
+  "LogicalBytes": 0,
+  "EndBytes": 0,
+  "Initial": {
+    "SameSession": true,
+    "LogicalOrGlobal": 0,
+    "Physical": 0,
+    "Reserved": 0,
+    "CancellationStates": 0,
+    "BindingUsers": 0,
+    "Streams": 0,
+    "SendBytes": 0,
+    "SendIdle": true,
+    "ReadWait": true,
+    "Empty": true
+  },
+  "Final": {
+    "SameSession": true,
+    "LogicalOrGlobal": 0,
+    "Physical": 0,
+    "Reserved": 0,
+    "CancellationStates": 0,
+    "BindingUsers": 0,
+    "Streams": 0,
+    "SendBytes": 0,
+    "SendIdle": true,
+    "ReadWait": true,
+    "Empty": true
+  },
+  "StartCpu": {
+    "BeforeQpc": 0,
+    "Value100ns": 0,
+    "AfterQpc": 0
+  },
+  "EndCpu": {
+    "BeforeQpc": 0,
+    "Value100ns": 0,
+    "AfterQpc": 0
+  },
+  "Tail": null
+}

@@ -1,0 +1,8 @@
+{
+  "SharpLink.Client": "67ab5d9e-1461-4e8a-a041-405bbc9bb672",
+  "SharpLink.Server": "ee416efa-fcf9-4cf3-a7fb-fb5eef07ed15",
+  "SharpLink.Runtime": "6dbac4e7-cd83-4545-b3b2-93a831d3e263",
+  "SharpLink.Abstractions": "726a5545-7a82-4127-81b0-bb37db198e8e",
+  "SharpLink.Benchmarks": "8d1ceebb-bbe2-4033-b942-70d1b158619d",
+  "System.Text.Json": "497513c1-263a-4f30-ad7a-be7c7dc2e360"
+}

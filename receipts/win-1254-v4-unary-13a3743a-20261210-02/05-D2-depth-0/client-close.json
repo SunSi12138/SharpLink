@@ -1,0 +1,16 @@
+{
+  "PhysicalSession": "e2ec4199-36e2-4ac2-931f-f0c9a0871866",
+  "Final": {
+    "SameSession": true,
+    "LogicalOrGlobal": 0,
+    "Physical": 0,
+    "Reserved": 0,
+    "CancellationStates": 0,
+    "BindingUsers": 0,
+    "Streams": 0,
+    "SendBytes": 0,
+    "SendIdle": true,
+    "ReadWait": true,
+    "Empty": true
+  }
+}

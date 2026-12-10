@@ -1,0 +1,70 @@
+diff --git a/src/SharpLink.Abstractions/UnaryStageLease.Receipt.cs b/src/SharpLink.Abstractions/UnaryStageLease.Receipt.cs
+index 17c65227..3ae1ba03 100644
+--- a/src/SharpLink.Abstractions/UnaryStageLease.Receipt.cs
++++ b/src/SharpLink.Abstractions/UnaryStageLease.Receipt.cs
+@@ -83,15 +83,18 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>
+         }
+ 
+         internal bool TryForward(UnaryStageLease<TRequest, TResponse, TTerminal> owner, long version,
+-            int parent, ValueTask<TResponse> pending, ExecutionContext? context)
++            int parent, ValueTask<TResponse> pending)
+         {
+-            if (context is null)
++            // A completed or unrelated receipt need not take this gate. Only the
++            // check under the gate authorizes a transfer.
++            if (Volatile.Read(ref _forwardFrom) != parent + 1 || Volatile.Read(ref _context) is null)
+                 return false;
+             lock (_gate)
+             {
+                 if (_owner != owner || _forwardVersion != version || _forwardFrom != parent + 1 ||
+-                    _lifetime != 0 || _registered || _claimed || !ReferenceEquals(_context, context) ||
+-                    !pending.Equals(new ValueTask<TResponse>(this, _result.Version)))
++                    _lifetime != 0 || _registered || _claimed || _context is not { } captured ||
++                    !pending.Equals(new ValueTask<TResponse>(this, _result.Version)) ||
++                    !ReferenceEquals(captured, ExecutionContext.Capture()))
+                     return false;
+ 
+                 _forwardFrom = parent;
+diff --git a/src/SharpLink.Abstractions/UnaryStageLease.cs b/src/SharpLink.Abstractions/UnaryStageLease.cs
+index e2a26fe8..3803f058 100644
+--- a/src/SharpLink.Abstractions/UnaryStageLease.cs
++++ b/src/SharpLink.Abstractions/UnaryStageLease.cs
+@@ -123,11 +123,19 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
+         {
+             _context.EnsureProgress();
+             var stages = _stages!;
+-            pending = stage == stages.Length
++            var terminal = stage == stages.Length;
++            pending = terminal
+                 ? _terminal.InvokeAsync(request)
+                 : stages[stage].InvokeAsync<TRequest, TResponse>(request, _context, new(this, version, stage));
++
++            // On an exact relay, TryForward checks pending ownership under the
++            // receipt gate that seals it before publication. Skip a separate status read.
++            if (!terminal && _canForwardResults && Volatile.Read(ref _forwardableResult) is { } forward &&
++                forward.TryForward(this, version, stage, pending))
++                return pending;
++
+             completed = pending.IsCompleted;
+-            if (!completed && stage == stages.Length && _canForwardResults)
++            if (!completed && terminal && _canForwardResults)
+             {
+                 pending = AwaitPooledTerminalAsync(pending);
+                 completed = pending.IsCompleted;
+@@ -144,16 +152,8 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
+             return CompleteInline(stage, result, null);
+ 
+         if (_detachedResults)
+-        {
+-            // Only the exact, still-private result of the immediate next stage can be relayed.
+-            // An async wrapper or a different ambient context must keep its own observation.
+-            if (_canForwardResults && Volatile.Read(ref _forwardableResult) is { } forward &&
+-                forward.TryForward(this, version, stage, pending, ExecutionContext.Capture()))
+-                return pending;
+-
+             return StageReceipt.RentDetached().Attach(this, stage, pending, detached: true,
+                 forwardable: _canForwardResults && stage != 0, version: version);
+-        }
+ 
+         StageReceipt receipt;
+         lock (_gate)

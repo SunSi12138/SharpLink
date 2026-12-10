@@ -1,0 +1,526 @@
+{
+  "Head": "c23d7b7c63fa8be029e4565cab0da5fa598ad869",
+  "Tree": "9b707da2c233b0acffc5c86bea4e2a57407e3000",
+  "Decision": "DIAGNOSTIC_SAME_SESSION_AA",
+  "Formal": true,
+  "ScoreStart": "2026-12-10T17:01:08.0818870+08:00",
+  "HeldAt": "2026-12-10T17:00:52.8320360+08:00",
+  "ReleasedAt": "2026-12-10T17:04:31.2025610+08:00",
+  "AllocationMeasured": false,
+  "P99Measured": true,
+  "BaselineHead": "9de62c9a044313e945cfdc29aa898f935106fa0f",
+  "BaselineTree": "69b5d4cd7e2bf3bdec10f1dd87a0f5ff13aa806b",
+  "CandidateHead": "d82cdb9a33e3c11652504bf652c2cc880d865050",
+  "CandidateTree": "841d89a6b1f1dc0dd9f3d29d72641a4d19f494a8",
+  "Runs": [
+    {
+      "Label": "A0",
+      "ClientDepth": 3,
+      "ServerDepth": 0,
+      "CandidateClient": false,
+      "Session": "ca90707a-af19-4e37-b5a1-b15a7fb41500",
+      "Client": 413168,
+      "Server": 424320,
+      "Calls": 7382176.0,
+      "TailCalls": 3737248.0,
+      "Qps": 461348.0887208094,
+      "ClientCpuUs": 8.254679920933881,
+      "ServerCpuUs": 8.379558412045446,
+      "TotalCpuUs": 16.634238332979326,
+      "WindowQuality": true,
+      "P99Quality": true,
+      "P99LowerUs": 41.1,
+      "P99Us": 41.1,
+      "CpuWindows": [
+        {
+          "Name": "cpu-1",
+          "Calls": 3579200,
+          "ElapsedQpc": 80006318,
+          "CutTailMs": 0.6318,
+          "ClientCpu100ns": 302500000,
+          "ServerCpu100ns": 308437500,
+          "CounterEdgeMaxMs": 0.0423,
+          "CounterCoversWork": true,
+          "CounterPrecisionOk": true,
+          "ClientTwoQuantumPct": 0.10330578512396695,
+          "ServerTwoQuantumPct": 0.10131712259371833,
+          "Qps": 447364.6693752361,
+          "ClientCpuUs": 8.451609298167188,
+          "ServerCpuUs": 8.617498323647743,
+          "TotalCpuUs": 17.06910762181493
+        },
+        {
+          "Name": "cpu-2",
+          "Calls": 3802976,
+          "ElapsedQpc": 80006830,
+          "CutTailMs": 0.683,
+          "ClientCpu100ns": 306875000,
+          "ServerCpu100ns": 310156250,
+          "CounterEdgeMaxMs": 0.0065,
+          "CounterCoversWork": true,
+          "CounterPrecisionOk": true,
+          "ClientTwoQuantumPct": 0.10183299389002037,
+          "ServerTwoQuantumPct": 0.10075566750629723,
+          "Qps": 475331.4185801387,
+          "ClientCpuUs": 8.069338328719402,
+          "ServerCpuUs": 8.155619441195526,
+          "TotalCpuUs": 16.22495776991493
+        }
+      ],
+      "TailWindows": [
+        {
+          "Name": "tail-1",
+          "Calls": 1799808,
+          "Qualified": true,
+          "P99LowerUs": 41.5,
+          "P99Us": 41.5
+        },
+        {
+          "Name": "tail-2",
+          "Calls": 1937440,
+          "Qualified": true,
+          "P99LowerUs": 40.8,
+          "P99Us": 40.8
+        }
+      ],
+      "ObservedCuts": [
+        {
+          "Name": "warm",
+          "Completed": 10186016,
+          "MinPerWorker": 1272992,
+          "CutTailMs": 0.6956
+        },
+        {
+          "Name": "cpu-1",
+          "Completed": 3579200,
+          "MinPerWorker": 447360,
+          "CutTailMs": 0.6318
+        },
+        {
+          "Name": "cpu-2",
+          "Completed": 3802976,
+          "MinPerWorker": 474848,
+          "CutTailMs": 0.683
+        },
+        {
+          "Name": "warm-tail",
+          "Completed": 843296,
+          "MinPerWorker": 105344,
+          "CutTailMs": 0.6862
+        },
+        {
+          "Name": "tail-1",
+          "Completed": 1799808,
+          "MinPerWorker": 224672,
+          "CutTailMs": 0.5008
+        },
+        {
+          "Name": "tail-2",
+          "Completed": 1937440,
+          "MinPerWorker": 242112,
+          "CutTailMs": 0.7079
+        }
+      ]
+    },
+    {
+      "Label": "B1",
+      "ClientDepth": 3,
+      "ServerDepth": 0,
+      "CandidateClient": true,
+      "Session": "186fde86-e7f4-460b-9e5b-9c5cef6881ba",
+      "Client": 409052,
+      "Server": 424320,
+      "Calls": 7713856.0,
+      "TailCalls": 3989696.0,
+      "Qps": 482071.8964473738,
+      "ClientCpuUs": 7.962538450289972,
+      "ServerCpuUs": 7.845055054177832,
+      "TotalCpuUs": 15.807593504467805,
+      "WindowQuality": true,
+      "P99Quality": true,
+      "P99LowerUs": 42.2,
+      "P99Us": 42.2,
+      "CpuWindows": [
+        {
+          "Name": "cpu-1",
+          "Calls": 3987712,
+          "ElapsedQpc": 80008601,
+          "CutTailMs": 0.8601,
+          "ClientCpu100ns": 312031250,
+          "ServerCpu100ns": 305781250,
+          "CounterEdgeMaxMs": 0.0313,
+          "CounterCoversWork": true,
+          "CounterPrecisionOk": true,
+          "ClientTwoQuantumPct": 0.100150225338007,
+          "ServerTwoQuantumPct": 0.10219724067450178,
+          "Qps": 498410.41465029493,
+          "ClientCpuUs": 7.824819094257559,
+          "ServerCpuUs": 7.668087615153753,
+          "TotalCpuUs": 15.492906709411312
+        },
+        {
+          "Name": "cpu-2",
+          "Calls": 3726144,
+          "ElapsedQpc": 80006037,
+          "CutTailMs": 0.6037,
+          "ClientCpu100ns": 302187500,
+          "ServerCpu100ns": 299375000,
+          "CounterEdgeMaxMs": 0.0058,
+          "CounterCoversWork": true,
+          "CounterPrecisionOk": true,
+          "ClientTwoQuantumPct": 0.10341261633919338,
+          "ServerTwoQuantumPct": 0.10438413361169102,
+          "Qps": 465732.85463445715,
+          "ClientCpuUs": 8.109925434980505,
+          "ServerCpuUs": 8.034445260301267,
+          "TotalCpuUs": 16.144370695281772
+        }
+      ],
+      "TailWindows": [
+        {
+          "Name": "tail-1",
+          "Calls": 2031712,
+          "Qualified": true,
+          "P99LowerUs": 41.7,
+          "P99Us": 41.7
+        },
+        {
+          "Name": "tail-2",
+          "Calls": 1957984,
+          "Qualified": true,
+          "P99LowerUs": 42.7,
+          "P99Us": 42.7
+        }
+      ],
+      "ObservedCuts": [
+        {
+          "Name": "warm",
+          "Completed": 10145120,
+          "MinPerWorker": 1268032,
+          "CutTailMs": 1.3427
+        },
+        {
+          "Name": "cpu-1",
+          "Completed": 3987712,
+          "MinPerWorker": 498368,
+          "CutTailMs": 0.8601
+        },
+        {
+          "Name": "cpu-2",
+          "Completed": 3726144,
+          "MinPerWorker": 465664,
+          "CutTailMs": 0.6037
+        },
+        {
+          "Name": "warm-tail",
+          "Completed": 977824,
+          "MinPerWorker": 122176,
+          "CutTailMs": 0.7937
+        },
+        {
+          "Name": "tail-1",
+          "Completed": 2031712,
+          "MinPerWorker": 253888,
+          "CutTailMs": 0.5539
+        },
+        {
+          "Name": "tail-2",
+          "Completed": 1957984,
+          "MinPerWorker": 244672,
+          "CutTailMs": 0.592
+        }
+      ]
+    },
+    {
+      "Label": "B2",
+      "ClientDepth": 3,
+      "ServerDepth": 0,
+      "CandidateClient": true,
+      "Session": "0171acc4-62c3-495d-8579-5d2f4482adae",
+      "Client": 421912,
+      "Server": 424320,
+      "Calls": 7139840.0,
+      "TailCalls": 3496256.0,
+      "Qps": 446197.8705548096,
+      "ClientCpuUs": 8.35102747400502,
+      "ServerCpuUs": 8.318201108148081,
+      "TotalCpuUs": 16.669228582153103,
+      "WindowQuality": true,
+      "P99Quality": true,
+      "P99LowerUs": 44.5,
+      "P99Us": 44.5,
+      "CpuWindows": [
+        {
+          "Name": "cpu-1",
+          "Calls": 3406144,
+          "ElapsedQpc": 80007947,
+          "CutTailMs": 0.7947,
+          "ClientCpu100ns": 293125000,
+          "ServerCpu100ns": 296562500,
+          "CounterEdgeMaxMs": 0.0322,
+          "CounterCoversWork": true,
+          "CounterPrecisionOk": true,
+          "ClientTwoQuantumPct": 0.10660980810234541,
+          "ServerTwoQuantumPct": 0.1053740779768177,
+          "Qps": 425725.7094723353,
+          "ClientCpuUs": 8.605772392476654,
+          "ServerCpuUs": 8.706692964243437,
+          "TotalCpuUs": 17.312465356720093
+        },
+        {
+          "Name": "cpu-2",
+          "Calls": 3733696,
+          "ElapsedQpc": 80007160,
+          "CutTailMs": 0.716,
+          "ClientCpu100ns": 303125000,
+          "ServerCpu100ns": 297343750,
+          "CounterEdgeMaxMs": 0.0055,
+          "CounterCoversWork": true,
+          "CounterPrecisionOk": true,
+          "ClientTwoQuantumPct": 0.10309278350515463,
+          "ServerTwoQuantumPct": 0.10509721492380451,
+          "Qps": 466670.2330141452,
+          "ClientCpuUs": 8.11863097584806,
+          "ServerCpuUs": 7.963791106721061,
+          "TotalCpuUs": 16.08242208256912
+        }
+      ],
+      "TailWindows": [
+        {
+          "Name": "tail-1",
+          "Calls": 1755136,
+          "Qualified": true,
+          "P99LowerUs": 44.1,
+          "P99Us": 44.1
+        },
+        {
+          "Name": "tail-2",
+          "Calls": 1741120,
+          "Qualified": true,
+          "P99LowerUs": 44.9,
+          "P99Us": 44.9
+        }
+      ],
+      "ObservedCuts": [
+        {
+          "Name": "warm",
+          "Completed": 9579392,
+          "MinPerWorker": 1197184,
+          "CutTailMs": 1.036
+        },
+        {
+          "Name": "cpu-1",
+          "Completed": 3406144,
+          "MinPerWorker": 425664,
+          "CutTailMs": 0.7947
+        },
+        {
+          "Name": "cpu-2",
+          "Completed": 3733696,
+          "MinPerWorker": 466656,
+          "CutTailMs": 0.716
+        },
+        {
+          "Name": "warm-tail",
+          "Completed": 915040,
+          "MinPerWorker": 114336,
+          "CutTailMs": 0.3978
+        },
+        {
+          "Name": "tail-1",
+          "Completed": 1755136,
+          "MinPerWorker": 219264,
+          "CutTailMs": 0.6703
+        },
+        {
+          "Name": "tail-2",
+          "Completed": 1741120,
+          "MinPerWorker": 217568,
+          "CutTailMs": 0.7005
+        }
+      ]
+    },
+    {
+      "Label": "A2",
+      "ClientDepth": 3,
+      "ServerDepth": 0,
+      "CandidateClient": false,
+      "Session": "89b5a1da-e28a-4837-b614-6783512ef36d",
+      "Client": 425632,
+      "Server": 424320,
+      "Calls": 6557472.0,
+      "TailCalls": 3283072.0,
+      "Qps": 409804.2262954412,
+      "ClientCpuUs": 8.885379152209875,
+      "ServerCpuUs": 9.054556390023473,
+      "TotalCpuUs": 17.93993554223335,
+      "WindowQuality": true,
+      "P99Quality": true,
+      "P99LowerUs": 46.1,
+      "P99Us": 46.1,
+      "CpuWindows": [
+        {
+          "Name": "cpu-1",
+          "Calls": 3208768,
+          "ElapsedQpc": 80006827,
+          "CutTailMs": 0.6827,
+          "ClientCpu100ns": 288593750,
+          "ServerCpu100ns": 296718750,
+          "CounterEdgeMaxMs": 0.0314,
+          "CounterCoversWork": true,
+          "CounterPrecisionOk": true,
+          "ClientTwoQuantumPct": 0.10828370330265295,
+          "ServerTwoQuantumPct": 0.105318588730911,
+          "Qps": 401061.7743908279,
+          "ClientCpuUs": 8.993911370345254,
+          "ServerCpuUs": 9.247123818238029,
+          "TotalCpuUs": 18.241035188583282
+        },
+        {
+          "Name": "cpu-2",
+          "Calls": 3348704,
+          "ElapsedQpc": 80007921,
+          "CutTailMs": 0.7921,
+          "ClientCpu100ns": 294062500,
+          "ServerCpu100ns": 297031250,
+          "CounterEdgeMaxMs": 0.0062,
+          "CounterCoversWork": true,
+          "CounterPrecisionOk": true,
+          "ClientTwoQuantumPct": 0.10626992561105207,
+          "ServerTwoQuantumPct": 0.10520778537611783,
+          "Qps": 418546.5586588608,
+          "ClientCpuUs": 8.781382289984423,
+          "ServerCpuUs": 8.870035990042714,
+          "TotalCpuUs": 17.651418280027137
+        }
+      ],
+      "TailWindows": [
+        {
+          "Name": "tail-1",
+          "Calls": 1676192,
+          "Qualified": true,
+          "P99LowerUs": 46.6,
+          "P99Us": 46.6
+        },
+        {
+          "Name": "tail-2",
+          "Calls": 1606880,
+          "Qualified": true,
+          "P99LowerUs": 45.5,
+          "P99Us": 45.5
+        }
+      ],
+      "ObservedCuts": [
+        {
+          "Name": "warm",
+          "Completed": 9371904,
+          "MinPerWorker": 1171392,
+          "CutTailMs": 0.6765
+        },
+        {
+          "Name": "cpu-1",
+          "Completed": 3208768,
+          "MinPerWorker": 400992,
+          "CutTailMs": 0.6827
+        },
+        {
+          "Name": "cpu-2",
+          "Completed": 3348704,
+          "MinPerWorker": 418528,
+          "CutTailMs": 0.7921
+        },
+        {
+          "Name": "warm-tail",
+          "Completed": 848096,
+          "MinPerWorker": 105952,
+          "CutTailMs": 0.8023
+        },
+        {
+          "Name": "tail-1",
+          "Completed": 1676192,
+          "MinPerWorker": 209472,
+          "CutTailMs": 0.461
+        },
+        {
+          "Name": "tail-2",
+          "Completed": 1606880,
+          "MinPerWorker": 200352,
+          "CutTailMs": 0.7781
+        }
+      ]
+    }
+  ],
+  "Pairs": [
+    {
+      "OverallCpu": {
+        "Qps": 1.0449201118054392,
+        "ClientCpuUs": 0.9646089886655643,
+        "ServerCpuUs": 0.9362134218076127,
+        "TotalCpuUs": 0.9503046179834637
+      },
+      "CpuByWindow": [
+        {
+          "Qps": 1.1141032110254625,
+          "ClientCpuUs": 0.9258377686666662,
+          "ServerCpuUs": 0.889827572592772,
+          "TotalCpuUs": 0.907657685022199
+        },
+        {
+          "Qps": 0.9798065863721919,
+          "ClientCpuUs": 1.0050297935974069,
+          "ServerCpuUs": 0.9851422467946228,
+          "TotalCpuUs": 0.9950331411781801
+        }
+      ],
+      "A": "A0",
+      "B": "B1",
+      "P99Ratio": 1.02676399026764,
+      "P99ByWindow": [
+        1.0048192771084339,
+        1.0465686274509804
+      ],
+      "OldSession": "ca90707a-af19-4e37-b5a1-b15a7fb41500",
+      "NewSession": "186fde86-e7f4-460b-9e5b-9c5cef6881ba",
+      "CompleteWindowQuality": true,
+      "CpuQualified": true,
+      "P99Qualified": true,
+      "Contrast": "AB"
+    },
+    {
+      "OverallCpu": {
+        "Qps": 1.088807391247183,
+        "ClientCpuUs": 0.9398616908686495,
+        "ServerCpuUs": 0.9186757196976844,
+        "TotalCpuUs": 0.9291688112764503
+      },
+      "CpuByWindow": [
+        {
+          "Qps": 1.06149659891913,
+          "ClientCpuUs": 0.9568442514178678,
+          "ServerCpuUs": 0.9415568705883764,
+          "TotalCpuUs": 0.9490944553166388
+        },
+        {
+          "Qps": 1.1149780672178646,
+          "ClientCpuUs": 0.9245276777333493,
+          "ServerCpuUs": 0.8978307546509415,
+          "TotalCpuUs": 0.911112173958658
+        }
+      ],
+      "A": "A2",
+      "B": "B2",
+      "P99Ratio": 0.96529284164859,
+      "P99ByWindow": [
+        0.9463519313304721,
+        0.9868131868131867
+      ],
+      "OldSession": "89b5a1da-e28a-4837-b614-6783512ef36d",
+      "NewSession": "0171acc4-62c3-495d-8579-5d2f4482adae",
+      "CompleteWindowQuality": true,
+      "CpuQualified": true,
+      "P99Qualified": true,
+      "Contrast": "BA"
+    }
+  ],
+  "Error": null
+}

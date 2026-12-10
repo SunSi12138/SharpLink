@@ -1,0 +1,70 @@
+{
+  "Kind": "tail-1",
+  "DurationMs": 5000,
+  "WorkerCompleted": 3517504,
+  "MinPerWorker": 439488,
+  "RunStartQpc": 7692702490639,
+  "RunCutQpc": 7692752490639,
+  "RunEndQpc": 7692752496800,
+  "BeforeBytes": 0,
+  "LogicalBytes": 0,
+  "EndBytes": 0,
+  "Initial": {
+    "SameSession": true,
+    "LogicalOrGlobal": 0,
+    "Physical": 0,
+    "Reserved": 0,
+    "CancellationStates": 0,
+    "BindingUsers": 0,
+    "Streams": 0,
+    "SendBytes": 0,
+    "SendIdle": true,
+    "ReadWait": true,
+    "Empty": true
+  },
+  "Final": {
+    "SameSession": true,
+    "LogicalOrGlobal": 0,
+    "Physical": 0,
+    "Reserved": 0,
+    "CancellationStates": 0,
+    "BindingUsers": 0,
+    "Streams": 0,
+    "SendBytes": 0,
+    "SendIdle": true,
+    "ReadWait": true,
+    "Empty": true
+  },
+  "StartCpu": {
+    "BeforeQpc": 0,
+    "Value100ns": 0,
+    "AfterQpc": 0
+  },
+  "EndCpu": {
+    "BeforeQpc": 0,
+    "Value100ns": 0,
+    "AfterQpc": 0
+  },
+  "Tail": {
+    "Count": 3517504,
+    "Frequency": 10000000,
+    "P50": {
+      "Low": 62,
+      "High": 62
+    },
+    "P90": {
+      "Low": 218,
+      "High": 218
+    },
+    "P99": {
+      "Low": 353,
+      "High": 353
+    },
+    "P999": {
+      "Low": 536,
+      "High": 537
+    },
+    "HistogramFile": "tail-1-histogram-int32.bin",
+    "BinCount": 14336
+  }
+}

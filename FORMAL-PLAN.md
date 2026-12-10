@@ -1,0 +1,14 @@
+# #1254 · exact four-stage Unary on Windows SHM
+
+- Baseline D: dev 549f39c83fb97837564fc6eb6a7e26efad0c7d74, tree a038b627ad0885a8dc04e0546c66e7747177e46d, no interceptors.
+- A and B: draft 13a3743ae9fe87f0a40e271e7eabf606dd58855a, tree 6d27f1750b64eaffd4a18a6e82f0e2cac73cd166, identical binaries. A = 0/0; B = three transparent open generic around stages on each side.
+- SDK 11.0.100, actual runtime .NET 10.0.15, STJ 11.0.1 with matching loaded MVID. Generated two-int Unary, fixed request, natural closed-loop c8. No deadline, cancellable caller token, retry, Activity/Meter, DI, metadata or compression.
+- Real SHM functional witness: D/A/B 64×2 successful replies per arm, six peer exits verified, three independent sessions physically drained; B separate proof hits 8/8/8 each side. Counters excluded from scoring. CPU/latency windows do not read exact allocation counters.
+
+Fixed chronological sequence: D0 → A0 → B0 → D1 → D2 → B1 → A1 → D3. Each arm starts with a fresh pinned pair and a new session. It runs 18 s warm, 2×15 s QPS/process CPU, 2 s tail warm and independent 2×5 s closed-loop API tails. All windows remain in the receipt. A quality failure does not skip the other arms; a safety/identity/drain failure cannot yield an accepted result.
+
+Comparison rows: default D0/A0 and D3/A1; typed toggle A0/B0 and A1/B1; total vs dev D1/B0 and D2/B1. Stock anchors D0/D1, D1/D2, D2/D3, A0/A1; offsets keep actual chronological order. Record aggregate and same-index comparisons, earlier/later anchors, same-window completed count, QPS, client/server/total CPU per RPC, and P50/P90/P99/P99.9 histogram ranks. CPU applies the original 3% per-role/total and 3% lower throughput margins; conservative P99/P99.9 comparisons use the original 10% margin. P50/P90 are reported, not gates. Anchor disagreement is inconclusive for the affected metric, not a product regression. Tails show closed-loop API latency at corresponding throughput; not fixed-offer tail latency.
+
+CPU windows require ≥8 CPU s per process; QPC edges cover work and lie within 50 ms. Tail windows require ≥1,000,000 successful samples and cut drain ≤50 ms. Topology is Ryzen 7950X, Server 0x1228 and Client 0x12410000, one logical thread per selected physical core, four physical cores on different CCDs. Fresh PID-bound ticket only after original coordinator has all 32 LP in three consecutive ≥5 s native windows, host ≤10% and selected physical cores with siblings ≤20%; repeat local admission before and inside the original FileShare.None lock. Keep the handle to physical drain and owned peers exit. No power changes. Budget approximately 8m40s; only this one group.
+
+Follow-up, not part of this ticket: rebind the 64-message Server Streaming response-item case (the review changes the per-message gate) to this same candidate. Run a cancelable genuinely suspended replacement enumerator separately; no comparison with #1208 Streaming and no reuse of the old head as acceptance.

@@ -1,0 +1,75 @@
+{
+  "Head": "13a3743ae9fe87f0a40e271e7eabf606dd58855a",
+  "Tree": "6d27f1750b64eaffd4a18a6e82f0e2cac73cd166",
+  "Decision": "FUNCTIONAL_ONLY",
+  "Formal": false,
+  "ScoreStart": null,
+  "HeldAt": null,
+  "ReleasedAt": null,
+  "AllocationMeasured": false,
+  "Sources": {
+    "Dev": "549f39c83fb97837564fc6eb6a7e26efad0c7d74",
+    "DevTree": "a038b627ad0885a8dc04e0546c66e7747177e46d",
+    "Candidate": "13a3743ae9fe87f0a40e271e7eabf606dd58855a",
+    "CandidateTree": "6d27f1750b64eaffd4a18a6e82f0e2cac73cd166",
+    "Sdk": "11.0.100",
+    "Runtime": ".NET 10.0.15",
+    "SystemTextJson": "11.0.1"
+  },
+  "Runs": [
+    {
+      "Label": "D",
+      "Product": "dev",
+      "Depth": 0,
+      "Session": "b0543e6d-118b-4f3c-9732-8a6b29663226",
+      "CallsPerWindow": 64,
+      "Windows": 2,
+      "ClientProofHits": [],
+      "ServerProofHits": [],
+      "Client": 387024,
+      "Server": 400644,
+      "HistogramExerciseOnly": true,
+      "Measured": false
+    },
+    {
+      "Label": "A",
+      "Product": "candidate",
+      "Depth": 0,
+      "Session": "db7be260-ebd9-419a-8e11-6810ae1e80b8",
+      "CallsPerWindow": 64,
+      "Windows": 2,
+      "ClientProofHits": [],
+      "ServerProofHits": [],
+      "Client": 426320,
+      "Server": 420008,
+      "HistogramExerciseOnly": true,
+      "Measured": false
+    },
+    {
+      "Label": "B",
+      "Product": "candidate",
+      "Depth": 3,
+      "Session": "b2bed511-20ff-4915-8147-79955e6f6313",
+      "CallsPerWindow": 64,
+      "Windows": 2,
+      "ClientProofHits": [
+        8,
+        8,
+        8
+      ],
+      "ServerProofHits": [
+        8,
+        8,
+        8
+      ],
+      "Client": 427920,
+      "Server": 395300,
+      "HistogramExerciseOnly": true,
+      "Measured": false
+    }
+  ],
+  "Anchors": [],
+  "Pairs": [],
+  "MetricDecisions": null,
+  "Error": null
+}

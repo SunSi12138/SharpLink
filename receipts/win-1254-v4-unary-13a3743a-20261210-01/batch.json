@@ -1,0 +1,24 @@
+{
+  "Head": "13a3743ae9fe87f0a40e271e7eabf606dd58855a",
+  "Tree": "6d27f1750b64eaffd4a18a6e82f0e2cac73cd166",
+  "Decision": "RejectedLoad",
+  "Formal": true,
+  "ScoreStart": null,
+  "HeldAt": "2026-12-10T21:01:17.7757340+08:00",
+  "ReleasedAt": "2026-12-10T21:01:32.8278513+08:00",
+  "AllocationMeasured": false,
+  "Sources": {
+    "Dev": "549f39c83fb97837564fc6eb6a7e26efad0c7d74",
+    "DevTree": "a038b627ad0885a8dc04e0546c66e7747177e46d",
+    "Candidate": "13a3743ae9fe87f0a40e271e7eabf606dd58855a",
+    "CandidateTree": "6d27f1750b64eaffd4a18a6e82f0e2cac73cd166",
+    "Sdk": "11.0.100",
+    "Runtime": ".NET 10.0.15",
+    "SystemTextJson": "11.0.1"
+  },
+  "Runs": [],
+  "Anchors": [],
+  "Pairs": [],
+  "MetricDecisions": null,
+  "Error": "Native entrance with lock held failed: RejectedLoad"
+}

@@ -1,0 +1,338 @@
+{
+  "Affinity": {
+    "ClientMask": 306249728,
+    "ServerMask": 4648
+  },
+  "WindowCount": 3,
+  "FixedCores": [
+    {
+      "Window": 1,
+      "Siblings": [
+        2,
+        3
+      ],
+      "Role": "server",
+      "Pin": 3,
+      "Complete": true,
+      "KnownSiblingSum": 0.6240264797507789,
+      "Core": 12
+    },
+    {
+      "Window": 1,
+      "Siblings": [
+        4,
+        5
+      ],
+      "Role": "server",
+      "Pin": 5,
+      "Complete": true,
+      "KnownSiblingSum": 3.7354699273739755,
+      "Core": 48
+    },
+    {
+      "Window": 1,
+      "Siblings": [
+        8,
+        9
+      ],
+      "Role": "server",
+      "Pin": 9,
+      "Complete": true,
+      "KnownSiblingSum": 3.4375,
+      "Core": 768
+    },
+    {
+      "Window": 1,
+      "Siblings": [
+        12,
+        13
+      ],
+      "Role": "server",
+      "Pin": 12,
+      "Complete": true,
+      "KnownSiblingSum": 0.31347962382445144,
+      "Core": 12288
+    },
+    {
+      "Window": 1,
+      "Siblings": [
+        16,
+        17
+      ],
+      "Role": "client",
+      "Pin": 16,
+      "Complete": true,
+      "KnownSiblingSum": 0.31645569620253167,
+      "Core": 196608
+    },
+    {
+      "Window": 1,
+      "Siblings": [
+        22,
+        23
+      ],
+      "Role": "client",
+      "Pin": 22,
+      "Complete": true,
+      "KnownSiblingSum": 0.3125,
+      "Core": 12582912
+    },
+    {
+      "Window": 1,
+      "Siblings": [
+        24,
+        25
+      ],
+      "Role": "client",
+      "Pin": 25,
+      "Complete": true,
+      "KnownSiblingSum": 0.0,
+      "Core": 50331648
+    },
+    {
+      "Window": 1,
+      "Siblings": [
+        28,
+        29
+      ],
+      "Role": "client",
+      "Pin": 28,
+      "Complete": true,
+      "KnownSiblingSum": 0.0,
+      "Core": 805306368
+    },
+    {
+      "Window": 2,
+      "Siblings": [
+        2,
+        3
+      ],
+      "Role": "server",
+      "Pin": 3,
+      "Complete": true,
+      "KnownSiblingSum": 0.3125,
+      "Core": 12
+    },
+    {
+      "Window": 2,
+      "Siblings": [
+        4,
+        5
+      ],
+      "Role": "server",
+      "Pin": 5,
+      "Complete": true,
+      "KnownSiblingSum": 0.31645569620253167,
+      "Core": 48
+    },
+    {
+      "Window": 2,
+      "Siblings": [
+        8,
+        9
+      ],
+      "Role": "server",
+      "Pin": 9,
+      "Complete": true,
+      "KnownSiblingSum": 1.5527950310559007,
+      "Core": 768
+    },
+    {
+      "Window": 2,
+      "Siblings": [
+        12,
+        13
+      ],
+      "Role": "server",
+      "Pin": 12,
+      "Complete": true,
+      "KnownSiblingSum": 0.9443944503228741,
+      "Core": 12288
+    },
+    {
+      "Window": 2,
+      "Siblings": [
+        16,
+        17
+      ],
+      "Role": "client",
+      "Pin": 16,
+      "Complete": true,
+      "KnownSiblingSum": 0.93555900621118,
+      "Core": 196608
+    },
+    {
+      "Window": 2,
+      "Siblings": [
+        22,
+        23
+      ],
+      "Role": "client",
+      "Pin": 22,
+      "Complete": true,
+      "KnownSiblingSum": 0.31446540880503143,
+      "Core": 12582912
+    },
+    {
+      "Window": 2,
+      "Siblings": [
+        24,
+        25
+      ],
+      "Role": "client",
+      "Pin": 25,
+      "Complete": true,
+      "KnownSiblingSum": 0.3105590062111801,
+      "Core": 50331648
+    },
+    {
+      "Window": 2,
+      "Siblings": [
+        28,
+        29
+      ],
+      "Role": "client",
+      "Pin": 28,
+      "Complete": true,
+      "KnownSiblingSum": 0.6269592476489029,
+      "Core": 805306368
+    },
+    {
+      "Window": 3,
+      "Siblings": [
+        2,
+        3
+      ],
+      "Role": "server",
+      "Pin": 3,
+      "Complete": true,
+      "KnownSiblingSum": 17.241379310344826,
+      "Core": 12
+    },
+    {
+      "Window": 3,
+      "Siblings": [
+        4,
+        5
+      ],
+      "Role": "server",
+      "Pin": 5,
+      "Complete": true,
+      "KnownSiblingSum": 17.856131407533276,
+      "Core": 48
+    },
+    {
+      "Window": 3,
+      "Siblings": [
+        8,
+        9
+      ],
+      "Role": "server",
+      "Pin": 9,
+      "Complete": true,
+      "KnownSiblingSum": 28.174960815047022,
+      "Core": 768
+    },
+    {
+      "Window": 3,
+      "Siblings": [
+        12,
+        13
+      ],
+      "Role": "server",
+      "Pin": 12,
+      "Complete": true,
+      "KnownSiblingSum": 17.027863777089784,
+      "Core": 12288
+    },
+    {
+      "Window": 3,
+      "Siblings": [
+        16,
+        17
+      ],
+      "Role": "client",
+      "Pin": 16,
+      "Complete": true,
+      "KnownSiblingSum": 10.69182389937107,
+      "Core": 196608
+    },
+    {
+      "Window": 3,
+      "Siblings": [
+        22,
+        23
+      ],
+      "Role": "client",
+      "Pin": 22,
+      "Complete": true,
+      "KnownSiblingSum": 10.251439483811232,
+      "Core": 12582912
+    },
+    {
+      "Window": 3,
+      "Siblings": [
+        24,
+        25
+      ],
+      "Role": "client",
+      "Pin": 25,
+      "Complete": true,
+      "KnownSiblingSum": 11.83846579384105,
+      "Core": 50331648
+    },
+    {
+      "Window": 3,
+      "Siblings": [
+        28,
+        29
+      ],
+      "Role": "client",
+      "Pin": 28,
+      "Complete": true,
+      "KnownSiblingSum": 10.820831342570473,
+      "Core": 805306368
+    }
+  ],
+  "At": "2026-12-10T21:01:17.7769079+08:00",
+  "Invalid": [],
+  "Overloaded": [
+    {
+      "Type": "WholeHost",
+      "Window": 3,
+      "Limit": 10,
+      "Percent": 11.74812943348557
+    },
+    {
+      "Window": 3,
+      "Role": "server",
+      "Limit": 20,
+      "Complete": true,
+      "Type": "FixedPhysicalCore",
+      "ObservedLowerBound": 28.174960815047022,
+      "Core": 768
+    }
+  ],
+  "AllNativeLP": true,
+  "Ended": "2026-12-10T21:01:32.8091752+08:00",
+  "Missing": [],
+  "WholeHost": [
+    {
+      "Window": 1,
+      "GroupTotalOnly": false,
+      "Percent": 2.7753260762969503
+    },
+    {
+      "Window": 2,
+      "GroupTotalOnly": false,
+      "Percent": 2.121212121212121
+    },
+    {
+      "Window": 3,
+      "GroupTotalOnly": false,
+      "Percent": 11.74812943348557
+    }
+  ],
+  "Decision": "RejectedLoad",
+  "Policy": "1254-v4-exact-full32-native-5s-triplets-v1"
+}

@@ -1,0 +1,635 @@
+{
+  "Head": "13a3743ae9fe87f0a40e271e7eabf606dd58855a",
+  "Tree": "6d27f1750b64eaffd4a18a6e82f0e2cac73cd166",
+  "Processor": "AMD Ryzen 9 7950X 16-Core Processor",
+  "GroupTopology": [
+    {
+      "Type": "Package",
+      "Group": 0,
+      "Mask": 4294967295,
+      "Level": 0,
+      "SizeBytes": 0
+    },
+    {
+      "Type": "Core",
+      "Group": 0,
+      "Mask": 3,
+      "Level": 0,
+      "SizeBytes": 0
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 3,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 3,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 3,
+      "Level": 2,
+      "SizeBytes": 1048576
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 65535,
+      "Level": 3,
+      "SizeBytes": 33554432
+    },
+    {
+      "Type": "Core",
+      "Group": 0,
+      "Mask": 12,
+      "Level": 0,
+      "SizeBytes": 0
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 12,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 12,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 12,
+      "Level": 2,
+      "SizeBytes": 1048576
+    },
+    {
+      "Type": "Core",
+      "Group": 0,
+      "Mask": 48,
+      "Level": 0,
+      "SizeBytes": 0
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 48,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 48,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 48,
+      "Level": 2,
+      "SizeBytes": 1048576
+    },
+    {
+      "Type": "Core",
+      "Group": 0,
+      "Mask": 192,
+      "Level": 0,
+      "SizeBytes": 0
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 192,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 192,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 192,
+      "Level": 2,
+      "SizeBytes": 1048576
+    },
+    {
+      "Type": "Core",
+      "Group": 0,
+      "Mask": 768,
+      "Level": 0,
+      "SizeBytes": 0
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 768,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 768,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 768,
+      "Level": 2,
+      "SizeBytes": 1048576
+    },
+    {
+      "Type": "Core",
+      "Group": 0,
+      "Mask": 3072,
+      "Level": 0,
+      "SizeBytes": 0
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 3072,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 3072,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 3072,
+      "Level": 2,
+      "SizeBytes": 1048576
+    },
+    {
+      "Type": "Core",
+      "Group": 0,
+      "Mask": 12288,
+      "Level": 0,
+      "SizeBytes": 0
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 12288,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 12288,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 12288,
+      "Level": 2,
+      "SizeBytes": 1048576
+    },
+    {
+      "Type": "Core",
+      "Group": 0,
+      "Mask": 49152,
+      "Level": 0,
+      "SizeBytes": 0
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 49152,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 49152,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 49152,
+      "Level": 2,
+      "SizeBytes": 1048576
+    },
+    {
+      "Type": "Core",
+      "Group": 0,
+      "Mask": 196608,
+      "Level": 0,
+      "SizeBytes": 0
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 196608,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 196608,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 196608,
+      "Level": 2,
+      "SizeBytes": 1048576
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 4294901760,
+      "Level": 3,
+      "SizeBytes": 33554432
+    },
+    {
+      "Type": "Core",
+      "Group": 0,
+      "Mask": 786432,
+      "Level": 0,
+      "SizeBytes": 0
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 786432,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 786432,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 786432,
+      "Level": 2,
+      "SizeBytes": 1048576
+    },
+    {
+      "Type": "Core",
+      "Group": 0,
+      "Mask": 3145728,
+      "Level": 0,
+      "SizeBytes": 0
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 3145728,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 3145728,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 3145728,
+      "Level": 2,
+      "SizeBytes": 1048576
+    },
+    {
+      "Type": "Core",
+      "Group": 0,
+      "Mask": 12582912,
+      "Level": 0,
+      "SizeBytes": 0
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 12582912,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 12582912,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 12582912,
+      "Level": 2,
+      "SizeBytes": 1048576
+    },
+    {
+      "Type": "Core",
+      "Group": 0,
+      "Mask": 50331648,
+      "Level": 0,
+      "SizeBytes": 0
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 50331648,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 50331648,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 50331648,
+      "Level": 2,
+      "SizeBytes": 1048576
+    },
+    {
+      "Type": "Core",
+      "Group": 0,
+      "Mask": 201326592,
+      "Level": 0,
+      "SizeBytes": 0
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 201326592,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 201326592,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 201326592,
+      "Level": 2,
+      "SizeBytes": 1048576
+    },
+    {
+      "Type": "Core",
+      "Group": 0,
+      "Mask": 805306368,
+      "Level": 0,
+      "SizeBytes": 0
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 805306368,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 805306368,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 805306368,
+      "Level": 2,
+      "SizeBytes": 1048576
+    },
+    {
+      "Type": "Core",
+      "Group": 0,
+      "Mask": 3221225472,
+      "Level": 0,
+      "SizeBytes": 0
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 3221225472,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 3221225472,
+      "Level": 1,
+      "SizeBytes": 32768
+    },
+    {
+      "Type": "Cache",
+      "Group": 0,
+      "Mask": 3221225472,
+      "Level": 2,
+      "SizeBytes": 1048576
+    }
+  ],
+  "LogicalProcessorIds": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31
+  ],
+  "Selection": {
+    "server": {
+      "Logical": [
+        3,
+        5,
+        9,
+        12
+      ],
+      "Mask": 4648,
+      "Cores": [
+        {
+          "PhysicalMask": 12,
+          "Threads": [
+            2,
+            3
+          ],
+          "Pin": 3
+        },
+        {
+          "PhysicalMask": 48,
+          "Threads": [
+            4,
+            5
+          ],
+          "Pin": 5
+        },
+        {
+          "PhysicalMask": 768,
+          "Threads": [
+            8,
+            9
+          ],
+          "Pin": 9
+        },
+        {
+          "PhysicalMask": 12288,
+          "Threads": [
+            12,
+            13
+          ],
+          "Pin": 12
+        }
+      ]
+    },
+    "client": {
+      "Logical": [
+        16,
+        22,
+        25,
+        28
+      ],
+      "Mask": 306249728,
+      "Cores": [
+        {
+          "PhysicalMask": 196608,
+          "Threads": [
+            16,
+            17
+          ],
+          "Pin": 16
+        },
+        {
+          "PhysicalMask": 12582912,
+          "Threads": [
+            22,
+            23
+          ],
+          "Pin": 22
+        },
+        {
+          "PhysicalMask": 50331648,
+          "Threads": [
+            24,
+            25
+          ],
+          "Pin": 25
+        },
+        {
+          "PhysicalMask": 805306368,
+          "Threads": [
+            28,
+            29
+          ],
+          "Pin": 28
+        }
+      ]
+    }
+  },
+  "PowerScheme": "电源方案 GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (高性能)",
+  "ActualQueueOwner": "typed-interceptor-1254-global-shm",
+  "RequiredOwner": "typed-interceptor-1254-global-shm",
+  "Sources": {
+    "Dev": "549f39c83fb97837564fc6eb6a7e26efad0c7d74",
+    "DevTree": "a038b627ad0885a8dc04e0546c66e7747177e46d",
+    "Candidate": "13a3743ae9fe87f0a40e271e7eabf606dd58855a",
+    "CandidateTree": "6d27f1750b64eaffd4a18a6e82f0e2cac73cd166",
+    "Sdk": "11.0.100",
+    "Runtime": ".NET 10.0.15",
+    "SystemTextJson": "11.0.1"
+  },
+  "Products": {
+    "candidate": {
+      "Dll": "<local-user-home>\\AppData\\Local\\SharpLinkPerf\\20261210\\global-generic-unary\\final-four-stage-formal-13a3743a\\candidate\\bin\\Release\\net10.0\\SharpLink.Benchmarks.dll",
+      "Modules": {
+        "SharpLink.Client": "21bcf615-46ab-4210-b3a1-65a4794b2fed",
+        "SharpLink.Server": "fcc63a9d-d4ec-4fec-af43-919ca19bda62",
+        "SharpLink.Runtime": "0c7b4af4-570a-4758-86a8-22d048a9424a",
+        "SharpLink.Abstractions": "87dfeeb2-510a-4f01-84c5-97801a9a8517",
+        "SharpLink.Benchmarks": "9d37d0aa-6247-41af-9579-b27de8f6daeb",
+        "System.Text.Json": "497513c1-263a-4f30-ad7a-be7c7dc2e360"
+      }
+    },
+    "dev": {
+      "Dll": "<local-user-home>\\AppData\\Local\\SharpLinkPerf\\20261210\\global-generic-unary\\final-four-stage-formal-13a3743a\\dev\\bin\\Release\\net10.0\\SharpLink.Benchmarks.dll",
+      "Modules": {
+        "SharpLink.Client": "67ab5d9e-1461-4e8a-a041-405bbc9bb672",
+        "SharpLink.Server": "ee416efa-fcf9-4cf3-a7fb-fb5eef07ed15",
+        "SharpLink.Runtime": "6dbac4e7-cd83-4545-b3b2-93a831d3e263",
+        "SharpLink.Abstractions": "726a5545-7a82-4127-81b0-bb37db198e8e",
+        "SharpLink.Benchmarks": "8d1ceebb-bbe2-4033-b942-70d1b158619d",
+        "System.Text.Json": "497513c1-263a-4f30-ad7a-be7c7dc2e360"
+      }
+    }
+  },
+  "Runtime": ".NET 10.0.15"
+}

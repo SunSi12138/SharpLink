@@ -1,0 +1,365 @@
+{
+  "Depth": 0,
+  "ProofHits": [],
+  "PhysicalSession": "4edbf88a-b7b3-4fa8-b386-6ecf1e9abd78",
+  "Windows": [
+    {
+      "Kind": "warm",
+      "DurationMs": 18000,
+      "WorkerCompleted": 10846976,
+      "MinPerWorker": 1355744,
+      "RunStartQpc": 7690366504407,
+      "RunCutQpc": 7690546504407,
+      "RunEndQpc": 7690546509067,
+      "BeforeBytes": 0,
+      "LogicalBytes": 0,
+      "EndBytes": 0,
+      "Initial": {
+        "SameSession": true,
+        "LogicalOrGlobal": 0,
+        "Physical": 0,
+        "Reserved": 0,
+        "CancellationStates": 0,
+        "BindingUsers": 0,
+        "Streams": 0,
+        "SendBytes": 0,
+        "SendIdle": true,
+        "ReadWait": true,
+        "Empty": true
+      },
+      "Final": {
+        "SameSession": true,
+        "LogicalOrGlobal": 0,
+        "Physical": 0,
+        "Reserved": 0,
+        "CancellationStates": 0,
+        "BindingUsers": 0,
+        "Streams": 0,
+        "SendBytes": 0,
+        "SendIdle": true,
+        "ReadWait": true,
+        "Empty": true
+      },
+      "StartCpu": {
+        "BeforeQpc": 0,
+        "Value100ns": 0,
+        "AfterQpc": 0
+      },
+      "EndCpu": {
+        "BeforeQpc": 0,
+        "Value100ns": 0,
+        "AfterQpc": 0
+      },
+      "Tail": null
+    },
+    {
+      "Kind": "cpu-1",
+      "DurationMs": 15000,
+      "WorkerCompleted": 9716928,
+      "MinPerWorker": 1214144,
+      "RunStartQpc": 7690547258389,
+      "RunCutQpc": 7690697258389,
+      "RunEndQpc": 7690697266518,
+      "BeforeBytes": 0,
+      "LogicalBytes": 0,
+      "EndBytes": 0,
+      "Initial": {
+        "SameSession": true,
+        "LogicalOrGlobal": 0,
+        "Physical": 0,
+        "Reserved": 0,
+        "CancellationStates": 0,
+        "BindingUsers": 0,
+        "Streams": 0,
+        "SendBytes": 0,
+        "SendIdle": true,
+        "ReadWait": true,
+        "Empty": true
+      },
+      "Final": {
+        "SameSession": true,
+        "LogicalOrGlobal": 0,
+        "Physical": 0,
+        "Reserved": 0,
+        "CancellationStates": 0,
+        "BindingUsers": 0,
+        "Streams": 0,
+        "SendBytes": 0,
+        "SendIdle": true,
+        "ReadWait": true,
+        "Empty": true
+      },
+      "StartCpu": {
+        "BeforeQpc": 7690547258078,
+        "Value100ns": 648750000,
+        "AfterQpc": 7690547258381
+      },
+      "EndCpu": {
+        "BeforeQpc": 7690697266530,
+        "Value100ns": 1205781250,
+        "AfterQpc": 7690697266621
+      },
+      "Tail": null
+    },
+    {
+      "Kind": "cpu-2",
+      "DurationMs": 15000,
+      "WorkerCompleted": 10203616,
+      "MinPerWorker": 1275136,
+      "RunStartQpc": 7690697274641,
+      "RunCutQpc": 7690847274641,
+      "RunEndQpc": 7690847278813,
+      "BeforeBytes": 0,
+      "LogicalBytes": 0,
+      "EndBytes": 0,
+      "Initial": {
+        "SameSession": true,
+        "LogicalOrGlobal": 0,
+        "Physical": 0,
+        "Reserved": 0,
+        "CancellationStates": 0,
+        "BindingUsers": 0,
+        "Streams": 0,
+        "SendBytes": 0,
+        "SendIdle": true,
+        "ReadWait": true,
+        "Empty": true
+      },
+      "Final": {
+        "SameSession": true,
+        "LogicalOrGlobal": 0,
+        "Physical": 0,
+        "Reserved": 0,
+        "CancellationStates": 0,
+        "BindingUsers": 0,
+        "Streams": 0,
+        "SendBytes": 0,
+        "SendIdle": true,
+        "ReadWait": true,
+        "Empty": true
+      },
+      "StartCpu": {
+        "BeforeQpc": 7690697274618,
+        "Value100ns": 1205781250,
+        "AfterQpc": 7690697274634
+      },
+      "EndCpu": {
+        "BeforeQpc": 7690847278828,
+        "Value100ns": 1782031250,
+        "AfterQpc": 7690847278888
+      },
+      "Tail": null
+    },
+    {
+      "Kind": "warm-tail",
+      "DurationMs": 2000,
+      "WorkerCompleted": 1302240,
+      "MinPerWorker": 162592,
+      "RunStartQpc": 7690847288629,
+      "RunCutQpc": 7690867288629,
+      "RunEndQpc": 7690867295024,
+      "BeforeBytes": 0,
+      "LogicalBytes": 0,
+      "EndBytes": 0,
+      "Initial": {
+        "SameSession": true,
+        "LogicalOrGlobal": 0,
+        "Physical": 0,
+        "Reserved": 0,
+        "CancellationStates": 0,
+        "BindingUsers": 0,
+        "Streams": 0,
+        "SendBytes": 0,
+        "SendIdle": true,
+        "ReadWait": true,
+        "Empty": true
+      },
+      "Final": {
+        "SameSession": true,
+        "LogicalOrGlobal": 0,
+        "Physical": 0,
+        "Reserved": 0,
+        "CancellationStates": 0,
+        "BindingUsers": 0,
+        "Streams": 0,
+        "SendBytes": 0,
+        "SendIdle": true,
+        "ReadWait": true,
+        "Empty": true
+      },
+      "StartCpu": {
+        "BeforeQpc": 0,
+        "Value100ns": 0,
+        "AfterQpc": 0
+      },
+      "EndCpu": {
+        "BeforeQpc": 0,
+        "Value100ns": 0,
+        "AfterQpc": 0
+      },
+      "Tail": null
+    },
+    {
+      "Kind": "tail-1",
+      "DurationMs": 5000,
+      "WorkerCompleted": 2850720,
+      "MinPerWorker": 356256,
+      "RunStartQpc": 7690867315752,
+      "RunCutQpc": 7690917315752,
+      "RunEndQpc": 7690917320015,
+      "BeforeBytes": 0,
+      "LogicalBytes": 0,
+      "EndBytes": 0,
+      "Initial": {
+        "SameSession": true,
+        "LogicalOrGlobal": 0,
+        "Physical": 0,
+        "Reserved": 0,
+        "CancellationStates": 0,
+        "BindingUsers": 0,
+        "Streams": 0,
+        "SendBytes": 0,
+        "SendIdle": true,
+        "ReadWait": true,
+        "Empty": true
+      },
+      "Final": {
+        "SameSession": true,
+        "LogicalOrGlobal": 0,
+        "Physical": 0,
+        "Reserved": 0,
+        "CancellationStates": 0,
+        "BindingUsers": 0,
+        "Streams": 0,
+        "SendBytes": 0,
+        "SendIdle": true,
+        "ReadWait": true,
+        "Empty": true
+      },
+      "StartCpu": {
+        "BeforeQpc": 0,
+        "Value100ns": 0,
+        "AfterQpc": 0
+      },
+      "EndCpu": {
+        "BeforeQpc": 0,
+        "Value100ns": 0,
+        "AfterQpc": 0
+      },
+      "Tail": {
+        "Count": 2850720,
+        "Frequency": 10000000,
+        "P50": {
+          "Low": 152,
+          "High": 152
+        },
+        "P90": {
+          "Low": 235,
+          "High": 235
+        },
+        "P99": {
+          "Low": 372,
+          "High": 372
+        },
+        "P999": {
+          "Low": 772,
+          "High": 773
+        },
+        "HistogramFile": "tail-1-histogram-int32.bin",
+        "BinCount": 14336
+      }
+    },
+    {
+      "Kind": "tail-2",
+      "DurationMs": 5000,
+      "WorkerCompleted": 3267296,
+      "MinPerWorker": 408160,
+      "RunStartQpc": 7690917372704,
+      "RunCutQpc": 7690967372704,
+      "RunEndQpc": 7690967377711,
+      "BeforeBytes": 0,
+      "LogicalBytes": 0,
+      "EndBytes": 0,
+      "Initial": {
+        "SameSession": true,
+        "LogicalOrGlobal": 0,
+        "Physical": 0,
+        "Reserved": 0,
+        "CancellationStates": 0,
+        "BindingUsers": 0,
+        "Streams": 0,
+        "SendBytes": 0,
+        "SendIdle": true,
+        "ReadWait": true,
+        "Empty": true
+      },
+      "Final": {
+        "SameSession": true,
+        "LogicalOrGlobal": 0,
+        "Physical": 0,
+        "Reserved": 0,
+        "CancellationStates": 0,
+        "BindingUsers": 0,
+        "Streams": 0,
+        "SendBytes": 0,
+        "SendIdle": true,
+        "ReadWait": true,
+        "Empty": true
+      },
+      "StartCpu": {
+        "BeforeQpc": 0,
+        "Value100ns": 0,
+        "AfterQpc": 0
+      },
+      "EndCpu": {
+        "BeforeQpc": 0,
+        "Value100ns": 0,
+        "AfterQpc": 0
+      },
+      "Tail": {
+        "Count": 3267296,
+        "Frequency": 10000000,
+        "P50": {
+          "Low": 63,
+          "High": 63
+        },
+        "P90": {
+          "Low": 229,
+          "High": 229
+        },
+        "P99": {
+          "Low": 372,
+          "High": 372
+        },
+        "P999": {
+          "Low": 738,
+          "High": 739
+        },
+        "HistogramFile": "tail-2-histogram-int32.bin",
+        "BinCount": 14336
+      }
+    }
+  ],
+  "Tail": {
+    "Count": 6118016,
+    "Frequency": 10000000,
+    "P50": {
+      "Low": 65,
+      "High": 65
+    },
+    "P90": {
+      "Low": 232,
+      "High": 232
+    },
+    "P99": {
+      "Low": 372,
+      "High": 372
+    },
+    "P999": {
+      "Low": 754,
+      "High": 755
+    },
+    "HistogramFile": "tail-all-histogram-int32.bin",
+    "BinCount": 14336
+  }
+}
