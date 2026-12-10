@@ -6,6 +6,10 @@ internal sealed partial class ServerCallCancellationState
         ((ServerCallCancellationState)state!).ResumeReadyInvocation();
     private static readonly ContextCallback ObserveReadyResponseContext = static state =>
         ((ServerCallCancellationState)state!).ObserveDetachedCompletion();
+    private static readonly ContextCallback ObserveServiceScopeContext = static state =>
+        ((ServerCallCancellationState)state!).ObserveServiceScope();
+    private static readonly ContextCallback ConsumeServiceScopeContext = static state =>
+        ((ServerCallCancellationState)state!).ConsumeServiceScope();
     private Action? _readyInvocationContinuation;
     private ExecutionContext? _readyExecutionContext;
     private ExecutionContext? _readyDetachedExecutionContext;
@@ -18,6 +22,32 @@ internal sealed partial class ServerCallCancellationState
     private SharpLinkMetadata? _readyMetadata;
     private RpcMethodDescriptor _readyMethod;
     private CancellationToken _readyInvokeToken;
+    private ServiceLease _readyServiceScope;
+    private ExecutionContext? _readyServiceScopeContext;
+
+    internal bool HasDeferredServiceScope => _readyServiceScopeContext is not null;
+
+    internal void DeferServiceScope(ServiceLease scope, ExecutionContext context)
+    {
+        System.Diagnostics.Debug.Assert(!HasDeferredServiceScope);
+        _readyServiceScope = scope;
+        _readyServiceScopeContext = context;
+    }
+
+    internal ValueTask RestoreDeferredServiceScope(ValueTask invocation)
+    {
+        var context = _readyServiceScopeContext!;
+        var scope = TakeServiceScope();
+        return SharpLinkServer.RestoreDeferredServiceScope(invocation, scope, context);
+    }
+
+    private ServiceLease TakeServiceScope()
+    {
+        var scope = _readyServiceScope;
+        _readyServiceScope = default;
+        _readyServiceScopeContext = null;
+        return scope;
+    }
 
     // Only the original request owner can prepare and launch this handoff. The
     // handler source is still unconsumed, and no request payload is retained.
@@ -51,6 +81,17 @@ internal sealed partial class ServerCallCancellationState
         var scoped = _readyCallContext is not null;
         if (scoped)
             _readyDetachedExecutionContext = ExecutionContext.Capture();
+        if (_readyServiceScopeContext is { } scopeContext)
+        {
+            if (_readyDetachedExecutionContext is not null)
+            {
+                // The original scope observer's context also applies to source
+                // registration, which may synchronously execute application code.
+                ExecutionContext.Run(scopeContext, ObserveServiceScopeContext, this);
+                return;
+            }
+            invocation = _detachedResponse = RestoreDeferredServiceScope(invocation);
+        }
 
         // The response runs in the pushed call context. The detached consumer
         // still releases the original binding and log scope outside that push.
@@ -65,12 +106,38 @@ internal sealed partial class ServerCallCancellationState
         // A source may be wrapped by its own async observer. Do not require that
         // observer's registration flags to match ours. Do not capture a scheduler.
         // A racing callback may finish and return this state; no access afterwards.
-        invocation.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(
-            _readyInvocationContinuation ??= ResumeReadyUnderContext);
+        WaitForReadyInvocation(invocation);
     }
+
+    private void ObserveServiceScope()
+    {
+        var invocation = _detachedResponse;
+        if (invocation.IsCompleted)
+            ResumeReadyUnderContext();
+        else
+            WaitForReadyInvocation(invocation);
+    }
+
+    private void WaitForReadyInvocation(ValueTask invocation)
+        => invocation.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(
+            _readyInvocationContinuation ??= ResumeReadyUnderContext);
+
+    private void ConsumeServiceScope()
+        => _detachedResponse = SharpLinkServer.ConsumeDeferredServiceScope(_detachedResponse, TakeServiceScope());
 
     private void ResumeReadyUnderContext()
     {
+        if (_readyServiceScopeContext is { } scopeContext)
+        {
+            ExecutionContext.Run(scopeContext, ConsumeServiceScopeContext, this);
+            var disposal = _detachedResponse;
+            if (!disposal.IsCompleted)
+            {
+                // Keep the same physical owner while disposal is pending.
+                WaitForReadyInvocation(disposal);
+                return;
+            }
+        }
         var context = _readyExecutionContext!;
         _readyExecutionContext = null;
         if (_readyCallContext is null)
