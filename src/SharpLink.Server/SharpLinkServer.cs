@@ -266,6 +266,31 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
             _ => throw new ArgumentOutOfRangeException(nameof(result), result, "A capacity result is required.")
         };
 
+    private static ValueTask SendCallReservationRejectionAsync(
+        ServerConnectionState connection,
+        long requestId,
+        ServerCallAdmissionResult admission)
+    {
+        if (admission is not (ServerCallAdmissionResult.PerConnectionCapacityExhausted or
+                              ServerCallAdmissionResult.ServerCapacityExhausted))
+        {
+            return connection.Session.SendRpcErrorWithBackpressureAsync(
+                requestId, SharpLinkErrorCode.Unavailable, SharpLinkErrorDetails.Unspecified,
+                "Server is draining.", connection.ConnectionToken);
+        }
+
+        const string connectionMessage =
+            $"Server call capacity is exhausted ({SharpLinkResourceExhaustion.PerConnectionCallCapacity}).";
+        const string serverMessage =
+            $"Server call capacity is exhausted ({SharpLinkResourceExhaustion.ServerCallCapacity}).";
+        var reason = GetCallCapacityExhaustionReason(admission);
+        SharpLinkTelemetry.RecordResourceExhausted("server", reason);
+        return connection.Session.SendRpcErrorWithBackpressureAsync(
+            requestId, SharpLinkErrorCode.ResourceExhausted, SharpLinkResourceExhaustion.GetDetailCode(reason),
+            admission == ServerCallAdmissionResult.PerConnectionCapacityExhausted ? connectionMessage : serverMessage,
+            connection.ConnectionToken);
+    }
+
     private bool TryAcceptRequest(ServerConnectionState connection, long requestId)
     {
         if (CurrentState != ServerState.Running)

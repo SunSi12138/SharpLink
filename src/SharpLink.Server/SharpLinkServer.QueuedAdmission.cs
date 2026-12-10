@@ -64,7 +64,7 @@ internal sealed partial class SharpLinkServer
         }
     }
 
-    private async ValueTask AwaitRpcAdmissionAsync(
+    internal async ValueTask AwaitRpcAdmissionAsync(
         ValueTask<AdmissionDecision> admissionTask,
         ServerRetainedAdmissionPayload retainedPayload,
         ServerConnectionState connection,
