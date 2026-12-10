@@ -1,0 +1,31 @@
+name: Verify queued physical permits on available dev plus PR 1240
+on:
+  push:
+    branches: [validation/pr1240-current-dev-9daf976d]
+permissions:
+  contents: read
+jobs:
+  queued-physical-permit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 9daf976ddf2b8ca262faa6d3b755744cdcaefebb
+      - uses: ./.github/actions/setup-dotnet
+      - name: Source parity, physical permit lifecycle and live queued TCP
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '9daf976ddf2b8ca262faa6d3b755744cdcaefebb'
+          python3 eng/tests/test_admitted_dispatch_parity.py
+          dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release --treenode-filter '/*/*/ServerCallCapacityGovernorTests/*' 2>&1 | tee "$RUNNER_TEMP/permit-test.txt"
+          dotnet run --project test/SharpLink.IntegrationTests -c Release -- --treenode-filter '/*/*/IntegrationBehaviorTests/AdmissionQueueShouldRemainBoundedAndRecoverOnSameConnection' --maximum-parallel-tests 1 --timeout 120s 2>&1 | tee "$RUNNER_TEMP/queue-test.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: pr1240-integrated-queued-proof
+          path: ${{ runner.temp }}/*-test.txt
+          if-no-files-found: warn
+          retention-days: 7
