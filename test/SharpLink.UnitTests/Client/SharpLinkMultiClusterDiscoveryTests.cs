@@ -137,7 +137,7 @@ public sealed class SharpLinkMultiClusterDiscoveryTests : SharpLinkMultiClusterC
         Ensure(client.State == SharpLinkMultiClusterState.Ready, "all slots should be ready after shared connect");
         Ensure(ordersTransport.ConnectCount == 1, "orders child should connect once");
         Ensure(paymentsTransport.ConnectCount == 1, "payments child should connect once");
-        Ensure(client.GetClusterState("orders") == SharpLinkConnectionState.Ready, "orders slot state");
+        Ensure(client.GetClusterRuntimeState("orders") == SharpLinkClusterState.Ready, "orders slot state");
     }
 
     [Test]

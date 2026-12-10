@@ -74,7 +74,7 @@ public sealed class SharpLinkMultiClusterLifecycleTests : SharpLinkMultiClusterC
             cancellation.Token).AsTask();
         await EnsureThrows<ArgumentException>(() =>
         {
-            _ = client.GetClusterState(cluster);
+            _ = client.GetClusterRuntimeState(cluster);
             return Task.CompletedTask;
         });
         cancellation.Cancel();
@@ -82,7 +82,7 @@ public sealed class SharpLinkMultiClusterLifecycleTests : SharpLinkMultiClusterC
         await EnsureThrows<OperationCanceledException>(async () => await removal);
         await EnsureThrows<ArgumentException>(() =>
         {
-            _ = client.GetClusterState(cluster);
+            _ = client.GetClusterRuntimeState(cluster);
             return Task.CompletedTask;
         });
 

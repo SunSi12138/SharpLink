@@ -133,9 +133,6 @@ internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClust
         throw new InvalidOperationException($"Proxy for service interface {typeof(TContract).FullName} is not routed to a cluster.");
     }
 
-    public SharpLinkConnectionState GetClusterState(SharpLinkClusterKey cluster)
-        => GetSlot(cluster).Client.State;
-
     public ValueTask<SharpLinkHealthCheckResult> CheckHealthAsync(
         SharpLinkClusterKey cluster,
         CancellationToken cancellationToken = default)

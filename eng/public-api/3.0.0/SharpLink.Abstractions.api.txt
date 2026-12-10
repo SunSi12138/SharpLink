@@ -262,7 +262,6 @@ namespace SharpLink.Abstractions
             where TContract : SharpLink.Sdk.IService;
         SharpLink.Abstractions.SharpLinkReadinessState GetClusterReadiness(SharpLink.Abstractions.SharpLinkClusterKey cluster);
         SharpLink.Abstractions.SharpLinkClusterState GetClusterRuntimeState(SharpLink.Abstractions.SharpLinkClusterKey cluster);
-        SharpLink.Abstractions.SharpLinkConnectionState GetClusterState(SharpLink.Abstractions.SharpLinkClusterKey cluster);
         SharpLink.Abstractions.SharpLinkAssemblyRegistrationResult RegisterAssembly(SharpLink.Abstractions.SharpLinkClusterKey cluster, System.Reflection.Assembly assembly);
         System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkAssemblyReplacementResult> ReplaceAssemblyAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, System.Reflection.Assembly oldAssembly, System.Reflection.Assembly newAssembly, System.TimeSpan gracefulTimeout, System.Threading.CancellationToken cancellationToken = default);
         System.Threading.Tasks.ValueTask StartAsync(System.Threading.CancellationToken cancellationToken = default);
@@ -869,9 +868,8 @@ namespace SharpLink.Abstractions
     }
     public readonly struct SharpLinkClusterStatusSnapshot : System.IEquatable<SharpLink.Abstractions.SharpLinkClusterStatusSnapshot>
     {
-        public SharpLinkClusterStatusSnapshot(SharpLink.Abstractions.SharpLinkClusterKey cluster, SharpLink.Abstractions.SharpLinkConnectionState connectionState, SharpLink.Abstractions.SharpLinkClusterState runtimeState, SharpLink.Abstractions.SharpLinkReadinessState readiness) { }
+        public SharpLinkClusterStatusSnapshot(SharpLink.Abstractions.SharpLinkClusterKey cluster, SharpLink.Abstractions.SharpLinkClusterState runtimeState, SharpLink.Abstractions.SharpLinkReadinessState readiness) { }
         public SharpLink.Abstractions.SharpLinkClusterKey Cluster { get; }
-        public SharpLink.Abstractions.SharpLinkConnectionState ConnectionState { get; }
         public SharpLink.Abstractions.SharpLinkReadinessState Readiness { get; }
         public SharpLink.Abstractions.SharpLinkClusterState RuntimeState { get; }
     }

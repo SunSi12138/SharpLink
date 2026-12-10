@@ -58,18 +58,11 @@ public interface ISharpLinkMultiClusterClient : IAsyncDisposable
         => ConnectAsync(cancellationToken);
 
     /// <summary>Waits until one specified cluster slot is ready.</summary>
-    /// <remarks>
-    /// Legacy custom implementations without a scoped readiness primitive conservatively wait on the aggregate
-    /// connection operation when the requested slot is not already ready.
-    /// </remarks>
     /// <param name="cluster">The configured cluster to observe.</param>
     /// <param name="cancellationToken">Cancels only this caller's readiness wait.</param>
     ValueTask WaitForReadyAsync(
         SharpLinkClusterKey cluster,
-        CancellationToken cancellationToken = default)
-        => GetClusterState(cluster) == SharpLinkConnectionState.Ready
-            ? ValueTask.CompletedTask
-            : ConnectAsync(cancellationToken);
+        CancellationToken cancellationToken = default);
 
     /// <summary>Waits for the exact wire contract on every Ready connection of one configured cluster.</summary>
     /// <remarks>
@@ -135,53 +128,19 @@ public interface ISharpLinkMultiClusterClient : IAsyncDisposable
     /// <remarks>
     /// Built-in SharpLink coordinators return <see langword="false"/> for a valid cluster key that is not currently
     /// configured, including one concurrently removed before the lookup. Invalid or default keys remain programmer
-    /// errors and throw <see cref="ArgumentException"/>. Legacy custom implementations must override this member to
-    /// expose non-throwing cluster-presence semantics; the default implementation deliberately does not infer a
-    /// missing cluster from legacy exception types or messages.
+    /// errors and throw <see cref="ArgumentException"/>. Implementations must distinguish an absent slot from an invalid key.
     /// </remarks>
     /// <param name="cluster">The cluster key to query.</param>
     /// <param name="status">Receives the status snapshot when the cluster is present; otherwise the default value.</param>
     /// <returns><see langword="true"/> when the cluster is currently configured; otherwise <see langword="false"/>.</returns>
     /// <exception cref="ArgumentException"><paramref name="cluster"/> is the default or otherwise invalid.</exception>
-    /// <exception cref="NotSupportedException">
-    /// This custom implementation does not expose non-throwing cluster status queries.
-    /// </exception>
-    bool TryGetClusterStatus(SharpLinkClusterKey cluster, out SharpLinkClusterStatusSnapshot status)
-    {
-        if (!SharpLinkClusterKey.IsValid(cluster.Value))
-        {
-            throw new ArgumentException(
-                "A valid non-default SharpLinkClusterKey is required.",
-                nameof(cluster));
-        }
-
-        status = default;
-        throw new NotSupportedException(
-            "This custom multi-cluster client does not expose non-throwing cluster status queries.");
-    }
-
-    /// <summary>Gets the legacy connection-oriented state of one configured cluster slot.</summary>
-    SharpLinkConnectionState GetClusterState(SharpLinkClusterKey cluster);
+    bool TryGetClusterStatus(SharpLinkClusterKey cluster, out SharpLinkClusterStatusSnapshot status);
 
     /// <summary>Gets the connectivity state of one configured cluster runtime.</summary>
-    SharpLinkClusterState GetClusterRuntimeState(SharpLinkClusterKey cluster)
-        => GetClusterState(cluster) switch
-        {
-            SharpLinkConnectionState.Created => SharpLinkClusterState.Inactive,
-            SharpLinkConnectionState.Connecting => SharpLinkClusterState.Connecting,
-            SharpLinkConnectionState.Ready => SharpLinkClusterState.Ready,
-            SharpLinkConnectionState.Draining => SharpLinkClusterState.Draining,
-            SharpLinkConnectionState.Reconnecting => SharpLinkClusterState.Reconnecting,
-            SharpLinkConnectionState.Stopped => SharpLinkClusterState.Stopped,
-            SharpLinkConnectionState.Faulted => SharpLinkClusterState.Unavailable,
-            _ => SharpLinkClusterState.Unavailable
-        };
+    SharpLinkClusterState GetClusterRuntimeState(SharpLinkClusterKey cluster);
 
     /// <summary>Gets the readiness of one configured cluster slot.</summary>
-    SharpLinkReadinessState GetClusterReadiness(SharpLinkClusterKey cluster)
-        => GetClusterState(cluster) == SharpLinkConnectionState.Ready
-            ? SharpLinkReadinessState.Ready
-            : SharpLinkReadinessState.NotReady;
+    SharpLinkReadinessState GetClusterReadiness(SharpLinkClusterKey cluster);
 
     /// <summary>Runs a health check only against the specified cluster slot.</summary>
     ValueTask<SharpLinkHealthCheckResult> CheckHealthAsync(
