@@ -1,0 +1,33 @@
+name: Verify scoped Call DI on exact #1134
+on:
+  push:
+    branches: [validation/pr1134-static-call-di-81e839c6]
+permissions:
+  contents: read
+concurrency:
+  group: verify-scoped-call-di-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  real-tcp:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 81e839c6f27dc8018618c29618ea9e3f26cb0556
+      - uses: ./.github/actions/setup-dotnet
+      - name: Run all service lifetime cases on exact code
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '81e839c6f27dc8018618c29618ea9e3f26cb0556'
+          dotnet run --project test/SharpLink.IntegrationTests -c Release -- --treenode-filter '/*/*/ServiceLifetimeIntegrationTests/*' --maximum-parallel-tests 1 --timeout 120s 2>&1 | tee "$RUNNER_TEMP/real-tcp.txt"
+      - name: Upload targeted result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pr1134-real-tcp
+          path: ${{ runner.temp }}/real-tcp.txt
+          if-no-files-found: warn
+          retention-days: 7
