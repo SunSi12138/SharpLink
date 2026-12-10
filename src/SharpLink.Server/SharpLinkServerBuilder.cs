@@ -11,7 +11,6 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
     private readonly HashSet<Type> _excludedServices = [];
     private readonly Dictionary<Type, ReplacementServiceDefinition> _replacementServices = [];
     private readonly List<ISharpLinkServerInterceptor> _interceptors = [];
-    private readonly List<UnaryInterceptorStage> _unaryInterceptors = [];
 
     private BuilderState _state;
     private IServerTransportListener? _transport;
@@ -133,38 +132,6 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
             ArgumentNullException.ThrowIfNull(interceptor);
             _interceptors.Add(interceptor);
         });
-        return this;
-    }
-
-    /// <summary>Adds a typed interceptor to all generated Unary calls on the built Server.</summary>
-    public SharpLinkServerBuilder AddUnaryInterceptor(ISharpLinkUnaryInterceptor interceptor)
-    {
-        ArgumentNullException.ThrowIfNull(interceptor);
-        Configure(() => _unaryInterceptors.Add(new(interceptor)));
-        return this;
-    }
-
-    /// <summary>Adds a typed around interceptor to all generated Unary calls on the built Server.</summary>
-    public SharpLinkServerBuilder AddTypedInterceptor(ISharpLinkInterceptor interceptor)
-    {
-        ArgumentNullException.ThrowIfNull(interceptor);
-        Configure(() => _unaryInterceptors.Add(new(interceptor)));
-        return this;
-    }
-
-    /// <summary>Adds a request transform to all generated Unary calls on the built Server.</summary>
-    public SharpLinkServerBuilder AddRequestInterceptor(ISharpLinkRequestInterceptor interceptor)
-    {
-        ArgumentNullException.ThrowIfNull(interceptor);
-        Configure(() => _unaryInterceptors.Add(new(interceptor)));
-        return this;
-    }
-
-    /// <summary>Adds a response transform to generated Unary calls with a successful payload on the built Server.</summary>
-    public SharpLinkServerBuilder AddResponseInterceptor(ISharpLinkResponseInterceptor interceptor)
-    {
-        ArgumentNullException.ThrowIfNull(interceptor);
-        Configure(() => _unaryInterceptors.Add(new(interceptor)));
         return this;
     }
 
