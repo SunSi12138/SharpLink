@@ -166,6 +166,106 @@ public sealed class DynamicFixedWindowCleanSemanticsTests
             "published Immediate limit must become authoritative for queued attempts");
         Ensure(target.FixedWindowForTests.ConsumedForTests == 2,
             "queued completion must charge the shared counter exactly once");
+        await VerifyAdmissionWaiterOwnershipAsync();
+        await VerifyAdmissionWaiterCacheRetirementAsync();
+    }
+
+    private static async Task VerifyAdmissionWaiterOwnershipAsync()
+    {
+        var time = new ManualTimeProvider();
+        var window = TimeSpan.FromSeconds(5);
+        using var source = CreateFixed(1, window, time);
+        Ensure(Acquire(source), "consume the source window");
+        using var oldCaller = new CancellationTokenSource();
+        var first = source.AcquireAsyncForAdmission(oldCaller.Token);
+        Ensure(!first.IsCompleted && source.WaitingCount == 1, "admission must physically wait for quota");
+
+        time.Advance(window);
+        Ensure(first.IsCompletedSuccessfully && source.RetainedFixedWaitersForTests == 0,
+            "do not retain a publication before its single consumer releases it");
+        using (var grant = await first)
+            Ensure(grant.IsAcquired, "the old generation must still receive its grant");
+        Ensure(source.RetainedFixedWaitersForTests == 1, "fenced successful wait must be reusable");
+
+        using var target = CreateFixed(1, window, time, source);
+        source.CommitTransitionTo(target);
+        target.OnPublished();
+        source.Dispose();
+        Ensure(target.RetainedFixedWaitersForTests == 1, "retiring an old view must keep the surviving counter");
+
+        using var newCaller = new CancellationTokenSource();
+        var reused = target.AcquireAsyncForAdmission(newCaller.Token);
+        var raw = target.AcquireAsync(1);
+        Ensure(ReferenceEquals(raw.AsTask(), raw.AsTask()), "ordinary RateLimiter must still return its Task-backed receipt");
+        Ensure(target.RetainedFixedWaitersForTests == 0 && target.WaitingCount == 2,
+            "reuse must take the old node and share FIFO with the raw RateLimiter entry");
+        oldCaller.Cancel();
+        Ensure(!reused.IsCompleted && target.WaitingCount == 2,
+            "an old registration must not touch a reused node or detach the newer request");
+
+        time.Advance(window);
+        using (var grant = await reused)
+            Ensure(grant.IsAcquired && !raw.IsCompleted, "only the oldest request receives the next rate permit");
+        time.Advance(window);
+        using (var grant = await raw)
+            Ensure(grant.IsAcquired && target.RetainedFixedWaitersForTests == 1,
+                "the subsequent raw grant must remain independent and not enter the admission cache");
+
+        using var canceledCaller = new CancellationTokenSource();
+        var canceled = target.AcquireAsyncForAdmission(canceledCaller.Token);
+        canceledCaller.Cancel();
+        try
+        {
+            using var unexpected = await canceled;
+            throw new InvalidOperationException("a canceled admission waiter must not produce a grant");
+        }
+        catch (OperationCanceledException error) when (error.CancellationToken == canceledCaller.Token) { }
+        Ensure(target.WaitingCount == 0 && target.RetainedFixedWaitersForTests == 0,
+            "a canceled waiter must detach, keep its token, and not be retained");
+
+        using var lateRegistration = new CancellationTokenSource();
+        target.BeforeFixedWaiterRegistrationForTests = () => time.Advance(window);
+        try
+        {
+            var publishedBeforeRegistration = target.AcquireAsyncForAdmission(lateRegistration.Token);
+            Ensure(publishedBeforeRegistration.IsCompletedSuccessfully,
+                "the next window must actually publish before the registration is installed");
+            using var grant = await publishedBeforeRegistration;
+            Ensure(grant.IsAcquired && target.RetainedFixedWaitersForTests == 0,
+                "early publication must leave registration teardown to its original caller, without caching");
+            lateRegistration.Cancel();
+            Ensure(target.WaitingCount == 0, "late registration cleanup must not create or detach another wait");
+        }
+        finally
+        {
+            target.BeforeFixedWaiterRegistrationForTests = null;
+        }
+    }
+
+    private static async Task VerifyAdmissionWaiterCacheRetirementAsync()
+    {
+        const int count = 18;
+        var time = new ManualTimeProvider();
+        var window = TimeSpan.FromSeconds(5);
+        using var view = CreateFixed(count, window, time);
+        for (var index = 0; index < count; index++)
+            Ensure(Acquire(view), "consume the original window");
+        var waiters = new ValueTask<RateLimitLease>[count];
+        for (var index = 0; index < count; index++)
+            waiters[index] = view.AcquireAsyncForAdmission(CancellationToken.None);
+        Ensure(view.WaitingCount == count, "each of the actual waiters must be queued");
+        time.Advance(window);
+
+        for (var index = 0; index < count - 1; index++)
+        {
+            using var grant = await waiters[index];
+            Ensure(grant.IsAcquired, "the replenishment must transfer an actual grant");
+        }
+        Ensure(view.RetainedFixedWaitersForTests == 16, "retained waiters must be bounded");
+        view.Dispose();
+        using var late = await waiters[count - 1];
+        Ensure(late.IsAcquired && view.RetainedFixedWaitersForTests == 0,
+            "the last view must empty the cache but still allow a real late consumer to recover its grant");
     }
 
     private static AdmissionRateState CreateFixed(

@@ -27,6 +27,8 @@ internal sealed partial class RpcSession
         }
     }
 
+    // The bridge consumes this receipt once; physical tails retain their own work and CTS.
+    [AsyncMethodBuilder(typeof(CollectibleAwarePoolingAsyncValueTaskMethodBuilder))]
     internal async ValueTask PumpGeneratedOutboundStreamAsync<T>(
         long requestId,
         ushort streamId,
@@ -47,6 +49,7 @@ internal sealed partial class RpcSession
         var deadlineWon = false;
         IAsyncEnumerator<T>? enumerator = null;
         GeneratedMoveDeadlineScope? moveDeadline = null;
+        SharpLinkTimer.GeneratedSendDeadlineScope sendDeadline = default;
         try
         {
             enumerator = stream.GetAsyncEnumerator(lifetimeCancellation.Token);
@@ -55,6 +58,10 @@ internal sealed partial class RpcSession
                 var exactSizeCodec = codec as IRpcSizedCodec<T>;
                 if (exactSizeCodec is not null && !exactSizeCodec.CanExactSize)
                     exactSizeCodec = null;
+                var outputRegistration = exactSizeCodec is not null && SizedOutputCreditSlotEligibility<T>.Enabled &&
+                    IsPlainTcp && CompressionProfile is null && !codec.GetType().IsCollectible
+                    ? stream as IGeneratedOutputCreditRegistration
+                    : null;
 
                 while (true)
                 {
@@ -103,34 +110,74 @@ internal sealed partial class RpcSession
 
                     var send = SendGeneratedStreamChunkAsync(
                         requestId, streamId, item, codec, exactSizeCodec,
-                        deadline, deadlineTimeProvider, lifetimeCancellation.Token);
+                        deadline, deadlineTimeProvider, lifetimeCancellation.Token, outputRegistration);
                     if (!deadline.HasValue || deadlineTimeProvider is null || send.IsCompletedSuccessfully)
                     {
                         await send.ConfigureAwait(false);
                     }
                     else
                     {
-                        var sendTask = send.AsTask();
+                        var lifetimeToken = lifetimeCancellation.Token;
+                        var systemClock = ReferenceEquals(deadlineTimeProvider, TimeProvider.System);
+                        // The unsized helper is non-generic; sized receipts are
+                        // source-backed only when their state machine is noncollectible.
+                        var sendTask = systemClock && !send.IsCompleted &&
+                            (exactSizeCodec is null || !typeof(T).IsCollectible)
+                            ? null
+                            : send.AsTask();
                         try
                         {
-                            if (!await SharpLinkTimer.WaitAsync(
-                                    sendTask, deadline, deadlineTimeProvider,
-                                    lifetimeCancellation.Token).ConfigureAwait(false))
+                            bool completed;
+                            if (systemClock)
+                            {
+                                try
+                                {
+                                    completed = sendTask is null
+                                        ? sendDeadline.TryStartWait(send, deadline, lifetimeToken, out var readiness)
+                                        : sendDeadline.TryStartWait(sendTask, deadline, lifetimeToken, out readiness);
+                                    if (completed)
+                                    {
+                                        await readiness.ConfigureAwait(false);
+                                        completed = sendDeadline.Claim(sendTask, deadline, lifetimeToken);
+                                    }
+                                }
+                                finally { sendDeadline.EndWait(); }
+                            }
+                            else
+                            {
+                                completed = await SharpLinkTimer.WaitForCustomGeneratedSendAsync(
+                                    sendTask!, deadline, deadlineTimeProvider,
+                                    lifetimeToken).ConfigureAwait(false);
+                            }
+
+                            if (!completed)
                             {
                                 deadlineWon = true;
                                 TryCancelGeneratedLifetime(lifetimeCancellation);
-                                stream = RetainGeneratedPhysicalWork(stream, sendTask);
+                                var work = sendTask ?? sendDeadline.RetainPendingSource() ?? Task.CompletedTask;
+                                stream = RetainGeneratedPhysicalWork(stream, work);
                                 hasPhysicalTail = true;
                                 throw CreateGeneratedStreamDeadlineExceededException();
                             }
                         }
-                        catch when (!hasPhysicalTail && !sendTask.IsCompleted)
+                        catch when (!hasPhysicalTail)
                         {
-                            stream = RetainGeneratedPhysicalWork(stream, sendTask);
-                            hasPhysicalTail = true;
+                            var work = sendTask is null
+                                ? sendDeadline.RetainPendingSource()
+                                : sendTask.IsCompleted ? null : sendTask;
+                            if (work is not null)
+                            {
+                                stream = RetainGeneratedPhysicalWork(stream, work);
+                                hasPhysicalTail = true;
+                            }
+                            else
+                            {
+                                // A Task-backed send can fault after cancellation was selected.
+                                // The direct callback observes its source itself.
+                                _ = sendTask?.Exception;
+                            }
                             throw;
                         }
-                        await sendTask.ConfigureAwait(false);
                     }
                 }
 
@@ -143,6 +190,7 @@ internal sealed partial class RpcSession
                 {
                     // No logical wait remains. Detach our control registration before
                     // canceling the lifetime; the enumerator's own observers still run.
+                    sendDeadline.Dispose();
                     moveDeadline?.Dispose();
                 }
                 finally
@@ -282,7 +330,8 @@ internal sealed partial class RpcSession
         IRpcSizedCodec<T>? exactSizeCodec,
         RpcDeadline deadline,
         TimeProvider? deadlineTimeProvider,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IGeneratedOutputCreditRegistration? outputRegistration)
     {
         if (exactSizeCodec is not null &&
             exactSizeCodec.TryGetEncodedSize(item, out var knownEncodedBytes, out var sizedSnapshot))
@@ -296,7 +345,8 @@ internal sealed partial class RpcSession
                 sizedSnapshot,
                 cancellationToken,
                 deadline,
-                deadlineTimeProvider);
+                deadlineTimeProvider,
+                outputRegistration);
         }
 
         return SendUnsizedStreamChunkAsync(
@@ -309,7 +359,13 @@ internal sealed partial class RpcSession
             deadlineTimeProvider);
     }
 
-    internal async ValueTask SendStreamChunkKnownSizeAsync<T>(
+    private static class SizedOutputCreditSlotEligibility<T>
+    {
+        internal static readonly bool Enabled = typeof(T).IsValueType && !typeof(T).IsCollectible &&
+            !typeof(RpcSession).Assembly.IsCollectible;
+    }
+
+    internal ValueTask SendStreamChunkKnownSizeAsync<T>(
         long requestId,
         ushort streamId,
         T item,
@@ -318,24 +374,71 @@ internal sealed partial class RpcSession
         IRpcSizedCodecSnapshot? sizedSnapshot,
         CancellationToken cancellationToken,
         RpcDeadline deadline = default,
-        TimeProvider? deadlineTimeProvider = null)
+        TimeProvider? deadlineTimeProvider = null,
+        IGeneratedOutputCreditRegistration? outputRegistration = null)
     {
         var creditBytes = Math.Max(1, encodedBytes);
-        var creditAcquired = false;
-        IRpcByteBufferWriter? writer = null;
-        var ownsWriter = true;
-        Exception? operationError = null;
+        ValueTask credit;
         try
         {
-            await AcquireStreamSendCreditAsync(
-                requestId,
-                streamId,
-                creditBytes,
-                cancellationToken).ConfigureAwait(false);
-            creditAcquired = true;
+            var controller = Volatile.Read(ref _protocolState).FlowController;
+            credit = controller is null
+                ? ValueTask.CompletedTask
+                : controller.AcquireSendCreditAsync(requestId, streamId, creditBytes, cancellationToken,
+                    allowSizedCreditSlot: false, outputRegistration);
+        }
+        catch (Exception failure)
+        {
+            credit = ValueTask.FromException(failure);
+        }
 
-            writer = RuntimeContext.Buffers.Rent(
-                checked(ProtocolV2Constants.HeaderBytes + NegotiatedMaxFramePayloadBytes + 4));
+        // The ordinary async builder still isolates user codec changes to the
+        // execution context. Only genuinely pending credit needs the pooled frame.
+        return credit.IsCompleted
+            ? SendSizedAfterCompletedCreditAsync(credit, requestId, streamId, item, sizedCodec,
+                encodedBytes, creditBytes, sizedSnapshot, deadline, deadlineTimeProvider)
+            : SendSizedAfterPendingCreditAsync(credit, requestId, streamId, item, sizedCodec,
+                encodedBytes, creditBytes, sizedSnapshot, deadline, deadlineTimeProvider);
+    }
+
+    private async ValueTask SendSizedAfterCompletedCreditAsync<T>(
+        ValueTask credit, long requestId, ushort streamId, T item, IRpcSizedCodec<T> codec,
+        int encodedBytes, int creditBytes, IRpcSizedCodecSnapshot? snapshot, RpcDeadline deadline,
+        TimeProvider? timeProvider)
+    {
+        try { await credit.ConfigureAwait(false); }
+        catch
+        {
+            ReleaseFailedSizedSnapshot(codec, snapshot);
+            throw;
+        }
+        SendSizedWithCredit(requestId, streamId, item, codec, encodedBytes, creditBytes, snapshot, deadline, timeProvider);
+    }
+
+    [AsyncMethodBuilder(typeof(CollectibleAwarePoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask SendSizedAfterPendingCreditAsync<T>(
+        ValueTask credit, long requestId, ushort streamId, T item, IRpcSizedCodec<T> codec,
+        int encodedBytes, int creditBytes, IRpcSizedCodecSnapshot? snapshot, RpcDeadline deadline,
+        TimeProvider? timeProvider)
+    {
+        try { await credit.ConfigureAwait(false); }
+        catch
+        {
+            ReleaseFailedSizedSnapshot(codec, snapshot);
+            throw;
+        }
+        SendSizedWithCredit(requestId, streamId, item, codec, encodedBytes, creditBytes, snapshot, deadline, timeProvider);
+    }
+
+    private void SendSizedWithCredit<T>(
+        long requestId, ushort streamId, T item, IRpcSizedCodec<T> sizedCodec, int encodedBytes,
+        int creditBytes, IRpcSizedCodecSnapshot? sizedSnapshot, RpcDeadline deadline, TimeProvider? deadlineTimeProvider)
+    {
+        IRpcByteBufferWriter? writer = null;
+        var ownsWriter = true;
+        try
+        {
+            writer = RentSizedStreamItemFrameWriter(encodedBytes);
             using (writer.BeginPacketScope(
                        ProtocolV2FrameType.StreamData,
                        ProtocolV2FrameFlags.None,
@@ -366,37 +469,25 @@ internal sealed partial class RpcSession
             ownsWriter = false;
             SendPacket(writer);
         }
-        catch (Exception exception)
+        catch
         {
-            operationError = exception;
-            if (creditAcquired)
-                ReturnUnsentStreamCredit(requestId, streamId, creditBytes);
+            try { ReturnUnsentStreamCredit(requestId, streamId, creditBytes); }
+            finally { ReleaseFailedSizedSnapshot(sizedCodec, sizedSnapshot); }
             throw;
         }
         finally
         {
-            try
-            {
-                if (sizedSnapshot is not null)
-                {
-                    var snapshotToRelease = sizedSnapshot;
-                    sizedSnapshot = null;
-                    try
-                    {
-                        sizedCodec.ReleaseSnapshot(snapshotToRelease);
-                    }
-                    catch when (operationError is not null)
-                    {
-                        // Preserve the operation failure when snapshot cleanup also fails.
-                    }
-                }
-            }
-            finally
-            {
-                if (ownsWriter && writer is not null)
-                    RuntimeContext.Buffers.Return(writer);
-            }
+            if (ownsWriter && writer is not null)
+                RuntimeContext.Buffers.Return(writer);
         }
+    }
+
+    private static void ReleaseFailedSizedSnapshot<T>(IRpcSizedCodec<T> codec, IRpcSizedCodecSnapshot? snapshot)
+    {
+        if (snapshot is null)
+            return;
+        try { codec.ReleaseSnapshot(snapshot); }
+        catch { /* Preserve the primary failure, as in the combined send path. */ }
     }
 }
 

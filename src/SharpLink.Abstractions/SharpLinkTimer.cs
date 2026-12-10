@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace SharpLink.Abstractions;
 
 internal static partial class SharpLinkTimer
@@ -21,6 +23,8 @@ internal static partial class SharpLinkTimer
         await Task.Delay(delay, timeProvider, cancellationToken).ConfigureAwait(false);
     }
 
+    // This deadline-aware result is directly awaited once by the private Retry wrapper.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal static async ValueTask<bool> DelayAsync(
         TimeSpan delay,
         RpcDeadline deadline,
@@ -188,7 +192,7 @@ internal static partial class SharpLinkTimer
         }
     }
 
-    private sealed class AbsoluteDeadlineSignal : IDisposable
+    private class AbsoluteDeadlineSignal : IDisposable
     {
         private readonly RpcDeadline _deadline;
         private readonly TimeProvider _timeProvider;
@@ -208,14 +212,21 @@ internal static partial class SharpLinkTimer
                 this,
                 Timeout.InfiniteTimeSpan,
                 Timeout.InfiniteTimeSpan);
-            ArmFromAbsoluteDeadline();
+            try { ArmFromAbsoluteDeadline(); }
+            catch (Exception armFailure)
+            {
+                // The caller's using declaration cannot own a failed constructor.
+                try { _timer.Dispose(); }
+                catch (Exception disposeFailure) { throw new AggregateException(armFailure, disposeFailure); }
+                throw;
+            }
         }
 
         internal Task Completion => _completion.Task;
 
         internal bool IsCompleted => _completion.Task.IsCompleted;
 
-        // Used only by the generated output MoveNext race. Timer and caller cancellation
+        // Used by the pending generated-send race. Timer and caller cancellation
         // compete for the same signal without canceling or consuming the physical source.
         internal CancellationTokenRegistration ObserveWaitCancellation(CancellationToken token)
             => token.UnsafeRegister(static (state, canceledToken) =>
