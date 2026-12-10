@@ -180,6 +180,7 @@ internal sealed class ClientRuntimeComposition
 {
     private readonly IReadOnlyList<ISharpLinkGeneratedAssemblyManifest> _staticManifests;
     private readonly ISharpLinkClientInterceptor[] _interceptors;
+    internal ISharpLinkUnaryInterceptor[] UnaryInterceptors { get; init; } = [];
 
     internal ClientRuntimeComposition(
         IClientTransportFactory transportFactory,

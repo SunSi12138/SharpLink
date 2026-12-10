@@ -8,6 +8,8 @@ public readonly record struct RpcGeneratedPreparedMethod(
     public bool CanOmitCallContext { get; init; }
     /// <summary>The generated body reads immutable invocation facts by value.</summary>
     public bool UsesCallContextValue { get; init; }
+    /// <summary>The generated Unary body can run the instance-wide typed chain.</summary>
+    public bool SupportsUnaryInterception { get; init; }
 }
 
 /// <summary>Runs an already-selected generated body using the registration's bound Codecs.</summary>

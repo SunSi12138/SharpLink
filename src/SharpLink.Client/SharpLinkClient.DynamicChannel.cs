@@ -13,6 +13,16 @@ internal static class SharpLinkModuleRpcChannel
         if (!module.TryAcquire(false, out var lease))
             return ValueTask.FromException<TResponse>(Draining());
         var combined = Combine(cancellationToken, module.ForcedCancellation);
+        if (inner.HasUnaryInterceptors)
+        {
+            var lifetime = new UnaryModuleLifetime(lease, combined.Source);
+            try
+            {
+                return AwaitTypedModuleUnaryAsync(inner.InvokeUnary(method, request, requestCodec, responseCodec,
+                    metadata, combined.Token, prepared, in parent, metricIdentity, lifetime), lifetime);
+            }
+            catch { lifetime.Release(); throw; }
+        }
         try
         {
             var call = inner.InvokeUnary(method, request, requestCodec, responseCodec, metadata, combined.Token, prepared, in parent, metricIdentity);
@@ -29,6 +39,12 @@ internal static class SharpLinkModuleRpcChannel
                 : AwaitPooledUnaryAsync(call, lease, combined);
         }
         catch { lease.Dispose(); combined.Dispose(); throw; }
+    }
+
+    private static async ValueTask<T> AwaitTypedModuleUnaryAsync<T>(ValueTask<T> result, UnaryModuleLifetime lifetime)
+    {
+        try { return await result.ConfigureAwait(false); }
+        finally { lifetime.Release(); }
     }
 
     internal static ValueTask InvokeOneWayWithModule<TRequest, TStreams>(SharpLinkClient inner,

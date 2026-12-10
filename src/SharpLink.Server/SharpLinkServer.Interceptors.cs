@@ -73,14 +73,17 @@ internal sealed partial class SharpLinkServer
             callState.AttachExecutionLease(executionLease);
         }
 
-        var execute = registration.GetNStudyExecutor(facts.ExecutorSlot);
+        var typedUnary = methodDescriptor.Kind == RpcMethodKind.Unary && UnaryInterceptors is not null;
+        RpcGeneratedMethodExecutor execute = typedUnary && !facts.SupportsUnaryInterception
+            ? RejectMissingUnaryInterception
+            : registration.GetNStudyExecutor(facts.ExecutorSlot);
         var invocationMethod = new InvocationMethod(methodDescriptor, registration.GetNStudyMetricIdentity(facts.ExecutorSlot));
         if (registration.TryGetStaticSingleton(connection.GeneratedBridge, requestId, out var singleton))
             return InvokeServiceTrackedAsync(execute, singleton, session, connection.GeneratedBridge,
                 requestId, arguments, output, cancellationToken, context, invocationMethod, out deferredMetrics,
                 allowMetricsHandoff && output is not null && methodDescriptor.Kind == RpcMethodKind.Unary &&
                     context is not SharpLinkServerInvocationContext,
-                context is not null ? default : facts.UsesCallContextValue
+                context is not null ? default : facts.UsesCallContextValue || typedUnary
                     ? new RpcGeneratedEntryDeadline(new SharpLinkCallContextValue(session.Id, authentication,
                         metadata, deadline, _runtimeContext.TimeProvider))
                     : new RpcGeneratedEntryDeadline(deadline, _runtimeContext.TimeProvider));
@@ -188,6 +191,14 @@ internal sealed partial class SharpLinkServer
             inputDrain);
 
     }
+
+    // Run inside legacy middleware: configuring a typed chain must not bypass authorization
+    // or silently omit the policy for an older generated service.
+    private static ValueTask RejectMissingUnaryInterception(object service, IRpcGeneratedServerBridge bridge,
+        in RpcMethodDescriptor method, long requestId, ReadOnlySequence<byte> arguments, IBufferWriter<byte>? output,
+        CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)
+        => ValueTask.FromException(new SharpLinkException(SharpLinkErrorCode.FailedPrecondition,
+            "Regenerate the local service to enable typed Unary interception."));
 
     private static async ValueTask DisposeUnusedAcquisitionAsync(
         ValueTask<ServiceLease> acquisition, Exception failure)

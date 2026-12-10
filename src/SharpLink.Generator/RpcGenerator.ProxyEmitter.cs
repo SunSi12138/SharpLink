@@ -286,7 +286,9 @@ public partial class RpcGenerator
         sb.AppendLine("    }");
         sb.AppendLine("}");
 
-        sb.AppendLine($"internal sealed class {codecType} : IRpcCodec<{requestType}>");
+        var unary = GetMethodKind(method) == "Unary";
+        var unaryProjection = unary ? $", IRpcGeneratedUnaryClientRequest<{requestType}>" : "";
+        sb.AppendLine($"internal sealed class {codecType} : IRpcCodec<{requestType}>{unaryProjection}");
         sb.AppendLine("{");
         foreach (var parameter in complex)
             sb.AppendLine($"    private readonly {GetCodecStorageType(parameter.DisplayType, parameter.Type, concreteCodecTypes)} __codec_{parameter.Name};");
@@ -370,6 +372,8 @@ public partial class RpcGenerator
         sb.AppendLine("        if (reader.Remaining != 0) throw RpcGeneratedCodecWire.DataLoss(\"Request contains trailing data.\");");
         sb.AppendLine($"        return new {requestType}({string.Join(", ", parameters.Select(static parameter => $"value_{parameter.Name}"))});");
         sb.AppendLine("    }");
+        if (unary)
+            AppendUnaryClientProjection(sb, requestType, parameters);
         sb.AppendLine("}");
     }
 

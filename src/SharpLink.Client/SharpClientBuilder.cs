@@ -9,6 +9,7 @@ public sealed partial class SharpClientBuilder
     private readonly object _configurationGate = new();
     private readonly SharpLinkRuntimeContextBuilder _runtimeContextBuilder = new();
     private readonly List<ISharpLinkClientInterceptor> _interceptors = [];
+    private readonly List<ISharpLinkUnaryInterceptor> _unaryInterceptors = [];
     private readonly SharpLinkConnectionPoolOptions _connectionPool = new();
     private readonly SharpLinkClusterOptions _cluster = new();
     private readonly SharpLinkRetryOptions _retry = new();
@@ -81,6 +82,14 @@ public sealed partial class SharpClientBuilder
             ArgumentNullException.ThrowIfNull(interceptor);
             _interceptors.Add(interceptor);
         });
+        return this;
+    }
+
+    /// <summary>Adds a typed interceptor to all generated Unary calls on the built Client.</summary>
+    public SharpClientBuilder AddUnaryInterceptor(ISharpLinkUnaryInterceptor interceptor)
+    {
+        ArgumentNullException.ThrowIfNull(interceptor);
+        Configure(() => _unaryInterceptors.Add(interceptor));
         return this;
     }
 
@@ -556,7 +565,8 @@ public sealed partial class SharpClientBuilder
             _loggerFactory ?? NullLoggerFactory.Instance,
             [.. _interceptors],
             reconnectPolicy,
-            _reconnectJitter);
+            _reconnectJitter)
+        { UnaryInterceptors = [.. _unaryInterceptors] };
     }
 
     private static SharpLinkReconnectPolicy CreateLegacyReconnectPolicy(ClientTopologyPlan topology)

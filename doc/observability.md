@@ -14,6 +14,31 @@ Server interceptor 可做授权、审计、租户策略或异常边界。带响�
 
 Interceptor 按注册顺序进入、逆序退出。不要在单例 interceptor 中保存某次调用 context；context 生命周期只覆盖调用。
 
+## 全局泛型 Unary Interceptor
+
+在 Client 或 Server 的 builder 上依次调用 `AddUnaryInterceptor`，该实例的所有生成式 Unary 调用都使用这条链。
+RPC 契约不需要加标注或逐方法注册。旧鉴权、审计拦截器在外层，拒绝时不会进入内层 typed 链。
+
+```csharp
+public sealed class ForwardUnary : ISharpLinkUnaryInterceptor
+{
+    public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+        TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+        => next.InvokeAsync(request);
+}
+
+clientBuilder.AddUnaryInterceptor(new ForwardUnary());
+serverBuilder.AddUnaryInterceptor(new ForwardUnary());
+```
+
+透明阶段直接返回 `next.InvokeAsync(request)`。阶段也可以传入同类型的替换请求，或返回本地结果。
+`next` 只在本阶段存活期间可用，最多调用一次；要返回或等待其结果，不要丢弃。方法、metadata、取消令牌和剩余
+期限由 `context` 提供，不能通过替换请求改写。
+
+单业务参数保留原类型；多个业务参数保持内部值类型，不进入公共契约。启用 typed 链的一端需要用同版生成器
+重新生成本地代理或服务桩，wire 不变，也不要求另一端启用。ACK 仍没有响应 payload；OneWay 和流式调用继续
+使用原调用路径。
+
 ## 业务异常
 
 默认未知服务异常映射为 `Internal` 和安全消息。`IRpcExceptionMapper` 可根据 Server context 返回具体 `SharpLinkException`。Mapper 本身抛错不会破坏 session 写路径，框架退回安全 `Internal`。

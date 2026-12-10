@@ -1,0 +1,52 @@
+namespace SharpLink.Abstractions;
+
+/// <summary>Intercepts generated Unary calls on the Client or Server where it is registered.</summary>
+public interface ISharpLinkUnaryInterceptor
+{
+    /// <summary>Returns a local result, or returns or awaits <paramref name="next"/> once.</summary>
+    ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+        TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next);
+}
+
+/// <summary>Read-only facts from the original logical Unary invocation.</summary>
+public readonly struct SharpLinkUnaryCallContext
+{
+    internal SharpLinkUnaryCallContext(RpcMethodDescriptor method, SharpLinkCallContextValue call, CancellationToken cancellationToken)
+        => (Method, Call, CancellationToken) = (method, call, cancellationToken);
+
+    /// <summary>The generated method descriptor.</summary>
+    public RpcMethodDescriptor Method { get; }
+    /// <summary>The captured method context, including request metadata and the original time budget.</summary>
+    public SharpLinkCallContextValue Call { get; }
+    /// <summary>Cancellation for this invocation.</summary>
+    public CancellationToken CancellationToken { get; }
+
+    /// <summary>Returns the remaining original budget, or null when no deadline is in effect.</summary>
+    public TimeSpan? GetRemainingDeadline()
+        => Call.Clock is { } clock && Call.Deadline.HasValue ? Call.Deadline.GetRemaining(clock) : null;
+
+    internal void EnsureProgress()
+    {
+        if (Call.Clock is { } clock && Call.Deadline.IsExpired(clock))
+            throw new SharpLinkException(SharpLinkErrorCode.DeadlineExceeded, "Request deadline exceeded.");
+        if (Call.Authentication?.IsExpired() == true)
+            throw new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "Authentication expired.");
+        CancellationToken.ThrowIfCancellationRequested();
+    }
+}
+
+/// <summary>Continues the current Unary stage with the same call identity and a typed request.</summary>
+public readonly struct SharpLinkUnaryNext<TRequest, TResponse>
+{
+    private readonly UnaryStageOwner<TRequest, TResponse> _owner;
+    private readonly long _version;
+    private readonly int _stage;
+
+    internal SharpLinkUnaryNext(UnaryStageOwner<TRequest, TResponse> owner, long version, int stage)
+        => (_owner, _version, _stage) = (owner, version, stage);
+
+    /// <summary>Continues once, while this stage is active. Return or await the result once.</summary>
+    public ValueTask<TResponse> InvokeAsync(TRequest request)
+        => (_owner ?? throw new InvalidOperationException("This Unary continuation is uninitialized."))
+            .InvokeNext(_version, _stage, request);
+}

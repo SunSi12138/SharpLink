@@ -82,17 +82,20 @@ public partial class RpcGenerator
         foreach (var method in methods)
         {
             AppendStubResponseAwaitHelper(sb, method, pooled: false);
+            if (GetMethodKind(method) == "Unary" && !method.ReturnsValueTask)
+                AppendStubResponseAwaitHelper(sb, method, pooled: false, unaryProjection: true);
             if (CanPoolClientStreamStubResult(method, concreteCodecTypes))
                 AppendStubResponseAwaitHelper(sb, method, pooled: true);
         }
     }
 
-    private static void AppendStubResponseAwaitHelper(StringBuilder sb, RpcMethodModel method, bool pooled)
+    private static void AppendStubResponseAwaitHelper(StringBuilder sb, RpcMethodModel method, bool pooled,
+        bool unaryProjection = false)
     {
         var suffix = GetMethodSuffix(method);
         var responseType = GetResponseType(method);
         var codecField = GetStubResponseCodecField(method);
-        var task = method.ReturnsValueTask ? "ValueTask" : "Task";
+        var task = method.ReturnsValueTask || unaryProjection ? "ValueTask" : "Task";
         var name = pooled ? "__AwaitPooledClientStreamResultAsync" : $"__Await{task}ResultAsync";
         if (pooled)
             sb.AppendLine("    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]");
@@ -203,8 +206,10 @@ public partial class RpcGenerator
         {
             sb.AppendLine($"            case {method.Hash}L:");
             var demand = GetMethodKind(method) != "Unary" ? "" :
-                method.Parameters.Any(p => p.IsCallContextValue) ? " { CanOmitCallContext = true, UsesCallContextValue = true }" :
-                method.Parameters.Any(p => p.IsCallContext) ? "" : " { CanOmitCallContext = true }";
+                method.Parameters.Any(p => p.IsCallContextValue)
+                    ? " { CanOmitCallContext = true, UsesCallContextValue = true, SupportsUnaryInterception = true }" :
+                method.Parameters.Any(p => p.IsCallContext) ? " { SupportsUnaryInterception = true }" :
+                    " { CanOmitCallContext = true, SupportsUnaryInterception = true }";
             sb.AppendLine($"                method = new({GetMethodDescriptorExpression(model, method)}, __Invoke_{GetMethodSuffix(method)}){demand};");
             sb.AppendLine("                return true;");
         }
@@ -315,6 +320,8 @@ public partial class RpcGenerator
                     sb.AppendLine($"                arg_{p.Name} = global::SharpLink.Abstractions.SharpLinkCallContext.Current ?? throw new global::System.InvalidOperationException(\"The server did not supply a call context.\");");
             var callArgs = string.Join(", ", method.Parameters.Select(p => p.IsStream ? $"stream_{p.Name}" : $"arg_{p.Name}"));
             var callLine = $"impl.{EscapeIdentifier(method.Name)}({callArgs})";
+            if (GetMethodKind(method) == "Unary")
+                AppendStubUnaryInterception(sb, method, concreteCodecTypes);
 
             if (method.IsStreamReturn)
             {
@@ -382,6 +389,8 @@ public partial class RpcGenerator
             if (!method.IsStreamReturn)
                 sb.AppendLine("                return ValueTask.CompletedTask;");
             sb.AppendLine("    }");
+            if (GetMethodKind(method) == "Unary")
+                AppendStubUnaryTerminal(sb, model, method);
         }
     }
 

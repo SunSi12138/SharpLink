@@ -11,6 +11,7 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
     private readonly HashSet<Type> _excludedServices = [];
     private readonly Dictionary<Type, ReplacementServiceDefinition> _replacementServices = [];
     private readonly List<ISharpLinkServerInterceptor> _interceptors = [];
+    private readonly List<ISharpLinkUnaryInterceptor> _unaryInterceptors = [];
 
     private BuilderState _state;
     private IServerTransportListener? _transport;
@@ -132,6 +133,14 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
             ArgumentNullException.ThrowIfNull(interceptor);
             _interceptors.Add(interceptor);
         });
+        return this;
+    }
+
+    /// <summary>Adds a typed interceptor to all generated Unary calls on the built Server.</summary>
+    public SharpLinkServerBuilder AddUnaryInterceptor(ISharpLinkUnaryInterceptor interceptor)
+    {
+        ArgumentNullException.ThrowIfNull(interceptor);
+        Configure(() => _unaryInterceptors.Add(interceptor));
         return this;
     }
 
@@ -458,7 +467,8 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
             _serviceProvider,
             _admissionControlOptions?.CloneValidated(),
             _connectionAdmissionOptions?.CloneValidated() ??
-                new SharpLinkConnectionAdmissionOptions().CloneValidated());
+                new SharpLinkConnectionAdmissionOptions().CloneValidated())
+        { UnaryInterceptors = [.. _unaryInterceptors] };
     }
 
     private void ValidateTransportSecurity(IServerTransportListener transport)
@@ -584,7 +594,8 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
                 admissionController,
                 connectionAdmission,
                 ServerShutdownPlan.Default,
-                SharpLinkServer.CreateFrameworkTaskSupervisor(logger));
+                SharpLinkServer.CreateFrameworkTaskSupervisor(logger))
+            { UnaryInterceptors = plan.UnaryInterceptors };
             var server = new SharpLinkServer(composition);
             transaction.Commit();
             plan.Resources.MarkTransferred();

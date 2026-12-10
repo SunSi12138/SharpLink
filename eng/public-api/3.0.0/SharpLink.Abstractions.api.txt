@@ -82,6 +82,21 @@ namespace SharpLink.Abstractions
         void EnsureUserCodeEntry(long requestId);
         System.Threading.Tasks.ValueTask PumpOutboundStreamAsync<T>(long requestId, ushort streamId, System.Collections.Generic.IAsyncEnumerable<T> stream, SharpLink.Abstractions.IRpcCodec<T> codec, SharpLink.Abstractions.RpcMethodDescriptor method, System.Threading.CancellationToken cancellationToken);
     }
+    public interface IRpcGeneratedUnaryClientRequest<TWire>
+    {
+        System.Threading.Tasks.ValueTask<TResponse> InterceptAsync<TResponse, TTerminal>(SharpLink.Abstractions.RpcGeneratedUnaryInterceptors chain, TWire request, SharpLink.Abstractions.SharpLinkUnaryCallContext context, TTerminal terminal)
+            where TTerminal :  struct, SharpLink.Abstractions.IRpcGeneratedUnaryTerminal<TWire, TResponse>;
+    }
+    public interface IRpcGeneratedUnaryServerBridge
+    {
+        bool HasUnaryInterceptors { get; }
+        System.Threading.Tasks.ValueTask<TResponse> InvokeUnary<TRequest, TResponse, TTerminal>(in SharpLink.Abstractions.RpcMethodDescriptor method, TRequest request, System.Threading.CancellationToken cancellationToken, in SharpLink.Abstractions.RpcGeneratedEntryDeadline deadline, TTerminal terminal)
+            where TTerminal :  struct, SharpLink.Abstractions.IRpcGeneratedUnaryTerminal<TRequest, TResponse>;
+    }
+    public interface IRpcGeneratedUnaryTerminal<TRequest, TResponse>
+    {
+        System.Threading.Tasks.ValueTask<TResponse> InvokeAsync(TRequest request);
+    }
     public interface IRpcGeneratedUnsafeBlitCodecFactory : SharpLink.Abstractions.IRpcGeneratedCodecFactory
     {
         SharpLink.Abstractions.SharpLinkGeneratedUnsafeBlitRequirement Requirement { get; }
@@ -275,6 +290,10 @@ namespace SharpLink.Abstractions
     public interface ISharpLinkServerInterceptor
     {
         System.Threading.Tasks.ValueTask InvokeAsync(SharpLink.Abstractions.SharpLinkServerInvocationContext context, SharpLink.Abstractions.SharpLinkServerInvocationDelegate next);
+    }
+    public interface ISharpLinkUnaryInterceptor
+    {
+        System.Threading.Tasks.ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(TRequest request, SharpLink.Abstractions.SharpLinkUnaryCallContext context, SharpLink.Abstractions.SharpLinkUnaryNext<TRequest, TResponse> next);
     }
     public interface ITransportConnection : System.IAsyncDisposable
     {
@@ -528,7 +547,15 @@ namespace SharpLink.Abstractions
         public bool CanOmitCallContext { get; init; }
         public SharpLink.Abstractions.RpcMethodDescriptor Descriptor { get; init; }
         public SharpLink.Abstractions.RpcGeneratedMethodExecutor Execute { get; init; }
+        public bool SupportsUnaryInterception { get; init; }
         public bool UsesCallContextValue { get; init; }
+    }
+    public sealed class RpcGeneratedUnaryInterceptors
+    {
+        public System.Threading.Tasks.ValueTask<TResponse> InvokeAsync<TRequest, TResponse, TTerminal>(TRequest request, SharpLink.Abstractions.SharpLinkUnaryCallContext context, TTerminal terminal)
+            where TTerminal :  struct, SharpLink.Abstractions.IRpcGeneratedUnaryTerminal<TRequest, TResponse> { }
+        public static System.Threading.Tasks.ValueTask<byte> ReadAcknowledgementAsync(System.Threading.Tasks.ValueTask completion) { }
+        public static System.Threading.Tasks.ValueTask WriteAcknowledgementAsync(System.Threading.Tasks.ValueTask<byte> completion) { }
     }
     public enum RpcGeneratedWireType : byte
     {
@@ -1232,6 +1259,17 @@ namespace SharpLink.Abstractions
     public abstract class SharpLinkTransportAddress : System.IEquatable<SharpLink.Abstractions.SharpLinkTransportAddress>
     {
         protected SharpLinkTransportAddress() { }
+    }
+    public readonly struct SharpLinkUnaryCallContext
+    {
+        public SharpLink.Abstractions.SharpLinkCallContextValue Call { get; }
+        public System.Threading.CancellationToken CancellationToken { get; }
+        public SharpLink.Abstractions.RpcMethodDescriptor Method { get; }
+        public System.TimeSpan? GetRemainingDeadline() { }
+    }
+    public readonly struct SharpLinkUnaryNext<TRequest, TResponse>
+    {
+        public System.Threading.Tasks.ValueTask<TResponse> InvokeAsync(TRequest request) { }
     }
     public sealed class SharpLinkUnixDomainSocketAddress : SharpLink.Abstractions.SharpLinkTransportAddress, System.IEquatable<SharpLink.Abstractions.SharpLinkUnixDomainSocketAddress>
     {
