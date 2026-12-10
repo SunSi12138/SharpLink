@@ -748,9 +748,21 @@ internal sealed class AdmissionRequest(
                     break;
                 }
 
+                if (leases is null)
+                {
+                    try
+                    {
+                        leases = new RateLimitLease?[slotCount];
+                    }
+                    catch (OutOfMemoryException)
+                    {
+                        ReleaseGrantsAfterAttemptStorageFailure(lease, index, currentSuppliedLease, suppliedIndex);
+                        throw;
+                    }
+                }
                 if (slots[index].RetainOnFailure)
                     retainedLeases![index] = lease;
-                (leases ??= new RateLimitLease?[slotCount])[index] = lease;
+                leases[index] = lease;
             }
 
             if (failedIndex >= 0)
@@ -795,6 +807,30 @@ internal sealed class AdmissionRequest(
             for (var index = _retainedLeases.Length - 1; index >= 0; index--)
                 Interlocked.Exchange(ref _retainedLeases[index], null)?.Dispose();
         Interlocked.Exchange(ref _partition, null)?.Dispose();
+    }
+
+    private void ReleaseGrantsAfterAttemptStorageFailure(
+        RateLimitLease lease, int index, RateLimitLease? suppliedLease, int suppliedIndex)
+    {
+        // No attempt storage exists yet, so these grants are not visible to earlier-attempt cleanup.
+        try
+        {
+            if (!ReferenceEquals(_retainedLeases?[index], lease))
+                lease.Dispose();
+        }
+        finally
+        {
+            try
+            {
+                if (suppliedLease is not null && suppliedIndex > index &&
+                    !ReferenceEquals(_retainedLeases?[suppliedIndex], suppliedLease))
+                    suppliedLease.Dispose();
+            }
+            finally
+            {
+                Dispose();
+            }
+        }
     }
 
     private static void DisposeAttemptLeases(
