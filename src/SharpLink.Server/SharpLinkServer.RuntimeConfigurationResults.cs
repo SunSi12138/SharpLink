@@ -18,9 +18,10 @@ internal sealed partial class SharpLinkServer
         }
     }
 
-    internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateResponseCompressionPolicyCore(
+    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateResponseCompressionPolicyCore(
         SharpLinkCompressionSendPolicy policy)
     {
+        CompressionSendPolicySnapshot.Validate(policy);
         lock (_stateGate)
         {
             var state = CurrentState;

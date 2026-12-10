@@ -114,13 +114,30 @@ public sealed class DynamicCompressionPolicyIntegrationTests
             expectRequestCompression: true, expectResponseCompression: false, "remote response preference disabled");
 
         await client.SetResponseCompressionPreferenceAsync(true);
-        server.Server.UpdateResponseCompressionPolicy(DisabledPolicy);
+        Ensure(server.Server.TryUpdateResponseCompressionPolicy(DisabledPolicy).Succeeded,
+            "typed local server response policy publication must succeed");
+        var invalidPolicyRejected = false;
+        try
+        {
+            ((ISharpLinkServerResponseCompressionControl)server.Server).TryUpdateResponseCompressionPolicy(
+                new SharpLinkCompressionSendPolicy { MinimumSavingsRatio = double.NaN });
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            invalidPolicyRejected = true;
+        }
+        Ensure(invalidPolicyRejected, "an invalid complete policy is rejected without replacing the disabled one");
         await AssertAllRpcShapesAsync(service, clientProvider, server.Provider,
             expectRequestCompression: true, expectResponseCompression: false, "server response policy disabled");
 
         server.Server.UpdateResponseCompressionPolicy(EnabledPolicy);
         await AssertAllRpcShapesAsync(service, clientProvider, server.Provider,
             expectRequestCompression: true, expectResponseCompression: true, "re-enabled");
+        await client.StopAsync();
+        await server.Server.StopAsync(TimeSpan.Zero);
+        Ensure(server.Server.TryUpdateResponseCompressionPolicy(DisabledPolicy).FailureCode ==
+               SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
+            "stopped server rejects otherwise valid compression policy");
     }
 
     [Test]

@@ -20,9 +20,13 @@ public static class SharpLinkServerRuntimeConfigurationExtensions
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateResponseCompressionPolicy(
         this ISharpLinkServer server,
         SharpLinkCompressionSendPolicy policy)
-        => GetRuntime(server) is { } runtime
-            ? runtime.TryUpdateResponseCompressionPolicyCore(policy)
+    {
+        ArgumentNullException.ThrowIfNull(server);
+        CompressionSendPolicySnapshot.Validate(policy);
+        return server is ISharpLinkServerResponseCompressionControl runtime
+            ? runtime.TryUpdateResponseCompressionPolicy(policy)
             : Unsupported(nameof(TryUpdateResponseCompressionPolicy));
+    }
 
     /// <summary>Attempts to publish server call-capacity limits.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateCallCapacity(

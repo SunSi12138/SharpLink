@@ -79,6 +79,12 @@ Server 也使用生命周期边界：Stop 封口前成功提交完整代次，�
 
 这里改的是未来 logical RPC 的客户端默认超时，方法超时或继承期限依然可以优先，已捕获的调用、拦截器恢复、重试和流不会被重新计算。显式设置与自动推荐来源仍有区别；重复同一完整策略是无变更。旧接口声明暂留，从 2.0.3 迁移时使用 typed 入口处理预期拒绝。
 
+### Live server outbound compression
+
+可选的 `SharpLink.Abstractions.ISharpLinkServerResponseCompressionControl` 控制 Server 本地向外发送的 Response / StreamData。继续用 `TryUpdateResponseCompressionPolicy(policy)` 扩展写入：先检查策略的公共值域，参数无效还是参数异常；合法策略遇到未实现能力或已封口分别返回 `UnsupportedByImplementation` 或 `LifecycleClosed`，不改变旧策略。内建 2.0.3 throwing 写入口只转发到同一份发布逻辑，旧接口声明暂留。
+
+仅未来的出站压缩决定读取新快照。不会改变 provider 协商、已捕获的帧决策、入站解压、客户端 Request 压缩或客户端发出的对端 Response 压缩偏好。
+
 ## Desired-session publication and rolling refresh
 
 Desired-session publication 同样遵循上述边界。`ISharpLinkServer.PublishDesiredSessionAsync(...)` 保留为 throwing convenience API；对 orchestration 来说，canonical path 是 `TryPublishDesiredSessionAsync(...)`，返回 `SharpLinkServerDesiredSessionPublicationResult`：

@@ -346,6 +346,10 @@ namespace SharpLink.Abstractions
     {
         System.Threading.Tasks.ValueTask InvokeAsync(SharpLink.Abstractions.SharpLinkServerInvocationContext context, SharpLink.Abstractions.SharpLinkServerInvocationDelegate next);
     }
+    public interface ISharpLinkServerResponseCompressionControl
+    {
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateResponseCompressionPolicy(SharpLink.Abstractions.SharpLinkCompressionSendPolicy policy);
+    }
     public interface ISharpLinkTelemetryDetailControl
     {
         SharpLink.Abstractions.SharpLinkTelemetryDetailPolicySnapshot GetTelemetryDetailPolicySnapshot();

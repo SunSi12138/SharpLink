@@ -40,6 +40,12 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
         ISharpLinkServer server = new CustomServer();
 
         var result = server.TryDisableAdmissionControl();
+        var compression = server.TryUpdateResponseCompressionPolicy(new SharpLinkCompressionSendPolicy());
+        var invalidCompression = CaptureException(() => server.TryUpdateResponseCompressionPolicy(
+            new SharpLinkCompressionSendPolicy { MinimumSavingsRatio = double.NaN }));
+        Ensure(compression.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
+               invalidCompression is ArgumentOutOfRangeException,
+            "response compression should validate inputs before reporting missing custom support");
         var configured = 0;
         var connectionAdmission = server.TryUpdateConnectionAdmission(_ => configured++);
         Ensure(connectionAdmission.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
