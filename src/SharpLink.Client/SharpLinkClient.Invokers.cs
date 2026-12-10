@@ -228,7 +228,7 @@ internal sealed partial class SharpLinkClient
                 // logical-owner path. Keep its existing lifetime in that race.
                 outcome = completeLogicalWithResult
                     ? new AttemptOutcomeState(this, method)
-                    : RentRetryAttemptOutcome(method);
+                    : RentSingleAttemptOutcome(method);
             }
             if (outcome is null)
                 SharpLinkTelemetry.RecordClientAttempt();

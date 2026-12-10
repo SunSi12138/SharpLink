@@ -30,6 +30,50 @@ internal sealed partial class SharpLinkClient
         return new AttemptOutcomeState(this, method);
     }
 
+    private const int SingleAttemptProbeLimit = 12;
+
+    // A slot index is only a locality hint. It neither retains the client nor grants ownership.
+    [ThreadStatic]
+    private static int s_singleAttemptProbe;
+
+    private AttemptOutcomeState RentSingleAttemptOutcome(RpcMethodDescriptor method)
+    {
+        var pool = Volatile.Read(ref _retryAttemptOutcomes);
+        if (pool is null)
+        {
+            var created = new RetryAttemptOutcomeState?[MaxRetainedRetryAttemptOutcomes];
+            pool = Interlocked.CompareExchange(ref _retryAttemptOutcomes, created, null) ?? created;
+        }
+
+        // Keep warm, under-capacity reuse. When there are more logical calls than slots,
+        // do not walk all 32 busy entries before falling back to the original allocation.
+        var probes = Volatile.Read(ref _activeLogicalInvocations) > MaxRetainedRetryAttemptOutcomes
+            ? SingleAttemptProbeLimit
+            : MaxRetainedRetryAttemptOutcomes;
+        const int mask = MaxRetainedRetryAttemptOutcomes - 1; // The fixed capacity is a power of two.
+        var first = s_singleAttemptProbe;
+        for (var offset = 0; offset < probes; offset++)
+        {
+            var index = (first + offset) & mask;
+            var outcome = Volatile.Read(ref pool[index]);
+            if (outcome is null)
+            {
+                var created = new RetryAttemptOutcomeState(this, pool, index);
+                outcome = Interlocked.CompareExchange(ref pool[index], created, null) ?? created;
+            }
+
+            if (outcome.TryBegin(method))
+            {
+                s_singleAttemptProbe = index;
+                return outcome;
+            }
+        }
+
+        // A later call can try a different span after this bounded miss.
+        s_singleAttemptProbe = (first + probes) & mask;
+        return new AttemptOutcomeState(this, method);
+    }
+
     private sealed class RetryAttemptOutcomeState(
         SharpLinkClient client,
         RetryAttemptOutcomeState?[] pool,
