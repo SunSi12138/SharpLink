@@ -391,30 +391,6 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
     }
 
     internal ValueTask<AdmissionDecision> AcquireAsync(
-        SharpLinkAdmissionContext context,
-        int retainedBytes,
-        bool allowQueue,
-        CancellationToken cancellationToken)
-        => AcquireAsync(
-            context,
-            retainedBytes,
-            allowQueue,
-            default,
-            cancellationToken);
-
-    internal ValueTask<AdmissionDecision> AcquireAsync(
-        SharpLinkAdmissionContext context,
-        int retainedBytes,
-        bool allowQueue,
-        RpcDeadline deadline,
-        CancellationToken cancellationToken)
-    {
-        ArgumentNullException.ThrowIfNull(context);
-        var requestContext = new AdmissionRequestContext(context);
-        return AcquireAsync(in requestContext, retainedBytes, allowQueue, deadline, cancellationToken);
-    }
-
-    internal ValueTask<AdmissionDecision> AcquireAsync(
         in AdmissionRequestContext context,
         int retainedBytes,
         bool allowQueue,

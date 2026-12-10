@@ -20,3 +20,30 @@ internal readonly record struct AdmissionRequestContext(
     internal SharpLinkAdmissionContext Materialize()
         => Original ?? new(ContractId, MethodId, MethodKind, ConnectionId, AuthenticationContext, Metadata);
 }
+
+internal sealed partial class SharpLinkAdmissionController
+{
+    internal ValueTask<AdmissionDecision> AcquireAsync(
+        SharpLinkAdmissionContext context,
+        int retainedBytes,
+        bool allowQueue,
+        CancellationToken cancellationToken)
+        => AcquireAsync(
+            context,
+            retainedBytes,
+            allowQueue,
+            default,
+            cancellationToken);
+
+    internal ValueTask<AdmissionDecision> AcquireAsync(
+        SharpLinkAdmissionContext context,
+        int retainedBytes,
+        bool allowQueue,
+        RpcDeadline deadline,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        var requestContext = new AdmissionRequestContext(context);
+        return AcquireAsync(in requestContext, retainedBytes, allowQueue, deadline, cancellationToken);
+    }
+}
