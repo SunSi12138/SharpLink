@@ -1,0 +1,31 @@
+name: Verify private Retry deadline-await pooling on PR 1130
+on:
+  push:
+    branches: [validation/pr1130-retry-timer-10c481bd]
+permissions:
+  contents: read
+jobs:
+  retry-timer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 10c481bd8993891bc496b839486d70c0a2f2badf
+      - uses: ./.github/actions/setup-dotnet
+      - name: Run existing deadline outcome and timer-change races
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '10c481bd8993891bc496b839486d70c0a2f2badf'
+          project=test/SharpLink.UnitTests/SharpLink.UnitTests.csproj
+          dotnet test --project "$project" -c Release --treenode-filter '/*/*/SharpLinkClientRetryDeadlineTests/*' 2>&1 | tee "$RUNNER_TEMP/retry-deadline.txt"
+          dotnet test --project "$project" -c Release --no-build --treenode-filter '/*/*/SharpLinkTimerChangeRaceTests/*' 2>&1 | tee "$RUNNER_TEMP/timer-race.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: pr1130-retry-timer-existing-tests
+          path: ${{ runner.temp }}/*.txt
+          if-no-files-found: warn
+          retention-days: 7
