@@ -161,9 +161,14 @@ public sealed class SharpLinkClientRetryBehaviorTests
         Ensure(!await deadlineTransport.Connection.TryWaitForSentPacket(
             ProtocolV2FrameType.Request, TimeSpan.FromMilliseconds(100)), "deadline no second request");
 
+        var cancellationProvider = new ManualTimeProvider();
         var cancellationTransport = new TestClientTransportFactory();
-        await using var cancellationClient = CreateRetryClient(
-            cancellationTransport, policy: null, maxAttempts: 2, initialBackoff: TimeSpan.FromSeconds(1));
+        await using var cancellationClient = ClientBuilderTestHelper.Build(cancellationTransport, builder =>
+        {
+            builder.UseTimeProvider(cancellationProvider);
+            builder.DisableRequestTimeout();
+            ConfigureRetry(builder, RetryOptions(2, TimeSpan.FromSeconds(1)));
+        });
         await cancellationClient.ConnectAsync();
         var cancellationSite = await ClientInvokerTestHelper.PrepareAsync(cancellationClient, cancellationTransport);
         using var cancellation = new CancellationTokenSource();
@@ -171,8 +176,13 @@ public sealed class SharpLinkClientRetryBehaviorTests
             cancellationClient, cancellationToken: cancellation.Token, prepared: cancellationSite).AsTask();
         var cancellationRequest = await WaitForBoundRequestAsync(cancellationTransport, slot: 0);
         await InjectErrorAsync(cancellationTransport, cancellationRequest, SharpLinkErrorCode.Unavailable);
+        Ensure(SpinWait.SpinUntil(() => cancellationProvider.EarliestTimerTimestamp == TimeSpan.TicksPerSecond,
+            TimeSpan.FromSeconds(2)) && !cancellationInvocation.IsCompleted,
+            "untimed single-slice retry must have an armed delay before cancellation");
         cancellation.Cancel();
         await EnsureThrows<OperationCanceledException>(cancellationInvocation);
+        Ensure(SpinWait.SpinUntil(() => cancellationProvider.EarliestTimerTimestamp > TimeSpan.TicksPerSecond,
+            TimeSpan.FromSeconds(2)), "cancellation must retire the original delay timer");
         Ensure(!await cancellationTransport.Connection.TryWaitForSentPacket(
             ProtocolV2FrameType.Request, TimeSpan.FromMilliseconds(100)), "cancel no second request");
     }
