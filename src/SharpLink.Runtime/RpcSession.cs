@@ -107,6 +107,17 @@ internal sealed partial class RpcSession
     internal IRpcByteBufferWriter RentFrameWriter()
         => RuntimeContext.Buffers.Rent(checked(ProtocolV2Constants.HeaderBytes + NegotiatedMaxFramePayloadBytes));
 
+    private IRpcByteBufferWriter RentSizedStreamItemFrameWriter(int encodedBytes)
+    {
+        var maxPayload = NegotiatedMaxFramePayloadBytes;
+        var maxWritten = checked(ProtocolV2Constants.HeaderBytes + maxPayload + 4);
+        // Leave invalid codec predictions on the original validation/error path.
+        return (uint)encodedBytes <= maxPayload - sizeof(ushort)
+            ? RuntimeContext.Buffers.RentForKnownFrame(maxWritten,
+                ProtocolV2Constants.HeaderBytes + sizeof(ushort) + encodedBytes + 4)
+            : RuntimeContext.Buffers.Rent(maxWritten);
+    }
+
     internal ValueTask AcquireStreamSendCreditAsync(
         long requestId,
         ushort streamId,

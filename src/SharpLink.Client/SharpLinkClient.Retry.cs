@@ -100,8 +100,9 @@ internal sealed partial class SharpLinkClient
                     SharpLinkTelemetry.RecordClientAttempt();
                 }
                 var attemptScope = StartClientAttemptTelemetry(control, method, attempt);
-                var deferAdmissionDenial = _cluster is not null && outcome is not null &&
-                    control.SiteForDispatch.IsBalanced && attempt < generation.Settings.MaxAttempts &&
+                var deferAdmissionDenial = outcome is not null &&
+                    (_cluster is null || control.SiteForDispatch.IsBalanced) &&
+                    attempt < generation.Settings.MaxAttempts &&
                     generation.Policy is null && !attemptScope.HasActivity &&
                     ReferenceEquals(_runtimeContext.TimeProvider, TimeProvider.System);
                 var deniedBeforeReservation = false;
@@ -150,7 +151,9 @@ internal sealed partial class SharpLinkClient
                     decision = DecideRetryAfterAttemptFailure(
                         attempt, SharpLinkErrorCode.Unavailable, outcome, generation, control);
                     if (!decision.ShouldRetry)
-                        throw CreateUnadmittedClusterException();
+                        throw _cluster is null
+                            ? CreateFixedAdmissionRejection()
+                            : CreateUnadmittedClusterException();
                 }
 
                 SharpLinkTelemetry.RecordClientRetry();
@@ -313,11 +316,12 @@ internal sealed partial class SharpLinkClient
         {
             EnsureLogicalCallProgress(control);
             var selectionState = new Span<EndpointRetrySelectionState>(ref selection);
-            // Only enabled, prepared, balanced cluster calls can request a denial result.
-            connection = deferAdmissionDenial
-                ? _cluster!.GetReadyConnection(method, selectionState, outcome, prepared: control.SiteForDispatch,
+            // A prepared fixed or balanced call may defer only the ordinary admission denial.
+            connection = deferAdmissionDenial && _cluster is { } cluster
+                ? cluster.GetReadyConnection(method, selectionState, outcome, prepared: control.SiteForDispatch,
                     deferAdmissionDenial: true)
-                : GetReadyConnection(method, selectionState, outcome, control.SiteForDispatch);
+                : GetReadyConnectionOrAdmissionDenial(
+                    method, selectionState, outcome, control.SiteForDispatch, deferAdmissionDenial);
             if (connection is null)
             {
                 EnsureLogicalCallProgress(control);

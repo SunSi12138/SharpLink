@@ -105,6 +105,10 @@ internal sealed partial class ServerCallCancellationState : IDisposable
 
     internal bool HasPayloadOwnerForDiagnostics => Volatile.Read(ref _payloadOwner) is not null;
 
+    // Read under this generation's acquired call lease. Dynamic execution attaches
+    // before admission to user code and cannot detach while the call is pinned.
+    internal bool HasDynamicExecutionLease => _executionLease.IsAcquired;
+
     internal static Action<ServerCallCancellationState>? BeforeRequestActivationForTests
     {
         get => Volatile.Read(ref s_beforeRequestActivationForTests);

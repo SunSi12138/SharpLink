@@ -51,19 +51,28 @@ internal struct AdmissionRateWaiterCache
     }
 }
 
-internal sealed class PooledAdmissionRateWaiter(IAdmissionRateWaiterCacheOwner owner) : IAdmissionRateWaiter, IValueTaskSource<RateLimitLease>
+internal sealed class PooledAdmissionRateWaiter(IAdmissionRateWaiterCacheOwner owner)
+    : IAdmissionRateWaiter, IValueTaskSource<RateLimitLease>, IThreadPoolWorkItem
 {
     private const int RegistrationPending = 0;
     private const int RegistrationInstalled = 1;
     private const int RegistrationRetired = 2;
     private const int GrantPublished = 1;
     private const int GrantConsumed = 2;
+    private const int ContinuationClaimed = 1;
+    private const int WorkReady = 2;
+    private const int ResultPublished = 4;
+    private const int OrdinaryContinuation = 8;
 
     private CancellationToken _token;
     private CancellationTokenRegistration _registration;
     private ManualResetValueTaskSourceCore<RateLimitLease> _completion = new() { RunContinuationsAsynchronously = true };
     private int _registrationState;
     private int _grantState;
+    private int _handoff;
+    private Action<object?>? _continuation;
+    private object? _continuationState;
+    private ExecutionContext? _continuationContext;
 
     public IAdmissionRateWaiter? Previous { get; set; }
     public IAdmissionRateWaiter? Next { get; set; }
@@ -108,20 +117,25 @@ internal sealed class PooledAdmissionRateWaiter(IAdmissionRateWaiterCacheOwner o
         if (!TryRetireRegistration(out var ready))
             return;
         _completion.SetResult(AdmissionRateLeases.Acquired);
+        PublishContinuation();
         if (ready)
             Acknowledge(GrantPublished, GrantConsumed);
     }
 
     public void CompleteCanceled()
     {
-        if (TryRetireRegistration(out _))
-            _completion.SetException(new TaskCanceledException(null, null, _token));
+        if (!TryRetireRegistration(out _))
+            return;
+        _completion.SetException(new TaskCanceledException(null, null, _token));
+        PublishContinuation();
     }
 
     public void CompleteFailed()
     {
-        if (TryRetireRegistration(out _))
-            _completion.SetResult(AdmissionRateLeases.Failed);
+        if (!TryRetireRegistration(out _))
+            return;
+        _completion.SetResult(AdmissionRateLeases.Failed);
+        PublishContinuation();
     }
 
     private bool TryRetireRegistration(out bool ready)
@@ -149,7 +163,66 @@ internal sealed class PooledAdmissionRateWaiter(IAdmissionRateWaiterCacheOwner o
 
     void IValueTaskSource<RateLimitLease>.OnCompleted(
         Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
-        => _completion.OnCompleted(continuation, state, token, flags);
+    {
+        ArgumentNullException.ThrowIfNull(continuation);
+        // A configured explicit callback needs a wrapper on the core. Leave
+        // compiler-generated awaits and scheduler-aware consumers on it.
+        bool retainedWork = flags == ValueTaskSourceOnCompletedFlags.FlowExecutionContext;
+        int claimed = ContinuationClaimed | (retainedWork ? 0 : OrdinaryContinuation);
+        int observed;
+        do
+        {
+            observed = Volatile.Read(ref _handoff);
+            if (token != _completion.Version || (observed & ContinuationClaimed) != 0)
+                throw new InvalidOperationException("The rate waiter cannot register another continuation.");
+        }
+        while (Interlocked.CompareExchange(ref _handoff, observed | claimed, observed) != observed);
+
+        if (!retainedWork)
+        {
+            _completion.OnCompleted(continuation, state, token, flags);
+            return;
+        }
+
+        _continuation = continuation;
+        _continuationState = state;
+        _continuationContext = ExecutionContext.Capture();
+
+        // One side queues the work item. Use only the returned bits here:
+        // publishing WorkReady can let the other side run and recycle this node.
+        if ((Interlocked.Or(ref _handoff, WorkReady) & ResultPublished) != 0)
+            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: true);
+    }
+
+    private void PublishContinuation()
+    {
+        if ((Volatile.Read(ref _handoff) & OrdinaryContinuation) == 0 &&
+            (Interlocked.Or(ref _handoff, ResultPublished) & WorkReady) != 0)
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: true);
+        }
+    }
+
+    void IThreadPoolWorkItem.Execute()
+    {
+        var context = _continuationContext;
+        _continuationContext = null;
+        if (context is null)
+            InvokeContinuation();
+        else
+            ExecutionContext.Run(context, static state => ((PooledAdmissionRateWaiter)state!).InvokeContinuation(), this);
+    }
+
+    private void InvokeContinuation()
+    {
+        // The continuation can consume the result and let another wait rent
+        // this node before it returns. Clear its fields first.
+        var continuation = _continuation!;
+        var state = _continuationState;
+        _continuation = null;
+        _continuationState = null;
+        continuation(state);
+    }
 
     private void Acknowledge(int role, int other)
     {
@@ -162,5 +235,6 @@ internal sealed class PooledAdmissionRateWaiter(IAdmissionRateWaiterCacheOwner o
         _token = default;
         _completion.Reset();
         _grantState = 0;
+        _handoff = 0;
     }
 }
