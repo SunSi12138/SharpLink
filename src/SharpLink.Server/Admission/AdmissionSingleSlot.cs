@@ -12,7 +12,7 @@ internal static class AdmissionSingleSlot
         AdmissionLimiterSlot slot,
         IAdmissionLimiter? suppliedLimiter,
         RateLimitLease? suppliedLease,
-        ref AdmissionPartitionLease? partition,
+        ref AdmissionPartitionRuntimeGeneration? partition,
         out AdmissionLease? admissionLease,
         out AdmissionLimiterSlot failedSlot)
     {
