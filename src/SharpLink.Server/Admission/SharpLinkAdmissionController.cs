@@ -466,6 +466,7 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
         AdmissionPartitionLease? partitionLease,
         out AdmissionRuleRuntime? singleRule)
     {
+        singleRule = null;
         _contracts.TryGetValue(context.ContractId, out var contract);
         _methods.TryGetValue((context.ContractId, context.MethodId), out var method);
         if (partitionLease is { Runtime.SlotCount: > 0 } && _global is null && contract is null && method is null)
@@ -481,7 +482,6 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                 contract is { SlotCount: 1 } ? contract : method!;
             return null;
         }
-        singleRule = null;
         if (count == 0 && partitionLease is null)
             return null;
 
