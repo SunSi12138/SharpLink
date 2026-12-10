@@ -1,0 +1,23 @@
+name: Temporary PR 1142 combined static/cooperative and runtime lane proof
+on:
+  push:
+    branches: [validation/pr1142-typed-guard-e62a830c]
+permissions:
+  contents: read
+jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-dotnet
+      - run: dotnet build -c Release --framework net10.0 test/SharpLink.IntegrationTests
+      - name: Typed receives the original physical scoped fallback
+        run: >-
+          dotnet run -c Release --no-build --framework net10.0
+          --project test/SharpLink.IntegrationTests -- --treenode-filter "/*/*/RuntimeAssemblyIntegrationTests/NonCollectibleTypedRuntimeScopeShouldKeepFallbackAsync"
+      - name: Plain runtime lane really transfers its held external scope
+        if: always()
+        run: >-
+          dotnet run -c Release --no-build --framework net10.0
+          --project test/SharpLink.IntegrationTests -- --treenode-filter "/*/*/RuntimeAssemblyIntegrationTests/NonCollectiblePlainRuntimeScopeShouldUseOwnerAsync"
