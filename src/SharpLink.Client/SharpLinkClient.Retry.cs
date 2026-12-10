@@ -63,7 +63,7 @@ internal sealed partial class SharpLinkClient
     // Do not inline the compiler-generated conditional-builder kickoff into
     // the dispatchers. The extra call affects enabled retry only.
     [MethodImpl(MethodImplOptions.NoInlining)]
-    [AsyncMethodBuilder(typeof(RetryValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(CollectibleAwarePoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<TResponse> InvokeUnaryWithRetryAsync<TRequest, TResponse>(
         RpcMethodDescriptor method,
         TRequest request,
