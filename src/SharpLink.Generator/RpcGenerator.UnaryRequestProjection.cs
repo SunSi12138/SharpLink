@@ -27,13 +27,11 @@ public partial class RpcGenerator
     {
         error = null;
         var attribute = method.GetAttributes().FirstOrDefault(static a => IsAttribute(a, "SharpLink.Sdk", "RpcRequestAttribute"));
-        var payload = method.Parameters.Where(static p => !IsControlParameter(p)).ToArray();
-        if (payload.Length < 2 || method.IsStatic || method.IsGenericMethod ||
-            method.GetAttributes().Any(IsOnewayAttribute) || IsAsyncEnumerable(method.ReturnType, out _) ||
-            payload.Any(static p => IsAsyncEnumerable(p.Type, out _)))
+        var payload = method.Parameters.Where(static p => !IsControlParameter(p) && !IsAsyncEnumerable(p.Type, out _)).ToArray();
+        if (payload.Length < 2 || method.IsStatic || method.IsGenericMethod)
         {
             if (attribute is not null)
-                error = "[RpcRequest] requires a generated Unary or ACK with at least two business parameters";
+                error = "[RpcRequest] requires a generated call with at least two non-stream business parameters";
             return null;
         }
 
@@ -102,7 +100,8 @@ public partial class RpcGenerator
     private static bool CanUseShortUnaryRequestName(
         INamedTypeSymbol owner, IMethodSymbol method, IParameterSymbol[] payload)
         => owner.ContainingType is null && owner.Name.IndexOf('_') < 0 && method.Name.IndexOf('_') < 0 &&
-           payload.All(static p => p.Type is INamedTypeSymbol { Arity: 0, SpecialType: not SpecialType.None });
+           payload.All(static p => p.Type is INamedTypeSymbol { Arity: 0, SpecialType: not SpecialType.None }) &&
+           !method.Parameters.Any(static p => IsAsyncEnumerable(p.Type, out _));
 
     private static string GetUnaryRequestSignatureSuffix(INamedTypeSymbol owner, IMethodSymbol method)
     {

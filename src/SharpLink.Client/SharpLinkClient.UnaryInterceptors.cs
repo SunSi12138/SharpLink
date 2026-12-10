@@ -166,9 +166,22 @@ internal sealed partial class SharpLinkClient
     }
 }
 
-internal sealed class UnaryModuleLifetime(SharpLinkDynamicModuleLease lease, CancellationTokenSource? linked)
+internal sealed class UnaryModuleLifetime
 {
+    private readonly SharpLinkDynamicModuleLease _lease;
+    private readonly CancellationTokenSource? _linked;
     private int _references = 1;
+
+    internal SharpLinkClientStreamModuleLeaseOwner? InputOwner { get; }
+
+    internal UnaryModuleLifetime(SharpLinkDynamicModuleLease lease, CancellationTokenSource? linked,
+        bool stream = false, SharpLinkDynamicModuleLease producer = default)
+    {
+        _lease = lease;
+        _linked = linked;
+        if (stream)
+            InputOwner = new SharpLinkClientStreamModuleLeaseOwner(producer, this);
+    }
 
     internal bool TryRetain()
     {
@@ -187,8 +200,12 @@ internal sealed class UnaryModuleLifetime(SharpLinkDynamicModuleLease lease, Can
     {
         if (Interlocked.Decrement(ref _references) == 0)
         {
-            linked?.Dispose();
-            lease.Dispose();
+            try { InputOwner?.Dispose(); }
+            finally
+            {
+                try { _linked?.Dispose(); }
+                finally { _lease.Dispose(); }
+            }
         }
     }
 }

@@ -80,6 +80,22 @@ public sealed class SharpLinkInterceptorRegistration
     public static SharpLinkInterceptorRegistration Around<TRequest, TResponse>(ISharpLinkInterceptor<TRequest, TResponse> interceptor)
         => new(new UnaryInterceptorStage(new AroundPairStage<TRequest, TResponse>(Require(interceptor))));
 
+    /// <summary>Transforms each item read from a client input stream, before sending or before handler delivery.</summary>
+    public static SharpLinkInterceptorRegistration RequestMessages(ISharpLinkRequestInterceptor interceptor)
+        => new(new UnaryInterceptorStage(Require(interceptor), UnaryInterceptorStage.MessageDirection.Request));
+
+    /// <summary>Transforms items of exactly <typeparamref name="T"/> from client input streams.</summary>
+    public static SharpLinkInterceptorRegistration RequestMessages<T>(ISharpLinkRequestInterceptor<T> interceptor)
+        => new(new UnaryInterceptorStage(new RequestStage<T>(Require(interceptor)), UnaryInterceptorStage.MessageDirection.Request));
+
+    /// <summary>Transforms each item from a server output stream, before sending or before caller delivery.</summary>
+    public static SharpLinkInterceptorRegistration ResponseMessages(ISharpLinkResponseInterceptor interceptor)
+        => new(new UnaryInterceptorStage(Require(interceptor), UnaryInterceptorStage.MessageDirection.Response));
+
+    /// <summary>Transforms items of exactly <typeparamref name="T"/> from server output streams.</summary>
+    public static SharpLinkInterceptorRegistration ResponseMessages<T>(ISharpLinkResponseInterceptor<T> interceptor)
+        => new(new UnaryInterceptorStage(new ResponseStage<T>(Require(interceptor)), UnaryInterceptorStage.MessageDirection.Response));
+
     private static T Require<T>(T interceptor) where T : class
         => interceptor ?? throw new ArgumentNullException(nameof(interceptor));
 
@@ -87,9 +103,12 @@ public sealed class SharpLinkInterceptorRegistration
     {
         internal override ValueTask<TResponse> Invoke<TRequest, TResponse>(TRequest request,
             SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+            => next.InvokeAsync(TransformRequest(request, context));
+
+        internal override TRequest TransformRequest<TRequest>(TRequest request, SharpLinkUnaryCallContext context)
         {
             var value = interceptor.OnRequest(Unsafe.As<TRequest, T>(ref request), context);
-            return next.InvokeAsync(Unsafe.As<T, TRequest>(ref value));
+            return Unsafe.As<T, TRequest>(ref value);
         }
     }
 
@@ -147,5 +166,6 @@ internal abstract class ClosedUnaryInterceptorStage(Type? request, Type? respons
     internal virtual ValueTask<TResponse> Invoke<TRequest, TResponse>(TRequest request,
         SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next) => next.InvokeAsync(request);
 
+    internal virtual TRequest TransformRequest<TRequest>(TRequest request, SharpLinkUnaryCallContext context) => request;
     internal virtual TResponse Transform<TResponse>(TResponse response, SharpLinkUnaryCallContext context) => response;
 }

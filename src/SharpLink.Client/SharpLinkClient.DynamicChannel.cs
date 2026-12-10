@@ -13,7 +13,7 @@ internal static class SharpLinkModuleRpcChannel
         if (!module.TryAcquire(false, out var lease))
             return ValueTask.FromException<TResponse>(Draining());
         var combined = Combine(cancellationToken, module.ForcedCancellation);
-        var selection = new SharpLinkClient.TypedInterceptorSelection(inner.TypedInterceptors.Capture());
+        var selection = new SharpLinkClient.TypedInterceptorSelection(inner.CaptureTypedInterceptors(in method));
         if (selection.Snapshot is not null)
         {
             var lifetime = new UnaryModuleLifetime(lease, combined.Source);
@@ -43,6 +43,12 @@ internal static class SharpLinkModuleRpcChannel
         catch { lease.Dispose(); combined.Dispose(); throw; }
     }
 
+    private static async ValueTask AwaitTypedModuleAsync(ValueTask result, UnaryModuleLifetime lifetime)
+    {
+        try { await result.ConfigureAwait(false); }
+        finally { lifetime.Release(); }
+    }
+
     private static async ValueTask<T> AwaitTypedModuleUnaryAsync<T>(ValueTask<T> result, UnaryModuleLifetime lifetime)
     {
         try { return await result.ConfigureAwait(false); }
@@ -58,9 +64,21 @@ internal static class SharpLinkModuleRpcChannel
         if (!module.TryAcquire(method.HasClientStreams, out var lease))
             return ValueTask.FromException(Draining());
         var combined = Combine(cancellationToken, module.ForcedCancellation);
+        var selection = new SharpLinkClient.TypedInterceptorSelection(inner.CaptureTypedInterceptors(in method));
+        if (selection.Snapshot is not null)
+        {
+            var lifetime = new UnaryModuleLifetime(lease, combined.Source, stream: true);
+            try
+            {
+                return AwaitTypedModuleAsync(inner.InvokeOneWay(method, request, requestCodec, streams, metadata,
+                    combined.Token, prepared, metricIdentity, lifetime.InputOwner, selection), lifetime);
+            }
+            catch { lifetime.Release(); throw; }
+        }
         try
         {
-            var call = inner.InvokeOneWay(method, request, requestCodec, streams, metadata, combined.Token, prepared, metricIdentity);
+            var call = inner.InvokeOneWay(method, request, requestCodec, streams, metadata, combined.Token, prepared,
+                metricIdentity, typedSelection: selection);
             if (call.IsCompletedSuccessfully)
             {
                 lease.Dispose();
@@ -85,12 +103,23 @@ internal static class SharpLinkModuleRpcChannel
             lease.Dispose();
             return ValueTask.FromException<TResponse>(Draining());
         }
-        var producerLifetime = new SharpLinkClientStreamModuleLeaseOwner(producerLease);
         var combined = Combine(cancellationToken, module.ForcedCancellation);
+        var selection = new SharpLinkClient.TypedInterceptorSelection(inner.CaptureTypedInterceptors(in method));
+        if (selection.Snapshot is not null)
+        {
+            var lifetime = new UnaryModuleLifetime(lease, combined.Source, stream: true, producer: producerLease);
+            try
+            {
+                return AwaitTypedModuleUnaryAsync(inner.InvokeClientStreaming(method, request, requestCodec, responseCodec,
+                    streams, metadata, combined.Token, prepared, lifetime.InputOwner, metricIdentity, selection), lifetime);
+            }
+            catch { lifetime.Release(); throw; }
+        }
+        var producerLifetime = new SharpLinkClientStreamModuleLeaseOwner(producerLease);
         try
         {
             var call = inner.InvokeClientStreaming(method, request, requestCodec, responseCodec, streams,
-                metadata, combined.Token, prepared, producerLifetime, metricIdentity);
+                metadata, combined.Token, prepared, producerLifetime, metricIdentity, selection);
             if (call.IsCompletedSuccessfully)
             {
                 lease.Dispose();
@@ -362,9 +391,12 @@ internal static class SharpLinkModuleRpcChannel
     }
 }
 
-internal sealed class SharpLinkClientStreamModuleLeaseOwner(SharpLinkDynamicModuleLease lease) : IDisposable
+internal sealed class SharpLinkClientStreamModuleLeaseOwner(SharpLinkDynamicModuleLease lease,
+    UnaryModuleLifetime? typedInvocation = null) : IDisposable
 {
     private int _claimed;
+
+    internal UnaryModuleLifetime? TypedInvocation { get; } = typedInvocation;
 
     internal SharpLinkDynamicModuleLease TakeLease()
     {

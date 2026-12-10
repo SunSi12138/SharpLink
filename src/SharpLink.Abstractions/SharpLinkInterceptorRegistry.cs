@@ -93,6 +93,22 @@ public sealed class SharpLinkInterceptorRegistry
         }
     }
 
+    /// <summary>Replaces one entry without changing its ID, position, or enabled state.</summary>
+    public bool Replace(Guid id, SharpLinkInterceptorRegistration registration)
+    {
+        ArgumentNullException.ThrowIfNull(registration);
+        lock (_gate)
+        {
+            var entries = _current.Entries.ToArray();
+            var index = Array.FindIndex(entries, entry => entry.Id == id);
+            if (index < 0)
+                return false;
+            entries[index] = entries[index] with { Registration = registration };
+            Publish(entries);
+            return true;
+        }
+    }
+
     /// <summary>Replaces the complete typed chain in the supplied order, with new registration IDs.</summary>
     public void Replace(IEnumerable<SharpLinkInterceptorRegistration> registrations)
     {

@@ -74,9 +74,10 @@ internal sealed partial class SharpLinkServer
             callState.AttachExecutionLease(executionLease);
         }
 
-        var typed = methodDescriptor.Kind == RpcMethodKind.Unary ? TypedInterceptors.Capture() : null;
+        var typed = TypedInterceptors.Capture();
+        if (typed is not null && !typed.AppliesTo(in methodDescriptor)) typed = null;
         RpcGeneratedMethodExecutor execute = typed is not null && !facts.SupportsUnaryInterception
-            ? RejectMissingUnaryInterception
+            ? RejectMissingTypedInterception
             : registration.GetNStudyExecutor(facts.ExecutorSlot);
         var invocationMethod = new InvocationMethod(methodDescriptor, registration.GetNStudyMetricIdentity(facts.ExecutorSlot), typed);
         if (registration.TryGetStaticSingleton(connection.GeneratedBridge, requestId, out var singleton))
@@ -195,11 +196,11 @@ internal sealed partial class SharpLinkServer
 
     // Run inside legacy middleware: configuring a typed chain must not bypass authorization
     // or silently omit the policy for an older generated service.
-    private static ValueTask RejectMissingUnaryInterception(object service, IRpcGeneratedServerBridge bridge,
+    private static ValueTask RejectMissingTypedInterception(object service, IRpcGeneratedServerBridge bridge,
         in RpcMethodDescriptor method, long requestId, ReadOnlySequence<byte> arguments, IBufferWriter<byte>? output,
         CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)
         => ValueTask.FromException(new SharpLinkException(SharpLinkErrorCode.FailedPrecondition,
-            "Regenerate the local service to enable typed Unary interception."));
+            "Regenerate the local service to enable typed interception."));
 
     private static async ValueTask DisposeUnusedAcquisitionAsync(
         ValueTask<ServiceLease> acquisition, Exception failure)

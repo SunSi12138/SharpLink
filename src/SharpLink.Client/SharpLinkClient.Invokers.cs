@@ -4,7 +4,8 @@ internal sealed partial class SharpLinkClient
 {
     internal ValueTask InvokeOneWay<TRequest, TStreams>(RpcMethodDescriptor method,
         in TRequest request, IRpcCodec<TRequest> requestCodec, in TStreams streams, SharpLinkMetadata? metadata,
-        CancellationToken cancellationToken, NStudyPreparedSite prepared, RpcMetricIdentity? metricIdentity = null)
+        CancellationToken cancellationToken, NStudyPreparedSite prepared, RpcMetricIdentity? metricIdentity = null,
+        SharpLinkClientStreamModuleLeaseOwner? typedLifetime = null, TypedInterceptorSelection typedSelection = default)
         where TStreams : struct, IRpcClientStreamWriter
     {
         ArgumentNullException.ThrowIfNull(requestCodec);
@@ -12,8 +13,8 @@ internal sealed partial class SharpLinkClient
         RequireNStudyShape(method);
         var interceptors = CaptureInterceptorGenerationForInvocation();
         var control = ResolveCallControlForInvocation(
-            method, metadata, includeClientDefault: false, interceptors, metricIdentity: metricIdentity) with
-        { PreparedSite = prepared };
+            method, metadata, includeClientDefault: false, interceptors, metricIdentity: metricIdentity,
+            typedSelection: typedSelection) with { PreparedSite = prepared, InputLifetime = typedLifetime };
         Interlocked.Increment(ref _activeLogicalInvocations);
         try
         {
@@ -37,7 +38,8 @@ internal sealed partial class SharpLinkClient
     internal ValueTask<TResponse> InvokeClientStreaming<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
         in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec, in TStreams streams,
         SharpLinkMetadata? metadata, CancellationToken cancellationToken, NStudyPreparedSite prepared,
-        SharpLinkClientStreamModuleLeaseOwner? producerLifetime, RpcMetricIdentity? metricIdentity = null)
+        SharpLinkClientStreamModuleLeaseOwner? producerLifetime, RpcMetricIdentity? metricIdentity = null,
+        TypedInterceptorSelection typedSelection = default)
         where TStreams : struct, IRpcClientStreamWriter
     {
         ArgumentNullException.ThrowIfNull(requestCodec);
@@ -46,9 +48,8 @@ internal sealed partial class SharpLinkClient
         RequireNStudyShape(method);
         var interceptors = CaptureInterceptorGenerationForInvocation();
         var control = ResolveCallControlForInvocation(
-            method, metadata, includeClientDefault: false, interceptors, metricIdentity: metricIdentity)
-            with
-        { PreparedSite = prepared, InputLifetime = producerLifetime };
+            method, metadata, includeClientDefault: false, interceptors, metricIdentity: metricIdentity,
+            typedSelection: typedSelection) with { PreparedSite = prepared, InputLifetime = producerLifetime };
         Interlocked.Increment(ref _activeLogicalInvocations);
         try
         {
@@ -108,7 +109,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private IAsyncEnumerable<TResponse> InvokeServerStreamingCore<TRequest, TResponse>(
+    private IAsyncEnumerable<TResponse> InvokeServerStreamingTransport<TRequest, TResponse>(
         RpcMethodDescriptor method,
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
@@ -179,7 +180,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private IAsyncEnumerable<TResponse> InvokeDuplexStreamingCore<TRequest, TResponse, TStreams>(
+    private IAsyncEnumerable<TResponse> InvokeDuplexStreamingTransport<TRequest, TResponse, TStreams>(
         RpcMethodDescriptor method,
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
@@ -342,7 +343,7 @@ internal sealed partial class SharpLinkClient
             TaskScheduler.Default);
     }
 
-    private ValueTask InvokeOneWayCoreAsync<TRequest, TStreams>(
+    private ValueTask InvokeOneWayTransportAsync<TRequest, TStreams>(
         RpcMethodDescriptor method,
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
@@ -648,7 +649,7 @@ internal sealed partial class SharpLinkClient
     }
 
     [AsyncMethodBuilder(typeof(CollectibleAwarePoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<TResponse> InvokeClientStreamingCoreAsync<TRequest, TResponse, TStreams>(
+    private async ValueTask<TResponse> InvokeClientStreamingTransportAsync<TRequest, TResponse, TStreams>(
         RpcMethodDescriptor method,
         TRequest request,
         IRpcCodec<TRequest> requestCodec,

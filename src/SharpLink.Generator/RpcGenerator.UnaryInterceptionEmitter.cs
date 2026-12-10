@@ -105,15 +105,22 @@ public partial class RpcGenerator
             1 => $"arg_{payload[0].Name}",
             _ => $"new {type}({string.Join(", ", payload.Select(p => $"arg_{p.Name}"))})"
         };
-        var terminalArguments = string.Join(", ", method.Parameters.Where(static p => p.IsControl)
-            .Select(static p => p.IsCancellationToken ? "cancellationToken" : $"arg_{p.Name}")
-            .Prepend("entryDeadline").Prepend("requestId").Prepend("bridge").Prepend("impl"));
+        var forwarded = method.Parameters.Where(static p => p.IsControl || p.IsStream)
+            .Select(static p => p.IsStream ? $"stream_{p.Name}" : p.IsCancellationToken ? "cancellationToken" : $"arg_{p.Name}");
+        if (method.Parameters.Any(static p => p.IsStream))
+            forwarded = forwarded.Prepend("cancellationToken").Prepend("method");
+        var terminalArguments = string.Join(", ",
+            forwarded.Prepend("entryDeadline").Prepend("requestId").Prepend("bridge").Prepend("impl"));
         sb.AppendLine("                if (entryDeadline.HasTypedInterceptors && bridge is global::SharpLink.Abstractions.IRpcGeneratedUnaryServerBridge __unary)");
         sb.AppendLine("                {");
-        sb.AppendLine($"                    var __typedPending = __unary.InvokeUnary<{type}, {GetResponseType(method)}, __UnaryTerminal_{suffix}>(in method, {value}, cancellationToken, in entryDeadline, new({terminalArguments}));");
-        if (method.IsVoid)
+        sb.AppendLine($"                    var __typedPending = __unary.InvokeUnary<{type}, {GetInterceptedResponseType(method)}, __UnaryTerminal_{suffix}>(in method, {value}, cancellationToken, in entryDeadline, new({terminalArguments}));");
+        if (method.IsStreamReturn)
         {
-            sb.AppendLine("                    return RpcGeneratedUnaryInterceptors.WriteAcknowledgementAsync(__typedPending);");
+            sb.AppendLine($"                    return entryDeadline.PumpInterceptedOutputAsync(__typedPending, bridge, requestId, {GetStubResponseCodecField(method)}, method, cancellationToken);");
+        }
+        else if (method.IsVoid)
+        {
+            sb.AppendLine("                    return RpcGeneratedUnaryInterceptors.WriteCompletionAsync(__typedPending);");
         }
         else
         {
@@ -125,6 +132,11 @@ public partial class RpcGenerator
                 sb.AppendLine($"                        if ({pool}.Enabled)");
                 sb.AppendLine($"                            return {pool}.WriteAsync(__typedPending, {GetStubResponseCodecField(method)}, output!, method.ResponseNullable);");
             }
+            if (CanPoolClientStreamStubResult(method, concreteCodecTypes))
+            {
+                sb.AppendLine($"                        if (__ClientStreamResultLifetime<{GetResponseType(method)}>.Poolable)");
+                sb.AppendLine($"                            return __AwaitPooledClientStreamResultAsync_{suffix}(__typedPending, output!, method.ResponseNullable);");
+            }
             sb.AppendLine($"                        return __AwaitValueTaskResultAsync_{suffix}(__typedPending, output!, method.ResponseNullable);");
             sb.AppendLine("                    }");
             AppendStubCompletedResponse(sb, method, "__typedPending.GetAwaiter().GetResult()");
@@ -132,6 +144,10 @@ public partial class RpcGenerator
         }
         sb.AppendLine("                }");
     }
+
+    private static string GetInterceptedResponseType(RpcMethodModel method)
+        => method.IsStreamReturn ? $"IAsyncEnumerable<{GetResponseType(method)}>"
+            : method.IsVoid ? "global::SharpLink.Abstractions.SharpLinkNoResponse" : GetResponseType(method);
 
     private static void AppendStubUnaryTerminal(StringBuilder sb, RpcInterfaceModel model, RpcMethodModel method)
     {
@@ -147,15 +163,19 @@ public partial class RpcGenerator
                 sb.AppendLine($"        internal readonly {payload[i].DisplayType} Item{i + 1} = item{i + 1};");
             sb.AppendLine("    }");
         }
-        var response = GetResponseType(method);
-        var controls = method.Parameters.Where(static p => p.IsControl)
-            .Select(p => $"{p.DisplayType} __arg_{p.Name}").ToArray();
+        var response = GetInterceptedResponseType(method);
+        var forwarded = method.Parameters.Where(static p => p.IsControl || p.IsStream)
+            .Select(p => $"{p.DisplayType} __arg_{p.Name}");
+        if (method.Parameters.Any(static p => p.IsStream))
+            forwarded = forwarded.Prepend("CancellationToken __entryCancellation").Prepend("RpcMethodDescriptor __method");
+        var controls = forwarded.ToArray();
         var controlSignature = controls.Length == 0 ? "" : ", " + string.Join(", ", controls);
         var readsUserMembers = method.UnaryRequest is { AutomaticName: null };
         string PayloadValue(int index) => readsUserMembers ? $"__value_{index}" : GetUnaryPayloadMember(method, payload.Length, index);
         var payloadIndex = 0;
-        var arguments = string.Join(", ", method.Parameters.Select(p => p.IsControl
-            ? $"__arg_{p.Name}" : PayloadValue(payloadIndex++)));
+        var arguments = string.Join(", ", method.Parameters.Select(p => p.IsStream
+            ? $"deadline.InterceptRequestMessages(__arg_{p.Name}, in __method, __entryCancellation, {(p.PayloadNullable ? "true" : "false")})"
+            : p.IsControl ? $"__arg_{p.Name}" : PayloadValue(payloadIndex++)));
         var validation = new StringBuilder();
         for (var i = 0; i < payload.Length; i++)
         {
@@ -168,9 +188,11 @@ public partial class RpcGenerator
                 validation.AppendLine($"        if ({value} is null) throw new SharpLinkException(SharpLinkErrorCode.InvalidArgument, \"The intercepted request contains a null argument.\");");
         }
         var call = $"impl.{EscapeIdentifier(method.Name)}({arguments})";
-        if (method.IsVoid)
-            call = method.ReturnsValueTask ? $"RpcGeneratedUnaryInterceptors.ReadAcknowledgementAsync({call})"
-                : $"RpcGeneratedUnaryInterceptors.ReadAcknowledgementAsync(new ValueTask({call}))";
+        if (method.IsStreamReturn)
+            call = $"ValueTask.FromResult<{response}>({call})";
+        else if (method.IsVoid)
+            call = method.ReturnsValueTask ? $"RpcGeneratedUnaryInterceptors.ReadCompletionAsync({call})"
+                : $"RpcGeneratedUnaryInterceptors.ReadCompletionAsync(new ValueTask({call}))";
         else if (!method.ReturnsValueTask)
             call = $"new ValueTask<{response}>({call})";
 

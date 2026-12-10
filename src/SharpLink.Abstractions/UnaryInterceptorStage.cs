@@ -7,19 +7,30 @@ internal readonly struct UnaryInterceptorStage
 
     private readonly object _interceptor;
     private readonly Kind _kind;
+    internal MessageDirection Messages { get; }
+
+    internal enum MessageDirection : byte { None, Request, Response }
 
     internal UnaryInterceptorStage(ISharpLinkInterceptor interceptor) => (_interceptor, _kind) = (interceptor, Kind.Typed);
     internal UnaryInterceptorStage(ISharpLinkUnaryInterceptor interceptor) => (_interceptor, _kind) = (interceptor, Kind.LegacyUnary);
-    internal UnaryInterceptorStage(ISharpLinkRequestInterceptor interceptor) => (_interceptor, _kind) = (interceptor, Kind.Request);
-    internal UnaryInterceptorStage(ISharpLinkResponseInterceptor interceptor) => (_interceptor, _kind) = (interceptor, Kind.Response);
-    internal UnaryInterceptorStage(ClosedUnaryInterceptorStage interceptor) => (_interceptor, _kind) = (interceptor, Kind.Closed);
+    internal UnaryInterceptorStage(ISharpLinkRequestInterceptor interceptor, MessageDirection messages = default)
+        => (_interceptor, _kind, Messages) = (interceptor, Kind.Request, messages);
+    internal UnaryInterceptorStage(ISharpLinkResponseInterceptor interceptor, MessageDirection messages = default)
+        => (_interceptor, _kind, Messages) = (interceptor, Kind.Response, messages);
+    internal UnaryInterceptorStage(ClosedUnaryInterceptorStage interceptor, MessageDirection messages = default)
+        => (_interceptor, _kind, Messages) = (interceptor, Kind.Closed, messages);
 
+    internal bool IsLegacyUnary => _kind == Kind.LegacyUnary;
     internal bool IsClosed => _kind == Kind.Closed;
     internal bool IsResponseOnly => _kind == Kind.Response ||
         (_kind == Kind.Closed && ((ClosedUnaryInterceptorStage)_interceptor).IsResponseOnly);
 
     internal bool Matches(Type request, Type? response)
         => _kind != Kind.Closed || ((ClosedUnaryInterceptorStage)_interceptor).Matches(request, response);
+
+    internal TRequest TransformRequest<TRequest>(TRequest request, SharpLinkUnaryCallContext context)
+        => _kind == Kind.Request ? ((ISharpLinkRequestInterceptor)_interceptor).OnRequest(request, context)
+            : ((ClosedUnaryInterceptorStage)_interceptor).TransformRequest(request, context);
 
     internal TResponse Transform<TResponse>(TResponse result, SharpLinkUnaryCallContext context)
         => _kind == Kind.Response ? ((ISharpLinkResponseInterceptor)_interceptor).OnResponse(result, context)

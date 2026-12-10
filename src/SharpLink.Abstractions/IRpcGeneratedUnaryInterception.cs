@@ -36,30 +36,40 @@ public interface IRpcGeneratedUnaryTerminal<TRequest, TResponse>
     ValueTask<TResponse> InvokeAsync(TRequest request);
 }
 
-/// <summary>The immutable, instance-wide Unary chain passed to generated code.</summary>
+/// <summary>The immutable, instance-wide typed interceptor configuration passed to generated code.</summary>
 [EditorBrowsable(EditorBrowsableState.Never)]
-public sealed class RpcGeneratedUnaryInterceptors
+public sealed partial class RpcGeneratedUnaryInterceptors
 {
     private readonly UnaryInterceptorStage[] _stages;
     private readonly UnaryInterceptorStage[] _acknowledgementStages;
     private readonly bool _detachedResults;
     private readonly ConcurrentDictionary<CallShape, UnaryInterceptorStage[]>? _plans;
     private readonly ConditionalWeakTable<Type, ConditionalWeakTable<Type, UnaryInterceptorStage[]>>? _collectiblePlans;
+    private readonly ConditionalWeakTable<Type, ConditionalWeakTable<Type, UnaryInterceptorStage[]>>? _collectibleLegacyPlans;
+    private readonly UnaryInterceptorStage[] _nonUnaryStages;
+    private readonly UnaryInterceptorStage[] _nonUnaryAcknowledgementStages;
     private sealed class NoResponse;
-    private readonly record struct CallShape(Type Request, Type Response);
+    private readonly record struct CallShape(Type Request, Type Response, bool IncludeLegacy);
 
     internal RpcGeneratedUnaryInterceptors(UnaryInterceptorStage[] stages, bool detachedResults = false,
         RpcGeneratedUnaryInterceptors? previous = null)
     {
-        _stages = stages;
-        // An ACK has no business response. Omit response-only stages altogether, even for an ACK with a request payload.
-        _acknowledgementStages = Array.Exists(stages, static stage => stage.IsResponseOnly)
-            ? Array.FindAll(stages, static stage => !stage.IsResponseOnly) : stages;
+        _stages = Array.Exists(stages, static stage => stage.Messages != default)
+            ? Array.FindAll(stages, static stage => stage.Messages == default) : stages;
+        _acknowledgementStages = WithoutResponseStages(_stages);
+        _nonUnaryStages = Array.Exists(_stages, static stage => stage.IsLegacyUnary)
+            ? Array.FindAll(_stages, static stage => !stage.IsLegacyUnary) : _stages;
+        _nonUnaryAcknowledgementStages = ReferenceEquals(_nonUnaryStages, _stages)
+            ? _acknowledgementStages : WithoutResponseStages(_nonUnaryStages);
+        _requestMessages = MessagePlan.Create(stages, UnaryInterceptorStage.MessageDirection.Request);
+        _responseMessages = MessagePlan.Create(stages, UnaryInterceptorStage.MessageDirection.Response);
         _detachedResults = detachedResults;
-        if (Array.Exists(stages, static stage => stage.IsClosed))
+        if (Array.Exists(_stages, static stage => stage.IsClosed))
         {
             _plans = new();
             _collectiblePlans = new();
+            if (!ReferenceEquals(_stages, _nonUnaryStages))
+                _collectibleLegacyPlans = new();
             // Rebuild known ordinary plans before publishing. Newly observed and collectible
             // shapes are resolved on first use; collectible Type keys are never held strongly.
             if (previous?._plans is { } plans)
@@ -73,37 +83,86 @@ public sealed class RpcGeneratedUnaryInterceptors
         TRequest request, SharpLinkUnaryCallContext context, TTerminal terminal)
         where TTerminal : struct, IRpcGeneratedUnaryTerminal<TRequest, TResponse>
     {
-        var stages = ChoosePlan(typeof(TRequest), context.Method.HasResponsePayload ? typeof(TResponse) : typeof(NoResponse));
+        var hasResponse = context.Method.HasResponsePayload;
+        var includeLegacy = context.Method.Kind == RpcMethodKind.Unary && !ReferenceEquals(_stages, _nonUnaryStages);
+        var stages = ChoosePlan(typeof(TRequest), hasResponse ? typeof(TResponse) : typeof(NoResponse), includeLegacy);
         if (stages.Length != 0)
-            return UnaryStageLease<TRequest, TResponse, TTerminal>.Run(request: request, stages: stages,
-                context: context, terminal: terminal, detachedResults: _detachedResults);
+        {
+            if (!hasResponse && typeof(TResponse) != typeof(SharpLinkNoResponse))
+                return RunWithoutResponseAsync<TRequest, TResponse, TTerminal>(request, context, terminal, stages);
+            return UnaryStageLease<TRequest, TResponse, TTerminal>.Run(stages, request,
+                context, terminal, _detachedResults);
+        }
         context.EnsureProgress();
         return terminal.InvokeAsync(request);
     }
 
-    private UnaryInterceptorStage[] ChoosePlan(Type request, Type response)
+    private UnaryInterceptorStage[] ChoosePlan(Type request, Type response, bool includeLegacy)
     {
         if (_plans is not { } plans)
-            return response == typeof(NoResponse) ? _acknowledgementStages : _stages;
+            return GetCallStages(response != typeof(NoResponse), includeLegacy);
 
+        var shape = new CallShape(request, response, includeLegacy);
         if (!request.IsCollectible && !response.IsCollectible)
-        {
-            var shape = new CallShape(request, response);
             return plans.GetOrAdd(shape, static (key, current) => current.BuildPlan(key), this);
-        }
 
-        var requests = _collectiblePlans!;
+        var requests = includeLegacy ? _collectibleLegacyPlans! : _collectiblePlans!;
         var responses = requests.GetValue(request, static _ => new());
         return responses.TryGetValue(response, out var cached)
-            ? cached : responses.GetValue(response, key => BuildPlan(new CallShape(request, key)));
+            ? cached : responses.GetValue(response, _ => BuildPlan(shape));
     }
 
     private UnaryInterceptorStage[] BuildPlan(CallShape shape)
     {
         var hasResponse = shape.Response != typeof(NoResponse);
-        return Array.FindAll(hasResponse ? _stages : _acknowledgementStages,
+        return Array.FindAll(GetCallStages(hasResponse, shape.IncludeLegacy),
             stage => stage.Matches(shape.Request, hasResponse ? shape.Response : null));
     }
+
+    private static UnaryInterceptorStage[] WithoutResponseStages(UnaryInterceptorStage[] stages)
+        => Array.Exists(stages, static stage => stage.IsResponseOnly)
+            ? Array.FindAll(stages, static stage => !stage.IsResponseOnly) : stages;
+
+    private UnaryInterceptorStage[] GetCallStages(bool hasResponse, bool includeLegacy)
+        => includeLegacy
+            ? (hasResponse ? _stages : _acknowledgementStages)
+            : (hasResponse ? _nonUnaryStages : _nonUnaryAcknowledgementStages);
+
+    internal bool AppliesTo(in RpcMethodDescriptor method)
+        => GetCallStages(method.HasResponsePayload, method.Kind == RpcMethodKind.Unary).Length != 0 ||
+           (method.HasClientStreams && _requestMessages is not null) ||
+           (method.Kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming && _responseMessages is not null);
+
+    private async ValueTask<TResponse> RunWithoutResponseAsync<TRequest, TResponse, TTerminal>(
+        TRequest request, SharpLinkUnaryCallContext context, TTerminal terminal, UnaryInterceptorStage[] stages)
+        where TTerminal : struct, IRpcGeneratedUnaryTerminal<TRequest, TResponse>
+    {
+        await UnaryStageLease<TRequest, SharpLinkNoResponse, NoResponseTerminal<TRequest, TResponse, TTerminal>>
+            .Run(stages, request, context, new(terminal), _detachedResults).ConfigureAwait(false);
+        return default!;
+    }
+
+    private readonly struct NoResponseTerminal<TRequest, TResponse, TTerminal>(TTerminal terminal)
+        : IRpcGeneratedUnaryTerminal<TRequest, SharpLinkNoResponse>
+        where TTerminal : struct, IRpcGeneratedUnaryTerminal<TRequest, TResponse>
+    {
+        public async ValueTask<SharpLinkNoResponse> InvokeAsync(TRequest request)
+        {
+            await terminal.InvokeAsync(request).ConfigureAwait(false);
+            return default;
+        }
+    }
+
+    /// <summary>Waits for a completion-only operation without creating a wire payload.</summary>
+    public static async ValueTask<SharpLinkNoResponse> ReadCompletionAsync(ValueTask completion)
+    {
+        await completion.ConfigureAwait(false);
+        return default;
+    }
+
+    /// <summary>Consumes the completion marker without serializing it.</summary>
+    public static async ValueTask WriteCompletionAsync(ValueTask<SharpLinkNoResponse> completion)
+        => _ = await completion.ConfigureAwait(false);
 
     /// <summary>Projects an acknowledgement into the Unary result slot without adding a wire payload.</summary>
     public static async ValueTask<byte> ReadAcknowledgementAsync(ValueTask completion)

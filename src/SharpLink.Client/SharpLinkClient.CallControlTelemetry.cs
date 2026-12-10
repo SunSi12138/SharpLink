@@ -8,6 +8,9 @@ internal sealed partial class SharpLinkClient
     internal ClientInterceptorGeneration CaptureInterceptorGenerationForInvocation()
         => Volatile.Read(ref _clientInterceptorGeneration);
 
+    internal RpcGeneratedUnaryInterceptors? CaptureTypedInterceptors(in RpcMethodDescriptor method)
+        => TypedInterceptors.Capture() is { } snapshot && snapshot.AppliesTo(in method) ? snapshot : null;
+
     internal ResolvedCallControl ResolveCallControlForInvocation(
         RpcMethodDescriptor method,
         SharpLinkMetadata? metadata,
@@ -30,7 +33,7 @@ internal sealed partial class SharpLinkClient
                 parent: in parent);
             return CaptureRetryGenerationForInvocation(method, control) with
             {
-                TypedInterceptors = typedSelection.Captured ? typedSelection.Snapshot : TypedInterceptors.Capture()
+                TypedInterceptors = typedSelection.Captured ? typedSelection.Snapshot : CaptureTypedInterceptors(in method)
             };
         }
         catch (SharpLinkException exception)

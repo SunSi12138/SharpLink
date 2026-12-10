@@ -82,7 +82,7 @@ public partial class RpcGenerator
         foreach (var method in methods)
         {
             AppendStubResponseAwaitHelper(sb, method, pooled: false);
-            if (GetMethodKind(method) == "Unary" && !method.ReturnsValueTask)
+            if (!method.ReturnsValueTask)
                 AppendStubResponseAwaitHelper(sb, method, pooled: false, unaryProjection: true);
             if (CanPoolClientStreamStubResult(method, concreteCodecTypes))
                 AppendStubResponseAwaitHelper(sb, method, pooled: true);
@@ -205,7 +205,8 @@ public partial class RpcGenerator
         foreach (var method in model.Methods)
         {
             sb.AppendLine($"            case {method.Hash}L:");
-            var demand = GetMethodKind(method) != "Unary" ? "" :
+            var demand = GetMethodKind(method) != "Unary"
+                ? " { SupportsUnaryInterception = true }" :
                 method.Parameters.Any(p => p.IsCallContextValue)
                     ? " { CanOmitCallContext = true, UsesCallContextValue = true, SupportsUnaryInterception = true }" :
                 method.Parameters.Any(p => p.IsCallContext) ? " { SupportsUnaryInterception = true }" :
@@ -320,8 +321,7 @@ public partial class RpcGenerator
                     sb.AppendLine($"                arg_{p.Name} = global::SharpLink.Abstractions.SharpLinkCallContext.Current ?? throw new global::System.InvalidOperationException(\"The server did not supply a call context.\");");
             var callArgs = string.Join(", ", method.Parameters.Select(p => p.IsStream ? $"stream_{p.Name}" : $"arg_{p.Name}"));
             var callLine = $"impl.{EscapeIdentifier(method.Name)}({callArgs})";
-            if (GetMethodKind(method) == "Unary")
-                AppendStubUnaryInterception(sb, method, concreteCodecTypes);
+            AppendStubUnaryInterception(sb, method, concreteCodecTypes);
 
             if (method.IsStreamReturn)
             {
@@ -389,8 +389,7 @@ public partial class RpcGenerator
             if (!method.IsStreamReturn)
                 sb.AppendLine("                return ValueTask.CompletedTask;");
             sb.AppendLine("    }");
-            if (GetMethodKind(method) == "Unary")
-                AppendStubUnaryTerminal(sb, model, method);
+            AppendStubUnaryTerminal(sb, model, method);
         }
     }
 

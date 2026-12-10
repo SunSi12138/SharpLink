@@ -299,9 +299,7 @@ public partial class RpcGenerator
         string WireMember(RpcParameterModel parameter) => EscapeIdentifier(
             automatic is null ? parameter.Name : automatic.Members[Array.IndexOf(parameters, parameter)]);
 
-        var unary = GetMethodKind(method) == "Unary";
-        var unaryProjection = unary ? $", IRpcGeneratedUnaryClientRequest<{requestType}>" : "";
-        sb.AppendLine($"internal sealed class {codecType} : IRpcCodec<{requestType}>{unaryProjection}");
+        sb.AppendLine($"internal sealed class {codecType} : IRpcCodec<{requestType}>, IRpcGeneratedUnaryClientRequest<{requestType}>");
         sb.AppendLine("{");
         foreach (var parameter in complex)
             sb.AppendLine($"    private readonly {GetCodecStorageType(parameter.DisplayType, parameter.Type, concreteCodecTypes)} __codec_{parameter.Name};");
@@ -385,8 +383,7 @@ public partial class RpcGenerator
         sb.AppendLine("        if (reader.Remaining != 0) throw RpcGeneratedCodecWire.DataLoss(\"Request contains trailing data.\");");
         sb.AppendLine($"        return new {requestType}({string.Join(", ", parameters.Select(static parameter => $"value_{parameter.Name}"))});");
         sb.AppendLine("    }");
-        if (unary)
-            AppendUnaryClientProjection(sb, requestType, parameters, method.UnaryRequest);
+        AppendUnaryClientProjection(sb, requestType, parameters, method.UnaryRequest);
         sb.AppendLine("}");
     }
 
@@ -445,12 +442,22 @@ public partial class RpcGenerator
             sb.AppendLine("    public async ValueTask WriteAsync(IRpcClientStreamSink sink, long requestId, CancellationToken cancellationToken)");
             sb.AppendLine("    {");
             for (var index = 0; index < streams.Length; index++)
-            {
                 sb.AppendLine($"        var pending_{index} = sink.SendClientStreamAsync(requestId, (ushort){index + 1}, {streamFields[index]}, {codecFields[index]}, cancellationToken);");
-            }
             sb.AppendLine($"        await Task.WhenAll({string.Join(", ", Enumerable.Range(0, streams.Length).Select(static index => $"pending_{index}"))}).ConfigureAwait(false);");
             sb.AppendLine("    }");
         }
+
+        var wrapped = string.Join(", ", streams.Select((stream, i) =>
+            $"interceptors.InterceptRequestMessages({streamFields[i]}, context, {(stream.PayloadNullable ? "true" : "false")}), {codecFields[i]}"));
+        sb.AppendLine($$"""
+                public __Writer WithRequestInterceptors<__Writer>(RpcGeneratedUnaryInterceptors interceptors, SharpLinkUnaryCallContext context)
+                    where __Writer : struct, IRpcClientStreamWriter
+                {
+                    if (typeof(__Writer) != typeof({{streamsType}})) throw new InvalidOperationException("Incompatible generated stream writer type.");
+                    var writer = new {{streamsType}}({{wrapped}});
+                    return Unsafe.As<{{streamsType}}, __Writer>(ref writer);
+                }
+            """);
         sb.AppendLine("}");
     }
 
