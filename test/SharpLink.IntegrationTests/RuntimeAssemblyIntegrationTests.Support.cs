@@ -169,7 +169,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         }
     }
 
-    private sealed class ControlledDynamicAssemblyClient : ISharpLinkClient, IDynamicAssemblyRegistrationInspector
+    private sealed class ControlledDynamicAssemblyClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient, IDynamicAssemblyRegistrationInspector
     {
         private readonly Lock _gate = new();
         private readonly HashSet<Assembly> _registeredAssemblies = new(ReferenceEqualityComparer.Instance);
@@ -297,7 +297,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         internal int UnregisterCalls => Volatile.Read(ref _unregisterCalls);
     }
 
-    private sealed class BlockingConnectClient : ISharpLinkClient
+    private sealed class BlockingConnectClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient
     {
         private readonly bool _releaseWhenStopped;
         private readonly bool _ignoreCancellation;

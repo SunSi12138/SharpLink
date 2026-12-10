@@ -344,7 +344,7 @@ public class SharpLinkClientAccessorTests
             throw new Exception(message);
     }
 
-    private class FakeSharpLinkClient : ISharpLinkClient
+    private class FakeSharpLinkClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient
     {
         public SharpLinkConnectionState State => SharpLinkConnectionState.Ready;
 
@@ -431,7 +431,7 @@ public class SharpLinkClientAccessorTests
         public ValueTask DisposeAsync() => _inner.DisposeAsync();
     }
 
-    private sealed class BlockingStopClient : ISharpLinkClient
+    private sealed class BlockingStopClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient
     {
         private readonly TaskCompletionSource _release =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -473,7 +473,7 @@ public class SharpLinkClientAccessorTests
         internal void ReleaseStop() => _release.TrySetResult();
     }
 
-    private sealed class CancellationSensitiveClient : ISharpLinkClient
+    private sealed class CancellationSensitiveClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient
     {
         private int _disposeCount;
 

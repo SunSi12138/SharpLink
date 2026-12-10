@@ -91,7 +91,7 @@ public class SharpLinkRemoteHealthCheckTests
         }
     }
 
-    private sealed class FixedHealthClient(SharpLinkHealthCheckResult result) : ISharpLinkClient
+    private sealed class FixedHealthClient(SharpLinkHealthCheckResult result) : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient
     {
         public SharpLinkConnectionState State => SharpLinkConnectionState.Ready;
 

@@ -394,7 +394,7 @@ public abstract class SharpLinkMultiClusterClientTestBase
     }
 
     protected sealed class BlockingRetiredClient :
-        ISharpLinkClient,
+        SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient,
         ISharpLinkClientDrainInspector,
         ISharpLinkClientTimeProvider
     {
@@ -472,7 +472,7 @@ public abstract class SharpLinkMultiClusterClientTestBase
         internal void ReleaseCalls() => Volatile.Write(ref _activeCalls, 0);
     }
 
-    protected sealed class FaultingRetiredClient : ISharpLinkClient, ISharpLinkClientDrainInspector
+    protected sealed class FaultingRetiredClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient, ISharpLinkClientDrainInspector
     {
         private readonly TaskCompletionSource _stopRelease =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -537,7 +537,7 @@ public abstract class SharpLinkMultiClusterClientTestBase
         }
     }
 
-    protected sealed class CoordinatedUnregisterClient : ISharpLinkClient, IDynamicAssemblyRegistrationInspector
+    protected sealed class CoordinatedUnregisterClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient, IDynamicAssemblyRegistrationInspector
     {
         private readonly TaskCompletionSource<SharpLinkAssemblyUnregisterResult> _unregister =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
