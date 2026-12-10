@@ -1,0 +1,49 @@
+name: Temporary PR 1220 exact queued metadata ownership evidence
+on:
+  push:
+    branches: [validation/pr1220-queued-metadata-44f08ae0]
+permissions:
+  contents: read
+env:
+  EXACT_CANDIDATE: 44f08ae0e904b709f2f2b1e24aeb700348a9e1eb
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+jobs:
+  exact-candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.EXACT_CANDIDATE }}
+      - uses: ./.github/actions/setup-dotnet
+      - name: Exact retained snapshot and strict decoder tests
+        run: |
+          set -euo pipefail
+          p=test/SharpLink.UnitTests/SharpLink.UnitTests.csproj
+          dotnet test --project "$p" --framework net10.0 -c Release --treenode-filter "/*/*/ServerRequestEnvelopeReaderTests/*"
+          dotnet test --project "$p" --framework net10.0 -c Release --no-build --treenode-filter "/*/*/DecodedRequestMetadataReuseTests/*"
+      - name: Exact unchanged fallback, deadline and queued-stream behavior
+        run: |
+          set -euo pipefail
+          p=test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj
+          dotnet build "$p" -c Release --framework net10.0
+          dotnet run -c Release --no-build --framework net10.0 --project "$p" -- --treenode-filter "/*/*/IntegrationBehaviorTests/QueuedCompressedRequestAndClientStreamShouldDecodeAfterAdmission"
+          dotnet run -c Release --no-build --framework net10.0 --project "$p" -- --treenode-filter "/*/*/IntegrationBehaviorTests/QueuedDeadlineShouldNotLeakPermits"
+          dotnet run -c Release --no-build --framework net10.0 --project "$p" -- --treenode-filter "/*/*/IntegrationBehaviorTests/RejectedAndQueuedOneWayCallsShouldFollowConfiguredPolicy"
+  real-tcp-owner:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Pin the actual request in admission and compare metadata object identity at the handler
+        run: |
+          set -euo pipefail
+          [[ -z "$(git diff --name-only "$EXACT_CANDIDATE" "$GITHUB_SHA" -- src test)" ]]
+          cp eng/testing/tmp-pr1220-metadata/QueuedMetadataWitness.cs.txt test/SharpLink.IntegrationTests/QueuedMetadataWitness.cs
+          p=test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj
+          dotnet build "$p" -c Release --framework net10.0
+          dotnet run -c Release --no-build --framework net10.0 --project "$p" -- --treenode-filter "/*/*/IntegrationBehaviorTests/QueuedMetadataWitnessShouldReuseOnlyTheValidatedSmallSnapshot"

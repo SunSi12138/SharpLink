@@ -1,0 +1,167 @@
+using System.Collections.Concurrent;
+
+namespace SharpLink.IntegrationTests;
+
+public partial class IntegrationBehaviorTests
+{
+    [Test]
+    [NotInParallel]
+    public async Task QueuedMetadataWitnessShouldReuseOnlyTheValidatedSmallSnapshot()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var metrics = new LifecycleMetricProbe(LifecycleMetricProbe.AdmissionQueuedCalls);
+        var witness = new QueuedMetadataWitnessInterceptor();
+        var before = new ConcurrentDictionary<string, SharpLinkMetadata>();
+        var largeTenant = new string('z', 220);
+        QueuedMetadataWitnessService.Reset();
+        await using var harness = await TestHarness.CreateAsync(
+            serverConfigure: builder => builder.UseAdmissionControl(options =>
+            {
+                options.Global.UseConcurrency(1);
+                options.MaxQueuedCalls = 4;
+                options.MaxQueuedBytes = 16 * 1024;
+                options.MaxQueueDelay = TimeSpan.FromSeconds(10);
+                options.QueueOneWayCalls = true;
+                options.UsePartition(context =>
+                {
+                    if (context.Metadata is { Count: > 0 } metadata)
+                        before[metadata[0].Value] = metadata;
+                    return "actual-queue";
+                }, partition =>
+                {
+                    partition.MaxPartitions = 2;
+                    partition.UseConcurrency(8);
+                });
+            }),
+            clientInterceptor: witness);
+        var service = await harness.PrepareServiceAsync<IQueuedMetadataWitness>();
+        var server = (SharpLinkServer)harness.Server;
+        var connection = ServerRegistryTestAccessor.ActiveConnections(server).Values.Single();
+        var hold = service.HoldAsync().AsTask();
+        Task<int>? small = null;
+        Task<int>? large = null;
+        Task<int>? many = null;
+        try
+        {
+            await QueuedMetadataWitnessService.HolderStarted.Task.WaitAsync(guard.Token);
+
+            witness.Metadata = Tenant("small");
+            small = service.ObserveAsync(111).AsTask();
+            await metrics.WaitForValueAsync(LifecycleMetricProbe.AdmissionQueuedCalls, 1, "small actual Unary queue");
+
+            witness.Metadata = Tenant(largeTenant);
+            large = service.ObserveAsync(222).AsTask();
+            await metrics.WaitForValueAsync(LifecycleMetricProbe.AdmissionQueuedCalls, 2, "large wire prefix actual Unary queue");
+
+            witness.Metadata = Tenant("oneway");
+            await service.ObserveOneWayAsync(333).AsTask().WaitAsync(guard.Token);
+            await metrics.WaitForValueAsync(LifecycleMetricProbe.AdmissionQueuedCalls, 3, "small actual OneWay queue");
+
+            witness.Metadata = new SharpLinkMetadata(
+                new("tenant", "many"), new("a", "a"), new("b", "b"), new("c", "c"), new("d", "d"));
+            many = service.ObserveAsync(444).AsTask();
+            await metrics.WaitForValueAsync(LifecycleMetricProbe.AdmissionQueuedCalls, 4, "many entries actual Unary queue");
+
+            Ensure(!hold.IsCompleted && !small.IsCompleted && !large.IsCompleted && !many.IsCompleted &&
+                before.Count == 4 && QueuedMetadataWitnessService.After.IsEmpty,
+                "all wire admissions were observed, but no queued handler ran");
+        }
+        finally
+        {
+            QueuedMetadataWitnessService.ReleaseHolder.TrySetResult();
+        }
+
+        Ensure(await hold.WaitAsync(guard.Token) == 1, "release of the single global holder");
+        Ensure(await small!.WaitAsync(guard.Token) == 111 && await large!.WaitAsync(guard.Token) == 222 &&
+               await many!.WaitAsync(guard.Token) == 444, "argument data must still come from each retained frame");
+        await QueuedMetadataWitnessService.OneWaySeen.Task.WaitAsync(guard.Token);
+        var after = QueuedMetadataWitnessService.After;
+        Ensure(after.Count == 4 && after["oneway"].Value == 333,
+            "all queued calls use their own validated metadata and arguments");
+        Ensure(ReferenceEquals(before["small"], after["small"].Metadata) &&
+               ReferenceEquals(before["oneway"], after["oneway"].Metadata),
+            "plain Unary and OneWay consume the original small immutable object");
+        Ensure(!ReferenceEquals(before[largeTenant], after[largeTenant].Metadata) &&
+               !ReferenceEquals(before["many"], after["many"].Metadata) &&
+               after[largeTenant].Metadata.Count == 1 && after["many"].Metadata.Count == 5,
+            "oversized prefixes and excessive entry counts strictly decode their own copies");
+
+        witness.Metadata = Tenant("recovery");
+        Ensure(await service.ObserveAsync(555).AsTask().WaitAsync(guard.Token) == 555 &&
+               ReferenceEquals(connection, ServerRegistryTestAccessor.ActiveConnections(server).Values.Single()),
+            "the same physical TCP connection remains reusable after queue and snapshot drain");
+
+        static SharpLinkMetadata Tenant(string tag) => new(new KeyValuePair<string, string>("tenant", tag));
+    }
+
+    private sealed class QueuedMetadataWitnessInterceptor : ISharpLinkClientInterceptor
+    {
+        internal SharpLinkMetadata? Metadata;
+        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
+            SharpLinkClientInvocationContext context, SharpLinkClientInvocationDelegate next)
+        {
+            context.Metadata = Volatile.Read(ref Metadata);
+            return next(context);
+        }
+    }
+}
+
+[RpcContract]
+public interface IQueuedMetadataWitness : IService
+{
+    [NonCancellable]
+    ValueTask<int> HoldAsync();
+
+    [NonCancellable]
+    ValueTask<int> ObserveAsync(int value, SharpLinkCallContextSnapshot? callContext = null);
+
+    [Oneway]
+    [NonCancellable]
+    ValueTask ObserveOneWayAsync(int value, SharpLinkCallContextSnapshot? callContext = null);
+}
+
+[RpcService]
+public sealed class QueuedMetadataWitnessService : IQueuedMetadataWitness
+{
+    internal static TaskCompletionSource HolderStarted = CreateSignal();
+    internal static TaskCompletionSource ReleaseHolder = CreateSignal();
+    internal static TaskCompletionSource OneWaySeen = CreateSignal();
+    internal static ConcurrentDictionary<string, (int Value, SharpLinkMetadata Metadata)> After = new();
+
+    internal static void Reset()
+    {
+        HolderStarted = CreateSignal();
+        ReleaseHolder = CreateSignal();
+        OneWaySeen = CreateSignal();
+        After = new();
+    }
+
+    private static TaskCompletionSource CreateSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public async ValueTask<int> HoldAsync()
+    {
+        HolderStarted.TrySetResult();
+        await ReleaseHolder.Task.ConfigureAwait(false);
+        return 1;
+    }
+
+    public ValueTask<int> ObserveAsync(int value, SharpLinkCallContextSnapshot? callContext = null)
+    {
+        Remember(value, callContext);
+        return new(value);
+    }
+
+    public ValueTask ObserveOneWayAsync(int value, SharpLinkCallContextSnapshot? callContext = null)
+    {
+        Remember(value, callContext);
+        OneWaySeen.TrySetResult();
+        return ValueTask.CompletedTask;
+    }
+
+    private static void Remember(int value, SharpLinkCallContextSnapshot? callContext)
+    {
+        var metadata = callContext?.Metadata ?? throw new InvalidOperationException("expected metadata on queued dispatch");
+        if (!After.TryAdd(metadata[0].Value, (value, metadata)))
+            throw new InvalidOperationException("queued handler invoked twice or saw another request's metadata");
+    }
+}
