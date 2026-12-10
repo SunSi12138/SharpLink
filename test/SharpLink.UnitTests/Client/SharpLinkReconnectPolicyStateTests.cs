@@ -50,6 +50,18 @@ public sealed class SharpLinkReconnectPolicyStateTests
             await EnsureInitialConnectFailureAsync(client);
             await time.WaitForCreatedTimerCountAsync(1);
 
+            var capability = (ISharpLinkClientReconnectControl)client;
+            var beforeNoOp = capability.GetReconnectPolicy();
+            var timersBeforeNoOp = time.CreatedTimerCount;
+            var equalPolicy = beforeNoOp with { };
+            Ensure(!ReferenceEquals(equalPolicy, beforeNoOp) &&
+                   client.TryUpdateReconnectPolicy(equalPolicy).Succeeded,
+                "a separately constructed equal reconnect policy is accepted as a no-op");
+            await YieldAsync();
+            Ensure(ReferenceEquals(capability.GetReconnectPolicy(), beforeNoOp) &&
+                   time.CreatedTimerCount == timersBeforeNoOp && factory.ConnectCount == 1,
+                "an equal publication must not replace the active policy, wake its timer, or start a dial");
+
             time.Advance(TimeSpan.FromSeconds(1));
             await time.WaitForCreatedTimerCountAsync(2);
             Ensure(factory.ConnectCount == 2,
@@ -178,7 +190,9 @@ public sealed class SharpLinkReconnectPolicyStateTests
             await factory.InFlightAttemptEntered.WaitAsync(TimeSpan.FromSeconds(3));
             Ensure(factory.ConnectCount == 2, "the second dial must be the existing reconnect owner");
 
-            client.UpdateReconnectPolicy(Policy(500, 10_000, 3d, 1d, 1d, 0));
+            var capability = (ISharpLinkClientReconnectControl)client;
+            Ensure(capability.TryUpdateReconnectPolicy(Policy(500, 10_000, 3d, 1d, 1d, 0)).Succeeded,
+                "the direct typed capability accepts an update while a reconnect attempt is in flight");
             client.UpdateReconnectPolicy(Policy(500, 10_000, 4d, 1d, 1d, 0));
             await YieldAsync();
             Ensure(factory.ConnectCount == 2,

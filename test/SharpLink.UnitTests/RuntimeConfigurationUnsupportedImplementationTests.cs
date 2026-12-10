@@ -12,6 +12,13 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
     {
         ISharpLinkClient client = new CustomClient();
 
+        var reconnect = client.TryUpdateReconnectPolicy(new SharpLinkReconnectPolicy(
+            TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(1), 2d, 1d, 1d, TimeSpan.Zero));
+        var nullReconnect = CaptureException(() => client.TryUpdateReconnectPolicy(null!));
+        Ensure(reconnect.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
+               nullReconnect is ArgumentNullException,
+            "reconnect validates the policy argument before reporting a custom opt-out");
+
         var result = client.TryUpdateRequestTimeout(TimeSpan.FromSeconds(1));
         var disable = client.TryDisableRequestTimeout();
         var invalidTimeout = CaptureException(() => client.TryUpdateRequestTimeout(TimeSpan.Zero));

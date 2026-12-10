@@ -196,6 +196,11 @@ namespace SharpLink.Abstractions
     {
         System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkClientInvocationResult> InvokeAsync(SharpLink.Abstractions.SharpLinkClientInvocationContext context, SharpLink.Abstractions.SharpLinkClientInvocationDelegate next);
     }
+    public interface ISharpLinkClientReconnectControl
+    {
+        SharpLink.Abstractions.SharpLinkReconnectPolicy GetReconnectPolicy();
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateReconnectPolicy(SharpLink.Abstractions.SharpLinkReconnectPolicy policy);
+    }
     public interface ISharpLinkClientRequestCompressionControl
     {
         SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateRequestCompressionPolicy(SharpLink.Abstractions.SharpLinkCompressionSendPolicy policy);

@@ -20,6 +20,11 @@ public sealed class SharpLinkClientRuntimeConfigurationLifecycleResultTests
         await transport.ConnectStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
         transport.ReleaseFailure();
         await loggerFactory.SupervisorFailureLogged.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        var reconnect = (ISharpLinkClientReconnectControl)client;
+        var typedPolicy = new SharpLinkReconnectPolicy(
+            TimeSpan.FromMilliseconds(400), TimeSpan.FromSeconds(2), 2d, 1d, 1d, TimeSpan.Zero);
+        var legacyPolicy = new SharpLinkReconnectPolicy(
+            TimeSpan.FromMilliseconds(800), TimeSpan.FromSeconds(4), 2d, 1d, 1d, TimeSpan.Zero);
         try
         {
             Ensure(client.LifecycleState == SharpLinkClientLifecycleState.Running,
@@ -71,11 +76,24 @@ public sealed class SharpLinkClientRuntimeConfigurationLifecycleResultTests
             Ensure(compression.TryUpdateRequestCompressionPolicy(
                     new SharpLinkCompressionSendPolicy { Enabled = true }).Succeeded,
                 "legacy and typed request compression share the open lifecycle during transient connectivity Faulted");
+
+            Ensure(client.TryUpdateReconnectPolicy(typedPolicy).Succeeded &&
+                   ReferenceEquals(reconnect.GetReconnectPolicy(), typedPolicy),
+                "typed reconnect publication accepts an open lifecycle during transient connectivity Faulted");
+            client.UpdateReconnectPolicy(legacyPolicy);
+            Ensure(ReferenceEquals(reconnect.GetReconnectPolicy(), legacyPolicy),
+                "legacy reconnect publication uses the same open lifecycle rule");
         }
         finally
         {
             loggerFactory.Release();
         }
+
+        await client.StopAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(reconnect.TryUpdateReconnectPolicy(typedPolicy).FailureCode ==
+               SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
+               ReferenceEquals(reconnect.GetReconnectPolicy(), legacyPolicy),
+            "normal Stop rejects reconnect publication without replacing the last accepted policy");
     }
 
     private static void Ensure(bool condition, string message)

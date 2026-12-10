@@ -151,7 +151,7 @@ internal sealed partial class SharpLinkClient
         return SharpLinkRuntimeConfigurationUpdateResult.Success();
     }
 
-    internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateReconnectPolicyCore(SharpLinkReconnectPolicy policy)
+    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateReconnectPolicyCore(SharpLinkReconnectPolicy policy)
     {
         ArgumentNullException.ThrowIfNull(policy);
         ReconnectPolicyGeneration? previous;
@@ -167,10 +167,13 @@ internal sealed partial class SharpLinkClient
                 throw new InvalidOperationException("The reconnect policy generation is exhausted.");
 
             var candidate = new ReconnectPolicyGeneration(current.Generation + 1, policy);
+            // Link the captured generation before publishing the new head so an in-flight dial can
+            // reconcile against the latest complete policy even when several updates race with it.
             current.SetSuccessor(candidate);
             Volatile.Write(ref _reconnectPolicyConfiguration, candidate);
             previous = current;
         }
+        // Only wake waits after leaving the gate; the existing reconnect owner keeps its backoff and Ready history.
         previous.SignalChanged();
         return SharpLinkRuntimeConfigurationUpdateResult.Success();
     }

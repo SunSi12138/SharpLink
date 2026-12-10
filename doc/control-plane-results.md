@@ -85,6 +85,12 @@ Server 也使用生命周期边界：Stop 封口前成功提交完整代次，�
 
 这里改的是未来 logical RPC 的客户端默认超时，方法超时或继承期限依然可以优先，已捕获的调用、拦截器恢复、重试和流不会被重新计算。显式设置与自动推荐来源仍有区别；重复同一完整策略是无变更。旧接口声明暂留，从 2.0.3 迁移时使用 typed 入口处理预期拒绝。
 
+### Live client reconnect timing
+
+可选的 `SharpLink.Abstractions.ISharpLinkClientReconnectControl` 提供只读策略与 `TryUpdateReconnectPolicy(policy)`。扩展方法先检查 client/policy 非空，再分派到能力；未支持返回 `UnsupportedByImplementation`。策略是构造时已验证的不可变值；同值成功但不替换、不唤醒等待。内建 Client 封口后返回 `LifecycleClosed`，仍能读取最后一次策略。2.0.3 的旧 `UpdateReconnectPolicy` 暂留，仅转发到同一写入核心；若 Client 仍 Running，重连期间暂态连接 Faulted 不再让旧入口单独拒绝。
+
+成功更新仅唤醒已挂起的重连延时，不取消正在拨号的连接，也不发起首次 Connect。正在拨号的重连在返回后按最新完整策略结算，原退避位置、失败连续次数和 Ready 计时历史保留。逻辑 RPC 重试和 heartbeat 调度不变。
+
 ### Live client outbound request compression
 
 可选的 `SharpLink.Abstractions.ISharpLinkClientRequestCompressionControl` 只控制 Client 本地出站的 Request / StreamData。使用 `TryUpdateRequestCompressionPolicy(policy)` 时先校验参数，再返回 `UnsupportedByImplementation` 或调用该能力；已封口的内建 Client 返回 `LifecycleClosed`。2.0.3 的旧 throwing 写入口暂留并转发到同一份发布逻辑。重连期间的瞬态连接 Faulted 不是 Client 生命周期封口，只要 lifecycle 允许，旧写入口现在也可以更新本地策略。

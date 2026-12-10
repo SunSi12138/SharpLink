@@ -97,9 +97,13 @@ public static class SharpLinkClientRuntimeConfigurationExtensions
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateReconnectPolicy(
         this ISharpLinkClient client,
         SharpLinkReconnectPolicy policy)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryUpdateReconnectPolicyCore(policy)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentNullException.ThrowIfNull(policy);
+        return client is ISharpLinkClientReconnectControl runtime
+            ? runtime.TryUpdateReconnectPolicy(policy)
             : Unsupported(nameof(TryUpdateReconnectPolicy));
+    }
 
     /// <summary>Attempts to publish a custom endpoint-admission policy.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateEndpointAdmissionPolicy(
