@@ -62,8 +62,39 @@ public sealed class TrimText : ISharpLinkRequestInterceptor, ISharpLinkResponseI
 三个接口使用相同的只读调用上下文，替换 payload 不会改写原方法、metadata、取消令牌或期限。
 旧的 `AddUnaryInterceptor` 继续可用，在同一条强类型链中按注册位置执行；旧 `AddInterceptor` 的鉴权、审计等仍在外层，拒绝时不进入内层。
 
-单业务参数保留原类型；多参数仍由内部值类型承载。启用强类型链的一端使用支持它的生成代理或服务桩，wire 不变，
-也不要求另一端启用。ACK 可以有业务请求，但没有业务响应；OneWay 和流式调用继续走原调用路径。
+单业务参数保留原类型。多参数 Unary 的请求值由声明 RPC 的 Contract 程序集生成；Client 和 Server 都接收同一个公开只读 struct。
+例如 ICalculator.AddAsync(int x, int y, CancellationToken ct) 的包装是 ICalculator_AddAsync_Int32_Int32，成员是 X、Y。
+同样规则用于非重载方法；命名可能冲突的自定义或复杂类型从一开始就使用完整签名的稳定后缀，增加重载或调整声明顺序不改已有名称。
+只差 CancellationToken 或服务器注入上下文、却使用同一 wire 签名的重载无法派发，生成器会报错。
+
+### 多个方法共用同一个请求类型
+
+需要让一个请求 hook 以同一类型处理多个 RPC 时，在声明的方法上显式选用同一个公开 readonly struct：
+
+~~~csharp
+using SharpLink.Sdk;
+
+public readonly record struct Operands(int X, int Y);
+
+[RpcContract]
+public interface IArithmetic : IService
+{
+    [RpcRequest(typeof(Operands))]
+    ValueTask<int> AddAsync(int x, int y, CancellationToken ct);
+
+    [RpcRequest(typeof(Operands))]
+    ValueTask<int> MultiplyAsync(int x, int y, CancellationToken ct);
+}
+~~~
+
+生成器用不区分大小写的名称一一绑定业务参数与公开可读成员，并校验类型和唯一的公开构造器。
+RPC 签名、编解码顺序及方法标识不变；不标注的方法不会按共有形状自动合并。可取消令牌与调用上下文始终独立传递。
+要读写值类型，先检查 typeof(TRequest) == typeof(Operands)，再在匹配分支将其按精确类型解释；
+不要把泛型值转换为 object。
+
+已经支持强类型投影、但还没有共享包装的 Contract 可继续调用，拦截器仍看到原有的本地投影。需要共享 CLR 包装时重新生成声明
+Contract，不在消费者重复生成。更早的生成产物继续按原有 ABI 兼容检查处理。新旧对端的包装选择不影响 wire。
+ACK 可以有业务请求，但没有业务响应；OneWay 和流式调用继续走原调用路径。
 
 ## 业务异常
 

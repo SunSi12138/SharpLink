@@ -135,7 +135,10 @@ public partial class RpcGenerator
                     ResponseNullable: responseNullable,
                     ResponseEnumUnderlyingType: responsePayload is null ? null : GetEnumUnderlyingType(responsePayload),
                     StreamItemEnumUnderlyingType: itemTypeSymbol is null ? null : GetEnumUnderlyingType(itemTypeSymbol),
-                    Location: m.Locations.FirstOrDefault());
+                    Location: m.Locations.FirstOrDefault())
+                {
+                    UnaryRequest = GetUnaryRequestProjection(symbol, m, out _)
+                };
             }).ToImmutableArray();
 
         var fullname = symbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);

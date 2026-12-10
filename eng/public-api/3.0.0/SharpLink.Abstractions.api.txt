@@ -1479,6 +1479,12 @@ namespace SharpLink.Sdk
         public RpcMemberAttribute(int id) { }
         public int Id { get; }
     }
+    [System.AttributeUsage(System.AttributeTargets.Method, AllowMultiple=false, Inherited=false)]
+    public sealed class RpcRequestAttribute : System.Attribute
+    {
+        public RpcRequestAttribute(System.Type requestType) { }
+        public System.Type RequestType { get; }
+    }
     [System.AttributeUsage(System.AttributeTargets.Property | System.AttributeTargets.Field)]
     public sealed class RpcRequiredAttribute : System.Attribute
     {
