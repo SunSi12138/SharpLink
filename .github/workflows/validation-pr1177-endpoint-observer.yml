@@ -9,8 +9,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 22
     env:
-      STOCK: eb34e234666f30b9ea3cf4871b6fb70731f528ed
-      CANDIDATE: 2f8a309cb2526a0e266d60fd8b6651930c2c6d2a
+      STOCK: cd985057c65c1c9a1c2554b6f14821cb4d5f1b52
+      CANDIDATE: ae40dbe3b35cf86f51574e61a2e60572ce4c1df9
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
       TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
     steps:
@@ -57,6 +57,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: pr1177-same-runner-c24-c64
+          name: pr1177-bounded-probe-c64
           path: ${{ runner.temp }}/endpoint-observer-evidence
           retention-days: 14

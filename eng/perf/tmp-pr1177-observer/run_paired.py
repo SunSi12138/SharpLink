@@ -30,7 +30,7 @@ def meas(name, dll, workers, cpus, out):
         try:
             s = start(["server"], cpus[:2], slog)
             port = wait_prefix(s, "BENCH_PORT ")
-            c = start(["client", port, str(workers), "5", "12"], cpus[2:4], clog)
+            c = start(["client", port, str(workers), "12", "20"], cpus[2:4], clog)
             wait_prefix(c, "BENCH_READY")
             send(s, "start")
             wait_prefix(s, "BENCH_STARTED")
@@ -77,7 +77,7 @@ def delta(old, new):
     return {k: {"change": new[k]-old[k], "pct": None if old[k] <= 0 else 100*(new[k]/old[k]-1)}
             for k in keys}
 
-for workers in (24, 64):
+for workers in (64,):
     rows = {}
     sequence = (("A0", args.stock), ("A1", args.stock), ("B0", args.candidate),
                 ("B1", args.candidate), ("A2", args.stock))
