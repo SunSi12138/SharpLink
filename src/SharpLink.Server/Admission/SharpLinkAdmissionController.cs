@@ -683,7 +683,7 @@ internal sealed class AdmissionRequest(
                 out admissionLease,
                 out failedSlot);
 
-        var leases = slotCount == 0 ? Array.Empty<RateLimitLease?>() : new RateLimitLease?[slotCount];
+        RateLimitLease?[]? leases = null;
         var currentSuppliedLimiter = suppliedLimiter;
         var currentSuppliedLease = suppliedLease;
         var suppliedIndex = -1;
@@ -735,7 +735,8 @@ internal sealed class AdmissionRequest(
                 if (!lease.IsAcquired)
                 {
                     lease.Dispose();
-                    DisposeAttemptLeases(leases, index, retainedLeases);
+                    if (leases is not null)
+                        DisposeAttemptLeases(leases, index, retainedLeases);
                     if (currentSuppliedLease is not null &&
                         suppliedIndex > index &&
                         !ReferenceEquals(retainedLeases?[suppliedIndex], currentSuppliedLease))
@@ -749,7 +750,7 @@ internal sealed class AdmissionRequest(
 
                 if (slots[index].RetainOnFailure)
                     retainedLeases![index] = lease;
-                leases[index] = lease;
+                (leases ??= new RateLimitLease?[slotCount])[index] = lease;
             }
 
             if (failedIndex >= 0)
@@ -771,7 +772,7 @@ internal sealed class AdmissionRequest(
             if (_tracksConcurrencyTargetVersion &&
                 !owner.IsConcurrencyTargetVersionCurrent(targetVersion))
             {
-                DisposeAttemptLeases(leases, slotCount, retainedLeases);
+                DisposeAttemptLeases(leases!, slotCount, retainedLeases);
                 ResetSuppliedConcurrency(
                     ref currentSuppliedLimiter,
                     ref currentSuppliedLease,
@@ -782,7 +783,7 @@ internal sealed class AdmissionRequest(
             if (retainedLeases is not null)
                 Array.Clear(retainedLeases, 0, slotCount);
             var ownedPartition = Interlocked.Exchange(ref _partition, null);
-            admissionLease = new AdmissionLease(owner, leases, ownedPartition);
+            admissionLease = new AdmissionLease(owner, leases ?? Array.Empty<RateLimitLease?>(), ownedPartition);
             failedSlot = default;
             return true;
         }
