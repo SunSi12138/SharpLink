@@ -108,6 +108,7 @@ internal sealed partial class SharpLinkServer
         internal readonly bool HasRequestLogAmbient = hasRequestLogAmbient;
         internal ServerCallCancellationState? State;
         internal bool ReadyInvocation;
+        internal bool QueuedAdmission;
     }
 
     internal void CompleteDetachedResponse(ValueTask response, NStudyServerBindings.Use binding, IDisposable? requestScope)

@@ -540,6 +540,8 @@ internal sealed partial class SharpLinkServer
                 // consumes the result and releases this request's original ownership.
                 if (handoff.ReadyInvocation)
                     detached.ObserveReadyInvocation(this, ref bindingUse, ref requestScope);
+                else if (handoff.QueuedAdmission)
+                    detached.ObserveQueuedRpcDispatch(this, ref bindingUse, ref requestScope);
                 else
                     detached.ObserveDetachedResponse(this, dispatchTask, ref bindingUse, ref requestScope);
                 return;
