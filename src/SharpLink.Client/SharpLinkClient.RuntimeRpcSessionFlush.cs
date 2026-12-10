@@ -69,7 +69,7 @@ internal sealed partial class SharpLinkClient : ISharpLinkRpcSessionFlushControl
         RpcSessionFlushOptions.Validate(flushSizeThreshold, maxLatency);
         lock (_stateGate)
         {
-            var state = State;
+            var state = DialPhase;
             if (IsRuntimeConfigurationPublicationClosed(state))
             {
                 return LifecycleClosed(

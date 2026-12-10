@@ -87,7 +87,7 @@ internal sealed partial class SharpLinkClient
 
         if (ReadyConnectionCount != 0)
         {
-            TransitionTo(SharpLinkConnectionState.Ready);
+            TransitionTo(ClientDialPhase.Ready);
             EnsureReconnectLoop();
             return;
         }
@@ -128,7 +128,7 @@ internal sealed partial class SharpLinkClient
             if (_shutdownCts.IsCancellationRequested || Volatile.Read(ref _stopStarted) != 0)
                 return;
             if (publishRecoveryState && ReadyConnectionCount == 0)
-                TransitionTo(SharpLinkConnectionState.Reconnecting);
+                TransitionTo(ClientDialPhase.Reconnecting);
             if (_reconnectTask is not { IsCompleted: false })
             {
                 _reconnectTask = ReconnectLoopAsync();
@@ -187,7 +187,7 @@ internal sealed partial class SharpLinkClient
                             ref _reconnectDelayTicks,
                             ResolveReconnectCompletionDelay(baseDelay, reconnected: false, completionPolicy).Ticks);
                     }
-                    TransitionTo(SharpLinkConnectionState.Reconnecting);
+                    TransitionTo(ClientDialPhase.Reconnecting);
                 }
             }
         }
@@ -252,7 +252,7 @@ internal sealed partial class SharpLinkClient
         if (outcome is null)
             return ReservePreparedSite(prepared);
 
-        if (_shutdownCts.IsCancellationRequested || State == SharpLinkConnectionState.Stopped)
+        if (_shutdownCts.IsCancellationRequested || DialPhase == ClientDialPhase.Stopped)
             throw CreateConnectionClosedException("Client is not accepting new calls.");
         if (!prepared.TryGetReadyPinnedConnection(out var owner) ||
             !TryGetNStudyClusterCandidate(owner, out var candidate))
@@ -273,7 +273,7 @@ internal sealed partial class SharpLinkClient
 
     private ClientConnection ReservePreparedSite(NStudyPreparedSite prepared)
     {
-        if (_shutdownCts.IsCancellationRequested || State == SharpLinkConnectionState.Stopped)
+        if (_shutdownCts.IsCancellationRequested || DialPhase == ClientDialPhase.Stopped)
             throw CreateConnectionClosedException("Client is not accepting new calls.");
         if (prepared.IsBalanced)
             return ReserveFixedPoolPreparedCohort(prepared);
@@ -462,7 +462,7 @@ internal sealed partial class SharpLinkClient
             if (!_shutdownCts.IsCancellationRequested &&
                 ReadyConnectionCount < _connectionPoolOptions.MinConnections)
             {
-                TransitionTo(SharpLinkConnectionState.Reconnecting);
+                TransitionTo(ClientDialPhase.Reconnecting);
                 EnsureReconnectLoop();
             }
         }

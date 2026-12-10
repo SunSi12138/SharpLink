@@ -27,11 +27,11 @@ Mutation result 只描述该 control-plane operation 的结果，不承诺远端
 - 合法但当前不存在的 key（包括查询前刚被并发移除）返回 `false`；
 - default 或非法 key 是 programmer error，仍抛 `ArgumentException`。
 
-Legacy custom `ISharpLinkMultiClusterClient` implementation 若要提供同样的 non-throwing presence contract，必须显式 override `TryGetClusterStatus`。默认实现不会捕获 `GetClusterState` 的异常再猜测“是否只是 cluster 不存在”，因为 legacy getter 没有稳定的 missing-cluster exception contract；默认实现对合法 key 返回 `NotSupportedException`，从而避免把实现特定的参数或配置错误静默改写成 query miss。
+3.0 要求自定义 `ISharpLinkMultiClusterClient` 显式实现上述查询。不要从其他 getter 的异常类型或消息猜测 cluster 是否缺失。
 
-`SharpLinkClusterStatusSnapshot` 捕获 child 的独立公开状态域：legacy `ConnectionState`、canonical `RuntimeState` 和 canonical `Readiness`。其中 readiness 不会从 legacy connection state 重建，因此 legacy `ConnectAsync()` 可以出现 `ConnectionState == Ready` 但 canonical `Readiness == NotReady` 的合法组合。Snapshot 在返回后保持不可变，但它不是跨多个状态域的事务性 lease；并发 lifecycle / topology transition 仍可能发生，读取结果也不保证后续操作成功。
+`SharpLinkClusterStatusSnapshot` 记录 child 的 `RuntimeState`（连接状况）和 `Readiness`（是否可接收调用）。显式 `ConnectAsync()` 可以让前者为 `Ready`，而尚未本地启动的 child 仍为 `NotReady`。这是分别观测的不可变值，不是跨域事务快照，也不保证后续操作成功。
 
-`GetClusterState`、`GetClusterRuntimeState` 和 `GetClusterReadiness` 保留为 convenience getter。当调用方把“cluster 必须存在”视为自身 invariant 时可以继续使用它们；cluster 缺失时这些 getter 仍可以抛异常。需要处理正常存在性竞争的 orchestration 代码应使用支持该 capability 的 `TryGetClusterStatus` implementation。
+2.0.3 的 `GetClusterState` 改用 `GetClusterRuntimeState` 观察连接状况，或用 `GetClusterReadiness` 判断可调用性；不要用前者代替后者。两个 getter 在 cluster 缺失时仍可以抛异常。需要处理并发移除时，用 `TryGetClusterStatus`。
 
 ## Runtime configuration updates
 

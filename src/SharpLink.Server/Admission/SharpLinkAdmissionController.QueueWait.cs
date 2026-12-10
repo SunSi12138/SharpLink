@@ -23,9 +23,9 @@ internal sealed partial class SharpLinkAdmissionController
                 {
                     lease = await wait.AcquireAsync().ConfigureAwait(false);
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException exception)
                 {
-                    if (wait.TryMapCancellation(out var canceled))
+                    if (wait.TryMapCancellation(exception, out var canceled))
                         return canceled;
                     throw;
                 }
@@ -86,9 +86,9 @@ internal sealed partial class SharpLinkAdmissionController
                 System.Diagnostics.Debug.Assert(pending.IsCompleted);
                 lease = pending.GetAwaiter().GetResult();
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException exception)
             {
-                if (wait.TryMapCancellation(out var canceled))
+                if (wait.TryMapCancellation(exception, out var canceled))
                     return canceled;
                 throw;
             }
@@ -139,6 +139,13 @@ internal sealed partial class SharpLinkAdmissionController
             _deadlineLimitsWait = deadline.HasValue && deadline.WouldExpireBeforeOrAt(owner._maxQueueDelay, owner._timeProvider);
             _waitDeadline = _deadlineLimitsWait ? deadline : queueDeadline;
             var waitDelay = _waitDeadline.GetRemaining(owner._timeProvider);
+            if (waitDelay > TimeSpan.Zero && ReferenceEquals(owner._timeProvider, TimeProvider.System))
+            {
+                _waitCancellation = new SystemAdmissionQueueCancellation(
+                    waitDelay, caller, owner._kernel.DrainingToken);
+                return;
+            }
+
             _timeoutCancellation = waitDelay <= TimeSpan.Zero
                 ? new CancellationTokenSource()
                 : new CancellationTokenSource(waitDelay, owner._timeProvider);
@@ -155,7 +162,7 @@ internal sealed partial class SharpLinkAdmissionController
                     ? rate.AcquireAsyncForAdmission(_waitCancellation!.Token)
                     : _failedSlot.Limiter.AcquireAsync(1, _waitCancellation!.Token);
 
-        internal readonly bool TryMapCancellation(out AdmissionDecision decision)
+        internal readonly bool TryMapCancellation(OperationCanceledException exception, out AdmissionDecision decision)
         {
             if (owner._kernel.IsDraining && !caller.IsCancellationRequested)
             {
@@ -174,7 +181,9 @@ internal sealed partial class SharpLinkAdmissionController
                 decision = default;
                 return false;
             }
-            if (_timeoutCancellation!.IsCancellationRequested)
+            if (_timeoutCancellation?.IsCancellationRequested ??
+                (_waitCancellation is { IsCancellationRequested: true } wait &&
+                    exception.CancellationToken == wait.Token))
             {
                 decision = RejectExpiredAdmissionWait(_failedSlot, _deadlineLimitsWait);
                 return true;

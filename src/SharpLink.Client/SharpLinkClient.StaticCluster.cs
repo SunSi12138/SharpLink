@@ -66,7 +66,7 @@ internal sealed partial class SharpLinkClient
                     return ValueTask.FromException(CreateConnectionClosedException("Client has stopped."));
                 if (ReadyConnectionCount != 0)
                     return ValueTask.CompletedTask;
-                _client.TransitionTo(SharpLinkConnectionState.Connecting);
+                _client.TransitionTo(ClientDialPhase.Connecting);
                 // A cluster initialization attempt belongs to the client, not to the first caller.
                 // Individual callers still observe their own cancellation through WaitAsync below.
                 if (_connectTask is null || _connectTask.IsFaulted || _connectTask.IsCanceled)
@@ -206,7 +206,7 @@ internal sealed partial class SharpLinkClient
 
             EnsureReconnect(endpoint);
             if (ReadyConnectionCount == 0)
-                _client.TransitionTo(SharpLinkConnectionState.Reconnecting);
+                _client.TransitionTo(ClientDialPhase.Reconnecting);
         }
 
         public bool TryGetEndpointCandidate(ClientConnection connection, out SharpLinkEndpointCandidate candidate)
@@ -320,7 +320,7 @@ internal sealed partial class SharpLinkClient
                 EnsureMinimumReadyEndpoints();
                 if (ReadyConnectionCount == 0)
                 {
-                    _client.TransitionTo(SharpLinkConnectionState.Faulted);
+                    _client.TransitionTo(ClientDialPhase.Faulted);
                     throw new SharpLinkException(
                         SharpLinkErrorCode.Unavailable,
                         "No static SharpLink endpoint could connect.",
@@ -560,8 +560,8 @@ internal sealed partial class SharpLinkClient
             if (Volatile.Read(ref _stopping) == 0)
             {
                 _client.TransitionTo(ReadyConnectionCount == 0
-                    ? SharpLinkConnectionState.Reconnecting
-                    : SharpLinkConnectionState.Ready);
+                    ? ClientDialPhase.Reconnecting
+                    : ClientDialPhase.Ready);
                 EnsureReconnect(endpoint);
                 EnsureMinimumReadyEndpoints();
             }
@@ -732,7 +732,7 @@ internal sealed partial class SharpLinkClient
             if (ReadyConnectionCount == 0)
                 return;
             _client._readyTimestamp = _client._runtimeContext.TimeProvider.GetTimestamp();
-            _client.TransitionTo(SharpLinkConnectionState.Ready);
+            _client.TransitionTo(ClientDialPhase.Ready);
         }
 
         private void PublishReadySnapshotLocked()

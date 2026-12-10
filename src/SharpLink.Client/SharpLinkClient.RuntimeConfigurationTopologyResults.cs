@@ -9,7 +9,7 @@ internal sealed partial class SharpLinkClient
         SharpLinkConnectionPoolSizingExtensions.ValidateFixed(minConnections, maxConnections);
         lock (_stateGate)
         {
-            var state = State;
+            var state = DialPhase;
             if (IsRuntimeConfigurationPublicationClosed(state))
                 return LifecycleClosed($"Connection-pool sizing cannot be updated while the client is {state}.");
             if (_cluster is not null)
@@ -40,7 +40,7 @@ internal sealed partial class SharpLinkClient
         SharpLinkConnectionPoolSizingExtensions.ValidateCluster(maxConnections, maxConnectionsPerEndpoint);
         lock (_stateGate)
         {
-            var state = State;
+            var state = DialPhase;
             if (IsRuntimeConfigurationPublicationClosed(state))
                 return LifecycleClosed($"Connection-pool sizing cannot be updated while the client is {state}.");
             if (_cluster is null)
@@ -78,7 +78,7 @@ internal sealed partial class SharpLinkClient
 
         lock (_stateGate)
         {
-            var state = State;
+            var state = DialPhase;
             if (IsRuntimeConfigurationPublicationClosed(state))
                 return LifecycleClosed($"Endpoint selection policy cannot be updated while the client is {state}.");
             if (_cluster is null)
@@ -96,7 +96,7 @@ internal sealed partial class SharpLinkClient
 
         lock (_stateGate)
         {
-            var state = State;
+            var state = DialPhase;
             if (IsRuntimeConfigurationPublicationClosed(state))
                 return LifecycleClosed($"Endpoint selection policy cannot be updated while the client is {state}.");
             if (_cluster is null)

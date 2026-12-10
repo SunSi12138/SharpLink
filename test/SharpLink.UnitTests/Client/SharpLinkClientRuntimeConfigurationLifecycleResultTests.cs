@@ -24,7 +24,7 @@ public sealed class SharpLinkClientRuntimeConfigurationLifecycleResultTests
         {
             Ensure(client.LifecycleState == SharpLinkClientLifecycleState.Running,
                 "connection failure must not close the local runtime lifecycle");
-            Ensure(client.State == SharpLinkConnectionState.Faulted,
+            Ensure(client.ClusterState == SharpLinkClusterState.Unavailable,
                 "test must observe the transient legacy connectivity Faulted window");
             Ensure(client.Readiness == SharpLinkReadinessState.NotReady,
                 "connection failure should make readiness unavailable independently of lifecycle");

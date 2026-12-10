@@ -24,7 +24,7 @@ public sealed class SharpLinkClientLifecycleReconnectTests
         var first = await transport.WaitForConnectionAsync(0);
 
         await first.DisposeAsync();
-        await WaitUntilAsync(() => transport.ConnectCount >= 2 && client.State == SharpLinkConnectionState.Ready);
+        await WaitUntilAsync(() => transport.ConnectCount >= 2 && client.ClusterState == SharpLinkClusterState.Ready);
 
         var second = await transport.WaitForConnectionAsync(1);
         Ensure(!ReferenceEquals(first, second), "reconnect must own a fresh transport connection");
@@ -50,7 +50,7 @@ public sealed class SharpLinkClientLifecycleReconnectTests
             first.Session.NotifyDisconnected(new IOException("fixed reconnect test disconnect"));
             var ready = GetReadySignalTask(client);
             await clock.ExpectedTimerArmed;
-            Ensure(client.State == SharpLinkConnectionState.Reconnecting &&
+            Ensure(client.ClusterState == SharpLinkClusterState.Reconnecting &&
                    jitter.ScaleTwentyPercentCalls == 1 &&
                    provider.EarliestTimerTimestamp == TimeSpan.FromMilliseconds(100).Ticks,
                 "the fixed reconnect worker must enter its provider delay");
@@ -63,7 +63,7 @@ public sealed class SharpLinkClientLifecycleReconnectTests
             provider.Advance(TimeSpan.FromTicks(1));
             await ready;
             Ensure(transport.ConnectCount == 2 &&
-                   client.State == SharpLinkConnectionState.Ready &&
+                   client.ClusterState == SharpLinkClusterState.Ready &&
                    client.ReadyConnectionCount == 1,
                 "the fixed reconnect worker must publish one connection at exact equality");
             Ensure(jitter.ScaleTwentyPercentCalls == 1 && transport.ConnectionCount == 2,
@@ -240,8 +240,8 @@ public sealed class SharpLinkClientLifecycleReconnectTests
         await first.DisposeAsync();
         await WaitUntilAsync(
             () => transport.ConnectCount >= immediatelyDrainedReconnects + 2 &&
-                  client.State == SharpLinkConnectionState.Ready,
-            () => $"reconnect stalled after {transport.ConnectCount} attempts in state {client.State} " +
+                  client.ClusterState == SharpLinkClusterState.Ready,
+            () => $"reconnect stalled after {transport.ConnectCount} attempts in state {client.ClusterState} " +
                   $"with {client.ReadyConnectionCount} ready connections",
             TimeSpan.FromSeconds(10));
 
@@ -278,9 +278,9 @@ public sealed class SharpLinkClientLifecycleReconnectTests
         await WaitUntilAsync(
             () => transport.ConnectCount >= 3 &&
                   client.ReadyConnectionCount == 1 &&
-                  client.State == SharpLinkConnectionState.Ready,
+                  client.ClusterState == SharpLinkClusterState.Ready,
             () => $"failed expansion stranded the client after {transport.ConnectCount} attempts " +
-                  $"in state {client.State} with {client.ReadyConnectionCount} ready connections");
+                  $"in state {client.ClusterState} with {client.ReadyConnectionCount} ready connections");
         Ensure(loggerFactory.Entries.FindIndex(static entry => entry.Level == LogLevel.Error) < 0,
             "a recoverable expansion failure must not be reported as an unhandled background error");
         Ensure(loggerFactory.Entries.FindIndex(static entry =>

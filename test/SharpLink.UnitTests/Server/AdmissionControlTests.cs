@@ -124,6 +124,18 @@ public sealed partial class AdmissionControlTests
     [Test]
     public async Task ConcurrencyQueueShouldReleasePermitAndAccountingExactlyOnce()
     {
+        var context = CreateContext();
+        await VerifyConcurrencyQueueAsync(context, static options => options.Global.UseConcurrency(1));
+        await VerifyConcurrencyQueueAsync(context, options =>
+            options.AddContract(context.ContractId, static rule => rule.UseConcurrency(1)));
+        await VerifyConcurrencyQueueAsync(context, options =>
+            options.AddMethod(context.ContractId, context.MethodId, static rule => rule.UseConcurrency(1)));
+    }
+
+    private static async Task VerifyConcurrencyQueueAsync(
+        SharpLinkAdmissionContext context,
+        Action<SharpLinkAdmissionControlOptions> configure)
+    {
         var provider = new ManualTimeProvider();
         var options = new SharpLinkAdmissionControlOptions
         {
@@ -131,9 +143,8 @@ public sealed partial class AdmissionControlTests
             MaxQueuedBytes = 1024,
             MaxQueueDelay = TimeSpan.FromSeconds(2)
         };
-        options.Global.UseConcurrency(1);
+        configure(options);
         await using var controller = SharpLinkAdmissionController.Create(options, [], provider);
-        var context = CreateContext();
 
         var first = await controller.AcquireAsync(context, 32, allowQueue: true, CancellationToken.None);
         var pending = controller.AcquireAsync(context, 48, allowQueue: true, CancellationToken.None);
@@ -548,6 +559,27 @@ public sealed partial class AdmissionControlTests
         Ensure(controller.QueuedBytes == 0, "race queued bytes");
 
         await VerifyAdmissionWaiterRetentionBoundariesAsync();
+
+        using var held = (await controller.AcquireAsync(context, 1, true, CancellationToken.None)).Lease!;
+        using var caller = new CancellationTokenSource();
+        var draining = controller.AcquireAsync(context, 64, true, caller.Token);
+        Ensure(!draining.IsCompleted && controller.QueuedCalls == 1 && controller.QueuedBytes == 64,
+            "drain must interrupt a real System queue wait with an independent live caller token");
+
+        controller.StopAccepting();
+        var rejected = await draining;
+        Ensure(!rejected.IsAcquired && rejected.Reason == "draining" &&
+               rejected.ErrorCode == SharpLinkErrorCode.Unavailable && !caller.IsCancellationRequested,
+            "drain must win without presenting a caller cancellation or timeout");
+        Ensure(controller.ActivePermits == 1 && controller.QueuedCalls == 0 && controller.QueuedBytes == 0 &&
+               controller.GlobalConcurrencyStateForTests!.WaitingCount == 0,
+            "drain must retire the waiter without stealing the original permit");
+
+        // The source returned by the completed wait has already been disposed.
+        // A stale link would now invoke cancellation on a disposed source.
+        caller.Cancel();
+        held.Dispose();
+        Ensure(controller.ActivePermits == 0, "late caller cancellation cannot resurrect any ownership");
     }
 
     [Test]

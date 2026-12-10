@@ -16,7 +16,7 @@ internal sealed partial class SharpLinkClient : ISharpLinkTelemetryDetailControl
         SharpLinkTelemetryDetailExtensions.Validate(mode);
         lock (_stateGate)
         {
-            if (IsRuntimeConfigurationPublicationClosed(State))
+            if (IsRuntimeConfigurationPublicationClosed(DialPhase))
                 return LifecycleClosed($"Telemetry detail policy cannot be updated while the Client lifecycle is {LifecycleState}.");
 
             var current = CaptureTelemetryDetailGeneration();
