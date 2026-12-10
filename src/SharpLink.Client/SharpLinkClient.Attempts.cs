@@ -141,11 +141,11 @@ internal sealed partial class SharpLinkClient
             Report(completion.Reason, completion.Exception);
         }
 
-        public SharpLinkRetryContext CreateRetryContext(int attempt, Exception exception)
+        public SharpLinkRetryContext CreateRetryContext(int attempt, SharpLinkErrorCode? errorCode)
             => new(
                 _method,
                 attempt,
-                GetErrorCode(exception),
+                errorCode,
                 Volatile.Read(ref _responseObserved) != 0,
                 _client._runtimeContext.TimeProvider.GetElapsedTime(_attemptStarted));
 

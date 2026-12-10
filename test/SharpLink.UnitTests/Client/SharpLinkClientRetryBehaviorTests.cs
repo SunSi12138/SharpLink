@@ -404,6 +404,26 @@ public sealed class SharpLinkClientRetryBehaviorTests
         Ensure(policy.LastOutcome.Kind == SharpLinkEndpointOutcomeKind.Success, "selected endpoint report outcome");
         Ensure(!await first.Connection.TryWaitForSentPacket(
             ProtocolV2FrameType.Request, TimeSpan.FromMilliseconds(100)), "rejected endpoint has no request");
+
+        client.UpdateRetryPolicy(RetryOptions(2, TimeSpan.Zero));
+        var deniesBothOnce = new RejectInitialAcquisitionsPolicy(denied: 2);
+        client.UpdateEndpointAdmissionPolicy(deniesBothOnce);
+        var retry = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared: prepared).AsTask();
+        var admitted = await WaitForBoundRequestAsync(first, slot: 0);
+        await first.Connection.InjectInt32ResponseAsync(unchecked((long)admitted.RequestId));
+        Ensure(await retry == 0 && deniesBothOnce.Acquires == 3 && deniesBothOnce.Reports == 1 &&
+            deniesBothOnce.ReportToken == 3 && deniesBothOnce.Outcome.ResponseObserved &&
+            deniesBothOnce.Outcome.Kind == SharpLinkEndpointOutcomeKind.Success,
+            "the first selection denies both candidates; only the admitted retry obtains a lease and reports");
+
+        var deniesEveryCandidate = new RejectInitialAcquisitionsPolicy(int.MaxValue);
+        client.UpdateEndpointAdmissionPolicy(deniesEveryCandidate);
+        var terminal = await EnsureThrows<SharpLinkException>(
+            ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared: prepared).AsTask());
+        Ensure(terminal.Code == SharpLinkErrorCode.Unavailable &&
+            terminal.Message == "No SharpLink endpoint connection is ready." &&
+            deniesEveryCandidate.Acquires == 4 && deniesEveryCandidate.Reports == 0,
+            "the two exhausted selections retain the original terminal error and never report a denied lease");
     }
 
     [Test]

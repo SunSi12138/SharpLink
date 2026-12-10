@@ -4,7 +4,7 @@ namespace SharpLink.Server;
 
 internal sealed partial class AdmissionRateState
 {
-    private sealed partial class Counter : IAdmissionRateWaiterOwner
+    private sealed partial class Counter : IAdmissionRateWaiterCacheOwner
     {
         private readonly Lock _gate = new();
         private readonly TimeProvider _timeProvider;
@@ -207,7 +207,7 @@ internal sealed partial class AdmissionRateState
                 }
 
                 waiter = forAdmission
-                    ? RentAdmissionWaiterLocked(cancellationToken)
+                    ? _idleAdmissionWaiters.Rent(this, cancellationToken)
                     : new AdmissionRateWaiter(this, cancellationToken);
                 _waiters.Enqueue(waiter);
                 try
@@ -240,8 +240,7 @@ internal sealed partial class AdmissionRateState
 
                 _disposed = 1;
                 _pendingPolicy = null;
-                _idleAdmissionWaiters = null;
-                _idleAdmissionWaiterCount = 0;
+                _idleAdmissionWaiters.Clear();
                 failed = _waiters.DetachAll();
                 timer = _timer;
                 _timer = null;

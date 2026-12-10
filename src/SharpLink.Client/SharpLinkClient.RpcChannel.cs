@@ -206,7 +206,7 @@ internal sealed partial class SharpLinkClient
         if (_cluster is not null)
             return !prepared.IsBalanced
                 ? ReserveClusterPreparedSite(prepared, attemptOutcome)
-                : _cluster.GetReadyConnection(method, retrySelection, attemptOutcome, prepared: prepared);
+                : _cluster.GetReadyConnection(method, retrySelection, attemptOutcome, prepared: prepared)!;
 
         if (attemptOutcome is null || _fixedEndpoint is null || ReadyConnectionCount == 0)
             return ReservePreparedSite(prepared);
