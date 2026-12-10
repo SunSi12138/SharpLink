@@ -160,7 +160,7 @@ internal sealed partial class SharpLinkServer
                 var invokeTask = InvokeServiceAsync(
                     connection, session, facts, binding, callState, requestId,
                     request.Arguments, output: null, invokeToken, callContext, request.RpcDeadline, request.Metadata);
-                if (!invokeTask.IsCompletedSuccessfully)
+                if (!TryConsumeCompletedDispatch(invokeTask))
                 {
                     callState = EnsureTrackedCallState(
                         connection, callState, requestId, request.RpcDeadline,
@@ -274,14 +274,19 @@ internal sealed partial class SharpLinkServer
         var responseCallContext = CreateCallContextIfNeeded(
             connection, method, requestId,
             request.RpcDeadline, request.Metadata, invokeToken, facts.CanOmitCallContext, facts.UsesCallContextValue);
-        var deferredMetrics = default(SharpLinkTelemetry.CallScope);
+        var invocationHandoff = default(ServiceInvocationHandoff);
         try
         {
-            using var callContextScope = responseCallContext is null ? default : SharpLinkCallContext.Push(responseCallContext);
-            var invokeTask = InvokeServiceWithMetricsHandoffAsync(
+            using var callContextScope = responseCallContext is null ? default :
+                SharpLinkCallContext.PushDirectUnary(responseCallContext,
+                    restoreRequestLogParent: handoff.HasRequestLogAmbient &&
+                        method.Kind == RpcMethodKind.Unary && responseCallContext is not SharpLinkServerInvocationContext);
+            var invokeTask = InvokeServiceWithResponseHandoffAsync(
                 connection, session, facts, binding, callState, requestId,
-                request.Arguments, writer, invokeToken, responseCallContext, out deferredMetrics,
-                allowMetricsHandoff: true, request.RpcDeadline, request.Metadata);
+                request.Arguments, writer, invokeToken, responseCallContext, out invocationHandoff,
+                allowMetricsHandoff: true, request.RpcDeadline, request.Metadata,
+                allowScopedContinuation: handoff.Enabled && !supportsCooperativeCancellation &&
+                    responseCallContext is not (null or SharpLinkServerInvocationContext));
             // The generated inline response returns default. A suspended writer may already have
             // finished by this check; consume its source before transferring ownership of the frame.
             if (invokeTask != ValueTask.CompletedTask)
@@ -298,16 +303,16 @@ internal sealed partial class SharpLinkServer
                     {
                         // If response ownership cannot be established, retain the old independent
                         // invocation observer instead of abandoning a transferred metric scope.
-                        if (deferredMetrics.IsEnabled)
+                        if (invocationHandoff.DeferredMetrics.IsEnabled)
                         {
-                            _ = ObserveServerCallAsync(invokeTask, deferredMetrics);
-                            deferredMetrics = default;
+                            _ = ObserveServerCallAsync(invokeTask, invocationHandoff.DeferredMetrics);
+                            invocationHandoff.DeferredMetrics = default;
                         }
                         throw;
                     }
                     // The pending response already owns callState. Retain the metric scope
                     // there, not in every pooled response state machine (including Meter Off).
-                    callState.AttachDeferredMetrics(ref deferredMetrics);
+                    callState.AttachDeferredMetrics(ref invocationHandoff.DeferredMetrics);
                     if (handoff.Enabled && !supportsCooperativeCancellation && !invokeTask.IsCompleted)
                     {
                         // Arm before the inner response can clean up/return the state.
@@ -315,14 +320,15 @@ internal sealed partial class SharpLinkServer
                         // payload Unary path selected by DispatchRpcCore.
                         callState.ArmDetachedResponse();
                         handoff.State = callState;
-                        // The old helper captures the pushed invocation context when
-                        // there is one. Keep that path unchanged. Only transfer the
-                        // original handler wait when no distinct snapshot is needed.
-                        if (responseCallContext is null && ExecutionContext.Capture() is { } readyContext)
+                        // A static Call service keeps its own task-backed scope tail.
+                        // Rejoin that tail before starting the response state machine.
+                        if ((responseCallContext is null || invocationHandoff.HasStaticCallScope) &&
+                            ExecutionContext.Capture() is { } readyContext)
                         {
                             callState.PrepareReadyInvocation(
                                 invokeTask, connection, requestCancellationMap, writer,
-                                token, requestOwner, request.Metadata, method, invokeToken, readyContext);
+                                token, requestOwner, request.Metadata, method, invokeToken, readyContext,
+                                responseCallContext);
                             handoff.ReadyInvocation = true;
                             return ValueTask.CompletedTask;
                         }
@@ -343,7 +349,7 @@ internal sealed partial class SharpLinkServer
                 }
                 invokeTask.GetAwaiter().GetResult();
             }
-            CompleteDeferredServerMetrics(ref deferredMetrics);
+            CompleteDeferredServerMetrics(ref invocationHandoff.DeferredMetrics);
             if (responseCallContext is SharpLinkServerInvocationContext
                 {
                     Status: SharpLinkInvocationStatus.Pending
@@ -378,7 +384,7 @@ internal sealed partial class SharpLinkServer
         }
         catch (OperationCanceledException exception)
         {
-            CompleteDeferredServerMetrics(ref deferredMetrics, exception);
+            CompleteDeferredServerMetrics(ref invocationHandoff.DeferredMetrics, exception);
             callState?.CompleteDeferredMetrics(exception);
             CompleteFailedRequestStreams(session, requestId, exception);
             if (!ownsWriter)
@@ -408,7 +414,7 @@ internal sealed partial class SharpLinkServer
         }
         catch (Exception exception)
         {
-            CompleteDeferredServerMetrics(ref deferredMetrics, exception);
+            CompleteDeferredServerMetrics(ref invocationHandoff.DeferredMetrics, exception);
             callState?.CompleteDeferredMetrics(exception);
             CompleteFailedRequestStreams(session, requestId, exception);
             if (!ownsWriter)

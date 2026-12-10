@@ -177,7 +177,16 @@ internal sealed class AdmissionDynamicRateState : IDisposable, IAdmissionRateWai
 
             waiter = new AdmissionRateWaiter(this, cancellationToken);
             _waiters.Enqueue(waiter);
-            ScheduleTimerLocked(now);
+            try
+            {
+                ScheduleTimerLocked(now);
+            }
+            catch
+            {
+                // The caller never received this waiter. Do not let it consume a later grant.
+                _waiters.Remove(waiter);
+                throw;
+            }
         }
 
         waiter.RegisterCancellation();
@@ -294,18 +303,21 @@ internal sealed class AdmissionDynamicRateState : IDisposable, IAdmissionRateWai
     }
 
     private void RecordGrantLocked(long now)
+        => ChargeGrantLocked(now)?.ScheduleTimerLocked(now);
+
+    private AdmissionDynamicRateState? ChargeGrantLocked(long now)
     {
         RecordOwnGrantLocked();
         _latestGrantTimestamp = Math.Max(_latestGrantTimestamp, now);
 
         var current = Lineage.CurrentLocked;
         if (current is null || ReferenceEquals(current, this))
-            return;
+            return null;
 
         var sourceExpiry = GetDebtExpiryLocked(now);
         current.AdvanceLocked(now);
         current.RecordLegacyGrantLocked(now, sourceExpiry);
-        current.ScheduleTimerLocked(now);
+        return current;
     }
 
     private void RecordOwnGrantLocked()
@@ -529,23 +541,26 @@ internal sealed class AdmissionDynamicRateState : IDisposable, IAdmissionRateWai
         return long.MaxValue;
     }
 
-    private AdmissionRateWaiter? GrantWaitersLocked(long now)
+    private void GrantWaitersLocked(long now, out AdmissionRateWaiter? grantedHead)
     {
+        grantedHead = null;
         AdvanceLocked(now);
-        AdmissionRateWaiter? grantedHead = null;
         AdmissionRateWaiter? grantedTail = null;
         while (!_waiters.IsEmpty && CanGrantLocked())
         {
+            var current = ChargeGrantLocked(now);
             var waiter = _waiters.Dequeue();
-            RecordGrantLocked(now);
             if (grantedTail is null)
                 grantedHead = waiter;
             else
                 grantedTail.Next = waiter;
             grantedTail = waiter;
+
+            // Both ledgers have charged the grant. Preserve its completion even if
+            // the successor's timer rearm throws before the old timer is rearmed.
+            current?.ScheduleTimerLocked(now);
         }
         ScheduleTimerLocked(now);
-        return grantedHead;
     }
 
     private void ScheduleTimerLocked(long now)
@@ -574,14 +589,20 @@ internal sealed class AdmissionDynamicRateState : IDisposable, IAdmissionRateWai
 
     private void OnTimer()
     {
-        AdmissionRateWaiter? granted;
-        lock (Lineage.Gate)
+        AdmissionRateWaiter? granted = null;
+        try
         {
-            if (_disposed != 0)
-                return;
-            granted = GrantWaitersLocked(_timeProvider.GetTimestamp());
+            lock (Lineage.Gate)
+            {
+                if (_disposed != 0)
+                    return;
+                GrantWaitersLocked(_timeProvider.GetTimestamp(), out granted);
+            }
         }
-        AdmissionRateWaitQueue.CompleteGranted(granted);
+        finally
+        {
+            AdmissionRateWaitQueue.CompleteGranted(granted);
+        }
     }
 
     void IAdmissionRateWaiterOwner.CancelRateWaiter(AdmissionRateWaiter waiter) => CancelWaiter(waiter);
@@ -589,14 +610,20 @@ internal sealed class AdmissionDynamicRateState : IDisposable, IAdmissionRateWai
     private void CancelWaiter(AdmissionRateWaiter waiter)
     {
         var removed = false;
-        lock (Lineage.Gate)
+        try
         {
-            removed = _waiters.Remove(waiter);
-            if (removed)
-                ScheduleTimerLocked(_timeProvider.GetTimestamp());
+            lock (Lineage.Gate)
+            {
+                removed = _waiters.Remove(waiter);
+                if (removed)
+                    ScheduleTimerLocked(_timeProvider.GetTimestamp());
+            }
         }
-        if (removed)
-            waiter.CompleteCanceled();
+        finally
+        {
+            if (removed)
+                waiter.CompleteCanceled();
+        }
     }
 
     public void Dispose()
@@ -613,8 +640,14 @@ internal sealed class AdmissionDynamicRateState : IDisposable, IAdmissionRateWai
             _timer = null;
             Lineage.DetachIfCurrentLocked(this);
         }
-        timer?.Dispose();
-        AdmissionRateWaitQueue.CompleteFailed(failed);
+        try
+        {
+            timer?.Dispose();
+        }
+        finally
+        {
+            AdmissionRateWaitQueue.CompleteFailed(failed);
+        }
     }
 
     private long GetBarrierHorizonTimestampTicks(long burden)
