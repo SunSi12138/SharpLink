@@ -124,6 +124,18 @@ public sealed partial class AdmissionControlTests
     [Test]
     public async Task ConcurrencyQueueShouldReleasePermitAndAccountingExactlyOnce()
     {
+        var context = CreateContext();
+        await VerifyConcurrencyQueueAsync(context, static options => options.Global.UseConcurrency(1));
+        await VerifyConcurrencyQueueAsync(context, options =>
+            options.AddContract(context.ContractId, static rule => rule.UseConcurrency(1)));
+        await VerifyConcurrencyQueueAsync(context, options =>
+            options.AddMethod(context.ContractId, context.MethodId, static rule => rule.UseConcurrency(1)));
+    }
+
+    private static async Task VerifyConcurrencyQueueAsync(
+        SharpLinkAdmissionContext context,
+        Action<SharpLinkAdmissionControlOptions> configure)
+    {
         var provider = new ManualTimeProvider();
         var options = new SharpLinkAdmissionControlOptions
         {
@@ -131,9 +143,8 @@ public sealed partial class AdmissionControlTests
             MaxQueuedBytes = 1024,
             MaxQueueDelay = TimeSpan.FromSeconds(2)
         };
-        options.Global.UseConcurrency(1);
+        configure(options);
         await using var controller = SharpLinkAdmissionController.Create(options, [], provider);
-        var context = CreateContext();
 
         var first = await controller.AcquireAsync(context, 32, allowQueue: true, CancellationToken.None);
         var pending = controller.AcquireAsync(context, 48, allowQueue: true, CancellationToken.None);
