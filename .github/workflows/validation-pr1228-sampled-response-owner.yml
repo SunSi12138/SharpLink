@@ -1,0 +1,30 @@
+name: isolated-pr1228-sampled-response-owner
+on:
+  push:
+    branches:
+      - 'validation/pr1228-sampled-response-owner-8d35e1fd'
+permissions:
+  contents: read
+jobs:
+  witness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Current-dev and exact candidate true pending server Activity ownership
+        shell: bash
+        run: |
+          set -euo pipefail
+          cand='8d35e1fde33c6b0d7a5fe1677bc97aef510bba1f'
+          dev='21c0637e8657401d6c988dde58aef5e7773499af'
+          test "$(git rev-parse "$cand^{tree}")" = '5a74771c79e41767987ce0817a14434716df0a64'
+          for arm in A B; do
+            if [[ "$arm" = A ]]; then hash="$dev"; flag=0; else hash="$cand"; flag=1; fi
+            echo "Begin exact production arm $arm at $hash"
+            git restore --source="$hash" --worktree src
+            test -z "$(git diff "$hash" --name-only -- src)"
+            SHARPLINK_PROBE_EXACT_CANDIDATE="$flag" dotnet run --project test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj -c Release -- --treenode-filter "/*/*/GeneratedUnaryResultOwnerTests/Temporary1228SampledOwnerHandoff"
+          done

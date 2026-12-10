@@ -1,0 +1,75 @@
+namespace SharpLink.IntegrationTests;
+
+public sealed partial class GeneratedUnaryResultOwnerTests
+{
+    [Test]
+    [Arguments(true, false)]
+    [Arguments(false, false)]
+    [Arguments(true, true)]
+    public async Task Temporary1228SampledOwnerHandoff(bool fullSample, bool explicitContext)
+    {
+        var impl = new GeneratedOwnerShutdownService();
+        var transport = new RecordingListener();
+        var builder = SharpLinkServerBuilder.Create().UseTransport(transport)
+            .ReplaceService<IGeneratedOwnerShutdownService>(impl);
+        await using var server = (SharpLinkServer)builder.Build();
+        var port = ((IPEndPoint)transport.LocalEndPoint!).Port;
+        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+            .UseTcp("127.0.0.1", port).Build();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await server.StartAsync(guard.Token);
+        await client.ConnectAsync(guard.Token);
+        var service = await client.PrepareTestServiceAsync<IGeneratedOwnerShutdownService>();
+        var connection = ServerRegistryTestAccessor.ActiveConnections(server).Values.Single();
+
+        var serverSource = SharpLinkTelemetry.ServerActivitySource;
+        var matchingStops = 0;
+        var stopsWithCurrent = 0;
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => ReferenceEquals(source, serverSource),
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => fullSample ?
+                ActivitySamplingResult.AllDataAndRecorded : ActivitySamplingResult.PropagationData,
+            SampleUsingParentId = (ref ActivityCreationOptions<string> _) => fullSample ?
+                ActivitySamplingResult.AllDataAndRecorded : ActivitySamplingResult.PropagationData,
+            ActivityStopped = stopped =>
+            {
+                Interlocked.Increment(ref matchingStops);
+                if (ReferenceEquals(stopped, Activity.Current)) Interlocked.Increment(ref stopsWithCurrent);
+            },
+        };
+        ActivitySource.AddActivityListener(listener);
+
+        var invocation = (explicitContext ? service.ContextAsync() : service.PlainAsync()).AsTask();
+        var published = false;
+        var handoff = false;
+        try
+        {
+            await impl.Source.Registered.Task.WaitAsync(guard.Token);
+            ServerCallCancellationState? state = null;
+            Require(SpinWait.SpinUntil(() =>
+                connection.CallCancellations.TryGetValue(connection.LastAcceptedRequestId, out state) &&
+                ReadOwnerField(state, "_detachedServer") is not null, TimeSpan.FromSeconds(5)),
+                "actual response owner is pending");
+            var transferred = (SharpLinkTelemetry.CallScope)ReadOwnerField(state!, "_deferredMetrics")!;
+            handoff = transferred.HasActivity;
+            Require(!invocation.IsCompleted && impl.Source.Consumptions == 0 &&
+                Volatile.Read(ref matchingStops) == 0, "activity and actual method remain pending");
+            var candidate = Environment.GetEnvironmentVariable("SHARPLINK_PROBE_EXACT_CANDIDATE") == "1";
+            Require(handoff == (candidate && fullSample && !explicitContext),
+                "only exactly full sampled contextless candidate may transfer Activity");
+            impl.Source.Complete(42);
+            published = true;
+            Require(await invocation.WaitAsync(guard.Token) == 42, "real generated response unchanged");
+            Require(Volatile.Read(ref matchingStops) == 1 && Volatile.Read(ref stopsWithCurrent) == 1 &&
+                impl.Source.Consumptions == 1, "original Activity current at the sole Stop before response");
+            Console.WriteLine($"PROBE1228 candidate={candidate} full={fullSample} context={explicitContext} handoff={handoff} stops={matchingStops}");
+        }
+        finally
+        {
+            if (!published) impl.Source.Complete(42);
+            try { await invocation.WaitAsync(guard.Token); }
+            catch { }
+        }
+    }
+}
