@@ -201,6 +201,12 @@ namespace SharpLink.Abstractions
     {
         System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkClientInvocationResult> InvokeAsync(SharpLink.Abstractions.SharpLinkClientInvocationContext context, SharpLink.Abstractions.SharpLinkClientInvocationDelegate next);
     }
+    public interface ISharpLinkClientRequestTimeoutControl
+    {
+        SharpLink.Abstractions.SharpLinkRequestTimeoutPolicySnapshot GetRequestTimeoutPolicySnapshot();
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryDisableRequestTimeout();
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateRequestTimeout(System.TimeSpan timeout);
+    }
     public interface ISharpLinkEndpointAdmissionPolicy
     {
         void Report(in SharpLink.Abstractions.SharpLinkEndpointOutcome outcome, long token);

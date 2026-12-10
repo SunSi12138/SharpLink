@@ -20,15 +20,22 @@ public static class SharpLinkClientRuntimeConfigurationExtensions
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateRequestTimeout(
         this ISharpLinkClient client,
         TimeSpan timeout)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryUpdateRequestTimeoutCore(timeout)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
+        return client is ISharpLinkClientRequestTimeoutControl runtime
+            ? runtime.TryUpdateRequestTimeout(timeout)
             : Unsupported(nameof(TryUpdateRequestTimeout));
+    }
 
     /// <summary>Attempts to disable the published request-timeout policy.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryDisableRequestTimeout(this ISharpLinkClient client)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryDisableRequestTimeoutCore()
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        return client is ISharpLinkClientRequestTimeoutControl runtime
+            ? runtime.TryDisableRequestTimeout()
             : Unsupported(nameof(TryDisableRequestTimeout));
+    }
 
     /// <summary>Attempts to publish the built-in retry policy.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateRetryPolicy(

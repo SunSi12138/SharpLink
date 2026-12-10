@@ -1,6 +1,6 @@
 namespace SharpLink.Client;
 
-internal sealed partial class SharpLinkClient
+internal sealed partial class SharpLinkClient : ISharpLinkClientRequestTimeoutControl
 {
     private ClientRequestTimeoutGeneration? _requestTimeoutGeneration;
 
@@ -20,35 +20,22 @@ internal sealed partial class SharpLinkClient
     }
 
     public void UpdateRequestTimeout(TimeSpan timeout)
-        => PublishRequestTimeoutPolicy(ClientRequestTimeoutPolicy.Custom(timeout));
+        => ThrowIfRequestTimeoutPublicationRejected(TryUpdateRequestTimeoutCore(timeout));
 
     public void DisableRequestTimeout()
-        => PublishRequestTimeoutPolicy(ClientRequestTimeoutPolicy.Disabled);
+        => ThrowIfRequestTimeoutPublicationRejected(TryDisableRequestTimeoutCore());
 
-    private void PublishRequestTimeoutPolicy(ClientRequestTimeoutPolicy policy)
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientRequestTimeoutControl.TryUpdateRequestTimeout(
+        TimeSpan timeout)
+        => TryUpdateRequestTimeoutCore(timeout);
+
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientRequestTimeoutControl.TryDisableRequestTimeout()
+        => TryDisableRequestTimeoutCore();
+
+    private static void ThrowIfRequestTimeoutPublicationRejected(SharpLinkRuntimeConfigurationUpdateResult result)
     {
-        lock (_stateGate)
-        {
-            var state = State;
-            if (Volatile.Read(ref _stopStarted) != 0 ||
-                state is SharpLinkConnectionState.Draining or
-                    SharpLinkConnectionState.Stopped or
-                    SharpLinkConnectionState.Faulted)
-            {
-                throw new InvalidOperationException(
-                    $"Request-timeout policy cannot be updated while the client is {state}.");
-            }
-
-            var current = CaptureRequestTimeoutGeneration();
-            if (current.Policy == policy)
-                return;
-            if (current.Generation == ulong.MaxValue)
-                throw new InvalidOperationException("Request-timeout policy generation is exhausted.");
-
-            Volatile.Write(
-                ref _requestTimeoutGeneration,
-                new ClientRequestTimeoutGeneration(current.Generation + 1, policy));
-        }
+        if (!result.Succeeded)
+            throw new InvalidOperationException(result.Message ?? "Request-timeout policy publication was rejected.");
     }
 
     private ClientRequestTimeoutGeneration CaptureRequestTimeoutGeneration()

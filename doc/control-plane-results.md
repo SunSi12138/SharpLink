@@ -73,6 +73,12 @@ Server 也使用生命周期边界：Stop 封口前成功提交完整代次，�
 
 旧 `UpdateConnectionAdmission` 是同一发布的 throwing 转发。正常 Stop 的封口继续拒绝后续发布；内建实现也使 terminal Faulted 和发布串行，避免终止后还推进旧候选。更新目标不关闭或取消已有连接/握手，accept 与 handshake 仍使用原有原子读取和 lease 归还点。
 
+### Live client request-timeout fallback
+
+可选的 `SharpLink.Abstractions.ISharpLinkClientRequestTimeoutControl` 同时提供快照、`TryUpdateRequestTimeout` 和 `TryDisableRequestTimeout`。扩展方法先做公共参数检查，再返回 `UnsupportedByImplementation` 或调用相应能力。内建的旧 throwing 写入口只转发到同一份 typed 发布；在重连的连接瞬态 Faulted 中，只要真实 Client lifecycle 仍允许发布，旧写入口现在也可以写入。Stop 封口后拒绝，不改变当前 generation。
+
+这里改的是未来 logical RPC 的客户端默认超时，方法超时或继承期限依然可以优先，已捕获的调用、拦截器恢复、重试和流不会被重新计算。显式设置与自动推荐来源仍有区别；重复同一完整策略是无变更。旧接口声明暂留，从 2.0.3 迁移时使用 typed 入口处理预期拒绝。
+
 ## Desired-session publication and rolling refresh
 
 Desired-session publication 同样遵循上述边界。`ISharpLinkServer.PublishDesiredSessionAsync(...)` 保留为 throwing convenience API；对 orchestration 来说，canonical path 是 `TryPublishDesiredSessionAsync(...)`，返回 `SharpLinkServerDesiredSessionPublicationResult`：

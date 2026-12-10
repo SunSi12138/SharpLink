@@ -41,6 +41,19 @@ public sealed class SharpLinkClientRuntimeConfigurationLifecycleResultTests
                    after.Timeout == TimeSpan.FromSeconds(3),
                 "accepted publication should advance exactly one complete request-timeout generation");
 
+            var timeoutControl = (ISharpLinkClientRequestTimeoutControl)client;
+            client.UpdateRequestTimeout(TimeSpan.FromSeconds(4));
+            var legacy = timeoutControl.GetRequestTimeoutPolicySnapshot();
+            Ensure(legacy.Generation == after.Generation + 1 && legacy.Timeout == TimeSpan.FromSeconds(4),
+                "throwing forwarder follows the same lifecycle rule in the transient connectivity fault");
+            Ensure(timeoutControl.TryDisableRequestTimeout().Succeeded,
+                "disabling through the optional capability uses that same open lifecycle");
+            var disabled = timeoutControl.GetRequestTimeoutPolicySnapshot();
+            Ensure(disabled.Generation == legacy.Generation + 1 && !disabled.Enabled &&
+                   client.TryDisableRequestTimeout().Succeeded &&
+                   timeoutControl.GetRequestTimeoutPolicySnapshot() == disabled,
+                "explicit and facade disable see one generation and a second disable is a no-op");
+
             Ensure(client is ISharpLinkRpcSessionFlushControl, "built-in client exposes optional flush control");
             var flush = (ISharpLinkRpcSessionFlushControl)client;
             var oldFlush = flush.GetRpcSessionFlushPolicySnapshot();

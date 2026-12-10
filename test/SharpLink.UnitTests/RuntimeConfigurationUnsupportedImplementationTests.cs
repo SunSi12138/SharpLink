@@ -13,6 +13,11 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
         ISharpLinkClient client = new CustomClient();
 
         var result = client.TryUpdateRequestTimeout(TimeSpan.FromSeconds(1));
+        var disable = client.TryDisableRequestTimeout();
+        var invalidTimeout = CaptureException(() => client.TryUpdateRequestTimeout(TimeSpan.Zero));
+        Ensure(disable.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
+               invalidTimeout is ArgumentOutOfRangeException,
+            "request-timeout opt-out returns typed rejection only after common parameter validation");
         var flushResult = client.TryUpdateRpcSessionFlushPolicy(
             4096,
             TimeSpan.FromMilliseconds(5));
