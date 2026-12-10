@@ -48,8 +48,9 @@ var clientUpdate = client.TryReplaceTypedInterceptors(
     client.GetLocalContract<IOrders>(), method, [new LimitQuantity()]);
 ```
 
-检查两端返回的 `Succeeded`。Client 的本地契约句柄指定本 Client 上的准确注册。空序列只移除该注册中
-该方法的 typed stages；旧授权、审计等 interceptor 始终在外层。旧链拒绝或短路时，不会执行 typed stages；
+Client 的本地契约句柄和生成方法绑定必须对应同一个 CLR 契约类型。即使 wire 标识相同，也不能用旧模块
+的绑定发布或清除新模块的策略。空序列只移除该注册中该方法的 typed stages；旧授权、审计等 interceptor
+始终在外层。旧链拒绝或短路时，不会执行 typed stages；
 两种链混用仍有原 object 边界。
 
 ### 阶段、结果与流的所有权
@@ -82,7 +83,7 @@ Server 的这个入口返回 false。
 Server 默认保留 `SharpLinkCallContext.Current`。只有 handler 与 stages 都不依赖 ambient 行为（含间接鉴权和自动继承期限）时，
 才选择 `[RpcTypedInterception(SharpLinkTypedContextMode.Explicit)]`。用 `call.Facts.Context` 读取显式事实，
 用 `GetRemainingDeadline()` 查预算；发起子调用时[传入父上下文](calls-and-streaming.md#显式调用上下文与子调用)。
-显式模式不抑制应用的 ExecutionContext 或 Activity。
+显式模式在没有注册 typed stages 时也生效，并保留应用的 ExecutionContext 和 Activity。
 
 ## 业务异常
 

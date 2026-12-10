@@ -82,6 +82,15 @@ namespace SharpLink.Abstractions
         void EnsureUserCodeEntry(long requestId);
         System.Threading.Tasks.ValueTask PumpOutboundStreamAsync<T>(long requestId, ushort streamId, System.Collections.Generic.IAsyncEnumerable<T> stream, SharpLink.Abstractions.IRpcCodec<T> codec, SharpLink.Abstractions.RpcMethodDescriptor method, System.Threading.CancellationToken cancellationToken);
     }
+    public interface IRpcGeneratedTypedServerBridge
+    {
+        bool TryInvokeTyped<TRequest, TResult, TTerminal>(in SharpLink.Abstractions.SharpLinkTypedMethod<TRequest, TResult> method, long requestId, object service, TRequest request, System.Threading.CancellationToken cancellationToken, in SharpLink.Abstractions.RpcGeneratedEntryDeadline entryDeadline, TTerminal terminal, out System.Threading.Tasks.ValueTask<TResult> result)
+            where TTerminal :  struct, SharpLink.Abstractions.IRpcGeneratedTypedTerminal<TRequest, TResult>;
+    }
+    public interface IRpcGeneratedTypedTerminal<TRequest, TResult>
+    {
+        System.Threading.Tasks.ValueTask<TResult> Invoke(object service, TRequest request, SharpLink.Abstractions.SharpLinkCallContextValue context, System.Threading.CancellationToken cancellationToken);
+    }
     public interface IRpcGeneratedUnsafeBlitCodecFactory : SharpLink.Abstractions.IRpcGeneratedCodecFactory
     {
         SharpLink.Abstractions.SharpLinkGeneratedUnsafeBlitRequirement Requirement { get; }
@@ -275,6 +284,10 @@ namespace SharpLink.Abstractions
     public interface ISharpLinkServerInterceptor
     {
         System.Threading.Tasks.ValueTask InvokeAsync(SharpLink.Abstractions.SharpLinkServerInvocationContext context, SharpLink.Abstractions.SharpLinkServerInvocationDelegate next);
+    }
+    public interface ISharpLinkTypedInterceptor<TRequest, TResult>
+    {
+        System.Threading.Tasks.ValueTask<TResult> InvokeAsync(SharpLink.Abstractions.SharpLinkTypedInvocation<TRequest, TResult> invocation, SharpLink.Abstractions.SharpLinkTypedNext<TRequest, TResult> next);
     }
     public interface ITransportConnection : System.IAsyncDisposable
     {
@@ -528,7 +541,16 @@ namespace SharpLink.Abstractions
         public bool CanOmitCallContext { get; init; }
         public SharpLink.Abstractions.RpcMethodDescriptor Descriptor { get; init; }
         public SharpLink.Abstractions.RpcGeneratedMethodExecutor Execute { get; init; }
+        public bool SupportsTypedInterception { get; init; }
         public bool UsesCallContextValue { get; init; }
+    }
+    public static class RpcGeneratedTypedCompletion
+    {
+        [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(SharpLink.Abstractions.CollectibleAwarePoolingAsyncValueTaskMethodBuilder<TResult>))]
+        public static System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkTypedNoResult> CompleteAsync(System.Threading.Tasks.ValueTask completion) { }
+        [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(SharpLink.Abstractions.CollectibleAwarePoolingAsyncValueTaskMethodBuilder))]
+        public static System.Threading.Tasks.ValueTask DrainAsync(System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkTypedNoResult> completion) { }
+        public static System.Threading.Tasks.ValueTask PumpStreamAsync<T>(SharpLink.Abstractions.IRpcGeneratedServerBridge bridge, long requestId, System.Collections.Generic.IAsyncEnumerable<T> stream, SharpLink.Abstractions.IRpcCodec<T> codec, SharpLink.Abstractions.RpcMethodDescriptor method, System.Threading.CancellationToken cancellationToken, SharpLink.Abstractions.SharpLinkTypedContextMode contextMode) { }
     }
     public enum RpcGeneratedWireType : byte
     {
@@ -598,6 +620,12 @@ namespace SharpLink.Abstractions
     {
         public TContract Service { get; }
         public System.Threading.Tasks.ValueTask PrepareAsync(System.TimeSpan timeout, System.Threading.CancellationToken cancellationToken = default) { }
+    }
+    [System.AttributeUsage(System.AttributeTargets.Method, Inherited=false)]
+    public sealed class RpcTypedInterceptionAttribute : System.Attribute
+    {
+        public RpcTypedInterceptionAttribute(SharpLink.Abstractions.SharpLinkTypedContextMode contextMode = 0) { }
+        public SharpLink.Abstractions.SharpLinkTypedContextMode ContextMode { get; }
     }
     public sealed class SharpLinkAnonymousPipeAddress : SharpLink.Abstractions.SharpLinkTransportAddress, System.IEquatable<SharpLink.Abstractions.SharpLinkAnonymousPipeAddress>
     {
@@ -715,8 +743,10 @@ namespace SharpLink.Abstractions
     public readonly struct SharpLinkCallContextValue
     {
         public SharpLink.Abstractions.SharpLinkAuthenticationContext? Authentication { get; }
+        public bool HasDeadline { get; }
         public SharpLink.Sdk.SharpLinkMetadata? Metadata { get; }
         public string? SessionId { get; }
+        public System.TimeSpan? GetRemainingDeadline() { }
     }
     public readonly struct SharpLinkCircuitBreakerPolicySnapshot : System.IEquatable<SharpLink.Abstractions.SharpLinkCircuitBreakerPolicySnapshot>
     {
@@ -1233,6 +1263,41 @@ namespace SharpLink.Abstractions
     {
         protected SharpLinkTransportAddress() { }
     }
+    public readonly struct SharpLinkTypedCallFacts : System.IEquatable<SharpLink.Abstractions.SharpLinkTypedCallFacts>
+    {
+        public SharpLinkTypedCallFacts(SharpLink.Abstractions.RpcMethodDescriptor Method, SharpLink.Abstractions.SharpLinkCallContextValue Context, System.Threading.CancellationToken CancellationToken) { }
+        public System.Threading.CancellationToken CancellationToken { get; init; }
+        public SharpLink.Abstractions.SharpLinkCallContextValue Context { get; init; }
+        public SharpLink.Abstractions.RpcMethodDescriptor Method { get; init; }
+    }
+    public readonly struct SharpLinkTypedClientOptions
+    {
+        public void SetMetadata(SharpLink.Sdk.SharpLinkMetadata? metadata) { }
+    }
+    public enum SharpLinkTypedContextMode : byte
+    {
+        Ambient = 0,
+        Explicit = 1,
+    }
+    public readonly struct SharpLinkTypedInvocation<TRequest, TResult>
+    {
+        public SharpLink.Abstractions.SharpLinkTypedCallFacts Facts { get; }
+        public TRequest Request { get; }
+        public bool TryGetClientOptions(out SharpLink.Abstractions.SharpLinkTypedClientOptions options) { }
+    }
+    public readonly struct SharpLinkTypedMethod<TRequest, TResult>
+    {
+        public SharpLinkTypedMethod(SharpLink.Abstractions.RpcMethodDescriptor descriptor, SharpLink.Abstractions.SharpLinkTypedContextMode contextMode) { }
+        public SharpLinkTypedMethod(SharpLink.Abstractions.RpcMethodDescriptor descriptor, SharpLink.Abstractions.SharpLinkTypedContextMode contextMode, System.Type contractType) { }
+        public SharpLink.Abstractions.SharpLinkTypedContextMode ContextMode { get; }
+        public SharpLink.Abstractions.RpcMethodDescriptor Descriptor { get; }
+    }
+    public readonly struct SharpLinkTypedNext<TRequest, TResult>
+    {
+        public System.Threading.Tasks.ValueTask<TResult> InvokeAsync() { }
+        public System.Threading.Tasks.ValueTask<TResult> InvokeAsync(TRequest replacement) { }
+    }
+    public readonly struct SharpLinkTypedNoResult { }
     public sealed class SharpLinkUnixDomainSocketAddress : SharpLink.Abstractions.SharpLinkTransportAddress, System.IEquatable<SharpLink.Abstractions.SharpLinkUnixDomainSocketAddress>
     {
         public SharpLinkUnixDomainSocketAddress(string path) { }
