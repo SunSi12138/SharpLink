@@ -5,7 +5,7 @@ using SharpLink.UnitTests.Runtime;
 
 namespace SharpLink.IntegrationTests;
 
-public sealed class ServiceLifetimeIntegrationTests
+public sealed partial class ServiceLifetimeIntegrationTests
 {
     [Test]
     [NotInParallel]
@@ -601,6 +601,8 @@ public interface ICallLifetimeProbe : IService
     [NonCancellable]
     ValueTask<int> GetGatedInstanceIdAsync();
 
+    ValueTask<int> GetCooperativeGatedInstanceIdAsync(CancellationToken token);
+
     [NonCancellable]
     IAsyncEnumerable<int> StreamInstanceIdAsync();
 }
@@ -645,11 +647,16 @@ public sealed class CallLifetimeProbe : ICallLifetimeProbe, IAsyncDisposable
 
     public ValueTask<int> GetInstanceIdAsync() => ValueTask.FromResult(_id);
 
-    public async ValueTask<int> GetGatedInstanceIdAsync()
+    public ValueTask<int> GetGatedInstanceIdAsync() => RunGatedAsync(default);
+
+    public ValueTask<int> GetCooperativeGatedInstanceIdAsync(CancellationToken token) => RunGatedAsync(token);
+
+    private async ValueTask<int> RunGatedAsync(CancellationToken token)
     {
         var tail = _tail = Interlocked.Exchange(ref _armedTail, null)
             ?? throw new InvalidOperationException("No gated call was requested.");
         var context = SharpLinkCallContext.Current ?? throw new InvalidOperationException("No ambient call context.");
+        tail.HandlerToken = token;
         tail.HandlerEntered.TrySetResult(context);
         if (!tail.SynchronousHandler)
             await tail.ReleaseHandler.Task.ConfigureAwait(false);
@@ -691,6 +698,7 @@ public sealed class CallLifetimeProbe : ICallLifetimeProbe, IAsyncDisposable
     {
         internal bool Fault { get; } = fault;
         internal bool SynchronousHandler { get; } = synchronousHandler;
+        internal CancellationToken HandlerToken { get; set; }
         internal TaskCompletionSource<SharpLinkCallContextSnapshot> HandlerEntered { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource<SharpLinkCallContextSnapshot> DisposalEntered { get; } =
