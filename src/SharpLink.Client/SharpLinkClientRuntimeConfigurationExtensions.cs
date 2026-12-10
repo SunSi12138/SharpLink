@@ -197,16 +197,10 @@ public static class SharpLinkClientRuntimeConfigurationExtensions
         bool allowResponseCompression,
         CancellationToken cancellationToken = default)
     {
-        var runtime = GetRuntime(client);
-        return runtime is null
-            ? ValueTask.FromResult(Unsupported(nameof(TrySetResponseCompressionPreferenceAsync)))
-            : runtime.TrySetResponseCompressionPreferenceCoreAsync(allowResponseCompression, cancellationToken);
-    }
-
-    private static SharpLinkClient? GetRuntime(ISharpLinkClient client)
-    {
         ArgumentNullException.ThrowIfNull(client);
-        return client as SharpLinkClient;
+        return client is ISharpLinkClientResponseCompressionPreferenceControl runtime
+            ? runtime.TrySetResponseCompressionPreferenceAsync(allowResponseCompression, cancellationToken)
+            : ValueTask.FromResult(Unsupported(nameof(TrySetResponseCompressionPreferenceAsync)));
     }
 
     private static SharpLinkRuntimeConfigurationUpdateResult Unsupported(string operation)

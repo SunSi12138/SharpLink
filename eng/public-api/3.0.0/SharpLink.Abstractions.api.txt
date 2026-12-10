@@ -234,6 +234,10 @@ namespace SharpLink.Abstractions
         SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryDisableRequestTimeout();
         SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateRequestTimeout(System.TimeSpan timeout);
     }
+    public interface ISharpLinkClientResponseCompressionPreferenceControl
+    {
+        System.Threading.Tasks.ValueTask<SharpLink.SharpLinkRuntimeConfigurationUpdateResult> TrySetResponseCompressionPreferenceAsync(bool allowResponseCompression, System.Threading.CancellationToken cancellationToken = default);
+    }
     public interface ISharpLinkClientRetryControl
     {
         SharpLink.Abstractions.SharpLinkRetryPolicySnapshot GetRetryPolicySnapshot();

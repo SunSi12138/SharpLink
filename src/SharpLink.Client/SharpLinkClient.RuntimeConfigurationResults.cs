@@ -281,36 +281,6 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    internal async ValueTask<SharpLinkRuntimeConfigurationUpdateResult> TrySetResponseCompressionPreferenceCoreAsync(
-        bool allowResponseCompression,
-        CancellationToken cancellationToken)
-    {
-        ResponseCompressionPreferenceSnapshot desired;
-        lock (_stateGate)
-        {
-            var state = DialPhase;
-            if (IsRuntimeConfigurationPublicationClosed(state))
-                return LifecycleClosed($"Client state '{state}' does not accept response compression preference updates.");
-
-            var current = Volatile.Read(ref _responseCompressionPreference);
-            if (current.Allowed == allowResponseCompression)
-            {
-                desired = current;
-            }
-            else
-            {
-                if (current.Generation == ulong.MaxValue)
-                    throw new InvalidOperationException("The response compression preference generation is exhausted.");
-                desired = new ResponseCompressionPreferenceSnapshot(current.Generation + 1, allowResponseCompression);
-                Volatile.Write(ref _responseCompressionPreference, desired);
-            }
-        }
-
-        var cohort = CaptureResponseCompressionPreferenceCohort();
-        await ApplyResponseCompressionPreferenceToCohortAsync(cohort, desired, cancellationToken).ConfigureAwait(false);
-        return SharpLinkRuntimeConfigurationUpdateResult.Success();
-    }
-
     private bool IsRuntimeConfigurationPublicationClosed(ClientDialPhase _)
     {
         if (Volatile.Read(ref _stopStarted) != 0)

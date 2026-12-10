@@ -56,7 +56,11 @@ public sealed class DynamicCompressionPolicyIntegrationTests
             var connect = client.ConnectAsync().AsTask();
             await allHooksEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
 
-            await client.SetResponseCompressionPreferenceAsync(false).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+            using var alreadyCancelled = new CancellationTokenSource();
+            alreadyCancelled.Cancel();
+            var preference = client.TrySetResponseCompressionPreferenceAsync(false, alreadyCancelled.Token);
+            Ensure(preference.IsCompletedSuccessfully && (await preference).Succeeded,
+                $"{topology}: a cancelled waiter still publishes, and an empty Ready cohort completes synchronously");
             releaseHooks.TrySetResult();
             await connect.WaitAsync(TimeSpan.FromSeconds(5));
 
@@ -121,7 +125,9 @@ public sealed class DynamicCompressionPolicyIntegrationTests
             expectRequestCompression: false, expectResponseCompression: true, "request disabled");
 
         client.UpdateRequestCompressionPolicy(EnabledPolicy);
-        await client.SetResponseCompressionPreferenceAsync(false);
+        var control = (ISharpLinkClientResponseCompressionPreferenceControl)client;
+        Ensure((await control.TrySetResponseCompressionPreferenceAsync(false)).Succeeded,
+            "optional remote preference must converge before successful completion");
         await AssertAllRpcShapesAsync(service, clientProvider, server.Provider,
             expectRequestCompression: true, expectResponseCompression: false, "remote response preference disabled");
 
@@ -146,6 +152,9 @@ public sealed class DynamicCompressionPolicyIntegrationTests
         await AssertAllRpcShapesAsync(service, clientProvider, server.Provider,
             expectRequestCompression: true, expectResponseCompression: true, "re-enabled");
         await client.StopAsync();
+        Ensure((await client.TrySetResponseCompressionPreferenceAsync(false)).FailureCode ==
+               SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
+            "stopped client rejects remote preference without publishing");
         Ensure(client.TryUpdateRequestCompressionPolicy(DisabledPolicy).FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
             "stopped client rejects an otherwise valid request policy");

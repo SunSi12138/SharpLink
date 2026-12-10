@@ -123,6 +123,12 @@ Server 也使用生命周期边界：Stop 封口前成功提交完整代次，�
 
 仅未来的出站压缩决定读取新快照；provider 协商、入站解压、已捕获的帧决策，以及另行发布与协调的 `SetResponseCompressionPreferenceAsync` 都不变。
 
+### Remote response-compression preference
+
+可选的 `SharpLink.Abstractions.ISharpLinkClientResponseCompressionPreferenceControl` 管理 Client 发给对端的响应压缩偏好，与 Client 本地 Request 和 Server 本地 Response 压缩策略独立。使用 `TrySetResponseCompressionPreferenceAsync`；未实现能力返回 `UnsupportedByImplementation`，内建真正封口时返回 `LifecycleClosed`。2.0.3 的 throwing 写入口暂留并转发同一发布核心；Client 仍可工作时，瞬态连接 Faulted 不再让旧入口单独拒绝。
+
+调用先原子发布偏好，然后只等待该次捕获的合格 Ready 会话。取消只退出这个调用方的等待，不撤销偏好、不取消会话控制工作；即使 token 调用前已取消，空 cohort 也可同步完成。相同偏好不增加 generation，但仍按既有流程协调当前 cohort。发布后才 Ready 的连接沿用原 bootstrap/Ready 对账逻辑；其他压缩和热路所有权不变。
+
 ### Live server outbound compression
 
 可选的 `SharpLink.Abstractions.ISharpLinkServerResponseCompressionControl` 控制 Server 本地向外发送的 Response / StreamData。继续用 `TryUpdateResponseCompressionPolicy(policy)` 扩展写入：先检查策略的公共值域，参数无效还是参数异常；合法策略遇到未实现能力或已封口分别返回 `UnsupportedByImplementation` 或 `LifecycleClosed`，不改变旧策略。内建 2.0.3 throwing 写入口只转发到同一份发布逻辑，旧接口声明暂留。

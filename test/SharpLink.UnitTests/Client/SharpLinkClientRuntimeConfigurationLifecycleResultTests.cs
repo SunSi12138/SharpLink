@@ -111,6 +111,13 @@ public sealed class SharpLinkClientRuntimeConfigurationLifecycleResultTests
             var replacement = (ISharpLinkClientInterceptorReplacementControl)client;
             Ensure(replacement.TryReplaceInterceptors([]).Succeeded,
                 "transient physical Faulted with a Running client accepts both replacement inputs");
+
+            using var abandonedWait = new CancellationTokenSource();
+            abandonedWait.Cancel();
+            var remotePreference = client.SetResponseCompressionPreferenceAsync(false, abandonedWait.Token);
+            Ensure(remotePreference.IsCompletedSuccessfully,
+                "legacy remote preference accepts transient physical Faulted, and an empty wait can succeed synchronously");
+            await remotePreference;
         }
         finally
         {

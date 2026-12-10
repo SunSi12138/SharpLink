@@ -12,6 +12,11 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
     {
         ISharpLinkClient client = new CustomClient();
 
+        var remotePreference = client.TrySetResponseCompressionPreferenceAsync(false, new CancellationToken(true));
+        Ensure(remotePreference.IsCompletedSuccessfully &&
+               remotePreference.Result.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation,
+            "an unsupported remote preference reports its typed code without observing the wait token");
+
         var replacement = client.TryReplaceInterceptors(UnobservedInterceptors<ISharpLinkClientInterceptor>());
         var nullReplacement = CaptureException(() => client.TryReplaceInterceptors(null!));
         Ensure(replacement.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
