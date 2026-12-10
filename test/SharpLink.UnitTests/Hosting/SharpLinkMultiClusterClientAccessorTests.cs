@@ -99,11 +99,24 @@ public sealed class SharpLinkMultiClusterClientAccessorTests
 
     private class FakeMultiClusterClient : ISharpLinkMultiClusterClient
     {
+        private readonly TaskCompletionSource _stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public SharpLinkMultiClusterState State => SharpLinkMultiClusterState.Ready;
+        public SharpLinkClientLifecycleState LifecycleState => _stopped.Task.IsCompleted
+            ? SharpLinkClientLifecycleState.Stopped : SharpLinkClientLifecycleState.Running;
+        public SharpLinkReadinessState Readiness => _stopped.Task.IsCompleted
+            ? SharpLinkReadinessState.NotReady : SharpLinkReadinessState.Ready;
+        public ValueTask StartAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
+        public ValueTask WaitForReadyAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
+        public Task WaitForShutdownAsync(CancellationToken cancellationToken = default)
+            => _stopped.Task.WaitAsync(cancellationToken);
 
         public ValueTask ConnectAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
 
-        public ValueTask StopAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
+        public ValueTask StopAsync(CancellationToken cancellationToken = default)
+        {
+            _stopped.TrySetResult();
+            return ValueTask.CompletedTask;
+        }
 
         public SharpLinkClusterState GetClusterRuntimeState(SharpLinkClusterKey cluster) => SharpLinkClusterState.Ready;
         public SharpLinkReadinessState GetClusterReadiness(SharpLinkClusterKey cluster) => SharpLinkReadinessState.Ready;
@@ -165,6 +178,15 @@ public sealed class SharpLinkMultiClusterClientAccessorTests
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public SharpLinkMultiClusterState State => SharpLinkMultiClusterState.Draining;
+        public SharpLinkClientLifecycleState LifecycleState => _release.Task.IsCompleted
+            ? SharpLinkClientLifecycleState.Stopped : SharpLinkClientLifecycleState.Draining;
+        public SharpLinkReadinessState Readiness => SharpLinkReadinessState.NotReady;
+        public ValueTask StartAsync(CancellationToken cancellationToken = default)
+            => ValueTask.FromException(new InvalidOperationException("Coordinator is stopping."));
+        public ValueTask WaitForReadyAsync(CancellationToken cancellationToken = default)
+            => ValueTask.FromException(new InvalidOperationException("Coordinator is stopping."));
+        public Task WaitForShutdownAsync(CancellationToken cancellationToken = default)
+            => _release.Task.WaitAsync(cancellationToken);
         public ValueTask ConnectAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
 
         public ValueTask StopAsync(CancellationToken cancellationToken = default)
