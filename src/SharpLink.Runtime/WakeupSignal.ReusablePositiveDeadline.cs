@@ -99,8 +99,8 @@ internal sealed partial class WakeupSignal
                 if (Volatile.Read(ref _owner._state) != arm)
                     return;
                 var dueMilliseconds = delay.Ticks / TimeSpan.TicksPerMillisecond;
-                // TimerQueue samples the same clock later, inside Change. Its
-                // one-shot cannot come due before this lower bound for the arm.
+                // TimerQueue samples the clock later, inside Change. This is
+                // a lower bound, not a way to identify the callback's generation.
                 _earliestDueMilliseconds = ReadTimerMilliseconds() + dueMilliseconds;
                 _arm = arm;
                 _timer.Change(TimeSpan.FromMilliseconds(dueMilliseconds), Timeout.InfiniteTimeSpan);
@@ -141,8 +141,9 @@ internal sealed partial class WakeupSignal
                 if (arm == Idle || Volatile.Read(ref _owner._state) != arm)
                     return;
 
-                // An earlier queued callback owns no part of the installed
-                // one-shot. Leave that timer in the queue rather than rearm it.
+                // Reject delivery before the current lower bound without rearming.
+                // An older callback at or after it may request this batch's flush.
+                // This only wakes the pump; completion and leases belong to flush.
                 if (unchecked(ReadTimerMilliseconds() - _earliestDueMilliseconds) < 0)
                     return;
 

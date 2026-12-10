@@ -56,6 +56,41 @@ public sealed class ReusablePositiveDeadlineTests
                 "a stale callback at 4 ms must leave the genuine one-shot installed");
             clock.AdvanceScheduledTimers(TimeSpan.FromMilliseconds(3));
             Ensure(wait.IsCompleted && !await wait, "the genuine callback at 7 ms must not be discarded");
+            await VerifyOldCallbackCanWakeOneDueBatchButNotItsSuccessorAsync();
+        }
+        finally
+        {
+            signal.DisposeReusablePositiveWait();
+        }
+    }
+
+    private static async Task VerifyOldCallbackCanWakeOneDueBatchButNotItsSuccessorAsync()
+    {
+        var delay = TimeSpan.FromMilliseconds(5);
+        var clock = new SharpLinkTimerChangeRaceTests.AdvancingOnChangeTimeProvider(
+            TimeSpan.FromMilliseconds(2), changeNumber: 1);
+        var signal = new WakeupSignal();
+        long ReadMilliseconds() => clock.GetTimestamp() / TimeSpan.TicksPerMillisecond;
+        try
+        {
+            var current = signal.WaitForReusablePositiveAsync(clock, delay, ReadMilliseconds);
+            Ensure(clock.EarliestTimerTimestamp == TimeSpan.FromMilliseconds(7).Ticks,
+                "Change samples at t=2, two milliseconds after the lower-bound sample");
+            // An older delivery at t=6 is after the t=5 lower bound but before installed t=7.
+            clock.FireAfterAdvancingWithoutTimers(TimeSpan.FromMilliseconds(4));
+            Ensure(current.IsCompleted && !await current && clock.FiniteChangeCount == 1,
+                "the lower bound permits this wake without moving the installed one-shot");
+
+            var next = signal.WaitForReusablePositiveAsync(clock, delay, ReadMilliseconds);
+            Ensure(clock.EarliestTimerTimestamp == TimeSpan.FromMilliseconds(11).Ticks,
+                "the successor started at t=6 and has its own t=11 lower bound");
+            // Model delivery of the previous arm's actual t=7 callback after the re-arm.
+            clock.FireAfterAdvancingWithoutTimers(TimeSpan.FromMilliseconds(1));
+            Ensure(!next.IsCompleted && clock.FiniteChangeCount == 2 &&
+                clock.EarliestTimerTimestamp == TimeSpan.FromMilliseconds(11).Ticks,
+                "the prior scheduled callback can neither wake nor rearm the successor");
+            clock.AdvanceScheduledTimers(TimeSpan.FromMilliseconds(4));
+            Ensure(next.IsCompleted && !await next, "the successor wakes at its own due point");
         }
         finally
         {
