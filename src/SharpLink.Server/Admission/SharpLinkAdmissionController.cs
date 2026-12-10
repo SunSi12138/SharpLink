@@ -705,7 +705,7 @@ internal sealed class AdmissionRequest(
                     }
                     catch (OutOfMemoryException)
                     {
-                        ReleaseGrantsAfterAttemptStorageFailure(currentSuppliedLease, index, null, -1);
+                        RollbackAfterRetentionStorageFailure(null, 0, currentSuppliedLease, index);
                         throw;
                     }
                 }
@@ -783,8 +783,7 @@ internal sealed class AdmissionRequest(
                     }
                     catch (OutOfMemoryException)
                     {
-                        try { DisposeAttemptLeases(leases, index + 1, retainedLeases); }
-                        finally { ReleaseSuppliedAndRequestAfterStorageFailure(index, currentSuppliedLease, suppliedIndex); }
+                        RollbackAfterRetentionStorageFailure(leases, index + 1, currentSuppliedLease, suppliedIndex);
                         throw;
                     }
                 }
@@ -845,23 +844,50 @@ internal sealed class AdmissionRequest(
         }
         finally
         {
-            ReleaseSuppliedAndRequestAfterStorageFailure(index, suppliedLease, suppliedIndex);
+            try
+            {
+                if (suppliedLease is not null && suppliedIndex > index &&
+                    !ReferenceEquals(_retainedLeases?[suppliedIndex], suppliedLease))
+                    suppliedLease.Dispose();
+            }
+            finally
+            {
+                Dispose();
+            }
         }
     }
 
-    private void ReleaseSuppliedAndRequestAfterStorageFailure(
-        int index, RateLimitLease? suppliedLease, int suppliedIndex)
+    private void RollbackAfterRetentionStorageFailure(
+        RateLimitLease?[]? attempt, int recordedCount, RateLimitLease? suppliedLease, int suppliedIndex)
     {
-        try
+        // The ordinary rollback is unchanged. Preserve the original storage OOM,
+        // and do not let a second failure while returning one grant leak the rest.
+        var retained = _retainedLeases;
+        if (attempt is not null)
         {
-            if (suppliedLease is not null && suppliedIndex > index &&
-                !ReferenceEquals(_retainedLeases?[suppliedIndex], suppliedLease))
-                suppliedLease.Dispose();
+            for (var index = recordedCount - 1; index >= 0; index--)
+            {
+                var lease = attempt[index];
+                attempt[index] = null;
+                if (!ReferenceEquals(retained?[index], lease))
+                    DisposeAfterRetentionFailure(lease);
+            }
         }
-        finally
+        if (suppliedLease is not null && suppliedIndex >= recordedCount &&
+            !ReferenceEquals(retained?[suppliedIndex], suppliedLease))
+            DisposeAfterRetentionFailure(suppliedLease);
+        if (retained is not null)
         {
-            Dispose();
+            for (var index = retained.Length - 1; index >= 0; index--)
+                DisposeAfterRetentionFailure(Interlocked.Exchange(ref retained[index], null));
         }
+        DisposeAfterRetentionFailure(Interlocked.Exchange(ref _partition, null));
+    }
+
+    private static void DisposeAfterRetentionFailure(IDisposable? owner)
+    {
+        try { owner?.Dispose(); }
+        catch (Exception) { /* Keep the original storage OOM and continue returning ownership. */ }
     }
 
     private static void DisposeAttemptLeases(
