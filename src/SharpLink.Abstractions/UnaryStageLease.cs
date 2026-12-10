@@ -131,7 +131,7 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
             var stages = _stages!;
             pending = stage == stages.Length
                 ? _terminal.InvokeAsync(request)
-                : stages[stage].InvokeAsync<TRequest, TResponse>(request, _context, new(this, version, stage));
+                : stages[stage].InvokeAsync<TRequest, TResponse>(request, in _context, new(this, version, stage));
             completed = pending.IsCompleted;
             if (completed)
                 result = TransformResponse(stage, pending.GetAwaiter().GetResult());

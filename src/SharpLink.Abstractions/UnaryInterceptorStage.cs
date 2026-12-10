@@ -67,7 +67,7 @@ internal readonly struct UnaryInterceptorStage
             : ((ClosedUnaryInterceptorStage)_interceptor).Transform(result, context);
 
     internal ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
-        TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+        TRequest request, scoped in SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         => _kind switch
         {
             Kind.Typed => ((ISharpLinkInterceptor)_interceptor).InvokeAsync(request, context, next),
