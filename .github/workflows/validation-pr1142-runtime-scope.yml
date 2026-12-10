@@ -1,0 +1,24 @@
+name: Temporary PR 1142 runtime Call DI with physical scope drain
+on:
+  push:
+    branches: [validation/pr1142-runtime-scope-71b335e7]
+permissions:
+  contents: read
+jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Build exact product with temporary runtime fixture
+        run: dotnet build -c Release --framework net10.0 test/SharpLink.IntegrationTests
+      - name: Eligible noncollectible runtime module (isolated test process)
+        run: >-
+          dotnet run -c Release --no-build --framework net10.0
+          --project test/SharpLink.IntegrationTests -- --treenode-filter "/*/*/RuntimeAssemblyIntegrationTests/NonCollectibleRuntimeScopeShouldHoldOwnerAsync"
+      - name: Actual collectible module stays on old route (isolated test process)
+        if: always()
+        run: >-
+          dotnet run -c Release --no-build --framework net10.0
+          --project test/SharpLink.IntegrationTests -- --treenode-filter "/*/*/RuntimeAssemblyIntegrationTests/CollectibleRuntimeScopeShouldKeepFallbackAsync"

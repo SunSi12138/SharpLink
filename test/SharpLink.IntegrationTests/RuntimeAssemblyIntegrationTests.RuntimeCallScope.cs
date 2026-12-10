@@ -4,9 +4,15 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 {
     [Test]
     [NotInParallel]
-    [Arguments(false)]
-    [Arguments(true)]
-    public async Task RuntimeCallScopeShouldHoldModuleUntilPhysicalDisposal(bool collectible)
+    public Task NonCollectibleRuntimeScopeShouldHoldOwnerAsync()
+        => RuntimeCallScopeShouldHoldModuleUntilPhysicalDisposal(false);
+
+    [Test]
+    [NotInParallel]
+    public Task CollectibleRuntimeScopeShouldKeepFallbackAsync()
+        => RuntimeCallScopeShouldHoldModuleUntilPhysicalDisposal(true);
+
+    private static async Task RuntimeCallScopeShouldHoldModuleUntilPhysicalDisposal(bool collectible)
     {
         await using var harness = await DynamicHarness.CreateAsync();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(12));
