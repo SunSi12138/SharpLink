@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace SharpLink.Abstractions;
 
 internal static partial class SharpLinkTimer
@@ -21,6 +23,8 @@ internal static partial class SharpLinkTimer
         await Task.Delay(delay, timeProvider, cancellationToken).ConfigureAwait(false);
     }
 
+    // This deadline-aware result is directly awaited once by the private Retry wrapper.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal static async ValueTask<bool> DelayAsync(
         TimeSpan delay,
         RpcDeadline deadline,
@@ -208,7 +212,14 @@ internal static partial class SharpLinkTimer
                 this,
                 Timeout.InfiniteTimeSpan,
                 Timeout.InfiniteTimeSpan);
-            ArmFromAbsoluteDeadline();
+            try { ArmFromAbsoluteDeadline(); }
+            catch (Exception armFailure)
+            {
+                // The caller's using declaration cannot own a failed constructor.
+                try { _timer.Dispose(); }
+                catch (Exception disposeFailure) { throw new AggregateException(armFailure, disposeFailure); }
+                throw;
+            }
         }
 
         internal Task Completion => _completion.Task;

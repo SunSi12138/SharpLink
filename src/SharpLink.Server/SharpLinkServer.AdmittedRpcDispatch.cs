@@ -66,14 +66,15 @@ internal sealed partial class SharpLinkServer
                 return responseSend;
             }
 
-            var admission = TryReserveCall(connection, mayDecode: isCompressed, out var requestPermit);
-            if (admission != ServerCallAdmissionResult.Acquired || requestPermit is null)
+            var reusePlainPermit = !isCompressed && facts.Descriptor.Kind == RpcMethodKind.Unary;
+            var admission = _callAdmission.TryReserveDispatchCall(
+                connection, mayDecode: isCompressed, reusePlainPermit, out var requestOwner);
+            if (admission != ServerCallAdmissionResult.Acquired)
             {
                 if (admittedCallState is not null)
                     ReleasePendingAdmissionState(session, requestCancellationMap, requestId, admittedCallState);
                 return SendCallReservationRejectionAsync(connection, requestId, admission);
             }
-            var requestOwner = new ServerDispatchPermit(requestPermit);
 
             if (isCompressed && ShouldUsePersistentDecode(flags, payload))
             {
