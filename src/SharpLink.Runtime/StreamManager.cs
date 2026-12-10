@@ -646,12 +646,37 @@ internal sealed partial class StreamManager
 
     private sealed partial class RequestDispatchers
     {
+        private const ushort FirstInputStreamId = 1;
         private DispatcherEntry? _defaultDispatcher;
-        private readonly Lock _gate = new();
-        // Stream 0 already uses the inline slot. Allocate the named dictionary
-        // only when the first nonzero route is actually registered.
-        // Named-route operations remain protected by the existing registry gate.
-        private Dictionary<ushort, DispatcherEntry>? _byStreamId;
+        private object NamedRouteGate => this;
+
+        // The first generated input is stream 1. Keep it in the existing field
+        // without a dictionary until another named route needs one. The default
+        // stream still uses its own lock-free slot; named routes use this monitor.
+        private object? _namedRoutes;
+
+        private DispatcherEntry? GetNamedUnderGate(ushort streamId)
+        {
+            if (streamId == FirstInputStreamId && _namedRoutes is DispatcherEntry first)
+                return first;
+            return (_namedRoutes as Dictionary<ushort, DispatcherEntry>)?.GetValueOrDefault(streamId);
+        }
+
+        private DispatcherEntry? RemoveNamedUnderGate(ushort streamId, DispatcherEntry? expected = null)
+        {
+            if (_namedRoutes is Dictionary<ushort, DispatcherEntry> named)
+            {
+                if (expected is not null && !ReferenceEquals(named.GetValueOrDefault(streamId), expected))
+                    return null;
+                return named.Remove(streamId, out var entry) ? entry : null;
+            }
+
+            if (streamId != FirstInputStreamId || _namedRoutes is not DispatcherEntry first ||
+                (expected is not null && !ReferenceEquals(first, expected)))
+                return null;
+            _namedRoutes = null;
+            return first;
+        }
 
         public bool TryRegister(ushort streamId, IStreamDispatcher dispatcher)
         {
@@ -661,11 +686,28 @@ internal sealed partial class StreamManager
                 return Interlocked.CompareExchange(ref _defaultDispatcher, entry, null) is null;
             }
 
-            lock (_gate)
+            lock (NamedRouteGate)
             {
-                if (_byStreamId?.ContainsKey(streamId) == true)
+                if (GetNamedUnderGate(streamId) is not null)
                     return false;
-                (_byStreamId ??= []).Add(streamId, new DispatcherEntry(dispatcher));
+                var entry = new DispatcherEntry(dispatcher);
+                if (_namedRoutes is null && streamId == FirstInputStreamId)
+                {
+                    _namedRoutes = entry;
+                    return true;
+                }
+                if (_namedRoutes is not Dictionary<ushort, DispatcherEntry> named)
+                {
+                    named = new();
+                    if (_namedRoutes is DispatcherEntry first)
+                        named.Add(FirstInputStreamId, first);
+                    named.Add(streamId, entry);
+                    _namedRoutes = named;
+                }
+                else
+                {
+                    named.Add(streamId, entry);
+                }
                 return true;
             }
         }
@@ -699,10 +741,10 @@ internal sealed partial class StreamManager
 
             DispatcherEntry? acquiredEntry;
             PreAdmissionStreamDispatcher? acquiredPreAdmission;
-            lock (_gate)
+            lock (NamedRouteGate)
             {
-                if (_byStreamId is null || !_byStreamId.TryGetValue(streamId, out var entry) ||
-                    entry.Dispatcher is not PreAdmissionStreamDispatcher preAdmission ||
+                var entry = GetNamedUnderGate(streamId);
+                if (entry?.Dispatcher is not PreAdmissionStreamDispatcher preAdmission ||
                     !entry.TryAcquire())
                 {
                     return false;
@@ -751,10 +793,10 @@ internal sealed partial class StreamManager
 
             DispatcherEntry? acquiredEntry;
             PreAdmissionStreamDispatcher? acquiredPreAdmission;
-            lock (_gate)
+            lock (NamedRouteGate)
             {
-                if (_byStreamId is null || !_byStreamId.TryGetValue(streamId, out var entry) ||
-                    entry.Dispatcher is not PreAdmissionStreamDispatcher preAdmission ||
+                var entry = GetNamedUnderGate(streamId);
+                if (entry?.Dispatcher is not PreAdmissionStreamDispatcher preAdmission ||
                     !entry.TryAcquire())
                 {
                     return false;
@@ -793,9 +835,10 @@ internal sealed partial class StreamManager
             }
 
             DispatcherEntry? acquiredEntry;
-            lock (_gate)
+            lock (NamedRouteGate)
             {
-                if (_byStreamId is null || !_byStreamId.TryGetValue(streamId, out var entry) || !entry.TryAcquire())
+                var entry = GetNamedUnderGate(streamId);
+                if (entry is null || !entry.TryAcquire())
                     return false;
                 acquiredEntry = entry;
             }
@@ -828,10 +871,10 @@ internal sealed partial class StreamManager
                 return false;
             }
 
-            lock (_gate)
+            lock (NamedRouteGate)
             {
-                if (_byStreamId is not null && _byStreamId.TryGetValue(streamId, out var found) &&
-                    found.Dispatcher is PreAdmissionStreamDispatcher preAdmission &&
+                var found = GetNamedUnderGate(streamId);
+                if (found?.Dispatcher is PreAdmissionStreamDispatcher preAdmission &&
                     preAdmission.TryCompleteAndRetain(exception))
                 {
                     entry = found;
@@ -853,11 +896,9 @@ internal sealed partial class StreamManager
                 dispatcher = found!;
                 return found is not null;
             }
-            lock (_gate)
+            lock (NamedRouteGate)
             {
-                var found = _byStreamId is not null && _byStreamId.TryGetValue(streamId, out var entry)
-                    ? entry.Dispatcher as PreAdmissionStreamDispatcher
-                    : null;
+                var found = GetNamedUnderGate(streamId)?.Dispatcher as PreAdmissionStreamDispatcher;
                 dispatcher = found!;
                 return found is not null;
             }
@@ -874,11 +915,9 @@ internal sealed partial class StreamManager
                 dispatcher = found!;
                 return found is not null;
             }
-            lock (_gate)
+            lock (NamedRouteGate)
             {
-                var found = _byStreamId is not null && _byStreamId.TryGetValue(streamId, out var entry)
-                    ? entry.Dispatcher as DiscardingStreamDispatcher
-                    : null;
+                var found = GetNamedUnderGate(streamId)?.Dispatcher as DiscardingStreamDispatcher;
                 dispatcher = found!;
                 return found is not null;
             }
@@ -888,10 +927,14 @@ internal sealed partial class StreamManager
         {
             if (streamId != 0)
             {
-                lock (_gate)
+                lock (NamedRouteGate)
                 {
-                    if (_byStreamId is not null && _byStreamId.TryGetValue(streamId, out entry!) && entry.TryAcquire())
+                    var namedEntry = GetNamedUnderGate(streamId);
+                    if (namedEntry is not null && namedEntry.TryAcquire())
+                    {
+                        entry = namedEntry;
                         return true;
+                    }
                     entry = null!;
                     return false;
                 }
@@ -924,9 +967,9 @@ internal sealed partial class StreamManager
                 return true;
             }
 
-            lock (_gate)
+            lock (NamedRouteGate)
             {
-                if (_byStreamId is not null && _byStreamId.Remove(streamId, out var removed))
+                if (RemoveNamedUnderGate(streamId) is { } removed)
                 {
                     removed.Close();
                     entry = removed;
@@ -947,16 +990,22 @@ internal sealed partial class StreamManager
                 entries.Add(new RequestDrainEntry(0, defaultDispatcher));
             }
 
-            lock (_gate)
+            lock (NamedRouteGate)
             {
-                if (_byStreamId is not null)
+                if (_namedRoutes is DispatcherEntry first)
                 {
-                    foreach (var pair in _byStreamId)
+                    first.Close();
+                    entries.Add(new RequestDrainEntry(FirstInputStreamId, first));
+                    _namedRoutes = null;
+                }
+                else if (_namedRoutes is Dictionary<ushort, DispatcherEntry> named)
+                {
+                    foreach (var pair in named)
                     {
                         pair.Value.Close();
                         entries.Add(new RequestDrainEntry(pair.Key, pair.Value));
                     }
-                    _byStreamId.Clear();
+                    named.Clear();
                 }
             }
             return [.. entries];
@@ -972,19 +1021,33 @@ internal sealed partial class StreamManager
             }
             var count = defaultDispatcher is null ? 0 : 1;
 
-            DispatcherEntry[] entries;
-            lock (_gate)
+            DispatcherEntry? first = null;
+            DispatcherEntry[] entries = [];
+            lock (NamedRouteGate)
             {
-                count += _byStreamId?.Count ?? 0;
-                entries = _byStreamId is null ? [] : [.. _byStreamId.Values];
-                _byStreamId?.Clear();
+                if (_namedRoutes is DispatcherEntry inline)
+                {
+                    first = inline;
+                    _namedRoutes = null;
+                }
+                else if (_namedRoutes is Dictionary<ushort, DispatcherEntry> named)
+                {
+                    entries = [.. named.Values];
+                    named.Clear();
+                }
             }
-            for (var index = 0; index < entries.Length; index++)
+            if (first is not null)
             {
-                entries[index].Close();
-                CompleteEntry(entries[index], exception, ref failures);
+                first.Close();
+                CompleteEntry(first, exception, ref failures);
+                count++;
             }
-            return count;
+            foreach (var entry in entries)
+            {
+                entry.Close();
+                CompleteEntry(entry, exception, ref failures);
+            }
+            return count + entries.Length;
         }
 
         private static void CompleteEntry(
@@ -1016,8 +1079,9 @@ internal sealed partial class StreamManager
             {
                 if (Volatile.Read(ref _defaultDispatcher) is not null)
                     return false;
-                lock (_gate)
-                    return _defaultDispatcher is null && (_byStreamId is null || _byStreamId.Count == 0);
+                lock (NamedRouteGate)
+                    return _defaultDispatcher is null &&
+                        _namedRoutes is null or Dictionary<ushort, DispatcherEntry> { Count: 0 };
             }
         }
     }

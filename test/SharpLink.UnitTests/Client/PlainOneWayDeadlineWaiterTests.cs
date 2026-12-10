@@ -11,15 +11,13 @@ public sealed class PlainOneWayDeadlineWaiterTests
     {
         var clock = new ManualTimeProvider();
         using var waiter = new PlainOneWayDeadlineWaiter(clock);
-        var first = Source();
-        Require(Start(waiter, clock, first.Task, 10, out var wait));
-        first.SetResult(true);
-        Require(!Start(waiter, clock, Source().Task, 10, out _));
+        var wait = Start(waiter, clock, 10);
+        Complete(waiter);
+        Require(!Reserve(waiter, clock, 10));
         await wait.AsTask().WaitAsync(TimeSpan.FromSeconds(3));
 
-        var next = Source();
-        Require(Start(waiter, clock, next.Task, 12, out var nextWait));
-        next.SetResult(true);
+        var nextWait = Start(waiter, clock, 12);
+        Complete(waiter);
         await nextWait.AsTask().WaitAsync(TimeSpan.FromSeconds(3));
         Require(clock.CreatedTimerCount == 1);
     }
@@ -29,19 +27,17 @@ public sealed class PlainOneWayDeadlineWaiterTests
     {
         var clock = new ManualTimeProvider();
         using var waiter = new PlainOneWayDeadlineWaiter(clock);
-        var first = Source();
-        Require(Start(waiter, clock, first.Task, 5, out var firstWait));
-        first.SetResult(true);
+        var firstWait = Start(waiter, clock, 5);
+        Complete(waiter);
         await firstWait.AsTask().WaitAsync(TimeSpan.FromSeconds(3));
 
-        var next = Source();
-        Require(Start(waiter, clock, next.Task, 10, out var nextWait));
+        var nextWait = Start(waiter, clock, 10);
         clock.Advance(TimeSpan.FromSeconds(5));
         Require(!nextWait.IsCompleted);
         Require(clock.EarliestTimerTimestamp == TimeSpan.FromSeconds(10).Ticks);
         clock.Advance(TimeSpan.FromSeconds(5));
         await ExpectTimeout(nextWait);
-        next.SetResult(true);
+        Complete(waiter);
     }
 
     [Test]
@@ -49,15 +45,14 @@ public sealed class PlainOneWayDeadlineWaiterTests
     {
         var clock = new ManualTimeProvider();
         using var waiter = new PlainOneWayDeadlineWaiter(clock);
-        var emission = Source();
-        Require(Start(waiter, clock, emission.Task, 5, out var wait));
+        var wait = Start(waiter, clock, 5);
         clock.Advance(TimeSpan.FromSeconds(5));
         await ExpectTimeout(wait);
-        Require(!Start(waiter, clock, Source().Task, 10, out _));
+        Require(!Reserve(waiter, clock, 10));
 
         waiter.Dispose();
         Require(clock.ActiveTimerCount == 1);
-        emission.SetException(new InvalidOperationException("late physical failure"));
+        Complete(waiter, new InvalidOperationException("late physical failure"));
         await clock.WaitForTimersDrainedAsync().WaitAsync(TimeSpan.FromSeconds(3));
         Require(clock.ActiveTimerCount == 0);
     }
@@ -67,14 +62,13 @@ public sealed class PlainOneWayDeadlineWaiterTests
     {
         var clock = new ManualTimeProvider();
         using var waiter = new PlainOneWayDeadlineWaiter(clock);
-        var emission = Source();
-        Require(Start(waiter, clock, emission.Task, 10, out var wait));
+        var wait = Start(waiter, clock, 10);
         waiter.Dispose();
-        Require(!Start(waiter, clock, Source().Task, 5, out _));
+        Require(!Reserve(waiter, clock, 5));
         Require(clock.ActiveTimerCount == 1);
 
         var failure = new InvalidOperationException("pump closed");
-        emission.SetException(failure);
+        Complete(waiter, failure);
         try
         {
             await wait.AsTask().WaitAsync(TimeSpan.FromSeconds(3));
@@ -87,12 +81,74 @@ public sealed class PlainOneWayDeadlineWaiterTests
         await clock.WaitForTimersDrainedAsync().WaitAsync(TimeSpan.FromSeconds(3));
     }
 
-    private static TaskCompletionSource<bool> Source()
-        => new(TaskCreationOptions.RunContinuationsAsynchronously);
+    [Test]
+    public void RejectedReservationDoesNotArmATimerOrLeaveTheSlotOwned()
+    {
+        var clock = new ManualTimeProvider();
+        using var waiter = new PlainOneWayDeadlineWaiter(clock);
 
-    private static bool Start(PlainOneWayDeadlineWaiter waiter, ManualTimeProvider clock, Task task,
-        int seconds, out ValueTask wait)
-        => waiter.TryWait(task, RpcDeadline.Create(TimeSpan.FromSeconds(seconds), clock), out wait);
+        Require(Reserve(waiter, clock, 5));
+        Require(clock.EarliestTimerTimestamp == long.MaxValue);
+        clock.Advance(TimeSpan.FromSeconds(5));
+        waiter.SkipWait(frameAccepted: false);
+
+        Require(Reserve(waiter, clock, 10));
+        waiter.SkipWait(frameAccepted: false);
+        Require(clock.CreatedTimerCount == 1);
+    }
+
+    [Test]
+    public void AcceptedFrameAbandonedBeforeWaitRetainsTheSlotUntilPhysicalCompletion()
+    {
+        var clock = new ManualTimeProvider();
+        using var waiter = new PlainOneWayDeadlineWaiter(clock);
+
+        Require(Reserve(waiter, clock, 5));
+        clock.Advance(TimeSpan.FromSeconds(5));
+        waiter.SkipWait(frameAccepted: true);
+        Require(!Reserve(waiter, clock, 10));
+        Complete(waiter, new InvalidOperationException("transport closed"));
+        Require(Reserve(waiter, clock, 10));
+        waiter.SkipWait(frameAccepted: false);
+    }
+
+    [Test]
+    public async Task PhysicalCompletionBeforeWaitPreservesTheResultUntilItIsConsumed()
+    {
+        var clock = new ManualTimeProvider();
+        using var waiter = new PlainOneWayDeadlineWaiter(clock);
+        Require(Reserve(waiter, clock, 5));
+        var failure = new IOException("pump faulted before the client began awaiting");
+        Complete(waiter, failure);
+        Require(!Reserve(waiter, clock, 10));
+
+        var wait = waiter.WaitForAcceptedFrameAsync();
+        Require(wait.IsCompleted);
+        try
+        {
+            await wait;
+            throw new Exception("Expected the already-observed transport fault");
+        }
+        catch (IOException exception) when (ReferenceEquals(exception, failure))
+        {
+        }
+
+        Require(Reserve(waiter, clock, 10));
+        waiter.SkipWait(frameAccepted: false);
+        Require(clock.EarliestTimerTimestamp == long.MaxValue);
+    }
+
+    private static bool Reserve(PlainOneWayDeadlineWaiter waiter, ManualTimeProvider clock, int seconds)
+        => waiter.TryReserve(RpcDeadline.Create(TimeSpan.FromSeconds(seconds), clock));
+
+    private static ValueTask Start(PlainOneWayDeadlineWaiter waiter, ManualTimeProvider clock, int seconds)
+    {
+        Require(Reserve(waiter, clock, seconds));
+        return waiter.WaitForAcceptedFrameAsync();
+    }
+
+    private static void Complete(PlainOneWayDeadlineWaiter waiter, Exception? exception = null)
+        => ((IFrameFlushCompletion)waiter).Complete(exception);
 
     private static async Task ExpectTimeout(ValueTask wait)
     {
