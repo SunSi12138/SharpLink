@@ -99,7 +99,7 @@ public sealed class GlobalUnaryInterceptorTests
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var caller = new CancellationTokenSource();
         var source = new PendingReply();
-        var capture = new CaptureFirstContinuation();
+        var capture = new CaptureFirstContinuation(verifyAmbient: true);
         var service = new GlobalUnaryProbe { FirstReply = source.Start };
         var serverBuilder = SharpLinkServerBuilder.Create()
             .ReplaceService<IGlobalUnaryProbe>(service).AddUnaryInterceptor(new CaptureFirstContinuation());
@@ -115,6 +115,7 @@ public sealed class GlobalUnaryInterceptorTests
         var pending = prepared.Service.EchoAsync(7, cancellationToken: cancel ? caller.Token : default);
         try
         {
+            Check(capture.Ambient.Value == 0, "the stage does not change the caller's ambient context");
             await source.Registered.Task.WaitAsync(guard.Token);
             Check(!pending.IsCompleted, "the generated call is actually waiting on the service source");
             if (cancel)
@@ -130,10 +131,14 @@ public sealed class GlobalUnaryInterceptorTests
         }
         finally { source.Complete(17); }
         await source.Consumed.Task.WaitAsync(guard.Token);
+        Check(await capture.AmbientAfterNext.Task.WaitAsync(guard.Token) == 19,
+            "the actual interceptor continuation keeps its ambient context");
 
         // Keep the first successful receipt unread while new calls use the same generated path.
         for (var i = 1; i <= 16; i++)
             Check(await prepared.Service.EchoAsync(i) == i, "later invocations get only their own results");
+        Check(((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0,
+            "physical and logical cleanup do not wait for the caller to read the earlier result");
         if (!cancel)
             Check(await pending == 17, "the previous receipt remains valid after the next calls");
         Check(source.Consumptions == 1, "the original pending source is consumed once, including after cancellation");
@@ -209,15 +214,28 @@ public sealed class GlobalUnaryInterceptorTests
         }
     }
 
-    private sealed class CaptureFirstContinuation : ISharpLinkUnaryInterceptor
+    private sealed class CaptureFirstContinuation(bool verifyAmbient = false) : ISharpLinkUnaryInterceptor
     {
         internal Action? InvokeOldNext;
+        internal AsyncLocal<int> Ambient { get; } = new();
+        internal TaskCompletionSource<int> AmbientAfterNext { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
             TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
-            InvokeOldNext ??= () => _ = next.InvokeAsync(request);
-            return next.InvokeAsync(request);
+            if (InvokeOldNext is not null)
+                return next.InvokeAsync(request);
+            InvokeOldNext = () => _ = next.InvokeAsync(request);
+            if (!verifyAmbient)
+                return next.InvokeAsync(request);
+            Ambient.Value = 19;
+            return ReadAmbientAsync(next.InvokeAsync(request));
+        }
+
+        private async ValueTask<T> ReadAmbientAsync<T>(ValueTask<T> pending)
+        {
+            try { return await pending.ConfigureAwait(false); }
+            finally { AmbientAfterNext.TrySetResult(Ambient.Value); }
         }
     }
 

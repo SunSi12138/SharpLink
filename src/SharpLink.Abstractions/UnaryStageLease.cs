@@ -125,6 +125,12 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
                 ? _terminal.InvokeAsync(request)
                 : stages[stage].InvokeAsync<TRequest, TResponse>(request, _context, new(this, version, stage));
             completed = pending.IsCompleted;
+            if (!completed && stage == stages.Length && _detachedResults && CanPool &&
+                !_context.Call.Deadline.HasValue && !_context.CancellationToken.CanBeCanceled)
+            {
+                pending = AwaitPooledTerminalAsync(pending);
+                completed = pending.IsCompleted;
+            }
             if (completed)
                 result = pending.GetAwaiter().GetResult();
         }
@@ -148,6 +154,13 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
         }
         return receipt.Attach(this, stage, pending, detached: false);
     }
+
+    // The transport still dispatches asynchronously. Register the compiler's work item
+    // instead of an Action that the transport must wrap on every completion. Only this
+    // chain consumes the bridge result, including when the caller discards its result.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private static async ValueTask<TResponse> AwaitPooledTerminalAsync(ValueTask<TResponse> pending)
+        => await pending.ConfigureAwait(false);
 
     private ValueTask<TResponse> CompleteInline(int stage, TResponse result, Exception? failure)
     {
