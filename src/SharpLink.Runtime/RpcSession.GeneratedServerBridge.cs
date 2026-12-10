@@ -58,9 +58,10 @@ internal sealed partial class RpcSession
                 var exactSizeCodec = codec as IRpcSizedCodec<T>;
                 if (exactSizeCodec is not null && !exactSizeCodec.CanExactSize)
                     exactSizeCodec = null;
-                var allowSizedCreditSlot = exactSizeCodec is not null && SizedOutputCreditSlotEligibility<T>.Enabled &&
-                    IsPlainTcp && CompressionProfile is null && !codec.GetType().IsCollectible &&
-                    stream is IGeneratedOutputCreditRegistration { IsStaticRegistration: true };
+                var outputRegistration = exactSizeCodec is not null && SizedOutputCreditSlotEligibility<T>.Enabled &&
+                    IsPlainTcp && CompressionProfile is null && !codec.GetType().IsCollectible
+                    ? stream as IGeneratedOutputCreditRegistration
+                    : null;
 
                 while (true)
                 {
@@ -109,7 +110,7 @@ internal sealed partial class RpcSession
 
                     var send = SendGeneratedStreamChunkAsync(
                         requestId, streamId, item, codec, exactSizeCodec,
-                        deadline, deadlineTimeProvider, lifetimeCancellation.Token, allowSizedCreditSlot);
+                        deadline, deadlineTimeProvider, lifetimeCancellation.Token, outputRegistration);
                     if (!deadline.HasValue || deadlineTimeProvider is null || send.IsCompletedSuccessfully)
                     {
                         await send.ConfigureAwait(false);
@@ -330,7 +331,7 @@ internal sealed partial class RpcSession
         RpcDeadline deadline,
         TimeProvider? deadlineTimeProvider,
         CancellationToken cancellationToken,
-        bool allowSizedCreditSlot)
+        IGeneratedOutputCreditRegistration? outputRegistration)
     {
         if (exactSizeCodec is not null &&
             exactSizeCodec.TryGetEncodedSize(item, out var knownEncodedBytes, out var sizedSnapshot))
@@ -345,7 +346,7 @@ internal sealed partial class RpcSession
                 cancellationToken,
                 deadline,
                 deadlineTimeProvider,
-                allowSizedCreditSlot);
+                outputRegistration);
         }
 
         return SendUnsizedStreamChunkAsync(
@@ -374,13 +375,17 @@ internal sealed partial class RpcSession
         CancellationToken cancellationToken,
         RpcDeadline deadline = default,
         TimeProvider? deadlineTimeProvider = null,
-        bool allowSizedCreditSlot = false)
+        IGeneratedOutputCreditRegistration? outputRegistration = null)
     {
         var creditBytes = Math.Max(1, encodedBytes);
         ValueTask credit;
         try
         {
-            credit = AcquireStreamSendCreditAsync(requestId, streamId, creditBytes, cancellationToken, allowSizedCreditSlot);
+            var controller = Volatile.Read(ref _protocolState).FlowController;
+            credit = controller is null
+                ? ValueTask.CompletedTask
+                : controller.AcquireSendCreditAsync(requestId, streamId, creditBytes, cancellationToken,
+                    allowSizedCreditSlot: false, outputRegistration);
         }
         catch (Exception failure)
         {

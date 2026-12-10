@@ -120,6 +120,15 @@ internal sealed partial class StreamFlowController
         int encodedBytes,
         CancellationToken cancellationToken,
         bool allowSizedCreditSlot = false)
+        => AcquireSendCreditAsync(requestId, streamId, encodedBytes, cancellationToken, allowSizedCreditSlot, null);
+
+    internal ValueTask AcquireSendCreditAsync(
+        long requestId,
+        ushort streamId,
+        int encodedBytes,
+        CancellationToken cancellationToken,
+        bool allowSizedCreditSlot,
+        IGeneratedOutputCreditRegistration? outputRegistration)
     {
         ValidateEncodedBytes(encodedBytes);
         cancellationToken.ThrowIfCancellationRequested();
@@ -157,7 +166,7 @@ internal sealed partial class StreamFlowController
         }
 
         return AcquireContendedSendCreditAsync(
-            key, state, expectedLease, encodedBytes, cancellationToken, allowSizedCreditSlot);
+            key, state, expectedLease, encodedBytes, cancellationToken, allowSizedCreditSlot, outputRegistration);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -167,9 +176,17 @@ internal sealed partial class StreamFlowController
         long expectedLease,
         int encodedBytes,
         CancellationToken cancellationToken,
-        bool allowSizedCreditSlot)
+        bool allowSizedCreditSlot,
+        IGeneratedOutputCreditRegistration? outputRegistration)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        // Taking a call lease can acquire another lock. Only resolve it after the
+        // fast grant misses and before rechecking this direction under the flow gate.
+        if (outputRegistration is not null)
+        {
+            allowSizedCreditSlot = outputRegistration.IsStaticRegistration;
+            cancellationToken.ThrowIfCancellationRequested();
+        }
         CreditWaiter waiter;
         CreditCompletionBatch ready;
         lock (_gate)

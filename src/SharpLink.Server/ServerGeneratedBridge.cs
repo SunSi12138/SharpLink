@@ -230,8 +230,11 @@ internal sealed class ServerGeneratedBridge(
         ServerGeneratedBridge bridge, long requestId, IAsyncEnumerable<T> stream)
         : OutputInvocationLifetime(bridge, requestId, stream), IAsyncEnumerable<T>, IGeneratedOutputCreditRegistration
     {
+        private bool? _staticCreditRegistration;
+
+        // One serialized output producer resolves the admitted generation at most once.
         bool IGeneratedOutputCreditRegistration.IsStaticRegistration
-            => Bridge.HasStaticOutputRegistration(RequestId);
+            => _staticCreditRegistration ??= Bridge.HasStaticOutputRegistration(RequestId);
 
         internal ValueTask PumpAsync(
             ushort streamId, IRpcCodec<T> codec, RpcMethodDescriptor method, CancellationToken cancellationToken)
