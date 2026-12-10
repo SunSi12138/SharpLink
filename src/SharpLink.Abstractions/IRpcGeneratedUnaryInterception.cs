@@ -108,9 +108,12 @@ public sealed partial class RpcGeneratedUnaryInterceptors
 
         var requests = includeLegacy ? _collectibleLegacyPlans! : _collectiblePlans!;
         var responses = requests.GetValue(request, static _ => new());
-        return responses.TryGetValue(response, out var cached)
-            ? cached : responses.GetValue(response, _ => BuildPlan(shape));
+        return responses.TryGetValue(response, out var cached) ? cached : AddCollectiblePlan(responses, shape);
     }
+
+    // Keep the closure for a weak-cache miss out of the ordinary shape lookup.
+    private UnaryInterceptorStage[] AddCollectiblePlan(ConditionalWeakTable<Type, UnaryInterceptorStage[]> plans, CallShape shape)
+        => plans.GetValue(shape.Response, _ => BuildPlan(shape));
 
     private UnaryInterceptorStage[] BuildPlan(CallShape shape)
     {
