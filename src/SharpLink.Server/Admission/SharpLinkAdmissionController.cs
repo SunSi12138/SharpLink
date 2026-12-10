@@ -409,21 +409,28 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                 return ValueTask.FromResult(AdmissionDecision.Reject("partition_capacity"));
         }
 
-        var request = CreateRequest(context, partitionLease);
+        var request = CreateRequest(context, partitionLease, out var singleRule);
         // A configured policy with no matching limiter still owns a logical permit until completion.
-        if (request is null)
+        if (request is null && singleRule is null)
             return ValueTask.FromResult(AdmissionDecision.Accept(
                 new AdmissionLease(_kernel, Array.Empty<RateLimitLease?>(), partition: null)));
 
-        if (request.TryAcquire(_kernel, out var lease, out var failedSlot))
+        var acquired = request is null
+            ? AdmissionSingleSlot.TryAcquire(_kernel, singleRule!.SingleSlot, null, null,
+                ref partitionLease, out var lease, out var failedSlot)
+            : request.TryAcquire(_kernel, out lease, out failedSlot);
+        if (acquired)
             return ValueTask.FromResult(AdmissionDecision.Accept(lease!));
 
         if (!allowQueue || _maxQueuedCalls == 0)
         {
-            request.Dispose();
+            request?.Dispose();
             return ValueTask.FromResult(AdmissionDecision.Reject(failedSlot.Reason, failedSlot.Scope));
         }
 
+        // Allocate the existing tracked request before acquiring queue accounting.
+        // Its descriptor storage is already owned by the immutable selected rule.
+        request ??= singleRule!.CreateSingleUnpartitionedRequest();
         if (!_kernel.TryReserveQueue(retainedBytes, _maxQueuedCalls, _maxQueuedBytes, out var queueReason))
         {
             request.Dispose();
@@ -456,7 +463,8 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
 
     private AdmissionRequest? CreateRequest(
         in AdmissionRequestContext context,
-        AdmissionPartitionLease? partitionLease)
+        AdmissionPartitionLease? partitionLease,
+        out AdmissionRuleRuntime? singleRule)
     {
         _contracts.TryGetValue(context.ContractId, out var contract);
         _methods.TryGetValue((context.ContractId, context.MethodId), out var method);
@@ -467,6 +475,13 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                     (contract?.SlotCount ?? 0) +
                     (method?.SlotCount ?? 0) +
                     (partitionLease?.Runtime.SlotCount ?? 0);
+        if (count == 1 && partitionLease is null)
+        {
+            singleRule = _global is { SlotCount: 1 } ? _global :
+                contract is { SlotCount: 1 } ? contract : method!;
+            return null;
+        }
+        singleRule = null;
         if (count == 0 && partitionLease is null)
             return null;
 
@@ -925,6 +940,11 @@ internal sealed class AdmissionRuleRuntime : IDisposable
     }
 
     internal int SlotCount => _slots.Length;
+
+    internal AdmissionLimiterSlot SingleSlot => _slots[0];
+
+    internal AdmissionRequest CreateSingleUnpartitionedRequest()
+        => new(_slots, 1, partition: null);
 
     // The captured generation owns the descriptors; the request still owns its leases.
     internal AdmissionRequest CreatePartitionRequest(AdmissionPartitionLease partition)
