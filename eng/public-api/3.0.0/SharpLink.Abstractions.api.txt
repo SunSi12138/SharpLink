@@ -323,6 +323,10 @@ namespace SharpLink.Abstractions
     {
         System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkAuthenticationResult> AuthenticateAsync(SharpLink.Abstractions.SharpLinkAuthenticationRequest request, System.Threading.CancellationToken cancellationToken);
     }
+    public interface ISharpLinkServerCallCapacityControl
+    {
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateCallCapacity(int maxConcurrentCallsPerConnection, int maxConcurrentCallsPerServer);
+    }
     public interface ISharpLinkServerInterceptor
     {
         System.Threading.Tasks.ValueTask InvokeAsync(SharpLink.Abstractions.SharpLinkServerInvocationContext context, SharpLink.Abstractions.SharpLinkServerInvocationDelegate next);

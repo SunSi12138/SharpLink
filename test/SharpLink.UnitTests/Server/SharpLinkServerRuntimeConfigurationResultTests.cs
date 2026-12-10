@@ -13,7 +13,8 @@ public sealed class SharpLinkServerRuntimeConfigurationResultTests
         await using var server = CreateCapacityServer(2, 4);
         var publicServer = (ISharpLinkServer)server;
 
-        var published = publicServer.TryUpdateCallCapacity(3, 6);
+        var capacity = (ISharpLinkServerCallCapacityControl)publicServer;
+        var published = capacity.TryUpdateCallCapacity(3, 6);
         Ensure(published.Succeeded,
             "valid call-capacity candidate should publish through the structured path");
         Ensure(server.MaxConcurrentCallsPerConnectionForDiagnostics == 3 &&

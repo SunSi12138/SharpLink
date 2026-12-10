@@ -35,6 +35,13 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
         ISharpLinkServer server = new CustomServer();
 
         var result = server.TryDisableAdmissionControl();
+
+        var capacity = server.TryUpdateCallCapacity(1, 1);
+        var invalidCapacity = CaptureException(() => server.TryUpdateCallCapacity(0, 1));
+        Ensure(capacity.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
+               invalidCapacity is ArgumentOutOfRangeException,
+            "call capacity validates primitive limits before reporting a custom opt-out");
+
         var flushResult = server.TryUpdateRpcSessionFlushPolicy(
             4096,
             TimeSpan.FromMilliseconds(5));

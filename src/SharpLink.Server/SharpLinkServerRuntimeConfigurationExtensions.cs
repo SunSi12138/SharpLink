@@ -29,9 +29,13 @@ public static class SharpLinkServerRuntimeConfigurationExtensions
         this ISharpLinkServer server,
         int maxConcurrentCallsPerConnection,
         int maxConcurrentCallsPerServer)
-        => GetRuntime(server) is { } runtime
-            ? runtime.TryUpdateCallCapacityCore(maxConcurrentCallsPerConnection, maxConcurrentCallsPerServer)
+    {
+        ArgumentNullException.ThrowIfNull(server);
+        ServerCallCapacityLimits.Validate(maxConcurrentCallsPerConnection, maxConcurrentCallsPerServer);
+        return server is ISharpLinkServerCallCapacityControl runtime
+            ? runtime.TryUpdateCallCapacity(maxConcurrentCallsPerConnection, maxConcurrentCallsPerServer)
             : Unsupported(nameof(TryUpdateCallCapacity));
+    }
 
     /// <summary>Attempts to publish pre-session connection-admission targets.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateConnectionAdmission(

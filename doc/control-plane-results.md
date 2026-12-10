@@ -63,6 +63,10 @@ Client 和 Server 使用同一个可选能力 `SharpLink.Runtime.ISharpLinkRpcSe
 
 Server 也使用生命周期边界：Stop 封口前成功提交完整代次，封口后返回 `LifecycleClosed` 而不改快照。相同模式不推进代次。已开始调用的 telemetry 捕获点、事件字段与基本模式的行为不变，普通 RPC 照常读已发布快照，不拿控制面锁。
 
+### Live active-RPC capacity
+
+可选的 `SharpLink.Abstractions.ISharpLinkServerCallCapacityControl` 只管理同时活跃的 RPC：每连接和全服务端两项上限作为一个不可变值原子更新。它不要求实现握手/连接 admission 或业务 admission policy。使用既有 `TryUpdateCallCapacity(perConnection, perServer)` 扩展时，先校验参数范围，未实现能力的合法请求返回 `UnsupportedByImplementation`。2.0.3 旧 `UpdateCallCapacity` 暂留为转发，同一份实现不会因降低上限取消已经获准的调用；Stop 封口后的拒绝不改变任一上限。
+
 ## Desired-session publication and rolling refresh
 
 Desired-session publication 同样遵循上述边界。`ISharpLinkServer.PublishDesiredSessionAsync(...)` 保留为 throwing convenience API；对 orchestration 来说，canonical path 是 `TryPublishDesiredSessionAsync(...)`，返回 `SharpLinkServerDesiredSessionPublicationResult`：
