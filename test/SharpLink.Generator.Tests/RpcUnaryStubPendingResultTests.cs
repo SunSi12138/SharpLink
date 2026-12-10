@@ -1,6 +1,8 @@
 using System;
 using System.Linq;
 using System.Threading.Tasks;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace SharpLink.Generator.Tests;
 
@@ -34,8 +36,27 @@ public partial class RpcAnalyzerTests
         EnsureGeneratorOutputCompiles(source, reference);
         var stub = RunGeneratorAndGetSources(source, reference)
             .Single(text => text.Contains("private sealed class __Stub_", StringComparison.Ordinal));
-        Ensure(CountOccurrences(stub, "if (__UnaryResultPool<int>.Enabled)") == 2 &&
-               CountOccurrences(stub, "__UnaryResultPool<int>.WriteAsync(") == 2 &&
+        const string ordinaryWrite = "__UnaryResultPool<int>.WriteAsync(pending,";
+        const string interceptedWrite = "__UnaryResultPool<int>.WriteAsync(__typedPending,";
+        var dispatchBodies = CSharpSyntaxTree.ParseText(stub).GetRoot().DescendantNodes()
+            .OfType<MethodDeclarationSyntax>()
+            .Where(method => method.Identifier.ValueText.StartsWith("__Invoke_", StringComparison.Ordinal))
+            .Select(method => method.Body!)
+            .ToArray();
+        var eligible = dispatchBodies.Where(body =>
+            body.ToString().Contains("__UnaryResultPool<int>.WriteAsync(", StringComparison.Ordinal)).ToArray();
+        Ensure(dispatchBodies.Length == 10 && eligible.Length == 2 &&
+               eligible.Any(body => body.ToString().Contains("impl.First(", StringComparison.Ordinal)) &&
+               eligible.Any(body => body.ToString().Contains("impl.Second(", StringComparison.Ordinal)) &&
+               eligible.All(body =>
+               {
+                   var text = body.ToString();
+                   return CountOccurrences(text, "if (__UnaryResultPool<int>.Enabled)") == 2 &&
+                          CountOccurrences(text, ordinaryWrite) == 1 &&
+                          CountOccurrences(text, interceptedWrite) == 1;
+               }) &&
+               CountOccurrences(stub, "__UnaryResultPool<int>.WriteAsync(") == 4 &&
+               CountOccurrences(stub, "private static class __UnaryResultPool<TResult>") == 1 &&
                CountOccurrences(stub, "PoolingAsyncValueTaskMethodBuilder") == 2 &&
                stub.Contains("!typeof(__UnaryResultPool<TResult>).IsCollectible", StringComparison.Ordinal) &&
                stub.Contains("ManualResetValueTaskSourceCore<bool>", StringComparison.Ordinal) &&
@@ -58,12 +79,19 @@ public partial class RpcAnalyzerTests
                CountOccurrences(stub, "__AwaitPooledClientStreamResultAsync_") == 2 &&
                stub.Contains("!typeof(__ClientStreamResultLifetime<TResult>).IsCollectible", StringComparison.Ordinal),
             "only the pending single-input ValueTask response reuses the compiler box; keep the collectible fallback");
-        const string sync = "if (pending.IsCompletedSuccessfully)";
-        var firstSync = stub.IndexOf(sync, StringComparison.Ordinal);
-        var firstResult = stub.IndexOf("var result = pending.Result;", StringComparison.Ordinal);
-        var firstPool = stub.IndexOf("if (__UnaryResultPool<int>.Enabled)", StringComparison.Ordinal);
-        Ensure(firstSync >= 0 && firstSync < firstResult && firstResult < firstPool,
-            "completed values stay on the existing direct response writer");
+        foreach (var body in eligible)
+        {
+            var branches = body.DescendantNodes().OfType<IfStatementSyntax>().ToArray();
+            var ordinary = branches.Single(branch => branch.Condition.ToString() == "pending.IsCompletedSuccessfully");
+            var intercepted = branches.Single(branch => branch.Condition.ToString() == "!__typedPending.IsCompletedSuccessfully");
+            Ensure(ordinary.Statement.ToString().Contains("var result = pending.Result;", StringComparison.Ordinal) &&
+                   ordinary.Else!.Statement.ToString().Contains(ordinaryWrite, StringComparison.Ordinal) &&
+                   intercepted.Statement.ToString().Contains(interceptedWrite, StringComparison.Ordinal) &&
+                   body.DescendantNodes().OfType<LocalDeclarationStatementSyntax>().Any(declaration =>
+                       declaration.SpanStart > intercepted.Span.End &&
+                       declaration.ToString() == "var result = __typedPending.GetAwaiter().GetResult();"),
+                "both Unary branches write completed values directly and reserve the shared owner for pending responses");
+        }
         return Task.CompletedTask;
     }
 }

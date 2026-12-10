@@ -7,6 +7,7 @@ using System.Text;
 using System.Threading.Tasks;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace SharpLink.Generator.Tests;
 
@@ -124,8 +125,20 @@ public interface IAbi4Service : SharpLink.Sdk.IService
         Ensure(stub.Contains("bridge.CreateInboundStream", StringComparison.Ordinal) &&
                stub.Contains("bridge.PumpOutboundStreamAsync", StringComparison.Ordinal),
             "inbound and outbound stream lifecycles must be delegated to Runtime");
-        Ensure(CountOccurrences(stub, "bridge.EnsureUserCodeEntry(requestId);") == 5,
+        const string entryGuard = "bridge.EnsureUserCodeEntry(requestId);";
+        var stubSyntax = CSharpSyntaxTree.ParseText(stub).GetRoot();
+        var dispatchMethods = stubSyntax.DescendantNodes().OfType<MethodDeclarationSyntax>()
+            .Where(method => method.Identifier.ValueText.StartsWith("__Invoke_", StringComparison.Ordinal)).ToArray();
+        Ensure(dispatchMethods.Length == 5 &&
+               dispatchMethods.All(method => CountOccurrences(method.Body!.ToString(), entryGuard) == 1),
             "all five call shapes use the same server entry guard");
+        var unaryTerminal = stubSyntax.DescendantNodes().OfType<StructDeclarationSyntax>()
+            .Single(type => type.Identifier.ValueText.StartsWith("__UnaryTerminal_", StringComparison.Ordinal)).ToString();
+        var reentry = unaryTerminal.IndexOf(entryGuard, StringComparison.Ordinal);
+        var deadline = unaryTerminal.IndexOf("deadline.ThrowIfExpired();", StringComparison.Ordinal);
+        Ensure(CountOccurrences(stub, entryGuard) == 6 && reentry >= 0 && deadline > reentry &&
+               unaryTerminal.IndexOf("impl.Unary(", StringComparison.Ordinal) > deadline,
+            "only the Unary continuation rechecks entry and the original deadline before calling user code");
         var lastUploadRoute = stub.IndexOf("bridge.CreateInboundStream(requestId, (ushort)2,", StringComparison.Ordinal);
         var accepted = lastUploadRoute < 0
             ? -1
