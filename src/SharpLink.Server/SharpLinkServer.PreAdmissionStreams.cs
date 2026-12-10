@@ -6,10 +6,10 @@ internal sealed partial class SharpLinkServer
     private const int MaxQueuedMetadataEntries = 4;
     private const int MaxQueuedMetadataPrefixBytes = 128;
 
-    // Bound the additional decoded heap kept while the call waits. The queued
-    // byte charge still covers the entire original Request frame.
+    // Only pending, uncompressed calls without input streams can retain this
+    // bounded immutable snapshot. The byte charge still covers the whole frame.
     private static SharpLinkMetadata? GetSmallQueuedMetadata(in ServerRequestEnvelope request, long payloadLength)
-        => request.Metadata is { Count: <= MaxQueuedMetadataEntries } metadata &&
+        => request.Metadata is { Count: > 0 and <= MaxQueuedMetadataEntries } metadata &&
            payloadLength - request.Arguments.Length <= MaxQueuedMetadataPrefixBytes
             ? metadata
             : null;
@@ -381,6 +381,8 @@ internal class ServerRetainedAdmissionPayload : IDisposable
 
     private void ReleaseCore()
     {
+        // A rejected or retired call never dispatched this snapshot.
+        _ = TakeMetadata();
         try
         {
             _pool.Return(_owner);

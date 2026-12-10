@@ -40,7 +40,7 @@ public partial class TransportConnectionIntegrationTests
         try
         {
             await client.ConnectAsync(cts.Token);
-            Ensure(client.State == SharpLinkConnectionState.Ready, "custom authenticator should connect");
+            Ensure(client.ClusterState == SharpLinkClusterState.Ready, "custom authenticator should connect");
             var svc = await PrepareServiceAsync(client, cts.Token);
             Ensure(await svc.PingAsync(12) == 13, "custom authenticator ping");
         }
@@ -358,7 +358,7 @@ public partial class TransportConnectionIntegrationTests
         try
         {
             await client.ConnectAsync(cts.Token);
-            Ensure(client.State == SharpLinkConnectionState.Ready, "structured authenticator should connect");
+            Ensure(client.ClusterState == SharpLinkClusterState.Ready, "structured authenticator should connect");
             var svc = await PrepareServiceAsync(client, cts.Token);
             Ensure(await svc.GetAuthenticationSummaryAsync() == "user-42|admin", "authentication context should flow into service");
             Ensure(
@@ -484,7 +484,7 @@ public partial class TransportConnectionIntegrationTests
         try
         {
             await client.ConnectAsync(cts.Token);
-            Ensure(client.State == SharpLinkConnectionState.Ready, "authorization guard client should connect");
+            Ensure(client.ClusterState == SharpLinkClusterState.Ready, "authorization guard client should connect");
             var svc = await PrepareServiceAsync(client, cts.Token);
 
             await EnsureThrowsSharpLink(

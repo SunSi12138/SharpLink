@@ -151,7 +151,7 @@ public sealed record SharpLinkClientSupportSnapshot(
     SharpLinkConnectionFailureSnapshot? LastConnectionFailure)
 {
     /// <summary>The current support snapshot JSON schema version.</summary>
-    public const int CurrentSchemaVersion = 1;
+    public const int CurrentSchemaVersion = 2;
 
     /// <summary>Gets the local client runtime lifecycle independently of remote connectivity.</summary>
     public SharpLinkClientLifecycleState LifecycleState { get; init; }
@@ -161,9 +161,6 @@ public sealed record SharpLinkClientSupportSnapshot(
 
     /// <summary>Gets the configured cluster connectivity state.</summary>
     public SharpLinkClusterState ClusterState { get; init; }
-
-    /// <summary>Gets the legacy connection-oriented client state for compatibility diagnostics.</summary>
-    public SharpLinkConnectionState ConnectionState { get; init; }
 }
 
 /// <summary>Safe runtime/package identity fields.</summary>
@@ -313,11 +310,9 @@ public static class SharpLinkClientDiagnosticsExtensions
             (options ?? new SharpLinkClientSupportSnapshotOptions()).CloneValidated());
         return snapshot with
         {
-            SchemaVersion = SharpLinkClientSupportSnapshot.CurrentSchemaVersion,
             LifecycleState = runtime.LifecycleState,
             ReadinessState = runtime.Readiness,
-            ClusterState = runtime.ClusterState,
-            ConnectionState = runtime.State
+            ClusterState = runtime.ClusterState
         };
     }
 

@@ -24,6 +24,8 @@ namespace SharpLink.Abstractions
     }
     public interface IRpcClientStreamWriter
     {
+        TWriter WithRequestInterceptors<TWriter>(SharpLink.Abstractions.RpcGeneratedUnaryInterceptors interceptors, SharpLink.Abstractions.SharpLinkUnaryCallContext context)
+            where TWriter :  struct, SharpLink.Abstractions.IRpcClientStreamWriter;
         System.Threading.Tasks.ValueTask WriteAsync(SharpLink.Abstractions.IRpcClientStreamSink sink, long requestId, System.Threading.CancellationToken cancellationToken);
     }
     public interface IRpcCodec { }
@@ -82,6 +84,21 @@ namespace SharpLink.Abstractions
         void EnsureUserCodeEntry(long requestId);
         System.Threading.Tasks.ValueTask PumpOutboundStreamAsync<T>(long requestId, ushort streamId, System.Collections.Generic.IAsyncEnumerable<T> stream, SharpLink.Abstractions.IRpcCodec<T> codec, SharpLink.Abstractions.RpcMethodDescriptor method, System.Threading.CancellationToken cancellationToken);
     }
+    public interface IRpcGeneratedUnaryClientRequest<TWire>
+    {
+        System.Threading.Tasks.ValueTask<TResponse> InterceptAsync<TResponse, TTerminal>(SharpLink.Abstractions.RpcGeneratedUnaryInterceptors chain, TWire request, SharpLink.Abstractions.SharpLinkUnaryCallContext context, TTerminal terminal)
+            where TTerminal :  struct, SharpLink.Abstractions.IRpcGeneratedUnaryTerminal<TWire, TResponse>;
+    }
+    public interface IRpcGeneratedUnaryServerBridge
+    {
+        bool HasUnaryInterceptors { get; }
+        System.Threading.Tasks.ValueTask<TResponse> InvokeUnary<TRequest, TResponse, TTerminal>(in SharpLink.Abstractions.RpcMethodDescriptor method, TRequest request, System.Threading.CancellationToken cancellationToken, in SharpLink.Abstractions.RpcGeneratedEntryDeadline deadline, TTerminal terminal)
+            where TTerminal :  struct, SharpLink.Abstractions.IRpcGeneratedUnaryTerminal<TRequest, TResponse>;
+    }
+    public interface IRpcGeneratedUnaryTerminal<TRequest, TResponse>
+    {
+        System.Threading.Tasks.ValueTask<TResponse> InvokeAsync(TRequest request);
+    }
     public interface IRpcGeneratedUnsafeBlitCodecFactory : SharpLink.Abstractions.IRpcGeneratedCodecFactory
     {
         SharpLink.Abstractions.SharpLinkGeneratedUnsafeBlitRequirement Requirement { get; }
@@ -134,7 +151,7 @@ namespace SharpLink.Abstractions
         SharpLink.Abstractions.SharpLinkClientLifecycleState LifecycleState { get; }
         SharpLink.Abstractions.SharpLinkReadinessState Readiness { get; }
         SharpLink.Abstractions.IRpcRuntimeContext RuntimeContext { get; }
-        SharpLink.Abstractions.SharpLinkConnectionState State { get; }
+        SharpLink.Abstractions.SharpLinkInterceptorRegistry TypedInterceptors { get; }
         System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkHealthCheckResult> CheckHealthAsync(System.Threading.CancellationToken cancellationToken = default);
         System.Threading.Tasks.ValueTask ConnectAsync(System.Threading.CancellationToken cancellationToken = default);
         SharpLink.Abstractions.IRpcContractChannel CreateContractChannel(SharpLink.Abstractions.RpcLocalContract local, SharpLink.Abstractions.RpcProxyOptions? options = null);
@@ -150,7 +167,6 @@ namespace SharpLink.Abstractions
         SharpLink.Abstractions.RpcLocalContract GetLocalContract(System.Reflection.Assembly registeredAssembly, long contractId);
         SharpLink.Abstractions.RpcLocalContract GetLocalContract<TContract>()
             where TContract : SharpLink.Sdk.IService;
-        SharpLink.Abstractions.SharpLinkClientReadinessSnapshot GetReadinessSnapshot();
         SharpLink.Abstractions.SharpLinkReconnectPolicy GetReconnectPolicy();
         SharpLink.Abstractions.SharpLinkRequestTimeoutPolicySnapshot GetRequestTimeoutPolicySnapshot();
         SharpLink.Abstractions.SharpLinkRetryPolicySnapshot GetRetryPolicySnapshot();
@@ -169,10 +185,7 @@ namespace SharpLink.Abstractions
         void UpdateRetryPolicy(SharpLink.Abstractions.ISharpLinkRetryOptions options);
         void UpdateRetryPolicy(SharpLink.Abstractions.ISharpLinkRetryPolicy policy);
         void UpdateRetryPolicy(SharpLink.Abstractions.ISharpLinkRetryPolicy policy, SharpLink.Abstractions.ISharpLinkRetryOptions limits);
-        System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkClientReadinessSnapshot> WaitForReadinessAsync(int minimumReadyEndpoints, System.Threading.CancellationToken cancellationToken = default);
         System.Threading.Tasks.ValueTask WaitForReadyAsync(System.Threading.CancellationToken cancellationToken = default);
-        System.Threading.Tasks.ValueTask WaitForRemoteContractAsync(long contractId, SharpLink.Abstractions.RpcHash128 rpcAssemblyHash, System.Threading.CancellationToken cancellationToken = default);
-        System.Threading.Tasks.ValueTask WaitForRemoteContractAsync(long contractId, SharpLink.Abstractions.RpcHash128 rpcAssemblyHash, SharpLink.Abstractions.RpcHash128 previousRpcAssemblyHash, System.Threading.CancellationToken cancellationToken = default);
         System.Threading.Tasks.Task WaitForShutdownAsync(System.Threading.CancellationToken cancellationToken = default);
     }
     public interface ISharpLinkClientAuthenticator
@@ -182,6 +195,19 @@ namespace SharpLink.Abstractions
     public interface ISharpLinkClientInterceptor
     {
         System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkClientInvocationResult> InvokeAsync(SharpLink.Abstractions.SharpLinkClientInvocationContext context, SharpLink.Abstractions.SharpLinkClientInvocationDelegate next);
+    }
+    public interface ISharpLinkClientTopologyReadiness
+    {
+        SharpLink.Abstractions.SharpLinkClientReadinessSnapshot GetReadinessSnapshot();
+        System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkClientReadinessSnapshot> WaitForReadinessAsync(int minimumReadyEndpoints, System.Threading.CancellationToken cancellationToken = default);
+    }
+    public interface ISharpLinkClusterRemoteContractReadiness
+    {
+        System.Threading.Tasks.ValueTask WaitForRemoteContractAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, long contractId, SharpLink.Abstractions.RpcHash128 rpcAssemblyHash, System.Threading.CancellationToken cancellationToken = default);
+    }
+    public interface ISharpLinkClusterRemoteContractReplacementReadiness
+    {
+        System.Threading.Tasks.ValueTask WaitForRemoteContractAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, long contractId, SharpLink.Abstractions.RpcHash128 rpcAssemblyHash, SharpLink.Abstractions.RpcHash128 previousRpcAssemblyHash, System.Threading.CancellationToken cancellationToken = default);
     }
     public interface ISharpLinkEndpointAdmissionPolicy
     {
@@ -217,18 +243,40 @@ namespace SharpLink.Abstractions
         System.Reflection.Assembly OwnerAssembly { get; }
         System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.SharpLinkGeneratedClusterAssemblyRoute> Routes { get; }
     }
+    public interface ISharpLinkInterceptor
+    {
+        System.Threading.Tasks.ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(TRequest request, SharpLink.Abstractions.SharpLinkUnaryCallContext context, SharpLink.Abstractions.SharpLinkUnaryNext<TRequest, TResponse> next);
+    }
+    public interface ISharpLinkInterceptorForRequest<TRequest>
+    {
+        System.Threading.Tasks.ValueTask<TResponse> InvokeAsync<TResponse>(TRequest request, SharpLink.Abstractions.SharpLinkUnaryCallContext context, SharpLink.Abstractions.SharpLinkUnaryNext<TRequest, TResponse> next);
+    }
+    public interface ISharpLinkInterceptorForResponse<TResponse>
+    {
+        System.Threading.Tasks.ValueTask<TResponse> InvokeAsync<TRequest>(TRequest request, SharpLink.Abstractions.SharpLinkUnaryCallContext context, SharpLink.Abstractions.SharpLinkUnaryNext<TRequest, TResponse> next);
+    }
+    public interface ISharpLinkInterceptor<TRequest, TResponse>
+    {
+        System.Threading.Tasks.ValueTask<TResponse> InvokeAsync(TRequest request, SharpLink.Abstractions.SharpLinkUnaryCallContext context, SharpLink.Abstractions.SharpLinkUnaryNext<TRequest, TResponse> next);
+    }
+    public interface ISharpLinkLocalContractBinding
+    {
+        SharpLink.Abstractions.IRpcRuntimeContext RuntimeContext { get; }
+        SharpLink.Abstractions.IRpcContractChannel CreateContractChannel(SharpLink.Abstractions.RpcLocalContract local, SharpLink.Abstractions.RpcProxyOptions? options = null);
+        SharpLink.Abstractions.RpcLocalContract GetLocalContract(System.Reflection.Assembly registeredAssembly, long contractId);
+        SharpLink.Abstractions.RpcLocalContract GetLocalContract<TContract>()
+            where TContract : SharpLink.Sdk.IService;
+    }
     public interface ISharpLinkMultiClusterClient : System.IAsyncDisposable
     {
         SharpLink.Abstractions.SharpLinkClientLifecycleState LifecycleState { get; }
         SharpLink.Abstractions.SharpLinkReadinessState Readiness { get; }
-        SharpLink.Abstractions.SharpLinkMultiClusterState State { get; }
         System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkHealthCheckResult> CheckHealthAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, System.Threading.CancellationToken cancellationToken = default);
         System.Threading.Tasks.ValueTask ConnectAsync(System.Threading.CancellationToken cancellationToken = default);
         SharpLink.Abstractions.RpcProxy<TContract> CreateProxy<TContract>(SharpLink.Abstractions.RpcProxyOptions? options = null)
             where TContract : SharpLink.Sdk.IService;
         SharpLink.Abstractions.SharpLinkReadinessState GetClusterReadiness(SharpLink.Abstractions.SharpLinkClusterKey cluster);
         SharpLink.Abstractions.SharpLinkClusterState GetClusterRuntimeState(SharpLink.Abstractions.SharpLinkClusterKey cluster);
-        SharpLink.Abstractions.SharpLinkConnectionState GetClusterState(SharpLink.Abstractions.SharpLinkClusterKey cluster);
         SharpLink.Abstractions.SharpLinkAssemblyRegistrationResult RegisterAssembly(SharpLink.Abstractions.SharpLinkClusterKey cluster, System.Reflection.Assembly assembly);
         System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkAssemblyReplacementResult> ReplaceAssemblyAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, System.Reflection.Assembly oldAssembly, System.Reflection.Assembly newAssembly, System.TimeSpan gracefulTimeout, System.Threading.CancellationToken cancellationToken = default);
         System.Threading.Tasks.ValueTask StartAsync(System.Threading.CancellationToken cancellationToken = default);
@@ -237,13 +285,40 @@ namespace SharpLink.Abstractions
         System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkAssemblyUnregisterResult> UnregisterAssemblyAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, System.Reflection.Assembly assembly, System.TimeSpan gracefulTimeout, System.Threading.CancellationToken cancellationToken = default);
         System.Threading.Tasks.ValueTask WaitForReadyAsync(System.Threading.CancellationToken cancellationToken = default);
         System.Threading.Tasks.ValueTask WaitForReadyAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, System.Threading.CancellationToken cancellationToken = default);
-        System.Threading.Tasks.ValueTask WaitForRemoteContractAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, long contractId, SharpLink.Abstractions.RpcHash128 rpcAssemblyHash, System.Threading.CancellationToken cancellationToken = default);
-        System.Threading.Tasks.ValueTask WaitForRemoteContractAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, long contractId, SharpLink.Abstractions.RpcHash128 rpcAssemblyHash, SharpLink.Abstractions.RpcHash128 previousRpcAssemblyHash, System.Threading.CancellationToken cancellationToken = default);
         System.Threading.Tasks.Task WaitForShutdownAsync(System.Threading.CancellationToken cancellationToken = default);
+    }
+    public interface ISharpLinkPreparedProxyFactory
+    {
+        SharpLink.Abstractions.RpcProxy<TContract> CreateProxy<TContract>(SharpLink.Abstractions.RpcProxyOptions? options = null)
+            where TContract : SharpLink.Sdk.IService;
     }
     public interface ISharpLinkReferencedCodecDependencyManifest
     {
         System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.SharpLinkReferencedCodecDependency> ReferencedCodecDependencies { get; }
+    }
+    public interface ISharpLinkRemoteContractReadiness
+    {
+        System.Threading.Tasks.ValueTask WaitForRemoteContractAsync(long contractId, SharpLink.Abstractions.RpcHash128 rpcAssemblyHash, System.Threading.CancellationToken cancellationToken = default);
+    }
+    public interface ISharpLinkRemoteContractReplacementReadiness
+    {
+        System.Threading.Tasks.ValueTask WaitForRemoteContractAsync(long contractId, SharpLink.Abstractions.RpcHash128 rpcAssemblyHash, SharpLink.Abstractions.RpcHash128 previousRpcAssemblyHash, System.Threading.CancellationToken cancellationToken = default);
+    }
+    public interface ISharpLinkRequestInterceptor
+    {
+        TRequest OnRequest<TRequest>(TRequest request, SharpLink.Abstractions.SharpLinkUnaryCallContext context);
+    }
+    public interface ISharpLinkRequestInterceptor<TRequest>
+    {
+        TRequest OnRequest(TRequest request, SharpLink.Abstractions.SharpLinkUnaryCallContext context);
+    }
+    public interface ISharpLinkResponseInterceptor
+    {
+        TResponse OnResponse<TResponse>(TResponse response, SharpLink.Abstractions.SharpLinkUnaryCallContext context);
+    }
+    public interface ISharpLinkResponseInterceptor<TResponse>
+    {
+        TResponse OnResponse(TResponse response, SharpLink.Abstractions.SharpLinkUnaryCallContext context);
     }
     public interface ISharpLinkRetryOptions
     {
@@ -261,6 +336,7 @@ namespace SharpLink.Abstractions
         SharpLink.Abstractions.SharpLinkServerDesiredSessionSnapshot DesiredSession { get; }
         SharpLink.Abstractions.SharpLinkHealthStatus HealthStatus { get; }
         SharpLink.Abstractions.SharpLinkServerLifecycleState LifecycleState { get; }
+        SharpLink.Abstractions.SharpLinkInterceptorRegistry TypedInterceptors { get; }
         System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkServerDesiredSessionSnapshot> PublishDesiredSessionAsync(SharpLink.Abstractions.SharpLinkServerDesiredSessionConfiguration configuration, SharpLink.Abstractions.SharpLinkSessionRolloutMode rolloutMode = 0, System.Threading.CancellationToken cancellationToken = default);
         void ReplaceInterceptors(System.Collections.Generic.IEnumerable<SharpLink.Abstractions.ISharpLinkServerInterceptor> interceptors);
         System.Threading.Tasks.ValueTask StartAsync(System.Threading.CancellationToken cancellationToken = default);
@@ -275,6 +351,10 @@ namespace SharpLink.Abstractions
     public interface ISharpLinkServerInterceptor
     {
         System.Threading.Tasks.ValueTask InvokeAsync(SharpLink.Abstractions.SharpLinkServerInvocationContext context, SharpLink.Abstractions.SharpLinkServerInvocationDelegate next);
+    }
+    public interface ISharpLinkUnaryInterceptor
+    {
+        System.Threading.Tasks.ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(TRequest request, SharpLink.Abstractions.SharpLinkUnaryCallContext context, SharpLink.Abstractions.SharpLinkUnaryNext<TRequest, TResponse> next);
     }
     public interface ITransportConnection : System.IAsyncDisposable
     {
@@ -513,7 +593,13 @@ namespace SharpLink.Abstractions
     }
     public readonly struct RpcGeneratedEntryDeadline
     {
+        public bool HasTypedInterceptors { get; }
         public SharpLink.Abstractions.SharpLinkCallContextValue GetCallContextValue() { }
+        public bool HasTypedCallInterceptors(in SharpLink.Abstractions.RpcMethodDescriptor method) { }
+        public bool HasTypedCallInterceptors<TRequest, TResponse>(in SharpLink.Abstractions.RpcMethodDescriptor method) { }
+        public System.Collections.Generic.IAsyncEnumerable<T> InterceptRequestMessages<T>(System.Collections.Generic.IAsyncEnumerable<T> source, in SharpLink.Abstractions.RpcMethodDescriptor method, System.Threading.CancellationToken cancellationToken, bool payloadNullable) { }
+        public System.Collections.Generic.IAsyncEnumerable<T> InterceptResponseMessages<T>(System.Collections.Generic.IAsyncEnumerable<T> source, in SharpLink.Abstractions.RpcMethodDescriptor method, System.Threading.CancellationToken cancellationToken) { }
+        public System.Threading.Tasks.ValueTask PumpInterceptedOutputAsync<T>(System.Threading.Tasks.ValueTask<System.Collections.Generic.IAsyncEnumerable<T>> pending, SharpLink.Abstractions.IRpcGeneratedServerBridge bridge, long requestId, SharpLink.Abstractions.IRpcCodec<T> codec, SharpLink.Abstractions.RpcMethodDescriptor method, System.Threading.CancellationToken cancellationToken) { }
         public void ThrowIfExpired() { }
     }
     public readonly struct RpcGeneratedLengthToken : System.IEquatable<SharpLink.Abstractions.RpcGeneratedLengthToken>
@@ -528,7 +614,20 @@ namespace SharpLink.Abstractions
         public bool CanOmitCallContext { get; init; }
         public SharpLink.Abstractions.RpcMethodDescriptor Descriptor { get; init; }
         public SharpLink.Abstractions.RpcGeneratedMethodExecutor Execute { get; init; }
+        public bool SupportsUnaryInterception { get; init; }
         public bool UsesCallContextValue { get; init; }
+    }
+    public sealed class RpcGeneratedUnaryInterceptors
+    {
+        public System.Collections.Generic.IAsyncEnumerable<T> InterceptRequestMessages<T>(System.Collections.Generic.IAsyncEnumerable<T> source, SharpLink.Abstractions.SharpLinkUnaryCallContext context, bool payloadNullable) { }
+        public System.Collections.Generic.IAsyncEnumerable<T> InterceptResponseMessages<T>(System.Collections.Generic.IAsyncEnumerable<T> source, SharpLink.Abstractions.SharpLinkUnaryCallContext context) { }
+        public System.Threading.Tasks.ValueTask<TResponse> InvokeAsync<TRequest, TResponse, TTerminal>(TRequest request, SharpLink.Abstractions.SharpLinkUnaryCallContext context, TTerminal terminal)
+            where TTerminal :  struct, SharpLink.Abstractions.IRpcGeneratedUnaryTerminal<TRequest, TResponse> { }
+        public bool ShouldProjectClientRequest<TRequest, TResponse>(SharpLink.Abstractions.SharpLinkUnaryCallContext context) { }
+        public static System.Threading.Tasks.ValueTask<byte> ReadAcknowledgementAsync(System.Threading.Tasks.ValueTask completion) { }
+        public static System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkNoResponse> ReadCompletionAsync(System.Threading.Tasks.ValueTask completion) { }
+        public static System.Threading.Tasks.ValueTask WriteAcknowledgementAsync(System.Threading.Tasks.ValueTask<byte> completion) { }
+        public static System.Threading.Tasks.ValueTask WriteCompletionAsync(System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkNoResponse> completion) { }
     }
     public enum RpcGeneratedWireType : byte
     {
@@ -758,13 +857,18 @@ namespace SharpLink.Abstractions
     }
     public readonly struct SharpLinkClientReadinessSnapshot : System.IEquatable<SharpLink.Abstractions.SharpLinkClientReadinessSnapshot>
     {
-        public SharpLinkClientReadinessSnapshot(SharpLink.Abstractions.SharpLinkConnectionState State, int ActiveEndpoints, int ReadyEndpoints, int ReadyConnections, int TargetReadyEndpoints) { }
+        public SharpLinkClientReadinessSnapshot(SharpLink.Abstractions.SharpLinkClusterState ClusterState, int ActiveEndpoints, int ReadyEndpoints, int ReadyConnections, int TargetReadyEndpoints) { }
         public int ActiveEndpoints { get; init; }
+        public SharpLink.Abstractions.SharpLinkClusterState ClusterState { get; init; }
         public bool MeetsTarget { get; }
         public int ReadyConnections { get; init; }
         public int ReadyEndpoints { get; init; }
-        public SharpLink.Abstractions.SharpLinkConnectionState State { get; init; }
         public int TargetReadyEndpoints { get; init; }
+    }
+    public static class SharpLinkClientTopologyReadinessExtensions
+    {
+        public static SharpLink.Abstractions.SharpLinkClientReadinessSnapshot GetReadinessSnapshot(this SharpLink.Abstractions.ISharpLinkClient client) { }
+        public static System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkClientReadinessSnapshot> WaitForReadinessAsync(this SharpLink.Abstractions.ISharpLinkClient client, int minimumReadyEndpoints, System.Threading.CancellationToken cancellationToken = default) { }
     }
     public readonly struct SharpLinkClientVersionChangeResult : System.IEquatable<SharpLink.Abstractions.SharpLinkClientVersionChangeResult>
     {
@@ -795,9 +899,8 @@ namespace SharpLink.Abstractions
     }
     public readonly struct SharpLinkClusterStatusSnapshot : System.IEquatable<SharpLink.Abstractions.SharpLinkClusterStatusSnapshot>
     {
-        public SharpLinkClusterStatusSnapshot(SharpLink.Abstractions.SharpLinkClusterKey cluster, SharpLink.Abstractions.SharpLinkConnectionState connectionState, SharpLink.Abstractions.SharpLinkClusterState runtimeState, SharpLink.Abstractions.SharpLinkReadinessState readiness) { }
+        public SharpLinkClusterStatusSnapshot(SharpLink.Abstractions.SharpLinkClusterKey cluster, SharpLink.Abstractions.SharpLinkClusterState runtimeState, SharpLink.Abstractions.SharpLinkReadinessState readiness) { }
         public SharpLink.Abstractions.SharpLinkClusterKey Cluster { get; }
-        public SharpLink.Abstractions.SharpLinkConnectionState ConnectionState { get; }
         public SharpLink.Abstractions.SharpLinkReadinessState Readiness { get; }
         public SharpLink.Abstractions.SharpLinkClusterState RuntimeState { get; }
     }
@@ -808,16 +911,6 @@ namespace SharpLink.Abstractions
         public int MinimumPayloadBytes { get; init; }
         public int MinimumSavingsBytes { get; init; }
         public double MinimumSavingsRatio { get; init; }
-    }
-    public enum SharpLinkConnectionState
-    {
-        Created = 0,
-        Connecting = 1,
-        Ready = 2,
-        Draining = 3,
-        Reconnecting = 4,
-        Stopped = 5,
-        Faulted = 6,
     }
     public sealed class SharpLinkEndpoint
     {
@@ -1057,6 +1150,39 @@ namespace SharpLink.Abstractions
         public System.TimeSpan Interval { get; init; }
         public System.TimeSpan Timeout { get; init; }
     }
+    public readonly struct SharpLinkInterceptorEntry : System.IEquatable<SharpLink.Abstractions.SharpLinkInterceptorEntry>
+    {
+        public SharpLinkInterceptorEntry(System.Guid Id, SharpLink.Abstractions.SharpLinkInterceptorRegistration Registration, bool Enabled) { }
+        public bool Enabled { get; init; }
+        public System.Guid Id { get; init; }
+        public SharpLink.Abstractions.SharpLinkInterceptorRegistration Registration { get; init; }
+    }
+    public sealed class SharpLinkInterceptorRegistration
+    {
+        public static SharpLink.Abstractions.SharpLinkInterceptorRegistration Around(SharpLink.Abstractions.ISharpLinkInterceptor interceptor) { }
+        public static SharpLink.Abstractions.SharpLinkInterceptorRegistration Around<TRequest, TResponse>(SharpLink.Abstractions.ISharpLinkInterceptor<TRequest, TResponse> interceptor) { }
+        public static SharpLink.Abstractions.SharpLinkInterceptorRegistration AroundRequest<TRequest>(SharpLink.Abstractions.ISharpLinkInterceptorForRequest<TRequest> interceptor) { }
+        public static SharpLink.Abstractions.SharpLinkInterceptorRegistration AroundResponse<TResponse>(SharpLink.Abstractions.ISharpLinkInterceptorForResponse<TResponse> interceptor) { }
+        public static SharpLink.Abstractions.SharpLinkInterceptorRegistration Request(SharpLink.Abstractions.ISharpLinkRequestInterceptor interceptor) { }
+        public static SharpLink.Abstractions.SharpLinkInterceptorRegistration Request<TRequest>(SharpLink.Abstractions.ISharpLinkRequestInterceptor<TRequest> interceptor) { }
+        public static SharpLink.Abstractions.SharpLinkInterceptorRegistration RequestMessages(SharpLink.Abstractions.ISharpLinkRequestInterceptor interceptor) { }
+        public static SharpLink.Abstractions.SharpLinkInterceptorRegistration RequestMessages<T>(SharpLink.Abstractions.ISharpLinkRequestInterceptor<T> interceptor) { }
+        public static SharpLink.Abstractions.SharpLinkInterceptorRegistration Response(SharpLink.Abstractions.ISharpLinkResponseInterceptor interceptor) { }
+        public static SharpLink.Abstractions.SharpLinkInterceptorRegistration Response<TResponse>(SharpLink.Abstractions.ISharpLinkResponseInterceptor<TResponse> interceptor) { }
+        public static SharpLink.Abstractions.SharpLinkInterceptorRegistration ResponseMessages(SharpLink.Abstractions.ISharpLinkResponseInterceptor interceptor) { }
+        public static SharpLink.Abstractions.SharpLinkInterceptorRegistration ResponseMessages<T>(SharpLink.Abstractions.ISharpLinkResponseInterceptor<T> interceptor) { }
+    }
+    public sealed class SharpLinkInterceptorRegistry
+    {
+        public System.Guid Add(SharpLink.Abstractions.SharpLinkInterceptorRegistration registration) { }
+        public void Clear() { }
+        public System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.SharpLinkInterceptorEntry> GetSnapshot() { }
+        public bool Move(System.Guid id, int index) { }
+        public bool Remove(System.Guid id) { }
+        public void Replace(System.Collections.Generic.IEnumerable<SharpLink.Abstractions.SharpLinkInterceptorRegistration> registrations) { }
+        public bool Replace(System.Guid id, SharpLink.Abstractions.SharpLinkInterceptorRegistration registration) { }
+        public bool SetEnabled(System.Guid id, bool enabled) { }
+    }
     public enum SharpLinkInvocationStatus : byte
     {
         Pending = 0,
@@ -1064,22 +1190,13 @@ namespace SharpLink.Abstractions
         Failed = 2,
         Cancelled = 3,
     }
-    public enum SharpLinkMultiClusterState
-    {
-        Created = 0,
-        Connecting = 1,
-        Ready = 2,
-        Degraded = 3,
-        Draining = 4,
-        Stopped = 5,
-        Faulted = 6,
-    }
     public sealed class SharpLinkNamedPipeAddress : SharpLink.Abstractions.SharpLinkTransportAddress, System.IEquatable<SharpLink.Abstractions.SharpLinkNamedPipeAddress>
     {
         public SharpLinkNamedPipeAddress(string pipeName, string serverName = ".") { }
         public string PipeName { get; }
         public string ServerName { get; }
     }
+    public readonly struct SharpLinkNoResponse { }
     public enum SharpLinkReadinessState
     {
         NotReady = 0,
@@ -1101,6 +1218,13 @@ namespace SharpLink.Abstractions
         public SharpLinkReferencedCodecDependency(System.Type TargetType, SharpLink.Abstractions.RpcHash128 ExpectedCodecHash) { }
         public SharpLink.Abstractions.RpcHash128 ExpectedCodecHash { get; init; }
         public System.Type TargetType { get; init; }
+    }
+    public static class SharpLinkRemoteContractReadinessExtensions
+    {
+        public static System.Threading.Tasks.ValueTask WaitForRemoteContractAsync(this SharpLink.Abstractions.ISharpLinkClient client, long contractId, SharpLink.Abstractions.RpcHash128 rpcAssemblyHash, System.Threading.CancellationToken cancellationToken = default) { }
+        public static System.Threading.Tasks.ValueTask WaitForRemoteContractAsync(this SharpLink.Abstractions.ISharpLinkClient client, long contractId, SharpLink.Abstractions.RpcHash128 rpcAssemblyHash, SharpLink.Abstractions.RpcHash128 previousRpcAssemblyHash, System.Threading.CancellationToken cancellationToken = default) { }
+        public static System.Threading.Tasks.ValueTask WaitForRemoteContractAsync(this SharpLink.Abstractions.ISharpLinkMultiClusterClient client, SharpLink.Abstractions.SharpLinkClusterKey cluster, long contractId, SharpLink.Abstractions.RpcHash128 rpcAssemblyHash, System.Threading.CancellationToken cancellationToken = default) { }
+        public static System.Threading.Tasks.ValueTask WaitForRemoteContractAsync(this SharpLink.Abstractions.ISharpLinkMultiClusterClient client, SharpLink.Abstractions.SharpLinkClusterKey cluster, long contractId, SharpLink.Abstractions.RpcHash128 rpcAssemblyHash, SharpLink.Abstractions.RpcHash128 previousRpcAssemblyHash, System.Threading.CancellationToken cancellationToken = default) { }
     }
     public readonly struct SharpLinkRequestTimeoutPolicySnapshot : System.IEquatable<SharpLink.Abstractions.SharpLinkRequestTimeoutPolicySnapshot>
     {
@@ -1232,6 +1356,17 @@ namespace SharpLink.Abstractions
     public abstract class SharpLinkTransportAddress : System.IEquatable<SharpLink.Abstractions.SharpLinkTransportAddress>
     {
         protected SharpLinkTransportAddress() { }
+    }
+    public readonly struct SharpLinkUnaryCallContext
+    {
+        public SharpLink.Abstractions.SharpLinkCallContextValue Call { get; }
+        public System.Threading.CancellationToken CancellationToken { get; }
+        public SharpLink.Abstractions.RpcMethodDescriptor Method { get; }
+        public System.TimeSpan? GetRemainingDeadline() { }
+    }
+    public readonly struct SharpLinkUnaryNext<TRequest, TResponse>
+    {
+        public System.Threading.Tasks.ValueTask<TResponse> InvokeAsync(TRequest request) { }
     }
     public sealed class SharpLinkUnixDomainSocketAddress : SharpLink.Abstractions.SharpLinkTransportAddress, System.IEquatable<SharpLink.Abstractions.SharpLinkUnixDomainSocketAddress>
     {
@@ -1428,6 +1563,12 @@ namespace SharpLink.Sdk
     {
         public RpcMemberAttribute(int id) { }
         public int Id { get; }
+    }
+    [System.AttributeUsage(System.AttributeTargets.Method, AllowMultiple=false, Inherited=false)]
+    public sealed class RpcRequestAttribute : System.Attribute
+    {
+        public RpcRequestAttribute(System.Type requestType) { }
+        public System.Type RequestType { get; }
     }
     [System.AttributeUsage(System.AttributeTargets.Property | System.AttributeTargets.Field)]
     public sealed class RpcRequiredAttribute : System.Attribute
