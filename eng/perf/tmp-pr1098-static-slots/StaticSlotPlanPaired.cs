@@ -32,9 +32,10 @@ internal static class StaticSlotPlanPaired
             if (slots == 3)
                 options.AddMethod<IBenchmarkRpc>(nameof(IBenchmarkRpc.AddAsync), static rule => rule.UseConcurrency(64));
         });
-        var kernel = ((SharpLinkServer)server).OwnedAdmissionProgramForTests!.Kernel;
+        var kernel = ((SharpLinkServer)server).AdmissionStateKernelForTests
+            ?? throw new InvalidOperationException("The server must have an admission lifecycle kernel.");
         if (kernel.RuleStateCount != slots || slots is not (2 or 3))
-            throw new InvalidOperationException("Unexpected number of installed static scope rules.");
+            throw new InvalidOperationException($"Installed {kernel.RuleStateCount} static scope rules, expected {slots}.");
         using var stop = new CancellationTokenSource();
         var task = server.RunUntilStoppedAsync(stop.Token).AsTask();
         using var process = Process.GetCurrentProcess();

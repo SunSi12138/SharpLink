@@ -55,6 +55,12 @@ def meas(name, dll, slots, workers, cpus, out):
                 raise RuntimeError(f"invalid installed or drained multi-slot case: {row}")
             print(json.dumps(row), flush=True)
             return row
+        except Exception:
+            for kind, log in (("server", slog), ("client", clog)):
+                log.flush()
+                pth = out / f"{name}-{kind}.log"
+                print(f"{kind} stderr for {name}: {pth.read_text(errors='replace')[-8000:]}", flush=True)
+            raise
         finally:
             for p in reversed(processes):
                 if p.poll() is None:
