@@ -12,6 +12,8 @@ jobs:
       TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 4
       - uses: ./.github/actions/setup-dotnet
       - name: Verify only temporary probe overlays
         run: git diff --stat 1a42e9237b1ad904f4c6badcaa09112b18ba3ada
