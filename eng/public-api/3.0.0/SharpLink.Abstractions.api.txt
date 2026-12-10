@@ -255,7 +255,6 @@ namespace SharpLink.Abstractions
     {
         SharpLink.Abstractions.SharpLinkClientLifecycleState LifecycleState { get; }
         SharpLink.Abstractions.SharpLinkReadinessState Readiness { get; }
-        SharpLink.Abstractions.SharpLinkMultiClusterState State { get; }
         System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkHealthCheckResult> CheckHealthAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, System.Threading.CancellationToken cancellationToken = default);
         System.Threading.Tasks.ValueTask ConnectAsync(System.Threading.CancellationToken cancellationToken = default);
         SharpLink.Abstractions.RpcProxy<TContract> CreateProxy<TContract>(SharpLink.Abstractions.RpcProxyOptions? options = null)
@@ -1168,16 +1167,6 @@ namespace SharpLink.Abstractions
         Succeeded = 1,
         Failed = 2,
         Cancelled = 3,
-    }
-    public enum SharpLinkMultiClusterState
-    {
-        Created = 0,
-        Connecting = 1,
-        Ready = 2,
-        Degraded = 3,
-        Draining = 4,
-        Stopped = 5,
-        Faulted = 6,
     }
     public sealed class SharpLinkNamedPipeAddress : SharpLink.Abstractions.SharpLinkTransportAddress, System.IEquatable<SharpLink.Abstractions.SharpLinkNamedPipeAddress>
     {

@@ -31,7 +31,7 @@ public sealed class SharpLinkMultiClusterMutationConcurrencyTests : SharpLinkMul
             "Connecting rejection must release the unbuilt candidate resources");
         await client.StopAsync();
         await EnsureThrows<OperationCanceledException>(async () => await connecting);
-        Ensure(client.State == SharpLinkMultiClusterState.Stopped,
+        Ensure(client.LifecycleState == SharpLinkClientLifecycleState.Stopped,
             "the rejected mutation must not interfere with coordinator shutdown");
     }
 
@@ -151,11 +151,11 @@ public sealed class SharpLinkMultiClusterMutationConcurrencyTests : SharpLinkMul
     }
 
     [Test]
-    [Arguments(SharpLinkMultiClusterState.Draining)]
-    [Arguments(SharpLinkMultiClusterState.Stopped)]
-    [Arguments(SharpLinkMultiClusterState.Faulted)]
+    [Arguments((int)CoordinatorConnectionPhase.Draining)]
+    [Arguments((int)CoordinatorConnectionPhase.Stopped)]
+    [Arguments((int)CoordinatorConnectionPhase.Faulted)]
     public async Task TerminalCoordinatorStateShouldRejectRuntimeMutation(
-        SharpLinkMultiClusterState terminalState)
+        int terminalState)
     {
         var rejectedTransport = new ControlledMutationTransportFactory();
         await using var client = CreateDynamicBuilder()
@@ -164,7 +164,7 @@ public sealed class SharpLinkMultiClusterMutationConcurrencyTests : SharpLinkMul
             .Build();
         typeof(SharpLinkMultiClusterClient)
             .GetField("_state", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .SetValue(client, (int)terminalState);
+            .SetValue(client, terminalState);
 
         var result = await AddClusterWithFixedDiscoveryAsync(client,
             "candidate",

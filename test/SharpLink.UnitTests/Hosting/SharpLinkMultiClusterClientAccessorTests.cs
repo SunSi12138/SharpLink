@@ -100,7 +100,6 @@ public sealed class SharpLinkMultiClusterClientAccessorTests
     private class FakeMultiClusterClient : ISharpLinkMultiClusterClient
     {
         private readonly TaskCompletionSource _stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public SharpLinkMultiClusterState State => SharpLinkMultiClusterState.Ready;
         public SharpLinkClientLifecycleState LifecycleState => _stopped.Task.IsCompleted
             ? SharpLinkClientLifecycleState.Stopped : SharpLinkClientLifecycleState.Running;
         public SharpLinkReadinessState Readiness => _stopped.Task.IsCompleted
@@ -177,7 +176,6 @@ public sealed class SharpLinkMultiClusterClientAccessorTests
         internal TaskCompletionSource StopStarted { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public SharpLinkMultiClusterState State => SharpLinkMultiClusterState.Draining;
         public SharpLinkClientLifecycleState LifecycleState => _release.Task.IsCompleted
             ? SharpLinkClientLifecycleState.Stopped : SharpLinkClientLifecycleState.Draining;
         public SharpLinkReadinessState Readiness => SharpLinkReadinessState.NotReady;

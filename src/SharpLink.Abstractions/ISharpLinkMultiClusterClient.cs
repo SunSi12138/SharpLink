@@ -8,12 +8,6 @@ namespace SharpLink.Abstractions;
 /// </summary>
 public interface ISharpLinkMultiClusterClient : IAsyncDisposable
 {
-    /// <summary>
-    /// Gets the legacy aggregate connection/readiness projection.
-    /// Use <see cref="LifecycleState"/> and <see cref="Readiness"/> for unambiguous state domains.
-    /// </summary>
-    SharpLinkMultiClusterState State { get; }
-
     /// <summary>Gets the lifecycle of the local multi-cluster coordinator.</summary>
     SharpLinkClientLifecycleState LifecycleState { get; }
 

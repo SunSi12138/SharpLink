@@ -394,7 +394,7 @@ public sealed class SharpLinkMultiClusterMutationTests : SharpLinkMultiClusterCl
             slot => slot.AllowDynamicContracts = true);
         typeof(SharpLinkMultiClusterClient)
             .GetField("_state", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .SetValue(client, (int)SharpLinkMultiClusterState.Ready);
+            .SetValue(client, (int)CoordinatorConnectionPhase.Ready);
         var rejectedTransport = new ControlledMutationTransportFactory();
 
         var result = await client.ReplaceClusterAsync(
