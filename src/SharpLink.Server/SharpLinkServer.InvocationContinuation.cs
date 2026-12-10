@@ -291,7 +291,9 @@ internal sealed partial class SharpLinkServer
             // finished by this check; consume its source before transferring ownership of the frame.
             if (invokeTask != ValueTask.CompletedTask)
             {
-                if (!invokeTask.IsCompletedSuccessfully)
+                var staticScope = invocationHandoff.DeferredStaticScope;
+                var hasDeferredScope = staticScope.Context is not null;
+                if (hasDeferredScope || !invokeTask.IsCompletedSuccessfully)
                 {
                     try
                     {
@@ -301,6 +303,12 @@ internal sealed partial class SharpLinkServer
                     }
                     catch
                     {
+                        if (staticScope.Context is { } failedTrackingScope)
+                        {
+                            // Tracking could not be established; the independent tail still joins the handler and disposal.
+                            var tail = RestoreDeferredServiceScope(invokeTask, staticScope.Lease, failedTrackingScope);
+                            _ = ObserveServerCallAsync(tail, default);
+                        }
                         // If response ownership cannot be established, retain the old independent
                         // invocation observer instead of abandoning a transferred metric scope.
                         if (invocationHandoff.DeferredMetrics.IsEnabled)
@@ -313,15 +321,16 @@ internal sealed partial class SharpLinkServer
                     // The pending response already owns callState. Retain the metric scope
                     // there, not in every pooled response state machine (including Meter Off).
                     callState.AttachDeferredMetrics(ref invocationHandoff.DeferredMetrics);
-                    if (handoff.Enabled && !supportsCooperativeCancellation && !invokeTask.IsCompleted)
+                    if (staticScope.Context is { } scopeContext)
+                        callState.DeferServiceScope(staticScope.Lease, scopeContext);
+                    if (handoff.Enabled && !supportsCooperativeCancellation && (hasDeferredScope || !invokeTask.IsCompleted))
                     {
                         // Arm before the inner response can clean up/return the state.
                         // This is the ordinary uncompressed, unqueued, non-cooperative
                         // payload Unary path selected by DispatchRpcCore.
                         callState.ArmDetachedResponse();
                         handoff.State = callState;
-                        // A static Call service keeps its own task-backed scope tail.
-                        // Rejoin that tail before starting the response state machine.
+                        // A detached static scope is joined by this owner before the response starts.
                         if ((responseCallContext is null || invocationHandoff.HasStaticCallScope) &&
                             ExecutionContext.Capture() is { } readyContext)
                         {
@@ -333,6 +342,8 @@ internal sealed partial class SharpLinkServer
                             return ValueTask.CompletedTask;
                         }
                     }
+                    if (hasDeferredScope)
+                        invokeTask = callState.RestoreDeferredServiceScope(invokeTask);
                     return AwaitDispatchRpcAsync(
                         invokeTask,
                         session,

@@ -4,12 +4,6 @@ namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
 {
-    private struct ServiceInvocationHandoff
-    {
-        internal SharpLinkTelemetry.CallScope DeferredMetrics;
-        internal bool HasStaticCallScope;
-    }
-
     private ValueTask InvokeServiceAsync(
         ServerConnectionState connection,
         RpcSession session,
@@ -176,7 +170,19 @@ internal sealed partial class SharpLinkServer
         }
 
         var lease = acquisition.Result;
-        var scopedInvocation = InvokeAcquiredServiceAsync(
+        if (allowScopedContinuation && !registration.HasModule &&
+            registration.Lifetime == SharpLinkServiceLifetime.Call && lease.RequiresDisposal &&
+            !hasRequestStreams && inputDrain.IsEmpty && !ExecutionContext.IsFlowSuppressed() &&
+            !registration.ContractType.IsCollectible && !lease.Service.GetType().IsCollectible)
+        {
+            var started = StartStaticCallWithLeaseAsync(execute, lease, session, connection.GeneratedBridge,
+                requestId, arguments, output, cancellationToken, context, invocationMethod).GetAwaiter().GetResult();
+            handoff.DeferredStaticScope = started.Scope;
+            handoff.HasStaticCallScope = started.Scope.Context is not null || !started.Invocation.IsCompleted;
+            return started.Invocation;
+        }
+
+        return InvokeAcquiredServiceAsync(
             execute,
             lease,
             session,
@@ -189,27 +195,6 @@ internal sealed partial class SharpLinkServer
             hasRequestStreams,
             invocationMethod,
             inputDrain);
-        handoff.HasStaticCallScope = allowScopedContinuation && !registration.HasModule &&
-            registration.Lifetime == SharpLinkServiceLifetime.Call &&
-            lease.RequiresDisposal && !scopedInvocation.IsCompleted &&
-            !registration.ContractType.IsCollectible && !lease.Service.GetType().IsCollectible;
-        return scopedInvocation;
-
-    }
-
-    private static async ValueTask DisposeUnusedAcquisitionAsync(
-        ValueTask<ServiceLease> acquisition, Exception failure)
-    {
-        try
-        {
-            var lease = await acquisition.ConfigureAwait(false);
-            await lease.DisposeAsync().ConfigureAwait(false);
-        }
-        catch (Exception exception)
-        {
-            throw new AggregateException(failure, exception);
-        }
-        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
     }
 
     private static async ValueTask CompleteDynamicInputAsync(
