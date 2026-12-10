@@ -202,7 +202,7 @@ public static class Program
         await client.ConnectAsync(cancellationToken).ConfigureAwait(false);
         var readiness = await client.WaitForReadinessAsync(1, cancellationToken).ConfigureAwait(false);
         if (!readiness.MeetsTarget ||
-            readiness.State != SharpLinkConnectionState.Ready ||
+            readiness.ClusterState != SharpLinkClusterState.Ready ||
             readiness.ActiveEndpoints != 1 ||
             readiness.ReadyEndpoints != 1 ||
             readiness.ReadyConnections < 1 ||
@@ -321,7 +321,7 @@ public static class Program
         await client.ConnectAsync(cancellationToken).ConfigureAwait(false);
         var readiness = await client.WaitForReadinessAsync(2, cancellationToken).ConfigureAwait(false);
         if (!readiness.MeetsTarget ||
-            readiness.State != SharpLinkConnectionState.Ready ||
+            readiness.ClusterState != SharpLinkClusterState.Ready ||
             readiness.ActiveEndpoints != 2 ||
             readiness.ReadyEndpoints != 2 ||
             readiness.ReadyConnections != 2 ||

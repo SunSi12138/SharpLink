@@ -49,7 +49,7 @@ public sealed class SharpLinkMultiClusterMutationResultTests : SharpLinkMultiClu
             ForcedStop: false
         },
             "valid missing removal targets must be a structured rejection");
-        Ensure(client.GetClusterState("bootstrap") == SharpLinkConnectionState.Created,
+        Ensure(client.GetClusterRuntimeState("bootstrap") == SharpLinkClusterState.Inactive,
             "a rejected removal must not mutate the public snapshot");
     }
 
@@ -73,7 +73,7 @@ public sealed class SharpLinkMultiClusterMutationResultTests : SharpLinkMultiClu
             "replacement must report Busy while the legacy coordinator is connecting");
         Ensure(remove.FailureCode == SharpLinkClusterMutationFailureCode.Busy && !remove.Succeeded,
             "removal must report Busy while the legacy coordinator is connecting");
-        Ensure(client.GetClusterState("orders") == SharpLinkConnectionState.Connecting,
+        Ensure(client.GetClusterRuntimeState("orders") == SharpLinkClusterState.Connecting,
             "Busy rejections must not clear the active lifecycle operation or unpublish the slot");
 
         await client.StopAsync();
@@ -196,7 +196,7 @@ public sealed class SharpLinkMultiClusterMutationResultTests : SharpLinkMultiClu
                 ForcedStop: true
             },
                 "replacement publication success must remain distinct from pending retirement cleanup");
-            Ensure(client.GetClusterState("runtime") == SharpLinkConnectionState.Created,
+            Ensure(client.GetClusterRuntimeState("runtime") == SharpLinkClusterState.Inactive,
                 "the replacement must remain authoritative while old cleanup continues");
         }
         finally

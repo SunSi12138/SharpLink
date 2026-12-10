@@ -92,12 +92,11 @@ namespace SharpLink.Client
     }
     public sealed class SharpLinkClientSupportSnapshot : System.IEquatable<SharpLink.Client.SharpLinkClientSupportSnapshot>
     {
-        public const int CurrentSchemaVersion = 1;
+        public const int CurrentSchemaVersion = 2;
         public SharpLinkClientSupportSnapshot(int SchemaVersion, System.DateTimeOffset CapturedAtUtc, SharpLink.Client.SharpLinkSupportRuntimeSnapshot Runtime, SharpLink.Client.SharpLinkSupportConfigurationSnapshot Configuration, SharpLink.Abstractions.SharpLinkClientReadinessSnapshot Readiness, SharpLink.Client.SharpLinkSupportTopologySnapshot Topology, SharpLink.Client.SharpLinkSupportResourceSnapshot Resources, SharpLink.Client.SharpLinkConnectionFailureSnapshot? LastConnectionFailure) { }
         public System.DateTimeOffset CapturedAtUtc { get; init; }
         public SharpLink.Abstractions.SharpLinkClusterState ClusterState { get; init; }
         public SharpLink.Client.SharpLinkSupportConfigurationSnapshot Configuration { get; init; }
-        public SharpLink.Abstractions.SharpLinkConnectionState ConnectionState { get; init; }
         public SharpLink.Client.SharpLinkConnectionFailureSnapshot? LastConnectionFailure { get; init; }
         public SharpLink.Abstractions.SharpLinkClientLifecycleState LifecycleState { get; init; }
         public SharpLink.Abstractions.SharpLinkClientReadinessSnapshot Readiness { get; init; }
