@@ -38,7 +38,7 @@ public class RuntimeInterceptorFaultRaceIntegrationTests
             var connectFailure = await CaptureAsync(connectTask);
             Ensure(connectFailure is InvalidOperationException { Message: "client connect failed" },
                 "client connect failure must surface");
-            Ensure(client.State == SharpLinkConnectionState.Faulted,
+            Ensure(client.ClusterState == SharpLinkClusterState.Unavailable,
                 "client fault must publish while replacement is paused before the readiness gate");
         }
         finally

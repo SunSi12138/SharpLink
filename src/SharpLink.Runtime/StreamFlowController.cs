@@ -118,7 +118,17 @@ internal sealed partial class StreamFlowController
         long requestId,
         ushort streamId,
         int encodedBytes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allowSizedCreditSlot = false)
+        => AcquireSendCreditAsync(requestId, streamId, encodedBytes, cancellationToken, allowSizedCreditSlot, null);
+
+    internal ValueTask AcquireSendCreditAsync(
+        long requestId,
+        ushort streamId,
+        int encodedBytes,
+        CancellationToken cancellationToken,
+        bool allowSizedCreditSlot,
+        IGeneratedOutputCreditRegistration? outputRegistration)
     {
         ValidateEncodedBytes(encodedBytes);
         cancellationToken.ThrowIfCancellationRequested();
@@ -156,7 +166,7 @@ internal sealed partial class StreamFlowController
         }
 
         return AcquireContendedSendCreditAsync(
-            key, state, expectedLease, encodedBytes, cancellationToken);
+            key, state, expectedLease, encodedBytes, cancellationToken, allowSizedCreditSlot, outputRegistration);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -165,9 +175,18 @@ internal sealed partial class StreamFlowController
         SendState? expectedState,
         long expectedLease,
         int encodedBytes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allowSizedCreditSlot,
+        IGeneratedOutputCreditRegistration? outputRegistration)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        // Taking a call lease can acquire another lock. Only resolve it after the
+        // fast grant misses and before rechecking this direction under the flow gate.
+        if (outputRegistration is not null)
+        {
+            allowSizedCreditSlot = outputRegistration.IsStaticRegistration;
+            cancellationToken.ThrowIfCancellationRequested();
+        }
         CreditWaiter waiter;
         CreditCompletionBatch ready;
         lock (_gate)
@@ -197,7 +216,8 @@ internal sealed partial class StreamFlowController
                     throw abortException;
                 if (state.Completed)
                     throw CreateStreamClosedException();
-                if (_waiters.Count == 0 && CanReserve(state.Credit, _sendConnectionCredit, encodedBytes))
+                if (CanReserve(state.Credit, _sendConnectionCredit, encodedBytes) &&
+                    (_waiters.Count == 0 || (allowSizedCreditSlot && AllPredecessorsBlockedOnOtherStreams(key))))
                 {
                     Reserve(state, encodedBytes);
                     return ValueTask.CompletedTask;
@@ -211,15 +231,25 @@ internal sealed partial class StreamFlowController
                 throw CreatePendingStreamCapacityLimitException();
             }
 
-            waiter = new CreditWaiter(this, key, encodedBytes, waitsForStateCapacity);
+            // Older waiters can force an enqueue that AdmitWaiters settles in this same
+            // lock. Only rent a slot when the existing windows prove it cannot grant yet.
+            var slot = allowSizedCreditSlot && state is { SizedCreditReuseDisabled: false } &&
+                !CanReserve(state.Credit, _sendConnectionCredit, encodedBytes)
+                ? TryRentSizedCreditSlot(state, key, encodedBytes)
+                : null;
+            waiter = (CreditWaiter?)slot ?? new CreditWaiter(this, key, encodedBytes, waitsForStateCapacity);
             if (waitsForStateCapacity)
                 _pendingSendStateWaiterCount++;
             _waiters.AddLast(waiter);
             ready = AdmitWaiters();
+            // A live Task can be consumed independently. Do not resume pooling in this
+            // direction while that consumption could still overlap a future wait.
+            if (slot is null && state is not null && _waiters.Contains(waiter))
+                state.SizedCreditReuseDisabled = true;
         }
 
         ready.Complete();
-        return new ValueTask(waiter.WaitAsync(cancellationToken));
+        return waiter.WaitAsync(cancellationToken);
     }
 
     public void ApplyWindowUpdate(long requestId, ushort streamId, int credit)
@@ -308,6 +338,7 @@ internal sealed partial class StreamFlowController
                     state.Completed = true;
                     state.AbortException = exception;
                 }
+                DropSizedCreditSlot(state);
                 // The receiver may already have consumed bytes and have a WindowUpdate in
                 // flight. Keep the terminal state until all outstanding credit is returned;
                 // deleting it here would turn that valid late update into ProtocolViolation.
@@ -357,6 +388,7 @@ internal sealed partial class StreamFlowController
                     continue;
                 exception ??= CreateRemoteCancellationException(cancelReason);
                 var state = pair.Value;
+                DropSizedCreditSlot(state);
                 _sendConnectionCredit = checked(
                     _sendConnectionCredit + (_streamWindow - state.Credit));
                 state.Credit = _streamWindow;
@@ -406,6 +438,7 @@ internal sealed partial class StreamFlowController
                 waiters.Add(waiter);
             }
             Debug.Assert(_pendingSendStateWaiterCount == 0);
+            ClearSizedCreditSlots();
             _sendStates.Clear();
             ClearPooledSendStates();
             _activeSendStreamCount = 0;
@@ -489,6 +522,7 @@ internal sealed partial class StreamFlowController
             state.Credit = _streamWindow;
             state.Completed = false;
             state.CreditRefundedByAbort = false;
+            state.SizedCreditReuseDisabled = false;
         }
 
         state.Lease = ++_sendStateLeaseCounter;
@@ -505,7 +539,7 @@ internal sealed partial class StreamFlowController
     {
         Debug.Assert(state.Completed);
         Debug.Assert(state.Credit == _streamWindow);
-        Debug.Assert(state.Next is null);
+        Debug.Assert(state.Next is null && state.SizedCreditSlot is null);
         state.AbortException = null; // Release the completed stream's exception graph before pooling.
         var pooledState = _pooledSendStates;
         if (pooledState is null)
@@ -643,6 +677,8 @@ internal sealed partial class StreamFlowController
                 }
                 state = AddSendState(waiter.Key);
             }
+            if (waiter.CanCreateState)
+                state.SizedCreditReuseDisabled = true; // State admission already has a Task receipt.
             ReleasePendingSendStateWaiter(waiter);
             if (state.Completed || state.AbortException is not null)
             {
@@ -727,7 +763,7 @@ internal sealed partial class StreamFlowController
             RemoveWaiter(waiter);
             ready = AdmitWaiters();
         }
-        waiter.Completion.TrySetCanceled(cancellationToken);
+        waiter.CompleteCanceled(cancellationToken);
         ready.Complete();
     }
 
@@ -804,6 +840,8 @@ internal sealed partial class StreamFlowController
         public bool CreditRefundedByAbort;
         public long Lease;
         public SendState? Next;
+        public SizedCreditWaiter? SizedCreditSlot;
+        public bool SizedCreditReuseDisabled;
     }
 
     private sealed class ReceiveState(long initialCredit)
@@ -819,110 +857,6 @@ internal sealed partial class StreamFlowController
             PendingConsumed = 0;
             Completed = false;
             Next = null;
-        }
-    }
-
-    // Pending links and membership are changed only under _gate. Once detached,
-    // a batch owns Next; cancellation checks only the pending queue, not that link.
-    private struct CreditWaiterQueue
-    {
-        private CreditWaiter? _last;
-        public CreditWaiter? First { get; private set; }
-        public int Count { get; private set; }
-
-        public readonly bool Contains(CreditWaiter waiter)
-            => waiter.Previous is not null || ReferenceEquals(First, waiter);
-
-        public void AddLast(CreditWaiter waiter)
-        {
-            Debug.Assert(waiter.Previous is null && waiter.Next is null);
-            waiter.Previous = _last;
-            if (_last is { } last)
-                last.Next = waiter;
-            else
-                First = waiter;
-            _last = waiter;
-            Count++;
-        }
-
-        public void Remove(CreditWaiter waiter)
-        {
-            Debug.Assert(Contains(waiter));
-            var next = waiter.Next;
-            var previous = waiter.Previous;
-            if (previous is not null)
-                previous.Next = next;
-            else
-                First = next;
-            if (next is not null)
-                next.Previous = previous;
-            else
-                _last = previous;
-            waiter.Previous = null;
-            waiter.Next = null;
-            Count--;
-        }
-    }
-
-    // Admission order is frozen under _gate; signal all detached waiters outside it.
-    private struct CreditCompletionBatch
-    {
-        private CreditWaiter? _first;
-        private CreditWaiter? _last;
-        public readonly bool IsEmpty => _first is null;
-
-        public void Add(CreditWaiter waiter)
-        {
-            Debug.Assert(waiter.Previous is null && waiter.Next is null);
-            if (_last is { } last)
-                last.Next = waiter;
-            else
-                _first = waiter;
-            _last = waiter;
-        }
-
-        public readonly void Complete(Exception? failure = null)
-        {
-            var waiter = _first;
-            while (waiter is not null)
-            {
-                var next = waiter.Next;
-                waiter.Next = null;
-                if ((failure ?? waiter.Rejection) is { } rejection)
-                    waiter.Completion.TrySetException(rejection);
-                else
-                    waiter.Completion.TrySetResult(true);
-                waiter = next;
-            }
-        }
-    }
-
-    private sealed class CreditWaiter(
-        StreamFlowController owner,
-        StreamKey key,
-        int encodedBytes,
-        bool canCreateState = false)
-    {
-        public readonly TaskCompletionSource<bool> Completion =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public readonly StreamFlowController Owner = owner;
-        public readonly StreamKey Key = key;
-        public readonly int EncodedBytes = encodedBytes;
-        public bool CanCreateState = canCreateState;
-        public CreditWaiter? Previous;
-        public CreditWaiter? Next;
-        public Exception? Rejection;
-
-        public async Task WaitAsync(CancellationToken cancellationToken)
-        {
-            using var registration = cancellationToken.UnsafeRegister(
-                static (state, token) =>
-                {
-                    var waiter = (CreditWaiter)state!;
-                    waiter.Owner.CancelWaiter(waiter, token);
-                },
-                this);
-            await Completion.Task.ConfigureAwait(false);
         }
     }
 }

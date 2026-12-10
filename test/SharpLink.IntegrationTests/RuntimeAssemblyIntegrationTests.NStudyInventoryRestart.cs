@@ -126,7 +126,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
             await original.StopAsync(TimeSpan.FromSeconds(2), ct);
             await WaitForNStudyAsync(() => oldSession.LifetimeToken.IsCancellationRequested && client.ReadyConnectionCount == 0 &&
-                client.State == SharpLinkConnectionState.Reconnecting, ct);
+                client.ClusterState == SharpLinkClusterState.Reconnecting, ct);
             var nextReady = client.WaitForReadinessAsync(1, ct).AsTask();
             Ensure(!nextReady.IsCompleted && NStudyCount(r2Type, "Disposed") == 1,
                 "original runtime is gone and the same client has a genuinely pending reconnect");

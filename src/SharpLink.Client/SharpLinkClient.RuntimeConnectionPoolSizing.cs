@@ -91,11 +91,11 @@ internal sealed partial class SharpLinkClient : ISharpLinkConnectionPoolSizingRu
 
     private void EnsureConnectionPoolSizingPublicationAllowed()
     {
-        var state = State;
+        var state = DialPhase;
         if (Volatile.Read(ref _stopStarted) != 0 ||
-            state is SharpLinkConnectionState.Draining or
-                SharpLinkConnectionState.Stopped or
-                SharpLinkConnectionState.Faulted)
+            state is ClientDialPhase.Draining or
+                ClientDialPhase.Stopped or
+                ClientDialPhase.Faulted)
         {
             throw new InvalidOperationException(
                 $"Connection-pool sizing cannot be updated while the client is {state}.");
