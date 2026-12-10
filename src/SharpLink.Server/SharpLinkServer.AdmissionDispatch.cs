@@ -686,9 +686,8 @@ internal sealed partial class SharpLinkServer
     {
         session.StreamManager.CompleteRequestStreams(
             requestId,
-            new SharpLinkException(
-                SharpLinkErrorCode.ResourceExhausted,
-                "Call ended before stream admission completed."));
+            SharpLinkErrorCode.ResourceExhausted,
+            "Call ended before stream admission completed.");
         ReleaseAdmissionCallState(requestCancellationMap, requestId, callState);
     }
 

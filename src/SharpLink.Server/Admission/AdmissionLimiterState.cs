@@ -562,6 +562,8 @@ internal sealed partial class AdmissionRateState : RateLimiter
 
     internal int WaitingCount => _fixedCounter?.WaitingCount ?? _state!.WaitingCount;
 
+    internal int RetainedLegacyWaitersForTests => _state!.RetainedWaitersForTests;
+
     internal long TransitionDebtForDiagnostics => _state?.TransitionDebtForDiagnostics ?? 0;
 
     internal long TransitionBarrierExpiryForDiagnostics => _state?.TransitionBarrierExpiryForDiagnostics ?? 0;
@@ -620,6 +622,13 @@ internal sealed partial class AdmissionRateState : RateLimiter
         => _fixedCounter is not null
             ? AttemptAcquireFixed(permitCount)
             : _state!.AttemptAcquire(permitCount);
+
+    internal ValueTask<RateLimitLease> AcquireAsyncForAdmission(CancellationToken cancellationToken)
+        => cancellationToken.IsCancellationRequested
+            ? ValueTask.FromCanceled<RateLimitLease>(cancellationToken)
+            : _fixedCounter is not null
+                ? AcquireFixedAsync(1, cancellationToken, forAdmission: true)
+                : _state!.AcquireAsync(1, cancellationToken, forAdmission: true);
 
     protected override ValueTask<RateLimitLease> AcquireAsyncCore(
         int permitCount,

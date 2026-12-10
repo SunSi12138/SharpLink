@@ -25,6 +25,7 @@ internal sealed class ClientConnection :
     private readonly CancellationTokenSource _cancellation;
     private readonly Func<long, IStreamDispatchState?, ValueTask> _consumerAbandonedCallback;
     private PlainOneWayDeadlineWaiter? _oneWayDeadlineWaiter;
+    private PlainOneWayDeadlineOverflow? _oneWayDeadlineOverflow;
     private LateResponseLogLimiter _lateResponseLogLimiter;
     private int _state = (int)ClientConnectionState.Ready;
     private int _auxiliaryActiveCallCount;
@@ -360,19 +361,17 @@ internal sealed class ClientConnection :
 
     public void EndUntrackedCall() => ReleaseAuxiliaryActiveCall();
 
-    internal ValueTask WaitForPlainOneWayEmissionAsync(Task emission, RpcDeadline deadline, TimeSpan remaining)
+    internal PlainOneWayDeadlineWaiter? TryReservePlainOneWayDeadlineWaiter(RpcDeadline deadline)
     {
-        if (ReferenceEquals(_timeProvider, TimeProvider.System) &&
-            remaining >= PlainOneWayDeadlineWaiter.MinimumTimeout && remaining <= SharpLinkTimer.MaximumDelay)
-        {
-            if (emission.IsCompleted)
-                return new ValueTask(emission);
-            var waiter = Volatile.Read(ref _oneWayDeadlineWaiter) ?? CreateOneWayDeadlineWaiter();
-            if (waiter is not null && waiter.TryWait(emission, deadline, out var wait))
-                return wait;
-        }
-
-        return new ValueTask(emission.WaitAsync(remaining, _timeProvider));
+        if (!ReferenceEquals(_timeProvider, TimeProvider.System))
+            return null;
+        var remaining = deadline.GetRemaining(_timeProvider);
+        if (remaining < PlainOneWayDeadlineWaiter.MinimumTimeout || remaining > SharpLinkTimer.MaximumDelay)
+            return null;
+        var waiter = Volatile.Read(ref _oneWayDeadlineWaiter) ?? CreateOneWayDeadlineWaiter();
+        if (waiter is null || waiter.TryReserve(deadline, skipWaitingSlot: true))
+            return waiter;
+        return (Volatile.Read(ref _oneWayDeadlineOverflow) ?? CreateOneWayDeadlineOverflow())?.TryReserve(deadline);
     }
 
     private PlainOneWayDeadlineWaiter? CreateOneWayDeadlineWaiter()
@@ -394,6 +393,24 @@ internal sealed class ClientConnection :
         return null;
     }
 
+    private PlainOneWayDeadlineOverflow? CreateOneWayDeadlineOverflow()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            return null;
+        var created = new PlainOneWayDeadlineOverflow(_timeProvider);
+        var existing = Interlocked.CompareExchange(ref _oneWayDeadlineOverflow, created, null);
+        if (existing is not null)
+        {
+            created.Dispose();
+            return existing;
+        }
+        if (Volatile.Read(ref _disposed) == 0)
+            return created;
+
+        Interlocked.Exchange(ref _oneWayDeadlineOverflow, null)?.Dispose();
+        return null;
+    }
+
     public async Task SendClientStreamAsync<T>(
         long requestId,
         ushort streamId,
@@ -404,7 +421,7 @@ internal sealed class ClientConnection :
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(codec);
         cancellationToken.ThrowIfCancellationRequested();
-        if (!PendingCalls.TryGetProducerDeadline(requestId, out var deadline))
+        if (!PendingCalls.TryGetProducerDeadline(requestId, out var deadline, out var poolPendingSizedCredit))
             throw new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "The owning RPC call is no longer active.");
 
         try
@@ -412,6 +429,8 @@ internal sealed class ClientConnection :
             var exactSizeCodec = codec as IRpcSizedCodec<T>;
             if (exactSizeCodec is not null && !exactSizeCodec.CanExactSize)
                 exactSizeCodec = null;
+            var sizedCreditMode = RpcSession.ClientSizedCreditMode<T>.ForSerialGeneratedProducer(
+                poolPendingSizedCredit && streamId == 1 && exactSizeCodec is not null);
 
             // Enumerator disposal belongs to production, not to cleanup after
             // the successful wire terminal. A peer can answer as soon as it
@@ -431,14 +450,8 @@ internal sealed class ClientConnection :
                         break;
 
                     await Session.SendClientStreamChunkAsync(
-                        requestId,
-                        streamId,
-                        enumerator.Current,
-                        codec,
-                        exactSizeCodec,
-                        deadline,
-                        _timeProvider,
-                        cancellationToken).ConfigureAwait(false);
+                        requestId, streamId, enumerator.Current, codec, exactSizeCodec,
+                        deadline, _timeProvider, cancellationToken, sizedCreditMode).ConfigureAwait(false);
                 }
             }
 
@@ -663,6 +676,8 @@ internal sealed class ClientConnection :
         try { _cancellation.Dispose(); }
         catch (Exception exception) { (failures ??= []).Add(exception); }
         try { Interlocked.Exchange(ref _oneWayDeadlineWaiter, null)?.Dispose(); }
+        catch (Exception exception) { (failures ??= []).Add(exception); }
+        try { Interlocked.Exchange(ref _oneWayDeadlineOverflow, null)?.Dispose(); }
         catch (Exception exception) { (failures ??= []).Add(exception); }
         try { PendingCalls.Dispose(); }
         catch (Exception exception) { (failures ??= []).Add(exception); }

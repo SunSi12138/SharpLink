@@ -156,55 +156,64 @@ internal sealed partial class SharpLinkServer
                 request.RpcDeadline, request.Metadata, invokeToken, facts.CanOmitCallContext, facts.UsesCallContextValue);
             try
             {
-                using var callContextScope = callContext is null ? default :
-                    connection.PushDirectUnaryCallScope(callContext, canUseSessionDefault: handoff.Enabled);
+                using var callContextScope = callContext is null ? default : SharpLinkCallContext.Push(callContext);
                 var invokeTask = InvokeServiceWithResponseHandoffAsync(
                     connection, session, facts, binding, callState, requestId,
                     request.Arguments, output: null, invokeToken, callContext, out var acknowledgementHandoff,
                     allowMetricsHandoff: false, request.RpcDeadline, request.Metadata,
                     allowScopedContinuation: handoff.Enabled && method.Kind == RpcMethodKind.Unary &&
                         callContext is not (null or SharpLinkServerInvocationContext));
-                if (invokeTask != ValueTask.CompletedTask)
+                var scope = acknowledgementHandoff.DeferredStaticScope;
+                if (scope.Context is not null || !TryConsumeCompletedDispatch(invokeTask))
                 {
-                    var scope = acknowledgementHandoff.DeferredStaticScope;
-                    if (scope.Context is not null || !invokeTask.IsCompletedSuccessfully)
+                    try
                     {
-                        try
-                        {
-                            callState = EnsureTrackedCallState(
-                                connection, callState, requestId, request.RpcDeadline,
-                                serverLoopToken, moduleCancellation, requestCancellationMap);
-                        }
-                        catch
-                        {
-                            if (scope.Context is { } failedTrackingScope)
-                            {
-                                var tail = RestoreDeferredServiceScope(invokeTask, scope.Lease, failedTrackingScope);
-                                _ = ObserveServerCallAsync(tail, default);
-                            }
-                            throw;
-                        }
-                        if (scope.Context is { } scopeContext)
-                        {
-                            if (ExecutionContext.Capture() is { } readyContext)
-                            {
-                                // A two-way Unary without a payload still owns a physical reply.
-                                callState.DeferServiceScope(scope.Lease, scopeContext);
-                                callState.ArmDetachedResponse();
-                                handoff.State = callState;
-                                callState.PrepareReadyInvocation(
-                                    invokeTask, connection, requestCancellationMap, writer: null, packet: default,
-                                    requestOwner, request.Metadata, method, invokeToken, readyContext, callContext);
-                                handoff.ReadyInvocation = true;
-                                return ValueTask.CompletedTask;
-                            }
-                            invokeTask = RestoreDeferredServiceScope(invokeTask, scope.Lease, scopeContext);
-                        }
-                        return AwaitDispatchRpcNoReturnAsync(invokeTask, session, requestId, callState,
-                            requestCancellationMap, connection, callContext, request.Metadata, method, invokeToken,
-                            requestOwner);
+                        callState = EnsureTrackedCallState(
+                            connection, callState, requestId, request.RpcDeadline,
+                            serverLoopToken, moduleCancellation, requestCancellationMap);
                     }
-                    invokeTask.GetAwaiter().GetResult();
+                    catch
+                    {
+                        if (scope.Context is { } failedTrackingScope)
+                        {
+                            var tail = RestoreDeferredServiceScope(invokeTask, scope.Lease, failedTrackingScope);
+                            _ = ObserveServerCallAsync(tail, default);
+                        }
+                        throw;
+                    }
+                    if (scope.Context is { } scopeContext)
+                    {
+                        if (ExecutionContext.Capture() is { } readyContext)
+                        {
+                            callState.DeferServiceScope(scope.Lease, scopeContext);
+                            callState.ArmDetachedResponse();
+                            handoff.State = callState;
+                            callState.PrepareReadyInvocation(
+                                invokeTask, connection, requestCancellationMap, writer: null, packet: default,
+                                requestOwner, request.Metadata, method, invokeToken, readyContext, callContext);
+                            handoff.ReadyInvocation = true;
+                            return ValueTask.CompletedTask;
+                        }
+                        invokeTask = RestoreDeferredServiceScope(invokeTask, scope.Lease, scopeContext);
+                    }
+                    if (handoff.Enabled && method.Kind == RpcMethodKind.ServerStreaming && !invokeTask.IsCompleted)
+                    {
+                        // The inner no-return continuation still owns the terminal, heap permit
+                        // and physical output. Transfer only the read loop's receipt and scope.
+                        callState.ArmDetachedResponse();
+                        handoff.State = callState;
+                    }
+                    return AwaitDispatchRpcNoReturnAsync(
+                        invokeTask,
+                        session,
+                        requestId,
+                        callState,
+                        requestCancellationMap,
+                        connection,
+                        callContext, request.Metadata,
+                        method,
+                        invokeToken,
+                        requestOwner);
                 }
                 if (callContext is SharpLinkServerInvocationContext
                     {
@@ -300,22 +309,21 @@ internal sealed partial class SharpLinkServer
         try
         {
             using var callContextScope = responseCallContext is null ? default :
-                connection.PushDirectUnaryCallScope(responseCallContext,
-                    canUseSessionDefault: handoff.Enabled || (!supportsCooperativeCancellation &&
-                        handoff.MayDeferRuntimeScope && method.Kind == RpcMethodKind.Unary));
+                SharpLinkCallContext.PushDirectUnary(responseCallContext,
+                    restoreRequestLogParent: handoff.HasRequestLogAmbient &&
+                        method.Kind == RpcMethodKind.Unary && responseCallContext is not SharpLinkServerInvocationContext);
             var invokeTask = InvokeServiceWithResponseHandoffAsync(
                 connection, session, facts, binding, callState, requestId,
                 request.Arguments, writer, invokeToken, responseCallContext, out invocationHandoff,
                 allowMetricsHandoff: true, request.RpcDeadline, request.Metadata,
-                allowScopedContinuation: (handoff.Enabled || (!supportsCooperativeCancellation &&
-                    handoff.MayDeferRuntimeScope && method.Kind == RpcMethodKind.Unary)) &&
+                allowScopedContinuation: handoff.Enabled &&
                     responseCallContext is not (null or SharpLinkServerInvocationContext));
             // The generated inline response returns default. A suspended writer may already have
             // finished by this check; consume its source before transferring ownership of the frame.
             if (invokeTask != ValueTask.CompletedTask)
             {
                 var staticScope = invocationHandoff.DeferredStaticScope;
-                var hasDeferredScope = invocationHandoff.HasDeferredServiceScope || staticScope.Context is not null;
+                var hasDeferredScope = staticScope.Context is not null;
                 if (hasDeferredScope || !invokeTask.IsCompletedSuccessfully)
                 {
                     try
@@ -328,8 +336,7 @@ internal sealed partial class SharpLinkServer
                     {
                         if (staticScope.Context is { } failedTrackingScope)
                         {
-                            // The old independent tail still joined the handler and DI
-                            // disposal when response tracking could not be established.
+                            // Tracking could not be established; the independent tail still joins the handler and disposal.
                             var tail = RestoreDeferredServiceScope(invokeTask, staticScope.Lease, failedTrackingScope);
                             _ = ObserveServerCallAsync(tail, default);
                         }
@@ -347,23 +354,17 @@ internal sealed partial class SharpLinkServer
                     callState.AttachDeferredMetrics(ref invocationHandoff.DeferredMetrics);
                     if (staticScope.Context is { } scopeContext)
                         callState.DeferServiceScope(staticScope.Lease, scopeContext);
-                    // A completed handler is still pending work when its scope
-                    // has been given to the owner but disposal has not started.
-                    var runtimeReadyContext = invocationHandoff.HasRuntimeCallScope &&
-                        (hasDeferredScope || !invokeTask.IsCompleted)
-                            ? ExecutionContext.Capture() : null;
-                    if (runtimeReadyContext is not null ||
-                        (handoff.Enabled && (staticScope.Context is not null ||
-                            !supportsCooperativeCancellation && !invokeTask.IsCompleted)))
+                    if (handoff.Enabled && (hasDeferredScope ||
+                        !supportsCooperativeCancellation && !invokeTask.IsCompleted))
                     {
                         // Arm before the inner response can clean up/return the state.
-                        // Cooperative Unary uses the ready path only for an actual
-                        // deferred static scope, on its existing cancellation state.
+                        // Cooperative Unary may join only an actually deferred static scope
+                        // on its existing cancellation owner.
                         callState.ArmDetachedResponse();
                         handoff.State = callState;
-                        // Join the invocation and its Call scope before starting the response helper.
-                        if ((runtimeReadyContext is not null || responseCallContext is null || invocationHandoff.HasStaticCallScope) &&
-                            (runtimeReadyContext ?? ExecutionContext.Capture()) is { } readyContext)
+                        // A detached static scope is joined by this owner before the response starts.
+                        if ((responseCallContext is null || invocationHandoff.HasStaticCallScope) &&
+                            ExecutionContext.Capture() is { } readyContext)
                         {
                             callState.PrepareReadyInvocation(
                                 invokeTask, connection, requestCancellationMap, writer,

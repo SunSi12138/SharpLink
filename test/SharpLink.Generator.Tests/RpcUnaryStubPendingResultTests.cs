@@ -7,7 +7,7 @@ namespace SharpLink.Generator.Tests;
 public partial class RpcAnalyzerTests
 {
     [Test]
-    public Task OnlyEligibleTypedUnaryStubsPoolPendingResponseWrites()
+    public Task OnlyEligibleTypedUnaryAndSingleInputStubsPoolPendingResponseWrites()
     {
         const string source = """
             using System.Collections.Generic;
@@ -23,6 +23,10 @@ public partial class RpcAnalyzerTests
                 Task<int> TaskValue(CancellationToken token);
                 ValueTask<Payload> ConcreteCodec(CancellationToken token);
                 ValueTask<int> Upload(IAsyncEnumerable<int> input, CancellationToken token);
+                ValueTask<int> MultiUpload(IAsyncEnumerable<int> first, IAsyncEnumerable<int> second, CancellationToken token);
+                Task<int> TaskUpload(IAsyncEnumerable<int> input, CancellationToken token);
+                IAsyncEnumerable<int> Duplex(IAsyncEnumerable<int> input, CancellationToken token);
+                ValueTask<Payload> ConcreteUpload(IAsyncEnumerable<int> input, CancellationToken token);
                 ValueTask Confirm(CancellationToken token);
             }
             """;
@@ -32,7 +36,7 @@ public partial class RpcAnalyzerTests
             .Single(text => text.Contains("private sealed class __Stub_", StringComparison.Ordinal));
         Ensure(CountOccurrences(stub, "if (__UnaryResultPool<int>.Enabled)") == 2 &&
                CountOccurrences(stub, "__UnaryResultPool<int>.WriteAsync(") == 2 &&
-               CountOccurrences(stub, "PoolingAsyncValueTaskMethodBuilder") == 1 &&
+               CountOccurrences(stub, "PoolingAsyncValueTaskMethodBuilder") == 2 &&
                stub.Contains("!typeof(__UnaryResultPool<TResult>).IsCollectible", StringComparison.Ordinal) &&
                stub.Contains("ManualResetValueTaskSourceCore<bool>", StringComparison.Ordinal) &&
                stub.Contains("SlotsPerShard = 8", StringComparison.Ordinal) &&
@@ -50,6 +54,10 @@ public partial class RpcAnalyzerTests
                stub.Contains("Interlocked.Or(ref _lifetime, ProducerExited) == ConsumerExited", StringComparison.Ordinal) &&
                stub.Contains("Interlocked.Or(ref _lifetime, ConsumerExited) == ProducerExited", StringComparison.Ordinal),
             "use one bounded private result owner per stub/result type, with explicit context and publication/consumption join; preserve collectible fallback");
+        Ensure(CountOccurrences(stub, "if (__ClientStreamResultLifetime<int>.Poolable)") == 1 &&
+               CountOccurrences(stub, "__AwaitPooledClientStreamResultAsync_") == 2 &&
+               stub.Contains("!typeof(__ClientStreamResultLifetime<TResult>).IsCollectible", StringComparison.Ordinal),
+            "only the pending single-input ValueTask response reuses the compiler box; keep the collectible fallback");
         const string sync = "if (pending.IsCompletedSuccessfully)";
         var firstSync = stub.IndexOf(sync, StringComparison.Ordinal);
         var firstResult = stub.IndexOf("var result = pending.Result;", StringComparison.Ordinal);
