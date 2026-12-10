@@ -24,7 +24,7 @@ TEST = "test/SharpLink.UnitTests/Runtime/StreamFlowControllerLeaseRaceTests.cs"
 BIN = "test/SharpLink.UnitTests/bin/Release/net10.0"
 FOCUSED_FILTER = "/*/*/StreamFlowControllerLeaseRaceTests/*"
 FOCUSED_COUNT = 8
-FULL_COUNT = 2453  # 2445 Linux candidate cases + 8 unchanged injected controls.
+FULL_COUNT = 2458  # 2450 Linux candidate cases + 8 unchanged injected controls.
 
 HISTORICAL_RESTORE_PATCH = {
     "path": "Directory.Packages.props",

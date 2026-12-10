@@ -8,6 +8,7 @@ internal sealed partial class StreamFlowController
     {
         private CreditWaiter? _last;
         public CreditWaiter? First { get; private set; }
+        public readonly CreditWaiter? Last => _last;
         public int Count { get; private set; }
 
         public readonly bool Contains(CreditWaiter waiter)

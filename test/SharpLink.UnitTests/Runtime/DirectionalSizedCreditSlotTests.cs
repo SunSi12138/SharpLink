@@ -16,6 +16,76 @@ public sealed class DirectionalSizedCreditSlotTests
     private static readonly FieldInfo SlotCharge = typeof(StreamFlowController).GetField("_chargedSizedCreditSlots", PrivateInstance)!;
 
     [Test]
+    public async Task LongStreamBlockedQueueKeepsOrdinaryAdmissionAndAllOldReceipts()
+    {
+        var f = new StreamFlowController(4, 1024, 64, maxConcurrentStreams: 24);
+        var pending = new ValueTask[16];
+        for (ushort dir = 0; dir < pending.Length; dir++)
+        {
+            await Take(f, 1, dir, 4);
+            pending[dir] = Take(f, 1, dir, 1);
+        }
+        var later = Take(f, 2, 0, 1);
+        Ensure(later.IsCompletedSuccessfully && Owner(later) is Task &&
+            f.PendingSendCreditWaiterCount == pending.Length, "long queues must take the unchanged ordinary path");
+        await later;
+        for (ushort dir = 0; dir < pending.Length; dir++)
+        {
+            Ensure(!pending[dir].IsCompleted, "later tail must not complete a stream-blocked predecessor");
+            f.ApplyWindowUpdate(1, dir, 4);
+            await pending[dir];
+        }
+    }
+
+    [Test]
+    public async Task OlderWaiterWokenDuringEligibilityLookupHasPriorityOverTheNewTail()
+    {
+        var f = new StreamFlowController(8, 16, 1024, maxConcurrentStreams: 8);
+        await Take(f, 1, 1, 8);
+        await Take(f, 2, 1, 8);
+        var older = Take(f, 1, 2, 8);
+        Ensure(!older.IsCompleted, "old direction must first wait for connection credit");
+        var registration = new OutputRegistration(f, () => f.ApplyWindowUpdate(1, 1, 8));
+        var tail = f.AcquireSendCreditAsync(3, 1, 4, default, allowSizedCreditSlot: false, registration);
+        Ensure(registration.Reads == 1 && older.IsCompletedSuccessfully && !tail.IsCompleted,
+            "the unlocked eligibility lookup cannot let a late direction steal a newly woken grant");
+        await older;
+        f.ApplyWindowUpdate(2, 1, 8);
+        await tail;
+    }
+
+    [Test]
+    public async Task ReadySiblingReturnsInlineOnlyPastIndependentlyStreamBlockedDirections()
+    {
+        var f = new StreamFlowController(8, 32, 1024, maxConcurrentStreams: 8);
+        await Take(f, 1, 1, 8);
+        var left = Take(f, 1, 1, 8);
+        var right = Take(f, 1, 2, 4);
+        Ensure(!left.IsCompleted && right.IsCompletedSuccessfully && Owner(right) is null &&
+            f.PendingSendCreditWaiterCount == 1, "ready sibling must not buy a Task or release old credit");
+        await right;
+        f.ApplyWindowUpdate(1, 1, 8);
+        await left;
+    }
+
+    [Test]
+    public async Task ReadySiblingNeverBypassesConnectionBlockedPredecessorBehindAStreamBlockedHead()
+    {
+        var f = new StreamFlowController(8, 16, 1024, maxConcurrentStreams: 8);
+        await Take(f, 1, 1, 8);
+        var left = Take(f, 1, 1, 8); // exhausted stream; eight connection bytes remain
+        var large = Take(f, 2, 1, 12); // connection credit is insufficient
+        var small = Take(f, 3, 1, 4);
+        Ensure(!left.IsCompleted && !large.IsCompleted && !small.IsCompleted, "connection FIFO must win");
+        f.ApplyWindowUpdate(1, 1, 8);
+        await left;
+        Ensure(!small.IsCompleted, "smaller tail bypassed older connection wait");
+        f.ApplyWindowUpdate(1, 1, 8);
+        await large;
+        await small;
+    }
+
+    [Test]
     public void GrantBatchDoesNotMakeYWaitForOldXCancellationCallback()
     {
         var flow = new StreamFlowController(8, 8, 1024, maxConcurrentStreams: 8);
@@ -100,11 +170,13 @@ public sealed class DirectionalSizedCreditSlotTests
     public async Task RentOnlyForRealWaitAndKeepConnectionFifo()
     {
         var flow = new StreamFlowController(2, 4, 1024);
-        await Take(flow, 1, 1, 2);
-        Ensure(Charged(flow) == 0, "immediate acquisition must not rent");
-        var streamBlocked = Take(flow, 1, 1, 2);
-        Ensure(Owner(streamBlocked) is IValueTaskSource && !streamBlocked.IsCompleted,
-            "the stream-credit-blocked head must rent a slot");
+        var registration = new OutputRegistration(flow);
+        await flow.AcquireSendCreditAsync(1, 1, 2, default, allowSizedCreditSlot: false, registration);
+        Ensure(registration.Reads == 0 && Charged(flow) == 0,
+            "immediate acquisition must not resolve the output registration or rent");
+        var streamBlocked = flow.AcquireSendCreditAsync(1, 1, 2, default, allowSizedCreditSlot: false, registration);
+        Ensure(registration.Reads == 1 && Owner(streamBlocked) is IValueTaskSource && !streamBlocked.IsCompleted,
+            "a genuinely stream-credit-blocked static output must resolve the registration and rent");
         var independent = Take(flow, 1, 2, 1);
         Ensure(independent.IsCompletedSuccessfully && Charged(flow) == 1,
             "an independent same-turn grant must skip the stream-blocked head without renting");
@@ -129,6 +201,36 @@ public sealed class DirectionalSizedCreditSlotTests
         flow.CompleteSendStream(2, 1);
         flow.CompleteSendStream(3, 1);
         Drained(flow);
+
+        var racing = new StreamFlowController(4, 4, 1024);
+        await Take(racing, 1, 1, 4);
+        var duringLookup = new OutputRegistration(racing, () => racing.ApplyWindowUpdate(1, 1, 4));
+        var ready = racing.AcquireSendCreditAsync(1, 1, 4, default, allowSizedCreditSlot: false, duringLookup);
+        Ensure(duringLookup.Reads == 1 && ready.IsCompletedSuccessfully && Charged(racing) == 0 &&
+               racing.SendConnectionCredit == 0, "credit granted during lookup must be reserved once without renting");
+        await ready;
+        racing.ApplyWindowUpdate(1, 1, 4);
+        racing.CompleteSendStream(1, 1);
+        Drained(racing);
+
+        await Take(racing, 2, 1, 4);
+        using var canceled = new CancellationTokenSource();
+        var cancelOnLookup = new OutputRegistration(racing, () =>
+        {
+            racing.ApplyWindowUpdate(2, 1, 4);
+            canceled.Cancel();
+        });
+        ValueTask? unexpected = null;
+        try
+        {
+            unexpected = racing.AcquireSendCreditAsync(2, 1, 4, canceled.Token,
+                allowSizedCreditSlot: false, cancelOnLookup);
+        }
+        catch (OperationCanceledException error) when (error.CancellationToken == canceled.Token) { }
+        Ensure(unexpected is null && cancelOnLookup.Reads == 1 && Charged(racing) == 0 &&
+               racing.SendConnectionCredit == 4, "cancellation during lookup must not consume available credit");
+        racing.CompleteSendStream(2, 1);
+        Drained(racing);
     }
 
     [Test]
@@ -522,6 +624,23 @@ public sealed class DirectionalSizedCreditSlotTests
     private static void Ensure(bool condition, string message)
     {
         if (!condition) throw new InvalidOperationException(message);
+    }
+
+    private sealed class OutputRegistration(StreamFlowController flow, Action? onRead = null) : IGeneratedOutputCreditRegistration
+    {
+        internal int Reads { get; private set; }
+
+        public bool IsStaticRegistration
+        {
+            get
+            {
+                var gate = (Lock)typeof(StreamFlowController).GetField("_gate", PrivateInstance)!.GetValue(flow)!;
+                Ensure(!gate.IsHeldByCurrentThread, "the output registration must resolve outside the flow gate");
+                Reads++;
+                onRead?.Invoke();
+                return true;
+            }
+        }
     }
 
     private sealed class HeldCompletionPost : SynchronizationContext, IDisposable

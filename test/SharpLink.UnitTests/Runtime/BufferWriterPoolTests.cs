@@ -3,6 +3,24 @@ namespace SharpLink.UnitTests.Runtime;
 public class BufferWriterPoolTests
 {
     [Test]
+    public void KnownFrameUsesSmallInitialStorageWithoutReducingTheNegotiatedWriteLimit()
+    {
+        using var pool = CreatePool(options => options.InitialCapacity = 1024);
+        var writer = pool.RentForKnownFrame(4096, 25);
+        Ensure(writer.Capacity >= 25 && writer.Capacity < 1024, "small frame rented a full slab");
+        writer.GetSpan(4)[0] = 0x31;
+        writer.Advance(4);
+        _ = writer.GetSpan(2048);
+        Ensure(writer.WrittenCount == 4 && writer.WrittenSpan[0] == 0x31, "scratch growth lost data");
+        _ = writer.GetSpan(4092);
+        AssertThrows<SharpLinkException>(() => _ = writer.GetSpan(4093));
+        pool.Return(writer);
+        var next = pool.Rent(4096);
+        Ensure(next.Capacity >= 1024 && next.WrittenCount == 0, "normal lease reused stale size or data");
+        pool.Return(next);
+    }
+
+    [Test]
     public void ConcurrentReturnsMustNotPopulateDetachedQueueAfterDispose()
     {
         const int writerCount = 256;
