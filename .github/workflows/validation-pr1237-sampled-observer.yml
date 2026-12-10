@@ -1,0 +1,98 @@
+name: Temporary PR 1237 sampled Call DI observer gate and paired performance
+on:
+  push:
+    branches: [validation/pr1237-sampled-leased-observer-aa5bd53e]
+permissions:
+  contents: read
+env:
+  STOCK: 7cf880581a055e20fedbdb1eafb589415729005f
+  CANDIDATE: aa5bd53e1ae031364644e74f7c47dbaeead10421
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+jobs:
+  exact-targeted:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.CANDIDATE }}
+      - uses: ./.github/actions/setup-dotnet
+      - name: Verify observer isolation and physical Call DI cleanup
+        run: |
+          set -euo pipefail
+          p=test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj
+          dotnet build "$p" -c Release --framework net10.0
+          dotnet run -c Release --no-build --framework net10.0 --project "$p" -- --treenode-filter "/*/*/TelemetryObserverIsolationIntegrationTests/*"
+          dotnet run -c Release --no-build --framework net10.0 --project "$p" -- --treenode-filter "/*/*/ServiceLifetimeIntegrationTests/*"
+  same-runner:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Build the same fixture and verify chosen callback on each arm
+        run: |
+          set -euo pipefail
+          r="$RUNNER_TEMP/sampled-observer-receipts"
+          mkdir -p "$r"
+          { echo "$STOCK $CANDIDATE"; lscpu -e; dotnet --list-runtimes; } > "$r/host.txt"
+          git worktree add --detach "$RUNNER_TEMP/product-A" "$STOCK"
+          git worktree add --detach "$RUNNER_TEMP/product-B" "$CANDIDATE"
+          for arm in A B; do
+            tree="$RUNNER_TEMP/product-$arm"
+            proj="$tree/test/SharpLink.Benchmarks"
+            cp eng/testing/tmp-pr1237-leased-observer/SampledLeasedObserverBench.cs "$proj/"
+            python3 - "$proj/Program.cs" "$tree/src/SharpLink.Server/SharpLinkServer.Interceptors.cs" <<'PY'
+          import sys
+          from pathlib import Path
+          prog = Path(sys.argv[1])
+          source = prog.read_text()
+          head = "public static async Task Main(string[] args)\n    {"
+          assert source.count(head) == 1
+          prog.write_text(source.replace(head, head + """
+                  if (args is ["--sampled-leased-observer", ..])
+                  {
+                      await SampledLeasedObserverBench.RunAsync(args[1..]);
+                      return;
+                  }
+          """))
+          inter = Path(sys.argv[2])
+          source = inter.read_text()
+          inter.with_suffix(".probe-backup").write_text(source)
+          markers = (
+              ("internal sealed partial class SharpLinkServer\n{", "\n    internal static Action<bool>? TemporaryLeasedObserverChoice;"),
+              ("            return ObserveServerCallAsync(invocation, telemetry);",
+               "            TemporaryLeasedObserverChoice?.Invoke(false);\n"),
+              ("                return ObserveLeasedSampledServerCallAsync(invocation, telemetry);",
+               "                TemporaryLeasedObserverChoice?.Invoke(true);\n"),
+          )
+          assert source.count(markers[0][0]) == 1 and source.count(markers[1][0]) == 1
+          source = source.replace(markers[0][0], markers[0][0] + markers[0][1], 1)
+          source = source.replace(markers[1][0], markers[1][1] + markers[1][0], 1)
+          source = source.replace(markers[2][0], markers[2][1] + markers[2][0], 1)
+          inter.write_text(source)
+          PY
+            (cd "$tree" && dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -f net10.0 -c Release)
+          done
+          python3 eng/testing/tmp-pr1237-leased-observer/paired.py --probe --stock "$RUNNER_TEMP/product-A/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" --candidate "$RUNNER_TEMP/product-B/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" --output "$r"
+      - name: Remove probe and measure one exact uninstrumented shape with stock anchors
+        run: |
+          set -euo pipefail
+          r="$RUNNER_TEMP/sampled-observer-receipts"
+          for arm in A B; do
+            tree="$RUNNER_TEMP/product-$arm"
+            mv "$tree/src/SharpLink.Server/SharpLinkServer.Interceptors.probe-backup" "$tree/src/SharpLink.Server/SharpLinkServer.Interceptors.cs"
+            touch "$tree/src/SharpLink.Server/SharpLinkServer.Interceptors.cs"
+            (cd "$tree" && git diff --exit-code HEAD -- src &&
+              dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -f net10.0 -c Release)
+          done
+          python3 eng/testing/tmp-pr1237-leased-observer/paired.py --stock "$RUNNER_TEMP/product-A/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" --candidate "$RUNNER_TEMP/product-B/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" --output "$r"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: pr1237-sampled-observer-single-shape
+          path: ${{ runner.temp }}/sampled-observer-receipts
+          retention-days: 14
