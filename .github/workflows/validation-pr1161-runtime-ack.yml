@@ -1,0 +1,28 @@
+name: Temporary PR 1161 actual runtime acknowledgement ownership
+on:
+  push:
+    branches: [validation/pr1161-runtime-ack-5656ee9a]
+permissions:
+  contents: read
+jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-dotnet
+      - run: dotnet build -c Release --framework net10.0 test/SharpLink.IntegrationTests
+      - name: Typed no-payload receives the original physical scoped fallback
+        run: >-
+          dotnet run -c Release --no-build --framework net10.0
+          --project test/SharpLink.IntegrationTests -- --treenode-filter "/*/*/RuntimeAssemblyIntegrationTests/TypedRuntimeAcknowledgementKeepsAwaitedOwnerAsync"
+      - name: Plain no-payload transfers its held runtime scope
+        if: always()
+        run: >-
+          dotnet run -c Release --no-build --framework net10.0
+          --project test/SharpLink.IntegrationTests -- --treenode-filter "/*/*/RuntimeAssemblyIntegrationTests/PlainRuntimeAcknowledgementUsesExistingOwnerAsync"
+      - name: Normal no-payload success waits for async scope disposal
+        if: always()
+        run: >-
+          dotnet run -c Release --no-build --framework net10.0
+          --project test/SharpLink.IntegrationTests -- --treenode-filter "/*/*/RuntimeAssemblyIntegrationTests/PlainRuntimeAcknowledgementWaitsForCleanupAsync"
