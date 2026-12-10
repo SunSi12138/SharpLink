@@ -80,9 +80,11 @@ internal static class SampledLeasedObserverBench
     private static async Task ServerAsync(bool probe)
     {
         var stats = new SampledLeasedObserverStats();
+        // Materialize the source before its constructor can notify a registered listener.
+        var serverSource = SharpLinkTelemetry.ServerActivitySource;
         using var listener = new ActivityListener
         {
-            ShouldListenTo = static source => ReferenceEquals(source, SharpLinkTelemetry.ServerActivitySource),
+            ShouldListenTo = source => ReferenceEquals(source, serverSource),
             Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
             SampleUsingParentId = static (ref ActivityCreationOptions<string> _) => ActivitySamplingResult.AllDataAndRecorded,
             ActivityStopped = activity =>

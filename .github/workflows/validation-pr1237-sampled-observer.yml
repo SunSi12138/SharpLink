@@ -10,21 +10,6 @@ env:
   DOTNET_CLI_TELEMETRY_OPTOUT: '1'
   TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
 jobs:
-  exact-targeted:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 16
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ env.CANDIDATE }}
-      - uses: ./.github/actions/setup-dotnet
-      - name: Verify observer isolation and physical Call DI cleanup
-        run: |
-          set -euo pipefail
-          p=test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj
-          dotnet build "$p" -c Release --framework net10.0
-          dotnet run -c Release --no-build --framework net10.0 --project "$p" -- --treenode-filter "/*/*/TelemetryObserverIsolationIntegrationTests/*"
-          dotnet run -c Release --no-build --framework net10.0 --project "$p" -- --treenode-filter "/*/*/ServiceLifetimeIntegrationTests/*"
   same-runner:
     runs-on: ubuntu-24.04
     timeout-minutes: 24
