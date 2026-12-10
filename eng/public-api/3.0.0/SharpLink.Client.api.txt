@@ -15,6 +15,7 @@ namespace SharpLink.Client
         public SharpLink.Client.SharpClientBuilder AddRequestInterceptor(SharpLink.Abstractions.ISharpLinkRequestInterceptor interceptor) { }
         public SharpLink.Client.SharpClientBuilder AddResponseInterceptor(SharpLink.Abstractions.ISharpLinkResponseInterceptor interceptor) { }
         public SharpLink.Client.SharpClientBuilder AddTypedInterceptor(SharpLink.Abstractions.ISharpLinkInterceptor interceptor) { }
+        public SharpLink.Client.SharpClientBuilder AddTypedInterceptorRegistration(SharpLink.Abstractions.SharpLinkInterceptorRegistration registration) { }
         public SharpLink.Client.SharpClientBuilder AddUnaryInterceptor(SharpLink.Abstractions.ISharpLinkUnaryInterceptor interceptor) { }
         public SharpLink.Abstractions.ISharpLinkClient Build() { }
         public SharpLink.Client.SharpClientBuilder DisableRequestTimeout() { }
