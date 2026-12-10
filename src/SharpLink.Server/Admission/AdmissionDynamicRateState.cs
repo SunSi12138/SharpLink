@@ -172,7 +172,7 @@ internal sealed class AdmissionDynamicRateState : IDisposable, IAdmissionRateWai
         if (cancellationToken.IsCancellationRequested)
             return ValueTask.FromCanceled<RateLimitLease>(cancellationToken);
 
-        AdmissionRateWaiter waiter;
+        IAdmissionRateWaiter waiter;
         lock (Lineage.Gate)
         {
             if (_disposed != 0)
