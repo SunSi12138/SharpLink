@@ -7,7 +7,7 @@ public readonly record struct RpcGeneratedPreparedMethod(
     /// <summary>The generated Unary body accepts an explicit entry deadline and requires no ambient snapshot.</summary>
     public bool CanOmitCallContext { get; init; }
     /// <summary>The generated body reads immutable invocation facts by value.</summary>
-public bool UsesCallContextValue { get; init; }
+    public bool UsesCallContextValue { get; init; }
     /// <summary>The generated execution body has a typed interceptor entry before it writes output.</summary>
     public bool SupportsTypedInterception { get; init; }
 }

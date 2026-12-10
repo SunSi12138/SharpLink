@@ -169,7 +169,7 @@ internal sealed partial class ServerTypedInterceptorRoute<TRequest, TResult>(
                 => throw new InvalidOperationException("The typed launcher never suspends.");
         }
 
-private ValueTask<TResult> ObserveStage(long generation, int stage)
+        private ValueTask<TResult> ObserveStage(long generation, int stage)
         {
             if (ReferenceEquals(SharpLinkCallContext.Current, _ambient))
                 return ObserveStageInContext(generation, stage);
