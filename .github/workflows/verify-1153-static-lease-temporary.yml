@@ -1,0 +1,29 @@
+name: Verify static scope extraction without parked runtime changes
+on:
+  push:
+    branches: [validation/pr1153-static-lease-b49ad913]
+permissions:
+  contents: read
+jobs:
+  real-tcp-static-scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+      - uses: ./.github/actions/setup-dotnet
+      - name: Verify unchanged product and exercise existing real TCP scope lifecycle
+        run: |
+          set -euo pipefail
+          git diff --exit-code b49ad9136b4b507a0510762aaae3d8d4e00f28f7 HEAD -- src
+          dotnet run --project test/SharpLink.IntegrationTests -c Release -- --treenode-filter '/*/*/ServiceLifetimeIntegrationTests/*' --maximum-parallel-tests 1 --timeout 180s 2>&1 | tee "$RUNNER_TEMP/static-scope.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: exact-static-scope-physical-owner
+          path: ${{ runner.temp }}/static-scope.txt
+          if-no-files-found: warn
+          retention-days: 7

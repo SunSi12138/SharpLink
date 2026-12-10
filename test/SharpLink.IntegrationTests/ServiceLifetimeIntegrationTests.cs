@@ -166,7 +166,7 @@ public sealed class ServiceLifetimeIntegrationTests
                 "the server must see the selected deadline shape");
             requestId = connection.LastAcceptedRequestId;
             await WaitUntilAsync(() => connection.CallCancellations.TryGetValue(requestId, out var pending) &&
-                pending.HasReadyInvocationForDiagnostics);
+                pending.HasReadyInvocationForDiagnostics && pending.HasDeferredServiceScope);
             Ensure(!invocation.IsCompleted && !tail.DisposalEntered.Task.IsCompleted,
                 "the scope is not disposed while the handler is pending");
 
