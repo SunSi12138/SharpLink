@@ -45,14 +45,14 @@ jobs:
                   }
           """))
           PY
-            (cd "$tree" && dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -f net10.0 -c Release -o "$RUNNER_TEMP/product-$arm-bin")
+            (cd "$tree" && dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -f net10.0 -c Release)
           done
       - name: One runner, same affinity, actual single-slot queued and configured immediate Unary
         run: |
           set -euo pipefail
           python3 eng/perf/tmp-pr1250-rate/run_paired.py \
-            --stock "$RUNNER_TEMP/product-A-bin/SharpLink.Benchmarks.dll" \
-            --candidate "$RUNNER_TEMP/product-B-bin/SharpLink.Benchmarks.dll" \
+            --stock "$RUNNER_TEMP/product-A/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" \
+            --candidate "$RUNNER_TEMP/product-B/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" \
             --output "$RUNNER_TEMP/rate-owner-evidence"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
