@@ -645,8 +645,7 @@ internal sealed class AdmissionRequest(
     AdmissionPartitionLease? partition) : IDisposable
 {
     private AdmissionPartitionLease? _partition = partition;
-    private readonly RateLimitLease?[]? _retainedLeases =
-        slotCount > 1 && HasRetainedSlot(slots, slotCount) ? new RateLimitLease?[slotCount] : null;
+    private RateLimitLease?[]? _retainedLeases;
     private readonly bool _tracksConcurrencyTargetVersion =
         slotCount > 1 && HasMultipleVersionedConcurrencySlots(slots, slotCount);
 
@@ -677,7 +676,7 @@ internal sealed class AdmissionRequest(
     {
         var retainedLeases = _retainedLeases;
 
-        if (slotCount == 1 && retainedLeases is null)
+        if (slotCount == 1)
             return AdmissionSingleSlot.TryAcquire(
                 owner,
                 slots[0],
@@ -699,7 +698,17 @@ internal sealed class AdmissionRequest(
                     continue;
                 suppliedIndex = index;
                 if (slots[index].RetainOnFailure)
-                    retainedLeases![index] = currentSuppliedLease;
+                {
+                    try
+                    {
+                        retainedLeases = RetainLease(index, currentSuppliedLease);
+                    }
+                    catch (OutOfMemoryException)
+                    {
+                        ReleaseGrantsAfterAttemptStorageFailure(currentSuppliedLease, index, null, -1);
+                        throw;
+                    }
+                }
                 break;
             }
             if (suppliedIndex < 0)
@@ -764,9 +773,21 @@ internal sealed class AdmissionRequest(
                         throw;
                     }
                 }
-                if (slots[index].RetainOnFailure)
-                    retainedLeases![index] = lease;
                 leases[index] = lease;
+                // Keep a rate receipt only if another slot or a target change could roll back this attempt.
+                if (slots[index].RetainOnFailure && (index + 1 < slotCount || _tracksConcurrencyTargetVersion))
+                {
+                    try
+                    {
+                        retainedLeases = RetainLease(index, lease);
+                    }
+                    catch (OutOfMemoryException)
+                    {
+                        try { DisposeAttemptLeases(leases, index + 1, retainedLeases); }
+                        finally { ReleaseSuppliedAndRequestAfterStorageFailure(index, currentSuppliedLease, suppliedIndex); }
+                        throw;
+                    }
+                }
             }
 
             if (failedIndex >= 0)
@@ -824,16 +845,22 @@ internal sealed class AdmissionRequest(
         }
         finally
         {
-            try
-            {
-                if (suppliedLease is not null && suppliedIndex > index &&
-                    !ReferenceEquals(_retainedLeases?[suppliedIndex], suppliedLease))
-                    suppliedLease.Dispose();
-            }
-            finally
-            {
-                Dispose();
-            }
+            ReleaseSuppliedAndRequestAfterStorageFailure(index, suppliedLease, suppliedIndex);
+        }
+    }
+
+    private void ReleaseSuppliedAndRequestAfterStorageFailure(
+        int index, RateLimitLease? suppliedLease, int suppliedIndex)
+    {
+        try
+        {
+            if (suppliedLease is not null && suppliedIndex > index &&
+                !ReferenceEquals(_retainedLeases?[suppliedIndex], suppliedLease))
+                suppliedLease.Dispose();
+        }
+        finally
+        {
+            Dispose();
         }
     }
 
@@ -867,12 +894,11 @@ internal sealed class AdmissionRequest(
         suppliedIndex = -1;
     }
 
-    private static bool HasRetainedSlot(AdmissionLimiterSlot[] slots, int slotCount)
+    private RateLimitLease?[] RetainLease(int index, RateLimitLease lease)
     {
-        for (var index = 0; index < slotCount; index++)
-            if (slots[index].RetainOnFailure)
-                return true;
-        return false;
+        var retained = _retainedLeases ??= new RateLimitLease?[slotCount];
+        retained[index] = lease;
+        return retained;
     }
 
     private static bool HasMultipleVersionedConcurrencySlots(
