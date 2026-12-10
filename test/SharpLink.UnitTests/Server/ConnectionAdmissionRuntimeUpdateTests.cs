@@ -173,11 +173,9 @@ public sealed class ConnectionAdmissionRuntimeUpdateTests
         await Assert.That(server.ConnectionAdmission.MaxConnections).IsEqualTo(3);
         await Assert.That(server.ConnectionAdmission.MaxHandshakes).IsEqualTo(3);
 
-        server.UpdateConnectionAdmission(options =>
-        {
-            options.MaxConcurrentConnections = 7;
-            options.MaxConcurrentHandshakes = 0;
-        });
+        var admission = (ISharpLinkServerConnectionAdmissionControl)server;
+        Ensure(admission.TryUpdateConnectionAdmission(7, 0).Succeeded,
+            "direct capability publishes explicit zero with the same target semantics");
         await Assert.That(server.ConnectionAdmission.MaxConnections).IsEqualTo(7);
         await Assert.That(server.ConnectionAdmission.MaxHandshakes).IsEqualTo(7);
 

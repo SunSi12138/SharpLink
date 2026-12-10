@@ -41,9 +41,18 @@ public static class SharpLinkServerRuntimeConfigurationExtensions
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateConnectionAdmission(
         this ISharpLinkServer server,
         Action<SharpLinkConnectionAdmissionOptions> configure)
-        => GetRuntime(server) is { } runtime
-            ? runtime.TryUpdateConnectionAdmissionCore(configure)
-            : Unsupported(nameof(TryUpdateConnectionAdmission));
+    {
+        ArgumentNullException.ThrowIfNull(server);
+        ArgumentNullException.ThrowIfNull(configure);
+        if (server is not ISharpLinkServerConnectionAdmissionControl runtime)
+            return Unsupported(nameof(TryUpdateConnectionAdmission));
+
+        var options = new SharpLinkConnectionAdmissionOptions();
+        configure(options);
+        var candidate = options.CloneValidated();
+        return runtime.TryUpdateConnectionAdmission(
+            candidate.MaxConcurrentConnections, candidate.MaxConcurrentHandshakes);
+    }
 
     /// <summary>Attempts to enable admission control.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryEnableAdmissionControl(

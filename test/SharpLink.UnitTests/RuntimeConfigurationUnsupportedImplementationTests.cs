@@ -35,6 +35,10 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
         ISharpLinkServer server = new CustomServer();
 
         var result = server.TryDisableAdmissionControl();
+        var configured = 0;
+        var connectionAdmission = server.TryUpdateConnectionAdmission(_ => configured++);
+        Ensure(connectionAdmission.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
+               configured == 0, "unsupported connection admission does not execute consumer code");
 
         var capacity = server.TryUpdateCallCapacity(1, 1);
         var invalidCapacity = CaptureException(() => server.TryUpdateCallCapacity(0, 1));

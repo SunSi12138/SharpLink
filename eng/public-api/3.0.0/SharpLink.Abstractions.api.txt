@@ -327,6 +327,10 @@ namespace SharpLink.Abstractions
     {
         SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateCallCapacity(int maxConcurrentCallsPerConnection, int maxConcurrentCallsPerServer);
     }
+    public interface ISharpLinkServerConnectionAdmissionControl
+    {
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateConnectionAdmission(int maxConcurrentConnections, int maxConcurrentHandshakes);
+    }
     public interface ISharpLinkServerInterceptor
     {
         System.Threading.Tasks.ValueTask InvokeAsync(SharpLink.Abstractions.SharpLinkServerInvocationContext context, SharpLink.Abstractions.SharpLinkServerInvocationDelegate next);

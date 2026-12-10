@@ -31,27 +31,6 @@ internal sealed partial class SharpLinkServer
         }
     }
 
-    internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateConnectionAdmissionCore(
-        Action<SharpLinkConnectionAdmissionOptions> configure)
-    {
-        ArgumentNullException.ThrowIfNull(configure);
-        var options = new SharpLinkConnectionAdmissionOptions();
-        configure(options);
-        var candidate = options.CloneValidated();
-
-        lock (_registryGate)
-        {
-            var state = CurrentState;
-            if (IsRuntimeConfigurationPublicationClosed(state))
-                return LifecycleClosed("Connection admission publication is sealed because the server is stopping.");
-
-            _connectionAdmission.UpdateTargets(
-                candidate.MaxConcurrentConnections,
-                candidate.MaxConcurrentHandshakes);
-            return SharpLinkRuntimeConfigurationUpdateResult.Success();
-        }
-    }
-
     internal SharpLinkRuntimeConfigurationUpdateResult TryEnableAdmissionControlCore(
         Action<SharpLinkAdmissionControlOptions> configure)
     {

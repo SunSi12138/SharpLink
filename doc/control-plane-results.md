@@ -67,6 +67,12 @@ Server 也使用生命周期边界：Stop 封口前成功提交完整代次，�
 
 可选的 `SharpLink.Abstractions.ISharpLinkServerCallCapacityControl` 只管理同时活跃的 RPC：每连接和全服务端两项上限作为一个不可变值原子更新。它不要求实现握手/连接 admission 或业务 admission policy。使用既有 `TryUpdateCallCapacity(perConnection, perServer)` 扩展时，先校验参数范围，未实现能力的合法请求返回 `UnsupportedByImplementation`。2.0.3 旧 `UpdateCallCapacity` 暂留为转发，同一份实现不会因降低上限取消已经获准的调用；Stop 封口后的拒绝不改变任一上限。
 
+### Live connection and handshake admission
+
+`SharpLink.Abstractions.ISharpLinkServerConnectionAdmissionControl` 是独立可选能力，不要求实现 active-RPC 容量或业务 admission。已有的 `TryUpdateConnectionAdmission(configure)` 先检查参数和能力；不支持时不运行 configure，支持时在生命周期锁外只运行一次，并把校验后的完整目标对交给能力。回调异常照常传播。Configure 未指定握手上限时按原有默认值向连接上限收敛；直接传 0 时沿用只受连接上限约束的语义。
+
+旧 `UpdateConnectionAdmission` 是同一发布的 throwing 转发。正常 Stop 的封口继续拒绝后续发布；内建实现也使 terminal Faulted 和发布串行，避免终止后还推进旧候选。更新目标不关闭或取消已有连接/握手，accept 与 handshake 仍使用原有原子读取和 lease 归还点。
+
 ## Desired-session publication and rolling refresh
 
 Desired-session publication 同样遵循上述边界。`ISharpLinkServer.PublishDesiredSessionAsync(...)` 保留为 throwing convenience API；对 orchestration 来说，canonical path 是 `TryPublishDesiredSessionAsync(...)`，返回 `SharpLinkServerDesiredSessionPublicationResult`：
