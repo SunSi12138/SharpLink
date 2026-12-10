@@ -111,7 +111,8 @@ public partial class RpcGenerator
             forwarded = forwarded.Prepend("cancellationToken").Prepend("method");
         var terminalArguments = string.Join(", ",
             forwarded.Prepend("entryDeadline").Prepend("requestId").Prepend("bridge").Prepend("impl"));
-        sb.AppendLine("                if (entryDeadline.HasTypedInterceptors && bridge is global::SharpLink.Abstractions.IRpcGeneratedUnaryServerBridge __unary)");
+        var hasChain = GetMethodKind(method) == "Unary" ? "HasTypedInterceptors" : "HasTypedCallInterceptors(in method)";
+        sb.AppendLine($"                if (entryDeadline.{hasChain} && bridge is global::SharpLink.Abstractions.IRpcGeneratedUnaryServerBridge __unary)");
         sb.AppendLine("                {");
         sb.AppendLine($"                    var __typedPending = __unary.InvokeUnary<{type}, {GetInterceptedResponseType(method)}, __UnaryTerminal_{suffix}>(in method, {value}, cancellationToken, in entryDeadline, new({terminalArguments}));");
         if (method.IsStreamReturn)

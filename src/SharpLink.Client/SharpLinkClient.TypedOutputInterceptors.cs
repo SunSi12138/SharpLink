@@ -7,17 +7,30 @@ internal sealed partial class SharpLinkClient
     private IAsyncEnumerable<TResponse> InvokeServerStreamingCore<TRequest, TResponse>(RpcMethodDescriptor method,
         TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
         ResolvedCallControl control, CancellationToken cancellationToken)
-        => control.TypedInterceptors is { } chain
-            ? EnumerateTypedOutputAsync(chain, method, request, requestCodec, responseCodec,
-                default(RpcNoClientStreams), control, cancellationToken)
-            : InvokeServerStreamingTransport(method, request, requestCodec, responseCodec, control, cancellationToken);
+    {
+        if (control.TypedInterceptors is { } chain && chain.HasCallInterceptors(in method))
+            return EnumerateTypedOutputAsync(chain, method, request, requestCodec, responseCodec,
+                default(RpcNoClientStreams), control, cancellationToken);
+        var source = InvokeServerStreamingTransport(method, request, requestCodec, responseCodec, control, cancellationToken);
+        return InterceptClientOutput(source, method, control, cancellationToken);
+    }
 
     private IAsyncEnumerable<TResponse> InvokeDuplexStreamingCore<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
         TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec, TStreams streams,
         ResolvedCallControl control, CancellationToken cancellationToken) where TStreams : struct, IRpcClientStreamWriter
-        => control.TypedInterceptors is { } chain
-            ? EnumerateTypedOutputAsync(chain, method, request, requestCodec, responseCodec, streams, control, cancellationToken)
-            : InvokeDuplexStreamingTransport(method, request, requestCodec, responseCodec, streams, control, cancellationToken);
+    {
+        if (control.TypedInterceptors is { } chain && chain.HasCallInterceptors(in method))
+            return EnumerateTypedOutputAsync(chain, method, request, requestCodec, responseCodec, streams, control, cancellationToken);
+        var source = InvokeDuplexStreamingTransport(method, request, requestCodec, responseCodec,
+            InterceptClientInput(streams, method, control, cancellationToken), control, cancellationToken);
+        return InterceptClientOutput(source, method, control, cancellationToken);
+    }
+
+    private IAsyncEnumerable<T> InterceptClientOutput<T>(IAsyncEnumerable<T> source, RpcMethodDescriptor method,
+        ResolvedCallControl control, CancellationToken cancellationToken)
+        => control.TypedInterceptors is { HasResponseMessages: true } chain
+            ? chain.InterceptResponseMessages(source, CreateTypedStreamingContext(method, control, cancellationToken))
+            : source;
 
     private async IAsyncEnumerable<TResponse> EnumerateTypedOutputAsync<TRequest, TResponse, TStreams>(
         RpcGeneratedUnaryInterceptors chain, RpcMethodDescriptor method, TRequest request,

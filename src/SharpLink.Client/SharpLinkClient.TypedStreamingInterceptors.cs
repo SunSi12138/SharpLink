@@ -8,8 +8,9 @@ internal sealed partial class SharpLinkClient
         IRpcCodec<TRequest> requestCodec, TStreams streams, ResolvedCallControl control, CancellationToken cancellationToken)
         where TStreams : struct, IRpcClientStreamWriter
     {
-        if (control.TypedInterceptors is not { } chain)
-            return InvokeOneWayTransportAsync(method, request, requestCodec, streams, control, cancellationToken);
+        if (control.TypedInterceptors is not { } chain || !chain.HasCallInterceptors(in method))
+            return InvokeOneWayTransportAsync(method, request, requestCodec,
+                InterceptClientInput(streams, method, control, cancellationToken), control, cancellationToken);
 
         var terminal = new TypedOneWayTerminal<TRequest, TStreams>(this, method, requestCodec, streams, control, cancellationToken);
         return RpcGeneratedUnaryInterceptors.WriteCompletionAsync(
@@ -22,8 +23,9 @@ internal sealed partial class SharpLinkClient
         TStreams streams, ResolvedCallControl control, CancellationToken cancellationToken)
         where TStreams : struct, IRpcClientStreamWriter
     {
-        if (control.TypedInterceptors is not { } chain)
-            return InvokeClientStreamingTransportAsync(method, request, requestCodec, responseCodec, streams, control, cancellationToken);
+        if (control.TypedInterceptors is not { } chain || !chain.HasCallInterceptors(in method))
+            return InvokeClientStreamingTransportAsync(method, request, requestCodec, responseCodec,
+                InterceptClientInput(streams, method, control, cancellationToken), control, cancellationToken);
 
         var terminal = new TypedUploadTerminal<TRequest, TResponse, TStreams>(
             this, method, requestCodec, responseCodec, streams, control, cancellationToken);

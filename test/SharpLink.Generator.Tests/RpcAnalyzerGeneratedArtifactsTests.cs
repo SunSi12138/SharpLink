@@ -279,11 +279,14 @@ public sealed class HelloService : IHelloService
         Ensure(!stub[firstBody..].Contains("methodHash", StringComparison.Ordinal) &&
                !stub[firstBody..].Contains("TryPrepareMethod", StringComparison.Ordinal),
             "typed execution bodies never select a method again");
+        var outputPumps = CSharpSyntaxTree.ParseText(stub).GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>()
+            .Where(call => call.Expression.ToString() is "bridge.PumpOutboundStreamAsync" or "entryDeadline.PumpInterceptedOutputAsync")
+            .ToArray();
         Ensure(CountOccurrences(stub, "in RpcMethodDescriptor method") == 6 &&
-               CountOccurrences(stub, "method, cancellationToken);") == 4 &&
-               CountOccurrences(stub, "entryDeadline.PumpInterceptedOutputAsync(__typedPending, bridge, requestId,") == 2 &&
+               outputPumps.Length == 4 && outputPumps.All(call => call.ArgumentList.Arguments[^2].ToString() == "method" &&
+                   call.ArgumentList.Arguments[^1].ToString() == "cancellationToken") &&
                stub[firstBody..].Contains("method.ResponseNullable", StringComparison.Ordinal),
-            "the selected executor and output bridge consume the captured facts");
+            "the original and intercepted output pumps consume the captured facts");
         var proxy = generated.FirstOrDefault(static text => text.Contains("private sealed class __Proxy_"));
         if (proxy is null)
             throw new Exception("Expected generated proxy source.");

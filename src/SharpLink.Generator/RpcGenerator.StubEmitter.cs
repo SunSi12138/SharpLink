@@ -319,13 +319,16 @@ public partial class RpcGenerator
                     sb.AppendLine($"                arg_{p.Name} = entryDeadline.GetCallContextValue();");
                 else
                     sb.AppendLine($"                arg_{p.Name} = global::SharpLink.Abstractions.SharpLinkCallContext.Current ?? throw new global::System.InvalidOperationException(\"The server did not supply a call context.\");");
-            var callArgs = string.Join(", ", method.Parameters.Select(p => p.IsStream ? $"stream_{p.Name}" : $"arg_{p.Name}"));
+            var callArgs = string.Join(", ", method.Parameters.Select(p => p.IsStream
+                ? $"entryDeadline.InterceptRequestMessages(stream_{p.Name}, in method, cancellationToken, {(p.PayloadNullable ? "true" : "false")})"
+                : $"arg_{p.Name}"));
             var callLine = $"impl.{EscapeIdentifier(method.Name)}({callArgs})";
             AppendStubUnaryInterception(sb, method, concreteCodecTypes);
 
             if (method.IsStreamReturn)
             {
                 sb.AppendLine($"                var resultStream = {callLine};");
+                sb.AppendLine("                resultStream = entryDeadline.InterceptResponseMessages(resultStream, in method, cancellationToken);");
                 sb.AppendLine($"                return bridge.PumpOutboundStreamAsync(requestId, 0, resultStream, {GetStubResponseCodecField(method)}, method, cancellationToken);");
             }
             else if (method.IsVoid)

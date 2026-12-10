@@ -65,7 +65,7 @@ internal static class SharpLinkModuleRpcChannel
             return ValueTask.FromException(Draining());
         var combined = Combine(cancellationToken, module.ForcedCancellation);
         var selection = new SharpLinkClient.TypedInterceptorSelection(inner.CaptureTypedInterceptors(in method));
-        if (selection.Snapshot is not null)
+        if (selection.Snapshot is { } typed && typed.HasCallInterceptors(in method))
         {
             var lifetime = new UnaryModuleLifetime(lease, combined.Source, stream: true);
             try
@@ -105,7 +105,7 @@ internal static class SharpLinkModuleRpcChannel
         }
         var combined = Combine(cancellationToken, module.ForcedCancellation);
         var selection = new SharpLinkClient.TypedInterceptorSelection(inner.CaptureTypedInterceptors(in method));
-        if (selection.Snapshot is not null)
+        if (selection.Snapshot is { } typed && typed.HasCallInterceptors(in method))
         {
             var lifetime = new UnaryModuleLifetime(lease, combined.Source, stream: true, producer: producerLease);
             try

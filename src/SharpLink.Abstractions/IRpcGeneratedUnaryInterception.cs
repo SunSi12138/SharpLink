@@ -131,9 +131,11 @@ public sealed partial class RpcGeneratedUnaryInterceptors
             ? (hasResponse ? _stages : _acknowledgementStages)
             : (hasResponse ? _nonUnaryStages : _nonUnaryAcknowledgementStages);
 
+    internal bool HasCallInterceptors(in RpcMethodDescriptor method)
+        => GetCallStages(method.HasResponsePayload, method.Kind == RpcMethodKind.Unary).Length != 0;
+
     internal bool AppliesTo(in RpcMethodDescriptor method)
-        => GetCallStages(method.HasResponsePayload, method.Kind == RpcMethodKind.Unary).Length != 0 ||
-           (method.HasClientStreams && _requestMessages is not null) ||
+        => HasCallInterceptors(in method) || (method.HasClientStreams && _requestMessages is not null) ||
            (method.Kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming && _responseMessages is not null);
 
     private async ValueTask<TResponse> RunWithoutResponseAsync<TRequest, TResponse, TTerminal>(

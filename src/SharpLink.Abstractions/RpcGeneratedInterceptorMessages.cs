@@ -11,6 +11,7 @@ public sealed partial class RpcGeneratedUnaryInterceptors
     private readonly MessagePlan? _responseMessages;
 
     internal bool HasRequestMessages => _requestMessages is not null;
+    internal bool HasResponseMessages => _responseMessages is not null;
 
     /// <summary>Applies request-item hooks in registration order, without buffering items ahead.</summary>
     public IAsyncEnumerable<T> InterceptRequestMessages<T>(IAsyncEnumerable<T> source, SharpLinkUnaryCallContext context,

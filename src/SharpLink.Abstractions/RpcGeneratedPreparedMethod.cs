@@ -35,12 +35,23 @@ public readonly struct RpcGeneratedEntryDeadline
     /// <summary>Whether this invocation captured an instance-wide typed interceptor chain.</summary>
     public bool HasTypedInterceptors => TypedInterceptors is not null;
 
+    /// <summary>Whether a whole-call interceptor may run for this RPC shape.</summary>
+    public bool HasTypedCallInterceptors(in RpcMethodDescriptor method)
+        => TypedInterceptors is { } chain && chain.HasCallInterceptors(in method);
+
     /// <summary>Applies the captured request-item configuration at the generated handler boundary.</summary>
     public IAsyncEnumerable<T> InterceptRequestMessages<T>(IAsyncEnumerable<T> source, in RpcMethodDescriptor method,
         CancellationToken cancellationToken, bool payloadNullable)
         => TypedInterceptors is { HasRequestMessages: true } chain
             ? chain.InterceptRequestMessages(source,
                 new SharpLinkUnaryCallContext(method, GetCallContextValue(), cancellationToken), payloadNullable)
+            : source;
+
+    /// <summary>Applies the captured response-item configuration before the original send pump.</summary>
+    public IAsyncEnumerable<T> InterceptResponseMessages<T>(IAsyncEnumerable<T> source, in RpcMethodDescriptor method,
+        CancellationToken cancellationToken)
+        => TypedInterceptors is { HasResponseMessages: true } chain
+            ? chain.InterceptResponseMessages(source, new SharpLinkUnaryCallContext(method, GetCallContextValue(), cancellationToken))
             : source;
 
     /// <summary>Pumps the intercepted result using the original generated writer and stream owner.</summary>
@@ -50,10 +61,8 @@ public readonly struct RpcGeneratedEntryDeadline
     {
         var source = await pending.ConfigureAwait(false) ??
             throw new SharpLinkException(SharpLinkErrorCode.Internal, "An intercepted RPC output stream was null.");
-        if (TypedInterceptors is { } chain)
-            source = chain.InterceptResponseMessages(source,
-                new SharpLinkUnaryCallContext(method, GetCallContextValue(), cancellationToken));
-        await bridge.PumpOutboundStreamAsync(requestId, 0, source, codec, method, cancellationToken).ConfigureAwait(false);
+        var stream = InterceptResponseMessages(source, in method, cancellationToken);
+        await bridge.PumpOutboundStreamAsync(requestId, 0, stream, codec, method, cancellationToken).ConfigureAwait(false);
     }
 
     internal SharpLinkAuthenticationContext? Authentication => _value.Authentication;
