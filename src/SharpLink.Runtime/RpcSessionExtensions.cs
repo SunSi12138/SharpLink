@@ -118,16 +118,25 @@ internal static class RpcSessionExtensions
             CancellationToken cancellationToken = default)
         {
             ArgumentNullException.ThrowIfNull(exception);
-            return SendErrorFrameWithBackpressureAsync(
+            return session.SendRpcErrorWithBackpressureAsync(
+                requestId, exception.Code, exception.DetailCode, exception.Message, cancellationToken);
+        }
+
+        internal ValueTask SendRpcErrorWithBackpressureAsync(
+            long requestId,
+            SharpLinkErrorCode code,
+            ushort detailCode,
+            string message,
+            CancellationToken cancellationToken = default)
+            => SendErrorFrameWithBackpressureAsync(
                 session,
                 ProtocolV2FrameType.Response,
                 requestId,
-                exception.Code,
-                exception.DetailCode,
-                exception.Message,
+                code,
+                detailCode,
+                message,
                 GetMaxErrorMessageBytes(session),
                 cancellationToken);
-        }
 
         /// <summary>Sends a negotiated protocol cancellation for one active request.</summary>
         /// <param name="requestId">The non-zero request identifier to cancel.</param>
