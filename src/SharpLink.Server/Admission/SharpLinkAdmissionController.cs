@@ -401,15 +401,17 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
         if (_kernel.IsDraining)
             return ValueTask.FromResult(AdmissionDecision.Reject("draining", SharpLinkErrorCode.Unavailable));
 
-        AdmissionPartitionLease? partitionLease = null;
+        AdmissionPartitionRuntimeGeneration? partition = null;
         if (_partitions is not null)
         {
-            partitionLease = _partitions.TryAcquire(context.Materialize(), _partitionStateBinding!.Value.Policy);
-            if (partitionLease is null)
+            partition = _partitions.TryPin(context.Materialize(), _partitionStateBinding!.Value.Policy);
+            if (partition is null)
                 return ValueTask.FromResult(AdmissionDecision.Reject("partition_capacity"));
         }
 
-        var request = CreateRequest(context, partitionLease, out var singleRule);
+        AdmissionRuleRuntime? singleRule = null;
+        var request = partition is null ? CreateRequest(context, null, out singleRule) :
+            CreatePinnedPartitionRequest(context, partition);
         // A configured policy with no matching limiter still owns a logical permit until completion.
         if (request is null && singleRule is null)
             return ValueTask.FromResult(AdmissionDecision.Accept(
@@ -417,19 +419,18 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
 
         var acquired = request is null
             ? AdmissionSingleSlot.TryAcquire(_kernel, singleRule!.SingleSlot, null, null,
-                ref partitionLease, out var lease, out var failedSlot)
+                ref partition, out var lease, out var failedSlot)
             : request.TryAcquire(_kernel, out lease, out failedSlot);
         if (acquired)
             return ValueTask.FromResult(AdmissionDecision.Accept(lease!));
 
-        if (!allowQueue || _maxQueuedCalls == 0)
+        if (!allowQueue || !CanQueueCalls)
         {
             request?.Dispose();
             return ValueTask.FromResult(AdmissionDecision.Reject(failedSlot.Reason, failedSlot.Scope));
         }
 
-        // Allocate the existing tracked request before acquiring queue accounting.
-        // Its descriptor storage is already owned by the immutable selected rule.
+        // Keep failure before queue accounting and borrow the immutable rule's descriptors.
         request ??= singleRule!.CreateSingleUnpartitionedRequest();
         if (!_kernel.TryReserveQueue(retainedBytes, _maxQueuedCalls, _maxQueuedBytes, out var queueReason))
         {
@@ -438,7 +439,7 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                 ? AdmissionDecision.Reject(queueReason, SharpLinkErrorCode.Unavailable)
                 : AdmissionDecision.Reject(queueReason));
         }
-        if (queuedPlainCall is not null && partitionLease is null && request.HasSingleSlot &&
+        if (queuedPlainCall is not null && partition is null && request.HasSingleSlot &&
             failedSlot.Limiter is AdmissionRateState && ReferenceEquals(_timeProvider, TimeProvider.System))
         {
             return PublishSingleRateWait(request, failedSlot, retainedBytes, deadline, cancellationToken,
@@ -461,28 +462,42 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
         _partitions?.GrantConcurrencyWaitersAfterTargetCommit();
     }
 
+    private AdmissionRequest? CreatePinnedPartitionRequest(
+        in AdmissionRequestContext context, AdmissionPartitionRuntimeGeneration? partition)
+    {
+        try
+        {
+            return CreateRequest(context, partition, out _);
+        }
+        catch (Exception)
+        {
+            AdmissionPartitionRuntimeGeneration.ReleasePinPreservingFailure(ref partition);
+            throw;
+        }
+    }
+
     private AdmissionRequest? CreateRequest(
         in AdmissionRequestContext context,
-        AdmissionPartitionLease? partitionLease,
+        AdmissionPartitionRuntimeGeneration? partition,
         out AdmissionRuleRuntime? singleRule)
     {
         singleRule = null;
         _contracts.TryGetValue(context.ContractId, out var contract);
         _methods.TryGetValue((context.ContractId, context.MethodId), out var method);
-        if (partitionLease is { Runtime.SlotCount: > 0 } && _global is null && contract is null && method is null)
-            return partitionLease.Runtime.CreatePartitionRequest(partitionLease);
+        if (partition is { Runtime.SlotCount: > 0 } && _global is null && contract is null && method is null)
+            return partition.Runtime.CreatePartitionRequest(partition);
 
         var count = (_global?.SlotCount ?? 0) +
                     (contract?.SlotCount ?? 0) +
                     (method?.SlotCount ?? 0) +
-                    (partitionLease?.Runtime.SlotCount ?? 0);
-        if (count == 1 && partitionLease is null)
+                    (partition?.Runtime.SlotCount ?? 0);
+        if (count == 1 && partition is null)
         {
             singleRule = _global is { SlotCount: 1 } ? _global :
                 contract is { SlotCount: 1 } ? contract : method!;
             return null;
         }
-        if (count == 0 && partitionLease is null)
+        if (count == 0 && partition is null)
             return null;
 
         var slots = count == 0 ? Array.Empty<AdmissionLimiterSlot>() : new AdmissionLimiterSlot[count];
@@ -490,8 +505,8 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
         _global?.AppendTo(slots, ref count);
         contract?.AppendTo(slots, ref count);
         method?.AppendTo(slots, ref count);
-        partitionLease?.Runtime.AppendTo(slots, ref count);
-        return new AdmissionRequest(slots, count, partitionLease);
+        partition?.Runtime.AppendTo(slots, ref count);
+        return new AdmissionRequest(slots, count, partition);
     }
 
     private static AdmissionDecision RejectExpiredAdmissionWait(
@@ -510,6 +525,7 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
     internal long QueuedBytes => _kernel.QueuedBytes;
     internal int ActivePartitions => _partitions?.Count ?? 0;
     internal bool QueueOneWayCalls => _queueOneWayCalls;
+    internal bool CanQueueCalls => _maxQueuedCalls != 0;
 
     public ValueTask DisposeAsync()
         => _ownsKernel ? _kernel.DisposeAsync() : ValueTask.CompletedTask;
@@ -608,12 +624,12 @@ internal sealed class AdmissionLease : IDisposable
     private AdmissionStateKernel? _owner;
     private RateLimitLease? _singleLease;
     private RateLimitLease?[]? _leases;
-    private AdmissionPartitionLease? _partition;
+    private AdmissionPartitionRuntimeGeneration? _partition;
 
     internal AdmissionLease(
         AdmissionStateKernel owner,
         RateLimitLease singleLease,
-        AdmissionPartitionLease? partition)
+        AdmissionPartitionRuntimeGeneration? partition)
     {
         _owner = owner;
         _singleLease = singleLease;
@@ -624,7 +640,7 @@ internal sealed class AdmissionLease : IDisposable
     internal AdmissionLease(
         AdmissionStateKernel owner,
         RateLimitLease?[] leases,
-        AdmissionPartitionLease? partition)
+        AdmissionPartitionRuntimeGeneration? partition)
     {
         _owner = owner;
         _leases = leases;
@@ -646,7 +662,7 @@ internal sealed class AdmissionLease : IDisposable
         }
         try
         {
-            Interlocked.Exchange(ref _partition, null)?.Dispose();
+            AdmissionPartitionRuntimeGeneration.ReleasePin(ref _partition);
         }
         finally
         {
@@ -660,11 +676,10 @@ internal sealed class AdmissionLease : IDisposable
 internal sealed class AdmissionRequest(
     AdmissionLimiterSlot[] slots,
     int slotCount,
-    AdmissionPartitionLease? partition) : IDisposable
+    AdmissionPartitionRuntimeGeneration? partition) : IDisposable
 {
-    private AdmissionPartitionLease? _partition = partition;
-    private readonly RateLimitLease?[]? _retainedLeases =
-        slotCount > 1 && HasRetainedSlot(slots, slotCount) ? new RateLimitLease?[slotCount] : null;
+    private AdmissionPartitionRuntimeGeneration? _partition = partition;
+    private RateLimitLease?[]? _retainedLeases;
     private readonly bool _tracksConcurrencyTargetVersion =
         slotCount > 1 && HasMultipleVersionedConcurrencySlots(slots, slotCount);
 
@@ -695,7 +710,7 @@ internal sealed class AdmissionRequest(
     {
         var retainedLeases = _retainedLeases;
 
-        if (slotCount == 1 && retainedLeases is null)
+        if (slotCount == 1)
             return AdmissionSingleSlot.TryAcquire(
                 owner,
                 slots[0],
@@ -717,7 +732,17 @@ internal sealed class AdmissionRequest(
                     continue;
                 suppliedIndex = index;
                 if (slots[index].RetainOnFailure)
-                    retainedLeases![index] = currentSuppliedLease;
+                {
+                    try
+                    {
+                        retainedLeases = RetainLease(index, currentSuppliedLease);
+                    }
+                    catch (OutOfMemoryException)
+                    {
+                        RollbackAfterRetentionStorageFailure(null, 0, currentSuppliedLease, index);
+                        throw;
+                    }
+                }
                 break;
             }
             if (suppliedIndex < 0)
@@ -782,9 +807,20 @@ internal sealed class AdmissionRequest(
                         throw;
                     }
                 }
-                if (slots[index].RetainOnFailure)
-                    retainedLeases![index] = lease;
                 leases[index] = lease;
+                // Keep a rate receipt only if another slot or a target change could roll back this attempt.
+                if (slots[index].RetainOnFailure && (index + 1 < slotCount || _tracksConcurrencyTargetVersion))
+                {
+                    try
+                    {
+                        retainedLeases = RetainLease(index, lease);
+                    }
+                    catch (OutOfMemoryException)
+                    {
+                        RollbackAfterRetentionStorageFailure(leases, index + 1, currentSuppliedLease, suppliedIndex);
+                        throw;
+                    }
+                }
             }
 
             if (failedIndex >= 0)
@@ -828,7 +864,7 @@ internal sealed class AdmissionRequest(
         if (_retainedLeases is not null)
             for (var index = _retainedLeases.Length - 1; index >= 0; index--)
                 Interlocked.Exchange(ref _retainedLeases[index], null)?.Dispose();
-        Interlocked.Exchange(ref _partition, null)?.Dispose();
+        AdmissionPartitionRuntimeGeneration.ReleasePin(ref _partition);
     }
 
     private void ReleaseGrantsAfterAttemptStorageFailure(
@@ -853,6 +889,39 @@ internal sealed class AdmissionRequest(
                 Dispose();
             }
         }
+    }
+
+    private void RollbackAfterRetentionStorageFailure(
+        RateLimitLease?[]? attempt, int recordedCount, RateLimitLease? suppliedLease, int suppliedIndex)
+    {
+        // The ordinary rollback is unchanged. Preserve the original storage OOM,
+        // and do not let a second failure while returning one grant leak the rest.
+        var retained = _retainedLeases;
+        if (attempt is not null)
+        {
+            for (var index = recordedCount - 1; index >= 0; index--)
+            {
+                var lease = attempt[index];
+                attempt[index] = null;
+                if (!ReferenceEquals(retained?[index], lease))
+                    DisposeAfterRetentionFailure(lease);
+            }
+        }
+        if (suppliedLease is not null && suppliedIndex >= recordedCount &&
+            !ReferenceEquals(retained?[suppliedIndex], suppliedLease))
+            DisposeAfterRetentionFailure(suppliedLease);
+        if (retained is not null)
+        {
+            for (var index = retained.Length - 1; index >= 0; index--)
+                DisposeAfterRetentionFailure(Interlocked.Exchange(ref retained[index], null));
+        }
+        AdmissionPartitionRuntimeGeneration.ReleasePinPreservingFailure(ref _partition);
+    }
+
+    private static void DisposeAfterRetentionFailure(IDisposable? owner)
+    {
+        try { owner?.Dispose(); }
+        catch (Exception) { /* Keep the original storage OOM and continue returning ownership. */ }
     }
 
     private static void DisposeAttemptLeases(
@@ -885,12 +954,11 @@ internal sealed class AdmissionRequest(
         suppliedIndex = -1;
     }
 
-    private static bool HasRetainedSlot(AdmissionLimiterSlot[] slots, int slotCount)
+    private RateLimitLease?[] RetainLease(int index, RateLimitLease lease)
     {
-        for (var index = 0; index < slotCount; index++)
-            if (slots[index].RetainOnFailure)
-                return true;
-        return false;
+        var retained = _retainedLeases ??= new RateLimitLease?[slotCount];
+        retained[index] = lease;
+        return retained;
     }
 
     private static bool HasMultipleVersionedConcurrencySlots(
@@ -947,7 +1015,7 @@ internal sealed class AdmissionRuleRuntime : IDisposable
         => new(_slots, 1, partition: null);
 
     // The captured generation owns the descriptors; the request still owns its leases.
-    internal AdmissionRequest CreatePartitionRequest(AdmissionPartitionLease partition)
+    internal AdmissionRequest CreatePartitionRequest(AdmissionPartitionRuntimeGeneration partition)
         => new(_slots, _slots.Length, partition);
 
     internal ResizableConcurrencyState? ConcurrencyState { get; }
@@ -1130,78 +1198,6 @@ internal sealed partial class AdmissionPartitionPool : IDisposable
             return _options.MaxPartitions == options.MaxPartitions &&
                    _options.IdleTimeout == options.IdleTimeout &&
                    AdmissionRuleStateDefinition.Create(_options) == AdmissionRuleStateDefinition.Create(options);
-        }
-    }
-
-    internal AdmissionPartitionLease? TryAcquire(SharpLinkAdmissionContext context)
-        => TryAcquire(context, CurrentPolicyForBinding);
-
-    internal AdmissionPartitionLease? TryAcquire(
-        SharpLinkAdmissionContext context,
-        AdmissionPartitionPolicyGeneration requestedPolicy)
-    {
-        ArgumentNullException.ThrowIfNull(requestedPolicy);
-        if (!ReferenceEquals(requestedPolicy.Owner, this))
-            throw new InvalidOperationException("Admission partition policy belongs to a different namespace.");
-
-        var selected = _selector(context);
-        if (selected is { Length: > 256 })
-            throw new InvalidOperationException("Admission partition keys cannot exceed 256 characters.");
-        var key = string.IsNullOrEmpty(selected)
-            ? AdmissionPartitionKey.Default
-            : AdmissionPartitionKey.ForUser(selected);
-
-        AfterKeyResolvedBeforeEntryLockForTests?.Invoke();
-
-        while (true)
-        {
-            var targetVersion = _kernel.ReadStableConcurrencyTargetVersion();
-            List<IDisposable>? dispose = null;
-            AdmissionPartitionLease? lease = null;
-            var capacityRejected = false;
-
-            lock (_gate)
-            {
-                if (Volatile.Read(ref _disposed) != 0)
-                    return null;
-                if (!_kernel.IsConcurrencyTargetVersionCurrent(targetVersion))
-                    continue;
-
-                if (!_entries.TryGetValue(key, out var entry))
-                {
-                    CollectIdleEntriesIfDueLocked(
-                        _timeProvider.GetTimestamp(),
-                        stopAfterOne: false,
-                        ref dispose);
-                    if (_entries.Count >= _options.MaxPartitions)
-                    {
-                        capacityRejected = true;
-                    }
-                    else
-                    {
-                        entry = CreateEntryForLivePoliciesLocked(requestedPolicy);
-                        _entries.Add(key, entry);
-                        SharpLinkTelemetry.AddAdmissionActivePartitions(1);
-                    }
-                }
-
-                if (!capacityRejected)
-                {
-                    var liveEntry = entry!;
-                    var generation = FindGenerationLocked(liveEntry, requestedPolicy) ??
-                        throw new InvalidOperationException(
-                            "Captured admission partition policy generation is missing from a live entry.");
-                    liveEntry.References++;
-                    generation.References++;
-                    liveEntry.IsIdle = false;
-                    lease = new AdmissionPartitionLease(this, generation);
-                }
-            }
-
-            DisposeStates(dispose);
-            if (capacityRejected)
-                return null;
-            return lease!;
         }
     }
 
@@ -1802,6 +1798,23 @@ internal sealed class AdmissionPartitionRuntimeGeneration(
     internal AdmissionPartitionPolicyGeneration Policy { get; } = policy;
     internal int References;
     internal bool Retired;
+
+    // Each owning local, request or accepted lease holds one pin, even when
+    // several owners have captured the same generation.
+    internal static void ReleasePin(ref AdmissionPartitionRuntimeGeneration? pin)
+    {
+        var generation = Interlocked.Exchange(ref pin, null);
+        if (generation is not null)
+            generation.Policy.Owner.Release(generation);
+    }
+
+    internal static void ReleasePinPreservingFailure(ref AdmissionPartitionRuntimeGeneration? pin)
+    {
+        // Release drops both counts before callbacks. Do not replace the
+        // acquisition failure with a secondary exception from cleanup.
+        try { ReleasePin(ref pin); }
+        catch (Exception) { }
+    }
 }
 
 internal sealed class AdmissionPartitionLease(

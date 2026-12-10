@@ -547,7 +547,8 @@ internal sealed partial class SharpLinkServer
         RpcDeadline deadline,
         CancellationToken serverLoopToken,
         CancellationToken moduleDrainingToken,
-        StripedLongMap<ServerCallCancellationState> requestCancellationMap)
+        StripedLongMap<ServerCallCancellationState> requestCancellationMap,
+        bool supportsCooperativeCancellation = true)
     {
         var callState = ServerCallCancellationState.Rent(
             requestId,
@@ -556,7 +557,7 @@ internal sealed partial class SharpLinkServer
             serverLoopToken,
             _forceStopCts.Token,
             moduleDrainingToken,
-            supportsCooperativeCancellation: true);
+            supportsCooperativeCancellation);
         requestCancellationMap.Set(requestId, callState);
         connection.DeadlineScheduler.Register(callState);
         return callState;

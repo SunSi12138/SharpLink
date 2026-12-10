@@ -153,13 +153,10 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private ValueTask DelayForRetryOrAdmissionAsync(
-        TimeSpan delay,
-        RpcDeadline deadline,
-        CancellationToken cancellationToken)
-        => !deadline.HasValue && delay >= TimeSpan.Zero && delay <= SharpLinkTimer.MaximumDelay
+    private ValueTask DelayUntimedRetryAsync(TimeSpan delay, CancellationToken cancellationToken)
+        => delay <= SharpLinkTimer.MaximumDelay
             ? DelaySingleUntimedRetryAsync(delay, cancellationToken)
-            : DelayRetryWithDeadlineOrSlicesAsync(delay, deadline, cancellationToken);
+            : DelayRetryInSlicesAsync(delay, cancellationToken);
 
     private async ValueTask DelaySingleUntimedRetryAsync(TimeSpan delay, CancellationToken cancellationToken)
     {
@@ -183,20 +180,28 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private async ValueTask DelayRetryWithDeadlineOrSlicesAsync(
+    private async ValueTask DelayRetryInSlicesAsync(TimeSpan delay, CancellationToken cancellationToken)
+    {
+        using var linkedCancellation = LinkRetryDelayCancellation(cancellationToken);
+        try
+        {
+            await SharpLinkTimer.DelayAsync(delay, _runtimeContext.TimeProvider, linkedCancellation.Token)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (WasRetryDelayStoppedByClient(cancellationToken))
+        {
+            throw CreateConnectionClosedException("Client has stopped.");
+        }
+    }
+
+    private async Task<bool> DelayRetryWithDeadlineAsync(
         TimeSpan delay, RpcDeadline deadline, CancellationToken cancellationToken)
     {
         using var linkedCancellation = LinkRetryDelayCancellation(cancellationToken);
         try
         {
-            if (!await SharpLinkTimer.DelayAsync(
-                    delay,
-                    deadline,
-                    _runtimeContext.TimeProvider,
-                    linkedCancellation.Token).ConfigureAwait(false))
-            {
-                throw CreateDeadlineExceededException();
-            }
+            return await SharpLinkTimer.DelayAsync(delay, deadline, _runtimeContext.TimeProvider, linkedCancellation.Token)
+                .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (WasRetryDelayStoppedByClient(cancellationToken))
         {
