@@ -58,6 +58,9 @@ internal sealed partial class RpcSession
                 var exactSizeCodec = codec as IRpcSizedCodec<T>;
                 if (exactSizeCodec is not null && !exactSizeCodec.CanExactSize)
                     exactSizeCodec = null;
+                var allowSizedCreditSlot = exactSizeCodec is not null && SizedOutputCreditSlotEligibility<T>.Enabled &&
+                    IsPlainTcp && CompressionProfile is null && !codec.GetType().IsCollectible &&
+                    stream is IGeneratedOutputCreditRegistration { IsStaticRegistration: true };
 
                 while (true)
                 {
@@ -106,7 +109,7 @@ internal sealed partial class RpcSession
 
                     var send = SendGeneratedStreamChunkAsync(
                         requestId, streamId, item, codec, exactSizeCodec,
-                        deadline, deadlineTimeProvider, lifetimeCancellation.Token);
+                        deadline, deadlineTimeProvider, lifetimeCancellation.Token, allowSizedCreditSlot);
                     if (!deadline.HasValue || deadlineTimeProvider is null || send.IsCompletedSuccessfully)
                     {
                         await send.ConfigureAwait(false);
@@ -326,7 +329,8 @@ internal sealed partial class RpcSession
         IRpcSizedCodec<T>? exactSizeCodec,
         RpcDeadline deadline,
         TimeProvider? deadlineTimeProvider,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allowSizedCreditSlot)
     {
         if (exactSizeCodec is not null &&
             exactSizeCodec.TryGetEncodedSize(item, out var knownEncodedBytes, out var sizedSnapshot))
@@ -340,7 +344,8 @@ internal sealed partial class RpcSession
                 sizedSnapshot,
                 cancellationToken,
                 deadline,
-                deadlineTimeProvider);
+                deadlineTimeProvider,
+                allowSizedCreditSlot);
         }
 
         return SendUnsizedStreamChunkAsync(
@@ -353,6 +358,12 @@ internal sealed partial class RpcSession
             deadlineTimeProvider);
     }
 
+    private static class SizedOutputCreditSlotEligibility<T>
+    {
+        internal static readonly bool Enabled = typeof(T).IsValueType && !typeof(T).IsCollectible &&
+            !typeof(RpcSession).Assembly.IsCollectible;
+    }
+
     internal ValueTask SendStreamChunkKnownSizeAsync<T>(
         long requestId,
         ushort streamId,
@@ -362,13 +373,14 @@ internal sealed partial class RpcSession
         IRpcSizedCodecSnapshot? sizedSnapshot,
         CancellationToken cancellationToken,
         RpcDeadline deadline = default,
-        TimeProvider? deadlineTimeProvider = null)
+        TimeProvider? deadlineTimeProvider = null,
+        bool allowSizedCreditSlot = false)
     {
         var creditBytes = Math.Max(1, encodedBytes);
         ValueTask credit;
         try
         {
-            credit = AcquireStreamSendCreditAsync(requestId, streamId, creditBytes, cancellationToken);
+            credit = AcquireStreamSendCreditAsync(requestId, streamId, creditBytes, cancellationToken, allowSizedCreditSlot);
         }
         catch (Exception failure)
         {

@@ -1,10 +1,11 @@
 using System.Reflection;
+using System.Runtime.Loader;
 
 [assembly: RpcCodec(typeof(SharpLink.IntegrationTests.DirectionalCreditValue), typeof(SharpLink.IntegrationTests.DirectionalCreditCodec))]
 
 namespace SharpLink.IntegrationTests;
 
-public sealed class StaticDuplexCreditIntegrationTests
+public sealed class DirectionalCreditIntegrationTests
 {
     private const BindingFlags PrivateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
     private const int ItemWindow = sizeof(int);
@@ -68,7 +69,8 @@ public sealed class StaticDuplexCreditIntegrationTests
                         // to advance past item 1 so the waiter we capture necessarily belongs to item 2.
                         await scenario.LastOutputOffered.Task.WaitAsync(ct);
                         var down = await FindWaiterAsync(serverFlow, ct);
-                        Require(down.Direction == 0 && up.Request == down.Request && NoBudgetWait(serverSession)
+                        Require(down.Owner.GetType().Name == "SizedCreditWaiter" &&
+                            down.Direction == 0 && up.Request == down.Request && NoBudgetWait(serverSession)
                             && ReferenceEquals(FirstWaiter(clientFlow)?.Owner, up.Owner),
                             "Both directions must be independently wire-credit blocked on the same call.");
                         if (index == 1)
@@ -111,6 +113,84 @@ public sealed class StaticDuplexCreditIntegrationTests
                 WholeCredit(clientSession, clientFlow) && WholeCredit(serverSession, serverFlow), ct);
             Require(input.Exits == 1, "An early EOF or cancellation did not retire its original input once.");
         }
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task SizedServerOutputReusesStaticCreditButKeepsRuntimeRegisteredWaiter(bool dynamicRegistration)
+    {
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = budget.Token;
+        var assembly = typeof(IStaticSizedOutputCreditProbe).Assembly;
+        var loaded = SharpLinkAssemblyManifestLoader.TryLoad(assembly, out var manifest);
+        Require(loaded.Succeeded && AssemblyLoadContext.GetLoadContext(assembly) == AssemblyLoadContext.Default,
+            "Both variants must use the same noncollectible generated contract and codec.");
+
+        var source = new FixedGeneratedManifestSource([manifest!]);
+        var builder = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
+            .UseGeneratedManifestSource(dynamicRegistration ? FixedGeneratedManifestSource.Empty : source)
+            .DisableAutomaticServiceRegistration().UseRuntime(ConfigureCredit);
+        if (!dynamicRegistration)
+            builder.ReplaceService<IStaticSizedOutputCreditProbe>(new StaticSizedOutputCreditProbe());
+        var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
+        await using var server = (SharpLinkServer)builder.Build();
+        if (dynamicRegistration)
+        {
+            var registration = server.RegisterAssembly(assembly);
+            Require(registration.Succeeded, $"Runtime registration failed: {registration.Error}");
+        }
+
+        await using var client = (SharpLinkClient)SharpClientBuilder.Create().UseTcp("127.0.0.1", port)
+            .UseGeneratedManifestSource(source).UseRuntime(ConfigureCredit).DisableRequestTimeout().Build();
+        await server.StartAsync(ct);
+        await client.ConnectAsync(ct);
+        var proxy = client.CreateProxy<IStaticSizedOutputCreditProbe>();
+        await proxy.PrepareAsync(TimeSpan.FromSeconds(5), ct);
+
+        var selector = client.GetVersionConnections().Single();
+        if (!selector.TryGetConnection(out var clientConnection))
+            throw new InvalidOperationException("Missing original client connection.");
+        var registry = (ServerConnectionRegistry)typeof(SharpLinkServer)
+            .GetField("_connectionRegistry", PrivateInstance)!.GetValue(server)!;
+        var serverConnection = registry.SnapshotActive().Single();
+        var clientSession = clientConnection.Session;
+        var serverSession = serverConnection.Session;
+        var clientFlow = FlowOf(clientSession);
+        var serverFlow = FlowOf(serverSession);
+        await using (var reader = proxy.Service.ReadAsync(ct).GetAsyncEnumerator(ct))
+        {
+            Require(await reader.MoveNextAsync() && reader.Current.Number == 0, "Missing first output.");
+            var wait = await FindWaiterAsync(serverFlow, ct);
+            Require(wait.Direction == 0 && wait.Request == serverConnection.LastAcceptedRequestId &&
+                serverFlow.SendConnectionCredit == ConnectionWindow - ItemWindow && NoBudgetWait(serverSession),
+                "Expected four bytes of wire debt on the original server output.");
+            var captured = serverConnection.CallCancellations.TryCapture(wait.Request,
+                static (id, state) => state.CaptureLease(id), out var owner) && owner.TryAcquire();
+            Require(captured, "The stalled output must still hold its original call lease.");
+            try
+            {
+                Require(owner.State.HasDynamicExecutionLease == dynamicRegistration,
+                    "Runtime registration must retain the actual dynamic execution lease.");
+                var expected = dynamicRegistration ? "CreditWaiter" : "SizedCreditWaiter";
+                Require(wait.Owner.GetType().Name == expected,
+                    $"Expected {expected} on the original output; got {wait.Owner.GetType().Name}.");
+            }
+            finally { owner.ReleaseUse(); }
+
+            for (var item = 1; item < 8; item++)
+                Require(await reader.MoveNextAsync() && reader.Current.Number == item, "Lost or reordered output.");
+            Require(!await reader.MoveNextAsync(), "Extra output after the peer's EOF.");
+        }
+
+        await UntilAsync(() => selector.TryGetConnection(out var current) && ReferenceEquals(current, clientConnection) &&
+            ReferenceEquals(registry.SnapshotActive().SingleOrDefault(), serverConnection) &&
+            clientConnection.ActiveCallCount == 0 && serverConnection.ActiveCalls == 0 &&
+            serverConnection.CallCancellations.Count == 0 && serverConnection.NStudyBindings.Snapshot().Users == 0 &&
+            WholeCredit(clientSession, clientFlow) && WholeCredit(serverSession, serverFlow), ct);
+
+        static void ConfigureCredit(SharpLinkRuntimeOptions options)
+            => options.FlowControl.StreamReceiveWindowBytes = ItemWindow;
     }
 
     private static StreamFlowController FlowOf(RpcSession session)
@@ -242,6 +322,26 @@ public interface IStaticDuplexCreditProbe : IService
 {
     IAsyncEnumerable<DirectionalCreditValue> ExchangeAsync(int id,
         IAsyncEnumerable<DirectionalCreditValue> input, CancellationToken cancellationToken);
+}
+
+[RpcContract]
+public interface IStaticSizedOutputCreditProbe : IService
+{
+    IAsyncEnumerable<DirectionalCreditValue> ReadAsync(CancellationToken cancellationToken);
+}
+
+[RpcService]
+public sealed class StaticSizedOutputCreditProbe : IStaticSizedOutputCreditProbe
+{
+    public async IAsyncEnumerable<DirectionalCreditValue> ReadAsync([EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        await Task.CompletedTask;
+        for (var item = 0; item < 8; item++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            yield return new(item);
+        }
+    }
 }
 
 public readonly record struct DirectionalCreditValue(int Number);

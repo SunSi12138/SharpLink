@@ -103,6 +103,14 @@ internal sealed class ServerGeneratedBridge(
     private bool TryCaptureCall(long requestId, out ServerCallCancellationLease lease)
         => callCancellations.TryCapture(requestId, static (id, state) => state.CaptureLease(id), out lease);
 
+    private bool HasStaticOutputRegistration(long requestId)
+    {
+        if (!TryCaptureCall(requestId, out var lease) || !lease.TryAcquire())
+            return false;
+        try { return !lease.State.HasDynamicExecutionLease; }
+        finally { lease.ReleaseUse(); }
+    }
+
     public ValueTask PumpOutboundStreamAsync<T>(
         long requestId,
         ushort streamId,
@@ -220,8 +228,11 @@ internal sealed class ServerGeneratedBridge(
 
     private sealed class OutputInvocation<T>(
         ServerGeneratedBridge bridge, long requestId, IAsyncEnumerable<T> stream)
-        : OutputInvocationLifetime(bridge, requestId, stream), IAsyncEnumerable<T>
+        : OutputInvocationLifetime(bridge, requestId, stream), IAsyncEnumerable<T>, IGeneratedOutputCreditRegistration
     {
+        bool IGeneratedOutputCreditRegistration.IsStaticRegistration
+            => Bridge.HasStaticOutputRegistration(RequestId);
+
         internal ValueTask PumpAsync(
             ushort streamId, IRpcCodec<T> codec, RpcMethodDescriptor method, CancellationToken cancellationToken)
             => ObservePumpAsync(Bridge._protocolBridge.PumpOutboundStreamAsync(
