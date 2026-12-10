@@ -165,6 +165,28 @@ internal static class SharpLinkClientRetryBehaviorSupport
         }
     }
 
+    internal sealed class RejectInitialAcquisitionsPolicy(int denied) : ISharpLinkEndpointAdmissionPolicy
+    {
+        public int Acquires { get; private set; }
+        public int Reports { get; private set; }
+        public long ReportToken { get; private set; }
+        public SharpLinkEndpointOutcome Outcome { get; private set; }
+
+        public SharpLinkEndpointAdmissionDecision TryAcquire(
+            in SharpLinkEndpointCandidate endpoint, in RpcMethodDescriptor method)
+        {
+            var token = ++Acquires;
+            return new SharpLinkEndpointAdmissionDecision(token > denied, token, RetryAfter: null);
+        }
+
+        public void Report(in SharpLinkEndpointOutcome outcome, long token)
+        {
+            Reports++;
+            Outcome = outcome;
+            ReportToken = token;
+        }
+    }
+
     internal sealed class RejectFirstEndpointWithDelayPolicy(TimeSpan retryAfter) : ISharpLinkEndpointAdmissionPolicy
     {
         public SharpLinkEndpointAdmissionDecision TryAcquire(

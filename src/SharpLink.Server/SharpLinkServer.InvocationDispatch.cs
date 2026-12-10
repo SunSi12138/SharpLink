@@ -119,16 +119,23 @@ internal sealed partial class SharpLinkServer
             var moduleCancellation = preparation.ModuleCancellation;
             if (admissionProgram is not null && !admissionGranted)
             {
+                var descriptor = facts.Descriptor;
+                // Inline plain unary has neither an admission wait nor a consumer of
+                // the private invocation token. Still track the original terminal state.
+                bool needsInvocationToken = admissionProgram.Controller.CanQueueCalls ||
+                    descriptor.Kind != RpcMethodKind.Unary || descriptor.HasClientStreams ||
+                    isCompressed || (flags & ProtocolV2FrameFlags.Cancellable) != 0 ||
+                    moduleCancellation.CanBeCanceled;
                 admittedCallState = CreateAdmissionWaitState(
                     connection,
                     requestId,
                     request.RpcDeadline,
                     serverLoopToken,
                     moduleCancellation,
-                    requestCancellationMap);
+                    requestCancellationMap,
+                    needsInvocationToken);
                 admittedCallState.AttachAdmissionProgramUse(admissionProgram);
                 ownsAdmissionProgramUse = false;
-                var descriptor = facts.Descriptor;
                 if (descriptor.HasClientStreams)
                     admittedCallState.SetEarlyInputStreamCount(descriptor.ClientStreamCount);
                 ValueTask<AdmissionDecision> admissionTask;
@@ -139,7 +146,10 @@ internal sealed partial class SharpLinkServer
                         checked((int)payload.Length),
                         allowQueue: true,
                         deadline: request.RpcDeadline,
-                        cancellationToken: admittedCallState.InvocationToken);
+                        cancellationToken: admittedCallState.InvocationToken,
+                        queuedPlainCall: handoff.Enabled && !isCompressed &&
+                            descriptor.Kind == RpcMethodKind.Unary && descriptor.ClientStreamCount == 0 &&
+                            !moduleCancellation.CanBeCanceled ? admittedCallState : null);
                 }
                 catch (Exception exception)
                 {
@@ -184,6 +194,16 @@ internal sealed partial class SharpLinkServer
                         requestId,
                         descriptor.ClientStreamCount,
                         admittedCallState);
+                    if (handoff.Enabled && !isCompressed && descriptor.Kind == RpcMethodKind.Unary &&
+                        !moduleCancellation.CanBeCanceled && !admissionTask.IsCompleted)
+                    {
+                        var work = new QueuedRpcDispatchWork(admissionTask, queuedRetainedPayload!, connection, flags,
+                            requestCancellationMap, serverLoopToken, admissionProgram, facts, moduleCancellation);
+                        admittedCallState.PrepareQueuedRpcDispatch(in work);
+                        handoff.State = admittedCallState;
+                        handoff.QueuedAdmission = true;
+                        return default;
+                    }
                     return AwaitRpcAdmissionAsync(
                         admissionTask,
                         queuedRetainedPayload!,
@@ -219,7 +239,8 @@ internal sealed partial class SharpLinkServer
                     }
                     return rejectionSend;
                 }
-                admittedCallState.AttachAdmissionLease(decision.Lease!);
+                if (!decision.HasBoundLogicalPermit)
+                    admittedCallState.AttachAdmissionLease(decision.Lease!);
             }
 
             if (!binding.CanPrepareDispatch())
@@ -230,6 +251,10 @@ internal sealed partial class SharpLinkServer
                     requestId, NStudyBindingRetiredError(), connection.ConnectionToken);
             }
 
+            // This applies only at the direct read-loop entry, never a queued/decode wrapper.
+            handoff.MayDeferRuntimeScope = handoff.Enabled && !isCompressed &&
+                admissionProgram is null && moduleCancellation.CanBeCanceled;
+
             // Reuse only on ordinary, uncompressed unary. Other shapes and admission/decode
             // paths keep their existing unique heap permit.
             var reusePlainPermit = !isCompressed && admissionProgram is null && facts.Descriptor.Kind == RpcMethodKind.Unary;
@@ -239,24 +264,7 @@ internal sealed partial class SharpLinkServer
             {
                 if (admittedCallState is not null)
                     ReleasePendingAdmissionState(session, requestCancellationMap, requestId, admittedCallState);
-                SharpLinkException rejection;
-                if (admission is ServerCallAdmissionResult.PerConnectionCapacityExhausted or
-                    ServerCallAdmissionResult.ServerCapacityExhausted)
-                {
-                    var reason = GetCallCapacityExhaustionReason(admission);
-                    SharpLinkTelemetry.RecordResourceExhausted("server", reason);
-                    rejection = SharpLinkResourceExhaustion.CreateWire(
-                        reason,
-                        $"Server call capacity is exhausted ({reason}).");
-                }
-                else
-                {
-                    rejection = new SharpLinkException(
-                        SharpLinkErrorCode.Unavailable,
-                        "Server is draining.");
-                }
-                return session.SendRpcErrorWithBackpressureAsync(
-                    requestId, rejection, connection.ConnectionToken);
+                return SendCallReservationRejectionAsync(connection, requestId, admission);
             }
 
             if (isCompressed && ShouldUsePersistentDecode(flags, payload))
