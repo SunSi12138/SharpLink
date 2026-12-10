@@ -86,6 +86,40 @@ public sealed class TypedInterceptorIntegrationTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task RemovingTypedStagesPreservesExplicitContext(bool stream)
+    {
+        var service = new TypedInterceptionService { RequireExplicitTransform = true };
+        await using var harness = await Harness.StartAsync(service, sharedMemory: false);
+        var legacy = new ObserveLegacyAmbient();
+        harness.Server.ReplaceInterceptors([legacy]);
+
+        if (stream)
+            await CheckWithAndWithoutStages(ITypedInterceptionServiceSharpLinkMethods.DownloadAsync, async () =>
+                Check((await CollectAsync(harness.Client.DownloadAsync(7, harness.Stop), harness.Stop)).SequenceEqual([7]),
+                    "explicit iterator did not complete"));
+        else
+            await CheckWithAndWithoutStages(ITypedInterceptionServiceSharpLinkMethods.TransformAsync, async () =>
+                Check(await harness.Client.TransformAsync(2, "abc") == 5, "explicit handler did not complete"));
+
+        await legacy.BothCompleted.Task.WaitAsync(harness.Stop);
+        harness.Server.ReplaceInterceptors([new DenyLegacy()]);
+        var entries = service.TransformEntries;
+        Check(await CaptureFailureAsync(harness.Client.TransformAsync(2, null)) == SharpLinkErrorCode.AuthorizationDenied &&
+              service.TransformEntries == entries, "explicit direct dispatch bypassed legacy authorization");
+
+        async Task CheckWithAndWithoutStages<TRequest, TResult>(SharpLinkTypedMethod<TRequest, TResult> method,
+            Func<Task> check)
+        {
+            Configure(harness.Server, method, static (_, next) => next.InvokeAsync());
+            await check();
+            Check(harness.Server.TryReplaceTypedInterceptors(method, []).Succeeded, "could not remove typed stages");
+            await check();
+        }
+    }
+
+    [Test]
     public async Task ConfiguredTypedPolicyCannotBeSkippedByAnUnmarkedStub()
     {
         var service = new TypedInterceptionService();
@@ -353,6 +387,26 @@ public sealed class TypedInterceptorIntegrationTests
             => throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "legacy authorization denied");
     }
 
+    private sealed class ObserveLegacyAmbient : ISharpLinkServerInterceptor
+    {
+        private SharpLinkServerInvocationContext? _firstContext;
+        private int _completed;
+        internal TaskCompletionSource BothCompleted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async ValueTask InvokeAsync(SharpLinkServerInvocationContext context, SharpLinkServerInvocationDelegate next)
+        {
+            Check(ReferenceEquals(SharpLinkCallContext.Current, context) && context.Authentication?.Subject == "typed-test",
+                "legacy middleware lost its ambient identity before next");
+            if (Interlocked.CompareExchange(ref _firstContext, context, null) is { } first)
+                Check(first.SessionId == context.SessionId, "removing the typed stages changed the physical session");
+
+            await next(context).ConfigureAwait(false);
+            Check(ReferenceEquals(SharpLinkCallContext.Current, context), "explicit next did not restore legacy ambient");
+            if (Interlocked.Increment(ref _completed) == 2)
+                BothCompleted.TrySetResult();
+        }
+    }
+
     private static async Task RequirePendingAsync(Task registered, Task call, CancellationToken stop)
     {
         if (await Task.WhenAny(registered, call).WaitAsync(stop) == call)
@@ -508,6 +562,7 @@ public sealed class TypedInterceptionService : ITypedInterceptionService, IAsync
     internal int TransformEntries, Acks, Notifications, Uploads, DisposeCount, DirectEntries, PluginEntries;
     internal TaskCompletionSource<int> OneWayInputSeen { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal bool HoldDisposal { get; init; }
+    internal bool RequireExplicitTransform { get; init; }
     internal TaskCompletionSource DisposeEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal TaskCompletionSource DisposeRelease { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -523,6 +578,9 @@ public sealed class TypedInterceptionService : ITypedInterceptionService, IAsync
 
     public ValueTask<int> TransformAsync(int value, string? text, SharpLinkCallContextValue context = default)
     {
+        if (RequireExplicitTransform && (SharpLinkCallContext.Current is not null ||
+            context.Authentication?.Subject != "typed-test" || context.Metadata?[0].Value != "open"))
+            throw new InvalidOperationException("unexpected ambient or explicit facts in the direct handler");
         Interlocked.Increment(ref TransformEntries);
         return ValueTask.FromResult(value + (text?.Length ?? 0));
     }

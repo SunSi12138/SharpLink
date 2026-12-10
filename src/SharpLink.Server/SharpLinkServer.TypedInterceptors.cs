@@ -87,6 +87,16 @@ internal sealed partial class SharpLinkServer
         var configured = entryDeadline.ServerTypedRoute;
         if (configured is null)
         {
+            if (method.ContextMode == SharpLinkTypedContextMode.Explicit && SharpLinkCallContext.Current is not null)
+            {
+                // Legacy middleware or dispatch can still own an ambient snapshot. Invoke the
+                // bare service under Explicit and return its receipt through the generated
+                // typed writer, which applies the same policy to deferred output enumeration.
+                result = StartExplicitTerminal<TRequest, TResult, TTerminal>(
+                    service, request, entryDeadline.GetCallContextValue(), cancellationToken, terminal).GetAwaiter().GetResult();
+                return true;
+            }
+
             result = default;
             return false;
         }
@@ -104,4 +114,14 @@ internal sealed partial class SharpLinkServer
         result = route.RunAsync(bridge, requestId, service, request, in facts, ambient, terminal);
         return true;
     }
+
+#pragma warning disable CS1998 // Synchronous entry preserves the caller's ExecutionContext.
+    private static async ValueTask<ValueTask<TResult>> StartExplicitTerminal<TRequest, TResult, TTerminal>(
+        object service, TRequest request, SharpLinkCallContextValue context, CancellationToken cancellationToken, TTerminal terminal)
+        where TTerminal : struct, IRpcGeneratedTypedTerminal<TRequest, TResult>
+    {
+        using var scope = SharpLinkCallContext.Push(null);
+        return terminal.Invoke(service, request, context, cancellationToken);
+    }
+#pragma warning restore CS1998
 }
