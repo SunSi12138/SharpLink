@@ -1096,7 +1096,7 @@ internal class AdmissionRuleRuntime : IDisposable
         string scope,
         bool mayComposeStaticSlots = false)
         => mayComposeStaticSlots ? new CompositeProgramRule(concurrency, rate, scope) :
-            new(concurrency, rate, scope, ownsStates: false);
+            new AdmissionRuleRuntime(concurrency, rate, scope, ownsStates: false);
 
     internal AdmissionRequest CreateUnpartitionedMultiSlotRequest(
         int count,
