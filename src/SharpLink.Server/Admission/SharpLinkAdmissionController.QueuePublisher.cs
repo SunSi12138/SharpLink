@@ -35,14 +35,17 @@ internal sealed partial class SharpLinkAdmissionController
         private ManualResetValueTaskSourceCore<AdmissionDecision> _result;
         private AdmissionQueueWait _wait;
         private ValueTask<RateLimitLease> _pending;
+        private ServerCallCancellationLease _logicalOwner;
         private Action? _resume;
         private int _finished;
 
-        internal ValueTask<AdmissionDecision> Start(AdmissionQueueWait wait, ValueTask<RateLimitLease> pending)
+        internal ValueTask<AdmissionDecision> Start(
+            AdmissionQueueWait wait, ValueTask<RateLimitLease> pending, ServerCallCancellationLease logicalOwner)
         {
             _finished = 0;
             _wait = wait;
             _pending = pending;
+            _logicalOwner = logicalOwner;
             var task = new ValueTask<AdmissionDecision>(this, _result.Version);
             if (pending.IsCompleted)
                 Publish();
@@ -55,8 +58,10 @@ internal sealed partial class SharpLinkAdmissionController
         {
             var wait = _wait;
             var pending = _pending;
+            var logicalOwner = _logicalOwner;
             _wait = default;
             _pending = default;
+            _logicalOwner = default;
             try
             {
                 AdmissionDecision decision;
@@ -64,7 +69,7 @@ internal sealed partial class SharpLinkAdmissionController
                 {
                     // Dispose the timer, request and controller queue charge
                     // before publication, independently of response observation.
-                    decision = ConsumeReadyWait(wait, pending);
+                    decision = ConsumeReadyWait(wait, pending, logicalOwner: logicalOwner);
                 }
                 catch (Exception exception)
                 {

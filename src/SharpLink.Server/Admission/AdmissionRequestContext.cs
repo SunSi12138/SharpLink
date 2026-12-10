@@ -41,10 +41,10 @@ internal sealed partial class SharpLinkAdmissionController
         bool allowQueue,
         RpcDeadline deadline,
         CancellationToken cancellationToken,
-        bool reuseSingleRatePublisher = false)
+        ServerCallCancellationState? queuedPlainCall = null)
     {
         ArgumentNullException.ThrowIfNull(context);
         var requestContext = new AdmissionRequestContext(context);
-        return AcquireAsync(in requestContext, retainedBytes, allowQueue, deadline, cancellationToken, reuseSingleRatePublisher);
+        return AcquireAsync(in requestContext, retainedBytes, allowQueue, deadline, cancellationToken, queuedPlainCall);
     }
 }

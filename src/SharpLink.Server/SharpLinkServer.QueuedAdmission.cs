@@ -102,7 +102,8 @@ internal sealed partial class SharpLinkServer
                 return;
             }
 
-            callState.AttachAdmissionLease(decision.Lease!);
+            if (!decision.HasBoundLogicalPermit)
+                callState.AttachAdmissionLease(decision.Lease!);
             if (!binding.CanPrepareDispatch())
             {
                 await PublishAdmissionError(connection.Session, requestId, callState, NStudyBindingRetiredError(),
