@@ -14,7 +14,8 @@ internal sealed partial class SharpLinkClient
         var interceptors = CaptureInterceptorGenerationForInvocation();
         var control = ResolveCallControlForInvocation(
             method, metadata, includeClientDefault: false, interceptors, metricIdentity: metricIdentity,
-            typedSelection: typedSelection) with { PreparedSite = prepared, InputLifetime = typedLifetime };
+            typedSelection: typedSelection) with
+        { PreparedSite = prepared, InputLifetime = typedLifetime };
         Interlocked.Increment(ref _activeLogicalInvocations);
         try
         {
@@ -49,7 +50,8 @@ internal sealed partial class SharpLinkClient
         var interceptors = CaptureInterceptorGenerationForInvocation();
         var control = ResolveCallControlForInvocation(
             method, metadata, includeClientDefault: false, interceptors, metricIdentity: metricIdentity,
-            typedSelection: typedSelection) with { PreparedSite = prepared, InputLifetime = producerLifetime };
+            typedSelection: typedSelection) with
+        { PreparedSite = prepared, InputLifetime = producerLifetime };
         Interlocked.Increment(ref _activeLogicalInvocations);
         try
         {
@@ -579,6 +581,7 @@ internal sealed partial class SharpLinkClient
             if (admission is not null)
             {
                 var streamCancellationToken = admission.Token;
+                // The pending call owns producer cancellation and request publication.
                 var emission = SendRpcCall(
                     connection.Session,
                     control.SiteForDispatch.RequireRoute(connection),
@@ -590,7 +593,6 @@ internal sealed partial class SharpLinkClient
                     control.Deadline,
                     control.Metadata,
                     observeEmission: control.Deadline.HasValue,
-                    // The pending call owns producer cancellation and request publication.
                     cancellationToken: streamCancellationToken,
                     publicationTable: table,
                     oneWayInputCount: method.ClientStreamCount);
@@ -705,6 +707,9 @@ internal sealed partial class SharpLinkClient
             {
                 var streamCancellationToken = admission.Token;
                 producerLease = moduleProducerLifetime?.TakeLease() ?? default;
+                // Same ownership rule as the one-way client-stream shape: this call is owned by
+                // its pending entry, so the emission wait has to observe the token that entry
+                // cancels when it reaches a terminal reason.
                 await SendRpcCall(
                     connection.Session,
                     control.SiteForDispatch.RequireRoute(connection),
@@ -716,9 +721,6 @@ internal sealed partial class SharpLinkClient
                     control.Deadline,
                     control.Metadata,
                     observeEmission: control.Deadline.HasValue,
-                    // Same ownership rule as the one-way client-stream shape: this call is owned by
-                    // its pending entry, so the emission wait has to observe the token that entry
-                    // cancels when it reaches a terminal reason.
                     cancellationToken: streamCancellationToken,
                     publicationTable: connection.PendingCalls,
                     useInputHeadReceipt: true).ConfigureAwait(false);
@@ -831,6 +833,7 @@ internal sealed partial class SharpLinkClient
                 if (admission is null)
                     return Task.CompletedTask;
                 producerLease = control.InputLifetime?.TakeLease() ?? default;
+                // The pending entry must release a stalled head when this call ends.
                 var emission = SendRpcCall(
                     connection.Session,
                     control.SiteForDispatch.RequireRoute(connection),
@@ -842,7 +845,6 @@ internal sealed partial class SharpLinkClient
                     control.Deadline,
                     control.Metadata,
                     observeEmission: control.Deadline.HasValue,
-                    // The pending entry must release a stalled head when this call ends.
                     cancellationToken: admission.Token,
                     publicationTable: connection.PendingCalls,
                     useInputHeadReceipt: true);

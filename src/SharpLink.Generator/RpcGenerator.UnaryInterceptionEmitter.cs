@@ -4,11 +4,11 @@ public partial class RpcGenerator
 {
     private static string GetStubUnaryPayloadType(RpcMethodModel method, RpcParameterModel[] payload, string suffix)
         => method.UnaryRequest?.TypeName ?? (payload.Length switch
-    {
-        0 => "global::SharpLink.Abstractions.RpcEmptyRequest",
-        1 => payload[0].DisplayType,
-        _ => $"__UnaryRequest_{suffix}"
-    });
+        {
+            0 => "global::SharpLink.Abstractions.RpcEmptyRequest",
+            1 => payload[0].DisplayType,
+            _ => $"__UnaryRequest_{suffix}"
+        });
 
     private static string GetUnaryPayloadMember(RpcMethodModel method, int count, int index)
         => method.UnaryRequest is { } projection ? $"__payload.{EscapeIdentifier(projection.Members[index])}" :
@@ -100,11 +100,11 @@ public partial class RpcGenerator
         var value = method.UnaryRequest is { } projection
             ? $"new {type}({string.Join(", ", projection.ConstructorOrder.Select(i => $"arg_{payload[i].Name}"))})"
             : payload.Length switch
-        {
-            0 => $"default({type})",
-            1 => $"arg_{payload[0].Name}",
-            _ => $"new {type}({string.Join(", ", payload.Select(p => $"arg_{p.Name}"))})"
-        };
+            {
+                0 => $"default({type})",
+                1 => $"arg_{payload[0].Name}",
+                _ => $"new {type}({string.Join(", ", payload.Select(p => $"arg_{p.Name}"))})"
+            };
         var forwarded = method.Parameters.Where(static p => p.IsControl || p.IsStream)
             .Select(static p => p.IsStream ? $"stream_{p.Name}" : p.IsCancellationToken ? "cancellationToken" : $"arg_{p.Name}");
         if (method.Parameters.Any(static p => p.IsStream))

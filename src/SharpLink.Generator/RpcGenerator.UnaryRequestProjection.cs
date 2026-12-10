@@ -161,8 +161,11 @@ public partial class RpcGenerator
             var memberType = matches.Length == 1 ? matches[0] switch
             {
                 IFieldSymbol field => field.Type,
-                IPropertySymbol { IsIndexer: false, ReturnsByRef: false, ReturnsByRefReadonly: false,
-                    GetMethod.DeclaredAccessibility: Accessibility.Public } property => property.Type,
+                IPropertySymbol
+                {
+                    IsIndexer: false, ReturnsByRef: false, ReturnsByRefReadonly: false,
+                    GetMethod.DeclaredAccessibility: Accessibility.Public
+                } property => property.Type,
                 _ => null
             } : null;
             if (!SymbolEqualityComparer.IncludeNullability.Equals(parameter.Type, memberType))
