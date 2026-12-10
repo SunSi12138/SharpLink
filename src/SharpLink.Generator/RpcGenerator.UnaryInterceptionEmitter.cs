@@ -38,8 +38,8 @@ public partial class RpcGenerator
     {
         if (projection is { AutomaticName: null } explicitRequest)
         {
-            // A user constructor is not part of encoding. Invoke it only when a
-            // typed chain is installed, and unpack replacements into the original wire value.
+            // Construction and member access can run user code. Only matched
+            // stages need the projection; otherwise send the original wire request.
             var projectedType = explicitRequest.TypeName;
             var constructor = string.Join(", ", explicitRequest.ConstructorOrder.Select(i => $"request.{EscapeIdentifier(payload[i].Name)}"));
             var wire = string.Join(", ", explicitRequest.Members.Select(static member => $"__payload.{EscapeIdentifier(member)}"));
@@ -47,8 +47,10 @@ public partial class RpcGenerator
                     public ValueTask<__Response> InterceptAsync<__Response, __Terminal>(RpcGeneratedUnaryInterceptors chain,
                         {{requestType}} request, SharpLinkUnaryCallContext context, __Terminal terminal)
                         where __Terminal : struct, IRpcGeneratedUnaryTerminal<{{requestType}}, __Response>
-                        => chain.InvokeAsync<{{projectedType}}, __Response, __UnaryProjection<__Response, __Terminal>>(
-                            new {{projectedType}}({{constructor}}), context, new(terminal));
+                        => chain.ShouldProjectClientRequest<{{projectedType}}, __Response>(context)
+                            ? chain.InvokeAsync<{{projectedType}}, __Response, __UnaryProjection<__Response, __Terminal>>(
+                                new {{projectedType}}({{constructor}}), context, new(terminal))
+                            : terminal.InvokeAsync(request);
 
                     private readonly struct __UnaryProjection<__Response, __Terminal>(__Terminal terminal)
                         : IRpcGeneratedUnaryTerminal<{{projectedType}}, __Response>
@@ -111,10 +113,13 @@ public partial class RpcGenerator
             forwarded = forwarded.Prepend("cancellationToken").Prepend("method");
         var terminalArguments = string.Join(", ",
             forwarded.Prepend("entryDeadline").Prepend("requestId").Prepend("bridge").Prepend("impl"));
-        var hasChain = GetMethodKind(method) == "Unary" ? "HasTypedInterceptors" : "HasTypedCallInterceptors(in method)";
+        var response = GetInterceptedResponseType(method);
+        var hasChain = method.UnaryRequest is { AutomaticName: null }
+            ? $"HasTypedCallInterceptors<{type}, {response}>(in method)"
+            : GetMethodKind(method) == "Unary" ? "HasTypedInterceptors" : "HasTypedCallInterceptors(in method)";
         sb.AppendLine($"                if (entryDeadline.{hasChain} && bridge is global::SharpLink.Abstractions.IRpcGeneratedUnaryServerBridge __unary)");
         sb.AppendLine("                {");
-        sb.AppendLine($"                    var __typedPending = __unary.InvokeUnary<{type}, {GetInterceptedResponseType(method)}, __UnaryTerminal_{suffix}>(in method, {value}, cancellationToken, in entryDeadline, new({terminalArguments}));");
+        sb.AppendLine($"                    var __typedPending = __unary.InvokeUnary<{type}, {response}, __UnaryTerminal_{suffix}>(in method, {value}, cancellationToken, in entryDeadline, new({terminalArguments}));");
         if (method.IsStreamReturn)
         {
             sb.AppendLine($"                    return entryDeadline.PumpInterceptedOutputAsync(__typedPending, bridge, requestId, {GetStubResponseCodecField(method)}, method, cancellationToken);");

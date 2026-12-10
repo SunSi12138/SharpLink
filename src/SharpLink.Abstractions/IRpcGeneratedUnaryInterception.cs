@@ -83,18 +83,36 @@ public sealed partial class RpcGeneratedUnaryInterceptors
         TRequest request, SharpLinkUnaryCallContext context, TTerminal terminal)
         where TTerminal : struct, IRpcGeneratedUnaryTerminal<TRequest, TResponse>
     {
-        var hasResponse = context.Method.HasResponsePayload;
-        var includeLegacy = context.Method.Kind == RpcMethodKind.Unary && !ReferenceEquals(_stages, _nonUnaryStages);
-        var stages = ChoosePlan(typeof(TRequest), hasResponse ? typeof(TResponse) : typeof(NoResponse), includeLegacy);
+        var method = context.Method;
+        var stages = ChooseCallPlan<TRequest, TResponse>(in method);
         if (stages.Length != 0)
         {
-            if (!hasResponse && typeof(TResponse) != typeof(SharpLinkNoResponse))
+            if (!method.HasResponsePayload && typeof(TResponse) != typeof(SharpLinkNoResponse))
                 return RunWithoutResponseAsync<TRequest, TResponse, TTerminal>(request, context, terminal, stages);
             return UnaryStageLease<TRequest, TResponse, TTerminal>.Run(stages, request,
                 context, terminal, _detachedResults);
         }
         context.EnsureProgress();
         return terminal.InvokeAsync(request);
+    }
+
+    /// <summary>Checks the captured typed route before constructing a user-defined request projection.</summary>
+    /// <remarks>When no stage matches, the generator continues with the original wire request.</remarks>
+    public bool ShouldProjectClientRequest<TRequest, TResponse>(SharpLinkUnaryCallContext context)
+    {
+        if (HasCallInterceptors<TRequest, TResponse>(context.Method))
+            return true;
+        context.EnsureProgress();
+        return false;
+    }
+
+    internal bool HasCallInterceptors<TRequest, TResponse>(in RpcMethodDescriptor method)
+        => ChooseCallPlan<TRequest, TResponse>(in method).Length != 0;
+
+    private UnaryInterceptorStage[] ChooseCallPlan<TRequest, TResponse>(in RpcMethodDescriptor method)
+    {
+        var includeLegacy = method.Kind == RpcMethodKind.Unary && !ReferenceEquals(_stages, _nonUnaryStages);
+        return ChoosePlan(typeof(TRequest), method.HasResponsePayload ? typeof(TResponse) : typeof(NoResponse), includeLegacy);
     }
 
     private UnaryInterceptorStage[] ChoosePlan(Type request, Type response, bool includeLegacy)

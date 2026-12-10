@@ -89,6 +89,7 @@ public interface IArithmetic : IService
 ~~~
 
 生成器用不区分大小写的名称一一绑定业务参数与公开可读成员，并校验类型和唯一的公开构造器。
+每端只在当前调用有匹配的整次拦截器时构造该类型；仅有逐消息 hook 不会触发显式请求构造。
 RPC 签名、编解码顺序及方法标识不变；不标注的方法不会按共有形状自动合并。可取消令牌与调用上下文始终独立传递。
 要读写值类型，先检查 typeof(TRequest) == typeof(Operands)，再在匹配分支将其按精确类型解释；
 不要把泛型值转换为 object。
@@ -129,6 +130,7 @@ public sealed class NormalizeOperands : ISharpLinkRequestInterceptor<Operands>
   可包装或替换；这一步不代表消息已发完。Client 上调用 `next` 得到未枚举的下游结果；替换它不会启动无人消费的远端流。
 - `RequestMessages` 和 `ResponseMessages` 分别注册请求项和响应项转换，可以开放泛型，也可以只匹配一个确切项类型。
   前者按注册顺序，后者按逆序。它们不取得 `next`，只在原 producer 或 consumer 取到该项时运行，不单独缓冲。
+  逐消息 hook 仍受调用的期限和取消约束，但不会对已受理的流重新做认证；过期凭据仍无法发起新调用。
 - ACK 和 OneWay 不进入整次响应 hook；around 拿到的是 `SharpLinkNoResponse` 完成标记。OneWay 仍仅等待本地完成，
   有流输入时可改写请求项，不会增加远端确认。
 

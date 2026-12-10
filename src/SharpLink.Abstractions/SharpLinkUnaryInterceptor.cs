@@ -27,11 +27,11 @@ public readonly struct SharpLinkUnaryCallContext
     public TimeSpan? GetRemainingDeadline()
         => Call.Clock is { } clock && Call.Deadline.HasValue ? Call.Deadline.GetRemaining(clock) : null;
 
-    internal void EnsureProgress()
+    internal void EnsureProgress(bool recheckAuthentication = true)
     {
         if (Call.Clock is { } clock && Call.Deadline.IsExpired(clock))
             throw new SharpLinkException(SharpLinkErrorCode.DeadlineExceeded, "Request deadline exceeded.");
-        if (Call.Authentication?.IsExpired() == true)
+        if (recheckAuthentication && Call.Authentication?.IsExpired() == true)
             throw new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "Authentication expired.");
         CancellationToken.ThrowIfCancellationRequested();
     }

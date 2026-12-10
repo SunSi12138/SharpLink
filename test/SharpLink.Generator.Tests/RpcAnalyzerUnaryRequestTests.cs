@@ -213,6 +213,45 @@ public interface IDerived : Occupied.ICalculator { }
     }
 
     [Test]
+    public Task GeneratedRequestMembersDoNotHideInheritedMethodsUnderWarningsAsErrors()
+    {
+        const string source = """
+using SharpLink.Sdk;
+using System.Threading;
+using System.Threading.Tasks;
+namespace Naming;
+[RpcContract]
+public interface IPairs : IService
+{
+    ValueTask<int> ApplyAsync(int getType, int _GetType, int offset, CancellationToken ct);
+    ValueTask<int> OtherAsync(int toString, int equals, int getHashCode, int finalize, int memberwiseClone, CancellationToken ct);
+}
+""";
+        var abstractions = RealAbstractionsCompilationReference.Create();
+        var compilation = GeneratorTestHarness.CreateCompilation("Naming.Contract", source, [abstractions]);
+        compilation = compilation.WithOptions(compilation.Options.WithSpecificDiagnosticOptions(
+            compilation.Options.SpecificDiagnosticOptions.SetItem("CS0108", ReportDiagnostic.Error)));
+        CSharpGeneratorDriver.Create(new RpcGenerator()).RunGeneratorsAndUpdateCompilation(
+            compilation, out var output, out var diagnostics);
+        var failures = diagnostics.Concat(output.GetDiagnostics()).Where(static d => d.Severity == DiagnosticSeverity.Error).ToArray();
+        Ensure(failures.Length == 0, FormatDiagnostics(failures));
+
+        var request = output.GetTypeByMetadataName("Naming.IPairs_ApplyAsync_Int32_Int32_Int32")!;
+        Ensure(request.GetMembers().OfType<IFieldSymbol>().Select(static f => f.Name)
+                .SequenceEqual(["__GetType", "_GetType", "Offset"]),
+            "reserve the inherited member, keep the unaffected names, and retry past an occupied prefix");
+        using var bytes = new MemoryStream();
+        var emit = output.Emit(bytes);
+        Ensure(emit.Success, FormatDiagnostics(emit.Diagnostics));
+        var contract = MetadataReference.CreateFromImage(bytes.ToArray());
+        EnsureGeneratorOutputCompiles("""
+using SharpLink.Sdk;
+[RpcContract] public interface IDownstream : Naming.IPairs { }
+""", abstractions, contract);
+        return Task.CompletedTask;
+    }
+
+    [Test]
     public Task NonPublicRpcContractsStillDiagnoseWithoutGeneratingPublicTypes()
     {
         var source = BuildSource("""

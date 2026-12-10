@@ -39,6 +39,10 @@ public readonly struct RpcGeneratedEntryDeadline
     public bool HasTypedCallInterceptors(in RpcMethodDescriptor method)
         => TypedInterceptors is { } chain && chain.HasCallInterceptors(in method);
 
+    /// <summary>Whether a stage in the captured generation matches the projected request and result types.</summary>
+    public bool HasTypedCallInterceptors<TRequest, TResponse>(in RpcMethodDescriptor method)
+        => TypedInterceptors is { } chain && chain.HasCallInterceptors<TRequest, TResponse>(in method);
+
     /// <summary>Applies the captured request-item configuration at the generated handler boundary.</summary>
     public IAsyncEnumerable<T> InterceptRequestMessages<T>(IAsyncEnumerable<T> source, in RpcMethodDescriptor method,
         CancellationToken cancellationToken, bool payloadNullable)

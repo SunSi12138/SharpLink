@@ -30,7 +30,9 @@ public sealed partial class RpcGeneratedUnaryInterceptors
     {
         await foreach (var item in source.WithCancellation(cancellationToken).ConfigureAwait(false))
         {
-            context.EnsureProgress();
+            // A message does not re-admit its call. Match the transport's lifetime
+            // checks without rejecting an accepted stream when its credential expires.
+            context.EnsureProgress(recheckAuthentication: false);
             cancellationToken.ThrowIfCancellationRequested();
             var value = item;
             foreach (var stage in stages)

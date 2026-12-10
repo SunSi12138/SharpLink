@@ -571,6 +571,7 @@ namespace SharpLink.Abstractions
         public bool HasTypedInterceptors { get; }
         public SharpLink.Abstractions.SharpLinkCallContextValue GetCallContextValue() { }
         public bool HasTypedCallInterceptors(in SharpLink.Abstractions.RpcMethodDescriptor method) { }
+        public bool HasTypedCallInterceptors<TRequest, TResponse>(in SharpLink.Abstractions.RpcMethodDescriptor method) { }
         public System.Collections.Generic.IAsyncEnumerable<T> InterceptRequestMessages<T>(System.Collections.Generic.IAsyncEnumerable<T> source, in SharpLink.Abstractions.RpcMethodDescriptor method, System.Threading.CancellationToken cancellationToken, bool payloadNullable) { }
         public System.Collections.Generic.IAsyncEnumerable<T> InterceptResponseMessages<T>(System.Collections.Generic.IAsyncEnumerable<T> source, in SharpLink.Abstractions.RpcMethodDescriptor method, System.Threading.CancellationToken cancellationToken) { }
         public System.Threading.Tasks.ValueTask PumpInterceptedOutputAsync<T>(System.Threading.Tasks.ValueTask<System.Collections.Generic.IAsyncEnumerable<T>> pending, SharpLink.Abstractions.IRpcGeneratedServerBridge bridge, long requestId, SharpLink.Abstractions.IRpcCodec<T> codec, SharpLink.Abstractions.RpcMethodDescriptor method, System.Threading.CancellationToken cancellationToken) { }
@@ -597,6 +598,7 @@ namespace SharpLink.Abstractions
         public System.Collections.Generic.IAsyncEnumerable<T> InterceptResponseMessages<T>(System.Collections.Generic.IAsyncEnumerable<T> source, SharpLink.Abstractions.SharpLinkUnaryCallContext context) { }
         public System.Threading.Tasks.ValueTask<TResponse> InvokeAsync<TRequest, TResponse, TTerminal>(TRequest request, SharpLink.Abstractions.SharpLinkUnaryCallContext context, TTerminal terminal)
             where TTerminal :  struct, SharpLink.Abstractions.IRpcGeneratedUnaryTerminal<TRequest, TResponse> { }
+        public bool ShouldProjectClientRequest<TRequest, TResponse>(SharpLink.Abstractions.SharpLinkUnaryCallContext context) { }
         public static System.Threading.Tasks.ValueTask<byte> ReadAcknowledgementAsync(System.Threading.Tasks.ValueTask completion) { }
         public static System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkNoResponse> ReadCompletionAsync(System.Threading.Tasks.ValueTask completion) { }
         public static System.Threading.Tasks.ValueTask WriteAcknowledgementAsync(System.Threading.Tasks.ValueTask<byte> completion) { }

@@ -90,12 +90,26 @@ public partial class RpcGenerator
             // Prefixing every original spelling preserves a one-to-one public member map.
             members = payload.Select(p => "_" + p.Name).ToArray();
         }
-        while (members.Contains(name, StringComparer.Ordinal))
-            members = members.Select(static member => "_" + member).ToArray();
+        // Keep unaffected names readable. A reserved name must also avoid any
+        // existing normalized member (for example, getType and _GetType).
+        for (var i = 0; i < members.Length; i++)
+        {
+            var member = members[i];
+            if (!IsReservedRequestMember(member, name))
+                continue;
+
+            do { member = "_" + member; }
+            while (IsReservedRequestMember(member, name) || Array.IndexOf(members, member) >= 0);
+            members[i] = member;
+        }
         return new UnaryRequestProjectionModel(typeName, name,
             inSource && SymbolEqualityComparer.Default.Equals(owner, contract),
             members.ToImmutableArray(), Enumerable.Range(0, payload.Length).ToImmutableArray());
     }
+
+    private static bool IsReservedRequestMember(string member, string wrapper)
+        => member == wrapper || member is nameof(object.Equals) or nameof(object.GetHashCode) or
+            nameof(object.GetType) or nameof(object.ToString) or "Finalize" or "MemberwiseClone";
 
     private static bool CanUseShortUnaryRequestName(
         INamedTypeSymbol owner, IMethodSymbol method, IParameterSymbol[] payload)
