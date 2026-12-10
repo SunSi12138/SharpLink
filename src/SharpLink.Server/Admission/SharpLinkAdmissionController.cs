@@ -460,6 +460,9 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
     {
         _contracts.TryGetValue(context.ContractId, out var contract);
         _methods.TryGetValue((context.ContractId, context.MethodId), out var method);
+        if (partitionLease is { Runtime.SlotCount: > 0 } && _global is null && contract is null && method is null)
+            return partitionLease.Runtime.CreatePartitionRequest(partitionLease);
+
         var count = (_global?.SlotCount ?? 0) +
                     (contract?.SlotCount ?? 0) +
                     (method?.SlotCount ?? 0) +
@@ -922,6 +925,10 @@ internal sealed class AdmissionRuleRuntime : IDisposable
     }
 
     internal int SlotCount => _slots.Length;
+
+    // The captured generation owns the descriptors; the request still owns its leases.
+    internal AdmissionRequest CreatePartitionRequest(AdmissionPartitionLease partition)
+        => new(_slots, _slots.Length, partition);
 
     internal ResizableConcurrencyState? ConcurrencyState { get; }
 
