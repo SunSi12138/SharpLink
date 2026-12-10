@@ -177,11 +177,11 @@ internal sealed partial class SharpLinkServer
                 }
                 if (!admissionTask.IsCompletedSuccessfully)
                 {
-                    if (!TryCopyAdmissionPayload(payload, flags, out var queuedRetainedPayload,
-                            !isCompressed && descriptor.Kind == RpcMethodKind.Unary &&
-                            descriptor.ClientStreamCount == 0 && !admissionTask.IsCompleted
-                                ? GetSmallQueuedMetadata(in request, payload.Length)
-                                : null))
+                    var canUsePlainOwner = !isCompressed && descriptor.Kind == RpcMethodKind.Unary &&
+                        descriptor.ClientStreamCount == 0 && !admissionTask.IsCompleted;
+                    if (!TryCopyQueuedAdmissionPayload(payload, flags, canUsePlainOwner,
+                            canUsePlainOwner ? GetSmallQueuedMetadata(in request, payload.Length) : null,
+                            out var queuedRetainedPayload))
                     {
                         admittedCallState.TryCancel(ServerCallCancellationReason.AdmissionResourceExhausted);
                         return RejectQueuedAdmissionForRetainedBudgetAsync(
@@ -193,24 +193,30 @@ internal sealed partial class SharpLinkServer
                             oneWay: false);
                     }
 
-                    ReservePreAdmissionRequestStreams(
+                    ReserveQueuedAdmissionRequestStreams(
                         connection,
                         requestId,
                         descriptor.ClientStreamCount,
-                        admittedCallState);
+                        admittedCallState,
+                        queuedRetainedPayload);
                     if (handoff.Enabled && !isCompressed && descriptor.Kind == RpcMethodKind.Unary &&
                         !moduleCancellation.CanBeCanceled && !admissionTask.IsCompleted)
                     {
-                        var work = new QueuedRpcDispatchWork(admissionTask, queuedRetainedPayload!, connection, flags,
+                        var work = new QueuedRpcDispatchWork(admissionTask, queuedRetainedPayload, connection, flags,
                             requestCancellationMap, serverLoopToken, admissionProgram, facts, moduleCancellation);
-                        admittedCallState.PrepareQueuedRpcDispatch(in work);
+                        try { admittedCallState.PrepareQueuedRpcDispatch(in work); }
+                        catch
+                        {
+                            queuedRetainedPayload.Release(_runtimeContext.Buffers);
+                            throw;
+                        }
                         handoff.State = admittedCallState;
                         handoff.QueuedAdmission = true;
                         return default;
                     }
                     return AwaitRpcAdmissionAsync(
                         admissionTask,
-                        queuedRetainedPayload!,
+                        queuedRetainedPayload,
                         connection,
                         requestId,
                         flags,

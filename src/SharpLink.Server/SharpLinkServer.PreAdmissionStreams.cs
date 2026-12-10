@@ -32,9 +32,7 @@ internal sealed partial class SharpLinkServer
         IRpcByteBufferWriter? owner = null;
         try
         {
-            owner = _runtimeContext.Buffers.Rent(checked((int)payload.Length));
-            foreach (var segment in payload)
-                owner.Write(segment.Span);
+            owner = CopyAdmissionPayload(payload);
             retainedPayload = ServerRetainedAdmissionPayload.Create(
                 _runtimeContext.Buffers,
                 owner,
@@ -49,6 +47,23 @@ internal sealed partial class SharpLinkServer
             if (owner is not null)
                 _runtimeContext.Buffers.Return(owner);
             retainedPermit?.Dispose();
+        }
+    }
+
+    private IRpcByteBufferWriter CopyAdmissionPayload(ReadOnlySequence<byte> payload)
+    {
+        var pool = _runtimeContext.Buffers;
+        var owner = pool.Rent(checked((int)payload.Length));
+        try
+        {
+            foreach (var segment in payload)
+                owner.Write(segment.Span);
+            return owner;
+        }
+        catch
+        {
+            pool.Return(owner);
+            throw;
         }
     }
 

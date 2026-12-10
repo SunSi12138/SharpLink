@@ -2,7 +2,7 @@ namespace SharpLink.Server;
 
 internal readonly record struct QueuedRpcDispatchWork(
     ValueTask<AdmissionDecision> Admission,
-    ServerRetainedAdmissionPayload Payload,
+    QueuedAdmissionPayload Payload,
     ServerConnectionState Connection,
     ProtocolV2FrameFlags Flags,
     StripedLongMap<ServerCallCancellationState> CancellationMap,
