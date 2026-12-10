@@ -104,7 +104,19 @@ public sealed class DynamicCompressionPolicyIntegrationTests
         await AssertAllRpcShapesAsync(service, clientProvider, server.Provider,
             expectRequestCompression: true, expectResponseCompression: true, "initial enabled");
 
-        client.UpdateRequestCompressionPolicy(DisabledPolicy);
+        Ensure(client.TryUpdateRequestCompressionPolicy(DisabledPolicy).Succeeded,
+            "typed local client request policy publication must succeed");
+        var invalidRequestPolicy = false;
+        try
+        {
+            ((ISharpLinkClientRequestCompressionControl)client).TryUpdateRequestCompressionPolicy(
+                new SharpLinkCompressionSendPolicy { MinimumSavingsRatio = double.NaN });
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            invalidRequestPolicy = true;
+        }
+        Ensure(invalidRequestPolicy, "invalid request policy must not replace the published disabled policy");
         await AssertAllRpcShapesAsync(service, clientProvider, server.Provider,
             expectRequestCompression: false, expectResponseCompression: true, "request disabled");
 
@@ -134,6 +146,9 @@ public sealed class DynamicCompressionPolicyIntegrationTests
         await AssertAllRpcShapesAsync(service, clientProvider, server.Provider,
             expectRequestCompression: true, expectResponseCompression: true, "re-enabled");
         await client.StopAsync();
+        Ensure(client.TryUpdateRequestCompressionPolicy(DisabledPolicy).FailureCode ==
+               SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
+            "stopped client rejects an otherwise valid request policy");
         await server.Server.StopAsync(TimeSpan.Zero);
         Ensure(server.Server.TryUpdateResponseCompressionPolicy(DisabledPolicy).FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,

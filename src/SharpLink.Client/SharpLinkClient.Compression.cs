@@ -1,6 +1,6 @@
 namespace SharpLink.Client;
 
-internal sealed partial class SharpLinkClient
+internal sealed partial class SharpLinkClient : ISharpLinkClientRequestCompressionControl
 {
     private readonly CompressionSendPolicyState _requestCompressionPolicy;
     private ResponseCompressionPreferenceSnapshot _responseCompressionPreference =
@@ -9,20 +9,14 @@ internal sealed partial class SharpLinkClient
 
     public void UpdateRequestCompressionPolicy(SharpLinkCompressionSendPolicy policy)
     {
-        lock (_stateGate)
-        {
-            var state = DialPhase;
-            if (Volatile.Read(ref _stopStarted) != 0 ||
-                state is ClientDialPhase.Draining or
-                    ClientDialPhase.Stopped or
-                    ClientDialPhase.Faulted)
-            {
-                throw new InvalidOperationException(
-                    $"Client state '{state}' does not accept request compression policy updates.");
-            }
-            _requestCompressionPolicy.Update(policy);
-        }
+        var result = TryUpdateRequestCompressionPolicyCore(policy);
+        if (!result.Succeeded)
+            throw new InvalidOperationException(result.Message ?? "Request compression policy publication was rejected.");
     }
+
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientRequestCompressionControl.TryUpdateRequestCompressionPolicy(
+        SharpLinkCompressionSendPolicy policy)
+        => TryUpdateRequestCompressionPolicyCore(policy);
 
     public ValueTask SetResponseCompressionPreferenceAsync(
         bool allowResponseCompression,

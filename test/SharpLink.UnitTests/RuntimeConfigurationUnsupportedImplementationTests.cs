@@ -15,6 +15,12 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
         var result = client.TryUpdateRequestTimeout(TimeSpan.FromSeconds(1));
         var disable = client.TryDisableRequestTimeout();
         var invalidTimeout = CaptureException(() => client.TryUpdateRequestTimeout(TimeSpan.Zero));
+        var compression = client.TryUpdateRequestCompressionPolicy(new SharpLinkCompressionSendPolicy());
+        var invalidCompression = CaptureException(() => client.TryUpdateRequestCompressionPolicy(
+            new SharpLinkCompressionSendPolicy { MinimumSavingsRatio = double.NaN }));
+        Ensure(compression.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
+               invalidCompression is ArgumentOutOfRangeException,
+            "request compression validates inputs before reporting a custom opt-out");
         Ensure(disable.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
                invalidTimeout is ArgumentOutOfRangeException,
             "request-timeout opt-out returns typed rejection only after common parameter validation");

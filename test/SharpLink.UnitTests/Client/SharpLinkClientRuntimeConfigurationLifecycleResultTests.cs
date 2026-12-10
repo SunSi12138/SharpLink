@@ -65,6 +65,12 @@ public sealed class SharpLinkClientRuntimeConfigurationLifecycleResultTests
             var nextFlush = flush.TryUpdateRpcSessionFlushPolicy(8192, TimeSpan.FromMilliseconds(3));
             Ensure(nextFlush.Succeeded && flush.GetRpcSessionFlushPolicySnapshot().Generation == firstFlush.Generation + 1,
                 "explicit capability publication uses the same generation and lifecycle as the adapter");
+
+            var compression = (ISharpLinkClientRequestCompressionControl)client;
+            client.UpdateRequestCompressionPolicy(new SharpLinkCompressionSendPolicy { Enabled = false });
+            Ensure(compression.TryUpdateRequestCompressionPolicy(
+                    new SharpLinkCompressionSendPolicy { Enabled = true }).Succeeded,
+                "legacy and typed request compression share the open lifecycle during transient connectivity Faulted");
         }
         finally
         {

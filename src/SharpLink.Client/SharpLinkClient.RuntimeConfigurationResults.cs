@@ -289,9 +289,10 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateRequestCompressionPolicyCore(
+    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateRequestCompressionPolicyCore(
         SharpLinkCompressionSendPolicy policy)
     {
+        CompressionSendPolicySnapshot.Validate(policy);
         lock (_stateGate)
         {
             var state = DialPhase;

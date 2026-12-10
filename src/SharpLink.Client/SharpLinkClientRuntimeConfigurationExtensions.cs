@@ -133,9 +133,13 @@ public static class SharpLinkClientRuntimeConfigurationExtensions
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateRequestCompressionPolicy(
         this ISharpLinkClient client,
         SharpLinkCompressionSendPolicy policy)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryUpdateRequestCompressionPolicyCore(policy)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        CompressionSendPolicySnapshot.Validate(policy);
+        return client is ISharpLinkClientRequestCompressionControl runtime
+            ? runtime.TryUpdateRequestCompressionPolicy(policy)
             : Unsupported(nameof(TryUpdateRequestCompressionPolicy));
+    }
 
     /// <summary>Attempts to publish and reconcile the response-compression preference.</summary>
     public static ValueTask<SharpLinkRuntimeConfigurationUpdateResult> TrySetResponseCompressionPreferenceAsync(
