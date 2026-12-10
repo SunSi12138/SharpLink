@@ -5,6 +5,9 @@ namespace SharpLink.Server;
 
 internal sealed partial class AdmissionRateState
 {
+    internal static Action<object>? BeforeOldCallbackProbe;
+    internal static Action<object>? BeforeJoiningOldCallbackProbe;
+
     internal int RetainedFixedWaitersForTests => _fixedCounter!.RetainedWaitersForTests;
 
     internal Action? BeforeFixedWaiterRegistrationForTests
@@ -100,6 +103,7 @@ internal sealed partial class AdmissionRateState
                         static state =>
                         {
                             var waiter = (FixedAdmissionWaiter)state!;
+                            BeforeOldCallbackProbe?.Invoke(waiter);
                             waiter.Cancel();
                         },
                         this);
@@ -147,6 +151,7 @@ internal sealed partial class AdmissionRateState
                 {
                     var registration = _registration;
                     _registration = default;
+                    BeforeJoiningOldCallbackProbe?.Invoke(this);
                     registration.Dispose();
                 }
                 return previous != RegistrationRetired;

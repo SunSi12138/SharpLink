@@ -170,6 +170,82 @@ public sealed class DynamicFixedWindowCleanSemanticsTests
         await VerifyAdmissionWaiterCacheRetirementAsync();
     }
 
+    [Test]
+    public async Task DetachedGrantCannotReuseWaiterUntilOldCallbackAndConsumerRetire()
+    {
+        var time = new ManualTimeProvider();
+        var window = TimeSpan.FromSeconds(5);
+        var timeout = TimeSpan.FromSeconds(10);
+        using var view = CreateFixed(1, window, time);
+        using var oldCaller = new CancellationTokenSource();
+        using var oldCallback = new ManualResetEventSlim();
+        using var grantNeedsJoin = new ManualResetEventSlim();
+        using var leaveCallback = new ManualResetEventSlim();
+        Ensure(Acquire(view), "consume the initial permit");
+
+        var first = view.AcquireAsyncForAdmission(oldCaller.Token);
+        var receiptNodeField = typeof(ValueTask<RateLimitLease>).GetField("_obj",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        object Node(ValueTask<RateLimitLease> receipt) => receiptNodeField.GetValue(receipt)!;
+        var firstNode = Node(first);
+        AdmissionRateState.BeforeOldCallbackProbe = node =>
+        {
+            if (!ReferenceEquals(firstNode, node))
+                return;
+            oldCallback.Set();
+            Ensure(leaveCallback.Wait(timeout), "release the old callback");
+        };
+        AdmissionRateState.BeforeJoiningOldCallbackProbe = node =>
+        {
+            if (ReferenceEquals(firstNode, node))
+                grantNeedsJoin.Set();
+        };
+
+        var cancel = Task.Factory.StartNew(() => oldCaller.Cancel(), CancellationToken.None,
+            TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        Task? advance = null;
+        try
+        {
+            Ensure(oldCallback.Wait(timeout), "the real old cancellation callback is still running");
+            advance = Task.Factory.StartNew(() => time.Advance(window), CancellationToken.None,
+                TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            Ensure(grantNeedsJoin.Wait(timeout), "the detached grant must join the old callback");
+            Ensure(view.WaitingCount == 0 && view.RetainedFixedWaitersForTests == 0 && !first.IsCompleted,
+                "the producer detached but neither published nor cached the node before old callback retirement");
+
+            var second = view.AcquireAsyncForAdmission(CancellationToken.None);
+            Ensure(!ReferenceEquals(firstNode, Node(second)) && !second.IsCompleted && view.WaitingCount == 1,
+                "while the old callback is held, a new borrower cannot rent that node");
+
+            leaveCallback.Set();
+            await cancel.WaitAsync(timeout);
+            await advance.WaitAsync(timeout);
+            Ensure(first.IsCompletedSuccessfully && view.RetainedFixedWaitersForTests == 0,
+                "old callback retired, but publication alone cannot cache an unconsumed result");
+            using (var grant = await first)
+                Ensure(grant.IsAcquired, "the detached grant wins before old cancellation can find it");
+
+            var third = view.AcquireAsyncForAdmission(CancellationToken.None);
+            Ensure(ReferenceEquals(firstNode, Node(third)) && view.WaitingCount == 2 && !third.IsCompleted,
+                "only after physical retirement and consumption may the same node become the third borrower");
+            time.Advance(window);
+            using (var grant = await second)
+                Ensure(grant.IsAcquired && !third.IsCompleted, "the new node preserves FIFO");
+            time.Advance(window);
+            using (var grant = await third)
+                Ensure(grant.IsAcquired, "old cancellation does not cancel the reused node");
+        }
+        finally
+        {
+            leaveCallback.Set();
+            await cancel.WaitAsync(timeout);
+            if (advance is not null)
+                await advance.WaitAsync(timeout);
+            AdmissionRateState.BeforeOldCallbackProbe = null;
+            AdmissionRateState.BeforeJoiningOldCallbackProbe = null;
+        }
+    }
+
     private static async Task VerifyAdmissionWaiterOwnershipAsync()
     {
         var time = new ManualTimeProvider();

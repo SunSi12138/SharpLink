@@ -1,0 +1,28 @@
+name: FixedWindow old cancellation callback retirement
+on:
+  push:
+    branches: [validation/pr1233-old-callback-f5ea98e5]
+permissions:
+  contents: read
+jobs:
+  old-callback-race:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Verify only temporary probe overlays
+        run: git diff --stat 1a42e9237b1ad904f4c6badcaa09112b18ba3ada
+      - name: Hold old real callback through a detached grant and a new borrower
+        run: |
+          set -euo pipefail
+          dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release --treenode-filter '/*/*/DynamicFixedWindowCleanSemanticsTests/DetachedGrantCannotReuseWaiterUntilOldCallbackAndConsumerRetire' 2>&1 | tee "$RUNNER_TEMP/old-callback.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: pr1233-physical-callback-retirement
+          path: ${{ runner.temp }}/old-callback.txt
+          if-no-files-found: warn
+          retention-days: 7
