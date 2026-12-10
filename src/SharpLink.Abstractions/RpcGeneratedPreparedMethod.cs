@@ -7,7 +7,9 @@ public readonly record struct RpcGeneratedPreparedMethod(
     /// <summary>The generated Unary body accepts an explicit entry deadline and requires no ambient snapshot.</summary>
     public bool CanOmitCallContext { get; init; }
     /// <summary>The generated body reads immutable invocation facts by value.</summary>
-    public bool UsesCallContextValue { get; init; }
+public bool UsesCallContextValue { get; init; }
+    /// <summary>The generated execution body has a typed interceptor entry before it writes output.</summary>
+    public bool SupportsTypedInterception { get; init; }
 }
 
 /// <summary>Runs an already-selected generated body using the registration's bound Codecs.</summary>
@@ -23,8 +25,13 @@ public readonly struct RpcGeneratedEntryDeadline
     internal RpcGeneratedEntryDeadline(RpcDeadline deadline, TimeProvider clock)
         : this(new SharpLinkCallContextValue(null, null, null, deadline, clock)) { }
 
-    internal RpcGeneratedEntryDeadline(in SharpLinkCallContextValue value) => _value = value;
+    internal RpcGeneratedEntryDeadline(in SharpLinkCallContextValue value) : this(in value, null) { }
 
+    private RpcGeneratedEntryDeadline(in SharpLinkCallContextValue value, object? serverTypedRoute)
+        => (_value, ServerTypedRoute) = (value, serverTypedRoute);
+
+    internal RpcGeneratedEntryDeadline WithServerTypedRoute(object route) => new(in _value, route);
+    internal object? ServerTypedRoute { get; }
     internal SharpLinkAuthenticationContext? Authentication => _value.Authentication;
 
     /// <summary>Supplies the value parameter from this invocation, including from the middleware scope when one exists.</summary>

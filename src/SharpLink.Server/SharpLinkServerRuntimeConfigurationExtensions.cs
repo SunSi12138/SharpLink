@@ -16,6 +16,19 @@ public static class SharpLinkServerRuntimeConfigurationExtensions
             ? runtime.TryReplaceInterceptorsCore(interceptors)
             : Unsupported(nameof(TryReplaceInterceptors));
 
+    /// <summary>Attempts to replace the typed stages for one generated method.</summary>
+    /// <remarks>
+    /// An empty sequence removes the active registration's typed stages. Admitted calls keep their captured stages.
+    /// After replacing a dynamic service, configure the new binding before using a previously protected method.
+    /// Configured non-generic Server interceptors still run before the typed method.
+    /// </remarks>
+    public static SharpLinkRuntimeConfigurationUpdateResult TryReplaceTypedInterceptors<TRequest, TResult>(
+        this ISharpLinkServer server, SharpLinkTypedMethod<TRequest, TResult> method,
+        IEnumerable<ISharpLinkTypedInterceptor<TRequest, TResult>> interceptors)
+        => GetRuntime(server) is { } runtime
+            ? runtime.TryReplaceTypedInterceptorsCore(method, interceptors)
+            : Unsupported(nameof(TryReplaceTypedInterceptors));
+
     /// <summary>Attempts to publish the response-compression send policy.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateResponseCompressionPolicy(
         this ISharpLinkServer server,

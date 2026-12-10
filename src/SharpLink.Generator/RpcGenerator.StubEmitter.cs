@@ -43,6 +43,7 @@ public partial class RpcGenerator
         AppendStubCodecFieldsAndConstructor(sb, model, concreteCodecTypes);
         AppendSizeFieldsByType(sb, model.Methods);
         AppendPreparedMethods(sb, model);
+        AppendTypedStubMembers(sb, model);
         AppendStubResponseAwaitHelpers(sb, model.Methods.Where(StubWritesResponse), concreteCodecTypes);
         if (model.Methods.Any(method => CanPoolClientStreamStubResult(method, concreteCodecTypes)))
             sb.AppendLine("""
@@ -87,12 +88,13 @@ public partial class RpcGenerator
         }
     }
 
-    private static void AppendStubResponseAwaitHelper(StringBuilder sb, RpcMethodModel method, bool pooled)
+    private static void AppendStubResponseAwaitHelper(StringBuilder sb, RpcMethodModel method, bool pooled,
+        bool typedValueTask = false)
     {
         var suffix = GetMethodSuffix(method);
         var responseType = GetResponseType(method);
         var codecField = GetStubResponseCodecField(method);
-        var task = method.ReturnsValueTask ? "ValueTask" : "Task";
+        var task = method.ReturnsValueTask || typedValueTask ? "ValueTask" : "Task";
         var name = pooled ? "__AwaitPooledClientStreamResultAsync" : $"__Await{task}ResultAsync";
         if (pooled)
             sb.AppendLine("    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]");
@@ -202,7 +204,11 @@ public partial class RpcGenerator
         foreach (var method in model.Methods)
         {
             sb.AppendLine($"            case {method.Hash}L:");
-            var demand = GetMethodKind(method) != "Unary" ? "" :
+            var demand = method.TypedContextMode is { } contextMode
+                ? contextMode == 1 && GetMethodKind(method) == "Unary"
+                    ? " { CanOmitCallContext = true, UsesCallContextValue = true, SupportsTypedInterception = true }"
+                    : " { SupportsTypedInterception = true }"
+                : GetMethodKind(method) != "Unary" ? "" :
                 method.Parameters.Any(p => p.IsCallContextValue) ? " { CanOmitCallContext = true, UsesCallContextValue = true }" :
                 method.Parameters.Any(p => p.IsCallContext) ? "" : " { CanOmitCallContext = true }";
             sb.AppendLine($"                method = new({GetMethodDescriptorExpression(model, method)}, __Invoke_{GetMethodSuffix(method)}){demand};");
@@ -313,6 +319,8 @@ public partial class RpcGenerator
                     sb.AppendLine($"                arg_{p.Name} = entryDeadline.GetCallContextValue();");
                 else
                     sb.AppendLine($"                arg_{p.Name} = global::SharpLink.Abstractions.SharpLinkCallContext.Current ?? throw new global::System.InvalidOperationException(\"The server did not supply a call context.\");");
+            if (method.TypedContextMode.HasValue)
+                AppendTypedStubEntry(sb, model, method, concreteCodecTypes);
             var callArgs = string.Join(", ", method.Parameters.Select(p => p.IsStream ? $"stream_{p.Name}" : $"arg_{p.Name}"));
             var callLine = $"impl.{EscapeIdentifier(method.Name)}({callArgs})";
 
@@ -388,11 +396,11 @@ public partial class RpcGenerator
     private static void AppendStubCompletedResponse(
         StringBuilder sb,
         RpcMethodModel method,
-        string resultExpression)
+        string resultExpression, string indent = "                    ")
     {
-        sb.AppendLine($"                    var result = {resultExpression};");
-        sb.AppendLine("                    __ValidateResponse(result, method.ResponseNullable);");
-        sb.AppendLine($"                    {GetStubResponseCodecField(method)}.Serialize(result!, output!);");
+        sb.AppendLine($"{indent}var result = {resultExpression};");
+        sb.AppendLine($"{indent}__ValidateResponse(result, method.ResponseNullable);");
+        sb.AppendLine($"{indent}{GetStubResponseCodecField(method)}.Serialize(result!, output!);");
     }
 
     private static void AppendSizeFieldsByType(StringBuilder sb, EquatableArray<RpcMethodModel> methods)

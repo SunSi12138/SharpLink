@@ -74,6 +74,7 @@ public static class Program
         VerifyReferencedServiceManifestIsRootedBeforeBuild();
         var server = serverBuilder.Build();
         VerifyRuntimeAssemblyBoundary(server);
+        ConfigureTypedServer(server);
 
         var serverTask = Task.Run(async () =>
         {
@@ -148,6 +149,7 @@ public static class Program
             .UseRuntime(ConfigureZstd)
             .Build();
         VerifyRuntimeAssemblyBoundary(server);
+        ConfigureTypedServer(server);
         var runTask = server.RunUntilStoppedAsync(timeout.Token).AsTask();
         Console.WriteLine("AOT_SMOKE_SERVER_READY");
         try
@@ -265,9 +267,14 @@ public static class Program
         if (nested.Length != 2 || nested[0].Length != 2 || nested[1][0] != "c")
             throw new Exception("unexpected string[][] echo");
 
+        var typed = client.TryReplaceTypedInterceptors(client.GetLocalContract<IAotService>(),
+            IAotServiceSharpLinkMethods.OffsetAsync, [new ClientOffset()]);
+        if (!typed.Succeeded)
+            throw new InvalidOperationException(typed.Message);
         var moved = await svc.OffsetAsync(new Point2D { X = 3, Y = 7 }, 2, -5).ConfigureAwait(false);
-        if (moved.X != 5 || moved.Y != 2)
-            throw new Exception("unexpected struct result");
+        if (moved.X != 8 || moved.Y != 7)
+            throw new InvalidOperationException("the NativeAOT typed Client/Server request did not reach the struct terminal");
+        Console.WriteLine("TYPED_INTERCEPTOR_AOT_PASS");
 
         await svc.NotifyAsync(37).ConfigureAwait(false);
 
@@ -453,6 +460,35 @@ public static class Program
         options.Compression.Providers.Add(new SharpLinkZstdCompressionProvider());
     }
 
+    private static void ConfigureTypedServer(ISharpLinkServer server)
+    {
+        var result = server.TryReplaceTypedInterceptors(IAotServiceSharpLinkMethods.OffsetAsync, [new ServerOffset()]);
+        if (!result.Succeeded)
+            throw new InvalidOperationException(result.Message);
+    }
+
+    private sealed class ClientOffset : ISharpLinkTypedInterceptor<IAotService_OffsetAsyncRequest, Point2D>
+    {
+        public async ValueTask<Point2D> InvokeAsync(
+            SharpLinkTypedInvocation<IAotService_OffsetAsyncRequest, Point2D> call,
+            SharpLinkTypedNext<IAotService_OffsetAsyncRequest, Point2D> next)
+        {
+            await Task.Yield();
+            var request = call.Request;
+            return await next.InvokeAsync(new(request.point, request.dx + 3, request.dy)).ConfigureAwait(false);
+        }
+    }
+
+    private sealed class ServerOffset : ISharpLinkTypedInterceptor<IAotService_OffsetAsyncRequest, Point2D>
+    {
+        public ValueTask<Point2D> InvokeAsync(SharpLinkTypedInvocation<IAotService_OffsetAsyncRequest, Point2D> call,
+            SharpLinkTypedNext<IAotService_OffsetAsyncRequest, Point2D> next)
+        {
+            var request = call.Request;
+            return next.InvokeAsync(new(request.point, request.dx, request.dy + 5));
+        }
+    }
+
     private static void ConfigureAdmission(SharpLinkAdmissionControlOptions options)
         => options.Global.UseConcurrency(64);
 }
@@ -470,7 +506,7 @@ public interface IAotService : IService
     ValueTask<int[]> ReverseIntsAsync(int[] values);
     [NonCancellable]
     ValueTask<string[][]> EchoNestedStringsAsync(string[][] values);
-    [NonCancellable]
+    [RpcTypedInterception, NonCancellable]
     ValueTask<Point2D> OffsetAsync(Point2D point, int dx, int dy);
     [Oneway]
     [NonCancellable]

@@ -336,6 +336,8 @@ internal sealed partial class SharpLinkServer
                         }
                         var nextNPublication = coordinated is null
                             ? checked(_nStudyPublicationGeneration + 1) : newModule.NStudyPublication;
+                        if (generation == _registryGeneration)
+                            RequireReplacementTypedPolicies(detachedServices, candidate.Services, newModule);
                         if (generation != _registryGeneration ||
                             !_runtimeContext.TryPublishGeneratedCodecs(candidate.Codecs, codecRegistration))
                         {

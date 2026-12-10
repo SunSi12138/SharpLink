@@ -8,6 +8,7 @@ public readonly record struct DrainPayload(int Value);
 public interface IDrainService : IService
 {
     ValueTask<int> BlockAsync(CancellationToken cancellationToken);
+    [SharpLink.Abstractions.RpcTypedInterception]
     ValueTask<DrainPayload> EchoAsync(DrainPayload value, CancellationToken cancellationToken);
 }
 

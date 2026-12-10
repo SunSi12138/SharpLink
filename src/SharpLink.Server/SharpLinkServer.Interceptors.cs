@@ -73,7 +73,9 @@ internal sealed partial class SharpLinkServer
             callState.AttachExecutionLease(executionLease);
         }
 
-        var execute = registration.GetNStudyExecutor(facts.ExecutorSlot);
+        // The exact binding now owns execution. Keep this executor (and its typed
+        // policy) through DI activation, legacy middleware and the physical tail.
+        var execute = registration.CaptureTypedExecutor(in facts);
         var invocationMethod = new InvocationMethod(methodDescriptor, registration.GetNStudyMetricIdentity(facts.ExecutorSlot));
         if (registration.TryGetStaticSingleton(connection.GeneratedBridge, requestId, out var singleton))
             return InvokeServiceTrackedAsync(execute, singleton, session, connection.GeneratedBridge,

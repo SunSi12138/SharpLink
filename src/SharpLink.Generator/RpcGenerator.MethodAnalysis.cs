@@ -37,6 +37,9 @@ public partial class RpcGenerator
                     "a server-injected call context must be the last parameter, use its default value, and not distinguish overloads on the wire",
                     method.Locations.FirstOrDefault()));
             }
+            if (GetTypedContextError(method) is { } typedContextError)
+                list.Add(new InvalidRpcMethodModel(InvalidRpcMethodKind.ContractMember, method.Name,
+                    typedContextError, method.Locations.FirstOrDefault()));
             if (HasByReferenceSignature(method))
             {
                 list.Add(new InvalidRpcMethodModel(
@@ -147,8 +150,27 @@ public partial class RpcGenerator
                 m.Parameters.Count(IsCancellationTokenParameter) > 1 ||
                 !HasValidControlParameterOrder(m) || !HasValidCallContextParameter(m) ||
                 HasContextOverloadCollision(interfaceSymbol, m) ||
-                HasInvalidMethodAttributes(m));
+                HasInvalidMethodAttributes(m) || GetTypedContextError(m) is not null);
     }
+
+    private static int? GetTypedInterceptionMode(IMethodSymbol method)
+    {
+        var typed = method.GetAttributes().FirstOrDefault(static a => a.AttributeClass?.ToDisplayString() ==
+            "SharpLink.Abstractions.RpcTypedInterceptionAttribute");
+        return typed is null ? null :
+            typed.ConstructorArguments.Length != 0 && typed.ConstructorArguments[0].Value is byte mode ? mode : 0;
+    }
+
+    private static string? GetTypedContextError(IMethodSymbol method)
+        => GetTypedInterceptionMode(method) switch
+        {
+            null or 0 => null,
+            1 when method.Parameters.Any(static p => IsCallContextParameter(p) &&
+                GetTypeName(p.Type) == "global::SharpLink.Abstractions.SharpLinkCallContextSnapshot")
+                => "typed explicit context cannot supply a reference snapshot; use SharpLinkCallContextValue or select Ambient",
+            1 => null,
+            _ => "typed interception requires the Ambient or Explicit context mode"
+        };
 
     private static bool IsValidOnewayReturnType(ITypeSymbol type)
     {

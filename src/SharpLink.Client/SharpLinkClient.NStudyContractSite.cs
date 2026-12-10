@@ -704,9 +704,9 @@ internal sealed partial class SharpLinkClient
             var prepared = CaptureSiteForCall(method, RpcMethodKind.Unary);
             return _registration.Module is { } module
                 ? SharpLinkModuleRpcChannel.InvokeUnaryWithModule(_client, module, method, request, requestCodec,
-                    responseCodec, metadata ?? _metadata, cancellationToken, prepared, in parent, facts.MetricIdentity)
+                    responseCodec, metadata ?? _metadata, cancellationToken, prepared, in parent, facts.MetricIdentity, _registration)
                 : _client.InvokeUnary(method, request, requestCodec, responseCodec, metadata ?? _metadata,
-                    cancellationToken, prepared, in parent, facts.MetricIdentity);
+                    cancellationToken, prepared, in parent, facts.MetricIdentity, _registration);
         }
 
         ValueTask IRpcContractChannel.InvokeOneWayAsync<TRequest, TStreams>(RpcMethodDescriptor method, in TRequest request,
@@ -722,8 +722,8 @@ internal sealed partial class SharpLinkClient
             var prepared = CaptureSiteForCall(method, RpcMethodKind.OneWay);
             return _registration.Module is { } module
                 ? SharpLinkModuleRpcChannel.InvokeOneWayWithModule(_client, module, method, request, codec, streams,
-                    metadata ?? _metadata, ct, prepared, facts.MetricIdentity)
-                : _client.InvokeOneWay(method, request, codec, streams, metadata ?? _metadata, ct, prepared, facts.MetricIdentity);
+                    metadata ?? _metadata, ct, prepared, facts.MetricIdentity, _registration)
+                : _client.InvokeOneWay(method, request, codec, streams, metadata ?? _metadata, ct, prepared, facts.MetricIdentity, _registration);
         }
 
         private NStudyPreparedSite CaptureSiteForCall(RpcMethodDescriptor method, RpcMethodKind kind)
@@ -749,9 +749,9 @@ internal sealed partial class SharpLinkClient
             var prepared = CaptureSiteForCall(method, RpcMethodKind.ClientStreaming);
             return _registration.Module is { } module
                 ? SharpLinkModuleRpcChannel.InvokeClientStreamingWithModule(_client, module, method, request, codec,
-                    responseCodec, streams, metadata ?? _metadata, ct, prepared, facts.MetricIdentity)
+                    responseCodec, streams, metadata ?? _metadata, ct, prepared, facts.MetricIdentity, _registration)
                 : _client.InvokeClientStreaming(method, request, codec, responseCodec, streams, metadata ?? _metadata,
-                    ct, prepared, null, facts.MetricIdentity);
+                    ct, prepared, null, facts.MetricIdentity, _registration);
         }
 
         IAsyncEnumerable<TResponse> IRpcContractChannel.InvokeServerStreamingAsync<TRequest, TResponse>(RpcMethodDescriptor method,
@@ -766,7 +766,7 @@ internal sealed partial class SharpLinkClient
             var method = facts.Descriptor;
             var prepared = CaptureSiteForCall(method, RpcMethodKind.ServerStreaming);
             return SharpLinkModuleRpcChannel.InvokeServerStreamingDeferred(_client, _registration.Module, method, request,
-                codec, responseCodec, metadata ?? _metadata, ct, prepared, facts.MetricIdentity);
+                codec, responseCodec, metadata ?? _metadata, ct, prepared, facts.MetricIdentity, _registration);
         }
 
         IAsyncEnumerable<TResponse> IRpcContractChannel.InvokeDuplexStreamingAsync<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
@@ -782,7 +782,7 @@ internal sealed partial class SharpLinkClient
             var method = facts.Descriptor;
             var prepared = CaptureSiteForCall(method, RpcMethodKind.DuplexStreaming);
             return SharpLinkModuleRpcChannel.InvokeDuplexStreamingDeferred(_client, _registration.Module, method, request,
-                codec, responseCodec, streams, metadata ?? _metadata, ct, prepared, facts.MetricIdentity);
+                codec, responseCodec, streams, metadata ?? _metadata, ct, prepared, facts.MetricIdentity, _registration);
         }
     }
     internal sealed class NStudyContractSite<T> : NStudyContractSite where T : IService

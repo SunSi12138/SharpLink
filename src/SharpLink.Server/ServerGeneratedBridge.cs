@@ -15,9 +15,17 @@ internal abstract class ServerGeneratedInputOwner
 internal sealed class ServerGeneratedBridge(
     SharpLinkServer server,
     RpcSession session,
-    StripedLongMap<ServerCallCancellationState> callCancellations) : IRpcGeneratedServerBridge
+    StripedLongMap<ServerCallCancellationState> callCancellations)
+    : IRpcGeneratedServerBridge, IRpcGeneratedTypedServerBridge
 {
     private readonly RpcSessionGeneratedServerBridge _protocolBridge = new(session);
+
+    public bool TryInvokeTyped<TRequest, TResult, TTerminal>(in SharpLinkTypedMethod<TRequest, TResult> method,
+        long requestId, object service, TRequest request, CancellationToken cancellationToken,
+        in RpcGeneratedEntryDeadline entryDeadline, TTerminal terminal, out ValueTask<TResult> result)
+        where TTerminal : struct, IRpcGeneratedTypedTerminal<TRequest, TResult>
+        => SharpLinkServer.TryInvokeTypedInterceptors(this, in method, requestId, service, request, cancellationToken,
+            in entryDeadline, terminal, out result);
 
     public void EnsureUserCodeEntry(long requestId)
     {

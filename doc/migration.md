@@ -19,6 +19,13 @@ Generated ABI 与网络协议是独立版本轴：3.0 使用 **Protocol v2 / min
 
 发布要求验证当前 3.0 包的 Client/Server 互操作及拒绝路径的正确性。历史命名的 `eng/verify-protocol-v2-cross-version.sh` 实际从同一批当前包构建 Client/Server，覆盖双进程 Unary、Client/Server/Duplex Streaming 和 OneWay；它不是 2.0.3 ↔ 3.0 矩阵，不提供跨 major 成功互操作证据。该说明定义验证范围，不宣称任一候选已经通过。
 
+### 现有 Interceptor 继续使用原接口
+
+不需要为迁移而转换 `ISharpLinkClientInterceptor` 或 `ISharpLinkServerInterceptor`。需要不装箱地读取或替换
+RPC payload 时，可逐方法添加 `[RpcTypedInterception]`，重新生成契约并注册 typed stages。已有授权、审计等旧拦截器
+继续在外层；不必清空旧链再启用 typed。继续使用原 snapshot 的服务端代码无需改成显式上下文。
+见[生成式 typed Interceptor](observability.md#生成式-typed-interceptor)。
+
 ### 自定义客户端与测试替身：把业务契约注入应用
 
 2.x 的测试客户端可以用 `Get<T>()` 直接返回业务替身。3.0 的 `ISharpLinkClient` 和 `ISharpLinkMultiClusterClient` 默认在 `CreateProxy<T>()` 抛出 `NotSupportedException`。`RpcProxy<T>` 没有公开构造器，本地契约句柄也由框架签发；不能把已有的 `T` 包装成已准备的代理。

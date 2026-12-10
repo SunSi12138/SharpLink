@@ -8,7 +8,7 @@ internal sealed partial class SharpLinkClient
     // No launch may await: the caller immediately unwraps its result, the original observed
     // RPC ValueTask. Its observer retains the RPC context; only the launch context is restored.
 #pragma warning disable CS1998 // Deliberately synchronous async-method entry boundary.
-    private async ValueTask<ValueTask<TResponse>> StartObservedUnary<TRequest, TResponse>(
+    private async ValueTask<(ValueTask<TResponse> Result, bool OwnsLogicalRelease)> StartObservedUnary<TRequest, TResponse>(
         RpcMethodDescriptor method,
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
@@ -16,7 +16,7 @@ internal sealed partial class SharpLinkClient
         ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
         CancellationToken cancellationToken,
-        RpcMetricIdentity? metricIdentity)
+        RpcMetricIdentity? metricIdentity, ClientTypedRoute? typed, bool poolTyped)
     {
         var detailMode = control.TelemetryDetailMode;
         var scope = SharpLinkTelemetry.StartClientCall(method, metricIdentity);
@@ -24,7 +24,20 @@ internal sealed partial class SharpLinkClient
         try
         {
             ValueTask<TResponse> invocation;
-            if (interceptors.Count != 0)
+            if (typed is not null)
+            {
+                invocation = interceptors.Count == 0
+                    ? InvokeTypedUnary(typed, request, requestCodec, responseCodec, control, cancellationToken, poolTyped)
+                    : InvokeMixedUnary(typed, request, requestCodec, responseCodec, interceptors, control, cancellationToken);
+                if (poolTyped && typed.Registration.Module is null && !control.Deadline.HasValue &&
+                    !scope.HasActivity && !invocation.IsCompleted)
+                {
+                    // Keep completion in the observation launch context. Only the layer that
+                    // consumes the typed source also releases the logical invocation.
+                    return (ObserveAndReleasePendingTypedUnaryAsync(this, invocation, scope), true);
+                }
+            }
+            else if (interceptors.Count != 0)
             {
                 invocation = InvokeUnaryInterceptedAsync(
                     method, request, requestCodec, responseCodec, interceptors, control, cancellationToken,
@@ -45,9 +58,9 @@ internal sealed partial class SharpLinkClient
                      (control.RetryGeneration is { Enabled: true } && !scope.HasActivity &&
                       !ReferenceEquals(control.SiteForDispatch, NStudyPreparedSite.Unprepared))) &&
                     !typeof(TResponse).IsCollectible)
-                    return ObservePooledUnaryAsync(invocation, scope);
+                    return (ObservePooledUnaryAsync(invocation, scope), false);
             }
-            return ObserveCallAsync(invocation, scope);
+            return (ObserveCallAsync(invocation, scope), false);
         }
         catch (Exception exception)
         {
@@ -64,7 +77,7 @@ internal sealed partial class SharpLinkClient
         ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
         CancellationToken cancellationToken,
-        RpcMetricIdentity? metricIdentity)
+        RpcMetricIdentity? metricIdentity, ClientTypedRoute? typed)
         where TStreams : struct, IRpcClientStreamWriter
     {
         var detailMode = control.TelemetryDetailMode;
@@ -73,7 +86,11 @@ internal sealed partial class SharpLinkClient
         try
         {
             ValueTask invocation;
-            if (interceptors.Count != 0)
+            if (typed is not null)
+                invocation = interceptors.Count == 0
+                    ? InvokeTypedOneWay(typed, request, requestCodec, streams, control, cancellationToken)
+                    : InvokeMixedOneWay(typed, request, requestCodec, streams, interceptors, control, cancellationToken);
+            else if (interceptors.Count != 0)
             {
                 invocation = InvokeOneWayInterceptedAsync(
                     method, request, requestCodec, streams, interceptors, control, cancellationToken);
@@ -102,7 +119,7 @@ internal sealed partial class SharpLinkClient
         ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
         CancellationToken cancellationToken,
-        RpcMetricIdentity? metricIdentity)
+        RpcMetricIdentity? metricIdentity, ClientTypedRoute? typed)
         where TStreams : struct, IRpcClientStreamWriter
     {
         var detailMode = control.TelemetryDetailMode;
@@ -111,7 +128,11 @@ internal sealed partial class SharpLinkClient
         try
         {
             ValueTask<TResponse> invocation;
-            if (interceptors.Count != 0)
+            if (typed is not null)
+                invocation = interceptors.Count == 0
+                    ? InvokeTypedUpload(typed, request, requestCodec, responseCodec, streams, control, cancellationToken)
+                    : InvokeMixedUpload(typed, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken);
+            else if (interceptors.Count != 0)
             {
                 invocation = InvokeClientStreamingInterceptedAsync(
                     method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken);
@@ -187,6 +208,33 @@ internal sealed partial class SharpLinkClient
         {
             scope.Complete(exception);
             throw;
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private static async ValueTask<T> ObserveAndReleasePendingTypedUnaryAsync<T>(
+        SharpLinkClient? client, ValueTask<T> invocation, SharpLinkTelemetry.CallScope scope)
+    {
+        try
+        {
+            var result = await invocation.ConfigureAwait(false);
+            scope.Complete();
+            return result;
+        }
+        catch (Exception exception)
+        {
+            scope.Complete(exception);
+            throw;
+        }
+        finally
+        {
+            // Do not retain the internal receipt, observer scope or Client through an
+            // outward result that the caller may read late or abandon.
+            invocation = default;
+            scope = default;
+            var owner = client!;
+            client = null;
+            owner.ReleaseDirectLogicalInvocation();
         }
     }
 

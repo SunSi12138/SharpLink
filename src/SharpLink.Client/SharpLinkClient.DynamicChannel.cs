@@ -8,56 +8,57 @@ internal static class SharpLinkModuleRpcChannel
         SharpLinkDynamicModule module, RpcMethodDescriptor method, in TRequest request,
         IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec, SharpLinkMetadata? metadata,
         CancellationToken cancellationToken, SharpLinkClient.NStudyPreparedSite prepared,
-        in SharpLinkCallContextValue parent = default, RpcMetricIdentity? metricIdentity = null)
+        in SharpLinkCallContextValue parent, RpcMetricIdentity? metricIdentity, SharpLinkClient.ClientProxyRegistration registration)
     {
         if (!module.TryAcquire(false, out var lease))
             return ValueTask.FromException<TResponse>(Draining());
-        var combined = Combine(cancellationToken, module.ForcedCancellation);
+        var resources = CaptureResources(inner, module, lease, method, registration, cancellationToken, null, out var generation);
+        ValueTask<TResponse> call;
         try
         {
-            var call = inner.InvokeUnary(method, request, requestCodec, responseCodec, metadata, combined.Token, prepared, in parent, metricIdentity);
-            if (call.IsCompletedSuccessfully)
+            call = inner.InvokeUnary(method, request, requestCodec, responseCodec, metadata, resources.Token,
+                prepared, in parent, metricIdentity, registration, generation, resources.PhysicalLifetime);
+            if (!call.IsCompletedSuccessfully)
             {
-                lease.Dispose();
-                combined.Dispose();
-                return call;
+                // A collectible result must not close a pooling builder cache.
+                return typeof(TResponse).IsCollectible
+                    ? AwaitAsync(call, resources)
+                    : AwaitPooledUnaryAsync(call, resources);
             }
-            // A collectible result would also make the pooling builder's
-            // thread-static cache collectible (dotnet/runtime#134983).
-            return typeof(TResponse).IsCollectible
-                ? AwaitAsync(call, lease, combined)
-                : AwaitPooledUnaryAsync(call, lease, combined);
         }
-        catch { lease.Dispose(); combined.Dispose(); throw; }
+        catch { resources.Dispose(); throw; }
+        resources.Dispose();
+        return call;
     }
 
     internal static ValueTask InvokeOneWayWithModule<TRequest, TStreams>(SharpLinkClient inner,
         SharpLinkDynamicModule module, RpcMethodDescriptor method, in TRequest request,
         IRpcCodec<TRequest> requestCodec, in TStreams streams, SharpLinkMetadata? metadata,
-        CancellationToken cancellationToken, SharpLinkClient.NStudyPreparedSite prepared, RpcMetricIdentity? metricIdentity = null)
+        CancellationToken cancellationToken, SharpLinkClient.NStudyPreparedSite prepared, RpcMetricIdentity? metricIdentity = null,
+        SharpLinkClient.ClientProxyRegistration? registration = null)
         where TStreams : struct, IRpcClientStreamWriter
     {
         if (!module.TryAcquire(method.HasClientStreams, out var lease))
             return ValueTask.FromException(Draining());
-        var combined = Combine(cancellationToken, module.ForcedCancellation);
+        var resources = CaptureResources(inner, module, lease, method, registration, cancellationToken, null, out var generation);
+        ValueTask call;
         try
         {
-            var call = inner.InvokeOneWay(method, request, requestCodec, streams, metadata, combined.Token, prepared, metricIdentity);
-            if (call.IsCompletedSuccessfully)
-            {
-                lease.Dispose();
-                combined.Dispose();
-                return call;
-            }
-            return AwaitAsync(call, lease, combined);
+            call = inner.InvokeOneWay(method, request, requestCodec, streams, metadata, resources.Token, prepared,
+                metricIdentity, registration, generation, resources.PhysicalLifetime);
+            if (!call.IsCompletedSuccessfully)
+                return AwaitAsync(call, resources);
         }
-        catch { lease.Dispose(); combined.Dispose(); throw; }
+        catch { resources.Dispose(); throw; }
+        resources.Dispose();
+        return call;
     }
 
     internal static ValueTask<TResponse> InvokeClientStreamingWithModule<TRequest, TResponse, TStreams>(
         SharpLinkClient inner, SharpLinkDynamicModule module, RpcMethodDescriptor method, in TRequest request,
         IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec, in TStreams streams,
-        SharpLinkMetadata? metadata, CancellationToken cancellationToken, SharpLinkClient.NStudyPreparedSite prepared, RpcMetricIdentity? metricIdentity = null)
+        SharpLinkMetadata? metadata, CancellationToken cancellationToken, SharpLinkClient.NStudyPreparedSite prepared, RpcMetricIdentity? metricIdentity = null,
+        SharpLinkClient.ClientProxyRegistration? registration = null)
         where TStreams : struct, IRpcClientStreamWriter
     {
         if (!module.TryAcquire(true, out var lease))
@@ -68,84 +69,116 @@ internal static class SharpLinkModuleRpcChannel
             return ValueTask.FromException<TResponse>(Draining());
         }
         var producerLifetime = new SharpLinkClientStreamModuleLeaseOwner(producerLease);
-        var combined = Combine(cancellationToken, module.ForcedCancellation);
+        var resources = CaptureResources(inner, module, lease, method, registration,
+            cancellationToken, producerLifetime, out var generation);
+        ValueTask<TResponse> call;
         try
         {
-            var call = inner.InvokeClientStreaming(method, request, requestCodec, responseCodec, streams,
-                metadata, combined.Token, prepared, producerLifetime, metricIdentity);
-            if (call.IsCompletedSuccessfully)
-            {
-                lease.Dispose();
-                producerLifetime.Dispose();
-                combined.Dispose();
-                return call;
-            }
-            return AwaitAsync(call, lease, combined, producerLifetime);
+            call = inner.InvokeClientStreaming(method, request, requestCodec, responseCodec, streams,
+                metadata, resources.Token, prepared, producerLifetime, metricIdentity, registration,
+                generation, resources.PhysicalLifetime);
+            if (!call.IsCompletedSuccessfully)
+                return AwaitAsync(call, resources);
         }
-        catch { lease.Dispose(); producerLifetime.Dispose(); combined.Dispose(); throw; }
+        catch { resources.Dispose(); throw; }
+        resources.Dispose();
+        return call;
     }
 
     internal static IAsyncEnumerable<TResponse> InvokeServerStreamingDeferred<TRequest, TResponse>(
         SharpLinkClient inner, SharpLinkDynamicModule? module, RpcMethodDescriptor method,
         in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
-        SharpLinkMetadata? metadata, CancellationToken cancellationToken, SharpLinkClient.NStudyPreparedSite prepared, RpcMetricIdentity? metricIdentity = null)
+        SharpLinkMetadata? metadata, CancellationToken cancellationToken, SharpLinkClient.NStudyPreparedSite prepared, RpcMetricIdentity? metricIdentity = null,
+        SharpLinkClient.ClientProxyRegistration? registration = null)
     {
         var interceptors = inner.CaptureInterceptorGenerationForInvocation();
+        var typed = interceptors.FindTypedRoute(registration, method);
         var control = inner.ResolveCallControlForInvocation(
             method, metadata, includeClientDefault: false, interceptors, metricIdentity: metricIdentity) with
         { PreparedSite = prepared };
         return module is null
             ? new StaticServerStreamingInvocation<TRequest, TResponse>(inner, method, request, requestCodec,
-                responseCodec, interceptors, control, cancellationToken, metricIdentity)
+                responseCodec, interceptors, control, cancellationToken, metricIdentity, typed)
             : EnumerateModuleServerStream(inner, module, method, request, requestCodec, responseCodec,
-                interceptors, control, cancellationToken, metricIdentity);
+                interceptors, control, cancellationToken, metricIdentity, typed);
     }
 
     internal static IAsyncEnumerable<TResponse> InvokeDuplexStreamingDeferred<TRequest, TResponse, TStreams>(
         SharpLinkClient inner, SharpLinkDynamicModule? module, RpcMethodDescriptor method, in TRequest request,
         IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec, in TStreams streams,
-        SharpLinkMetadata? metadata, CancellationToken cancellationToken, SharpLinkClient.NStudyPreparedSite prepared, RpcMetricIdentity? metricIdentity = null)
+        SharpLinkMetadata? metadata, CancellationToken cancellationToken, SharpLinkClient.NStudyPreparedSite prepared, RpcMetricIdentity? metricIdentity = null,
+        SharpLinkClient.ClientProxyRegistration? registration = null)
         where TStreams : struct, IRpcClientStreamWriter
     {
         var interceptors = inner.CaptureInterceptorGenerationForInvocation();
+        var typed = interceptors.FindTypedRoute(registration, method);
         var control = inner.ResolveCallControlForInvocation(
             method, metadata, includeClientDefault: false, interceptors, metricIdentity: metricIdentity) with
         { PreparedSite = prepared };
         var invocation = new DuplexInvocation<TRequest, TResponse, TStreams>(inner, module,
-            method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken, metricIdentity);
+            method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken, metricIdentity, typed);
         return module is null ? invocation : invocation.EnumerateAsync();
     }
 
-    private static async ValueTask<T> AwaitAsync<T>(ValueTask<T> call, SharpLinkDynamicModuleLease lease,
-        CombinedCancellation combined)
+    private static InvocationResources CaptureResources(SharpLinkClient client, SharpLinkDynamicModule module,
+        SharpLinkDynamicModuleLease lease, RpcMethodDescriptor method, SharpLinkClient.ClientProxyRegistration? registration,
+        CancellationToken cancellationToken, SharpLinkClientStreamModuleLeaseOwner? input,
+        out SharpLinkClient.ClientInterceptorGeneration generation)
+    {
+        CombinedCancellation combined = default;
+        try
+        {
+            combined = Combine(cancellationToken, module.ForcedCancellation);
+            // Use the same snapshot both to decide whether physical callbacks
+            // exist and to invoke them. Bare dynamic calls need no new owner.
+            generation = client.CaptureInterceptorGenerationForInvocation();
+            if (generation.Count == 0 && generation.FindTypedRoute(registration, method) is null)
+                return new(combined.Token, null, lease, combined.Source, input);
+            return new(combined.Token, new ClientRpcModuleLifetime(lease, combined.Source, input));
+        }
+        catch
+        {
+            ClientRpcModuleResources.Release(lease, combined.Source, input);
+            throw;
+        }
+    }
+
+    private static async ValueTask<T> AwaitAsync<T>(ValueTask<T> call, InvocationResources resources)
     {
         try { return await call.ConfigureAwait(false); }
-        finally { lease.Dispose(); combined.Dispose(); }
+        finally { resources.Dispose(); }
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private static async ValueTask<T> AwaitPooledUnaryAsync<T>(ValueTask<T> call, SharpLinkDynamicModuleLease lease,
-        CombinedCancellation combined)
+    private static async ValueTask<T> AwaitPooledUnaryAsync<T>(ValueTask<T> call, InvocationResources resources)
     {
         try { return await call.ConfigureAwait(false); }
-        finally { lease.Dispose(); combined.Dispose(); }
+        finally
+        {
+            call = default;
+            var owned = resources;
+            resources = default;
+            owned.Dispose();
+        }
     }
 
-    private static async ValueTask<T> AwaitAsync<T>(
-        ValueTask<T> call,
-        SharpLinkDynamicModuleLease lease,
-        CombinedCancellation combined,
-        SharpLinkClientStreamModuleLeaseOwner producerLifetime)
-    {
-        try { return await call.ConfigureAwait(false); }
-        finally { lease.Dispose(); producerLifetime.Dispose(); combined.Dispose(); }
-    }
-
-    private static async ValueTask AwaitAsync(ValueTask call, SharpLinkDynamicModuleLease lease,
-        CombinedCancellation combined)
+    private static async ValueTask AwaitAsync(ValueTask call, InvocationResources resources)
     {
         try { await call.ConfigureAwait(false); }
-        finally { lease.Dispose(); combined.Dispose(); }
+        finally { resources.Dispose(); }
+    }
+
+    private readonly record struct InvocationResources(CancellationToken Token, ClientRpcPhysicalLifetime? PhysicalLifetime,
+        SharpLinkDynamicModuleLease Lease = default, CancellationTokenSource? Linked = null,
+        SharpLinkClientStreamModuleLeaseOwner? Input = null)
+    {
+        internal void Dispose()
+        {
+            if (PhysicalLifetime is { } lifetime)
+                lifetime.Dispose();
+            else
+                ClientRpcModuleResources.Release(Lease, Linked, Input);
+        }
     }
 
     private static void ClaimStaticOutputEnumeration(ref int enumerated)
@@ -159,7 +192,7 @@ internal static class SharpLinkModuleRpcChannel
         IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
         SharpLinkClient.ClientInterceptorGeneration interceptors,
         SharpLinkClient.ResolvedCallControl control,
-        CancellationToken callCancellation, RpcMetricIdentity? metricIdentity) : IAsyncEnumerable<TResponse>
+        CancellationToken callCancellation, RpcMetricIdentity? metricIdentity, SharpLinkClient.ClientTypedRoute? typed) : IAsyncEnumerable<TResponse>
     {
         private int _enumerated;
 
@@ -173,7 +206,7 @@ internal static class SharpLinkModuleRpcChannel
         {
             SharpLinkClient.EnsureLogicalCallProgress(control);
             var stream = inner.InvokeServerStreamingResolved(method, request, requestCodec, responseCodec,
-                interceptors, control, callCancellation, metricIdentity);
+                interceptors, control, callCancellation, metricIdentity, typed);
             await foreach (var item in stream.WithCancellation(enumerationCancellation).ConfigureAwait(false))
                 yield return item;
         }
@@ -188,6 +221,7 @@ internal static class SharpLinkModuleRpcChannel
         SharpLinkClient.ResolvedCallControl control,
         CancellationToken callCancellation,
         RpcMetricIdentity? metricIdentity,
+        SharpLinkClient.ClientTypedRoute? typed,
         [EnumeratorCancellation] CancellationToken enumerationCancellation = default)
     {
         SharpLinkClient.EnsureLogicalCallProgress(control);
@@ -196,14 +230,13 @@ internal static class SharpLinkModuleRpcChannel
             SharpLinkClient.EnsureLogicalCallProgress(control);
             throw Draining();
         }
-        var combined = Combine(callCancellation, module.ForcedCancellation);
-        var lifetime = new NStudyServerOutputLifetime(lease, combined.Source);
+        var (token, lifetime) = CreateOutputLifetime(module, lease, callCancellation);
         try
         {
             SharpLinkClient.EnsureLogicalCallProgress(control);
             var stream = inner.InvokeServerStreamingResolved(
                 method, request, requestCodec, responseCodec, interceptors,
-                control with { OutputLifetime = lifetime }, combined.Token, metricIdentity);
+                control with { PhysicalLifetime = lifetime }, token, metricIdentity, typed);
             await foreach (var item in stream.WithCancellation(enumerationCancellation).ConfigureAwait(false))
                 yield return item;
         }
@@ -222,7 +255,7 @@ internal static class SharpLinkModuleRpcChannel
         TStreams streams,
         SharpLinkClient.ClientInterceptorGeneration interceptors,
         SharpLinkClient.ResolvedCallControl control,
-        CancellationToken callCancellation, RpcMetricIdentity? metricIdentity) : IAsyncEnumerable<TResponse>
+        CancellationToken callCancellation, RpcMetricIdentity? metricIdentity, SharpLinkClient.ClientTypedRoute? typed) : IAsyncEnumerable<TResponse>
         where TStreams : struct, IRpcClientStreamWriter
     {
         private int _enumerated;
@@ -264,10 +297,9 @@ internal static class SharpLinkModuleRpcChannel
             }
 
             var producerLifetime = module is null ? null : new SharpLinkClientStreamModuleLeaseOwner(producerLease);
-            var combined = module is null ? default : Combine(callCancellation, module.ForcedCancellation);
-            var outputLifetime = module is not null
-                ? new NStudyServerOutputLifetime(lease, combined.Source)
-                : null;
+            var (token, outputLifetime) = module is null
+                ? (callCancellation, (NStudyServerOutputLifetime?)null)
+                : CreateOutputLifetime(module, lease, callCancellation, producerLifetime);
             try
             {
                 // Static calls have no module owner acquisition between the entry
@@ -276,8 +308,8 @@ internal static class SharpLinkModuleRpcChannel
                     SharpLinkClient.EnsureLogicalCallProgress(control);
                 var stream = inner.BeginDuplexStreamingResolved(
                     method, request, requestCodec, responseCodec, streams, interceptors,
-                    module is null ? control : control with { InputLifetime = producerLifetime, OutputLifetime = outputLifetime },
-                    module is null ? callCancellation : combined.Token, metricIdentity);
+                    module is null ? control : control with { InputLifetime = producerLifetime, PhysicalLifetime = outputLifetime },
+                    token, metricIdentity, typed);
                 var ownsLogicalCall = true;
                 IAsyncEnumerator<TResponse>? enumerator = null;
                 try
@@ -309,11 +341,7 @@ internal static class SharpLinkModuleRpcChannel
             }
             finally
             {
-                if (outputLifetime is not null)
-                {
-                    try { outputLifetime.CloseConsumer(); }
-                    finally { producerLifetime?.Dispose(); }
-                }
+                outputLifetime?.CloseConsumer();
             }
         }
 
@@ -326,7 +354,24 @@ internal static class SharpLinkModuleRpcChannel
         }
     }
 
-    private static SharpLinkException Draining() => new(SharpLinkErrorCode.Unavailable, "RPC module is draining");
+    private static (CancellationToken Token, NStudyServerOutputLifetime Lifetime) CreateOutputLifetime(
+        SharpLinkDynamicModule module, SharpLinkDynamicModuleLease lease, CancellationToken cancellationToken,
+        SharpLinkClientStreamModuleLeaseOwner? input = null)
+    {
+        CombinedCancellation combined = default;
+        try
+        {
+            combined = Combine(cancellationToken, module.ForcedCancellation);
+            return (combined.Token, new NStudyModuleOutputLifetime(lease, combined.Source, input));
+        }
+        catch
+        {
+            ClientRpcModuleResources.Release(lease, combined.Source, input);
+            throw;
+        }
+    }
+
+    internal static SharpLinkException Draining() => new(SharpLinkErrorCode.Unavailable, "RPC module is draining");
 
     private static CombinedCancellation Combine(CancellationToken caller, CancellationToken moduleToken)
     {
@@ -336,11 +381,10 @@ internal static class SharpLinkModuleRpcChannel
         return new CombinedCancellation(source.Token, source);
     }
 
-    private readonly struct CombinedCancellation(CancellationToken token, CancellationTokenSource? source) : IDisposable
+    private readonly struct CombinedCancellation(CancellationToken token, CancellationTokenSource? source)
     {
         internal CancellationToken Token { get; } = token;
         internal CancellationTokenSource? Source => source;
-        public void Dispose() => source?.Dispose();
     }
 }
 

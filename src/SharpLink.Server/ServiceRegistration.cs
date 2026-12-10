@@ -66,7 +66,7 @@ internal sealed class ServiceRegistrationDefinition
     }
 }
 
-internal sealed class ServiceRegistration : IAsyncDisposable
+internal sealed partial class ServiceRegistration : IAsyncDisposable
 {
     private object? _singleton;
     private readonly bool _ownsSingleton;
@@ -133,7 +133,8 @@ internal sealed class ServiceRegistration : IAsyncDisposable
                 prepared.Descriptor != method)
                 throw new InvalidOperationException("The private registration needs exact generated method facts.");
             methods.Add(method.MethodId, new(method, slot, !HasModule && Lifetime == SharpLinkServiceLifetime.Singleton &&
-                method.Kind == RpcMethodKind.Unary && prepared.CanOmitCallContext, prepared.UsesCallContextValue));
+                method.Kind == RpcMethodKind.Unary && prepared.CanOmitCallContext, prepared.UsesCallContextValue,
+                prepared.SupportsTypedInterception));
             metricIdentities[slot] = new RpcMetricIdentity(method);
             executors[slot++] = prepared.Execute;
         }
@@ -405,6 +406,7 @@ internal sealed class ServiceRegistration : IAsyncDisposable
         if (singletonGate is null)
         {
             Interlocked.Exchange(ref _disposed, 1);
+            ClearTypedExecutors();
             return;
         }
 
@@ -416,6 +418,7 @@ internal sealed class ServiceRegistration : IAsyncDisposable
             singleton = _singleton;
             _singleton = null;
         }
+        ClearTypedExecutors();
         if (_ownsSingleton && singleton is not null)
             await ServiceLease.DisposeServiceAsync(singleton).ConfigureAwait(false);
     }

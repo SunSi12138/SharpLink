@@ -20,6 +20,12 @@ public readonly struct SharpLinkCallContextValue
     /// <summary>Gets the immutable metadata for this request, when present.</summary>
     public SharpLinkMetadata? Metadata { get; }
 
+    /// <summary>Gets whether this invocation has a deadline.</summary>
+    public bool HasDeadline => Deadline.HasValue;
+
+    /// <summary>Reads the remaining time from the original deadline clock, or null without a deadline.</summary>
+    public TimeSpan? GetRemainingDeadline() => HasDeadline && Clock is { } clock ? Deadline.GetRemaining(clock) : null;
+
     internal RpcDeadline Deadline { get; }
     internal TimeProvider? Clock { get; }
 }

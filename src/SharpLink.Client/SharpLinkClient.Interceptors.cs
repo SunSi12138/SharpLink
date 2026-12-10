@@ -297,12 +297,17 @@ internal sealed partial class SharpLinkClient
                     CreateDeadlineExceededException());
             }
 
+            var lifetime = _control.ModuleLifetime;
+            if (lifetime?.TryRetain() == false)
+                return ValueTask.FromException<SharpLinkClientInvocationResult>(SharpLinkModuleRpcChannel.Draining());
             try
             {
-                return interceptor.InvokeAsync(context, next);
+                var invocation = interceptor.InvokeAsync(context, next);
+                return lifetime is null ? invocation : AwaitPhysicalStageAsync(invocation, lifetime);
             }
             catch (Exception exception)
             {
+                lifetime?.Dispose();
                 return ValueTask.FromException<SharpLinkClientInvocationResult>(exception);
             }
         }
@@ -317,12 +322,31 @@ internal sealed partial class SharpLinkClient
                     CreateDeadlineExceededException());
             }
 
-            return InvokeTerminalTrackedAsync(context);
+            var lifetime = _control.ModuleLifetime;
+            if (lifetime is null)
+                return InvokeTerminalAsync(context);
+            if (!lifetime.TryRetain())
+                return ValueTask.FromException<SharpLinkClientInvocationResult>(SharpLinkModuleRpcChannel.Draining());
+
+            try { return AwaitPhysicalStageAsync(InvokeTerminalAsync(context), lifetime); }
+            catch { lifetime.Dispose(); throw; }
         }
 
-        private ValueTask<SharpLinkClientInvocationResult> InvokeTerminalTrackedAsync(
-            SharpLinkClientInvocationContext context)
-            => InvokeTerminalAsync(context);
+        // The dynamic stage itself consumes its original result. An outer
+        // interceptor or the deadline may stop awaiting the returned receipt.
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        private static async ValueTask<SharpLinkClientInvocationResult> AwaitPhysicalStageAsync(
+            ValueTask<SharpLinkClientInvocationResult> invocation, ClientRpcPhysicalLifetime? lifetime)
+        {
+            try { return await invocation.ConfigureAwait(false); }
+            finally
+            {
+                invocation = default;
+                var owner = lifetime!;
+                lifetime = null;
+                owner.Dispose();
+            }
+        }
 
         protected ResolvedCallControl GetTerminalControl(SharpLinkClientInvocationContext context)
             // The terminal boundary only replaces the metadata observed by the pipeline. Every

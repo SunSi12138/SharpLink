@@ -49,6 +49,7 @@
     <Project Path="test/SharpLink.ReplacementServices/SharpLink.ReplacementServices.csproj" />
     <Project Path="test/SharpLink.DynamicContracts/SharpLink.DynamicContracts.csproj" />
     <Project Path="test/SharpLink.DynamicServices/SharpLink.DynamicServices.csproj" />
+    <Project Path="test/SharpLink.TypedModuleFixture/SharpLink.TypedModuleFixture.csproj" />
     <Project Path="test/SharpLink.RollbackPlugin/SharpLink.RollbackPlugin.csproj" />
     <Project Path="test/SharpLink.ReferencedCodecProvider/SharpLink.ReferencedCodecProvider.csproj" />
     <Project Path="test/SharpLink.ReferencedCodecConsumer/SharpLink.ReferencedCodecConsumer.csproj" />

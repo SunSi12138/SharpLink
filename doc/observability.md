@@ -6,13 +6,83 @@
 
 在 #999 的准备式代理上，只返回本地结果的 interceptor 不需要 `PrepareAsync`，也不会连接或启动请求流生产者。一旦走到远端调用的 `next`，只使用该调用创建时已准备的绑定：没有绑定就返回 `Unavailable`，不会在请求里补做准备或自动重试。
 
-Client interceptor 开启后请求值可能装箱，结果通过 `SharpLinkClientInvocationResult` 表示。短路结果必须与生成签名匹配，否则调用以 `Internal` 失败。零 interceptor 时走不装箱的生成快路径。
+旧 object Client interceptor 开启后请求值可能装箱，结果通过 `SharpLinkClientInvocationResult` 表示。短路结果必须与生成签名匹配，否则调用以 `Internal` 失败。零 interceptor 时走不装箱的生成快路径。
 
 ## Server Interceptor
 
 Server interceptor 可做授权、审计、租户策略或异常边界。带响应的方法必须调用 `next` 或抛出 `SharpLinkException`；OneWay 可以明确短路。返回时 context 提供最终 `Status`、`ErrorCode`、`Exception` 和 `Elapsed`。
 
 Interceptor 按注册顺序进入、逆序退出。不要在单例 interceptor 中保存某次调用 context；context 生命周期只覆盖调用。
+
+## 生成式 typed Interceptor
+
+需要读取或替换 payload 时，为契约方法添加 `[RpcTypedInterception]`，再用生成绑定配置需要的一端或两端：
+
+```csharp
+[RpcContract]
+public interface IOrders : IService
+{
+    [RpcTypedInterception]
+    ValueTask<int> QuoteAsync(int quantity, CancellationToken cancellationToken);
+}
+
+public sealed class LimitQuantity : ISharpLinkTypedInterceptor<IOrders_QuoteAsyncRequest, int>
+{
+    public ValueTask<int> InvokeAsync(SharpLinkTypedInvocation<IOrders_QuoteAsyncRequest, int> call,
+        SharpLinkTypedNext<IOrders_QuoteAsyncRequest, int> next)
+    {
+        if (call.Request.quantity <= 0)
+            throw new SharpLinkException(SharpLinkErrorCode.InvalidArgument, "quantity must be positive");
+
+        return next.InvokeAsync(new IOrders_QuoteAsyncRequest(Math.Min(call.Request.quantity, 100)));
+    }
+}
+```
+
+Client 和 Server 构建后，各自注册同一个生成方法。检查每次发布的 `Succeeded`：
+
+```csharp
+var method = IOrdersSharpLinkMethods.QuoteAsync;
+var serverUpdate = server.TryReplaceTypedInterceptors(method, [new LimitQuantity()]);
+var clientUpdate = client.TryReplaceTypedInterceptors(
+    client.GetLocalContract<IOrders>(), method, [new LimitQuantity()]);
+```
+
+检查两端返回的 `Succeeded`。Client 的本地契约句柄指定本 Client 上的准确注册。空序列只移除该注册中
+该方法的 typed stages；旧授权、审计等 interceptor 始终在外层。旧链拒绝或短路时，不会执行 typed stages；
+两种链混用仍有原 object 边界。
+
+### 阶段、结果与流的所有权
+
+序列按注册顺序进入。Client 在逻辑调用创建时捕获链，延迟枚举也沿用它。Server 受理对准确服务注册的
+调用时捕获链，早于 DI 激活和旧拦截器；已受理的调用即使尚未进入 typed 链，也沿用当时的 stages。
+
+动态 Server 服务先注册，再用该注册的生成方法配置。热替换不沿用旧代 interceptor 实例：
+原来配置过 typed 策略的方法在新代配置前仍先经过旧授权，通过授权后返回 `FailedPrecondition`。
+用新代生成方法发布 stages（或显式发布空序列）后才继续。旧代在物理调用排空后只释放自身的 stages，
+不影响新代。动态 Client 的逻辑超时可以先返回；模块租约等到
+[物理拦截阶段退出](dynamic-modules-and-multicluster.md#assemblyloadcontext-所有权)才释放。
+
+`call.Facts` 可复制保留；`call`、`next` 和 options 只供同一个 stage 使用，允许跨该 stage 自己的 await。
+直接返回 `TResult` 可短路；如果调用了 `next.InvokeAsync()`，需 await 或直接返回它的结果，只消费一次。
+`next(replacement)` 只替换 payload，不改变调用身份、Deadline 或取消令牌。提前退出且下游仍挂起时，
+Client 报错后独立排空原结果，Server 先等待原物理工作排空再结束本次调度。
+
+ACK／OneWay 使用 `SharpLinkTypedNoResult`，不添加 wire payload。流式方法的 typed 请求只包含初始 payload。
+输出 `TResult` 为 `IAsyncEnumerable<T>`；可包装后返回，不自行泵送。Client 的原输出直到枚举才启动
+dispatcher 和 producer；如果选择另一条流且不枚举原流，就不会启动原传输。credit、输入流和物理回收仍由原 RPC 管理。
+
+### 只读事实和 Client 出站 Metadata
+
+只观察时读 `call.Facts`，无需取 `Request`。Client facts 不代表 Server session 或鉴权身份。
+在 Client stage 开始 `next` 之前，可用 `call.TryGetClientOptions(out var options)` 获取出站权限：
+不写保留原值，`options.SetMetadata(null)` 清空，传入非空 metadata 替换。已经复制的 facts 保持原值。
+Server 的这个入口返回 false。
+
+Server 默认保留 `SharpLinkCallContext.Current`。只有 handler 与 stages 都不依赖 ambient 行为（含间接鉴权和自动继承期限）时，
+才选择 `[RpcTypedInterception(SharpLinkTypedContextMode.Explicit)]`。用 `call.Facts.Context` 读取显式事实，
+用 `GetRemainingDeadline()` 查预算；发起子调用时[传入父上下文](calls-and-streaming.md#显式调用上下文与子调用)。
+显式模式不抑制应用的 ExecutionContext 或 Activity。
 
 ## 业务异常
 

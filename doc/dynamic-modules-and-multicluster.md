@@ -169,6 +169,10 @@ await proxy.PrepareAsync(TimeSpan.FromSeconds(5), cancellationToken);
 
 ## AssemblyLoadContext 所有权
 
+客户端收到 `DeadlineExceeded` 后，模块注销仍等待正在执行的拦截阶段退出。若注销等待预算耗尽，
+`ReferencesReleased` 为 `false`，`RemainingCalls` 仍包含这些调用；框架在后台排空，
+不依赖调用方何时读取已完成的超时结果。
+
 要真正卸载插件，插件及其依赖必须位于 collectible `AssemblyLoadContext`，且应用不能保留：
 
 - `Assembly`、`Type`、delegate 或生成 proxy 的强引用；

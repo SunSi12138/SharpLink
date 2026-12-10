@@ -20,6 +20,8 @@
     <ProjectReference Include="..\SharpLink.DynamicContracts\SharpLink.DynamicContracts.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\SharpLink.ReplacementServices\SharpLink.ReplacementServices.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\SharpLink.DynamicServices\SharpLink.DynamicServices.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\SharpLink.TypedModuleFixture\SharpLink.TypedModuleFixture.csproj"
+                      ReferenceOutputAssembly="false" OutputItemType="Content" CopyToOutputDirectory="PreserveNewest" />
     <ProjectReference Include="..\SharpLink.ReferencedCodecProvider\SharpLink.ReferencedCodecProvider.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\SharpLink.ReferencedCodecConsumer\SharpLink.ReferencedCodecConsumer.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\SharpLink.ModuleDependencyConsumer\SharpLink.ModuleDependencyConsumer.csproj" ReferenceOutputAssembly="false" />

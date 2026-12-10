@@ -48,6 +48,8 @@ internal sealed record RpcMethodModel(
     string? StreamItemEnumUnderlyingType,
     Location? Location)
 {
+    internal int? TypedContextMode { get; init; }
+
     internal bool ReturnsValueTask => ReturnType.StartsWith(
         "global::System.Threading.Tasks.ValueTask",
         StringComparison.Ordinal);

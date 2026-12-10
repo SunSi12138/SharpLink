@@ -16,6 +16,19 @@ public static class SharpLinkClientRuntimeConfigurationExtensions
             ? runtime.TryReplaceInterceptorsCore(interceptors)
             : Unsupported(nameof(TryReplaceInterceptors));
 
+    /// <summary>Attempts to replace the typed stages for one generated method on a local contract registration.</summary>
+    /// <remarks>
+    /// Use the binding emitted for the method and obtain <paramref name="localContract"/> from this Client.
+    /// An empty sequence removes only this method's typed stages. Calls already started keep their generation.
+    /// When both are configured, the legacy chain runs outside the typed stages.
+    /// </remarks>
+    public static SharpLinkRuntimeConfigurationUpdateResult TryReplaceTypedInterceptors<TRequest, TResult>(
+        this ISharpLinkClient client, RpcLocalContract localContract, SharpLinkTypedMethod<TRequest, TResult> method,
+        IEnumerable<ISharpLinkTypedInterceptor<TRequest, TResult>> interceptors)
+        => GetRuntime(client) is { } runtime
+            ? runtime.TryReplaceTypedInterceptorsCore(localContract, method, interceptors)
+            : Unsupported(nameof(TryReplaceTypedInterceptors));
+
     /// <summary>Attempts to publish a custom request timeout.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateRequestTimeout(
         this ISharpLinkClient client,

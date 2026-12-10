@@ -209,6 +209,9 @@ internal sealed partial class SharpLinkClient
 
         internal bool TryClaimDeadline()
             => Interlocked.CompareExchange(ref _deadlineClaimed, 1, 0) == 0;
+
+        // Only a re-rented, physically drained typed owner can reset this flag.
+        internal void ResetAfterPhysicalConsumption() => Volatile.Write(ref _deadlineClaimed, 0);
     }
 
     internal readonly record struct ResolvedCallControl(
@@ -220,9 +223,13 @@ internal sealed partial class SharpLinkClient
         TimeProvider? TimeProvider = null,
         ClientRetryGeneration? RetryGeneration = null,
         NStudyPreparedSite? PreparedSite = null,
-        NStudyServerOutputLifetime? OutputLifetime = null,
+        ClientRpcPhysicalLifetime? PhysicalLifetime = null,
         SharpLinkClientStreamModuleLeaseOwner? InputLifetime = null)
     {
+        internal NStudyServerOutputLifetime? OutputLifetime => PhysicalLifetime as NStudyServerOutputLifetime;
+        internal ClientRpcPhysicalLifetime? ModuleLifetime
+            => PhysicalLifetime is { HasModuleLease: true } lifetime ? lifetime : null;
+
         internal NStudyPreparedSite SiteForDispatch => PreparedSite ?? NStudyPreparedSite.Unprepared;
     }
 }

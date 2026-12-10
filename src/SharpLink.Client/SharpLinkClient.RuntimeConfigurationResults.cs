@@ -6,19 +6,7 @@ internal sealed partial class SharpLinkClient
         IEnumerable<ISharpLinkClientInterceptor> interceptors)
     {
         var candidate = ClientInterceptorGeneration.Create(CreateInterceptorSnapshot(interceptors));
-        lock (_stateGate)
-        {
-            Volatile.Read(ref _replacementStateGateEnteredForTesting)?.Invoke();
-            lock (_readinessGate)
-            {
-                var state = State;
-                if (IsRuntimeConfigurationPublicationClosed(state))
-                    return LifecycleClosed($"Client state '{state}' does not accept runtime interceptor replacement.");
-
-                Volatile.Write(ref _clientInterceptorGeneration, candidate);
-                return SharpLinkRuntimeConfigurationUpdateResult.Success();
-            }
-        }
+        return TryPublishInterceptorGeneration(_ => candidate, typed: false);
     }
 
     internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateRequestTimeoutCore(TimeSpan timeout)

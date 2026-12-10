@@ -72,6 +72,12 @@ public partial class RpcGenerator
             }
         }
 
+        if (model.Methods.Any(static method => method.TypedContextMode.HasValue))
+        {
+            AppendTypedMethodBindings(sb, model);
+            emittedAny = true;
+        }
+
         return emittedAny ? sb.ToString() : string.Empty;
     }
 
@@ -275,11 +281,20 @@ public partial class RpcGenerator
         var blittable = parameters.Where(static parameter => parameter.IsBlittable).ToArray();
         var complex = parameters.Where(static parameter => !parameter.IsBlittable).ToArray();
 
-        sb.AppendLine($"internal readonly struct {requestType}");
+        var access = method.TypedContextMode.HasValue ? "public" : "internal";
+        if (method.TypedContextMode.HasValue)
+            sb.AppendLine("/// <summary>The payload fields available to typed interceptors.</summary>");
+        sb.AppendLine($"{access} readonly struct {requestType}");
         sb.AppendLine("{");
         foreach (var parameter in parameters)
-            sb.AppendLine($"    internal readonly {parameter.DisplayType} {EscapeIdentifier(parameter.Name)};");
-        sb.AppendLine($"    internal {requestType}({string.Join(", ", parameters.Select(static parameter => $"{parameter.DisplayType} {EscapeIdentifier(parameter.Name)}"))})");
+        {
+            if (method.TypedContextMode.HasValue)
+                sb.AppendLine("    /// <summary>Gets this RPC payload field.</summary>");
+            sb.AppendLine($"    {access} readonly {parameter.DisplayType} {EscapeIdentifier(parameter.Name)};");
+        }
+        if (method.TypedContextMode.HasValue)
+            sb.AppendLine("    /// <summary>Creates a typed RPC payload.</summary>");
+        sb.AppendLine($"    {access} {requestType}({string.Join(", ", parameters.Select(static parameter => $"{parameter.DisplayType} {EscapeIdentifier(parameter.Name)}"))})");
         sb.AppendLine("    {");
         foreach (var parameter in parameters)
             sb.AppendLine($"        this.{EscapeIdentifier(parameter.Name)} = {EscapeIdentifier(parameter.Name)};");
@@ -488,7 +503,8 @@ public partial class RpcGenerator
         => unchecked((ulong)method.Hash).ToString("X16", InvariantCulture);
 
     private static string GetRequestType(RpcInterfaceModel model, RpcMethodModel method)
-        => $"__{model.Name}_SharpLinkRequest_{GetMethodSuffix(method)}";
+        => method.TypedContextMode.HasValue ? GetTypedRequestName(model, method) :
+            $"__{model.Name}_SharpLinkRequest_{GetMethodSuffix(method)}";
 
     private static string GetRequestCodecType(RpcInterfaceModel model, RpcMethodModel method)
         => $"__{model.Name}_SharpLinkRequestCodec_{GetMethodSuffix(method)}";
