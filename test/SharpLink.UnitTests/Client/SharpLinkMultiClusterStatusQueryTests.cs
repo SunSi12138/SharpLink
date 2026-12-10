@@ -69,4 +69,17 @@ public sealed class SharpLinkMultiClusterStatusQueryTests : SharpLinkMultiCluste
             return Task.CompletedTask;
         });
     }
+
+    [Test]
+    public void ScopedObservationsMustBeImplementedWithoutFallingBackToAggregateConnectivity()
+    {
+        var contract = typeof(ISharpLinkMultiClusterClient);
+        Ensure(contract.GetMethod(nameof(ISharpLinkMultiClusterClient.WaitForReadyAsync),
+            [typeof(SharpLinkClusterKey), typeof(CancellationToken)])?.IsAbstract == true,
+            "a scoped wait cannot silently start or join every child connection");
+        Ensure(contract.GetMethod(nameof(ISharpLinkMultiClusterClient.GetClusterRuntimeState))?.IsAbstract == true &&
+               contract.GetMethod(nameof(ISharpLinkMultiClusterClient.GetClusterReadiness))?.IsAbstract == true &&
+               contract.GetMethod(nameof(ISharpLinkMultiClusterClient.TryGetClusterStatus))?.IsAbstract == true,
+            "third-party coordinators must implement the distinct status domains and presence result");
+    }
 }
