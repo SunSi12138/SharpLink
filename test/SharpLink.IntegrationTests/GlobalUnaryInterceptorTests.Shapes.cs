@@ -46,6 +46,8 @@ public sealed partial class GlobalUnaryInterceptorTests
         Check(business.Acknowledged == 5, "ACK transforms only its actual request");
         Check(await rpc.UploadAsync(4, Items(1, 2), Items("a", "long"), guard.Token) == 11258,
             "the two input directions preserve type, order, producer flow and the unary reply");
+        Check(await rpc.UploadSingleAsync(4, Items(1, 2), guard.Token) == 11253,
+            "a typed single input still follows the original transport-specific upload path");
         Check((await ReadItemsAsync(rpc.DownloadAsync(3, 2, guard.Token), guard.Token)).SequenceEqual([11, 13]),
             "whole stream and item results are separate and response items unwind in reverse order");
         Check((await ReadItemsAsync(rpc.DuplexAsync(1, Items(1, 2), guard.Token), guard.Token)).SequenceEqual([257, 261]),
@@ -64,7 +66,7 @@ public sealed partial class GlobalUnaryInterceptorTests
 
         Check(clientStreamResponse.Hits == 2 && serverStreamResponse.Hits == 2,
             "whole-stream response transforms run once per output call, never per item");
-        Check(clientCalls.Entries.Count == 7 && serverCalls.Entries.Count == 7 &&
+        Check(clientCalls.Entries.Count == 8 && serverCalls.Entries.Count == 8 &&
               clientCalls.Entries.Select(static e => e.Kind).Distinct().Count() == 5,
             "both chains see all five generated RPC shapes and their ACK/OneWay variants");
         foreach (var c in clientCalls.Entries)
@@ -326,6 +328,7 @@ public interface ITypedShapeProbe : IService
     ValueTask<int> AddAsync(int first, int second, CancellationToken cancellationToken);
     ValueTask AckAsync(int request, CancellationToken cancellationToken);
     ValueTask<int> UploadAsync(int seed, IAsyncEnumerable<int> numbers, IAsyncEnumerable<string> labels, CancellationToken cancellationToken);
+    ValueTask<int> UploadSingleAsync(int seed, IAsyncEnumerable<int> numbers, CancellationToken cancellationToken);
     IAsyncEnumerable<int> DownloadAsync(int start, int count, CancellationToken cancellationToken);
     IAsyncEnumerable<int> DuplexAsync(int seed, IAsyncEnumerable<int> numbers, CancellationToken cancellationToken);
 
@@ -378,6 +381,13 @@ public sealed class TypedShapeProbe : ITypedShapeProbe
         await foreach (var item in labels.WithCancellation(cancellationToken))
             result += item.Length;
         return result;
+    }
+
+    public async ValueTask<int> UploadSingleAsync(int seed, IAsyncEnumerable<int> numbers, CancellationToken cancellationToken)
+    {
+        await foreach (var item in numbers.WithCancellation(cancellationToken))
+            seed += item;
+        return seed;
     }
 
     public async IAsyncEnumerable<int> DownloadAsync(int start, int count, [EnumeratorCancellation] CancellationToken cancellationToken)
