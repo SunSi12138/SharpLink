@@ -322,6 +322,19 @@ public sealed class SharpLinkClientRuntimeConnectionPoolSizingTests
             "EnsureExpansion",
             BindingFlags.Instance | BindingFlags.NonPublic)
             ?? throw new Exception("cannot find static cluster expansion coordinator");
+        var topologyGate = (Lock)(cluster.GetType().GetField(
+            "_gate", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(cluster)
+            ?? throw new Exception("cannot inspect the static cluster topology gate"));
+        // Logical readiness can publish before the dial returns its physical reservation.
+        // This one-shot expansion needs both original connections and no outstanding dial.
+        await WaitUntilAsync(
+            () =>
+            {
+                lock (topologyGate)
+                    return endpoints.All(static endpoint =>
+                        endpoint.ReadyConnections.Length == 1 && endpoint.ConnectingCount == 0);
+            },
+            () => $"the two initial static dial reservations did not settle; ready={client.ReadyConnectionCount}");
         ensureExpansion.Invoke(cluster, [endpoints[0]]);
 
         await WaitUntilAsync(

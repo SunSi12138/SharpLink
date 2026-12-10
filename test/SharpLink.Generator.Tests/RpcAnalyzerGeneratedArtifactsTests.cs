@@ -7,6 +7,7 @@ using System.Text;
 using System.Threading.Tasks;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace SharpLink.Generator.Tests;
 
@@ -124,8 +125,25 @@ public interface IAbi4Service : SharpLink.Sdk.IService
         Ensure(stub.Contains("bridge.CreateInboundStream", StringComparison.Ordinal) &&
                stub.Contains("bridge.PumpOutboundStreamAsync", StringComparison.Ordinal),
             "inbound and outbound stream lifecycles must be delegated to Runtime");
-        Ensure(CountOccurrences(stub, "bridge.EnsureUserCodeEntry(requestId);") == 5,
+        const string entryGuard = "bridge.EnsureUserCodeEntry(requestId);";
+        var stubSyntax = CSharpSyntaxTree.ParseText(stub).GetRoot();
+        var dispatchMethods = stubSyntax.DescendantNodes().OfType<MethodDeclarationSyntax>()
+            .Where(method => method.Identifier.ValueText.StartsWith("__Invoke_", StringComparison.Ordinal)).ToArray();
+        Ensure(dispatchMethods.Length == 5 &&
+               dispatchMethods.All(method => CountOccurrences(method.Body!.ToString(), entryGuard) == 1),
             "all five call shapes use the same server entry guard");
+        var continuations = stubSyntax.DescendantNodes().OfType<StructDeclarationSyntax>()
+            .Where(type => type.Identifier.ValueText.StartsWith("__UnaryTerminal_", StringComparison.Ordinal))
+            .Select(type => type.ToString()).ToArray();
+        Ensure(continuations.Length == 5 && CountOccurrences(stub, entryGuard) == 10 &&
+               continuations.All(terminal =>
+               {
+                   var reentry = terminal.IndexOf(entryGuard, StringComparison.Ordinal);
+                   var deadline = terminal.IndexOf("deadline.ThrowIfExpired();", StringComparison.Ordinal);
+                   return reentry >= 0 && deadline > reentry &&
+                          terminal.IndexOf("impl.", StringComparison.Ordinal) > deadline;
+               }),
+            "each typed continuation rechecks entry and deadline before calling user code");
         var lastUploadRoute = stub.IndexOf("bridge.CreateInboundStream(requestId, (ushort)2,", StringComparison.Ordinal);
         var accepted = lastUploadRoute < 0
             ? -1
@@ -261,10 +279,14 @@ public sealed class HelloService : IHelloService
         Ensure(!stub[firstBody..].Contains("methodHash", StringComparison.Ordinal) &&
                !stub[firstBody..].Contains("TryPrepareMethod", StringComparison.Ordinal),
             "typed execution bodies never select a method again");
+        var outputPumps = CSharpSyntaxTree.ParseText(stub).GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>()
+            .Where(call => call.Expression.ToString() is "bridge.PumpOutboundStreamAsync" or "entryDeadline.PumpInterceptedOutputAsync")
+            .ToArray();
         Ensure(CountOccurrences(stub, "in RpcMethodDescriptor method") == 6 &&
-               CountOccurrences(stub, "method, cancellationToken);") == 2 &&
+               outputPumps.Length == 4 && outputPumps.All(call => call.ArgumentList.Arguments[^2].ToString() == "method" &&
+                   call.ArgumentList.Arguments[^1].ToString() == "cancellationToken") &&
                stub[firstBody..].Contains("method.ResponseNullable", StringComparison.Ordinal),
-            "the selected executor and output bridge consume the captured facts");
+            "the original and intercepted output pumps consume the captured facts");
         var proxy = generated.FirstOrDefault(static text => text.Contains("private sealed class __Proxy_"));
         if (proxy is null)
             throw new Exception("Expected generated proxy source.");

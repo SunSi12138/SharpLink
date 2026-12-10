@@ -14,6 +14,7 @@ internal sealed class PlainOneWayDeadlineWaiter : IFrameFlushCompletion, IValueT
     private readonly Lock _gate = new();
     private readonly TimeProvider _clock;
     private readonly ITimer _timer;
+    private readonly Action? _releaseSlot;
     private ManualResetValueTaskSourceCore<bool> _result = new() { RunContinuationsAsynchronously = true };
     private Exception? _earlyFailure;
     private RpcDeadline _deadline;
@@ -24,9 +25,10 @@ internal sealed class PlainOneWayDeadlineWaiter : IFrameFlushCompletion, IValueT
     private bool _resultConsumed;
     private bool _closed;
 
-    internal PlainOneWayDeadlineWaiter(TimeProvider clock)
+    internal PlainOneWayDeadlineWaiter(TimeProvider clock, Action? releaseSlot = null)
     {
         _clock = clock;
+        _releaseSlot = releaseSlot;
         // Unlike a per-call timer, this callback may outlive the first caller's context.
         if (ExecutionContext.IsFlowSuppressed())
             _timer = CreateTimer();
@@ -37,8 +39,13 @@ internal sealed class PlainOneWayDeadlineWaiter : IFrameFlushCompletion, IValueT
         }
     }
 
-    internal bool TryReserve(RpcDeadline deadline)
+    internal bool TryReserve(RpcDeadline deadline, bool skipWaitingSlot = false)
     {
+        // The primary slot is shared by simultaneous callers. A visible wait
+        // is already owned by both sides; avoid queuing for its completion gate.
+        // A missed observation still takes the gate and the same authoritative check.
+        if (skipWaitingSlot && Volatile.Read(ref _waiting))
+            return false;
         lock (_gate)
         {
             if (_closed || _deadline.HasValue)
@@ -143,6 +150,8 @@ internal sealed class PlainOneWayDeadlineWaiter : IFrameFlushCompletion, IValueT
         _waiting = _published = _emissionObserved = _resultConsumed = false;
         if (_closed)
             _timer.Dispose();
+        else
+            _releaseSlot?.Invoke();
     }
 
     void IValueTaskSource.GetResult(short token)

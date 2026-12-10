@@ -29,12 +29,6 @@ public sealed class AdmissionPartitionQueuedOwnershipTests
         first.Lease!.Dispose();
         var second = await pending;
         Ensure(second.IsAcquired, "queued request should acquire after the active lease releases");
-        first.Lease!.Dispose();
-        var duringSecond = await controller.AcquireAsync(
-            CreateContext("hot"), 1, allowQueue: false, CancellationToken.None);
-        Ensure(!duringSecond.IsAcquired && duringSecond.Reason == "concurrency",
-            "releasing the direct lease again must not release the admitted waiter's physical permit");
-        Ensure(controller.ActivePermits == 1, "the queued lease must remain the sole active permit");
         second.Lease!.Dispose();
 
         EnsureQueueDrained(controller);

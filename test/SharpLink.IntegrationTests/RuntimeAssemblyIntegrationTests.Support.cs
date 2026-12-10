@@ -399,7 +399,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             ISharpLinkCompressionProvider? compressionProvider = null,
             bool sharedMemory = false,
             TimeProvider? clientTimeProvider = null,
-            TimeSpan? requestTimeout = null)
+            TimeSpan? requestTimeout = null,
+            Action<SharpClientBuilder>? configureClient = null,
+            Action<SharpLinkServerBuilder>? configureServer = null)
         {
             var serverCancellation = new CancellationTokenSource();
             var services = new ServiceCollection();
@@ -418,6 +420,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 serverBuilder.ReplaceService(control);
             if (compressionProvider is not null)
                 serverBuilder.UseRuntime(options => options.Compression.Providers.Add(compressionProvider));
+            configureServer?.Invoke(serverBuilder);
             var port = sharedMemory ? 0 : ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
             var server = serverBuilder.Build();
             var serverTask = server.RunUntilStoppedAsync(serverCancellation.Token).AsTask();
@@ -431,6 +434,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 clientBuilder.UseTcp(IPAddress.Loopback.ToString(), port);
             if (compressionProvider is not null)
                 clientBuilder.UseRuntime(options => options.Compression.Providers.Add(compressionProvider));
+            configureClient?.Invoke(clientBuilder);
             var client = clientBuilder.Build();
             await client.ConnectAsync();
             return new DynamicHarness(server, client, port, serverCancellation, serverTask, serviceProvider);
