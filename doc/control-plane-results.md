@@ -103,6 +103,12 @@ Server 也使用生命周期边界：Stop 封口前成功提交完整代次，�
 
 2.0.3 的三个 throwing 写入口暂留并转发到同一写入核心，瞬态连接 Faulted 不会在 Client 生命周期仍开放时单独拒绝。相同完整配置不推进 generation 也不唤醒。真正变更在锁外唤醒旧等待，沿用最后 Ping 的调度锚和既有 peer-activity age，不从更新时间重新计时，Stop 也不创建新等待。
 
+### Live client connection-pool sizing
+
+`SharpLink.Client.ISharpLinkClientConnectionPoolSizingControl` 是拥有连接池的 Client 可选能力；快照标明固定池或端点集群。两种更新均在检查能力前校验数值形状。未支持返回 `UnsupportedByImplementation`，选错当前池类型返回 `ModeConflict`，已封口返回 `LifecycleClosed`。内建集群的上限低于既有 Ready 目标仍是非法配置异常；同值不推进代次。2.0.3 的 throwing 扩展暂留，转发到唯一发布器；尚未封口的短暂物理 Faulted 不再让旧入口独立拒绝。
+
+发布和版本仍用原来的锁与完整限额更新。固定池下增加最小值仍由既有重连机制补齐，不发起新的后台所有者；缩容使用原有收敛流程，剩余活动调用不会被临时截断。这项能力不改变 endpoint selector 或 Request 选择。
+
 ### Live client reconnect timing
 
 可选的 `SharpLink.Abstractions.ISharpLinkClientReconnectControl` 提供只读策略与 `TryUpdateReconnectPolicy(policy)`。扩展方法先检查 client/policy 非空，再分派到能力；未支持返回 `UnsupportedByImplementation`。策略是构造时已验证的不可变值；同值成功但不替换、不唤醒等待。内建 Client 封口后返回 `LifecycleClosed`，仍能读取最后一次策略。2.0.3 的旧 `UpdateReconnectPolicy` 暂留，仅转发到同一写入核心；若 Client 仍 Running，重连期间暂态连接 Faulted 不再让旧入口单独拒绝。

@@ -12,6 +12,15 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
     {
         ISharpLinkClient client = new CustomClient();
 
+        var fixedPool = client.TryUpdateFixedConnectionPoolSizing(1, 2);
+        var clusterPool = client.TryUpdateClusterConnectionPoolSizing(3, 2);
+        var invalidFixed = CaptureException(() => client.TryUpdateFixedConnectionPoolSizing(2, 1));
+        var invalidCluster = CaptureException(() => client.TryUpdateClusterConnectionPoolSizing(1, 2));
+        Ensure(fixedPool.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
+               clusterPool.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
+               invalidFixed is ArgumentException && invalidCluster is ArgumentOutOfRangeException,
+            "pool sizing validates argument shape before reporting external opt-out");
+
         var remotePreference = client.TrySetResponseCompressionPreferenceAsync(false, new CancellationToken(true));
         Ensure(remotePreference.IsCompletedSuccessfully &&
                remotePreference.Result.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation,

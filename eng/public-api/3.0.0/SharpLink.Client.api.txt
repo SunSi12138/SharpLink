@@ -8,6 +8,12 @@ namespace SharpLink.Client
         public System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkEndpointSnapshot> ResolveAsync(System.Threading.CancellationToken cancellationToken) { }
         public System.Collections.Generic.IAsyncEnumerable<SharpLink.Abstractions.SharpLinkEndpointSnapshot> WatchAsync([System.Runtime.CompilerServices.EnumeratorCancellation] System.Threading.CancellationToken cancellationToken) { }
     }
+    public interface ISharpLinkClientConnectionPoolSizingControl
+    {
+        SharpLink.Client.SharpLinkConnectionPoolSizingSnapshot GetConnectionPoolSizingSnapshot();
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateClusterConnectionPoolSizing(int maxConnections, int maxConnectionsPerEndpoint);
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateFixedConnectionPoolSizing(int minConnections, int maxConnections);
+    }
     public sealed class SharpClientBuilder
     {
         public SharpClientBuilder() { }

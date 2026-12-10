@@ -2,74 +2,6 @@ namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkClient
 {
-    internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateFixedConnectionPoolSizingCore(
-        int minConnections,
-        int maxConnections)
-    {
-        SharpLinkConnectionPoolSizingExtensions.ValidateFixed(minConnections, maxConnections);
-        lock (_stateGate)
-        {
-            var state = DialPhase;
-            if (IsRuntimeConfigurationPublicationClosed(state))
-                return LifecycleClosed($"Connection-pool sizing cannot be updated while the client is {state}.");
-            if (_cluster is not null)
-            {
-                return ModeConflict(
-                    "The active Client uses an endpoint cluster. Use TryUpdateClusterConnectionPoolSizing instead.");
-            }
-            if (_connectionPoolOptions.MinConnections == minConnections &&
-                _connectionPoolOptions.MaxConnections == maxConnections)
-            {
-                return SharpLinkRuntimeConfigurationUpdateResult.Success();
-            }
-
-            AdvanceConnectionPoolSizingGenerationLocked();
-            _connectionPoolOptions.PublishRuntimeSizing(minConnections, maxConnections);
-        }
-
-        if (ReadyConnectionCount < minConnections)
-            EnsureReconnectLoop();
-        ScheduleConnectionPoolSizingReconciliation();
-        return SharpLinkRuntimeConfigurationUpdateResult.Success();
-    }
-
-    internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateClusterConnectionPoolSizingCore(
-        int maxConnections,
-        int maxConnectionsPerEndpoint)
-    {
-        SharpLinkConnectionPoolSizingExtensions.ValidateCluster(maxConnections, maxConnectionsPerEndpoint);
-        lock (_stateGate)
-        {
-            var state = DialPhase;
-            if (IsRuntimeConfigurationPublicationClosed(state))
-                return LifecycleClosed($"Connection-pool sizing cannot be updated while the client is {state}.");
-            if (_cluster is null)
-            {
-                return ModeConflict(
-                    "The active Client uses a fixed endpoint pool. Use TryUpdateFixedConnectionPoolSizing instead.");
-            }
-            if (maxConnections < _maximumReadinessWaitThreshold)
-            {
-                throw new ArgumentException(
-                    "The cluster MaxConnections cannot be smaller than its configured ready-endpoint target.",
-                    nameof(maxConnections));
-            }
-
-            var options = GetClusterOptions(_cluster);
-            if (options.MaxConnections == maxConnections &&
-                options.MaxConnectionsPerEndpoint == maxConnectionsPerEndpoint)
-            {
-                return SharpLinkRuntimeConfigurationUpdateResult.Success();
-            }
-
-            AdvanceConnectionPoolSizingGenerationLocked();
-            options.PublishRuntimeConnectionLimits(maxConnections, maxConnectionsPerEndpoint);
-        }
-
-        ScheduleConnectionPoolSizingReconciliation();
-        return SharpLinkRuntimeConfigurationUpdateResult.Success();
-    }
-
     internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateLoadBalancingCore(
         SharpLinkLoadBalancingStrategy strategy)
     {
@@ -116,18 +48,26 @@ public static class SharpLinkClientTopologyRuntimeConfigurationExtensions
         this ISharpLinkClient client,
         int minConnections,
         int maxConnections)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryUpdateFixedConnectionPoolSizingCore(minConnections, maxConnections)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        SharpLinkConnectionPoolSizingExtensions.ValidateFixed(minConnections, maxConnections);
+        return client is ISharpLinkClientConnectionPoolSizingControl runtime
+            ? runtime.TryUpdateFixedConnectionPoolSizing(minConnections, maxConnections)
             : Unsupported(nameof(TryUpdateFixedConnectionPoolSizing));
+    }
 
     /// <summary>Attempts to publish endpoint-cluster pool sizing without throwing for lifecycle or topology-mode rejection.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateClusterConnectionPoolSizing(
         this ISharpLinkClient client,
         int maxConnections,
         int maxConnectionsPerEndpoint)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryUpdateClusterConnectionPoolSizingCore(maxConnections, maxConnectionsPerEndpoint)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        SharpLinkConnectionPoolSizingExtensions.ValidateCluster(maxConnections, maxConnectionsPerEndpoint);
+        return client is ISharpLinkClientConnectionPoolSizingControl runtime
+            ? runtime.TryUpdateClusterConnectionPoolSizing(maxConnections, maxConnectionsPerEndpoint)
             : Unsupported(nameof(TryUpdateClusterConnectionPoolSizing));
+    }
 
     /// <summary>Attempts to publish a built-in endpoint-selection strategy.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateLoadBalancing(

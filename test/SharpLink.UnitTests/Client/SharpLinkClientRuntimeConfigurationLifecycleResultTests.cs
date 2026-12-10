@@ -118,6 +118,13 @@ public sealed class SharpLinkClientRuntimeConfigurationLifecycleResultTests
             Ensure(remotePreference.IsCompletedSuccessfully,
                 "legacy remote preference accepts transient physical Faulted, and an empty wait can succeed synchronously");
             await remotePreference;
+
+            var pool = (ISharpLinkClientConnectionPoolSizingControl)client;
+            var sizing = pool.GetConnectionPoolSizingSnapshot();
+            client.UpdateFixedConnectionPoolSizing(sizing.MinConnections, sizing.MaxConnections);
+            Ensure(pool.TryUpdateFixedConnectionPoolSizing(sizing.MinConnections, sizing.MaxConnections).Succeeded &&
+                   pool.GetConnectionPoolSizingSnapshot() == sizing,
+                "transient physical Faulted does not separately reject equivalent pool sizing");
         }
         finally
         {
