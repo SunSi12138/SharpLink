@@ -1,0 +1,66 @@
+name: Temporary PR 1210 retained and raw writer ownership
+on:
+  push:
+    branches: [validation/pr1210-queued-writer-lifetime-b6e3ea91]
+permissions:
+  contents: read
+env:
+  EXACT_CANDIDATE: b6e3ea91036410839f261a0b47e0762651829824
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+jobs:
+  exact:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.EXACT_CANDIDATE }}
+      - uses: ./.github/actions/setup-dotnet
+      - name: Exact shared parity, actual admission queue, one-way, deadline and streamed fallback
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s eng/tests -p test_admitted_dispatch_parity.py
+          p=test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj
+          dotnet build "$p" -c Release --framework net10.0
+          for name in AdmissionQueueShouldRemainBoundedAndRecoverOnSameConnection RejectedAndQueuedOneWayCallsShouldFollowConfiguredPolicy QueuedDeadlineShouldNotLeakPermits QueuedCompressedRequestAndClientStreamShouldDecodeAfterAdmission; do
+            dotnet run -c Release --no-build --framework net10.0 --project "$p" -- --treenode-filter "/*/*/IntegrationBehaviorTests/$name"
+          done
+  writer-lifetime-witness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Observe actual raw writer choice and one physical return after a blocked handler
+        run: |
+          set -euo pipefail
+          [[ -z "$(git diff --name-only "$EXACT_CANDIDATE" "$GITHUB_SHA" -- src test)" ]]
+          cp eng/testing/tmp-pr1210-queue-writer/QueuedWriterWitness.cs.txt test/SharpLink.IntegrationTests/QueuedWriterWitness.cs
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("src/SharpLink.Server/SharpLinkServer.QueuedAdmission.cs")
+          t = p.read_text()
+          changes = {
+              "            owner = new QueuedAdmissionPayload(CopyAdmissionPayload(payload));":
+              "            var raw = CopyAdmissionPayload(payload);\n"
+              "            QueuedAdmissionPayload.TemporaryRawChosen?.Invoke(raw);\n"
+              "            owner = new QueuedAdmissionPayload(raw);",
+              "    private readonly object? _owner;":
+              "    private readonly object? _owner;\n"
+              "    internal static Action<IRpcByteBufferWriter>? TemporaryRawChosen;\n"
+              "    internal static Action<IRpcByteBufferWriter>? TemporaryRawReturning;",
+              "        if (_owner is IRpcByteBufferWriter writer)\n            pool.Return(writer);":
+              "        if (_owner is IRpcByteBufferWriter writer)\n        {\n"
+              "            TemporaryRawReturning?.Invoke(writer);\n            pool.Return(writer);\n        }",
+          }
+          for old, new in changes.items():
+              assert t.count(old) == 1, old
+              t = t.replace(old, new)
+          p.write_text(t)
+          PY
+          p=test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj
+          dotnet build "$p" -c Release --framework net10.0
+          dotnet run -c Release --no-build --framework net10.0 --project "$p" -- --treenode-filter "/*/*/IntegrationBehaviorTests/QueuedWritersShouldKeepTheirExactOwnerUntilDispatchCompletes"
