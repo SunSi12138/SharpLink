@@ -1,0 +1,37 @@
+name: isolated-1179-sampled-logical-handoff
+on:
+  push:
+    branches:
+      - 'validation/pr1179-sampled-logical-handoff-85eaaaaa'
+permissions:
+  contents: read
+jobs:
+  exact:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TUNIT_MAX_PARALLEL_TESTS: '4'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Exact sampled telemetry and retry controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          cand='85eaaaaa67a0cc5196999cb58b814d94cf52092b'
+          test "$(git rev-parse "$cand^{tree}")" = 'fa91bb00bbf3d89b7f2f90d97476736a4625b058'
+          rm -f test/SharpLink.UnitTests/Client/Temporary1179OwnershipTests.cs
+          git restore --source="$cand" --worktree src
+          test -z "$(git diff "$cand" --name-only -- src test)"
+          dotnet run --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release -- --treenode-filter "/*/*/SharpLinkClientRetryBehaviorTests/*|/*/*/SharpLinkTelemetryObserverIsolationTests/*"
+          dotnet run --project test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj -c Release -- --treenode-filter "/*/*/TelemetryObserverIsolationIntegrationTests/*"
+  ownership:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Deterministic consumed-before-public and sampled Retry selection
+        run: dotnet run --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release -- --treenode-filter "/*/*/Temporary1179OwnershipTests/*"

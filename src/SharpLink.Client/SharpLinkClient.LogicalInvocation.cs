@@ -15,6 +15,14 @@ internal sealed partial class SharpLinkClient
         ValueTask<T> Invocation,
         bool ConsumeObserverBeforeHandoff = false);
 
+    internal int Temporary1179LogicalCount => Volatile.Read(ref _activeLogicalInvocations);
+
+    internal ValueTask<int> Temporary1179Handoff(ValueTask<int> receipt)
+    {
+        Interlocked.Increment(ref _activeLogicalInvocations);
+        return CompleteObservedLogicalInvocation(new ObservedUnaryLaunch<int>(receipt, ConsumeObserverBeforeHandoff: true));
+    }
+
     private ValueTask<T> CompleteObservedLogicalInvocation<T>(ObservedUnaryLaunch<T> launch)
     {
         if (!launch.ConsumeObserverBeforeHandoff)

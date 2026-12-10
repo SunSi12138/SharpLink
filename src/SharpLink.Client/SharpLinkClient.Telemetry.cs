@@ -4,6 +4,8 @@ namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkClient
 {
+    internal int Temporary1179SampledLaunches;
+
     // The async builder scopes the synchronous launch to a copy-on-write ExecutionContext.
     // No launch may await: the caller immediately unwraps its result, the original observed
     // RPC ValueTask. Its observer retains the RPC context; only the launch context is restored.
@@ -55,6 +57,7 @@ internal sealed partial class SharpLinkClient
                     !ReferenceEquals(control.SiteForDispatch, NStudyPreparedSite.Unprepared) &&
                     !typeof(TResponse).IsCollectible)
                 {
+                    Interlocked.Increment(ref Temporary1179SampledLaunches);
                     return new(ObservePooledUnaryAsync(invocation, scope), ConsumeObserverBeforeHandoff: true);
                 }
             }
