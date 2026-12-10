@@ -1,6 +1,6 @@
 namespace SharpLink.Client;
 
-internal sealed partial class SharpLinkClient
+internal sealed partial class SharpLinkClient : ISharpLinkClientHeartbeatControl
 {
     private HeartbeatConfigurationGeneration? _heartbeatConfiguration;
 
@@ -14,43 +14,29 @@ internal sealed partial class SharpLinkClient
     }
 
     public void UpdateHeartbeat(TimeSpan interval, TimeSpan timeout)
-    {
-        ValidateHeartbeatConfiguration(interval, timeout);
-        HeartbeatConfigurationGeneration? previous;
-        lock (_stateGate)
-        {
-            EnsureHeartbeatPublicationAllowed();
-            previous = PublishHeartbeatConfigurationLocked(interval, timeout);
-        }
-        previous?.SignalChanged();
-    }
+        => ThrowIfHeartbeatPublicationRejected(TryUpdateHeartbeatCore(interval, timeout));
 
     public void UpdateHeartbeatInterval(TimeSpan interval)
-    {
-        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(interval, TimeSpan.Zero);
-        HeartbeatConfigurationGeneration? previous;
-        lock (_stateGate)
-        {
-            EnsureHeartbeatPublicationAllowed();
-            var current = CaptureHeartbeatConfiguration();
-            ValidateHeartbeatConfiguration(interval, current.Timeout);
-            previous = PublishHeartbeatConfigurationLocked(interval, current.Timeout);
-        }
-        previous?.SignalChanged();
-    }
+        => ThrowIfHeartbeatPublicationRejected(TryUpdateHeartbeatIntervalCore(interval));
 
     public void UpdateHeartbeatTimeout(TimeSpan timeout)
+        => ThrowIfHeartbeatPublicationRejected(TryUpdateHeartbeatTimeoutCore(timeout));
+
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientHeartbeatControl.TryUpdateHeartbeat(
+        TimeSpan interval,
+        TimeSpan timeout)
+        => TryUpdateHeartbeatCore(interval, timeout);
+
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientHeartbeatControl.TryUpdateHeartbeatInterval(TimeSpan interval)
+        => TryUpdateHeartbeatIntervalCore(interval);
+
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientHeartbeatControl.TryUpdateHeartbeatTimeout(TimeSpan timeout)
+        => TryUpdateHeartbeatTimeoutCore(timeout);
+
+    private static void ThrowIfHeartbeatPublicationRejected(SharpLinkRuntimeConfigurationUpdateResult result)
     {
-        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
-        HeartbeatConfigurationGeneration? previous;
-        lock (_stateGate)
-        {
-            EnsureHeartbeatPublicationAllowed();
-            var current = CaptureHeartbeatConfiguration();
-            ValidateHeartbeatConfiguration(current.Interval, timeout);
-            previous = PublishHeartbeatConfigurationLocked(current.Interval, timeout);
-        }
-        previous?.SignalChanged();
+        if (!result.Succeeded)
+            throw new InvalidOperationException(result.Message ?? "Heartbeat configuration publication was rejected.");
     }
 
     private HeartbeatConfigurationGeneration CaptureHeartbeatConfiguration()
@@ -67,10 +53,10 @@ internal sealed partial class SharpLinkClient
     }
 
     private HeartbeatConfigurationGeneration? PublishHeartbeatConfigurationLocked(
+        HeartbeatConfigurationGeneration current,
         TimeSpan interval,
         TimeSpan timeout)
     {
-        var current = CaptureHeartbeatConfiguration();
         if (current.Interval == interval && current.Timeout == timeout)
             return null;
         if (current.Generation == ulong.MaxValue)
@@ -108,20 +94,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private void EnsureHeartbeatPublicationAllowed()
-    {
-        var state = DialPhase;
-        if (Volatile.Read(ref _stopStarted) != 0 ||
-            state is ClientDialPhase.Draining or
-                ClientDialPhase.Stopped or
-                ClientDialPhase.Faulted)
-        {
-            throw new InvalidOperationException(
-                $"Client state '{state}' does not accept heartbeat configuration updates.");
-        }
-    }
-
-    private static void ValidateHeartbeatConfiguration(TimeSpan interval, TimeSpan timeout)
+    internal static void ValidateHeartbeatConfiguration(TimeSpan interval, TimeSpan timeout)
     {
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(interval, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);

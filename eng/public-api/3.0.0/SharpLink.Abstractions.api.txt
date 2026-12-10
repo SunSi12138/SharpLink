@@ -192,6 +192,13 @@ namespace SharpLink.Abstractions
     {
         System.Threading.Tasks.ValueTask<System.ReadOnlyMemory<byte>> CreatePayloadAsync(System.Threading.CancellationToken cancellationToken);
     }
+    public interface ISharpLinkClientHeartbeatControl
+    {
+        SharpLink.Abstractions.SharpLinkHeartbeatConfigurationSnapshot GetHeartbeatConfigurationSnapshot();
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeat(System.TimeSpan interval, System.TimeSpan timeout);
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeatInterval(System.TimeSpan interval);
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeatTimeout(System.TimeSpan timeout);
+    }
     public interface ISharpLinkClientInterceptor
     {
         System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkClientInvocationResult> InvokeAsync(SharpLink.Abstractions.SharpLinkClientInvocationContext context, SharpLink.Abstractions.SharpLinkClientInvocationDelegate next);

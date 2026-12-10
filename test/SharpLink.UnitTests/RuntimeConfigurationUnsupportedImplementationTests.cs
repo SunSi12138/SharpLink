@@ -12,6 +12,20 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
     {
         ISharpLinkClient client = new CustomClient();
 
+        var heartbeat = client.TryUpdateHeartbeat(TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10));
+        var interval = client.TryUpdateHeartbeatInterval(TimeSpan.FromSeconds(5));
+        var timeout = client.TryUpdateHeartbeatTimeout(TimeSpan.FromSeconds(10));
+        var invalidHeartbeat = CaptureException(() =>
+            client.TryUpdateHeartbeat(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(5)));
+        var invalidInterval = CaptureException(() => client.TryUpdateHeartbeatInterval(TimeSpan.Zero));
+        var invalidTimeoutArgument = CaptureException(() => client.TryUpdateHeartbeatTimeout(TimeSpan.Zero));
+        Ensure(heartbeat.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
+               interval.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
+               timeout.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
+               invalidHeartbeat is ArgumentException &&
+               invalidInterval is ArgumentOutOfRangeException && invalidTimeoutArgument is ArgumentOutOfRangeException,
+            "heartbeat shape validation precedes capability dispatch without reading a missing snapshot");
+
         var reconnect = client.TryUpdateReconnectPolicy(new SharpLinkReconnectPolicy(
             TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(1), 2d, 1d, 1d, TimeSpan.Zero));
         var nullReconnect = CaptureException(() => client.TryUpdateReconnectPolicy(null!));

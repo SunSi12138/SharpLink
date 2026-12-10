@@ -85,6 +85,12 @@ Server 也使用生命周期边界：Stop 封口前成功提交完整代次，�
 
 这里改的是未来 logical RPC 的客户端默认超时，方法超时或继承期限依然可以优先，已捕获的调用、拦截器恢复、重试和流不会被重新计算。显式设置与自动推荐来源仍有区别；重复同一完整策略是无变更。旧接口声明暂留，从 2.0.3 迁移时使用 typed 入口处理预期拒绝。
 
+### Live client heartbeat
+
+可选的 `SharpLink.Abstractions.ISharpLinkClientHeartbeatControl` 提供完整快照、`TryUpdateHeartbeat` 两值更新和 `TryUpdateHeartbeatInterval` / `TryUpdateHeartbeatTimeout` 单值更新。扩展方法在检查能力前校验 client 非空、正值与完整 pair 的 `timeout > interval`；仅传一个值时，不在扩展上读取快照，内建实现等到同一发布锁内读取另一值并完成交叉校验，避免两个并发单值更新互相覆盖。若已封口，正值单值更新先返回 `LifecycleClosed`；未提供能力的合法请求返回 `UnsupportedByImplementation`。
+
+2.0.3 的三个 throwing 写入口暂留并转发到同一写入核心，瞬态连接 Faulted 不会在 Client 生命周期仍开放时单独拒绝。相同完整配置不推进 generation 也不唤醒。真正变更在锁外唤醒旧等待，沿用最后 Ping 的调度锚和既有 peer-activity age，不从更新时间重新计时，Stop 也不创建新等待。
+
 ### Live client reconnect timing
 
 可选的 `SharpLink.Abstractions.ISharpLinkClientReconnectControl` 提供只读策略与 `TryUpdateReconnectPolicy(policy)`。扩展方法先检查 client/policy 非空，再分派到能力；未支持返回 `UnsupportedByImplementation`。策略是构造时已验证的不可变值；同值成功但不替换、不唤醒等待。内建 Client 封口后返回 `LifecycleClosed`，仍能读取最后一次策略。2.0.3 的旧 `UpdateReconnectPolicy` 暂留，仅转发到同一写入核心；若 Client 仍 Running，重连期间暂态连接 Faulted 不再让旧入口单独拒绝。

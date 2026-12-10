@@ -73,25 +73,37 @@ public static class SharpLinkClientRuntimeConfigurationExtensions
         this ISharpLinkClient client,
         TimeSpan interval,
         TimeSpan timeout)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryUpdateHeartbeatCore(interval, timeout)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        SharpLinkClient.ValidateHeartbeatConfiguration(interval, timeout);
+        return client is ISharpLinkClientHeartbeatControl runtime
+            ? runtime.TryUpdateHeartbeat(interval, timeout)
             : Unsupported(nameof(TryUpdateHeartbeat));
+    }
 
     /// <summary>Attempts to publish a new heartbeat interval while retaining the current timeout.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeatInterval(
         this ISharpLinkClient client,
         TimeSpan interval)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryUpdateHeartbeatIntervalCore(interval)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(interval, TimeSpan.Zero);
+        return client is ISharpLinkClientHeartbeatControl runtime
+            ? runtime.TryUpdateHeartbeatInterval(interval)
             : Unsupported(nameof(TryUpdateHeartbeatInterval));
+    }
 
     /// <summary>Attempts to publish a new heartbeat timeout while retaining the current interval.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeatTimeout(
         this ISharpLinkClient client,
         TimeSpan timeout)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryUpdateHeartbeatTimeoutCore(timeout)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
+        return client is ISharpLinkClientHeartbeatControl runtime
+            ? runtime.TryUpdateHeartbeatTimeout(timeout)
             : Unsupported(nameof(TryUpdateHeartbeatTimeout));
+    }
 
     /// <summary>Attempts to publish the reconnect policy.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateReconnectPolicy(

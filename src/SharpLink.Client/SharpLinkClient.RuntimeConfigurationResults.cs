@@ -100,53 +100,47 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeatCore(
+    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeatCore(
         TimeSpan interval,
         TimeSpan timeout)
     {
         ValidateHeartbeatConfiguration(interval, timeout);
-        HeartbeatConfigurationGeneration? previous;
-        lock (_stateGate)
-        {
-            var state = DialPhase;
-            if (IsRuntimeConfigurationPublicationClosed(state))
-                return LifecycleClosed($"Client state '{state}' does not accept heartbeat configuration updates.");
-            previous = PublishHeartbeatConfigurationLocked(interval, timeout);
-        }
-        previous?.SignalChanged();
-        return SharpLinkRuntimeConfigurationUpdateResult.Success();
+        return TryPublishHeartbeatConfiguration(interval, timeout);
     }
 
-    internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeatIntervalCore(TimeSpan interval)
+    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeatIntervalCore(TimeSpan interval)
     {
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(interval, TimeSpan.Zero);
-        HeartbeatConfigurationGeneration? previous;
-        lock (_stateGate)
-        {
-            var state = DialPhase;
-            if (IsRuntimeConfigurationPublicationClosed(state))
-                return LifecycleClosed($"Client state '{state}' does not accept heartbeat configuration updates.");
-            var current = CaptureHeartbeatConfiguration();
-            ValidateHeartbeatConfiguration(interval, current.Timeout);
-            previous = PublishHeartbeatConfigurationLocked(interval, current.Timeout);
-        }
-        previous?.SignalChanged();
-        return SharpLinkRuntimeConfigurationUpdateResult.Success();
+        return TryPublishHeartbeatConfiguration(interval, timeout: null);
     }
 
-    internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeatTimeoutCore(TimeSpan timeout)
+    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeatTimeoutCore(TimeSpan timeout)
     {
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
+        return TryPublishHeartbeatConfiguration(interval: null, timeout);
+    }
+
+    private SharpLinkRuntimeConfigurationUpdateResult TryPublishHeartbeatConfiguration(
+        TimeSpan? interval,
+        TimeSpan? timeout)
+    {
         HeartbeatConfigurationGeneration? previous;
         lock (_stateGate)
         {
             var state = DialPhase;
             if (IsRuntimeConfigurationPublicationClosed(state))
                 return LifecycleClosed($"Client state '{state}' does not accept heartbeat configuration updates.");
+
+            // A partial update must resolve the other value at the same linearization point as publication.
             var current = CaptureHeartbeatConfiguration();
-            ValidateHeartbeatConfiguration(current.Interval, timeout);
-            previous = PublishHeartbeatConfigurationLocked(current.Interval, timeout);
+            var resolvedInterval = interval ?? current.Interval;
+            var resolvedTimeout = timeout ?? current.Timeout;
+            if (!interval.HasValue || !timeout.HasValue)
+                ValidateHeartbeatConfiguration(resolvedInterval, resolvedTimeout);
+
+            previous = PublishHeartbeatConfigurationLocked(current, resolvedInterval, resolvedTimeout);
         }
+
         previous?.SignalChanged();
         return SharpLinkRuntimeConfigurationUpdateResult.Success();
     }

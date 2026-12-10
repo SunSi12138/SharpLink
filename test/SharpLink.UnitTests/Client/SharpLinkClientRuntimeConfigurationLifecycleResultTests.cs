@@ -83,6 +83,15 @@ public sealed class SharpLinkClientRuntimeConfigurationLifecycleResultTests
             client.UpdateReconnectPolicy(legacyPolicy);
             Ensure(ReferenceEquals(reconnect.GetReconnectPolicy(), legacyPolicy),
                 "legacy reconnect publication uses the same open lifecycle rule");
+
+            var heartbeat = (ISharpLinkClientHeartbeatControl)client;
+            Ensure(heartbeat.TryUpdateHeartbeat(TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(20)).Succeeded,
+                "typed heartbeat publication accepts an open lifecycle during transient connectivity Faulted");
+            client.UpdateHeartbeatTimeout(TimeSpan.FromSeconds(25));
+            var heartbeatPolicy = heartbeat.GetHeartbeatConfigurationSnapshot();
+            Ensure(heartbeatPolicy.Interval == TimeSpan.FromSeconds(8) &&
+                   heartbeatPolicy.Timeout == TimeSpan.FromSeconds(25),
+                "legacy heartbeat publication uses the same open lifecycle and preserves the other value");
         }
         finally
         {
