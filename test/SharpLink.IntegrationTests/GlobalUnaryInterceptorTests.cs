@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Threading.Tasks.Sources;
 
 namespace SharpLink.IntegrationTests;
@@ -99,10 +100,10 @@ public sealed class GlobalUnaryInterceptorTests
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var caller = new CancellationTokenSource();
         var source = new PendingReply();
-        var capture = new CaptureFirstContinuation(verifyAmbient: true);
+        var capture = new ObserveFirstAmbient();
         var service = new GlobalUnaryProbe { FirstReply = source.Start };
         var serverBuilder = SharpLinkServerBuilder.Create()
-            .ReplaceService<IGlobalUnaryProbe>(service).AddUnaryInterceptor(new CaptureFirstContinuation());
+            .ReplaceService<IGlobalUnaryProbe>(service).AddUnaryInterceptor(new TransparentUnary());
         var clientBuilder = SharpClientBuilder.Create().DisableRequestTimeout().AddUnaryInterceptor(capture);
         ConnectTransports(serverBuilder, clientBuilder, sharedMemory: false);
         await using var server = serverBuilder.Build();
@@ -142,13 +143,127 @@ public sealed class GlobalUnaryInterceptorTests
         if (!cancel)
             Check(await pending == 17, "the previous receipt remains valid after the next calls");
         Check(source.Consumptions == 1, "the original pending source is consumed once, including after cancellation");
+    }
+
+    [Test]
+    [NotInParallel]
+    public async Task UnusedNextCannotEnterAnActiveStageOnItsReusedLease()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var stage = new ShortCircuitThenHold();
+        var service = new GlobalUnaryProbe();
+        var sb = SharpLinkServerBuilder.Create().ReplaceService<IGlobalUnaryProbe>(service);
+        var cb = SharpClientBuilder.Create().DisableRequestTimeout().AddUnaryInterceptor(stage);
+        ConnectTransports(sb, cb, sharedMemory: true);
+        await using var server = sb.Build();
+        await using var client = cb.Build();
+        await server.StartAsync(guard.Token);
+        await client.ConnectAsync(guard.Token);
+        var prepared = client.CreateProxy<IGlobalUnaryProbe>();
+        await prepared.PrepareAsync(TimeSpan.FromSeconds(5), guard.Token);
+        Check(await prepared.Service.EchoAsync(7) == 0 && service.Entries == 0,
+            "a local result may short circuit without invoking next");
+
+        var pending = prepared.Service.EchoAsync(11);
+        try
+        {
+            await stage.Entered.Task.WaitAsync(guard.Token);
+            Check(stage.PreviousOwner is not null && ReferenceEquals(stage.PreviousOwner, stage.CurrentOwner),
+                "the second active stage must reuse the first stage's physical lease");
+            try
+            {
+                stage.CallUnusedNext!();
+                throw new InvalidOperationException("an unused handle from an old generation entered the new call");
+            }
+            catch (InvalidOperationException e) when (e.Message.Contains("no longer active", StringComparison.Ordinal)) { }
+            Check(service.Entries == 0 && !pending.IsCompleted,
+                "the old generation cannot dispatch or complete the current call");
+        }
+        finally { stage.Release.TrySetResult(); }
+
+        Check(await pending.AsTask().WaitAsync(guard.Token) == 11 && service.Entries == 1,
+            "the live generation can continue normally after the stale callback is rejected");
+    }
+
+    [Test]
+    [NotInParallel]
+    public async Task ReturningEarlyDoesNotReleaseAnAlreadyStartedDescendant()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var source = new PendingReply();
+        var service = new GlobalUnaryProbe { FirstReply = source.Start };
+        var sb = SharpLinkServerBuilder.Create().ReplaceService<IGlobalUnaryProbe>(service);
+        var cb = SharpClientBuilder.Create().DisableRequestTimeout().AddUnaryInterceptor(new AbandonFirstContinuation());
+        ConnectTransports(sb, cb, sharedMemory: true);
+        await using var server = sb.Build();
+        await using var client = cb.Build();
+        await server.StartAsync(guard.Token);
+        await client.ConnectAsync(guard.Token);
+        var prepared = client.CreateProxy<IGlobalUnaryProbe>();
+        await prepared.PrepareAsync(TimeSpan.FromSeconds(5), guard.Token);
+        var pending = prepared.Service.EchoAsync(7);
+        try
+        {
+            await source.Registered.Task.WaitAsync(guard.Token);
+            Check(!pending.IsCompleted && ((ISharpLinkClientDrainInspector)client).ActiveCallCount != 0,
+                "the live descendant still owns the physical call");
+        }
+        finally { source.Complete(17); }
 
         try
         {
-            capture.InvokeOldNext!();
-            throw new InvalidOperationException("a retained next handle must expire");
+            _ = await pending.AsTask().WaitAsync(guard.Token);
+            throw new InvalidOperationException("expected abandoned descendant error");
         }
-        catch (InvalidOperationException error) when (error.Message.Contains("continue once", StringComparison.Ordinal)) { }
+        catch (InvalidOperationException e) when (e.Message.Contains("without waiting", StringComparison.Ordinal)) { }
+        Check(source.Consumptions == 1 && ((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0,
+            "the root publishes after the descendant has been consumed and drained");
+        Check(await prepared.Service.EchoAsync(11) == 11, "the same session remains usable");
+    }
+
+    private sealed class ShortCircuitThenHold : ISharpLinkUnaryInterceptor
+    {
+        private int _entries;
+        internal object? PreviousOwner;
+        internal object? CurrentOwner;
+        internal Action? CallUnusedNext;
+        internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(TRequest request, SharpLinkUnaryCallContext context,
+            SharpLinkUnaryNext<TRequest, TResponse> next)
+        {
+            var owner = typeof(SharpLinkUnaryNext<TRequest, TResponse>)
+                .GetField("_owner", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(next);
+            if (Interlocked.Increment(ref _entries) == 1)
+            {
+                PreviousOwner = owner;
+                CallUnusedNext = () => _ = next.InvokeAsync(request);
+                return ValueTask.FromResult(default(TResponse)!);
+            }
+
+            CurrentOwner = owner;
+            return WaitAsync(request, next);
+        }
+
+        private async ValueTask<TResponse> WaitAsync<TRequest, TResponse>(TRequest request, SharpLinkUnaryNext<TRequest, TResponse> next)
+        {
+            Entered.TrySetResult();
+            await Release.Task.ConfigureAwait(false);
+            return await next.InvokeAsync(request).ConfigureAwait(false);
+        }
+    }
+
+    private sealed class AbandonFirstContinuation : ISharpLinkUnaryInterceptor
+    {
+        private int _entered;
+
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(TRequest request, SharpLinkUnaryCallContext context,
+            SharpLinkUnaryNext<TRequest, TResponse> next)
+        {
+            var pending = next.InvokeAsync(request);
+            return Interlocked.Exchange(ref _entered, 1) == 0 ? ValueTask.FromResult(default(TResponse)!) : pending;
+        }
     }
 
     private static void ConnectTransports(SharpLinkServerBuilder server, SharpClientBuilder client, bool sharedMemory)
@@ -214,19 +329,22 @@ public sealed class GlobalUnaryInterceptorTests
         }
     }
 
-    private sealed class CaptureFirstContinuation(bool verifyAmbient = false) : ISharpLinkUnaryInterceptor
+    private sealed class TransparentUnary : ISharpLinkUnaryInterceptor
     {
-        internal Action? InvokeOldNext;
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(TRequest request, SharpLinkUnaryCallContext context,
+            SharpLinkUnaryNext<TRequest, TResponse> next) => next.InvokeAsync(request);
+    }
+
+    private sealed class ObserveFirstAmbient : ISharpLinkUnaryInterceptor
+    {
+        private int _entered;
         internal AsyncLocal<int> Ambient { get; } = new();
         internal TaskCompletionSource<int> AmbientAfterNext { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
             TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
-            if (InvokeOldNext is not null)
-                return next.InvokeAsync(request);
-            InvokeOldNext = () => _ = next.InvokeAsync(request);
-            if (!verifyAmbient)
+            if (Interlocked.Exchange(ref _entered, 1) != 0)
                 return next.InvokeAsync(request);
             Ambient.Value = 19;
             return ReadAmbientAsync(next.InvokeAsync(request));

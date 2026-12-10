@@ -11,13 +11,11 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
     : UnaryStageOwner<TRequest, TResponse>
     where TTerminal : struct, IRpcGeneratedUnaryTerminal<TRequest, TResponse>
 {
-    private enum StageState : byte { Closed, Ready, NextTaken }
-
     private const int RetainedLeases = 8;
     private static readonly bool CanPool = !typeof(UnaryStageLease<TRequest, TResponse, TTerminal>).IsCollectible;
     private static UnaryStageLease<TRequest, TResponse, TTerminal>?[]? _slots;
     private readonly Lock _gate = new();
-    private StageState[] _states = new StageState[count];
+    private bool[] _liveStages = new bool[count];
     private StageReceipt?[]? _receipts;
     private int _rented = 1;
     private int _active;
@@ -41,7 +39,7 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
             lease._stages = stages;
             lease._context = context;
             lease._terminal = terminal;
-            lease._states[0] = StageState.Ready;
+            lease._liveStages[0] = true;
         }
         return lease.LaunchStage(lease._version, 0, request);
     }
@@ -69,9 +67,9 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
             }
             if (Interlocked.CompareExchange(ref slot._rented, 1, 0) == 0)
             {
-                if (slot._states.Length < count)
+                if (slot._liveStages.Length < count)
                 {
-                    Array.Resize(ref slot._states, count);
+                    Array.Resize(ref slot._liveStages, count);
                     if (slot._receipts is not null)
                         Array.Resize(ref slot._receipts, count);
                 }
@@ -86,10 +84,10 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
     {
         lock (_gate)
         {
-            if (version != _version || _states[stage] != StageState.Ready)
-                throw new InvalidOperationException("A Unary stage can continue once, while it is active.");
-            _states[stage] = StageState.NextTaken;
-            _states[stage + 1] = StageState.Ready;
+            // A continuation may not attach a child to a closed or recycled invocation.
+            if (version != _version || !_liveStages[stage])
+                throw new InvalidOperationException("This Unary continuation is no longer active.");
+            _liveStages[stage + 1] = true;
             _active++;
         }
 
@@ -148,7 +146,7 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
         StageReceipt receipt;
         lock (_gate)
         {
-            var receipts = _receipts ??= new StageReceipt?[_states.Length];
+            var receipts = _receipts ??= new StageReceipt?[_liveStages.Length];
             receipt = receipts[stage] is { CanReuse: true } ready
                 ? ready : (receipts[stage] = new StageReceipt());
         }
@@ -197,9 +195,10 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
         TaskCompletionSource? drained = null;
         lock (_gate)
         {
-            if (_states[stage] == StageState.NextTaken && _states[stage + 1] != StageState.Closed)
+            var child = stage + 1;
+            if (child < _liveStages.Length && _liveStages[child])
                 _abandoned = true;
-            _states[stage] = StageState.Closed;
+            _liveStages[stage] = false;
             if (--_active == 0)
                 drained = _drained;
         }

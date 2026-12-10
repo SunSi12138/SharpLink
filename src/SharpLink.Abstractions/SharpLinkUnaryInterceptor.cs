@@ -3,7 +3,8 @@ namespace SharpLink.Abstractions;
 /// <summary>Intercepts generated Unary calls on the Client or Server where it is registered.</summary>
 public interface ISharpLinkUnaryInterceptor
 {
-    /// <summary>Returns a local result, or returns or awaits <paramref name="next"/> once.</summary>
+    /// <summary>Returns a local result, or returns or awaits the continuation result.</summary>
+    /// <remarks>The interceptor is responsible for invoking <paramref name="next"/> at most once before this stage completes.</remarks>
     ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
         TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next);
 }
@@ -45,7 +46,8 @@ public readonly struct SharpLinkUnaryNext<TRequest, TResponse>
     internal SharpLinkUnaryNext(UnaryStageOwner<TRequest, TResponse> owner, long version, int stage)
         => (_owner, _version, _stage) = (owner, version, stage);
 
-    /// <summary>Continues once, while this stage is active. Return or await the result once.</summary>
+    /// <summary>Continues this stage with the supplied request.</summary>
+    /// <remarks>The caller must invoke this at most once before its stage completes and return or await the result once.</remarks>
     public ValueTask<TResponse> InvokeAsync(TRequest request)
         => (_owner ?? throw new InvalidOperationException("This Unary continuation is uninitialized."))
             .InvokeNext(_version, _stage, request);

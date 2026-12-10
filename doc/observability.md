@@ -31,9 +31,9 @@ clientBuilder.AddUnaryInterceptor(new ForwardUnary());
 serverBuilder.AddUnaryInterceptor(new ForwardUnary());
 ```
 
-透明阶段直接返回 `next.InvokeAsync(request)`。阶段也可以传入同类型的替换请求，或返回本地结果。
-`next` 只在本阶段存活期间可用，最多调用一次；要返回或等待其结果，不要丢弃。方法、metadata、取消令牌和剩余
-期限由 `context` 提供，不能通过替换请求改写。
+透明阶段直接返回 `next.InvokeAsync(request)`。阶段也可以传入同类型的替换请求，或不调用 `next`，直接返回本地结果。
+拦截器负责保证在本阶段结束前最多调用一次 `next`；调用后须返回或等待其结果，不要丢弃。方法、metadata、取消令牌和
+剩余期限由 `context` 提供，不能通过替换请求改写。
 
 单业务参数保留原类型；多个业务参数保持内部值类型，不进入公共契约。启用 typed 链的一端需要用同版生成器
 重新生成本地代理或服务桩，wire 不变，也不要求另一端启用。ACK 仍没有响应 payload；OneWay 和流式调用继续
