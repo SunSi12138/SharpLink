@@ -1,7 +1,0 @@
-{
-  "representation": "JSON UTF-8 text envelope; raw bytes preserved, not whitespace-normalized",
-  "sourceFile": "compile.stdout.log",
-  "sourceSha256": "b4335c989a89c346878eb1720ffd922fb0aad0034e2a8bcd1859a88eb4b05952",
-  "sourceBytes": 215,
-  "text": "Microsoft (R) Visual C# Compiler version 5.0.0-2.25612.105 (44525024)\nCopyright (C) Microsoft Corporation. All rights reserved.\n\nwarning CS2023: Ignoring /noconfig option because it was specified in a response file\n"
-}

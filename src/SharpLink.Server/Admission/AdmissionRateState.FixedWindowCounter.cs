@@ -130,16 +130,22 @@ internal sealed partial class AdmissionRateState
             if (!ReferenceEquals(source._fixedCounter, this) || !ReferenceEquals(target._fixedCounter, this))
                 throw new InvalidOperationException("Dynamic FixedWindow transition crossed logical counters.");
 
-            IAdmissionRateWaiter? granted;
-            lock (_gate)
+            IAdmissionRateWaiter? granted = null;
+            try
             {
-                ThrowIfDisposedLocked();
-                var now = _timeProvider.GetTimestamp();
-                granted = PublishLocked(source, now);
-                AdvanceLocked(now);
-                target.FinalizeFixedForCommit(SaturatingAdd(_windowStart, _activeWindowTimestampTicks));
+                lock (_gate)
+                {
+                    ThrowIfDisposedLocked();
+                    var now = _timeProvider.GetTimestamp();
+                    PublishLocked(source, now, out granted);
+                    AdvanceLocked(now);
+                    target.FinalizeFixedForCommit(SaturatingAdd(_windowStart, _activeWindowTimestampTicks));
+                }
             }
-            AdmissionRateWaitQueue.CompleteGranted(granted);
+            finally
+            {
+                AdmissionRateWaitQueue.CompleteGranted(granted);
+            }
         }
 
         internal void Publish(AdmissionRateState policy)
@@ -147,13 +153,19 @@ internal sealed partial class AdmissionRateState
             if (Volatile.Read(ref policy._fixedLifecycleState) == FixedPublished)
                 return;
 
-            IAdmissionRateWaiter? granted;
-            lock (_gate)
+            IAdmissionRateWaiter? granted = null;
+            try
             {
-                ThrowIfDisposedLocked();
-                granted = PublishLocked(policy, _timeProvider.GetTimestamp());
+                lock (_gate)
+                {
+                    ThrowIfDisposedLocked();
+                    PublishLocked(policy, _timeProvider.GetTimestamp(), out granted);
+                }
             }
-            AdmissionRateWaitQueue.CompleteGranted(granted);
+            finally
+            {
+                AdmissionRateWaitQueue.CompleteGranted(granted);
+            }
         }
 
         internal RateLimitLease AttemptAcquire(AdmissionRateState policy)
@@ -233,8 +245,14 @@ internal sealed partial class AdmissionRateState
                 timer = _timer;
                 _timer = null;
             }
-            timer?.Dispose();
-            AdmissionRateWaitQueue.CompleteFailed(failed);
+            try
+            {
+                timer?.Dispose();
+            }
+            finally
+            {
+                AdmissionRateWaitQueue.CompleteFailed(failed);
+            }
         }
 
         internal long ToTimestampTicks(long timeSpanTicks)
@@ -255,11 +273,12 @@ internal sealed partial class AdmissionRateState
             return TimeSpan.FromTicks(Math.Max(1, (long)Math.Ceiling(scaled)));
         }
 
-        private IAdmissionRateWaiter? PublishLocked(AdmissionRateState policy, long now)
+        private void PublishLocked(AdmissionRateState policy, long now, out IAdmissionRateWaiter? granted)
         {
+            granted = null;
             var lifecycleState = Volatile.Read(ref policy._fixedLifecycleState);
             if (lifecycleState == FixedPublished)
-                return null;
+                return;
             if (lifecycleState != FixedCommitted)
                 throw new InvalidOperationException("Uncommitted Dynamic FixedWindow policy became visible.");
 
@@ -285,7 +304,7 @@ internal sealed partial class AdmissionRateState
             }
 
             policy.MarkFixedPublishedLocked();
-            return GrantWaitersLocked(now);
+            GrantWaitersLocked(now, out granted);
         }
 
         private int GetDirectLimitLocked(AdmissionRateState policy)
@@ -345,10 +364,10 @@ internal sealed partial class AdmissionRateState
             }
         }
 
-        private IAdmissionRateWaiter? GrantWaitersLocked(long now)
+        private void GrantWaitersLocked(long now, out IAdmissionRateWaiter? grantedHead)
         {
+            grantedHead = null;
             AdvanceLocked(now);
-            IAdmissionRateWaiter? grantedHead = null;
             IAdmissionRateWaiter? grantedTail = null;
             while (!_waiters.IsEmpty && _consumed < _activeLimit)
             {
@@ -361,7 +380,6 @@ internal sealed partial class AdmissionRateState
                 grantedTail = waiter;
             }
             ScheduleTimerLocked(now);
-            return grantedHead;
         }
 
         private void ScheduleTimerLocked(long now)
@@ -392,14 +410,20 @@ internal sealed partial class AdmissionRateState
 
         private void OnTimer()
         {
-            IAdmissionRateWaiter? granted;
-            lock (_gate)
+            IAdmissionRateWaiter? granted = null;
+            try
             {
-                if (_disposed != 0)
-                    return;
-                granted = GrantWaitersLocked(_timeProvider.GetTimestamp());
+                lock (_gate)
+                {
+                    if (_disposed != 0)
+                        return;
+                    GrantWaitersLocked(_timeProvider.GetTimestamp(), out granted);
+                }
             }
-            AdmissionRateWaitQueue.CompleteGranted(granted);
+            finally
+            {
+                AdmissionRateWaitQueue.CompleteGranted(granted);
+            }
         }
 
         void IAdmissionRateWaiterOwner.CancelRateWaiter(IAdmissionRateWaiter waiter) => CancelWaiter(waiter);
@@ -407,14 +431,20 @@ internal sealed partial class AdmissionRateState
         private void CancelWaiter(IAdmissionRateWaiter waiter)
         {
             var removed = false;
-            lock (_gate)
+            try
             {
-                removed = _waiters.Remove(waiter);
-                if (removed)
-                    ScheduleTimerLocked(_timeProvider.GetTimestamp());
+                lock (_gate)
+                {
+                    removed = _waiters.Remove(waiter);
+                    if (removed)
+                        ScheduleTimerLocked(_timeProvider.GetTimestamp());
+                }
             }
-            if (removed)
-                waiter.CompleteCanceled();
+            finally
+            {
+                if (removed)
+                    waiter.CompleteCanceled();
+            }
         }
 
         private void ClearPendingLocked()

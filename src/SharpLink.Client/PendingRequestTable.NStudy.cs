@@ -8,6 +8,7 @@ internal sealed class PendingInputProducer
     private int _owners = 1;
     private bool _requestPublished;
     internal bool Started { get; set; }
+    internal bool PoolPendingSizedCredit { get; set; }
     internal CancellationToken Token { get; }
     internal bool RequestPublished => Volatile.Read(ref _requestPublished);
 
@@ -68,7 +69,7 @@ internal sealed partial class PendingRequestTable
             _owner.OnPendingCallCapacityIdle();
     }
 
-    internal bool TryStartNStudyProducer(long id, PendingInputProducer admission)
+    internal bool TryStartNStudyProducer(long id, PendingInputProducer admission, bool poolPendingSizedCredit = false)
     {
         ref var slot = ref ReadSlot(id);
         if (Volatile.Read(ref slot) is not { } call)
@@ -81,6 +82,7 @@ internal sealed partial class PendingRequestTable
                 return false;
             if (!call.Deadline.IsExpired(_timeProvider))
             {
+                admission.PoolPendingSizedCredit = poolPendingSizedCredit;
                 admission.Started = true;
                 return true;
             }
