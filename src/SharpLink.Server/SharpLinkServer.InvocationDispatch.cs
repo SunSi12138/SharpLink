@@ -139,7 +139,10 @@ internal sealed partial class SharpLinkServer
                         checked((int)payload.Length),
                         allowQueue: true,
                         deadline: request.RpcDeadline,
-                        cancellationToken: admittedCallState.InvocationToken);
+                        cancellationToken: admittedCallState.InvocationToken,
+                        reuseSingleRatePublisher: handoff.Enabled && !isCompressed &&
+                            descriptor.Kind == RpcMethodKind.Unary && descriptor.ClientStreamCount == 0 &&
+                            !moduleCancellation.CanBeCanceled);
                 }
                 catch (Exception exception)
                 {
