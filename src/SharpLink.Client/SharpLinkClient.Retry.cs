@@ -172,8 +172,14 @@ internal sealed partial class SharpLinkClient
                     continue;
                 }
 
-                await DelayForRetryOrAdmissionAsync(
-                    delay, control.Deadline, cancellationToken).ConfigureAwait(false);
+                if (!control.Deadline.HasValue)
+                    await DelayUntimedRetryAsync(delay, cancellationToken).ConfigureAwait(false);
+                else if (!await DelayRetryWithDeadlineAsync(delay, control.Deadline, cancellationToken)
+                             .ConfigureAwait(false))
+                {
+                    // The wait already retired its private sources. Publish the terminal only here.
+                    throw CreateDeadlineExceededException();
+                }
                 EnsureLogicalCallProgress(control);
             }
 
