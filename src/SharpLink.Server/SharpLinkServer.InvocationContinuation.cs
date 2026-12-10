@@ -162,6 +162,9 @@ internal sealed partial class SharpLinkServer
                     request.Arguments, output: null, invokeToken, callContext, out var acknowledgementHandoff,
                     allowMetricsHandoff: false, request.RpcDeadline, request.Metadata,
                     allowScopedContinuation: handoff.Enabled && method.Kind == RpcMethodKind.Unary &&
+                        callContext is not (null or SharpLinkServerInvocationContext),
+                    allowRuntimeScopedContinuation: handoff.MayDeferRuntimeScope &&
+                        method.Kind == RpcMethodKind.Unary && !supportsCooperativeCancellation &&
                         callContext is not (null or SharpLinkServerInvocationContext));
                 var scope = acknowledgementHandoff.DeferredServiceScope;
                 if (scope.Context is not null || !TryConsumeCompletedDispatch(invokeTask))
@@ -181,21 +184,23 @@ internal sealed partial class SharpLinkServer
                         }
                         throw;
                     }
-                    if (scope.Context is { } scopeContext)
+                    if ((scope.Context is not null ||
+                         (acknowledgementHandoff.HasRuntimeCallScope && !invokeTask.IsCompleted)) &&
+                        ExecutionContext.Capture() is { } readyContext)
                     {
-                        if (ExecutionContext.Capture() is { } readyContext)
-                        {
+                        if (scope.Context is { } scopeContext)
                             callState.DeferServiceScope(scope.Lease, scopeContext);
-                            callState.ArmDetachedResponse();
-                            handoff.State = callState;
-                            callState.PrepareReadyInvocation(
-                                invokeTask, connection, requestCancellationMap, writer: null, packet: default,
-                                requestOwner, request.Metadata, method, invokeToken, readyContext, callContext);
-                            handoff.ReadyInvocation = true;
-                            return ValueTask.CompletedTask;
-                        }
-                        invokeTask = RestoreDeferredServiceScope(invokeTask, scope.Lease, scopeContext);
+                        // Even without a payload, the physical ACK waits for invocation and scope cleanup.
+                        callState.ArmDetachedResponse();
+                        handoff.State = callState;
+                        callState.PrepareReadyInvocation(
+                            invokeTask, connection, requestCancellationMap, writer: null, packet: default,
+                            requestOwner, request.Metadata, method, invokeToken, readyContext, callContext);
+                        handoff.ReadyInvocation = true;
+                        return ValueTask.CompletedTask;
                     }
+                    if (scope.Context is { } fallbackScopeContext)
+                        invokeTask = RestoreDeferredServiceScope(invokeTask, scope.Lease, fallbackScopeContext);
                     if (handoff.Enabled && method.Kind == RpcMethodKind.ServerStreaming && !invokeTask.IsCompleted)
                     {
                         // The inner no-return continuation still owns the terminal, heap permit
