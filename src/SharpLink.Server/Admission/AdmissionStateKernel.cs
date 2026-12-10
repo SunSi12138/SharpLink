@@ -307,7 +307,8 @@ internal sealed class AdmissionStateKernel : IAsyncDisposable
     internal AdmissionRuleStateBinding AcquireRuleState(
         AdmissionRuleStateKey key,
         SharpLinkAdmissionRuleOptions options,
-        string scope)
+        string scope,
+        bool mayComposeStaticSlots = false)
     {
         lock (_registryGate)
         {
@@ -318,7 +319,7 @@ internal sealed class AdmissionStateKernel : IAsyncDisposable
             var rate = options.RateLimit is not null
                 ? AcquireCompatibleRateLocked(key, options)
                 : null;
-            var runtime = AdmissionRuleRuntime.CreateBound(concurrency, rate, scope);
+            var runtime = AdmissionRuleRuntime.CreateBound(concurrency, rate, scope, mayComposeStaticSlots);
             return new AdmissionRuleStateBinding(key, runtime, concurrency, rate);
         }
     }
@@ -329,7 +330,8 @@ internal sealed class AdmissionStateKernel : IAsyncDisposable
         AdmissionRuleRuntime? sourceRuntime,
         string scope,
         List<AdmissionConcurrencyResize> resizes,
-        List<AdmissionRateTransition> rateTransitions)
+        List<AdmissionRateTransition> rateTransitions,
+        bool mayComposeStaticSlots = false)
     {
         lock (_registryGate)
         {
@@ -377,7 +379,7 @@ internal sealed class AdmissionStateKernel : IAsyncDisposable
                 rateTransitions.Add(new AdmissionRateTransition(sourceRate, null));
             }
 
-            var runtime = AdmissionRuleRuntime.CreateBound(concurrency, rate, scope);
+            var runtime = AdmissionRuleRuntime.CreateBound(concurrency, rate, scope, mayComposeStaticSlots);
             return new AdmissionRuleStateBinding(key, runtime, concurrency, rate);
         }
     }
