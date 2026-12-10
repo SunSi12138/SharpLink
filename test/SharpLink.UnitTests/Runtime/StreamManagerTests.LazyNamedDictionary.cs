@@ -46,21 +46,27 @@ public partial class StreamManagerTests
     }
 
     [Test]
-    public async Task FirstNamedRouteMustMaterializeDictionaryAndKeepNamedIdentity()
+    public async Task FirstInputRouteStaysInlineAndKeepsItsIdentityWhenPromoted()
     {
         var manager = new StreamManager();
         var defaultStream = new RecordingDispatcher();
-        var named = new RecordingDispatcher();
+        var first = new RecordingDispatcher();
+        var sibling = new RecordingDispatcher();
         manager.Register(7003, 0, defaultStream);
         var routes = NamedDictionaryRoutes(manager, 7003);
         NamedDictionaryEnsure(!NamedDictionaryExists(routes), "pre-named registry was not lazy");
-        manager.Register(7003, 7, named);
-        NamedDictionaryEnsure(NamedDictionaryExists(routes), "nonzero route did not create its map");
+        manager.Register(7003, 1, first);
+        NamedDictionaryEnsure(!NamedDictionaryExists(routes), "a single generated input created a dictionary");
+        await manager.DispatchChunkAsync(7003, 1, new ReadOnlySequence<byte>(new byte[] { 1 }));
+        manager.Register(7003, 7, sibling);
+        NamedDictionaryEnsure(NamedDictionaryExists(routes), "a second named route did not create its map");
+        await manager.DispatchChunkAsync(7003, 1, new ReadOnlySequence<byte>(new byte[] { 1 }));
         await manager.DispatchChunkAsync(7003, 7, new ReadOnlySequence<byte>(new byte[] { 7 }));
         await manager.DispatchChunkAsync(7003, 0, new ReadOnlySequence<byte>(new byte[] { 0 }));
-        NamedDictionaryEnsure(named.DispatchCount == 1 && defaultStream.DispatchCount == 1,
-            "mixed default/named route identities changed");
+        NamedDictionaryEnsure(first.DispatchCount == 2 && sibling.DispatchCount == 1 && defaultStream.DispatchCount == 1,
+            "promotion changed a default or named route identity");
         manager.Unregister(7003, 7);
+        manager.Unregister(7003, 1);
         manager.Unregister(7003, 0);
         manager.AssertAccountingInvariant();
     }
@@ -141,8 +147,8 @@ public partial class StreamManagerTests
     private static bool NamedDictionaryExists(object routes)
     {
         var field = routes.GetType().GetField(
-            "_byStreamId", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        return field.GetValue(routes) is not null;
+            "_namedRoutes", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        return field.GetValue(routes) is System.Collections.IDictionary;
     }
 
     private static void NamedDictionaryEnsure(bool condition, string message)

@@ -10,9 +10,9 @@ internal sealed partial class SharpLinkClient
         Task connectTask;
         lock (_stateGate)
         {
-            if (State == SharpLinkConnectionState.Ready)
+            if (DialPhase == ClientDialPhase.Ready)
                 return ValueTask.CompletedTask;
-            if (State is SharpLinkConnectionState.Draining or SharpLinkConnectionState.Stopped ||
+            if (DialPhase is ClientDialPhase.Draining or ClientDialPhase.Stopped ||
                 _shutdownCts.IsCancellationRequested)
             {
                 return ValueTask.FromException(CreateConnectionClosedException("Client has stopped."));
@@ -24,7 +24,7 @@ internal sealed partial class SharpLinkClient
                 if (_reconnectTask is { IsCompleted: false })
                     return new ValueTask(WaitForPublishedReadinessAsync(1, cancellationToken).AsTask());
 
-                TransitionTo(SharpLinkConnectionState.Connecting);
+                TransitionTo(ClientDialPhase.Connecting);
                 // The initialization attempt belongs to the client. A caller may cancel only its
                 // WaitAsync below; shutdown remains the operation's lifetime boundary.
                 _connectTask = ConnectInitialAsync(CancellationToken.None);
@@ -66,7 +66,7 @@ internal sealed partial class SharpLinkClient
                 }
             }
             if (!_shutdownCts.IsCancellationRequested)
-                TransitionTo(SharpLinkConnectionState.Faulted);
+                TransitionTo(ClientDialPhase.Faulted);
             if (cleanupExceptions is not null)
             {
                 cleanupExceptions.Insert(0, connectException);
@@ -117,7 +117,7 @@ internal sealed partial class SharpLinkClient
             lock (_poolGate)
             {
                 if (_shutdownCts.IsCancellationRequested ||
-                    State is SharpLinkConnectionState.Stopped)
+                    DialPhase is ClientDialPhase.Stopped)
                 {
                     poolException = CreateConnectionClosedException("Client stopped while connecting.");
                 }
@@ -244,7 +244,7 @@ internal sealed partial class SharpLinkClient
                 _readyTimestamp = _runtimeContext.TimeProvider.GetTimestamp();
                 _hasReconnectReadyTimestamp = true;
             }
-            TransitionTo(SharpLinkConnectionState.Ready);
+            TransitionTo(ClientDialPhase.Ready);
         }
     }
 

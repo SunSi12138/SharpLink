@@ -118,16 +118,25 @@ internal static class RpcSessionExtensions
             CancellationToken cancellationToken = default)
         {
             ArgumentNullException.ThrowIfNull(exception);
-            return SendErrorFrameWithBackpressureAsync(
+            return session.SendRpcErrorWithBackpressureAsync(
+                requestId, exception.Code, exception.DetailCode, exception.Message, cancellationToken);
+        }
+
+        internal ValueTask SendRpcErrorWithBackpressureAsync(
+            long requestId,
+            SharpLinkErrorCode code,
+            ushort detailCode,
+            string message,
+            CancellationToken cancellationToken = default)
+            => SendErrorFrameWithBackpressureAsync(
                 session,
                 ProtocolV2FrameType.Response,
                 requestId,
-                exception.Code,
-                exception.DetailCode,
-                exception.Message,
+                code,
+                detailCode,
+                message,
                 GetMaxErrorMessageBytes(session),
                 cancellationToken);
-        }
 
         /// <summary>Sends a negotiated protocol cancellation for one active request.</summary>
         /// <param name="requestId">The non-zero request identifier to cancel.</param>
@@ -276,7 +285,9 @@ internal static class RpcSessionExtensions
         internal void SendWindowUpdate(long requestId, ushort streamId, int credit)
         {
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(credit);
-            var writer = session.RentFrameWriter();
+            var writer = session.RuntimeContext.Buffers.RentForKnownFrame(
+                checked(ProtocolV2Constants.HeaderBytes + session.NegotiatedMaxFramePayloadBytes),
+                ProtocolV2Constants.HeaderBytes + sizeof(ushort) + sizeof(uint));
             var ownsWriter = true;
             try
             {

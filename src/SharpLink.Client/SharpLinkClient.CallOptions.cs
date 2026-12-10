@@ -153,40 +153,87 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private async ValueTask DelayForRetryOrAdmissionAsync(
-        TimeSpan delay,
-        RpcDeadline deadline,
-        CancellationToken cancellationToken)
+    private ValueTask DelayUntimedRetryAsync(TimeSpan delay, CancellationToken cancellationToken)
+        => delay <= SharpLinkTimer.MaximumDelay
+            ? DelaySingleUntimedRetryAsync(delay, cancellationToken)
+            : DelayRetryInSlicesAsync(delay, cancellationToken);
+
+    private async ValueTask DelaySingleUntimedRetryAsync(TimeSpan delay, CancellationToken cancellationToken)
     {
+        // The relative delay is itself the only wait. Own the linked lifetime
+        // here instead of waiting through separate slicing and deadline frames.
         if (_shutdownCts.IsCancellationRequested)
             throw CreateConnectionClosedException("Client has stopped.");
-
-        var shutdownToken = _shutdownCts.Token;
-        var timeProvider = _runtimeContext.TimeProvider;
-        // With no independent caller cancellation, a single timed system-clock slice
-        // can use the shutdown token directly without changing the timer's arbitration.
-        using var linkedCancellation = !cancellationToken.CanBeCanceled && deadline.HasValue &&
-            delay.Ticks >= TimeSpan.TicksPerMillisecond && delay <= SharpLinkTimer.MaximumDelay &&
-            ReferenceEquals(timeProvider, TimeProvider.System)
-            ? null
-            : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, shutdownToken);
+        // A truly pending single relative timer already registers once on the shutdown token.
+        // Keep edge cases with caller cancellation or a sub-ms delay on the linked lifetime.
+        using var linkedCancellation = cancellationToken.CanBeCanceled || delay.Ticks < TimeSpan.TicksPerMillisecond
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdownCts.Token)
+            : null;
         try
         {
-            if (!await SharpLinkTimer.DelayAsync(
-                    delay,
-                    deadline,
-                    timeProvider,
-                    linkedCancellation is null ? shutdownToken : linkedCancellation.Token).ConfigureAwait(false))
-            {
-                throw CreateDeadlineExceededException();
-            }
+            await Task.Delay(delay, _runtimeContext.TimeProvider, linkedCancellation?.Token ?? _shutdownCts.Token)
+                .ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (
-            _shutdownCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (WasRetryDelayStoppedByClient(cancellationToken))
         {
             throw CreateConnectionClosedException("Client has stopped.");
         }
     }
+
+    private async ValueTask DelayRetryInSlicesAsync(TimeSpan delay, CancellationToken cancellationToken)
+    {
+        using var linkedCancellation = LinkRetryDelayCancellation(cancellationToken);
+        try
+        {
+            await SharpLinkTimer.DelayAsync(delay, _runtimeContext.TimeProvider, linkedCancellation.Token)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (WasRetryDelayStoppedByClient(cancellationToken))
+        {
+            throw CreateConnectionClosedException("Client has stopped.");
+        }
+    }
+
+    private async Task<bool> DelayRetryWithDeadlineAsync(
+        TimeSpan delay, RpcDeadline deadline, CancellationToken cancellationToken)
+    {
+        if (_shutdownCts.IsCancellationRequested)
+            throw CreateConnectionClosedException("Client has stopped.");
+
+        var timeProvider = _runtimeContext.TimeProvider;
+        var useOwnedSignal = deadline.HasValue && !cancellationToken.CanBeCanceled &&
+            ReferenceEquals(timeProvider, TimeProvider.System) &&
+            delay.Ticks >= TimeSpan.TicksPerMillisecond && delay <= SharpLinkTimer.MaximumDelay;
+        var shutdownToken = _shutdownCts.Token;
+        // Without independent caller cancellation, shutdown is already the complete wait lifetime.
+        // The timer still owns and retires its separate physical-delay cancellation source.
+        using var linkedCancellation = useOwnedSignal
+            ? null
+            : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, shutdownToken);
+        var waitToken = linkedCancellation?.Token ?? shutdownToken;
+        try
+        {
+            var wait = useOwnedSignal
+                ? SharpLinkTimer.DelaySingleOwnedWithDeadlineAsync(delay, deadline, timeProvider, waitToken)
+                : SharpLinkTimer.DelayAsync(delay, deadline, timeProvider, waitToken);
+            return await wait.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (WasRetryDelayStoppedByClient(cancellationToken))
+        {
+            throw CreateConnectionClosedException("Client has stopped.");
+        }
+    }
+
+    private CancellationTokenSource LinkRetryDelayCancellation(CancellationToken cancellationToken)
+    {
+        if (_shutdownCts.IsCancellationRequested)
+            throw CreateConnectionClosedException("Client has stopped.");
+
+        return CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdownCts.Token);
+    }
+
+    private bool WasRetryDelayStoppedByClient(CancellationToken cancellationToken)
+        => _shutdownCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested;
 
     private static SharpLinkException CreateDeadlineExceededException()
         => new(SharpLinkErrorCode.DeadlineExceeded, "Request deadline exceeded.");
@@ -231,5 +278,6 @@ internal sealed partial class SharpLinkClient
         SharpLinkClientStreamModuleLeaseOwner? InputLifetime = null)
     {
         internal NStudyPreparedSite SiteForDispatch => PreparedSite ?? NStudyPreparedSite.Unprepared;
+        internal RpcGeneratedUnaryInterceptors? TypedInterceptors { get; init; }
     }
 }

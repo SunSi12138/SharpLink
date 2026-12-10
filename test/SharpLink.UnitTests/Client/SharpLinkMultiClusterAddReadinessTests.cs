@@ -63,7 +63,7 @@ public sealed class SharpLinkMultiClusterAddReadinessTests : SharpLinkMultiClust
 
             bootstrapTransport.ReleaseDispose();
             await bootstrapShutdown.WaitAsync(completionTimeout.Token);
-            Ensure(bootstrap.State == SharpLinkConnectionState.Stopped &&
+            Ensure(bootstrap.ClusterState == SharpLinkClusterState.Stopped &&
                    bootstrapTransport.DisposeCount == 1 && bootstrapTransport.DisposeCompleted.Task.IsCompletedSuccessfully,
                 "the original retirement must finish child and factory disposal exactly once before coordinator Stop");
             Ensure(bootstrapTransport.OutputCompletion.IsCompleted && !bootstrapTransport.OutputCompletion.IsFaulted,

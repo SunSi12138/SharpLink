@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
+using SharpLink.Abstractions;
 using SharpLink.Client;
 using SharpLink.Sdk;
 using SharpLink.UnitTests.Runtime;
@@ -125,7 +126,7 @@ public sealed class SharpLinkClientRetryBehaviorTests
         Ensure(await fallbackTask == 23, "ordinary builder forwards result");
     }
 
-    [AsyncMethodBuilder(typeof(RetryValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(CollectibleAwarePoolingAsyncValueTaskMethodBuilder<>))]
     private static async ValueTask<int> ProbeRetryBuilderAsync<TRequest>(TRequest request, Task<int> pending)
     {
         var result = await pending.ConfigureAwait(false);
@@ -161,9 +162,14 @@ public sealed class SharpLinkClientRetryBehaviorTests
         Ensure(!await deadlineTransport.Connection.TryWaitForSentPacket(
             ProtocolV2FrameType.Request, TimeSpan.FromMilliseconds(100)), "deadline no second request");
 
+        var cancellationProvider = new ManualTimeProvider();
         var cancellationTransport = new TestClientTransportFactory();
-        await using var cancellationClient = CreateRetryClient(
-            cancellationTransport, policy: null, maxAttempts: 2, initialBackoff: TimeSpan.FromSeconds(1));
+        await using var cancellationClient = ClientBuilderTestHelper.Build(cancellationTransport, builder =>
+        {
+            builder.UseTimeProvider(cancellationProvider);
+            builder.DisableRequestTimeout();
+            ConfigureRetry(builder, RetryOptions(2, TimeSpan.FromSeconds(1)));
+        });
         await cancellationClient.ConnectAsync();
         var cancellationSite = await ClientInvokerTestHelper.PrepareAsync(cancellationClient, cancellationTransport);
         using var cancellation = new CancellationTokenSource();
@@ -171,89 +177,115 @@ public sealed class SharpLinkClientRetryBehaviorTests
             cancellationClient, cancellationToken: cancellation.Token, prepared: cancellationSite).AsTask();
         var cancellationRequest = await WaitForBoundRequestAsync(cancellationTransport, slot: 0);
         await InjectErrorAsync(cancellationTransport, cancellationRequest, SharpLinkErrorCode.Unavailable);
+        Ensure(SpinWait.SpinUntil(() => cancellationProvider.EarliestTimerTimestamp == TimeSpan.TicksPerSecond,
+            TimeSpan.FromSeconds(2)) && !cancellationInvocation.IsCompleted,
+            "untimed single-slice retry must have an armed delay before cancellation");
         cancellation.Cancel();
         await EnsureThrows<OperationCanceledException>(cancellationInvocation);
+        Ensure(SpinWait.SpinUntil(() => cancellationProvider.EarliestTimerTimestamp > TimeSpan.TicksPerSecond,
+            TimeSpan.FromSeconds(2)), "cancellation must retire the original delay timer");
         Ensure(!await cancellationTransport.Connection.TryWaitForSentPacket(
             ProtocolV2FrameType.Request, TimeSpan.FromMilliseconds(100)), "cancel no second request");
 
-        await VerifyTimedSystemRetryWaitObservesIndependentCallerCancellationAsync();
+        await VerifyTimedRetryCallerCancellationAsync();
     }
 
     [Test]
     public async Task ClientStopShouldCancelCustomRetryBackoffPromptly()
     {
-        var transport = new TestClientTransportFactory();
-        var policy = new DelayingRetryPolicy(TimeSpan.MaxValue);
-        await using var client = CreateRetryClient(transport, policy, maxAttempts: 2);
-        await client.ConnectAsync();
-        var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
+        foreach (var delay in new[] { TimeSpan.FromSeconds(1), TimeSpan.MaxValue })
+        {
+            var clock = new ManualTimeProvider();
+            var transport = new TestClientTransportFactory();
+            var policy = new DelayingRetryPolicy(delay);
+            await using var client = ClientBuilderTestHelper.Build(transport, builder =>
+            {
+                builder.UseTimeProvider(clock);
+                builder.DisableRequestTimeout();
+                ConfigureRetry(builder, RetryOptions(2, TimeSpan.Zero));
+                builder.UseRetry(policy);
+            });
+            await client.ConnectAsync();
+            var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
 
-        var invocation = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared: prepared).AsTask();
-        var request = await WaitForBoundRequestAsync(transport, slot: 0);
-        await InjectErrorAsync(transport, request, SharpLinkErrorCode.Unavailable);
-        await policy.EvaluationStarted.WaitAsync(TimeSpan.FromSeconds(2));
+            var invocation = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared: prepared).AsTask();
+            var request = await WaitForBoundRequestAsync(transport, slot: 0);
+            await InjectErrorAsync(transport, request, SharpLinkErrorCode.Unavailable);
+            await policy.EvaluationStarted.WaitAsync(TimeSpan.FromSeconds(2));
+            if (delay != TimeSpan.MaxValue)
+            {
+                Ensure(SpinWait.SpinUntil(() => clock.EarliestTimerTimestamp == delay.Ticks,
+                    TimeSpan.FromSeconds(2)) && !invocation.IsCompleted, "single-slice delay is armed before stop");
+            }
 
-        var stoppedAt = Stopwatch.GetTimestamp();
-        var stop = client.StopAsync().AsTask();
-        var exception = await EnsureThrows<SharpLinkException>(
-            invocation.WaitAsync(TimeSpan.FromSeconds(2)));
-        await stop.WaitAsync(TimeSpan.FromSeconds(2));
+            var stoppedAt = Stopwatch.GetTimestamp();
+            var stop = client.StopAsync().AsTask();
+            var exception = await EnsureThrows<SharpLinkException>(
+                invocation.WaitAsync(TimeSpan.FromSeconds(2)));
+            await stop.WaitAsync(TimeSpan.FromSeconds(2));
 
-        Ensure(exception.Code == SharpLinkErrorCode.ConnectionClosed, "stopped retry backoff error code");
-        Ensure(Stopwatch.GetElapsedTime(stoppedAt) < TimeSpan.FromSeconds(1),
-            "client stop must cancel the custom retry backoff promptly");
+            Ensure(exception.Code == SharpLinkErrorCode.ConnectionClosed, "stopped retry backoff error code");
+            Ensure(Stopwatch.GetElapsedTime(stoppedAt) < TimeSpan.FromSeconds(1),
+                "client stop must cancel the custom retry backoff promptly");
+            await clock.WaitForTimersDrainedAsync().WaitAsync(TimeSpan.FromSeconds(2));
+            Ensure(!await transport.Connection.TryWaitForSentPacket(
+                ProtocolV2FrameType.Request, TimeSpan.FromMilliseconds(100)), "stopping must not emit a retry");
+        }
 
-        await VerifyTimedSystemRetryWaitHonorsDeadlineAndClientShutdownAsync();
+        await VerifyTimedRetryShutdownAndDeadlineAsync();
     }
 
-    private static async Task VerifyTimedSystemRetryWaitHonorsDeadlineAndClientShutdownAsync()
+    private static async Task VerifyTimedRetryShutdownAndDeadlineAsync()
     {
         var clock = TimeProvider.System;
         await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory(),
             builder => builder.UseTimeProvider(clock));
-        var backoff = TimeSpan.FromSeconds(30);
+        var delay = TimeSpan.FromSeconds(30);
+        var expiresFirst = RpcDeadline.Create(TimeSpan.FromMilliseconds(50), clock);
+        Ensure(!await WaitForTimedRetryAsync(client, delay, expiresFirst, CancellationToken.None)
+                .WaitAsync(TimeSpan.FromSeconds(5)),
+            "the original absolute deadline must win over a longer Retry delay");
 
-        var deadline = RpcDeadline.Create(TimeSpan.FromMilliseconds(50), clock);
-        var deadlineError = await EnsureThrows<SharpLinkException>(
-            WaitForRetryAsync(client, backoff, deadline, CancellationToken.None).AsTask()
-                .WaitAsync(TimeSpan.FromSeconds(5)));
-        Ensure(deadlineError.Code == SharpLinkErrorCode.DeadlineExceeded,
-            "the independent deadline must wake the retry before the longer backoff");
+        var longDeadline = RpcDeadline.Create(TimeSpan.FromMinutes(1), clock);
+        var waits = new Task<bool>[24];
+        for (var i = 0; i < waits.Length; i++)
+        {
+            waits[i] = WaitForTimedRetryAsync(client, delay, longDeadline, CancellationToken.None);
+            Ensure(!waits[i].IsCompleted, "each timed Retry must be pending before shutdown");
+        }
 
-        var laterDeadline = RpcDeadline.Create(TimeSpan.FromMinutes(1), clock);
-        var waiting = WaitForRetryAsync(client, backoff, laterDeadline, CancellationToken.None);
-        Ensure(!waiting.IsCompleted, "the eligible timed retry must be waiting when the client stops");
         var stopping = client.StopAsync().AsTask();
-        var shutdownError = await EnsureThrows<SharpLinkException>(
-            waiting.AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
+        foreach (var wait in waits)
+        {
+            var error = await EnsureThrows<SharpLinkException>(wait.WaitAsync(TimeSpan.FromSeconds(5)));
+            Ensure(error.Code == SharpLinkErrorCode.ConnectionClosed,
+                "shutdown must remain ConnectionClosed for every pending Retry delay");
+        }
         await stopping.WaitAsync(TimeSpan.FromSeconds(5));
-        Ensure(shutdownError.Code == SharpLinkErrorCode.ConnectionClosed,
-            "shutdown during the retry must keep the ConnectionClosed outcome");
 
-        var stoppedError = await EnsureThrows<SharpLinkException>(
-            WaitForRetryAsync(client, backoff, deadline, CancellationToken.None).AsTask());
-        Ensure(stoppedError.Code == SharpLinkErrorCode.ConnectionClosed,
-            "a client already stopped at entry must retain priority over an expired deadline");
+        var stopped = await EnsureThrows<SharpLinkException>(
+            WaitForTimedRetryAsync(client, delay, expiresFirst, CancellationToken.None));
+        Ensure(stopped.Code == SharpLinkErrorCode.ConnectionClosed,
+            "a client already stopped at Retry entry still takes precedence over an expired deadline");
     }
 
-    private static async Task VerifyTimedSystemRetryWaitObservesIndependentCallerCancellationAsync()
+    private static async Task VerifyTimedRetryCallerCancellationAsync()
     {
         var clock = TimeProvider.System;
         await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory(),
             builder => builder.UseTimeProvider(clock));
-        var deadline = RpcDeadline.Create(TimeSpan.FromMinutes(1), clock);
         using var caller = new CancellationTokenSource();
-        var waiting = WaitForRetryAsync(client, TimeSpan.FromSeconds(30), deadline, caller.Token);
-        Ensure(!waiting.IsCompleted, "the retry must wait before the caller cancels");
+        var deadline = RpcDeadline.Create(TimeSpan.FromMinutes(1), clock);
+        var wait = WaitForTimedRetryAsync(client, TimeSpan.FromSeconds(30), deadline, caller.Token);
+        Ensure(!wait.IsCompleted, "independently cancellable timed Retry must be waiting");
         caller.Cancel();
-        var canceled = await EnsureThrows<OperationCanceledException>(
-            waiting.AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
+        var canceled = await EnsureThrows<OperationCanceledException>(wait.WaitAsync(TimeSpan.FromSeconds(5)));
         Ensure(canceled.CancellationToken.IsCancellationRequested,
-            "the independent caller must cancel its wait, rather than report a client shutdown");
+            "the caller cancellation path must remain distinct from client shutdown");
     }
 
-    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "DelayForRetryOrAdmissionAsync")]
-    private static extern ValueTask WaitForRetryAsync(SharpLinkClient client, TimeSpan delay,
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "DelayRetryWithDeadlineAsync")]
+    private static extern Task<bool> WaitForTimedRetryAsync(SharpLinkClient client, TimeSpan delay,
         RpcDeadline deadline, CancellationToken cancellationToken);
 
     [Test]
@@ -271,6 +303,19 @@ public sealed class SharpLinkClientRetryBehaviorTests
         var request = await WaitForBoundRequestAsync(transport, slot: 0);
         await InjectErrorAsync(transport, request, SharpLinkErrorCode.Unavailable);
         await policy.EvaluationStarted.WaitAsync(TimeSpan.FromSeconds(2));
+
+        // Retry policy evaluation can start after the result is set but before
+        // the receive loop releases the old attempt's capacity. A Pong from the
+        // same receive loop fences that cleanup without advancing retry backoff.
+        const long fenceTag = 0x52545259;
+        var timestamp = new byte[sizeof(long)];
+        BinaryPrimitives.WriteInt64LittleEndian(timestamp, fenceTag);
+        await transport.Connection.InjectFrameAsync(
+            ProtocolV2FrameType.Ping, ProtocolV2FrameFlags.None, 0, timestamp);
+        var pong = await transport.Connection.WaitForSentFrame(ProtocolV2FrameType.Pong)
+            .WaitAsync(TimeSpan.FromSeconds(2));
+        Ensure(BinaryPrimitives.ReadInt64LittleEndian(pong.Payload) == fenceTag,
+            "Pong must follow the retry attempt's response on the same receive loop");
 
         Ensure(client.ActiveClientCallCount == 0,
             "no connection-level attempt should remain active during retry backoff");
@@ -445,6 +490,26 @@ public sealed class SharpLinkClientRetryBehaviorTests
         Ensure(policy.LastOutcome.Kind == SharpLinkEndpointOutcomeKind.Success, "selected endpoint report outcome");
         Ensure(!await first.Connection.TryWaitForSentPacket(
             ProtocolV2FrameType.Request, TimeSpan.FromMilliseconds(100)), "rejected endpoint has no request");
+
+        client.UpdateRetryPolicy(RetryOptions(2, TimeSpan.Zero));
+        var deniesBothOnce = new RejectInitialAcquisitionsPolicy(denied: 2);
+        client.UpdateEndpointAdmissionPolicy(deniesBothOnce);
+        var retry = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared: prepared).AsTask();
+        var admitted = await WaitForBoundRequestAsync(first, slot: 0);
+        await first.Connection.InjectInt32ResponseAsync(unchecked((long)admitted.RequestId));
+        Ensure(await retry == 0 && deniesBothOnce.Acquires == 3 && deniesBothOnce.Reports == 1 &&
+            deniesBothOnce.ReportToken == 3 && deniesBothOnce.Outcome.ResponseObserved &&
+            deniesBothOnce.Outcome.Kind == SharpLinkEndpointOutcomeKind.Success,
+            "the first selection denies both candidates; only the admitted retry obtains a lease and reports");
+
+        var deniesEveryCandidate = new RejectInitialAcquisitionsPolicy(int.MaxValue);
+        client.UpdateEndpointAdmissionPolicy(deniesEveryCandidate);
+        var terminal = await EnsureThrows<SharpLinkException>(
+            ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared: prepared).AsTask());
+        Ensure(terminal.Code == SharpLinkErrorCode.Unavailable &&
+            terminal.Message == "No SharpLink endpoint connection is ready." &&
+            deniesEveryCandidate.Acquires == 4 && deniesEveryCandidate.Reports == 0,
+            "the two exhausted selections retain the original terminal error and never report a denied lease");
     }
 
     [Test]
@@ -489,6 +554,21 @@ public sealed class SharpLinkClientRetryBehaviorTests
             "each rejected call offers its first local error to the policy");
         Ensure(rejects.AcquireCount == 4 && rejects.ReportCount == 0,
             "rejected attempts never own a lease");
+
+        client.UpdateRetryPolicy(RetryOptions(2, TimeSpan.Zero));
+        var previousFailure = laterFailure;
+        for (var i = 0; i < 2; i++)
+        {
+            var defaultFailure = await EnsureThrows<SharpLinkException>(
+                ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared: prepared).AsTask());
+            Ensure(defaultFailure.Code == failure.Code && defaultFailure.Message == failure.Message &&
+                !ReferenceEquals(previousFailure, defaultFailure),
+                "each built-in exhaustion preserves the local terminal with a fresh exception");
+            previousFailure = defaultFailure;
+        }
+        Ensure(retry.Count == 2, "built-in retry must not consult the replaced policy");
+        Ensure(rejects.AcquireCount == 8 && rejects.ReportCount == 0,
+            "the built-in attempts also reject without acquiring a reportable lease");
         Ensure(client.ActiveClientCallCount == 0 && ((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0 &&
             !await transport.Connection.TryWaitForSentPacket(ProtocolV2FrameType.Request, TimeSpan.FromMilliseconds(100)),
             "local exhaustion releases the invocation without sending a request");
