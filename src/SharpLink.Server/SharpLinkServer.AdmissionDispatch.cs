@@ -524,7 +524,10 @@ internal sealed partial class SharpLinkServer
         try
         {
             var decision = await admissionTask.ConfigureAwait(false);
-            decision.Lease?.Dispose();
+            if (decision.HasBoundLogicalPermit)
+                callState.ReleaseBoundLogicalAdmission();
+            else
+                decision.Lease?.Dispose();
         }
         catch (OperationCanceledException)
         {
