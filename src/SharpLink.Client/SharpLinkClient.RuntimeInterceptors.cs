@@ -40,7 +40,10 @@ internal sealed partial class SharpLinkClient
         if (!method.IsInitialized || !MatchesTypedResult<TResult>(method.Descriptor))
             throw new ArgumentException("The typed result does not match the generated method shape.", nameof(method));
 
-        if (!registration.Descriptor.Methods.Any(candidate => candidate.Invocation == method.Descriptor))
+        // Matching wire facts are not an identity check across assembly load contexts.
+        // Validate even an empty sequence before it can clear this registration's route.
+        if (!ReferenceEquals(method.ContractType, registration.Descriptor.ContractType) ||
+            !registration.Descriptor.Methods.Any(candidate => candidate.Invocation == method.Descriptor))
             throw new ArgumentException("The binding does not belong to this local contract registration.", nameof(method));
 
         var stages = interceptors.ToArray();
