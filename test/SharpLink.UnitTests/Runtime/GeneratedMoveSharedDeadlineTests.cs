@@ -229,7 +229,18 @@ public sealed class GeneratedMoveSharedDeadlineTests
         source.SetResult();
         Ensure(await wait.WaitAsync(Watchdog), "the source must finish before this close race");
 
-        scope.Dispose();
+        Task close;
+        bool finishedUnderProviderLock;
+        lock (provider.CallbackState)
+        {
+            close = Task.Factory.StartNew(scope.Dispose, CancellationToken.None,
+                TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            finishedUnderProviderLock = close.Wait(Watchdog);
+        }
+        await close.WaitAsync(Watchdog);
+        Ensure(finishedUnderProviderLock,
+            "a custom timer may hold its supplied state without blocking the stream from closing");
+
         var changesAtClose = provider.FiniteChangeCount;
         provider.AdvanceWithoutRunningTimers(TimeSpan.FromSeconds(1));
         provider.FireCapturedCallback();
@@ -294,6 +305,7 @@ public sealed class GeneratedMoveSharedDeadlineTests
         internal int DisposeCount => Volatile.Read(ref _disposeCount);
         internal int CallbackCount => Volatile.Read(ref _callbackCount);
         internal int ActiveTimerCount => _inner.ActiveTimerCount;
+        internal object CallbackState => _callbackState ?? throw new InvalidOperationException("timer state not captured");
         public override long TimestampFrequency => _inner.TimestampFrequency;
         public override DateTimeOffset GetUtcNow() => _inner.GetUtcNow();
         public override long GetTimestamp() => _inner.GetTimestamp();

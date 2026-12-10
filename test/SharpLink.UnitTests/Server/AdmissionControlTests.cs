@@ -198,6 +198,41 @@ public sealed class AdmissionControlTests
         await disposeTask;
         Ensure(controller.ActivePermits == 0,
             "last permit release must complete the lazily-created drain waiter");
+
+        await VerifyDisposalWaitsForTheFinalQueueChargeAsync();
+    }
+
+    private static async Task VerifyDisposalWaitsForTheFinalQueueChargeAsync()
+    {
+        await using var kernel = new AdmissionStateKernel(TimeProvider.System);
+        bool first = kernel.TryReserveQueue(32, 2, 96, out _);
+        bool second = kernel.TryReserveQueue(64, 2, 96, out _);
+        try
+        {
+            Ensure(first && second, "the kernel must hold both queue reservations");
+            var draining = kernel.DisposeAsync().AsTask();
+            Ensure(!draining.IsCompleted && kernel.ActivePermits == 0 && kernel.QueuedBytes == 96,
+                "retained queue charges alone must block disposal");
+
+            kernel.ReleaseQueue(64);
+            second = false;
+            await Task.Yield();
+            Ensure(!draining.IsCompleted && kernel.QueuedCalls == 1 && kernel.QueuedBytes == 32,
+                "the first release cannot complete the drain while another real charge remains");
+
+            kernel.ReleaseQueue(32);
+            first = false;
+            await draining.WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(kernel.QueuedCalls == 0 && kernel.QueuedBytes == 0,
+                "the last charge must complete the lazily-created queue drain waiter");
+        }
+        finally
+        {
+            if (second)
+                kernel.ReleaseQueue(64);
+            if (first)
+                kernel.ReleaseQueue(32);
+        }
     }
 
     [Test]
@@ -587,6 +622,77 @@ public sealed class AdmissionControlTests
         first.Lease!.Dispose();
         Ensure(controller.ActivePermits == 0,
             "the independently held permit must remain releasable after the timeout");
+
+        await VerifyGrantIsReturnedAfterDeadlineClockFaultAsync();
+    }
+
+    private static async Task VerifyGrantIsReturnedAfterDeadlineClockFaultAsync()
+    {
+        var provider = new GrantedWaitClock();
+        var options = QueuedConcurrencyOptions(TimeSpan.FromSeconds(5));
+        await using var controller = SharpLinkAdmissionController.Create(options, [], provider);
+        var limiter = controller.GlobalConcurrencyStateForTests!;
+        var context = CreateContext();
+        using var holder = (await controller.AcquireAsync(context, 1, allowQueue: false, CancellationToken.None)).Lease
+            ?? throw new InvalidOperationException("The original holder must occupy the only physical permit.");
+        var pending = controller.AcquireAsync(context, 64, allowQueue: true, CancellationToken.None).AsTask();
+        Ensure(!pending.IsCompleted && controller.QueuedCalls == 1 && controller.QueuedBytes == 64 &&
+            limiter.ActiveCount == 1 && limiter.WaitingCount == 1 && provider.ActiveTimers == 1,
+            "the wait must initialize its timer and enter the real concurrency limiter queue");
+
+        bool sawRawGrant = false;
+        provider.FailNextTimestamp(() => sawRawGrant = limiter.ActiveCount == 1 && limiter.WaitingCount == 0);
+        holder.Dispose();
+        Exception? observed = null;
+        try
+        {
+            _ = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        catch (InvalidOperationException exception)
+        {
+            observed = exception;
+        }
+
+        Ensure(sawRawGrant && ReferenceEquals(observed, provider.Failure),
+            "the deadline clock failure must occur after the real grant and retain the exception instance");
+        Ensure(controller.ActivePermits == 0 && controller.QueuedCalls == 0 && controller.QueuedBytes == 0 &&
+            limiter.WaitingCount == 0 && provider.ActiveTimers == 0,
+            "the fault must return the queue charge and timer without creating an admission lease");
+        Ensure(limiter.ActiveCount == 0,
+            "a deadline clock fault after a real grant must release the physical permit");
+
+        using (var recovered = (await controller.AcquireAsync(context, 1, allowQueue: false, CancellationToken.None)).Lease)
+        {
+            Ensure(recovered is not null && controller.ActivePermits == 1 && limiter.ActiveCount == 1,
+                "the same limiter must admit another call without waiting");
+        }
+        Ensure(controller.ActivePermits == 0 && limiter.ActiveCount == 0,
+            "the recovery call must release its permit normally");
+    }
+
+    private sealed class GrantedWaitClock : TimeProvider
+    {
+        private readonly ManualTimeProvider _clock = new();
+        private Action? _observeFault;
+        internal InvalidOperationException Failure { get; } = new("post-grant deadline timestamp failure");
+        internal int ActiveTimers => _clock.ActiveTimerCount;
+
+        internal void FailNextTimestamp(Action observeFault) => Volatile.Write(ref _observeFault, observeFault);
+
+        public override long TimestampFrequency => _clock.TimestampFrequency;
+
+        public override long GetTimestamp()
+        {
+            if (Interlocked.Exchange(ref _observeFault, null) is { } observeFault)
+            {
+                observeFault();
+                throw Failure;
+            }
+            return _clock.GetTimestamp();
+        }
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+            => _clock.CreateTimer(callback, state, dueTime, period);
     }
 
     [Test]
