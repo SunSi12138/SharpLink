@@ -27,6 +27,7 @@ public sealed class AdmissionDynamicRateTransitionCarryRegressionTests
             "same-cadence update must not replenish before the original ten-second cadence boundary");
         time.Advance(TimeSpan.FromTicks(1));
         await ConsumeAsync(replacement, 1);
+        await VerifyWaiterOwnershipAcrossRateViewsAsync(tokenBucket: true);
     }
 
     [Test]
@@ -81,6 +82,7 @@ public sealed class AdmissionDynamicRateTransitionCarryRegressionTests
 
         time.Advance(TimeSpan.FromSeconds(2.5));
         await ConsumeAsync(replacement, 1);
+        await VerifyWaiterOwnershipAcrossRateViewsAsync(tokenBucket: false);
     }
 
     [Test]
@@ -96,6 +98,91 @@ public sealed class AdmissionDynamicRateTransitionCarryRegressionTests
         time.Advance(TimeSpan.FromSeconds(1).Subtract(TimeSpan.FromTicks(1)));
         await EnsureRateRejectedAsync(program,
             "segment rounding must never make a one-second sliding-window permit expire one tick early");
+    }
+
+    private static async Task VerifyWaiterOwnershipAcrossRateViewsAsync(bool tokenBucket)
+    {
+        var time = new ManualTimeProvider();
+        var window = TimeSpan.FromSeconds(10);
+        var rule = new SharpLinkAdmissionRuleOptions();
+        if (tokenBucket)
+        {
+            rule.UseTokenBucket(rate =>
+            {
+                rate.TokenLimit = 1;
+                rate.TokensPerPeriod = 1;
+                rate.ReplenishmentPeriod = window;
+            });
+        }
+        else
+        {
+            rule.UseSlidingWindow(rate =>
+            {
+                rate.PermitLimit = 1;
+                rate.Window = window;
+                rate.SegmentsPerWindow = 2;
+            });
+        }
+
+        using var source = AdmissionRateState.Create(rule, time);
+        using (var initial = source.AttemptAcquire(1))
+            Ensure(initial.IsAcquired, "exhaust the original rate policy");
+
+        using var previousCaller = new CancellationTokenSource();
+        var previous = source.AcquireAsyncForAdmission(previousCaller.Token);
+        Ensure(!previous.IsCompleted && source.WaitingCount == 1, "the old caller must really queue");
+        time.Advance(window);
+        Ensure(previous.IsCompletedSuccessfully && source.RetainedLegacyWaitersForTests == 0,
+            "the grant must not enter the cache before consumption");
+        using (var result = await previous)
+            Ensure(result.IsAcquired, "the first caller gets the original rate grant");
+        Ensure(source.RetainedLegacyWaitersForTests == 1, "retain a complete and fenced node");
+
+        using var caller = new CancellationTokenSource();
+        var sourcePending = source.AcquireAsyncForAdmission(caller.Token);
+        var raw = source.AcquireAsync(1);
+        Ensure(ReferenceEquals(raw.AsTask(), raw.AsTask()),
+            "ordinary RateLimiter must keep its independent Task-backed contract");
+        Ensure(source.RetainedLegacyWaitersForTests == 0 && source.WaitingCount == 2,
+            "the second admission wait reuses the node and shares FIFO with the original entry");
+
+        using var successor = AdmissionRateState.Create(rule, time, source);
+        source.CommitTransitionTo(successor);
+        var next = successor.AcquireAsyncForAdmission(CancellationToken.None);
+        Ensure(!next.IsCompleted && successor.WaitingCount == 1 && successor.RetainedLegacyWaitersForTests == 0,
+            "the successor has its own queue and no inherited cache");
+        previousCaller.Cancel();
+        Ensure(!sourcePending.IsCompleted && !next.IsCompleted &&
+            source.WaitingCount == 2 && successor.WaitingCount == 1,
+            "the first caller's old registration must not touch either live waiter");
+
+        time.Advance(window);
+        Ensure(sourcePending.IsCompletedSuccessfully && !raw.IsCompleted && !next.IsCompleted &&
+            successor.TransitionDebtForDiagnostics == 1,
+            "the old grant stays first in its FIFO and still charges the successor's actual debt");
+        source.Dispose();
+        using (var rejected = await raw)
+            Ensure(!rejected.IsAcquired, "retiring the old policy rejects its own still-linked Task waiter");
+        using (var granted = await sourcePending)
+            Ensure(granted.IsAcquired && source.RetainedLegacyWaitersForTests == 0,
+                "late consumption still gets the old grant but cannot refill a retired cache");
+        Ensure(successor.WaitingCount == 1, "retirement must not detach the successor's wait");
+
+        time.Advance(window);
+        using (var granted = await next)
+            Ensure(granted.IsAcquired && successor.RetainedLegacyWaitersForTests == 1,
+                "the successor delivers its own next grant and only then caches its own node");
+        using var canceledCaller = new CancellationTokenSource();
+        var canceled = successor.AcquireAsyncForAdmission(canceledCaller.Token);
+        canceledCaller.Cancel();
+        try
+        {
+            using var unexpected = await canceled;
+            throw new InvalidOperationException("a canceled legacy waiter must not be granted");
+        }
+        catch (OperationCanceledException error) when (error.CancellationToken == canceledCaller.Token) { }
+        Ensure(successor.WaitingCount == 0 && successor.RetainedLegacyWaitersForTests == 0,
+            "a canceled delivery preserves its token without entering the pool");
     }
 
     private static AdmissionProgram CreateProgram(
