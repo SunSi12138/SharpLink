@@ -160,11 +160,18 @@ internal sealed partial class SharpLinkServer
                 var invokeTask = InvokeServiceAsync(
                     connection, session, facts, binding, callState, requestId,
                     request.Arguments, output: null, invokeToken, callContext, request.RpcDeadline, request.Metadata);
-                if (!invokeTask.IsCompletedSuccessfully)
+                if (!TryConsumeCompletedDispatch(invokeTask))
                 {
                     callState = EnsureTrackedCallState(
                         connection, callState, requestId, request.RpcDeadline,
                         serverLoopToken, moduleCancellation, requestCancellationMap);
+                    if (handoff.Enabled && method.Kind == RpcMethodKind.ServerStreaming && !invokeTask.IsCompleted)
+                    {
+                        // The inner no-return continuation still owns the terminal, heap permit
+                        // and physical output. Transfer only the read loop's receipt and scope.
+                        callState.ArmDetachedResponse();
+                        handoff.State = callState;
+                    }
                     return AwaitDispatchRpcNoReturnAsync(
                         invokeTask,
                         session,
@@ -270,7 +277,10 @@ internal sealed partial class SharpLinkServer
         var invocationHandoff = default(ServiceInvocationHandoff);
         try
         {
-            using var callContextScope = responseCallContext is null ? default : SharpLinkCallContext.Push(responseCallContext);
+            using var callContextScope = responseCallContext is null ? default :
+                SharpLinkCallContext.PushDirectUnary(responseCallContext,
+                    restoreRequestLogParent: handoff.HasRequestLogAmbient &&
+                        method.Kind == RpcMethodKind.Unary && responseCallContext is not SharpLinkServerInvocationContext);
             var invokeTask = InvokeServiceWithResponseHandoffAsync(
                 connection, session, facts, binding, callState, requestId,
                 request.Arguments, writer, invokeToken, responseCallContext, out invocationHandoff,
