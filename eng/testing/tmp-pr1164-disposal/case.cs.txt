@@ -1,0 +1,126 @@
+    [Test]
+    [NotInParallel]
+    [Arguments(false, false)]
+    [Arguments(true, false)]
+    [Arguments(false, true)]
+    public async Task TrackingFailureShouldStillConsumeTheScopeDisposalReceipt(bool acknowledgement, bool pendingHandler)
+    {
+        CallLifetimeProbe.Reset();
+        var tail = CallLifetimeProbe.ArmTail(fault: false, synchronousHandler: !pendingHandler);
+        var trackingError = new InvalidOperationException("isolated response tracking failure");
+        var disposalError = new InvalidOperationException("isolated late service disposal failure witness");
+        tail.TemporaryDisposalFailure = disposalError;
+        void ArmTrackingFailure()
+        {
+            if (acknowledgement || pendingHandler)
+                SharpLinkServer.TemporaryPostPublicationTrackingFailure = () => throw trackingError;
+            else
+                SharpLinkServer.TemporaryTrackingFailure = () => throw trackingError;
+        }
+        if (pendingHandler)
+            tail.TemporaryBeforeHandlerWait = ArmTrackingFailure;
+        else
+            tail.TemporaryBeforeDisposalWait = ArmTrackingFailure;
+        var mapper = new LeaseTailExceptionMapper();
+        using var logger = new TrackingFailureWitnessLogger(disposalError);
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        using var shutdown = new CancellationTokenSource();
+
+        var builder = SharpLinkServerBuilder.Create().UseExceptionMapper(mapper).UseLoggerFactory(logger)
+            .UseTcp(0, IPAddress.Loopback);
+        var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
+        await using var server = (SharpLinkServer)builder.Build();
+        var running = server.RunUntilStoppedAsync(shutdown.Token).AsTask();
+        await using var client = CreateClient(port);
+        await client.ConnectAsync(guard.Token);
+        var service = await client.PrepareTestServiceAsync<ICallLifetimeProbe>();
+        var con = ServerRegistryTestAccessor.ActiveConnections(server).Values.Single();
+
+        async Task InvokeAsync()
+        {
+            if (acknowledgement)
+                await service.TemporaryAcknowledgeWithoutCancellationAsync();
+            else
+                _ = await service.GetGatedInstanceIdAsync();
+        }
+
+        try
+        {
+            var invocation = InvokeAsync();
+            var before = await tail.HandlerEntered.Task.WaitAsync(guard.Token);
+            var requestId = con.LastAcceptedRequestId;
+            if (pendingHandler)
+                Ensure(!tail.DisposalEntered.Task.IsCompleted, "the actual payload handler must still be pending");
+            else
+            {
+                var during = await tail.DisposalEntered.Task.WaitAsync(guard.Token);
+                Ensure(ReferenceEquals(before, during) && !tail.ReleaseHandler.Task.IsCompleted,
+                    "a real running disposal must be the sole pending operation");
+            }
+            var observed = await mapper.Observed.Task.WaitAsync(guard.Token);
+            Ensure(ReferenceEquals(trackingError, observed.Error),
+                "the original tracking failure, not the late disposal failure, maps to the wire");
+            try
+            {
+                await invocation.WaitAsync(guard.Token);
+                throw new InvalidOperationException("expected the tracking error on the wire");
+            }
+            catch (SharpLinkException error)
+            {
+                Ensure(error.Code == SharpLinkErrorCode.FailedPrecondition,
+                    "keep the original mapped tracking error");
+            }
+            Ensure(!con.CallCancellations.TryGetValue(requestId, out _) &&
+                server.ActiveCallCountForDiagnostics == 1 && con.ActiveCalls == 1 &&
+                con.NStudyBindings.Snapshot().Users == 1,
+                "failed tracking removes its partial state but physical permit and binding remain owned");
+            Ensure(!logger.Late.Task.IsCompleted && CallLifetimeProbe.Disposed == 0,
+                "the real disposal has not yet faulted");
+            if (pendingHandler)
+            {
+                tail.ReleaseHandler.TrySetResult();
+                var during = await tail.DisposalEntered.Task.WaitAsync(guard.Token);
+                Ensure(ReferenceEquals(before, during) && con.ActiveCalls == 1 &&
+                    con.NStudyBindings.Snapshot().Users == 1,
+                    "the released handler can complete serialization before the same owner joins disposal");
+            }
+            tail.ReleaseDisposal.TrySetResult();
+            await logger.Late.Task.WaitAsync(guard.Token);
+            await WaitUntilAsync(() => con.ActiveCalls == 0 && con.NStudyBindings.Snapshot().Users == 0);
+            Ensure(CallLifetimeProbe.Disposed == 1 && logger.LateCount == 1,
+                "exactly one asynchronous physical disposal and one consumer logged its late fault");
+            Ensure(await service.GetInstanceIdAsync().AsTask().WaitAsync(guard.Token) == 2,
+                "the original TCP connection can still serve a sibling");
+            Ensure(ReferenceEquals(con, ServerRegistryTestAccessor.ActiveConnections(server).Values.Single()),
+                "the same physical connection recovers");
+        }
+        finally
+        {
+            SharpLinkServer.TemporaryTrackingFailure = null;
+            SharpLinkServer.TemporaryPostPublicationTrackingFailure = null;
+            tail.ReleaseHandler.TrySetResult();
+            tail.ReleaseDisposal.TrySetResult();
+            await shutdown.CancelAsync();
+            await IgnoreStopAsync(running);
+        }
+    }
+
+    private sealed class TrackingFailureWitnessLogger(Exception disposalError) : ILoggerFactory, ILogger
+    {
+        internal TaskCompletionSource Late { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int LateCount;
+        public ILogger CreateLogger(string categoryName) => this;
+        public void AddProvider(ILoggerProvider provider) => throw new NotSupportedException();
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Dispose() { }
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (!ReferenceEquals(disposalError, exception))
+                return;
+            Interlocked.Increment(ref LateCount);
+            Late.TrySetResult();
+        }
+    }
+
