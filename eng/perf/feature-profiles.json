@@ -19,13 +19,17 @@
       "meter": "off"
     },
     "tcp-unary-meter": {
-      "families": ["F10"],
+      "families": [
+        "F10"
+      ],
       "adapter": "prepared-unary",
       "meter": "on"
     },
     "tcp-named-stream-credit512": {
-      "families": ["F02", "F03"],
-      "reason": "Planned: needs a 512-byte negotiated dual-named wait witness and separate fixed-flow and steady-item allocation windows."
+      "families": [
+        "F02"
+      ],
+      "adapter": "named-credit512"
     }
   }
 }

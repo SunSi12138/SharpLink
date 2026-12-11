@@ -15,6 +15,11 @@ public static class Program
             return;
         }
 #endif
+        if (args.Length > 0 && string.Equals(args[0], "--rpc-feature-named-credit", StringComparison.Ordinal))
+        {
+            await RpcNamedCreditMatrixRunner.RunAsync(args[1..]);
+            return;
+        }
         if (args.Length > 0 && string.Equals(
             args[0], "--zstd-evidence", StringComparison.Ordinal))
         {

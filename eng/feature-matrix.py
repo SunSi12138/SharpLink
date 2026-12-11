@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -42,6 +43,16 @@ def make_plan(args):
         if "adapter" not in config:
             require(bool(config["reason"]), f"unavailable profile needs a reason: {name}")
             entry.update(state="not-run", reason=config["reason"])
+        elif config["adapter"] == "named-credit512":
+            entry.update(state="planned", adapter=config["adapter"], transport="tcp-loopback-two-process",
+                         shape="generated-dual-named-input-fixed4", runtime="net10.0-jit",
+                         performanceProfile="Balanced", concurrency=1, rawReport=f"{name}/raw.json",
+                         witness={"creditBytes": 512, "itemBytes": 4, "directionCount": 2,
+                                  "kind": "held-readers-two-client-credit-waiters", "separateWindow": True})
+            entry["windows"] = [list(row) for row in (
+                (("control", 0, 0), ("fixed-flow", 0, 16), ("steady-item", 128, 16), ("steady-item", 1024, 16),
+                 ("control", 0, 0), ("fixed-flow", 0, 16), ("steady-item", 1024, 16), ("steady-item", 128, 16))
+                if args.mode == "allocation" else (("timed-stream", 1024, 128),))]
         else:
             require(config["adapter"] == "prepared-unary" and config["meter"] in ("on", "off"), f"unsupported adapter: {name}")
             entry.update(state="planned", adapter=config["adapter"], meter=config["meter"],
@@ -73,6 +84,8 @@ def validate_meter(receipt, count):
 
 
 def validate_raw(entry, report):
+    if entry.get("adapter") == "named-credit512":
+        return validate_named_credit(entry, report)
     label = entry["featureProfile"]
     version = report.get("schemaVersion")
     expected_version = 2 if entry["mode"] == "allocation" else 1
@@ -115,6 +128,76 @@ def validate_raw(entry, report):
         validate_meter(report["meterReceipt"], count if meter_on else 0)
 
 
+def validate_named_credit(entry, report):
+    label = entry["featureProfile"]
+
+    def whole(value, minimum=0):
+        return type(value) is int and value >= minimum
+
+    require(type(report["schemaVersion"]) is int and report["schemaVersion"] == 1 and
+            report["featureProfile"] == label and report["mode"] == entry["mode"], "wrong named-credit cell or mode")
+    require(report["transport"] == entry["transport"] and report["shape"] == entry["shape"] and
+            report["runtimeProfile"] == entry["performanceProfile"] and report["concurrency"] == entry["concurrency"] and
+            report["configuration"] == "Release" and report["runtimePatch"].startswith("10.") and report["jit"] is True,
+            "wrong named-credit runtime or configuration")
+    require(whole(report["clientPid"], 1) and whole(report["serverPid"], 1) and
+            report["clientPid"] != report["serverPid"], "named-credit client and server must be separate processes")
+    session = report["physicalSession"]
+    require(isinstance(session, str) and UUID(session).int != 0 and
+            session == report["serverPhysicalSession"], "named-credit peers did not observe the same physicalSession")
+    require(report["creditWitness"] ==
+            {"creditBytes": 512, "clientWaiters": 2, "completedItemsPerDirection": 256,
+             "directionCount": 2, "directions": [1, 2], "sameSession": True, "separateWindow": True},
+            "two real pending client credit waits and completion were not witnessed")
+    require(whole(report["frequency"], 1), "invalid timing frequency")
+    rows = report["windows"]
+    require([[row["kind"], row["itemsPerDirection"], row["flows"]] for row in rows] == entry["windows"],
+            "missing, reordered or duplicate named-credit windows")
+    samples = []
+    for row in rows:
+        count, items = row["flows"], row["itemsPerDirection"]
+        require(whole(count) and whole(items) and whole(row["totalInputItems"]) and
+                row["totalInputItems"] == 2 * count * items and row["sameSessionDrained"] is True,
+                "invalid item denominator or same-Session drain")
+        sample = {}
+        for role in ("client", "server"):
+            side = row[role]
+            require(whole(side["completed"]) and side["completed"] == count and whole(side["cpuTicks"]),
+                    f"{role}: named-credit peer completion or CPU is invalid")
+            stamps = [side[key] for key in ("startAllocatedBytes", "logicalAllocatedBytes", "drainedAllocatedBytes")]
+            require(all(whole(value) for value in stamps) and stamps == sorted(stamps),
+                    f"{role}: allocation boundaries are missing or invalid")
+            sample[role] = stamps[2] - stamps[0]
+        samples.append(sample)
+        if entry["mode"] == "allocation":
+            require(row["latencyTicks"] is None and row["elapsedTicks"] == row["client"]["cpuTicks"] ==
+                    row["server"]["cpuTicks"] == 0, "allocation included timed profiling")
+        else:
+            require(whole(row["elapsedTicks"], 1) and len(row["latencyTicks"]) == count and
+                    all(whole(t) for t in row["latencyTicks"]) and all(v == 0 for v in samples[-1].values()),
+                    "invalid independent named-credit performance window")
+    if entry["mode"] == "performance":
+        row = rows[0]
+        seconds = row["elapsedTicks"] / report["frequency"]
+        latencies = sorted(row["latencyTicks"])
+        cpu = {role: row[role]["cpuTicks"] / (10 * row["flows"]) for role in ("client", "server")}
+        return {"flowsPerSecond": row["flows"] / seconds, "inputItemsPerSecond": row["totalInputItems"] / seconds,
+                "cpuMicrosecondsPerFlow": {**cpu, "sum": sum(cpu.values())},
+                "latencyMicroseconds": {f"p{int(p * 100)}": latencies[math.ceil(len(latencies) * p) - 1] *
+                                        1_000_000 / report["frequency"] for p in (0.50, 0.90, 0.99)}}
+    rounds = []
+    for at in (0, 4):
+        low, high = (at + 2, at + 3) if at == 0 else (at + 3, at + 2)
+        delta = rows[high]["totalInputItems"] - rows[low]["totalInputItems"]
+        require(delta > 0, "no distinct item counts")
+        rounds.append({role: {"controlBytes": samples[at][role],
+                              "fixedBytesPerFlow": samples[at + 1][role] / rows[at + 1]["flows"],
+                              "steadyBytesPerCombinedInputItem": (samples[high][role] - samples[low][role]) / delta}
+                       for role in ("client", "server")})
+    return {"rounds": rounds, "itemDenominator": "combined-left-and-right-items; no per-direction estimate",
+            "fixedDenominator": "zero-item named flows; no control subtraction"}
+
+
 def write_new(path, value):
     with path.open("x", encoding="utf-8") as stream:
         json.dump(value, stream, indent=2, allow_nan=False)
@@ -143,7 +226,9 @@ def run(args, plan):
         raw.parent.mkdir()
         dotnet = args.dotnet
         common = [dotnet, str(BENCHMARK)]
-        if entry["mode"] == "allocation":
+        if entry["adapter"] == "named-credit512":
+            command = common + ["--rpc-feature-named-credit", entry["mode"], name, str(raw)]
+        elif entry["mode"] == "allocation":
             low, _ = entry["operationsPerWindow"]
             command = common + ["--rpc-allocation-baseline", "--profile", "sync-untimed",
                                 "--meter", entry["meter"], "--concurrency", "1",
@@ -158,11 +243,12 @@ def run(args, plan):
                 process = subprocess.run(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, timeout=90)
             require(process.returncode == 0, f"benchmark exit {process.returncode}")
             raw_bytes = raw.read_bytes()
-            validate_raw(entry, json.loads(raw_bytes))
-            write_new(raw.parent / "receipt.json", {
-                "schemaVersion": 1, "configuration": entry, "state": "passed",
-                "manifestSha256": plan["manifestSha256"], "rawSha256": hashlib.sha256(raw_bytes).hexdigest()
-            })
+            measurement = validate_raw(entry, json.loads(raw_bytes))
+            receipt = {"schemaVersion": 1, "configuration": entry, "state": "passed",
+                       "manifestSha256": plan["manifestSha256"], "rawSha256": hashlib.sha256(raw_bytes).hexdigest()}
+            if measurement is not None:
+                receipt["measurement"] = measurement
+            write_new(raw.parent / "receipt.json", receipt)
             result.update(state="passed", receipt=f"{name}/receipt.json")
         except (OSError, KeyError, TypeError, ValueError, subprocess.TimeoutExpired) as exc:
             result.update(state="failed", reason=str(exc))
