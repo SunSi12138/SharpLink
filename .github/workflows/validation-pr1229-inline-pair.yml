@@ -10,7 +10,7 @@ jobs:
     timeout-minutes: 18
     env:
       EXPECTED_BASE: 19b2ba5f82bc7acdef47bd7a81e8f865884b7219
-      EXPECTED_CANDIDATE: 73fa0b89030881b191bf8f96a9e460ad8e87bb2d
+      EXPECTED_CANDIDATE: 35bb722a9d7fef88e131068285215133c077dcce
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

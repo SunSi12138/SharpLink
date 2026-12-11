@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Threading.RateLimiting;
 
 namespace SharpLink.Server;
@@ -830,7 +831,9 @@ internal sealed class AdmissionRequest(
         var useInlineLeases = slotCount == 2;
         InlineAttemptLeases inlineLeases = default;
         RateLimitLease?[]? leaseArray = null;
-        Span<RateLimitLease?> leases = useInlineLeases ? inlineLeases : default;
+        scoped Span<RateLimitLease?> leases = default;
+        if (useInlineLeases)
+            leases = inlineLeases;
         var currentSuppliedLimiter = suppliedLimiter;
         var currentSuppliedLease = suppliedLease;
         var suppliedIndex = -1;
