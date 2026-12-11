@@ -11,6 +11,23 @@ internal sealed partial class SharpLinkClient
         public void Dispose() => owner?.ReleaseDirectLogicalInvocation();
     }
 
+    private readonly record struct ObservedUnaryLaunch<T>(
+        ValueTask<T> Invocation,
+        bool ConsumeObserverBeforeHandoff = false);
+
+    private ValueTask<T> CompleteObservedLogicalInvocation<T>(ObservedUnaryLaunch<T> launch)
+    {
+        if (!launch.ConsumeObserverBeforeHandoff)
+            return CompleteLogicalInvocation(launch.Invocation);
+
+        // Consume the newly pooled observer even when it completed during launch.
+        // The ready public result must not retain the observer's Activity or context.
+        var invocation = launch.Invocation;
+        return invocation.IsCompleted
+            ? AwaitLogicalInvocationAsync(invocation)
+            : AwaitPooledLogicalInvocationAsync(invocation);
+    }
+
     private ValueTask<T> CompleteLogicalInvocation<T>(ValueTask<T> invocation)
     {
         if (invocation.IsCompleted)
