@@ -1,4 +1,4 @@
-name: Temporary PR 1177 isolated observer pool contention
+name: Temporary PR 1177 isolated retry-once contention
 on:
   push:
     branches: [validation/pr1177-bitmap-owner-e4cf5c21]
@@ -11,7 +11,7 @@ jobs:
     env:
       EXACT: 4c0918de607dcff7fdaf26061ba58a767d574a2e
       BITMAP: e4cf5c214f732131c1d87c12cb5a8995f66dcd26
-      SCAN: ae40dbe3b35cf86f51574e61a2e60572ce4c1df9
+      RETRY: 299f94e90b4f4f09bf03830eea4770874fc04e65
       TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
     steps:
@@ -19,16 +19,21 @@ jobs:
         with:
           fetch-depth: 0
       - uses: ./.github/actions/setup-dotnet
-      - name: Assemble three isolated lanes from one production tree and the exact old scanner
+      - name: Assemble isolated exact current bitmap and exact retry variants
         shell: bash
         run: |
           set -euo pipefail
           test "$(git rev-parse "$EXACT^{tree}")" = "$(git rev-parse "$BITMAP^{tree}")"
           test "$(git rev-parse "$EXACT^{tree}")" = 'c828f5997aced0ee674dab1ab3afcfdb3e475a25'
-          for kind in scan bitmap bitmap-probe; do
+          test "$(git rev-parse "$RETRY^{tree}")" = '7ff83acf6e7af6a4ce5a2cd5f8209630fad4428d'
+          test "$(git rev-parse "$RETRY^")" = "$BITMAP"
+          test "$(git diff --name-only "$BITMAP" "$RETRY")" = src/SharpLink.Client/SharpLinkClient.RetryAttemptOutcomes.cs
+          for kind in current retry current-probe retry-probe; do
             checkout="$RUNNER_TEMP/local-$kind"
-            git worktree add --detach "$checkout" "$EXACT"
-            python3 eng/perf/tmp-pr1177-pool-local/assemble.py "$checkout" "$kind" --old-scan "$SCAN" --root "$GITHUB_WORKSPACE/eng/perf/tmp-pr1177-pool-local"
+            sha="$EXACT"
+            [[ "$kind" != retry* ]] || sha="$RETRY"
+            git worktree add --detach "$checkout" "$sha"
+            python3 eng/perf/tmp-pr1177-pool-local/assemble.py "$checkout" "$kind" --root "$GITHUB_WORKSPACE/eng/perf/tmp-pr1177-pool-local"
             (cd "$checkout" && dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -f net10.0 -c Release)
           done
       - name: Compare saturated empty pool and still-open slots without RPC
@@ -38,11 +43,11 @@ jobs:
           sub=test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll
           out="$RUNNER_TEMP/pr1177-local-evidence"
           mkdir -p "$out"
-          { uname -a; lscpu; dotnet --list-runtimes; echo "production=$EXACT candidate=$BITMAP old_scan=$SCAN"; } > "$out/host.txt"
-          python3 eng/perf/tmp-pr1177-pool-local/run.py --scan "$RUNNER_TEMP/local-scan/$sub" --bitmap "$RUNNER_TEMP/local-bitmap/$sub" --probe "$RUNNER_TEMP/local-bitmap-probe/$sub" --output "$out"
+          { uname -a; lscpu; dotnet --list-runtimes; echo "current=$EXACT same_tree=$BITMAP candidate=$RETRY"; } > "$out/host.txt"
+          python3 eng/perf/tmp-pr1177-pool-local/run.py --current "$RUNNER_TEMP/local-current/$sub" --retry "$RUNNER_TEMP/local-retry/$sub" --current-probe "$RUNNER_TEMP/local-current-probe/$sub" --retry-probe "$RUNNER_TEMP/local-retry-probe/$sub" --output "$out"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: pr1177-pool-local
+          name: pr1177-retry-once-local
           path: ${{ runner.temp }}/pr1177-local-evidence
           retention-days: 14

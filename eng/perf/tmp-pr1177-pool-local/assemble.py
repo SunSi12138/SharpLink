@@ -4,8 +4,7 @@ import subprocess
 
 p=argparse.ArgumentParser()
 p.add_argument("tree",type=Path)
-p.add_argument("shape",choices=("scan","bitmap","bitmap-probe"))
-p.add_argument("--old-scan",required=True)
+p.add_argument("shape",choices=("current","retry","current-probe","retry-probe"))
 p.add_argument("--root",type=Path,required=True)
 args=p.parse_args()
 benchmark=args.tree/"test/SharpLink.Benchmarks/Program.cs"
@@ -18,47 +17,44 @@ prj=project.read_text()
 marker='<InternalsVisibleTo Include="SharpLink.UnitTests" />'
 assert prj.count(marker)==1
 project.write_text(prj.replace(marker,marker+'\n      <InternalsVisibleTo Include="SharpLink.Benchmarks" />'))
-control=Path("src/SharpLink.Client/SharpLinkClient.RetryAttemptOutcomes.cs")
-if args.shape=="scan":
-    common_attempts=(client/"SharpLinkClient.Attempts.cs").read_bytes()
-    old_attempts=subprocess.check_output(["git","show",args.old_scan+":src/SharpLink.Client/SharpLinkClient.Attempts.cs"],cwd=args.tree)
-    assert common_attempts==old_attempts, "old and current observer state differ outside rent implementation"
-    old=subprocess.check_output(["git","show",args.old_scan+":"+str(control)],cwd=args.tree)
-    assert b"SingleAttemptProbeLimit = 12;" in old
-    pool.write_bytes(old)
-elif args.shape=="bitmap-probe":
+if args.shape.endswith("-probe"):
     s=pool.read_text()
-    a="""            if (available == 0)
+    def replace(old,new):
+        global s
+        assert s.count(old)==1, (args.shape,old)
+        s=s.replace(old,new)
+    def before_fallback(indent,increment):
+        return f"{indent}{{\n{indent}    {increment}\n{indent}    return new AttemptOutcomeState(client, method);\n{indent}}}"
+    a="            if (available == 0)\n                return new AttemptOutcomeState(client, method);"
+    replace(a,"            if (available == 0)\n"+before_fallback("            ","++s_observerProbeEmpty;"))
+    if args.shape=="current-probe":
+        old="""            if (Interlocked.CompareExchange(ref _free, available & ~flag, available) != available)
                 return new AttemptOutcomeState(client, method);"""
-    b="""            if (available == 0)
+        replace(old,"""            var actual = Interlocked.CompareExchange(ref _free, available & ~flag, available);
+            if (actual != available)
             {
-                ++s_observerProbeEmpty;
+                if (actual == 0) ++s_observerProbeCollisionFull;
+                else ++s_observerProbeCollisionOpen;
                 return new AttemptOutcomeState(client, method);
-            }"""
-    c="""            if (Interlocked.CompareExchange(ref _free, available & ~flag, available) != available)
-                return new AttemptOutcomeState(client, method);"""
-    d="""            var rendezvous = s_observerProbeClaimBarrier;
-            if (rendezvous is not null && !rendezvous.SignalAndWait(TimeSpan.FromSeconds(3)))
-                throw new TimeoutException("Forced observer pool collision.");
-            var observed = Interlocked.CompareExchange(ref _free, available & ~flag, available);
-            if (observed != available)
-            {
-                if (observed == 0)
-                    ++s_observerProbeCollisionFull;
-                else
+            }""")
+    else:
+        old="                if (observed == 0)\n                    return new AttemptOutcomeState(client, method);"
+        replace(old,"                if (observed == 0)\n"+before_fallback("                ","++s_observerProbeCollisionFull;"))
+        old="""                if (Interlocked.CompareExchange(ref _free, observed & ~flag, observed) != observed)
+                    return new AttemptOutcomeState(client, method);"""
+        replace(old,"""                var actual = Interlocked.CompareExchange(ref _free, observed & ~flag, observed);
+                if (actual != observed)
                 {
-                    ++s_observerProbeCollisionOpen;
-                    if (rendezvous is not null)
-                        Interlocked.Increment(ref s_observerProbeMissWhileOpen);
+                    if (actual == 0) ++s_observerProbeCollisionFull;
+                    else ++s_observerProbeCollisionOpen;
+                    return new AttemptOutcomeState(client, method);
                 }
-                return new AttemptOutcomeState(client, method);
-            }"""
-    assert s.count(a)==1 and s.count(c)==1
-    pool.write_text(s.replace(a,b).replace(c,d))
+                ++s_observerProbeRetryWon;""")
+    pool.write_text(s)
 source=(args.root/"ObserverPoolLocal.cs.in").read_text()
 needle="REPLACE_POOL_METHOD"
 assert source.count(needle)==1
-(client/"TemporaryObserverPoolLocal.cs").write_text(source.replace(needle,"RentSingleAttemptOutcome" if args.shape=="scan" else "RentRetryAttemptOutcome"))
+(client/"TemporaryObserverPoolLocal.cs").write_text(source.replace(needle,"RentRetryAttemptOutcome"))
 original=benchmark.read_text()
 start="public static async Task Main(string[] args)\n    {"
 assert original.count(start)==1
