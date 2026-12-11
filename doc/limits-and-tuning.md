@@ -98,7 +98,7 @@ wire error code 仍为 `ResourceExhausted`；一个单字节有界 discriminator
 
 ## 请求超时不是全局上限
 
-`UseRequestTimeout` / `TryUpdateRequestTimeout` 是 Client 默认 **fallback**，不是所有方法的 ceiling。比如 Client 默认 2 秒、方法显式配置 9 秒 timeout，该方法仍使用 9 秒；无参 `[Timeout]` 回退到 2 秒。有效的父调用 deadline 可以进一步缩短两者；已经开始的逻辑调用不会因发布新默认而重设时间。见[方法 timeout 优先级用例](https://github.com/SunSi12138/SharpLink/blob/8d6f4c7746db337c931378b8f25c4a0fa2c0b004/test/SharpLink.UnitTests/Client/SharpLinkClientRuntimeRequestTimeoutTests.cs#L80)和[逻辑调用边界](configuration-lifetimes.md#三逻辑调用及物理尝试)。
+`UseRequestTimeout` / `TryUpdateRequestTimeout` 是 Client 默认 **fallback**，不是所有方法的 ceiling。构建 Client 前须[显式选择](https://github.com/SunSi12138/SharpLink/blob/8d6f4c7746db337c931378b8f25c4a0fa2c0b004/src/SharpLink.Client/SharpClientBuilder.cs#L556) `UseRequestTimeout()`（推荐 30 秒）、`UseRequestTimeout(timeout)` 或 `DisableRequestTimeout()`。例如明确将 fallback 设为 2 秒，配置为 9 秒的方法仍用 9 秒；无参 `[Timeout]` 则使用 2 秒。有效的父调用 deadline 可以进一步缩短两者；已经开始的逻辑调用不会因发布新默认而重设时间。见[方法 timeout 优先级用例](https://github.com/SunSi12138/SharpLink/blob/8d6f4c7746db337c931378b8f25c4a0fa2c0b004/test/SharpLink.UnitTests/Client/SharpLinkClientRuntimeRequestTimeoutTests.cs#L80)和[逻辑调用边界](configuration-lifetimes.md#三逻辑调用及物理尝试)。
 
 ## Profile
 
