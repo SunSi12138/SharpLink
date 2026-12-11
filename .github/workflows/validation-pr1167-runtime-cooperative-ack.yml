@@ -1,0 +1,34 @@
+name: Temporary PR 1167 real runtime cooperative ACK lifetime
+on:
+  push:
+    branches: [validation/pr1167-runtime-coop-ack-1cc7b38f]
+permissions:
+  contents: read
+jobs:
+  ack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    env:
+      EXPECTED_BASE: 237cbef6ed8387e5436d9b0bcc129800a657e32a
+      EXPECTED_CANDIDATE: 1cc7b38ffe53502206e5c02200ccb729ba16e398
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Build the exact product with isolated fixture
+        run: |
+          git merge-base --is-ancestor "$EXPECTED_CANDIDATE" HEAD
+          test "$(git rev-parse "$EXPECTED_CANDIDATE^")" = "$EXPECTED_BASE"
+          git diff --exit-code "$EXPECTED_CANDIDATE" -- src eng
+          dotnet build -c Release --framework net10.0 test/SharpLink.IntegrationTests
+      - name: Real wire eligible success, remote cancellation, server deadline and inline fallback
+        shell: bash
+        run: |
+          set -u
+          status=0
+          for row in RuntimeCooperativeAckHoldsOriginalScopeForSuccess RuntimeCooperativeAckHoldsScopeAfterRemoteCancel RuntimeCooperativeAckHoldsScopeAfterDeadline RuntimeCooperativeInlineAckDoesNotDetachWithoutTransferredScope; do
+            echo "Physical TCP witness: $row"
+            dotnet run -c Release --no-build --framework net10.0 --project test/SharpLink.IntegrationTests -- --treenode-filter "/*/*/RuntimeAssemblyIntegrationTests/$row" || status=1
+          done
+          exit "$status"
