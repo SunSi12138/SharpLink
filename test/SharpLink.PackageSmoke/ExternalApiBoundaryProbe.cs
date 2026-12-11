@@ -14,9 +14,9 @@ internal static class ExternalApiBoundaryProbe
     {
         VerifyOwnerResolverForwarding();
         VerifyOwnerResolverFailures();
-        VerifyBalancedLegacySizing();
+        SizedCodecPackageProbe.Run();
         VerifyExternalInheritance();
-        Console.WriteLine("EXTERNAL_API_BOUNDARIES_PASS resolver+sizing+inheritance; transport-constructors=compile-only");
+        Console.WriteLine("EXTERNAL_API_BOUNDARIES_PASS resolver+sized-codec+inheritance; transport-constructors=compile-only");
     }
 
     // Intentionally never called: SocketServerTransportListener binds immediately.
@@ -102,37 +102,6 @@ internal static class ExternalApiBoundaryProbe
             return;
         }
         throw new InvalidOperationException("A runtime without an owner resolver must be rejected explicitly.");
-    }
-
-    private static void VerifyBalancedLegacySizing()
-    {
-        // No await or thread switch: the legacy depth is ThreadStatic, not an async scope.
-        if (RpcGeneratedCodecSizing.IsSuppressed)
-            throw new InvalidOperationException("Legacy sizing was already suppressed before the external probe.");
-        RpcGeneratedCodecSizing.Enter();
-        try
-        {
-            if (!RpcGeneratedCodecSizing.IsSuppressed)
-                throw new InvalidOperationException("Legacy sizing did not enter suppression.");
-            RpcGeneratedCodecSizing.Enter();
-            try
-            {
-                if (!RpcGeneratedCodecSizing.IsSuppressed)
-                    throw new InvalidOperationException("Nested legacy sizing lost suppression.");
-            }
-            finally
-            {
-                RpcGeneratedCodecSizing.Exit();
-            }
-            if (!RpcGeneratedCodecSizing.IsSuppressed)
-                throw new InvalidOperationException("Exiting the inner sizing scope cleared its outer scope.");
-        }
-        finally
-        {
-            RpcGeneratedCodecSizing.Exit();
-        }
-        if (RpcGeneratedCodecSizing.IsSuppressed)
-            throw new InvalidOperationException("Balanced legacy sizing did not restore the initial state.");
     }
 
     private static void VerifyExternalInheritance()

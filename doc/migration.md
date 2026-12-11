@@ -10,6 +10,7 @@ SharpLink 3.0 是破坏性 major 升级，不承诺与 2.0.3 的源代码、进�
 - **Server 监听地址**：普通 TCP 改用 `server.UseTcp(port, IPAddress.Parse(ip))`；TLS 改用 `server.UseTcp(port, tlsOptions, IPAddress.Parse(ip))`。原有 backlog 和 TLS 握手超时可照传。Client 的 `UseTcp(ip, port, …)` 仍接受字符串。
 - **日志**：应用显式调用 `UseLoggerFactory`；若使用 Host 默认日志，则交给 Hosting，不再调用 `UseLoggerFactoryIfUnset`。见[多集群与 Host 的优先级](3.0-builder-logger-migration.md)。
 - **自定义序列化**：移除 Server 的 `UseSerializer` 和独立 RuntimeContext Builder 的 `AddCodec` / `UseCodecResolver`。RPC 契约改用编译期 `[RpcCodec(typeof(MyCodec))]` 或 Codec/Adapter 策略绑定并重新生成；仅在应用内独立序列化时，可直接持有和使用自己的 `IRpcCodec<T>`。见[生成式 Codec 与 UnsafeBlit 迁移](unsafe-blit-3.0-migration.md)。
+- **旧 Codec 大小计算开关**：移除了公开的 `RpcGeneratedCodecSizing.IsSuppressed/Enter/Exit`。当前生成器不调用它，正常生成的 codec 不需要替换调用；重新生成即可。手写 codec 若只借它传递自己的嵌套开关，改成该 codec 自己拥有的状态，或显式传给内部调用。要复用框架的精确大小路径，继续使用 `IRpcSizedCodec<T>` 的 snapshot overload，把同一个 snapshot 传给 `SerializeSized` 并在 `finally` 里 `ReleaseSnapshot`；不需要全局或线程静态开关。
 
 3.0 移除了 `SharpLink.Sdk.dll` 中 20 条旧类型转发。契约类型仍在 `SharpLink.Abstractions.dll`，C# 命名空间（包括 `SharpLink.Sdk`）不变；纯契约项目仍只需引用 `SharpLink.Sdk` 包，它会传递引入 Abstractions。若反射、配置或持久化数据使用了旧的程序集限定名，例如 `SharpLink.Sdk.IService, SharpLink.Sdk`，请改为 `SharpLink.Sdk.IService, SharpLink.Abstractions`。不能重编译且依赖旧程序集身份的插件需继续使用匹配的 2.x 环境。
 
