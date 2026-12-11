@@ -68,9 +68,16 @@ Server 的 `UseTcp(port)` 默认只监听 loopback。内置 TCP 监听器绑定�
 
 测试环境中普通 managed construction 的 padding 曾观测为零，但这不是 C#/.NET 表示契约，也不能把 `new T()`、`default` 或“已赋值所有逻辑字段”当作 padding sanitizer。机密边界上的可靠支持路径是绑定使用 field-wise/non-raw representation 的自定义 Codec/Adapter。只有当被清理的 storage 本身就是随后直接交给 raw blit 的那份 representation，且中间不存在依赖 padding 内容保持不变的 struct copy 时，完整 representation sanitization 才能作为有效控制；对可能先经过 generated/proxy value copy 的普通调用方值，不应把 caller-side padding 清理当作受支持的机密性保证。完整威胁模型、复现、性能数据与 2.x 产品决策见 [UnsafeBlit padding 安全评估](unsafe-blit-padding-security.md)。
 
+## 对端可见的错误
+
+应用按 `SharpLinkException.Code` 和该 Code 下的 `DetailCode` 分支，不解析 `Message`。控制面的结构化 Result 使用自己的 `FailureCode`，不是远端 RPC 错误。详见 [错误细节](error-details.md)。
+
+默认 mapper 会把普通业务异常映射成 `Internal` 和安全消息，不发送内部异常对象或堆栈。默认关闭的 `EnableDetailedErrors()` 只会让内置 mapper 在这类响应中使用原异常的消息，仅用于可信开发环境；它不是日志开关。
+
+显式抛出的 `SharpLinkException`、自定义 `IRpcExceptionMapper` 返回的异常，以及认证 provider 的 `Reject(code, message)`，都可能把应用指定的消息发给对端，即使详细错误关闭。自定义 mapper 必须返回已定义且非 `Unknown` 的错误码。只提供可公开的短消息；不要包含凭据、个人数据或内部诊断。协议按 `MaxErrorMessageBytes` 限制 UTF-8 字节数，截断不能代替脱敏。
+
 ## 日志与遥测安全
 
-- AnonymousPipe handles、authentication payload、原始 token 不得记录。
-- endpoint attributes、metadata、claim 和异常消息进入日志/Activity 前做 allowlist 和低基数处理。
-- 默认业务异常只返回 `Internal` 安全消息；只有明确 `EnableDetailedErrors` 才包含服务异常详情，生产默认不要启用。
-- 自定义 `IRpcExceptionMapper` 必须返回具体、已定义且非 `Unknown` 的 code。
+- Server 认证 provider 抛异常时，生产日志的限流警告只带异常类型和失败编号。其他路径（例如 Client 后台连接失败、OneWay 执行失败、mapper 自身抛错）仍可能把异常对象交给已配置的 `ILogger`。裸 Builder 默认不输出日志；使用 Hosting 或自定义 provider 时，请限制日志访问，并在导出前筛选异常和字段。
+- SharpLink 自己的 RPC Activity 记录调用标识、状态和异常类型，不自动附加异常正文、堆栈、凭据、认证 claims 或请求 Metadata。Telemetry detail 模式不是脱敏配置；应用、interceptor 或 exporter 添加的信息仍需自行筛选。
+- 不记录 AnonymousPipe handle、握手 payload 或 token。给日志、Activity 或指标增加 endpoint 属性、Metadata、claim 等字段时，只选允许公开的字段，并控制基数。故障报告优先使用有界、脱敏的 [Client support snapshot](troubleshooting.md#导出-client-support-snapshot)，不要拼入原始异常或业务对象。
