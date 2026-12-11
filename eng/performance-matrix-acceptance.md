@@ -71,3 +71,24 @@ python3 -m unittest discover -s eng/tests -p 'test_performance_matrix*.py' -v
 ```
 
 Fixtures are labelled synthetic, are never performance evidence and run no benchmarks. They cover the production shell enumeration, platform totals, shard partition, missing/duplicate cells/reports, wrong source/runtime/configuration, incomplete execution, binary integrity, provenance and sample failure controls.
+
+## Opt-in feature smoke
+
+`feature-matrix.py` is a separate check from the full release matrix. Build the Release .NET 10 benchmarks first and pass a `--dotnet` host with .NET 10 when it is not the default runtime. Each mode takes a **new** output directory, and repeating `--feature-profile` selects only these cells:
+
+```sh
+dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -c Release -f net10.0
+python3 eng/feature-matrix.py --mode allocation --output /tmp/sharplink-alloc-attempt \
+  --feature-profile tcp-unary-plain --feature-profile tcp-unary-meter \
+  --feature-profile tcp-named-stream-credit512
+python3 eng/feature-matrix.py --mode performance --output /tmp/sharplink-perf-attempt \
+  --feature-profile tcp-unary-plain --feature-profile tcp-unary-meter \
+  --feature-profile tcp-named-stream-credit512
+```
+
+Set `SHARPLINK_MATRIX_PLAN_ONLY=1` to list the exact cells without a build, run, or output files. `--profile balanced` selects the runtime tuning profile, not a feature combination. See `plan.json`, `summary.json`, and each cell's `raw.json` / `receipt.json`.
+
+The two Unary cells retain the original in-process accounting. The named cell uses a .NET 10 JIT client and server in **separate processes**, one prepared physical TCP Session, and two named inputs with 4B items and 512B negotiated credit. An untimed held-reader control proves two independent pending sized-credit directions, then completion on that Session. It does not claim each subsequent sample waited. Both ends check full connection credit return, original request/stream owners and send-pump drainage before recording the drained boundary.
+
+- **Allocation:** each endpoint uses whole-process managed allocation counters and records the unadjusted Start/Logical/Drained window counts. The server's logical sampling follows notification that the client consumed all replies; it is not a server-side per-RPC timestamp. No-op control bytes are reported, never subtracted. Empty named streams estimate fixed B/flow. Equal numbers of flows with 128 and 1,024 items **per input** estimate the steady-item slope separately per endpoint, over the increase in **combined left and right items**. It does not identify a particular direction or treat a negative slope as zero.
+- **Performance:** a separate run measures flows/s and items/s through drain, side and combined CPU/flow, and caller-observed latency for the selected narrow workload. The short window is not performance qualification, AA/AB evidence, or support for other stream shapes, credit settings, runtimes, or transports.
