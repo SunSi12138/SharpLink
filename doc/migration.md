@@ -10,10 +10,11 @@ SharpLink 3.0 是破坏性 major 升级，不承诺与 2.0.3 的源代码、进�
 - **Server 监听地址**：普通 TCP 改用 `server.UseTcp(port, IPAddress.Parse(ip))`；TLS 改用 `server.UseTcp(port, tlsOptions, IPAddress.Parse(ip))`。原有 backlog 和 TLS 握手超时可照传。Client 的 `UseTcp(ip, port, …)` 仍接受字符串。
 - **日志**：应用显式调用 `UseLoggerFactory`；若使用 Host 默认日志，则交给 Hosting，不再调用 `UseLoggerFactoryIfUnset`。见[多集群与 Host 的优先级](3.0-builder-logger-migration.md)。
 - **自定义序列化**：移除 Server 的 `UseSerializer` 和独立 RuntimeContext Builder 的 `AddCodec` / `UseCodecResolver`。RPC 契约改用编译期 `[RpcCodec(typeof(MyCodec))]` 或 Codec/Adapter 策略绑定并重新生成；仅在应用内独立序列化时，可直接持有和使用自己的 `IRpcCodec<T>`。见[生成式 Codec 与 UnsafeBlit 迁移](unsafe-blit-3.0-migration.md)。
+- **旧 Codec 大小计算开关**：移除了公开的 `RpcGeneratedCodecSizing.IsSuppressed/Enter/Exit`。当前生成器不调用它，正常生成的 codec 不需要替换调用；重新生成即可。手写 codec 若只借它传递自己的嵌套开关，改成该 codec 自己拥有的状态，或显式传给内部调用。要复用框架的精确大小路径，继续使用 `IRpcSizedCodec<T>` 的 snapshot overload，把同一个 snapshot 传给 `SerializeSized` 并在 `finally` 里 `ReleaseSnapshot`；不需要全局或线程静态开关。
 
 3.0 移除了 `SharpLink.Sdk.dll` 中 20 条旧类型转发。契约类型仍在 `SharpLink.Abstractions.dll`，C# 命名空间（包括 `SharpLink.Sdk`）不变；纯契约项目仍只需引用 `SharpLink.Sdk` 包，它会传递引入 Abstractions。若反射、配置或持久化数据使用了旧的程序集限定名，例如 `SharpLink.Sdk.IService, SharpLink.Sdk`，请改为 `SharpLink.Sdk.IService, SharpLink.Abstractions`。不能重编译且依赖旧程序集身份的插件需继续使用匹配的 2.x 环境。
 
-当前 Generated ABI 是 **API 5**，要求精确 identity `sharplink-3.0-api5-prepared-contract-v4`。契约清单的 JSON 格式仍为 **Manifest 2**，不会随 ABI 升为 5。API 3、API 4，以及使用其他开发期 API 5 identity 的程序集会在 Manifest 构造或发布前被拒绝；不能只比较整数 API 号。手写 locator 应使用当前 `SharpLinkGeneratedManifestVersions` 常量。自行实现生成接口的项目见[手写 Manifest 或 Stub 迁移到 API 5](rpc-channel-3.0-migration.md#手写-manifest-或-stub-迁移到-api-5)。
+当前 Generated ABI 是 **API 5**，要求精确 identity `sharplink-3.0-api5-prepared-contract-v5`。契约清单的 JSON 格式仍为 **Manifest 2**，不会随 ABI 升为 5。API 3、API 4，以及使用其他开发期 API 5 identity 的程序集会在 Manifest 构造或发布前被拒绝；不能只比较整数 API 号。手写 locator 应使用当前 `SharpLinkGeneratedManifestVersions` 常量。自行实现生成接口的项目见[手写 Manifest 或 Stub 迁移到 API 5](rpc-channel-3.0-migration.md#手写-manifest-或-stub-迁移到-api-5)。
 
 Generated ABI 与网络协议是独立版本轴：3.0 使用 **Protocol v2 / minor 6**，兼容下限为 6。旧 minor 在握手阶段拒绝，不把旧 ContractId 当作 3.0 的 Session BindingId。握手仍校验 required capabilities、compression profile 与 frame/window 限制；契约绑定按精确 `RpcAssemblyHash` 校验。不支持的 wire generation 或不匹配的契约不得被当作可执行业务的输入。
 
@@ -55,6 +56,25 @@ OneWay、流式、动态模块、其他服务生命周期、首次工厂激活�
 流式、动态服务、工厂激活和配置了中间件的调用从各自的正常上下文投影同一组事实。两种参数只能选一种。
 显式值不能让已有的 `SharpLinkAuthorization.Require…` 或普通 typed proxy 自动找到父调用；
 依赖这些 ambient 行为时保留 snapshot，或改为[逐次传父调用上限](calls-and-streaming.md#显式调用上下文与子调用)。
+
+## 手写 Generated Method Descriptor
+
+普通业务契约无需改声明，但须重新生成契约、服务和插件。2.0.3 的正式生成产物是 API 4；
+早期未发布的 3.0 草案虽同为 API 5，但使用旧精确 identity。新版在实例化 Manifest 之前拒绝它们，
+不要只替换 Runtime DLL，也不要继续部署旧生成源码；线上协议版本、方法标识和 schema 指纹不因这项变更而改变。
+
+手写 Manifest 或测试夹具现在通过五参数构造：
+
+```csharp
+var descriptor = new SharpLinkGeneratedMethodDescriptor(
+    name, requestSchema, responseSchema, fingerprint, invocation);
+var updated = descriptor with { Invocation = descriptor.Invocation with { MethodId = newId } };
+var (methodName, request, response, methodFingerprint, facts) = updated;
+```
+
+`invocation` 必须提供完整且准确的 `RpcMethodDescriptor`；其契约 ID 要匹配外层契约，
+服务端 Stub 如声明同一方法，也要准备出完全相同的描述符。`MethodId`、`Kind`、`SupportsCancellation` 仍可读取，
+不能再单独 `init`。修改这些值时在 `Invocation` 中更新；不要从旧七参数填造缺失的调用事实。
 
 ## 历史参考：1.1.1 → 2.0
 
@@ -141,9 +161,13 @@ ReplaceClusterAsync -> ValueTask<SharpLinkClusterReplacementResult>
 RemoveClusterAsync  -> ValueTask<SharpLinkClusterRemovalResult>
 ```
 
-旧代码若只是 `await client.AddClusterAsync(...);` / `await client.ReplaceClusterAsync(...);` 并忽略返回值，可以继续按语句形式调用；需要处理正常 control-plane rejection 的代码应改为检查 `Succeeded` 与 `FailureCode`，不要再依赖 `InvalidOperationException` / `ArgumentException` message。稳定分支包括 `AlreadyExists`、`NotFound`、`Busy`、`LifecycleClosed`、`RouteConflict`、`CapacityExceeded` 和 replacement 的 `CandidateUnavailable`。诊断 `Message` 不是机器分支 contract。
+旧代码若只是 `await client.AddClusterAsync(...);` / `await client.ReplaceClusterAsync(...);` 并忽略返回值，可以继续按语句形式调用；需要处理正常 control-plane rejection 的代码应改为检查 `Succeeded` 与 `FailureCode`，不要再依赖 `InvalidOperationException` / `ArgumentException` message。稳定分支包括 `AlreadyExists`、`NotFound`、`Busy`、`LifecycleClosed`、`RouteConflict`、`CapacityExceeded`、replacement 的 `CandidateUnavailable`，以及外部实现未 opt-in 时的 `UnsupportedByImplementation`。诊断 `Message` 不是机器分支 contract。
 
 Add 的 `Succeeded = true` 只表示本地 slot/routes publication 已提交，不代表远端 Ready；需要立即发起 RPC 时继续显式 `WaitForReadyAsync(cluster)`。Replace 保持 ready-before-swap：`Published = false` 的 expected failure 保留旧 generation；swap 已提交时 `Succeeded = true` / `Published = true`，旧资源的 bounded retirement 另由 `ReferencesReleased` / `ForcedStop` 报告。Remove 保留相同 cleanup 字段，并把 valid-but-missing / Busy / lifecycle closed 收敛为 structured rejection。
+
+自定义多集群运行时可用 `ISharpLinkMultiClusterMutationControl` 支持整组 slot mutation。
+扩展先校验参数和预取消；不支持时不运行任何 configure，不接管候选。外部 provider 只在操作中借用
+已配置 builder，若构建 child，则负责其发布前的处置；发布后由协调器负责，调用方取消不撤销发布。
 
 明显非法参数、configure/builder/manifest 错误、caller cancellation、内部 invariant、unexpected cleanup/runtime failure 仍然抛异常。不要用 catch-all 把这些异常转成普通 result；也不要引入旧 throwing overload 或 generic `Result<T>` compatibility shim。
 
@@ -240,11 +264,54 @@ SDK 中的 type forwards 也参与审计。下表补充上述专题，覆盖签�
 
 ## Runtime 配置更新与 Session 刷新
 
-需要处理配置拒绝的调用方使用 operation-specific `TryUpdate*` result 与稳定 failure code，
-不要依赖异常消息；现有 throwing API 仍用于错误属于编程错误的入口，详见
-[control-plane-results](control-plane-results.md)。连接的 desired session 配置与当前连接实际
-协商结果分别报告；配置发布成功不等于已有 Session 已应用。需要主动换代时使用
-[session-refresh](session-refresh.md) 的有界刷新流程，检查 Ready/retirement 结果。
+从正式发布的 2.0.3 迁移运行时写入时，使用下表中的结构化入口并检查 `Succeeded` 与
+`FailureCode`，不要靠异常或 `Message` 判断正常拒绝。非法参数、配置、调用方取消、
+provider 故障与非预期内部错误仍抛异常。其中 reconnect、request timeout、heartbeat、retry、endpoint admission、circuit breaker 及两端旧 interceptor 链替换的根接口写入改用 Try。根读取、两个本地压缩旧写及两个异步写保留；应用启动时的 Builder 设置不改名。
+
+| 2.0.3 运行时入口 | 3.0 结构化替代 |
+| --- | --- |
+| Client `UpdateReconnectPolicy(policy)` | `TryUpdateReconnectPolicy(policy)` |
+| Client `UpdateHeartbeat(interval, timeout)` | `TryUpdateHeartbeat(interval, timeout)` |
+| Client `UpdateHeartbeatInterval(interval)` / `UpdateHeartbeatTimeout(timeout)` | `TryUpdateHeartbeatInterval(interval)` / `TryUpdateHeartbeatTimeout(timeout)`；勿用先读再写两字段模拟单字段。 |
+| Client `UpdateRequestTimeout(timeout)` / `DisableRequestTimeout()` | `TryUpdateRequestTimeout(timeout)` / `TryDisableRequestTimeout()` |
+| Client `UpdateRetryPolicy(options)` / `UpdateRetryPolicy(policy)` / `UpdateRetryPolicy(policy, limits)` / `DisableRetry()` | 对应的三个 `TryUpdateRetryPolicy(...)` 重载或 `TryDisableRetry()`。 |
+| Client `UpdateEndpointAdmissionPolicy(policy)` / `DisableEndpointAdmissionPolicy()` | `TryUpdateEndpointAdmissionPolicy(policy)` / `TryDisableEndpointAdmissionPolicy()` |
+| Client `UpdateCircuitBreaker(options)` / `DisableCircuitBreaker()` | `TryUpdateCircuitBreaker(options)` / `TryDisableCircuitBreaker()` |
+| Client `UpdateRequestCompressionPolicy(policy)` | `TryUpdateRequestCompressionPolicy(policy)`；改本机请求发送策略。 |
+| Client `SetResponseCompressionPreferenceAsync(allow, token)` | `await TrySetResponseCompressionPreferenceAsync(allow, token)`；改对端回包偏好，取消只结束当前等待。 |
+| Client / Server `ReplaceInterceptors(interceptors)` | 各自 `TryReplaceInterceptors(interceptors)`；替换旧拦截链，不改 typed 注册表。 |
+| Server `PublishDesiredSessionAsync(configuration, mode, token)` | `await TryPublishDesiredSessionAsync(configuration, mode, token)`；用专用 result，发布与实际 rollout 分开。 |
+| Server `UpdateResponseCompressionPolicy(policy)` | `TryUpdateResponseCompressionPolicy(policy)` |
+| Client / Server `UpdateRpcSessionFlushPolicy(size, latency)` / `UpdateTelemetryDetailPolicy(mode)` | 各端的 `TryUpdateRpcSessionFlushPolicy(size, latency)` / `TryUpdateTelemetryDetailPolicy(mode)` |
+| Server `UpdateCallCapacity(perConnection, perServer)` / `UpdateConnectionAdmission(configure)` | `TryUpdateCallCapacity(perConnection, perServer)` / `TryUpdateConnectionAdmission(configure)`；分别控制活跃调用和连接/握手。 |
+| Server `EnableAdmissionControl(configure)` / `UpdateAdmissionControl(configure)` / `DisableAdmissionControl()` | `TryEnableAdmissionControl(configure)` / `TryUpdateAdmissionControl(configure)` / `TryDisableAdmissionControl()` |
+| Client `UpdateFixedConnectionPoolSizing(...)` / `UpdateClusterConnectionPoolSizing(...)` | `TryUpdateFixedConnectionPoolSizing(...)` / `TryUpdateClusterConnectionPoolSizing(...)` |
+| Client `UpdateLoadBalancing(...)` / `UpdateEndpointSelector(...)` | `TryUpdateLoadBalancing(...)` / `TryUpdateEndpointSelector(...)`；可用 `TryGetEndpointSelectionPolicySnapshot` 探测并读取。 |
+
+需要读取旧 Client 的 `GetReconnectPolicy`、`GetHeartbeatConfigurationSnapshot`、
+`GetRequestTimeoutPolicySnapshot`、`GetRetryPolicySnapshot`、`GetEndpointAdmissionPolicySnapshot`
+或 `GetCircuitBreakerPolicySnapshot`，可分别检测 `ISharpLinkClientReconnectControl`、
+`ISharpLinkClientHeartbeatControl`、`ISharpLinkClientRequestTimeoutControl`、`ISharpLinkClientRetryControl`、
+`ISharpLinkClientEndpointAdmissionControl`、`ISharpLinkClientCircuitBreakerControl` 后调用同名读取。
+Server 的 `DesiredSession` 在 `ISharpLinkServerDesiredSessionControl` 上可读。
+
+```csharp
+// 引用 SharpLink.Client；client 可是内建或显式支持心跳控制的外部实现。
+var update = client.TryUpdateHeartbeat(TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(12));
+if (!update.Succeeded)
+    Console.WriteLine(update.FailureCode);
+```
+
+未提供可选能力时，写入返回 `UnsupportedByImplementation`，不试探旧 throwing 成员。
+3.0 的 typed 拦截器注册表用 `TryGetTypedInterceptors(out var registry)` 发现已有实例，
+装饰器可转发而不构造新 registry。版本库存和版本协调不同：两端的
+`VersionInventoryExtensions` / `VersionCoordinationExtensions` 要求真实内建端点。
+本地库存、连接与 peer 列表只读取本地状态；远端库存查询绑定确切物理会话，跨端协商还需
+对应参与 token 与 wire 交互。包装器应该使用真实内层端点，而不是伪造 token 或推断会话。
+
+连接的 desired session 配置与实际协商分别报告；发布成功不等于已有 Session 已应用。
+主动换代使用 [session-refresh](session-refresh.md) 的有界流程，检查 Ready/retirement。
+完整结果语义见 [control-plane-results](control-plane-results.md)。
 
 ## RuntimeContext、Catalog 与释放所有权
 

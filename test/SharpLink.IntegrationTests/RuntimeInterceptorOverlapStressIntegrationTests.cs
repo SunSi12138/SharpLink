@@ -14,7 +14,7 @@ public class RuntimeInterceptorOverlapStressIntegrationTests
         var b = new CorrelatedClientInterceptor("B", traces);
         var c = new CorrelatedClientInterceptor("C", traces);
         var d = new CorrelatedClientInterceptor("D", traces);
-        harness.Client.ReplaceInterceptors([gate, a, b]);
+        harness.Client.TryReplaceInterceptors([gate, a, b]).RequirePublished();
 
         var firstUpdatePublished = new TaskCompletionSource(
             TaskCreationOptions.RunContinuationsAsynchronously);
@@ -24,9 +24,9 @@ public class RuntimeInterceptorOverlapStressIntegrationTests
             var index = 0;
             do
             {
-                harness.Client.ReplaceInterceptors((index++ & 1) == 0
+                harness.Client.TryReplaceInterceptors((index++ & 1) == 0
                     ? [gate, a, b]
-                    : [gate, c, d]);
+                    : [gate, c, d]).RequirePublished();
                 firstUpdatePublished.TrySetResult();
                 await Task.Yield();
             }
@@ -69,7 +69,7 @@ public class RuntimeInterceptorOverlapStressIntegrationTests
         var b = new CorrelatedServerInterceptor("B", traces);
         var c = new CorrelatedServerInterceptor("C", traces);
         var d = new CorrelatedServerInterceptor("D", traces);
-        harness.Server.ReplaceInterceptors([gate, a, b]);
+        harness.Server.TryReplaceInterceptors([gate, a, b]).RequirePublished();
 
         var firstUpdatePublished = new TaskCompletionSource(
             TaskCreationOptions.RunContinuationsAsynchronously);
@@ -79,9 +79,9 @@ public class RuntimeInterceptorOverlapStressIntegrationTests
             var index = 0;
             do
             {
-                harness.Server.ReplaceInterceptors((index++ & 1) == 0
+                harness.Server.TryReplaceInterceptors((index++ & 1) == 0
                     ? [gate, a, b]
-                    : [gate, c, d]);
+                    : [gate, c, d]).RequirePublished();
                 firstUpdatePublished.TrySetResult();
                 await Task.Yield();
             }

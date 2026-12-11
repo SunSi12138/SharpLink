@@ -474,7 +474,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
                 _ => error is null && result == 101 + i,
             }, "delayed public consumption preserves each original outcome");
         }
-        Ensure(inspector.ActiveCallCount == 0 && client.State == SharpLinkConnectionState.Created,
+        Ensure(inspector.ActiveCallCount == 0 && client.ClusterState == SharpLinkClusterState.Inactive,
             "all logical calls drain without a physical connection");
     }
 
@@ -546,7 +546,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
             }, "the completed chain preserves its exact outcome after other calls");
         }
         Ensure(interceptor.Calls == results.Length && inspector.ActiveCallCount == 0 &&
-            client.State == SharpLinkConnectionState.Created, "completed short circuits drain once");
+            client.ClusterState == SharpLinkClusterState.Inactive, "completed short circuits drain once");
     }
 
     private static async Task VerifyCollectibleTypedChainAsync<T>()
@@ -586,7 +586,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
         }
         var value = await invocation.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         Ensure(ReferenceEquals(value, expected) && ((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0 &&
-            client.State == SharpLinkConnectionState.Created,
+            client.ClusterState == SharpLinkClusterState.Inactive,
             "the collectible fallback returns its original response and drains without transport");
     }
 

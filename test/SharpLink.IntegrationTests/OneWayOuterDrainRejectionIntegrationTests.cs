@@ -15,7 +15,7 @@ public class OneWayOuterDrainRejectionIntegrationTests
             options.FlowControl.ConnectionReceiveWindowBytes = 128;
         });
         var interceptor = new HoldUnaryServerInterceptor();
-        harness.Server.ReplaceInterceptors([interceptor]);
+        harness.Server.TryReplaceInterceptors([interceptor]).RequirePublished();
         var service = await harness.Client.PrepareTestServiceAsync<IOneWayInboundDrainService>();
         var drain = new OneWayDrainObservation(harness.Client, harness.Server);
 

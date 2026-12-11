@@ -7,14 +7,14 @@ namespace SharpLink.Server;
 /// waiters. The state is shared by every overlapping program generation that binds the same logical
 /// concurrency component.
 /// </summary>
-internal sealed class ResizableConcurrencyState : RateLimiter
+internal sealed partial class ResizableConcurrencyState : RateLimiter
 {
     private const long UnversionedTarget = long.MinValue;
 
     private readonly Lock _gate = new();
     private readonly AdmissionStateKernel? _targetVersionOwner;
-    private Waiter? _waiterHead;
-    private Waiter? _waiterTail;
+    private IWaiter? _waiterHead;
+    private IWaiter? _waiterTail;
     private int _waitingCount;
     private int _permitLimit;
     private int _active;
@@ -59,6 +59,8 @@ internal sealed class ResizableConcurrencyState : RateLimiter
 
     internal bool TracksTargetVersion => _targetVersionOwner is not null;
 
+    internal bool IsOwnedBy(AdmissionStateKernel owner) => ReferenceEquals(_targetVersionOwner, owner);
+
     /// <summary>Deterministic test seam before an immediate acquisition inspects this state.</summary>
     internal Action? BeforeAttemptAcquireForTests { get; set; }
 
@@ -92,17 +94,25 @@ internal sealed class ResizableConcurrencyState : RateLimiter
         BeforeAttemptAcquireForTests?.Invoke();
 
         lock (_gate)
-        {
-            if (_disposed != 0)
-                return FailedLease.Instance;
+            return TryReserveImmediatePermitLocked() ? new ConcurrencyLease(this) : FailedLease.Instance;
+    }
 
-            if (_waitingCount != 0 || _active >= _permitLimit)
-                return FailedLease.Instance;
+    internal bool TryReserveImmediatePermit()
+    {
+        if (Volatile.Read(ref _fastRejectUnavailable) != 0)
+            return false;
+        BeforeAttemptAcquireForTests?.Invoke();
+        lock (_gate)
+            return TryReserveImmediatePermitLocked();
+    }
 
-            _active++;
-            RefreshFastRejectStateLocked();
-            return new ConcurrencyLease(this);
-        }
+    private bool TryReserveImmediatePermitLocked()
+    {
+        if (_disposed != 0 || _waitingCount != 0 || _active >= _permitLimit)
+            return false;
+        _active++;
+        RefreshFastRejectStateLocked();
+        return true;
     }
 
     internal ValueTask<RateLimitLease> AcquireAsyncForAdmission(
@@ -110,8 +120,8 @@ internal sealed class ResizableConcurrencyState : RateLimiter
         CancellationToken cancellationToken)
     {
         if (!captureTargetVersion || _targetVersionOwner is null)
-            return AcquireAsyncUnversioned(cancellationToken);
-        return AcquireAsyncVersioned(cancellationToken);
+            return AcquireAsyncUnversioned(cancellationToken, forAdmission: true);
+        return AcquireAsyncVersioned(cancellationToken, forAdmission: true);
     }
 
     protected override ValueTask<RateLimitLease> AcquireAsyncCore(
@@ -120,11 +130,11 @@ internal sealed class ResizableConcurrencyState : RateLimiter
     {
         ValidatePermitCount(permitCount);
         return _targetVersionOwner is null
-            ? AcquireAsyncUnversioned(cancellationToken)
-            : AcquireAsyncVersioned(cancellationToken);
+            ? AcquireAsyncUnversioned(cancellationToken, forAdmission: false)
+            : AcquireAsyncVersioned(cancellationToken, forAdmission: false);
     }
 
-    private ValueTask<RateLimitLease> AcquireAsyncVersioned(CancellationToken cancellationToken)
+    private ValueTask<RateLimitLease> AcquireAsyncVersioned(CancellationToken cancellationToken, bool forAdmission)
     {
         if (cancellationToken.IsCancellationRequested)
             return ValueTask.FromCanceled<RateLimitLease>(cancellationToken);
@@ -134,7 +144,7 @@ internal sealed class ResizableConcurrencyState : RateLimiter
         while (true)
         {
             var targetVersion = versionOwner.ReadStableConcurrencyTargetVersion();
-            Waiter? waiter = null;
+            IWaiter? waiter = null;
             RateLimitLease? immediateLease = null;
 
             lock (_gate)
@@ -157,7 +167,7 @@ internal sealed class ResizableConcurrencyState : RateLimiter
                 }
                 else
                 {
-                    waiter = new Waiter(this, cancellationToken, captureTargetVersion: true);
+                    waiter = RentWaiterLocked(cancellationToken, captureTargetVersion: true, forAdmission);
                     EnqueueWaiterLocked(waiter);
                 }
             }
@@ -167,20 +177,13 @@ internal sealed class ResizableConcurrencyState : RateLimiter
             if (waiter is null)
                 continue;
 
-            if (cancellationToken.CanBeCanceled)
-            {
-                var registration = cancellationToken.UnsafeRegister(
-                    static state => ((Waiter)state!).Owner.CancelWaiter((Waiter)state!),
-                    waiter);
-                waiter.SetRegistration(registration);
-            }
-            return new ValueTask<RateLimitLease>(waiter.Task);
+            return RegisterWaiter(waiter);
         }
     }
 
-    private ValueTask<RateLimitLease> AcquireAsyncUnversioned(CancellationToken cancellationToken)
+    private ValueTask<RateLimitLease> AcquireAsyncUnversioned(CancellationToken cancellationToken, bool forAdmission)
     {
-        Waiter waiter;
+        IWaiter waiter;
         lock (_gate)
         {
             if (_disposed != 0)
@@ -193,24 +196,17 @@ internal sealed class ResizableConcurrencyState : RateLimiter
                 return ValueTask.FromResult<RateLimitLease>(new ConcurrencyLease(this));
             }
 
-            waiter = new Waiter(this, cancellationToken, captureTargetVersion: false);
+            waiter = RentWaiterLocked(cancellationToken, captureTargetVersion: false, forAdmission);
             EnqueueWaiterLocked(waiter);
         }
 
-        if (cancellationToken.CanBeCanceled)
-        {
-            var registration = cancellationToken.UnsafeRegister(
-                static state => ((Waiter)state!).Owner.CancelWaiter((Waiter)state!),
-                waiter);
-            waiter.SetRegistration(registration);
-        }
-        return new ValueTask<RateLimitLease>(waiter.Task);
+        return RegisterWaiter(waiter);
     }
 
     internal void Resize(int permitLimit)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(permitLimit);
-        Waiter? granted = null;
+        IWaiter? granted = null;
         lock (_gate)
         {
             if (_disposed != 0)
@@ -231,18 +227,22 @@ internal sealed class ResizableConcurrencyState : RateLimiter
         if (!disposing)
             return;
 
-        Waiter? failed;
+        IWaiter? failed;
         lock (_gate)
         {
             if (_disposed != 0)
                 return;
             _disposed = 1;
+            _retainedAdmissionWaiters = null;
+            _retainedAdmissionWaiterCount = 0;
             RefreshFastRejectStateLocked();
             failed = DetachAllWaitersLocked();
         }
 
         CompleteFailed(failed);
     }
+
+    internal void ReleaseReservedPermit() => ReleasePermit();
 
     private void ReleasePermit()
     {
@@ -264,7 +264,7 @@ internal sealed class ResizableConcurrencyState : RateLimiter
         var versionOwner = _targetVersionOwner;
         if (versionOwner is null)
         {
-            Waiter? granted;
+            IWaiter? granted;
             lock (_gate)
             {
                 if (_disposed != 0)
@@ -281,7 +281,7 @@ internal sealed class ResizableConcurrencyState : RateLimiter
             var targetVersion = versionOwner.ReadStableConcurrencyTargetVersion();
             AfterStableGrantVersionReadForTests?.Invoke();
 
-            Waiter? granted = null;
+            IWaiter? granted = null;
             var retry = false;
             lock (_gate)
             {
@@ -307,10 +307,10 @@ internal sealed class ResizableConcurrencyState : RateLimiter
         }
     }
 
-    private Waiter? GrantWaitersLocked()
+    private IWaiter? GrantWaitersLocked()
     {
-        Waiter? grantedHead = null;
-        Waiter? grantedTail = null;
+        IWaiter? grantedHead = null;
+        IWaiter? grantedTail = null;
         while (_active < _permitLimit && _waiterHead is not null)
         {
             var waiter = DequeueWaiterLocked();
@@ -318,9 +318,10 @@ internal sealed class ResizableConcurrencyState : RateLimiter
             if (grantedTail is null)
                 grantedHead = waiter;
             else
-                grantedTail.Next = waiter;
+                grantedTail.State.Next = waiter;
             grantedTail = waiter;
         }
+
         return grantedHead;
     }
 
@@ -331,98 +332,112 @@ internal sealed class ResizableConcurrencyState : RateLimiter
             Volatile.Write(ref _fastRejectUnavailable, unavailable);
     }
 
-    private void CancelWaiter(Waiter waiter)
+    private void CancelWaiter(IWaiter waiter)
     {
         var removed = false;
         lock (_gate)
             removed = RemoveWaiterLocked(waiter);
-        if (removed)
-            waiter.CompleteCanceled();
+        if (removed && waiter.State.TryRetireRegistration(out _))
+            waiter.PublishCanceled(waiter.State.CancellationToken);
     }
 
-    private void EnqueueWaiterLocked(Waiter waiter)
+    private void EnqueueWaiterLocked(IWaiter waiter)
     {
-        waiter.IsQueued = true;
-        waiter.Previous = _waiterTail;
+        ref var state = ref waiter.State;
+        state.IsQueued = true;
+        state.Previous = _waiterTail;
         if (_waiterTail is null)
             _waiterHead = waiter;
         else
-            _waiterTail.Next = waiter;
+            _waiterTail.State.Next = waiter;
         _waiterTail = waiter;
         _waitingCount++;
     }
 
-    private Waiter DequeueWaiterLocked()
+    private IWaiter DequeueWaiterLocked()
     {
         var waiter = _waiterHead ??
             throw new InvalidOperationException("Admission concurrency waiter queue was unexpectedly empty.");
-        var next = waiter.Next;
+        ref var state = ref waiter.State;
+        var next = state.Next;
         _waiterHead = next;
         if (next is null)
             _waiterTail = null;
         else
-            next.Previous = null;
-        waiter.Previous = null;
-        waiter.Next = null;
-        waiter.IsQueued = false;
+            next.State.Previous = null;
+        state.Previous = null;
+        state.Next = null;
+        state.IsQueued = false;
         _waitingCount--;
         return waiter;
     }
 
-    private bool RemoveWaiterLocked(Waiter waiter)
+    private bool RemoveWaiterLocked(IWaiter waiter)
     {
-        if (!waiter.IsQueued)
+        ref var state = ref waiter.State;
+        if (!state.IsQueued)
             return false;
 
-        var previous = waiter.Previous;
-        var next = waiter.Next;
+        var previous = state.Previous;
+        var next = state.Next;
         if (previous is null)
             _waiterHead = next;
         else
-            previous.Next = next;
+            previous.State.Next = next;
         if (next is null)
             _waiterTail = previous;
         else
-            next.Previous = previous;
-        waiter.Previous = null;
-        waiter.Next = null;
-        waiter.IsQueued = false;
+            next.State.Previous = previous;
+        state.Previous = null;
+        state.Next = null;
+        state.IsQueued = false;
         _waitingCount--;
         return true;
     }
 
-    private Waiter? DetachAllWaitersLocked()
+    private IWaiter? DetachAllWaitersLocked()
     {
         var head = _waiterHead;
         _waiterHead = null;
         _waiterTail = null;
         _waitingCount = 0;
-        for (var waiter = head; waiter is not null; waiter = waiter.Next)
+        for (var waiter = head; waiter is not null;)
         {
-            waiter.Previous = null;
-            waiter.IsQueued = false;
+            ref var state = ref waiter.State;
+            state.Previous = null;
+            state.IsQueued = false;
+            waiter = state.Next;
         }
         return head;
     }
 
-    private void CompleteGranted(Waiter? granted, long targetVersion)
+    private void CompleteGranted(IWaiter? granted, long targetVersion)
     {
         while (granted is not null)
         {
-            var next = granted.Next;
-            granted.Next = null;
-            granted.CompleteGranted(this, targetVersion);
+            ref var state = ref granted.State;
+            var next = state.Next;
+            state.Next = null;
+            if (state.TryRetireRegistration(out bool mayRetain))
+            {
+                RateLimitLease lease = state.CaptureTargetVersion
+                    ? new VersionedConcurrencyLease(this, targetVersion)
+                    : new ConcurrencyLease(this);
+                granted.Publish(lease, mayRetain);
+            }
             granted = next;
         }
     }
 
-    private static void CompleteFailed(Waiter? failed)
+    private static void CompleteFailed(IWaiter? failed)
     {
         while (failed is not null)
         {
-            var next = failed.Next;
-            failed.Next = null;
-            failed.CompleteFailed();
+            ref var state = ref failed.State;
+            var next = state.Next;
+            state.Next = null;
+            if (state.TryRetireRegistration(out _))
+                failed.Publish(FailedLease.Instance, mayRetain: false);
             failed = next;
         }
     }
@@ -431,56 +446,6 @@ internal sealed class ResizableConcurrencyState : RateLimiter
     {
         if (permitCount != 1)
             throw new ArgumentOutOfRangeException(nameof(permitCount), "Admission limiters acquire exactly one permit.");
-    }
-
-    private sealed class Waiter(
-        ResizableConcurrencyState owner,
-        CancellationToken cancellationToken,
-        bool captureTargetVersion)
-        : TaskCompletionSource<RateLimitLease>(TaskCreationOptions.RunContinuationsAsynchronously)
-    {
-        private CancellationTokenRegistration _registration;
-        private int _completed;
-
-        internal ResizableConcurrencyState Owner { get; } = owner;
-        internal CancellationToken CancellationToken { get; } = cancellationToken;
-        internal Waiter? Previous { get; set; }
-        internal Waiter? Next { get; set; }
-        internal bool IsQueued { get; set; }
-        internal bool CaptureTargetVersion { get; } = captureTargetVersion;
-
-        internal void SetRegistration(CancellationTokenRegistration registration)
-        {
-            _registration = registration;
-            if (Volatile.Read(ref _completed) != 0)
-                registration.Dispose();
-        }
-
-        internal void CompleteGranted(ResizableConcurrencyState state, long targetVersion)
-        {
-            if (Interlocked.Exchange(ref _completed, 1) != 0)
-                return;
-            _registration.Dispose();
-            TrySetResult(CaptureTargetVersion
-                ? new VersionedConcurrencyLease(state, targetVersion)
-                : new ConcurrencyLease(state));
-        }
-
-        internal void CompleteCanceled()
-        {
-            if (Interlocked.Exchange(ref _completed, 1) != 0)
-                return;
-            _registration.Dispose();
-            TrySetCanceled(CancellationToken);
-        }
-
-        internal void CompleteFailed()
-        {
-            if (Interlocked.Exchange(ref _completed, 1) != 0)
-                return;
-            _registration.Dispose();
-            TrySetResult(FailedLease.Instance);
-        }
     }
 
     private sealed class ConcurrencyLease(ResizableConcurrencyState state) : RateLimitLease
@@ -562,6 +527,8 @@ internal sealed partial class AdmissionRateState : RateLimiter
 
     internal int WaitingCount => _fixedCounter?.WaitingCount ?? _state!.WaitingCount;
 
+    internal int RetainedLegacyWaitersForTests => _state!.RetainedWaitersForTests;
+
     internal long TransitionDebtForDiagnostics => _state?.TransitionDebtForDiagnostics ?? 0;
 
     internal long TransitionBarrierExpiryForDiagnostics => _state?.TransitionBarrierExpiryForDiagnostics ?? 0;
@@ -620,6 +587,13 @@ internal sealed partial class AdmissionRateState : RateLimiter
         => _fixedCounter is not null
             ? AttemptAcquireFixed(permitCount)
             : _state!.AttemptAcquire(permitCount);
+
+    internal ValueTask<RateLimitLease> AcquireAsyncForAdmission(CancellationToken cancellationToken)
+        => cancellationToken.IsCancellationRequested
+            ? ValueTask.FromCanceled<RateLimitLease>(cancellationToken)
+            : _fixedCounter is not null
+                ? AcquireFixedAsync(1, cancellationToken, forAdmission: true)
+                : _state!.AcquireAsync(1, cancellationToken, forAdmission: true);
 
     protected override ValueTask<RateLimitLease> AcquireAsyncCore(
         int permitCount,

@@ -303,6 +303,9 @@ public sealed class DynamicAdmissionStateKernelIntegrationTests
     private static void ConfigureQueuedOneWay(SharpLinkAdmissionControlOptions options)
     {
         options.Global.UseConcurrency(1);
+        // Both program generations use two static slots; the old captured
+        // request must not borrow or reinterpret any replacement plan.
+        options.AddContract<ITestService>(static rule => rule.UseConcurrency(2));
         options.QueueOneWayCalls = true;
         options.MaxQueuedCalls = 1;
         options.MaxQueuedBytes = 64 * 1024;

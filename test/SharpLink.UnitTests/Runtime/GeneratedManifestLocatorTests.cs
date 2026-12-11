@@ -54,6 +54,7 @@ public sealed class GeneratedManifestLocatorTests
     [Arguments("sharplink-3.0-api5-generated-unsafe-blit-v1")]
     [Arguments("sharplink-3.0-api5-owner-bound-unsafe-blit-v1")]
     [Arguments("sharplink-n999-api6-single-prepared-stub-v3")]
+    [Arguments("sharplink-3.0-api5-prepared-contract-v4")]
     public void DifferentGeneratedAbiIdentityShouldRejectBeforeConstruction(string identity)
     {
         using var fixture = CreateFixture(locatorAbiIdentity: identity);

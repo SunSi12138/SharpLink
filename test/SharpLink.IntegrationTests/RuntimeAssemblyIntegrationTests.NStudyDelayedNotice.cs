@@ -37,7 +37,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var site = (SharpLinkClient.NStudyContractSite)channel;
         var permitPublication = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var counter = new NStudyDelayedNoticeCounter(a.Contract);
-        server.ReplaceInterceptors([counter]);
+        server.TryReplaceInterceptors([counter]).RequirePublished();
         Ensure(await client.ReleaseNStudyContractAsync(a.Contract, ct) && await sibling.TouchAsync(1, ct) == 101 &&
                peer.NStudyBindings.Snapshot() == (1, 0, 0),
             "normal release leaves a single independent sibling binding before starting a new Prepare");
@@ -136,7 +136,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var (client, session, peer, a1, _, receiver, sibling) = first;
         var route = session.CaptureNStudyRoute(a1.Contract);
         var counter = new NStudyDelayedNoticeCounter(a1.Contract);
-        server.ReplaceInterceptors([counter]);
+        server.TryReplaceInterceptors([counter]).RequirePublished();
         var drain = new OneWayDrainObservation(client, server);
         await WaitForNStudyAsync(() => peer.ActiveCalls == 0 && peer.Session.QueuedSendBytes == 0, ct);
 
@@ -183,7 +183,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var route = session.CaptureNStudyRoute(a1.Contract);
         var binds = session.NStudyBindOperationForDiagnostics;
         var counter = new NStudyDelayedNoticeCounter(a1.Contract);
-        server.ReplaceInterceptors([counter]);
+        server.TryReplaceInterceptors([counter]).RequirePublished();
         Ensure(await InvokeValueTaskAsync<int>(a, contracts.ContractType, "UnaryAsync", 1, ct) == 2 &&
                counter.Calls == 1, "old business route is working before the cut");
         await WaitForNStudyAsync(() => peer.ActiveCalls == 0 && peer.Session.QueuedSendBytes == 0, ct);

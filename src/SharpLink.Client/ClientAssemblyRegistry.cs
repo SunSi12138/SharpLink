@@ -32,7 +32,7 @@ internal sealed partial class ClientAssemblyRegistry
     private readonly SharpLinkRuntimeContext _runtimeContext;
     private readonly IReadOnlyList<ISharpLinkGeneratedAssemblyManifest> _staticManifests;
     private readonly ClientProxyLookup _proxyLookup;
-    private readonly Func<SharpLinkConnectionState> _stateProvider;
+    private readonly Func<ClientDialPhase> _stateProvider;
     private readonly Action<Task, string, TaskObservationMode> _trackFrameworkTask;
     private readonly Lock _gate = new();
     private readonly Dictionary<Assembly, SharpLinkDynamicModule> _dynamicModules =
@@ -46,7 +46,7 @@ internal sealed partial class ClientAssemblyRegistry
         SharpLinkRuntimeContext runtimeContext,
         IReadOnlyList<ISharpLinkGeneratedAssemblyManifest> staticManifests,
         ClientProxyLookup proxyLookup,
-        Func<SharpLinkConnectionState> stateProvider,
+        Func<ClientDialPhase> stateProvider,
         Action<Task, string, TaskObservationMode> trackFrameworkTask)
     {
         _runtimeContext = runtimeContext ?? throw new ArgumentNullException(nameof(runtimeContext));
@@ -437,7 +437,7 @@ internal sealed partial class ClientAssemblyRegistry
             operation = completion.Task;
             _unregisterOperations.Add(assembly, operation);
             _ = CompleteUnregisterOperationAsync(assembly, module, gracefulTimeout, completion);
-            if (_stateProvider() != SharpLinkConnectionState.Draining)
+            if (_stateProvider() != ClientDialPhase.Draining)
             {
                 _trackFrameworkTask(
                     operation,
@@ -509,22 +509,22 @@ internal sealed partial class ClientAssemblyRegistry
         ISharpLinkGeneratedAssemblyManifest manifest)
         => SharpLinkGeneratedManifestCompatibility.ThrowIfIncompatible(manifest);
 
-    private bool RejectMutation(out SharpLinkConnectionState state)
+    private bool RejectMutation(out ClientDialPhase state)
     {
         state = _stateProvider();
         return Volatile.Read(ref _shutdownStarted) ||
-               state is SharpLinkConnectionState.Draining or
-                   SharpLinkConnectionState.Stopped or
-                   SharpLinkConnectionState.Faulted;
+               state is ClientDialPhase.Draining or
+                   ClientDialPhase.Stopped or
+                   ClientDialPhase.Faulted;
     }
 
-    private bool RejectMutationLocked(out SharpLinkConnectionState state)
+    private bool RejectMutationLocked(out ClientDialPhase state)
     {
         state = _stateProvider();
         return _shutdownStarted ||
-               state is SharpLinkConnectionState.Draining or
-                   SharpLinkConnectionState.Stopped or
-                   SharpLinkConnectionState.Faulted;
+               state is ClientDialPhase.Draining or
+                   ClientDialPhase.Stopped or
+                   ClientDialPhase.Faulted;
     }
 
     private async Task<SharpLinkAssemblyUnregisterResult> UnregisterCoreAsync(

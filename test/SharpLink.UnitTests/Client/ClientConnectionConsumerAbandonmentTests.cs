@@ -160,7 +160,7 @@ public class ClientConnectionConsumerAbandonmentTests
         await client.ConnectAsync();
         var connection = GetReadyConnections(client).Single();
         Ensure(client.GetReadinessSnapshot() == new SharpLinkClientReadinessSnapshot(
-                SharpLinkConnectionState.Ready,
+                SharpLinkClusterState.Ready,
                 ActiveEndpoints: 1,
                 ReadyEndpoints: 1,
                 ReadyConnections: 1,
@@ -192,7 +192,7 @@ public class ClientConnectionConsumerAbandonmentTests
 
         var disconnected = client.GetReadinessSnapshot();
         Ensure(disconnected == new SharpLinkClientReadinessSnapshot(
-                SharpLinkConnectionState.Reconnecting,
+                SharpLinkClusterState.Reconnecting,
                 ActiveEndpoints: 1,
                 ReadyEndpoints: 0,
                 ReadyConnections: 0,
@@ -260,7 +260,7 @@ public class ClientConnectionConsumerAbandonmentTests
                 PendingCallCompletionReason.UserCancellation),
             "user cancellation must start the asynchronous drain path");
         await dispatcher.CompleteCalled.Task.WaitAsync(RaceCoordinationTimeout);
-        Ensure(client.GetReadinessSnapshot().State == SharpLinkConnectionState.Ready &&
+        Ensure(client.GetReadinessSnapshot().ClusterState == SharpLinkClusterState.Ready &&
                client.ReadyConnectionCount == 1 &&
                connection.State == ClientConnectionState.Ready,
             "the owner must remain published until the outstanding dispatch actually drains");
@@ -278,11 +278,11 @@ public class ClientConnectionConsumerAbandonmentTests
         await dispatcher.DrainFailureRaised.Task.WaitAsync(RaceCoordinationTimeout);
         var disconnected = await WaitForReadinessSnapshotAsync(
             client,
-            static snapshot => snapshot.State == SharpLinkConnectionState.Reconnecting &&
+            static snapshot => snapshot.ClusterState == SharpLinkClusterState.Reconnecting &&
                                snapshot.ReadyConnections == 0);
 
         Ensure(disconnected == new SharpLinkClientReadinessSnapshot(
-                SharpLinkConnectionState.Reconnecting,
+                SharpLinkClusterState.Reconnecting,
                 ActiveEndpoints: 1,
                 ReadyEndpoints: 0,
                 ReadyConnections: 0,

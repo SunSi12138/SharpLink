@@ -124,7 +124,7 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
         return this;
     }
 
-    /// <summary>Adds an interceptor to the initial server pipeline in registration order. After Build, use <see cref="ISharpLinkServer.ReplaceInterceptors"/> for runtime replacement.</summary>
+    /// <summary>Adds an interceptor to the initial server pipeline in registration order. After Build, use <c>TryReplaceInterceptors</c> and inspect the result for runtime replacement.</summary>
     public SharpLinkServerBuilder AddInterceptor(ISharpLinkServerInterceptor interceptor)
     {
         Configure(() =>
@@ -458,7 +458,8 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
             _serviceProvider,
             _admissionControlOptions?.CloneValidated(),
             _connectionAdmissionOptions?.CloneValidated() ??
-                new SharpLinkConnectionAdmissionOptions().CloneValidated());
+                new SharpLinkConnectionAdmissionOptions().CloneValidated())
+        { UnaryInterceptors = [.. _unaryInterceptors] };
     }
 
     private void ValidateTransportSecurity(IServerTransportListener transport)
@@ -560,7 +561,7 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
             }
 
             var services = registrationsByContract.ToFrozenDictionary();
-            var logger = plan.LoggerFactory.CreateLogger<SharpLinkServer>();
+            var logger = ResolveServerLogger(plan.LoggerFactory);
             var connectionAdmission = new ServerConnectionAdmission(
                 plan.ConnectionAdmissionOptions.MaxConcurrentConnections,
                 plan.ConnectionAdmissionOptions.MaxConcurrentHandshakes);
@@ -584,7 +585,8 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
                 admissionController,
                 connectionAdmission,
                 ServerShutdownPlan.Default,
-                SharpLinkServer.CreateFrameworkTaskSupervisor(logger));
+                SharpLinkServer.CreateFrameworkTaskSupervisor(logger))
+            { UnaryInterceptors = plan.UnaryInterceptors };
             var server = new SharpLinkServer(composition);
             transaction.Commit();
             plan.Resources.MarkTransferred();
@@ -606,6 +608,11 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
             throw new System.Diagnostics.UnreachableException();
         }
     }
+
+    internal static ILogger<SharpLinkServer> ResolveServerLogger(ILoggerFactory factory)
+        => ReferenceEquals(factory, NullLoggerFactory.Instance)
+            ? NullLogger<SharpLinkServer>.Instance
+            : factory.CreateLogger<SharpLinkServer>();
 
     private static ServerServiceRegistrationPlanEntry[] CompileServicePlan(
         IReadOnlyList<ISharpLinkGeneratedAssemblyManifest> manifests,

@@ -226,7 +226,7 @@ public class SharpLinkClientAccessorTests
 
         Ensure(first.ConnectCompleted.Task.IsCompleted && !second.ConnectCompleted.Task.IsCompleted,
             "one endpoint may become usable without releasing the second endpoint gate");
-        Ensure(snapshot.State == SharpLinkConnectionState.Ready &&
+        Ensure(snapshot.ClusterState == SharpLinkClusterState.Ready &&
                snapshot.ActiveEndpoints == 2 &&
                snapshot.ReadyEndpoints == 1 &&
                snapshot.ReadyConnections == 1 &&
@@ -344,9 +344,8 @@ public class SharpLinkClientAccessorTests
             throw new Exception(message);
     }
 
-    private class FakeSharpLinkClient : ISharpLinkClient
+    private class FakeSharpLinkClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient
     {
-        public SharpLinkConnectionState State => SharpLinkConnectionState.Ready;
 
         public ValueTask ConnectAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
 
@@ -431,7 +430,7 @@ public class SharpLinkClientAccessorTests
         public ValueTask DisposeAsync() => _inner.DisposeAsync();
     }
 
-    private sealed class BlockingStopClient : ISharpLinkClient
+    private sealed class BlockingStopClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient
     {
         private readonly TaskCompletionSource _release =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -439,7 +438,6 @@ public class SharpLinkClientAccessorTests
         internal TaskCompletionSource StopStarted { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public SharpLinkConnectionState State => SharpLinkConnectionState.Draining;
         public ValueTask ConnectAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
 
         public ValueTask StopAsync(CancellationToken cancellationToken = default)
@@ -473,12 +471,11 @@ public class SharpLinkClientAccessorTests
         internal void ReleaseStop() => _release.TrySetResult();
     }
 
-    private sealed class CancellationSensitiveClient : ISharpLinkClient
+    private sealed class CancellationSensitiveClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient
     {
         private int _disposeCount;
 
         internal int DisposeCount => Volatile.Read(ref _disposeCount);
-        public SharpLinkConnectionState State => SharpLinkConnectionState.Draining;
         public ValueTask ConnectAsync(CancellationToken cancellationToken = default)
             => ValueTask.CompletedTask;
         public ValueTask StopAsync(CancellationToken cancellationToken = default)
