@@ -1,6 +1,6 @@
 # 限制与调优
 
-先用默认值建立基线，再改一个维度。所有 Builder option 在 `Build()` 时复制和验证，之后修改原对象不会影响已构建实例。
+先用默认值建立基线，再改一个维度。Builder 的配置值在 Compile/Build 时复制和验证；修改原配置对象不会影响已构建实例。应用提供的 provider、logger、clock 和回调对象不做深克隆。各配置的所有者和生效点见[配置捕获和发布](configuration-lifetimes.md)。
 
 ## Protocol 默认值
 
@@ -78,22 +78,27 @@ wire error code 仍为 `ResourceExhausted`；一个单字节有界 discriminator
 
 | 配置 | owner / capture 点 | effective lifetime | runtime update | 对现有连接 / Session | 对未来连接 / Session |
 |---|---|---|---|---|---|
-| Protocol / frame limits | frozen RuntimeContext；handshake 后为 `NegotiatedSessionOptions` | Session | 当前无通用 desired-session publication；语义为 **new-session only** | 不变，不做 active renegotiation | 若未来加入 publication，只允许新 Session 捕获新 generation |
-| Negotiated flow-control window limits | handshake -> `NegotiatedSessionOptions` / `StreamFlowController` | Session | **new-session only** | configured/negotiated window 不变；正常 credit consume/return/`WINDOW_UPDATE` 继续演化 | 新 Session 才可使用不同初始/协商窗口 |
+| `MaxFramePayloadBytes` | Build 固定 hard ceiling；Server 在物理 Accept 时捕获 desired generation；handshake 后为 `NegotiatedSessionOptions` | Session | Server 支持 [`TryPublishDesiredSessionAsync`](session-refresh.md)；范围为 1 KiB 到 Build 时的上限 | 不原地重协商；`RollingRefresh` 可为具备能力的连接建立替代 Session，旧连接已接纳的操作继续 | `FutureOnly` 和 `RollingRefresh` 都使之后 Accept 的连接捕获新 generation |
+| 其余 Protocol 限额、transport/发送结构选项 | frozen RuntimeContext、transport 或 Session 构造 | Build / Session | 不在当前 desired publication 范围内 | 不变 | 在同一运行实例上不因 desired frame 更新而变化 |
+| Negotiated flow-control window limits | handshake -> `NegotiatedSessionOptions` / `StreamFlowController` | Session | 无当前热更新入口 | configured/negotiated window 不变；正常 credit consume/return/`WINDOW_UPDATE` 继续演化 | 新 Session 按其构建值及对端能力协商，不随 desired frame 上限更新 |
 | `MaxPendingRequestsPerConnection` | `ClientConnection` 构造 `PendingRequestTable` | physical Client connection | construction only | 不 live-resize active table | 新 physical connection 使用其构造快照 |
-| `MaxConcurrentStreamsPerConnection` | `RpcSession` / `StreamManager` / flow-controller construction | Session | **new-session only** | 不 live-resize | 新 Session 使用新结构容量（若未来有 publication） |
-| Compression Provider / `WireProfile` | frozen provider bindings；handshake -> negotiated `CompressionBinding` | Session | build / **new-session only** | negotiated binding 不变 | 新 Session 可协商新的 provider/profile set（若未来有 publication） |
-| Authentication / handshake-sensitive identity | authenticator at handshake；成功 identity 存入 connection state | Connection / Session | **new-session only** | 不替换 established identity/security context | 新 handshake 可获得新的 credential/context |
-| `MaxConcurrentConnections` | `ServerConnectionAdmission` stable counter/lease domain + immutable target pair | Server admission lifetime | `ISharpLinkServer.UpdateConnectionAdmission(...)` | shrink 不 force-close 已 admitted connection | 后续 Accept acquisition 立即按新 target 判定 |
-| `MaxConcurrentHandshakes` | 同一个 `ServerConnectionAdmission` handshake counter/lease domain | Server admission lifetime | `ISharpLinkServer.UpdateConnectionAdmission(...)` | shrink 不 cancel 已运行 handshake | 后续 handshake acquisition 立即按新 target 判定 |
+| `MaxConcurrentStreamsPerConnection` | `RpcSession` / `StreamManager` / flow-controller construction | Session | Build-only | 不 live-resize | 新 Session 使用其构建快照 |
+| Compression Provider / `WireProfile` | frozen provider bindings；handshake -> negotiated `CompressionBinding` | Session | provider 配置 Build-only；本地发送策略独立 | negotiated binding 不变 | 新 Session 从各自已构建的能力协商，不读取运行时新增 provider |
+| Authentication / handshake-sensitive identity | authenticator at handshake；成功 identity 存入 connection state | Connection / Session | desired frame 发布不修改认证配置 | 不替换 established identity/security context | 由新 handshake 决定新连接的 identity/context |
+| `MaxConcurrentConnections` | `ServerConnectionAdmission` stable counter/lease domain + immutable target pair | Server admission lifetime | `TryUpdateConnectionAdmission(...)` | shrink 不 force-close 已 admitted connection | 后续 Accept acquisition 立即按新 target 判定 |
+| `MaxConcurrentHandshakes` | 同一个 `ServerConnectionAdmission` handshake counter/lease domain | Server admission lifetime | `TryUpdateConnectionAdmission(...)` | shrink 不 cancel 已运行 handshake | 后续 handshake acquisition 立即按新 target 判定 |
 
-“New-session only”描述的是**正确生命周期边界**，不是声称当前已经存在通用 Session 配置热更新 API。当前大部分这些设置实际仍是 build-only/frozen composition；如果以后需要 running Client/Server 发布 desired Session configuration，必须一次发布并在一次 physical connection/session creation 开始时捕获一个完整 immutable generation，不能把 `SharpLinkRuntimeContext` 改成逐字段可变对象。
+当前 Server 的 desired-session 配置**只包含 `MaxFramePayloadBytes`**，不是通用 Session 热更新。已 Accept 但尚未完成握手的连接也使用原先捕获的配置。见[滚动刷新](session-refresh.md)中 FutureOnly、替代连接和旧工作排空的边界。
 
-连接 admission 是例外，因为它位于 Session Ready 之前。`UpdateConnectionAdmission(...)` 每次构造并验证一份完整的 `SharpLinkConnectionAdmissionOptions` candidate，再原子发布 connection/handshake target pair；现有 `ServerConnectionAdmission` counters 与 leases 不会被替换。提高 target 会给未来 acquisition 增加容量；降低 target 只阻止新的非法 acquisition，直到自然 cleanup 使当前 usage 低于新 target。
+连接 admission 是独立的控制面，和 Session 协商无关。[`TryUpdateConnectionAdmission(...)`](control-plane-results.md#live-connection-and-handshake-admission) 对支持该能力的实现构造、验证并原子发布完整 connection/handshake target pair。已有 counters 和 leases 不变；之后的连接或握手 lease 获取分别按最新目标判断。旧 `UpdateConnectionAdmission(...)` 是同一操作的 throwing 扩展，不是接口成员。
 
 每次 runtime update 都按 `SharpLinkConnectionAdmissionOptions` 的安全默认和 #250 语义构造**完整 desired pair**：未显式设置 handshake bound 时仍使用 64 并在 connection bound 更低时 clamp；显式 `MaxConcurrentHandshakes = 0` 仍表示没有独立 handshake bound（effective bound 跟随 connection bound）。如果要保留一个非默认 handshake target，update callback 中应同时重新指定它。
 
 本地 compression send threshold/allow policy 是另一个 next-message runtime subsystem，不会替换 negotiated Provider/`WireProfile`。同样，flow-control 的 credit consume/return/`WINDOW_UPDATE` 是 active protocol state evolution，不是 negotiated window configuration 热更新。
+
+## 请求超时不是全局上限
+
+`UseRequestTimeout` / `TryUpdateRequestTimeout` 是 Client 默认 **fallback**，不是所有方法的 ceiling。比如 Client 默认 2 秒、方法显式配置 9 秒 timeout，该方法仍使用 9 秒；无参 `[Timeout]` 回退到 2 秒。有效的父调用 deadline 可以进一步缩短两者；已经开始的逻辑调用不会因发布新默认而重设时间。见[方法 timeout 优先级用例](https://github.com/SunSi12138/SharpLink/blob/8d6f4c7746db337c931378b8f25c4a0fa2c0b004/test/SharpLink.UnitTests/Client/SharpLinkClientRuntimeRequestTimeoutTests.cs#L80)和[逻辑调用边界](configuration-lifetimes.md#三逻辑调用及物理尝试)。
 
 ## Profile
 

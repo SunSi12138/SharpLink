@@ -4,11 +4,13 @@ SharpLink reconnect timing is owned by the existing Client topology lifecycle ra
 
 ## Current-state / compatibility matrix
 
-| Topology | Reconnect owner | Initial delay | Backoff | Max delay | Jitter | Stable reset | Time / wake owner |
+| Topology | Reconnect owner | Initial delay | Backoff | Max base delay (before jitter) | Jitter | Stable reset | Time / wake owner |
 | --- | --- | ---: | --- | ---: | --- | --- | --- |
 | fixed transport / one static endpoint | `SharpLinkClient.ReconnectLoopAsync` | 100 ms | x2 | 5 s | 0.8x..1.2x | after 30 s continuously Ready | Client `TimeProvider` + `SharpLinkTimer`; existing reconnect signal owns the loop and policy generation wakes only an armed delay |
 | multi-endpoint static cluster | `StaticClusterRuntime`, at most one `ReconnectTask` for an admitted endpoint | 100 ms | x2 | 5 s | 1.0x..1.25x | immediate after a successful reconnect | Client `TimeProvider` + `SharpLinkTimer`; existing per-endpoint task owns scheduling and the policy generation wakes only its armed delay |
 | dynamic resolver cluster | `DynamicClusterReconnectCoordinator`, scoped to the current endpoint generation | 100 ms | x2 | 5 s | 1.0x..1.25x | immediate after a successful reconnect | Client `TimeProvider` + `SharpLinkTimer`; current endpoint-generation task owns scheduling and the policy generation wakes only its armed delay |
+
+At the default 5 s base cap, the nominal armed delay after jitter is 4–6 s for a fixed endpoint and 5–6.25 s for static or dynamic clusters. `MaxBackoff` caps the base delay; it does not cap the jittered delay again. These are calculated intervals, not measured timing or a promise for when a connection becomes Ready. See [基础延迟截断](https://github.com/SunSi12138/SharpLink/blob/8d6f4c7746db337c931378b8f25c4a0fa2c0b004/src/SharpLink.Client/SharpLinkClient.RuntimeReconnectPolicy.cs#L59) and [实际抖动计算](https://github.com/SunSi12138/SharpLink/blob/8d6f4c7746db337c931378b8f25c4a0fa2c0b004/src/SharpLink.Client/SharpLinkClient.RuntimeReconnectPolicy.cs#L32).
 
 Resolver observation/retry is a separate resolver lifecycle. Reconnect policy does not change resolver watch scheduling.
 
@@ -25,6 +27,8 @@ Resolver observation/retry is a separate resolver lifecycle. Reconnect policy do
 `SharpClientBuilder.UseReconnectPolicy(...)` configures the initial complete policy. `ISharpLinkClient.GetReconnectPolicy()` returns the published policy. Use `TryUpdateReconnectPolicy(...)` and check `Succeeded` / `FailureCode` to update the running Client.
 
 If no explicit policy is supplied, the matrix above is materialized so existing topology behavior remains compatible. Once an explicit policy is supplied, the same field semantics apply to every built-in reconnect topology.
+
+For MultiCluster, configure reconnect on each child builder in `AddCluster(..., child => child.UseReconnectPolicy(...))`. The coordinator routes proxies and aggregates readiness; it does not publish one reconnect policy to all children. Each child owns its own topology and reconnect timing. See [子 Client 的配置入口](https://github.com/SunSi12138/SharpLink/blob/8d6f4c7746db337c931378b8f25c4a0fa2c0b004/src/SharpLink.Client/SharpLinkMultiClusterClientBuilder.cs#L81) and [MultiCluster 路由合同](https://github.com/SunSi12138/SharpLink/blob/8d6f4c7746db337c931378b8f25c4a0fa2c0b004/src/SharpLink.Abstractions/ISharpLinkMultiClusterClient.cs#L7).
 
 ## Runtime reconciliation semantics
 
