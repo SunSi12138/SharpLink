@@ -1,69 +1,48 @@
-name: Temporary PR 1177 bitmap c64 persistent warmup and latency
+name: Temporary PR 1177 isolated observer pool contention
 on:
   push:
     branches: [validation/pr1177-bitmap-owner-e4cf5c21]
 permissions:
   contents: read
 jobs:
-  same-machine:
+  pool-only:
     runs-on: ubuntu-24.04
-    timeout-minutes: 22
+    timeout-minutes: 20
     env:
-      STOCK: 8d6f4c7746db337c931378b8f25c4a0fa2c0b004
-      CANDIDATE: e4cf5c214f732131c1d87c12cb5a8995f66dcd26
-      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      EXACT: 4c0918de607dcff7fdaf26061ba58a767d574a2e
+      BITMAP: e4cf5c214f732131c1d87c12cb5a8995f66dcd26
+      SCAN: ae40dbe3b35cf86f51574e61a2e60572ce4c1df9
       TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
       - uses: ./.github/actions/setup-dotnet
-      - name: Prove old custom Retry and new endpoint observer borrow the same physical pool
+      - name: Assemble three isolated lanes from one production tree and the exact old scanner
+        shell: bash
         run: |
           set -euo pipefail
-          git diff --exit-code "$CANDIDATE" -- src
-          dotnet build test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -f net10.0 -c Release
-          dotnet run -c Release -f net10.0 --no-build --project test/SharpLink.UnitTests -- --treenode-filter "/*/*/SharpLinkClientRuntimeEndpointAdmissionTests/Temporary1177CustomRetryAndNewEndpointAdmissionShareOriginalPool"
-          bash eng/check-maintainability.sh
-      - name: Build exact stock and candidate with the same temporary fixture
-        run: |
-          set -euo pipefail
-          out="$RUNNER_TEMP/endpoint-observer-evidence"
-          mkdir -p "$out"
-          { echo "$STOCK $CANDIDATE"; uname -a; lscpu; dotnet --list-runtimes; } > "$out/host.txt"
-          git worktree add --detach "$RUNNER_TEMP/product-A" "$STOCK"
-          git worktree add --detach "$RUNNER_TEMP/product-B" "$CANDIDATE"
-          for arm in A B; do
-            tree="$RUNNER_TEMP/product-$arm"
-            proj="$tree/test/SharpLink.Benchmarks"
-            cp eng/perf/tmp-pr1177-observer/EndpointObserverPaired.cs "$proj/"
-            python3 - "$proj/Program.cs" <<'PY'
-          import sys
-          import pathlib
-          p = pathlib.Path(sys.argv[1])
-          s = p.read_text()
-          old = "public static async Task Main(string[] args)\n    {"
-          assert s.count(old) == 1
-          p.write_text(s.replace(old, old + """
-                  if (args is ["--validate-endpoint-observer", ..])
-                  {
-                      await EndpointObserverPaired.RunAsync(args[1..]);
-                      return;
-                  }
-          """))
-          PY
-            (cd "$tree" && dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -f net10.0 -c Release)
+          test "$(git rev-parse "$EXACT^{tree}")" = "$(git rev-parse "$BITMAP^{tree}")"
+          test "$(git rev-parse "$EXACT^{tree}")" = 'c828f5997aced0ee674dab1ab3afcfdb3e475a25'
+          for kind in scan bitmap bitmap-probe; do
+            checkout="$RUNNER_TEMP/local-$kind"
+            git worktree add --detach "$checkout" "$EXACT"
+            python3 eng/perf/tmp-pr1177-pool-local/assemble.py "$checkout" "$kind" --old-scan "$SCAN" --root "$GITHUB_WORKSPACE/eng/perf/tmp-pr1177-pool-local"
+            (cd "$checkout" && dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -f net10.0 -c Release)
           done
-      - name: Persistent c64 pairs with warmed CPU occupancy and sampled percentiles
+      - name: Compare saturated empty pool and still-open slots without RPC
+        shell: bash
         run: |
           set -euo pipefail
-          python3 eng/perf/tmp-pr1177-observer/run_paired.py \
-            --stock "$RUNNER_TEMP/product-A/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" \
-            --candidate "$RUNNER_TEMP/product-B/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" \
-            --output "$RUNNER_TEMP/endpoint-observer-evidence"
+          sub=test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll
+          out="$RUNNER_TEMP/pr1177-local-evidence"
+          mkdir -p "$out"
+          { uname -a; lscpu; dotnet --list-runtimes; echo "production=$EXACT candidate=$BITMAP old_scan=$SCAN"; } > "$out/host.txt"
+          python3 eng/perf/tmp-pr1177-pool-local/run.py --scan "$RUNNER_TEMP/local-scan/$sub" --bitmap "$RUNNER_TEMP/local-bitmap/$sub" --probe "$RUNNER_TEMP/local-bitmap-probe/$sub" --output "$out"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: pr1177-bitmap-c64-persistent-latency
-          path: ${{ runner.temp }}/endpoint-observer-evidence
+          name: pr1177-pool-local
+          path: ${{ runner.temp }}/pr1177-local-evidence
           retention-days: 14

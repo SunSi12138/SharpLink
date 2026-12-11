@@ -1,0 +1,172 @@
+using System.Diagnostics;
+using System.Text.Json;
+using System.Threading;
+using SharpLink.Abstractions;
+
+namespace SharpLink.Client;
+
+internal sealed partial class SharpLinkClient
+{
+    private AttemptOutcomeState ObserverProbeRent()
+        => REPLACE_POOL_METHOD(default);
+
+    private static void ObserverProbeRelease(AttemptOutcomeState owner)
+    {
+        if (owner is RetryAttemptOutcomeState pooled) pooled.Release();
+    }
+
+    internal static async Task RunObserverPoolLocalProbe(string scenario, int iterations)
+    {
+        var builder = SharpClientBuilder.Create().UseEndpoint(new SharpLinkEndpoint
+        {
+            Id = "pool-only-probe",
+            Address = new SharpLinkTcpAddress("127.0.0.1", 50010),
+        }, SharpLinkTransportFactories.Sockets()).DisableRequestTimeout();
+        await using var publicClient = builder.Build();
+        var client = (SharpLinkClient)publicClient;
+        var holdCount = scenario == "full" ? 32 : 30;
+        var held = new AttemptOutcomeState[holdCount];
+        for (var i = 0; i < holdCount; i++)
+        {
+            held[i] = client.ObserverProbeRent();
+            if (held[i] is not RetryAttemptOutcomeState)
+                throw new InvalidOperationException("The retained slots were not physically held.");
+        }
+        // Match the original bounded scanner's c64 branch. No physical RPC is dispatched.
+        Volatile.Write(ref client._activeLogicalInvocations, 64);
+        try
+        {
+            if (scenario == "collision")
+            {
+                client.ProveObserverProbeCollision();
+                return;
+            }
+            _ = client.RunObserverProbeWorkers(12_000);
+            var row = client.RunObserverProbeWorkers(iterations);
+            if (scenario == "full" && row.Hits != 0)
+                throw new InvalidOperationException("Full pool unexpectedly produced a hit.");
+            if (scenario == "contended" && row.Hits == 0)
+                throw new InvalidOperationException("Open slots were never used.");
+            Console.WriteLine("POOL_LOCAL " + JsonSerializer.Serialize(new
+            {
+                Scenario = scenario, Held = holdCount, Workers = 4,
+                row.Count, row.Hits, Fallbacks = row.Count - row.Hits,
+                row.Allocated, row.CpuMs, row.WallMs, row.EmptySeen, row.CollisionFull, row.CollisionOpen,
+            }));
+        }
+        finally
+        {
+            Volatile.Write(ref client._activeLogicalInvocations, 0);
+            foreach (var owner in held) ObserverProbeRelease(owner);
+        }
+    }
+
+    private (long Count, long Hits, long Allocated, double CpuMs, double WallMs,
+             long EmptySeen, long CollisionFull, long CollisionOpen)
+        RunObserverProbeWorkers(int iterations)
+    {
+        const int workers = 4;
+        using var initial = new CountdownEvent(workers);
+        using var start = new ManualResetEventSlim(false);
+        var perThread = new (long Hits, long Allocated, long EmptySeen, long CollisionFull, long CollisionOpen)[workers];
+        var failures = new Exception?[workers];
+        var threads = new Thread[workers];
+        for (int w = 0; w < workers; w++)
+        {
+            var worker = w;
+            threads[w] = new Thread(() =>
+            {
+                initial.Signal();
+                start.Wait();
+                try
+                {
+                    s_observerProbeEmpty = s_observerProbeCollisionFull = s_observerProbeCollisionOpen = 0;
+                    var before = GC.GetAllocatedBytesForCurrentThread();
+                    long hits = 0;
+                    for (int i = 0; i < iterations; i++)
+                    {
+                        var owner = ObserverProbeRent();
+                        if (owner is RetryAttemptOutcomeState)
+                        {
+                            ++hits;
+                            ObserverProbeRelease(owner);
+                        }
+                    }
+                    perThread[worker] = (hits, GC.GetAllocatedBytesForCurrentThread() - before,
+                        s_observerProbeEmpty, s_observerProbeCollisionFull, s_observerProbeCollisionOpen);
+                }
+                catch (Exception error) { failures[worker] = error; }
+            }) { IsBackground = true };
+            threads[w].Start();
+        }
+        if (!initial.Wait(TimeSpan.FromSeconds(8))) throw new TimeoutException("Worker start.");
+        using var process = Process.GetCurrentProcess();
+        process.Refresh();
+        var beforeCpu = process.TotalProcessorTime;
+        var beforeWall = Stopwatch.GetTimestamp();
+        start.Set();
+        foreach (var thread in threads)
+            if (!thread.Join(TimeSpan.FromSeconds(45))) throw new TimeoutException("Worker join.");
+        var wall = Stopwatch.GetElapsedTime(beforeWall);
+        process.Refresh();
+        var cpu = process.TotalProcessorTime - beforeCpu;
+        foreach (var failure in failures)
+            if (failure is not null) throw new InvalidOperationException("Pool-only probe failed.", failure);
+        long hitsTotal = 0, allocated = 0, empty = 0, full = 0, open = 0;
+        foreach (var row in perThread)
+        {
+            hitsTotal += row.Hits;
+            allocated += row.Allocated;
+            empty += row.EmptySeen;
+            full += row.CollisionFull;
+            open += row.CollisionOpen;
+        }
+        return ((long)iterations * workers, hitsTotal, allocated, cpu.TotalMilliseconds, wall.TotalMilliseconds,
+            empty, full, open);
+    }
+
+    private static Barrier? s_observerProbeClaimBarrier;
+    private static int s_observerProbeMissWhileOpen;
+    [ThreadStatic] private static long s_observerProbeEmpty;
+    [ThreadStatic] private static long s_observerProbeCollisionFull;
+    [ThreadStatic] private static long s_observerProbeCollisionOpen;
+
+    private void ProveObserverProbeCollision()
+    {
+        using var beforeClaim = new Barrier(2);
+        var owners = new AttemptOutcomeState?[2];
+        var errors = new Exception?[2];
+        s_observerProbeClaimBarrier = beforeClaim;
+        s_observerProbeMissWhileOpen = 0;
+        var threads = new Thread[2];
+        try
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                var who = i;
+                threads[i] = new Thread(() =>
+                {
+                    try { owners[who] = ObserverProbeRent(); }
+                    catch (Exception error) { errors[who] = error; }
+                }) { IsBackground = true };
+                threads[i].Start();
+            }
+            foreach (var thread in threads)
+                if (!thread.Join(TimeSpan.FromSeconds(8))) throw new TimeoutException("Claim rendezvous.");
+            if (errors[0] is not null || errors[1] is not null)
+                throw new InvalidOperationException("Rendezvous worker failed.", errors[0] ?? errors[1]);
+            var hits = (owners[0] is RetryAttemptOutcomeState ? 1 : 0)
+                     + (owners[1] is RetryAttemptOutcomeState ? 1 : 0);
+            if (hits != 1 || s_observerProbeMissWhileOpen != 1)
+                throw new InvalidOperationException("Both contenders did not see the same open mask.");
+            Console.WriteLine("POOL_COLLISION " + JsonSerializer.Serialize(new
+            { Held = 30, Contenders = 2, Hits = hits, FallbackWithFreeSlot = s_observerProbeMissWhileOpen }));
+        }
+        finally
+        {
+            s_observerProbeClaimBarrier = null;
+            foreach (var owner in owners)
+                if (owner is not null) ObserverProbeRelease(owner);
+        }
+    }
+}
