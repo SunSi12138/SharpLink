@@ -10,8 +10,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="11.0.0" />
     <PackageReference Include="SharpLink.Client" Version="$(SharpLinkPackageVersion)" />
     <PackageReference Include="SharpLink.Compression.Zstd" Version="$(SharpLinkPackageVersion)" />
+    <PackageReference Include="SharpLink.Hosting" Version="$(SharpLinkPackageVersion)" />
     <PackageReference Include="SharpLink.Server" Version="$(SharpLinkPackageVersion)" />
     <PackageReference Include="SharpLink.Sdk" Version="$(SharpLinkPackageVersion)" />
     <PackageReference Include="SharpLink.Serializer.SharpPack" Version="$(SharpLinkPackageVersion)" />
