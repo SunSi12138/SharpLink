@@ -279,6 +279,15 @@ internal sealed partial class SharpLinkServer
             }
             return CompleteDynamicOneWayInputAsync(invocation, lease, inputDrain);
         }
+        // Only the typed payload fallback. Ready owners and status-only callers
+        // keep their existing paths; no stream ownership is moved here.
+        if (output is not null && method.TypedInterceptors is not null &&
+            method.Descriptor.Kind == RpcMethodKind.Unary && !hasRequestStreams &&
+            !ExecutionContext.IsFlowSuppressed())
+        {
+            return StartTypedPayloadLeaseFallbackAsync(execute, lease, session, generatedBridge,
+                requestId, arguments, output, cancellationToken, context, method).GetAwaiter().GetResult();
+        }
         return InvokeServiceWithLeaseAsync(
             execute,
             lease,

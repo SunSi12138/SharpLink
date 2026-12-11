@@ -106,4 +106,66 @@ internal sealed partial class SharpLinkServer
         if (failure is not null)
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
     }
+
+    // Preserve the async entry's ExecutionContext boundary without carrying its
+    // launch parameters through the handler and physical disposal waits.
+#pragma warning disable CS1998 // This boundary returns the separately awaited tail synchronously.
+    private async ValueTask<ValueTask> StartTypedPayloadLeaseFallbackAsync(
+        RpcGeneratedMethodExecutor execute,
+        ServiceLease lease,
+        RpcSession session,
+        IRpcGeneratedServerBridge generatedBridge,
+        long requestId,
+        ReadOnlySequence<byte> arguments,
+        IRpcByteBufferWriter output,
+        CancellationToken cancellationToken,
+        SharpLinkCallContextSnapshot context,
+        InvocationMethod method)
+    {
+        ValueTask invocation = default;
+        Exception? failure = null;
+        try
+        {
+            invocation = InvokeServiceTrackedAsync(execute, lease.Service, session, generatedBridge,
+                requestId, arguments, output, cancellationToken, context, method, out _);
+        }
+        catch (Exception exception)
+        {
+            failure = exception;
+        }
+
+        return FinishTypedPayloadLeaseFallbackAsync(invocation, lease, failure);
+    }
+#pragma warning restore CS1998
+
+    // Keep the general Task-backed receipt at the dispatch boundary. Only the
+    // private disposal receipt is pooled and is consumed in this method.
+    private static async ValueTask FinishTypedPayloadLeaseFallbackAsync(
+        ValueTask invocation, ServiceLease lease, Exception? failure)
+    {
+        try
+        {
+            await invocation.ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            failure = exception;
+        }
+        finally
+        {
+            invocation = default;
+        }
+
+        try
+        {
+            await lease.DisposeForAwaitingCallAsync().ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            failure = CombineTerminalExceptions(failure, exception);
+        }
+
+        if (failure is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+    }
 }
