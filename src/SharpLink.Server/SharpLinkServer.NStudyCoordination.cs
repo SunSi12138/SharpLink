@@ -25,9 +25,9 @@ internal sealed partial class SharpLinkServer
         set => _nStudyVersionCoordinationMode = value;
     }
 
-    internal NStudyVersionObservationQueue ConfigureNStudyVersionObserver(
-        Func<NStudyVersionNotice, CancellationToken, ValueTask> observer)
-        => _runtimeContext.ConfigureNStudyVersionObserver(observer, _logger);
+    internal VersionObservationQueue ConfigureVersionObserverCore(
+        Func<VersionNotice, CancellationToken, ValueTask> observer)
+        => _runtimeContext.ConfigureVersionObserverCore(observer, _logger);
 
     internal async ValueTask<SharpLinkServerVersionChangeResult> ReplaceAssemblyCoordinatedAsync(
         Assembly oldAssembly, Assembly newAssembly, long contract, IReadOnlyList<SharpLinkVersionParticipant> participants,
@@ -36,7 +36,7 @@ internal sealed partial class SharpLinkServer
     {
         ArgumentNullException.ThrowIfNull(participants);
         ArgumentOutOfRangeException.ThrowIfLessThan(participants.Count, 1);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(participants.Count, NStudyApprovalScheduler.Capacity);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(participants.Count, VersionApprovalScheduler.Capacity);
         cancellationToken.ThrowIfCancellationRequested();
 
         var selected = new SharpLinkVersionSession[participants.Count];
@@ -80,13 +80,13 @@ internal sealed partial class SharpLinkServer
     {
         ValidateReplacementInputs(oldAssembly, newAssembly, gracefulTimeout);
         ArgumentOutOfRangeException.ThrowIfLessThan(offers.Count, 1);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(offers.Count, NStudyApprovalScheduler.Capacity);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(offers.Count, VersionApprovalScheduler.Capacity);
         cancellationToken.ThrowIfCancellationRequested();
         var mode = NStudyVersionCoordinationMode;
         if (publicPolicy && mode == NStudyCoordinationMode.Disabled)
             throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "Local policy disabled version coordination.");
         var clock = _runtimeContext.TimeProvider;
-        var controlDeadline = RpcDeadline.Create(NStudyApprovalScheduler.ControlTimeout, clock);
+        var controlDeadline = RpcDeadline.Create(VersionApprovalScheduler.ControlTimeout, clock);
         using var controlTimer = new CancellationTokenSource(controlDeadline.GetRemaining(clock), clock);
         using var controlBudget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, controlTimer.Token);
         var participants = new List<NStudyParticipant>(offers.Count);
@@ -178,7 +178,7 @@ internal sealed partial class SharpLinkServer
         {
             foreach (var peer in peers)
                 if (peer.Outcome.Change is { } change)
-                    context.PublishNStudyVersionNotice(new(NStudyVersionNoticeKind.Proposed, change, false));
+                    context.PublishVersionNotice(new(VersionNoticeKind.Proposed, change, false));
             // Enroll without handing any peer a Candidate. A primary refusal cannot
             // leave another participant with an abandoned full transaction.
             await Task.WhenAll(peers.Select(static peer => peer.AdmitOfferAsync())).ConfigureAwait(false);
@@ -207,7 +207,7 @@ internal sealed partial class SharpLinkServer
             // This runs after the registry publication and outside its lock.
             foreach (var peer in peers)
                 if (peer.Outcome.Change is { } change)
-                    context.PublishNStudyVersionNotice(new(NStudyVersionNoticeKind.Published, change, true));
+                    context.PublishVersionNotice(new(VersionNoticeKind.Published, change, true));
             return Task.WhenAll(peers.Select(static peer => peer.ActivateWhenReadyAsync()));
         }
 
@@ -219,11 +219,11 @@ internal sealed partial class SharpLinkServer
                 if (outcome.Change is not { } change)
                     continue;
                 var kind = completed && outcome.ActivationSent
-                    ? NStudyVersionNoticeKind.Completed
+                    ? VersionNoticeKind.Completed
                     : outcome.DeclineReason != NStudyDeclineReason.None
-                        ? NStudyVersionNoticeKind.Declined
-                        : NStudyVersionNoticeKind.Failed;
-                context.PublishNStudyVersionNotice(new(kind, change, Published, outcome.DeclineReason));
+                        ? VersionNoticeKind.Declined
+                        : VersionNoticeKind.Failed;
+                context.PublishVersionNotice(new(kind, change, Published, outcome.DeclineReason));
             }
         }
 

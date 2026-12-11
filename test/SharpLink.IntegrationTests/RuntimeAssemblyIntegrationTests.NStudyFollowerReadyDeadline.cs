@@ -88,7 +88,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 "R2 and B on the leader do not depend on the other writer");
             trace.Record("FollowerReadyCannotGrantR2WhileItsPhysicalWriterIsHeld", r2, follower.A);
 
-            clock.Advance(NStudyApprovalScheduler.ControlTimeout);
+            clock.Advance(VersionApprovalScheduler.ControlTimeout);
             var result = await replace.WaitAsync(ct);
             await follower.ServerConnection.SessionTask.WaitAsync(ct);
             try

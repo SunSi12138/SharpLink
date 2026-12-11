@@ -14,7 +14,7 @@ public static class SharpLinkServerVersionCoordinationExtensions
     /// <remarks>Notifications can be dropped; read inventory to reconcile. A callback must honor cancellation.</remarks>
     public static void ObserveVersionChanges(this ISharpLinkServer server,
         Func<SharpLinkVersionChangeNotice, CancellationToken, ValueTask> observer)
-        => GetBuiltInServer(server).ConfigureNStudyVersionObserver(NStudyVersionProjection.ToObserver(observer));
+        => GetBuiltInServer(server).ConfigureVersionObserverCore(NStudyVersionProjection.ToObserver(observer));
 
     /// <summary>Stages and negotiates replacement of an installed assembly group with an application-provided assembly.</summary>
     /// <remarks>

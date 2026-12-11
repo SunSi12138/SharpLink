@@ -85,8 +85,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Record("OriginalAuthorityAndR1BindingBeforeMissedNotice", initial, r1, originalA);
 
             var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var delivered = new ConcurrentQueue<NStudyVersionNotice>();
-            var observer = client.ConfigureNStudyVersionObserver(async (notice, _) =>
+            var delivered = new ConcurrentQueue<VersionNotice>();
+            var observer = client.ConfigureVersionObserverCore(async (notice, _) =>
             {
                 delivered.Enqueue(notice);
                 if (entered.TrySetResult())
@@ -99,7 +99,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                     original.StageNStudyReplacementAsync(oldPeer, r1Assembly, r2Assembly, aCid, NStudyInitiator.Server,
                         static (_, _) => ValueTask.FromResult(true), TimeSpan.FromSeconds(10), ct));
 
-            for (var index = 0; index <= NStudyVersionObservationQueue.Capacity / 2; index++)
+            for (var index = 0; index <= VersionObservationQueue.Capacity / 2; index++)
             {
                 var refused = Attempt(approve: false);
                 Ensure(await refused.Client.WaitAsync(ct) is null &&
@@ -108,7 +108,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 await entered.Task.WaitAsync(ct);
             }
             var full = observer.Snapshot();
-            Ensure(full.Active && full.Pending == NStudyVersionObservationQueue.Capacity && full.Dropped == 1,
+            Ensure(full.Active && full.Pending == VersionObservationQueue.Capacity && full.Dropped == 1,
                 "one actual slow observer has a full pending queue");
 
             var switched = Attempt(approve: true);
@@ -188,7 +188,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
             releaseObserver.TrySetResult();
             await WaitForNStudyAsync(() => observer.Snapshot() is { Active: false, Pending: 0 }, ct);
-            Ensure(delivered.Count == NStudyVersionObservationQueue.Capacity + 1 &&
+            Ensure(delivered.Count == VersionObservationQueue.Capacity + 1 &&
                    delivered.All(notice => notice.Change != active.Change) &&
                    freshSession.NStudyBindOperationForDiagnostics == 2 && await b.Service.TouchAsync(5, ct) == 105,
                 "draining the real observer cannot replay the missed R2 notice, change the new authority, or create a Bind");

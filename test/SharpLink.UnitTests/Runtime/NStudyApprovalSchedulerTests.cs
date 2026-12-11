@@ -9,7 +9,7 @@ public sealed class NStudyApprovalSchedulerTests
     public async Task DeadlineKeepsOutstandingApprovalsInEndpointCapacityUntilExit()
     {
         var clock = new ManualTimeProvider();
-        var endpoint = new NStudyApprovalScheduler();
+        var endpoint = new VersionApprovalScheduler();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -17,28 +17,28 @@ public sealed class NStudyApprovalSchedulerTests
 
         async ValueTask<SharpLinkVersionDecision> AwaitDecisionAsync(NStudyChange _, CancellationToken token)
         {
-            if (Interlocked.Increment(ref count) == NStudyApprovalScheduler.Capacity)
+            if (Interlocked.Increment(ref count) == VersionApprovalScheduler.Capacity)
                 entered.TrySetResult();
             await release.Task;
             return token.IsCancellationRequested ? SharpLinkVersionDecision.Reject : SharpLinkVersionDecision.Approve;
         }
 
-        var controlDeadline = RpcDeadline.Create(NStudyApprovalScheduler.ControlTimeout, clock);
+        var controlDeadline = RpcDeadline.Create(VersionApprovalScheduler.ControlTimeout, clock);
         Task<SharpLinkVersionDecision> Start() => endpoint.DecideAsync(default, AwaitDecisionAsync, NullLogger.Instance,
             clock, controlDeadline, guard.Token).AsTask();
 
-        var attempts = Enumerable.Range(0, NStudyApprovalScheduler.Capacity).Select(_ => Start()).ToArray();
+        var attempts = Enumerable.Range(0, VersionApprovalScheduler.Capacity).Select(_ => Start()).ToArray();
         try
         {
             await entered.Task.WaitAsync(guard.Token);
-            Ensure(endpoint.ActiveCount == NStudyApprovalScheduler.Capacity, "the physical endpoint quota is full");
+            Ensure(endpoint.ActiveCount == VersionApprovalScheduler.Capacity, "the physical endpoint quota is full");
             clock.Advance(TimeSpan.FromSeconds(3));
             var expired = await Task.WhenAll(attempts).WaitAsync(guard.Token);
             Ensure(expired.All(decision => decision == SharpLinkVersionDecision.Reject) &&
-                   endpoint.ActiveCount == NStudyApprovalScheduler.Capacity,
+                   endpoint.ActiveCount == VersionApprovalScheduler.Capacity,
                 "logical policy expiry does not remove physically pending callbacks");
             Ensure(await Start().WaitAsync(guard.Token) == SharpLinkVersionDecision.Reject &&
-                   count == NStudyApprovalScheduler.Capacity,
+                   count == VersionApprovalScheduler.Capacity,
                 "another attempt declines without starting or queuing a ninth callback");
         }
         finally
@@ -56,7 +56,7 @@ public sealed class NStudyApprovalSchedulerTests
     public async Task CallerCancellationStaysDistinctFromLocalDecline()
     {
         var clock = new ManualTimeProvider();
-        var endpoint = new NStudyApprovalScheduler();
+        var endpoint = new VersionApprovalScheduler();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         using var caller = new CancellationTokenSource();
         var entered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -70,7 +70,7 @@ public sealed class NStudyApprovalSchedulerTests
         }
 
         var attempt = endpoint.DecideAsync(default, AwaitDecisionAsync, NullLogger.Instance,
-            clock, RpcDeadline.Create(NStudyApprovalScheduler.ControlTimeout, clock), caller.Token).AsTask();
+            clock, RpcDeadline.Create(VersionApprovalScheduler.ControlTimeout, clock), caller.Token).AsTask();
         try
         {
             var policyToken = await entered.Task.WaitAsync(guard.Token);
@@ -97,7 +97,7 @@ public sealed class NStudyApprovalSchedulerTests
     public async Task InsufficientRemainingControlTimeDoesNotStartAnApproval()
     {
         var clock = new ManualTimeProvider();
-        var endpoint = new NStudyApprovalScheduler();
+        var endpoint = new VersionApprovalScheduler();
         var calls = 0;
         var approved = await endpoint.DecideAsync(default, (_, _) =>
         {
@@ -112,19 +112,19 @@ public sealed class NStudyApprovalSchedulerTests
     public async Task CompletedManualDecisionKeepsApproveRejectAndDeferDistinct()
     {
         var clock = new ManualTimeProvider();
-        var scheduler = new NStudyApprovalScheduler();
+        var scheduler = new VersionApprovalScheduler();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         foreach (var decision in new[]
                  { SharpLinkVersionDecision.Approve, SharpLinkVersionDecision.Reject, SharpLinkVersionDecision.Defer })
         {
             var result = await scheduler.DecideAsync(default, (_, _) => ValueTask.FromResult(decision),
-                NullLogger.Instance, clock, RpcDeadline.Create(NStudyApprovalScheduler.ControlTimeout, clock), guard.Token);
+                NullLogger.Instance, clock, RpcDeadline.Create(VersionApprovalScheduler.ControlTimeout, clock), guard.Token);
             Ensure(result == decision, $"An on-time {decision} must survive the scheduler.");
             await WaitForExitAsync(scheduler, guard.Token);
         }
     }
 
-    private static async Task WaitForExitAsync(NStudyApprovalScheduler endpoint, CancellationToken ct)
+    private static async Task WaitForExitAsync(VersionApprovalScheduler endpoint, CancellationToken ct)
     {
         while (endpoint.ActiveCount != 0)
             await Task.Delay(1, ct);

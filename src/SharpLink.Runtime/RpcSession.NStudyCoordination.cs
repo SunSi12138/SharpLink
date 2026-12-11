@@ -295,7 +295,7 @@ internal sealed partial class RpcSession
         {
             ct.ThrowIfCancellationRequested();
             return mode == NStudyCoordinationMode.Manual
-                ? session.RuntimeContext.NStudyApprovals.DecideAsync(change, manualDecision!, logger,
+                ? session.RuntimeContext.VersionApprovals.DecideAsync(change, manualDecision!, logger,
                     session.RuntimeContext.TimeProvider, controlDeadline, ct)
                 : ValueTask.FromResult(mode == NStudyCoordinationMode.Automatic
                     ? SharpLinkVersionDecision.Approve : SharpLinkVersionDecision.Reject);

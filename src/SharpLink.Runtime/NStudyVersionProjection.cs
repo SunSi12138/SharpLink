@@ -28,12 +28,12 @@ internal static class NStudyVersionProjection
         => approval is null ? null : async (change, ct) => await approval(change, ct).ConfigureAwait(false)
             ? SharpLinkVersionDecision.Approve : SharpLinkVersionDecision.Reject;
 
-    internal static Func<NStudyVersionNotice, CancellationToken, ValueTask> ToObserver(
+    internal static Func<VersionNotice, CancellationToken, ValueTask> ToObserver(
         Func<SharpLinkVersionChangeNotice, CancellationToken, ValueTask> observer)
     {
         ArgumentNullException.ThrowIfNull(observer);
         return (notice, ct) => observer(new(
-            notice.Kind == NStudyVersionNoticeKind.Declined && notice.DeclineReason == NStudyDeclineReason.PolicyDeferred
+            notice.Kind == VersionNoticeKind.Declined && notice.DeclineReason == NStudyDeclineReason.PolicyDeferred
                 ? SharpLinkVersionChangeStage.Deferred : ToStage(notice.Kind), ToChange(notice.Change),
             notice.LocalPublicationOccurred, ToDeclineReason(notice.DeclineReason)), ct);
     }
@@ -86,14 +86,14 @@ internal static class NStudyVersionProjection
                 : null);
     }
 
-    private static SharpLinkVersionChangeStage ToStage(NStudyVersionNoticeKind kind)
+    private static SharpLinkVersionChangeStage ToStage(VersionNoticeKind kind)
         => kind switch
         {
-            NStudyVersionNoticeKind.Proposed => SharpLinkVersionChangeStage.Proposed,
-            NStudyVersionNoticeKind.Published => SharpLinkVersionChangeStage.Published,
-            NStudyVersionNoticeKind.Completed => SharpLinkVersionChangeStage.Completed,
-            NStudyVersionNoticeKind.Declined => SharpLinkVersionChangeStage.Declined,
-            NStudyVersionNoticeKind.Failed => SharpLinkVersionChangeStage.Failed,
+            VersionNoticeKind.Proposed => SharpLinkVersionChangeStage.Proposed,
+            VersionNoticeKind.Published => SharpLinkVersionChangeStage.Published,
+            VersionNoticeKind.Completed => SharpLinkVersionChangeStage.Completed,
+            VersionNoticeKind.Declined => SharpLinkVersionChangeStage.Declined,
+            VersionNoticeKind.Failed => SharpLinkVersionChangeStage.Failed,
             _ => throw new ArgumentOutOfRangeException(nameof(kind))
         };
 }

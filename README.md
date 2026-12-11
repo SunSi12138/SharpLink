@@ -200,7 +200,7 @@ README 只负责把第一次 RPC 跑通。完整语义以这些文档为准：
 - Hosting / DI / service lifecycle：[`doc/hosting-and-services.md`](doc/hosting-and-services.md)
 - 日志、Activity 与 Meter：[`doc/observability.md`](doc/observability.md)
 - 多集群与动态模块：[`doc/dynamic-modules-and-multicluster.md`](doc/dynamic-modules-and-multicluster.md)
-- 资源限制与调优：[`doc/limits-and-tuning.md`](doc/limits-and-tuning.md)
+- 资源限制与调优：[`doc/limits-and-tuning.md`](doc/limits-and-tuning.md)、[容量与驻留](doc/resource-capacity-and-retention.md)
 - 故障排查 / 迁移：[`doc/troubleshooting.md`](doc/troubleshooting.md)、[`doc/migration.md`](doc/migration.md)
 - 架构 / Protocol v2：[`doc/architecture.md`](doc/architecture.md)、[`doc/protocol-v2.md`](doc/protocol-v2.md)
 
