@@ -710,10 +710,13 @@ internal sealed partial class SharpLinkClient
         if (isError)
         {
             var error = ProtocolV2PayloadCodec.ReadError(payload, flags, _protocolOptions.MaxErrorMessageBytes);
+            var remoteException = SharpLinkResourceExhaustion.CreateRemote(
+                error.Code,
+                error.DetailCode,
+                error.Message);
             var dispatched = error.Code == SharpLinkErrorCode.Unavailable
-                ? connection.PendingCalls.DispatchWireUnavailable(requestId, error)
-                : connection.PendingCalls.DispatchError(requestId,
-                    SharpLinkResourceExhaustion.CreateRemote(error.Code, error.DetailCode, error.Message));
+                ? connection.PendingCalls.DispatchWireUnavailable(requestId, remoteException)
+                : connection.PendingCalls.DispatchError(requestId, remoteException);
             if (dispatched)
                 return;
         }

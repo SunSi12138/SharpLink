@@ -54,11 +54,11 @@ internal interface IPendingCallCompletionObserver
     void OnPendingCallCompleted(in PendingCallCompletion completion);
 }
 
-/// <summary>Optional receive receipt for a decoded wire Unavailable; never accepts local errors.</summary>
-internal interface IWireUnavailableRetryObserver
+/// <summary>Projects a remotely reported built-in Retry attempt without faulting its operation.</summary>
+internal interface IBuiltinWireRetryObserver
 {
-    bool CanDeferWireUnavailable { get; }
-    void DeferWireUnavailable(in ProtocolV2Error error);
+    bool WireRetryIsArmed { get; }
+    void MarkReportedWireRetry();
 }
 
 /// <summary>Optionally keeps an observer alive until its pending entry releases it.</summary>
@@ -369,71 +369,40 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
     public bool DispatchError(long id, Exception exception)
         => TryComplete(id, PendingCallCompletionReason.RemoteError, exception);
 
-    internal bool DispatchWireUnavailable(long id, in ProtocolV2Error error)
+    internal bool DispatchWireUnavailable(long id, SharpLinkException remoteException)
     {
         if (!TryTakeMatchingCall(id, out var claimed, out var deadlineExpired))
             return false;
 
         var call = claimed!;
         if (!deadlineExpired && call.Kind == PendingCallKind.Unary && call.Operation is { } operation &&
-            call.CompletionObserver is IWireUnavailableRetryObserver { CanDeferWireUnavailable: true } receipt)
+            call.CompletionObserver is IBuiltinWireRetryObserver { WireRetryIsArmed: true } retry)
         {
-            CompleteDeferredWireUnavailable(call, operation, receipt, error);
+            CompleteReportedBuiltinWireRetry(call, operation, retry, remoteException);
             return true;
         }
 
         var emptyPayload = ReadOnlySequence<byte>.Empty;
-        if (deadlineExpired)
-        {
-            CompleteTakenCall(call, PendingCallCompletionReason.DeadlineExceeded, exception: null, ref emptyPayload);
-            return true;
-        }
-
-        Exception remoteException;
-        try
-        {
-            remoteException = SharpLinkResourceExhaustion.CreateRemote(error.Code, error.DetailCode, error.Message);
-        }
-        catch (Exception creationFailure)
-        {
-            // The ordinary receive fault seals physical admission before waking
-            // any Retry. Keep that order for the already removed slot as well.
-            if (_owner is ClientConnection connection)
-            {
-                try { connection.ObserveFatalFailureForAdmission(); }
-                catch (Exception) { /* Do not let a diagnostic failure abandon the claimed slot. */ }
-            }
-
-            // The connection-level drain cannot find this slot; retire it here.
-            try
-            {
-                List<Exception>? cleanupFailures = null;
-                CompleteTransportFailureCall(call, PendingCallCompletionReason.ConnectionClosed,
-                    creationFailure, ref cleanupFailures);
-            }
-            catch (Exception)
-            {
-                // Preserve the original receive fault if even joined cleanup failed.
-            }
-            throw;
-        }
-        CompleteTakenCall(call, PendingCallCompletionReason.RemoteError, remoteException, ref emptyPayload);
+        CompleteTakenCall(call,
+            deadlineExpired ? PendingCallCompletionReason.DeadlineExceeded : PendingCallCompletionReason.RemoteError,
+            deadlineExpired ? null : remoteException,
+            ref emptyPayload);
         return true;
     }
 
-    private void CompleteDeferredWireUnavailable(
-        PendingCall call, IRpcOperation operation, IWireUnavailableRetryObserver receipt, in ProtocolV2Error error)
+    private void CompleteReportedBuiltinWireRetry(
+        PendingCall call, IRpcOperation operation, IBuiltinWireRetryObserver retry, SharpLinkException remoteException)
     {
         try
         {
-            // Only Unary can use this receipt and Unary has no producer to cancel.
+            // Unary has no input producer. The exact wire exception still belongs
+            // to the synchronous admission report, not to the awaiting Retry loop.
             call.DisposeCancellationRegistration();
-            // Publish admission metadata before signalling the existing typed operation. Its
-            // private retry consumer must consume the slot even though no payload was decoded.
-            receipt.DeferWireUnavailable(error);
-            operation.CompleteResponse(exception: null);
             var completion = new PendingCallCompletion(call.Id, call.Kind, PendingCallCompletionReason.RemoteError,
-                call.Dispatcher, Exception: null, call.RequestPublished);
+                call.Dispatcher, remoteException, call.RequestPublished);
+            call.CompletionObserver!.OnPendingCallCompleted(in completion);
+            retry.MarkReportedWireRetry();
+            operation.CompleteResponse(exception: null);
             _owner.OnPendingCallCompleted(in completion);
             call.ReturnCompleted();
         }

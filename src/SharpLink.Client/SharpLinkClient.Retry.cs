@@ -85,49 +85,44 @@ internal sealed partial class SharpLinkClient
                 {
                     outcome.ResetForRetryAttempt();
                 }
-                else if (_endpointAdmissionPolicy is not null)
-                {
-                    outcome = new WireRetryOutcomeState(this, method);
-                }
                 else if (control.RetryGeneration!.Policy is not null)
                 {
-                    outcome = RentRetryAttemptOutcome(method);
+                    outcome = _endpointAdmissionPolicy is null
+                        ? RentRetryAttemptOutcome(method)
+                        : new AttemptOutcomeState(this, method);
+                }
+                else if (_endpointAdmissionPolicy is not null)
+                {
+                    outcome = new AttemptOutcomeState(this, method);
                 }
                 else
                 {
                     SharpLinkTelemetry.RecordClientAttempt();
                 }
                 var attemptScope = StartClientAttemptTelemetry(control, method, attempt, metricIdentity);
-                var deferAdmissionDenial = outcome is not null &&
-                    (_cluster is null || control.SiteForDispatch.IsBalanced) &&
+                var eligibleBuiltinDeferral = outcome is not null &&
                     attempt < control.RetryGeneration!.Settings.MaxAttempts &&
                     control.RetryGeneration!.Policy is null && !attemptScope.HasActivity &&
                     ReferenceEquals(_runtimeContext.TimeProvider, TimeProvider.System);
-                if (outcome is WireRetryOutcomeState wireOutcome)
-                    wireOutcome.SetWireUnavailableEligibility(
-                        attempt < control.RetryGeneration!.Settings.MaxAttempts && !attemptScope.HasActivity);
-                var deniedBeforeReservation = false;
-                SharpLinkRetryDecision decision = default;
+                var deferAdmissionDenial = eligibleBuiltinDeferral &&
+                    (_cluster is null || control.SiteForDispatch.IsBalanced);
+                SharpLinkRetryDecision decision;
                 try
                 {
                     var invocation = InvokeUnaryRetryAttemptAsync(
                         method,
                         method.MethodId, method.HasResponsePayload,
                         request, requestCodec, responseCodec, control, ref selection, outcome, cancellationToken,
-                        deferAdmissionDenial);
+                        deferAdmissionDenial,
+                        eligibleBuiltinDeferral && CanRetryByDefault(SharpLinkErrorCode.Unavailable));
                     if (invocation is { } pending)
                     {
                         var response = await pending.ConfigureAwait(false);
                         EnsureLogicalCallProgress(control);
-                        if (outcome is not WireRetryOutcomeState { HasWireUnavailableReceipt: true })
-                        {
-                            attemptScope.Complete();
-                            return response;
-                        }
-                    }
-                    else
-                    {
-                        deniedBeforeReservation = true;
+                        if (outcome?.TryConsumeBuiltinWireRetry() == true)
+                            goto ReportedWireUnavailable;
+                        attemptScope.Complete();
+                        return response;
                     }
                 }
                 catch (OperationCanceledException exception)
@@ -148,28 +143,27 @@ internal sealed partial class SharpLinkClient
                     decision = DecideRetryAfterAttemptFailure(attempt, GetErrorCode(exception), outcome, control.RetryGeneration!, control);
                     if (!decision.ShouldRetry)
                         throw;
+                    goto RetryAccepted;
                 }
 
-                if (deniedBeforeReservation)
-                {
-                    // A policy-only denial owned no physical attempt. The built-in Retry
-                    // policy classifies Unavailable without materializing the intermediate error.
-                    EnsureLogicalCallProgress(control);
-                    decision = DecideRetryAfterAttemptFailure(
-                        attempt, SharpLinkErrorCode.Unavailable, outcome, control.RetryGeneration!, control);
-                    if (!decision.ShouldRetry)
-                        throw _cluster is null
-                            ? CreateFixedAdmissionRejection()
-                            : CreateUnadmittedClusterException();
-                }
+                // A policy-only denial owned no physical attempt. The built-in Retry
+                // policy classifies Unavailable without materializing the intermediate error.
+                EnsureLogicalCallProgress(control);
+                decision = DecideRetryAfterAttemptFailure(
+                    attempt, SharpLinkErrorCode.Unavailable, outcome, control.RetryGeneration!, control);
+                if (!decision.ShouldRetry)
+                    throw _cluster is null
+                        ? CreateFixedAdmissionRejection()
+                        : CreateUnadmittedClusterException();
+                goto RetryAccepted;
 
-                else if (outcome is WireRetryOutcomeState receipt && receipt.TryConsumeWireUnavailable(out var wireError))
-                {
-                    decision = DecideRetryAfterAttemptFailure(attempt, wireError.Code, outcome, control.RetryGeneration!, control);
-                    if (!decision.ShouldRetry)
-                        throw SharpLinkResourceExhaustion.CreateRemote(wireError.Code, wireError.DetailCode, wireError.Message);
-                }
+            ReportedWireUnavailable:
+                // Arming used this captured built-in generation and the same deterministic
+                // eligibility predicate, so a reported nonfinal Unavailable cannot be vetoed.
+                decision = DecideRetryAfterAttemptFailure(
+                    attempt, SharpLinkErrorCode.Unavailable, outcome, control.RetryGeneration!, control);
 
+            RetryAccepted:
                 SharpLinkTelemetry.RecordClientRetry();
                 if (decision.Delay < TimeSpan.Zero)
                 {
@@ -297,11 +291,13 @@ internal sealed partial class SharpLinkClient
         SharpLinkErrorCode? errorCode,
         ClientRetrySettings settings)
     {
-        var retryable = errorCode is SharpLinkErrorCode.Unavailable or SharpLinkErrorCode.ConnectionClosed;
-        return retryable
+        return CanRetryByDefault(errorCode)
             ? new SharpLinkRetryDecision(true, GetRetryDelay(attempt, settings))
             : default;
     }
+
+    private static bool CanRetryByDefault(SharpLinkErrorCode? errorCode)
+        => errorCode is SharpLinkErrorCode.Unavailable or SharpLinkErrorCode.ConnectionClosed;
 
     private static TimeSpan GetRetryDelay(int completedAttempt, ClientRetrySettings settings)
     {
@@ -330,7 +326,8 @@ internal sealed partial class SharpLinkClient
         scoped ref EndpointRetrySelectionState selection,
         AttemptOutcomeState? outcome,
         CancellationToken cancellationToken,
-        bool deferAdmissionDenial)
+        bool deferAdmissionDenial,
+        bool armBuiltinWireRetry)
     {
         ClientConnection? connection = null;
         try
@@ -357,6 +354,9 @@ internal sealed partial class SharpLinkClient
                 connection.ReleaseCallAdmissionReservation();
                 throw;
             }
+
+            if (armBuiltinWireRetry)
+                outcome!.ArmBuiltinWireRetry();
 
             RpcRequestOperation<TResponse> operation;
             long requestId;
