@@ -244,7 +244,7 @@ internal static class SharpLinkModuleRpcChannel
             throw Draining();
         }
         var combined = Combine(callCancellation, module.ForcedCancellation);
-        var lifetime = new NStudyServerOutputLifetime(lease, combined.Source);
+        var lifetime = new PreparedServerOutputLifetime(lease, combined.Source);
         try
         {
             SharpLinkClient.EnsureLogicalCallProgress(control);
@@ -313,7 +313,7 @@ internal static class SharpLinkModuleRpcChannel
             var producerLifetime = module is null ? null : new SharpLinkClientStreamModuleLeaseOwner(producerLease);
             var combined = module is null ? default : Combine(callCancellation, module.ForcedCancellation);
             var outputLifetime = module is not null
-                ? new NStudyServerOutputLifetime(lease, combined.Source)
+                ? new PreparedServerOutputLifetime(lease, combined.Source)
                 : null;
             try
             {

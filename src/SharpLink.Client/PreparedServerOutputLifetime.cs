@@ -2,7 +2,7 @@ namespace SharpLink.Client;
 
 // The enumeration can report a deadline before the runtime dispatcher has
 // physically left its decoder/cleanup. Both share the one original module lease.
-internal sealed class NStudyServerOutputLifetime(
+internal sealed class PreparedServerOutputLifetime(
     SharpLinkDynamicModuleLease lease, CancellationTokenSource? linked) : IDisposable
 {
     private readonly Lock _gate = new();

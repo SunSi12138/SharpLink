@@ -144,7 +144,7 @@ internal sealed partial class SharpLinkClient
     }
 
     private static PooledAsyncStreamDispatcher<T> RentGeneratedOutputDispatcher<T>(CancellationToken cancellationToken,
-        IRpcCodec<T> responseCodec, bool payloadNullable, NStudyServerOutputLifetime? owner, out Func<ValueTask>? close)
+        IRpcCodec<T> responseCodec, bool payloadNullable, PreparedServerOutputLifetime? owner, out Func<ValueTask>? close)
     {
         owner?.ClaimDispatcher();
         try
