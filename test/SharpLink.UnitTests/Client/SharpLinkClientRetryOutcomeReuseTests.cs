@@ -1,3 +1,4 @@
+using System.Diagnostics.Metrics;
 using System.Reflection;
 using SharpLink.Client;
 using SharpLink.UnitTests.Runtime;
@@ -8,6 +9,7 @@ namespace SharpLink.UnitTests.Client;
 public sealed class SharpLinkClientRetryOutcomeReuseTests
 {
     [Test]
+    [NotInParallel]
     public async Task ReusedOutcomeShouldResetPerAttemptRetryContext()
     {
         var provider = new ManualTimeProvider();
@@ -27,8 +29,32 @@ public sealed class SharpLinkClientRetryOutcomeReuseTests
         await client.ConnectAsync();
 
         var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
+        const string attemptInstrument = "sharplink.client.attempts";
+        const string retryInstrument = "sharplink.client.retries";
+        long attempts = 0;
+        long retries = 0;
+        using var meter = new MeterListener
+        {
+            InstrumentPublished = static (instrument, owner) =>
+            {
+                if (ReferenceEquals(instrument.Meter, SharpLinkTelemetry.Meter) &&
+                    instrument.Name is attemptInstrument or retryInstrument)
+                    owner.EnableMeasurementEvents(instrument);
+            }
+        };
+        meter.SetMeasurementEventCallback<long>((instrument, value, _, _) =>
+        {
+            if (instrument.Name == attemptInstrument)
+                Interlocked.Add(ref attempts, value);
+            else if (instrument.Name == retryInstrument)
+                Interlocked.Add(ref retries, value);
+        });
+        meter.Start();
+
         var invocation = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared).AsTask();
         var firstRequest = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
+        Ensure(Volatile.Read(ref attempts) == 1 && Volatile.Read(ref retries) == 0,
+            "first Request has one recorded attempt and no retry decision");
         provider.Advance(TimeSpan.FromSeconds(1));
         await InjectErrorAsync(transport, firstRequest, SharpLinkErrorCode.Unavailable);
 
@@ -38,6 +64,10 @@ public sealed class SharpLinkClientRetryOutcomeReuseTests
         await transport.Connection.InjectInt32ResponseAsync(unchecked((long)thirdRequest.RequestId));
 
         Ensure(await invocation == 0, "third attempt result");
+        var observedAttempts = Volatile.Read(ref attempts);
+        var observedRetries = Volatile.Read(ref retries);
+        Ensure(firstRequest.RequestId != thirdRequest.RequestId && observedAttempts == 3 && observedRetries == 2,
+            $"two admitted Requests had three recorded attempts and two retry decisions; actual {observedAttempts}/{observedRetries}");
         Ensure(retryPolicy.Contexts.Count == 2, "retry policy should observe the two failed attempts");
         Ensure(retryPolicy.Contexts[0].Attempt == 1, "first retry context attempt number");
         Ensure(retryPolicy.Contexts[0].ResponseObserved, "first remote error must be response-observed");

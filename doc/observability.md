@@ -167,14 +167,14 @@ SharpLink 3.0 按以下源码声明公开名称，避免应用依据名称猜测
 
 - `sharplink.calls.completed` 只计成功；`sharplink.calls.failed` 计失败（含取消）。两者按端观测，不能把 Client/Server 相加当成唯一业务请求数。已经准备代理但没有执行逻辑调用，不计作 RPC。
 - 调用开始、成功、失败及计时的稳定维度含 `rpc.side`、数字 `rpc.sharplink.contract_id` 与 `rpc.sharplink.method_id`；失败计数和耗时另有 `rpc.sharplink.status`。`sharplink.calls.duration` 是逻辑调用毫秒，`sharplink.admission.queue.duration` 是排队秒；`sharplink.client.multicluster.mutation.duration` 也是毫秒，但测的是控制面操作。
-- Retry 在决定继续时记录 `sharplink.client.retries`；它不是已在发送端完成下一次发送的凭证。OneWay 的 Client 本地完成不是对端业务成功，也不增加远端确认。
+- 启用 Retry 时，`sharplink.client.attempts` 在每轮尝试开始时记录，早于端点选取、准入和发送；被拒且没有写出 Request 的一轮仍可能计入。`sharplink.client.retries` 记录继续重试的决定，不是下一轮已经开始或已发送的凭证。OneWay 的 Client 本地完成不是对端业务成功，也不增加远端确认。
 - `sharplink.streams.active` 表示活动流计数，`sharplink.transport.bytes.*` 是传输字节，两者都不是业务 item 成功数。提前放弃 Client 输出枚举属于取消，不报告正常流完成。逻辑终态也不表示所有传输资源已排空。
 
 ### 已有验证和覆盖边界
 
 [集成测试](https://github.com/SunSi12138/SharpLink/blob/08be06a537c4d8400bde30e1edec1051d4fb1ae3/test/SharpLink.IntegrationTests/TelemetryIntegrationTests.cs) 覆盖真实 listener、两端逻辑调用、准备阶段不计业务调用、早退取消及部分终态顺序；[detail policy 测试](https://github.com/SunSi12138/SharpLink/blob/08be06a537c4d8400bde30e1edec1051d4fb1ae3/test/SharpLink.UnitTests/Telemetry/SharpLinkRuntimeTelemetryDetailPolicyTests.cs) 覆盖代次、Retry 与服务端请求标签切换。[指标测试](https://github.com/SunSi12138/SharpLink/blob/08be06a537c4d8400bde30e1edec1051d4fb1ae3/test/SharpLink.UnitTests/Abstractions/SharpLinkTelemetryTests.cs) 覆盖部分 topology、admission、共享内存与控制面 tag。
 
-这些验证不替代逐发射点核对。SharpLink 自身 source 的部分采样、OneWay/Retry/多向流的完整终态与物理排空、全部事件字段，以及发行候选的 JIT/AOT 和基数矩阵，需要独立证据；不要从版本等价或局部试验外推。
+另有实际单一采样器返回 `None` 的隔离 demo，以及 OneWay 客户端本地完成、服务端后续失败的对照；证据及剩余边界见[合同台账](observability-contract-ledger.md#验证收据与仍开放项)。上述定向验证不替代冻结候选的完整场景、平台与基数矩阵。
 
 ## Activity
 
@@ -183,7 +183,7 @@ ActivitySource：
 - `SharpLink.Client`
 - `SharpLink.Server`
 
-逻辑调用生成 `sharplink.rpc` activity；retry 的物理 attempt 在 `Detailed` telemetry detail 模式下生成独立 attempt activity，但不会重复逻辑调用计数。不要把完整 endpoint、用户 id 或异常文本变成高基数指标标签。
+逻辑调用可生成 `sharplink.rpc` activity；在 `Detailed` 模式下，每轮 Retry 尝试可另生成 `sharplink.rpc.attempt`。子 activity 的尝试边界可以早于发送；即使出现子 activity，也不表示已经写出 Request，不会重复计作逻辑调用。是否生成仍由采样决定。不要把完整 endpoint、用户 id 或异常文本变成高基数指标标签。
 
 配置 listener 只是允许 source 咨询采样，不保证创建 Activity。实际创建且 `IsAllDataRequested` 为 true 时才附加逻辑调用身份标签和 attempt 的诊断标签；仅用于传播的 Activity 不等于全量采样，不能假设完整标签。应用仍负责采样与导出。
 
