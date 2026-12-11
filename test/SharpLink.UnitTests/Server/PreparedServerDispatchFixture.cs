@@ -48,7 +48,7 @@ internal sealed class PreparedServerDispatchFixture
     {
         var contract = new SharpLinkGeneratedContractDescriptor(
             registration.ContractType, registration.ContractType.FullName!, method.ContractId, "fixture",
-            [new("Invoke", method.MethodId, method.Kind, method.SupportsCancellation, "test", "test", "fixture", method)],
+            [new("Invoke", "test", "test", "fixture", method)],
             static (_, _) => throw new NotSupportedException("A server-only fixture has no proxy."),
             _ => registration.Stub);
         registration.PrepareNStudyMethods(new FixtureManifest(contract), contract);
