@@ -1,0 +1,314 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using SharpLink.Abstractions;
+using SharpLink.Client;
+using SharpLink.Runtime;
+using SharpLink.Sdk;
+using SharpLink.Server;
+
+namespace SharpLink.Benchmarks;
+
+[RpcContract]
+public interface IRpcUnaryFeatureProbe : IService
+{
+    [NonCancellable]
+    ValueTask<int> TypedAsync(int value);
+
+    [Idempotent, NonCancellable]
+    ValueTask<int> RetryAsync(int value);
+}
+
+[RpcService]
+public sealed class RpcUnaryFeatureProbe : IRpcUnaryFeatureProbe
+{
+    internal const int Canary = -1000;
+    private readonly bool _failFirst;
+    private int _lastRetryKey = int.MinValue;
+    private int _attempts;
+    private int _unavailable;
+
+    // The generator also needs a default factory; the smoke registers an explicit instance.
+    public RpcUnaryFeatureProbe() { }
+
+    internal RpcUnaryFeatureProbe(bool failFirst) => _failFirst = failFirst;
+
+    internal int Attempts => Volatile.Read(ref _attempts);
+    internal int Unavailable => Volatile.Read(ref _unavailable);
+
+    public ValueTask<int> TypedAsync(int value)
+    {
+        Interlocked.Increment(ref _attempts);
+        return new(value);
+    }
+
+    public ValueTask<int> RetryAsync(int value)
+    {
+        Interlocked.Increment(ref _attempts);
+        // A fresh key can fail only once. No test transport or synthetic retry decision.
+        if ((_failFirst || value == Canary) &&
+            Interlocked.Exchange(ref _lastRetryKey, value) != value)
+        {
+            Interlocked.Increment(ref _unavailable);
+            throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "Feature smoke transient response.");
+        }
+        return new(value);
+    }
+}
+
+internal static class RpcUnaryFeatureRunner
+{
+    private const int ServerOffset = 17;
+    private const int ClientMultiplier = 3;
+    private const int TimedCalls = 1024;
+    private static readonly TimeSpan s_timeout = TimeSpan.FromSeconds(45);
+
+    internal static Task RunAsync(string[] args)
+    {
+#if !SHARPLINK_RELEASE_BUILD
+        throw new InvalidOperationException("Build Release before running the feature matrix.");
+#else
+        if (args is not [("allocation" or "performance"), var profile, var path] ||
+            Environment.Version.Major != 10 || !RuntimeFeature.IsDynamicCodeCompiled)
+            throw new ArgumentException("Expected Unary feature mode, profile, and report on .NET 10 JIT.");
+        return RunProfileAsync(args[0], profile, path).WaitAsync(s_timeout);
+#endif
+    }
+
+    private static async Task RunProfileAsync(string mode, string profile, string path)
+    {
+        var scenario = profile switch
+        {
+            "tcp-unary-typed" => Scenario.Typed,
+            "tcp-unary-typed-deadline" => Scenario.TypedDeadline,
+            "tcp-unary-retry-first" => Scenario.RetryFirst,
+            "tcp-unary-retry-once" => Scenario.RetryOnce,
+            _ => throw new ArgumentException("Invalid Unary feature profile.")
+        };
+        var retry = scenario is Scenario.RetryFirst or Scenario.RetryOnce;
+        var timed = scenario == Scenario.TypedDeadline;
+        var allocation = mode == "allocation";
+        var service = new RpcUnaryFeatureProbe(scenario == Scenario.RetryOnce);
+        var serverHook = retry ? null : new TypedResponse(serverSide: true);
+        var clientHook = retry ? null : new TypedResponse(serverSide: false);
+        var sb = SharpLinkServerBuilder.Create()
+            .UseTcp(0, IPAddress.Loopback)
+            .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20));
+        sb.ReplaceService<IRpcUnaryFeatureProbe>(service);
+        var port = ((IPEndPoint)sb.Transport!.LocalEndPoint!).Port;
+
+        var cb = SharpClientBuilder.Create().UseTcp(IPAddress.Loopback.ToString(), port)
+            .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20));
+        if (timed)
+            cb.UseRequestTimeout(TimeSpan.FromSeconds(5));
+        else
+            cb.DisableRequestTimeout();
+        if (serverHook is not null && clientHook is not null)
+        {
+            sb.AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.Response<int>(serverHook));
+            cb.AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.Response<int>(clientHook));
+        }
+        if (retry)
+        {
+            cb.UseRetry(options =>
+            {
+                options.MaxAttempts = 2;
+                options.InitialBackoff = TimeSpan.Zero;
+                options.MaxBackoff = TimeSpan.Zero;
+                options.JitterRatio = 0;
+            });
+        }
+
+        await using var server = (SharpLinkServer)sb.Build();
+        await using var client = (SharpLinkClient)cb.Build();
+        using var startup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await server.StartAsync(startup.Token).ConfigureAwait(false);
+        await client.ConnectAsync(startup.Token).ConfigureAwait(false);
+        var rpc = await BenchmarkEnvironment.PrepareServiceAsync<IRpcUnaryFeatureProbe>(client, startup.Token).ConfigureAwait(false);
+        startup.Dispose();
+        var selector = client.GetVersionConnections().Single();
+        if (!selector.TryGetConnection(out var clientConnection) || selector.ObservedSession is not { } observed)
+            throw new InvalidOperationException("No prepared original Unary feature Session.");
+        var registry = typeof(SharpLinkServer).GetField("_connectionRegistry", BindingFlags.Instance | BindingFlags.NonPublic)
+            ?.GetValue(server) as ServerConnectionRegistry ?? throw new InvalidOperationException("No server connection registry.");
+        var serverConnection = registry.SnapshotActive().Single();
+        if (observed.PhysicalSessionId == Guid.Empty || observed.PhysicalSessionId != serverConnection.VersionSessionIdentity)
+            throw new InvalidOperationException("Unary feature endpoints disagree on the original Session.");
+
+        // Each activation probe is outside both windows. Retry-first must still prove that
+        // Retry is enabled even though its measured calls all succeed on their first attempt.
+        CheckResult(RpcUnaryFeatureProbe.Canary, await InvokeAsync(RpcUnaryFeatureProbe.Canary).ConfigureAwait(false));
+        WaitUntilDrained();
+        var activation = new Activation(service.Attempts, service.Unavailable,
+            clientHook?.CanaryHits ?? 0, serverHook?.CanaryHits ?? 0,
+            clientHook?.CanaryDeadlineTicks, serverHook?.CanaryDeadlineTicks, true);
+        if (activation.Attempts != (retry ? 2 : 1) || activation.Unavailable != (retry ? 1 : 0) ||
+            activation.ClientTypedHits != (retry ? 0 : 1) || activation.ServerTypedHits != (retry ? 0 : 1) ||
+            !DeadlineMatches(activation.ClientCanaryDeadlineTicks) || !DeadlineMatches(activation.ServerCanaryDeadlineTicks))
+            throw new InvalidOperationException("Unary feature activation proof did not match the selected profile: " + activation);
+
+        var nextKey = 0;
+        for (var i = 0; i < 512; i++)
+        {
+            var key = ++nextKey;
+            CheckResult(key, await InvokeAsync(key).ConfigureAwait(false));
+        }
+        WaitUntilDrained();
+
+        using var process = Process.GetCurrentProcess();
+        var samples = new List<Sample>();
+        if (allocation)
+        {
+            for (var round = 0; round < 2; round++)
+            {
+                foreach (var count in new[] { 128, 512 })
+                {
+                    await MeasureAsync("harness", count).ConfigureAwait(false);
+                    await MeasureAsync("rpc", count).ConfigureAwait(false);
+                }
+            }
+        }
+        else
+        {
+            await MeasureAsync("rpc", TimedCalls).ConfigureAwait(false);
+        }
+
+        using var report = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        await JsonSerializer.SerializeAsync(report, new
+        {
+            schemaVersion = 1,
+            featureProfile = profile,
+            mode,
+            shape = "prepared-generated-unary-int32-to-int32",
+            transport = "tcp-loopback-same-process",
+            runtimeProfile = "Balanced",
+            configuration = "Release",
+            runtimePatch = Environment.Version.ToString(),
+            jit = true,
+            concurrency = 1,
+            physicalSession = observed.PhysicalSessionId,
+            accounting = "client-server-process-total",
+            invocation = retry ? "idempotent-retry" : "typed-response",
+            frequency = Stopwatch.Frequency,
+            activation,
+            samples
+        }, new JsonSerializerOptions
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            WriteIndented = true
+        }).ConfigureAwait(false);
+
+        ValueTask<int> InvokeAsync(int key) => retry ? rpc.RetryAsync(key) : rpc.TypedAsync(key);
+
+        bool DeadlineMatches(long? remaining) =>
+            timed ? remaining is > 0 && remaining <= TimeSpan.FromSeconds(5).Ticks : remaining is null;
+
+        void CheckResult(int key, int result)
+        {
+            if (result != (retry ? key : (key + ServerOffset) * ClientMultiplier))
+                throw new InvalidOperationException("Unexpected prepared Unary response or middleware transformation.");
+        }
+
+        void WaitUntilDrained()
+        {
+            var start = Stopwatch.GetTimestamp();
+            var spin = new SpinWait();
+            while (true)
+            {
+                if (client.ReadyConnectionCount != 1 || !clientConnection.CanAcceptCalls ||
+                    !selector.TryGetConnection(out var currentClient) || !ReferenceEquals(currentClient, clientConnection) ||
+                    !registry.TryGetValue(serverConnection.Session.Id, out var currentServer) ||
+                    !ReferenceEquals(currentServer, serverConnection) || !serverConnection.Session.CanAcceptCalls)
+                    throw new InvalidOperationException("Original Unary feature Session changed.");
+                if (((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0 &&
+                    clientConnection.ActiveCallCount == 0 && clientConnection.CallAdmissionReservationCount == 0 &&
+                    clientConnection.Session.QueuedSendBytes == 0 && clientConnection.Session.HasPendingSendPumpIdleWait &&
+                    server.ActiveCallCountForDiagnostics == 0 && server.PendingCallAdmissionsForDiagnostics == 0 &&
+                    serverConnection.ActiveCalls == 0 && serverConnection.CallCancellations.Count == 0 &&
+                    serverConnection.PreparedBindings.Snapshot().Users == 0 &&
+                    serverConnection.Session.QueuedSendBytes == 0 && serverConnection.Session.HasPendingSendPumpIdleWait)
+                    return;
+                if (Stopwatch.GetElapsedTime(start) >= TimeSpan.FromSeconds(5))
+                    throw new TimeoutException("The original Unary feature Session did not drain.");
+                spin.SpinOnce();
+            }
+        }
+
+        async Task MeasureAsync(string kind, int count)
+        {
+            WaitUntilDrained();
+            var beforeAttempts = service.Attempts;
+            var beforeUnavailable = service.Unavailable;
+            var latencies = allocation ? null : new long[count];
+            var allocStart = allocation ? GC.GetTotalAllocatedBytes(true) : 0;
+            var cpuStart = allocation ? 0 : process.TotalProcessorTime.Ticks;
+            var tickStart = allocation ? 0 : Stopwatch.GetTimestamp();
+            var completed = 0;
+            if (kind == "rpc")
+            {
+                for (var i = 0; i < count; i++)
+                {
+                    var key = ++nextKey;
+                    var next = latencies is null ? 0 : Stopwatch.GetTimestamp();
+                    CheckResult(key, await InvokeAsync(key).ConfigureAwait(false));
+                    if (latencies is not null)
+                        latencies[i] = Stopwatch.GetTimestamp() - next;
+                    completed++;
+                }
+            }
+            else
+            {
+                for (var i = 0; i < count; i++)
+                    GC.KeepAlive(rpc);
+            }
+            var allocLogical = allocation ? GC.GetTotalAllocatedBytes(true) : 0;
+            var elapsedTicks = allocation ? 0 : Stopwatch.GetTimestamp() - tickStart;
+            var cpuTicks = allocation ? 0 : process.TotalProcessorTime.Ticks - cpuStart;
+            WaitUntilDrained();
+            var allocDrained = allocation ? GC.GetTotalAllocatedBytes(true) : 0;
+            var attempts = service.Attempts - beforeAttempts;
+            var unavailable = service.Unavailable - beforeUnavailable;
+            var expectedFailures = scenario == Scenario.RetryOnce ? completed : 0;
+            if (attempts != completed + expectedFailures || unavailable != expectedFailures ||
+                service.Attempts < beforeAttempts)
+                throw new InvalidOperationException("Unary feature physical handler counts failed for the sampled window.");
+            samples.Add(new(kind, count, completed, attempts, unavailable, true,
+                allocStart, allocLogical, allocDrained, elapsedTicks, cpuTicks, latencies));
+        }
+    }
+
+    private sealed class TypedResponse(bool serverSide) : ISharpLinkResponseInterceptor<int>
+    {
+        private int _canaryHits;
+        private long _remaining = long.MinValue;
+        internal int CanaryHits => Volatile.Read(ref _canaryHits);
+        internal long? CanaryDeadlineTicks => Interlocked.Read(ref _remaining) is var value &&
+            value != long.MinValue ? value : null;
+
+        public int OnResponse(int response, SharpLinkUnaryCallContext context)
+        {
+            if (response == RpcUnaryFeatureProbe.Canary + (serverSide ? 0 : ServerOffset))
+            {
+                var deadline = context.GetRemainingDeadline();
+                Interlocked.Exchange(ref _remaining, deadline?.Ticks ?? long.MinValue);
+                Interlocked.Increment(ref _canaryHits);
+            }
+            return serverSide ? response + ServerOffset : response * ClientMultiplier;
+        }
+    }
+
+    private enum Scenario { Typed, TypedDeadline, RetryFirst, RetryOnce }
+    private sealed record Activation(int Attempts, int Unavailable, int ClientTypedHits, int ServerTypedHits,
+        long? ClientCanaryDeadlineTicks, long? ServerCanaryDeadlineTicks, bool SameSessionDrained);
+    private sealed record Sample(string Kind, int Requested, int LogicalCompleted, int Attempts, int Unavailable,
+        bool SameSessionDrained, long StartAllocatedBytes, long LogicalAllocatedBytes, long DrainedAllocatedBytes,
+        long ElapsedTicks, long CpuTicks, long[]? LatencyTicks);
+}

@@ -53,6 +53,21 @@ def make_plan(args):
                 (("control", 0, 0), ("fixed-flow", 0, 16), ("steady-item", 128, 16), ("steady-item", 1024, 16),
                  ("control", 0, 0), ("fixed-flow", 0, 16), ("steady-item", 1024, 16), ("steady-item", 128, 16))
                 if args.mode == "allocation" else (("timed-stream", 1024, 128),))]
+        elif config["adapter"] == "unary-controls":
+            case = config["case"]
+            require(case in ("typed", "typed-deadline", "retry-first", "retry-once") and
+                    name == f"tcp-unary-{case}", f"unknown Unary feature case: {name}")
+            retry = case.startswith("retry-")
+            entry.update(state="planned", adapter=config["adapter"], case=case,
+                         transport=EXPECTED_TRANSPORT, shape="prepared-generated-unary-int32-to-int32",
+                         runtime="net10.0-jit", performanceProfile="Balanced", concurrency=1,
+                         accounting="client-server-process-total", rawReport=f"{name}/raw.json",
+                         witness={"typedSides": [] if retry else ["client", "server"],
+                                  "positiveDeadline": case == "typed-deadline",
+                                  "canaryAttempts": 2 if retry else 1,
+                                  "canaryUnavailable": 1 if retry else 0})
+            entry["windows"] = ([[kind, count] for _ in range(2) for count in (128, 512)
+                                 for kind in ("harness", "rpc")] if args.mode == "allocation" else [["rpc", 1024]])
         else:
             require(config["adapter"] == "prepared-unary" and config["meter"] in ("on", "off"), f"unsupported adapter: {name}")
             entry.update(state="planned", adapter=config["adapter"], meter=config["meter"],
@@ -86,6 +101,8 @@ def validate_meter(receipt, count):
 def validate_raw(entry, report):
     if entry.get("adapter") == "named-credit512":
         return validate_named_credit(entry, report)
+    if entry.get("adapter") == "unary-controls":
+        return validate_unary_controls(entry, report)
     label = entry["featureProfile"]
     version = report.get("schemaVersion")
     expected_version = 2 if entry["mode"] == "allocation" else 1
@@ -198,6 +215,71 @@ def validate_named_credit(entry, report):
             "fixedDenominator": "zero-item named flows; no control subtraction"}
 
 
+def validate_unary_controls(entry, report):
+    def whole(value, minimum=0):
+        return type(value) is int and value >= minimum
+
+    require(whole(report["schemaVersion"], 1) and report["schemaVersion"] == 1 and
+            report["featureProfile"] == entry["featureProfile"] and report["mode"] == entry["mode"],
+            "wrong Unary feature cell or mode")
+    for key in ("transport", "shape", "runtimeProfile", "concurrency", "accounting"):
+        expected = entry["performanceProfile"] if key == "runtimeProfile" else entry[key]
+        require(report[key] == expected, f"wrong Unary feature configuration: {key}")
+    require(report["configuration"] == "Release" and report["runtimePatch"].startswith("10.") and
+            report["jit"] is True and whole(report["frequency"], 1), "invalid Unary feature runtime or clock")
+    session = report["physicalSession"]
+    require(isinstance(session, str) and UUID(session).int != 0, "invalid Unary feature physicalSession")
+    witness = entry["witness"]
+    retry = witness["canaryAttempts"] == 2
+    require(report["invocation"] == ("idempotent-retry" if retry else "typed-response"),
+            "wrong generated Unary invocation")
+    activation = report["activation"]
+    require(whole(activation["attempts"]) and activation["attempts"] == witness["canaryAttempts"] and
+            whole(activation["unavailable"]) and activation["unavailable"] == witness["canaryUnavailable"] and
+            activation["sameSessionDrained"] is True, "Unary feature canary did not hit the expected attempts")
+    for role in ("client", "server"):
+        hits = activation[f"{role}TypedHits"]
+        remaining = activation[f"{role}CanaryDeadlineTicks"]
+        require(whole(hits) and hits == int(role in witness["typedSides"]),
+                f"{role} typed middleware was not witnessed")
+        require((whole(remaining, 1) and remaining <= 50_000_000) if witness["positiveDeadline"]
+                else remaining is None, f"{role} did not witness the expected deadline")
+    rows = report["samples"]
+    require([[row["kind"], row["requested"]] for row in rows] == entry["windows"],
+            "missing, reordered or duplicate Unary feature windows")
+    allocation = entry["mode"] == "allocation"
+    measurements = []
+    for row in rows:
+        requested = row["requested"]
+        completed = requested if row["kind"] == "rpc" else 0
+        unavailable = completed if entry["case"] == "retry-once" else 0
+        require(all(whole(row[k]) for k in ("requested", "logicalCompleted", "attempts", "unavailable"))
+                and row["logicalCompleted"] == completed and row["attempts"] == completed + unavailable
+                and row["unavailable"] == unavailable and row["sameSessionDrained"] is True,
+                "wrong Unary feature logical/physical counts or original Session drain")
+        stamps = [row[k] for k in ("startAllocatedBytes", "logicalAllocatedBytes", "drainedAllocatedBytes")]
+        require(all(whole(v) for v in stamps) and stamps == sorted(stamps), "invalid Unary allocation boundaries")
+        if allocation:
+            require(row["elapsedTicks"] == row["cpuTicks"] == 0 and row["latencyTicks"] is None,
+                    "Unary allocation included performance timing")
+            measured = {"kind": row["kind"], "requested": requested, "rawBytes": stamps[2] - stamps[0]}
+            if completed:
+                measured.update(bytesPerLogicalRpc=measured["rawBytes"] / completed, physicalAttempts=row["attempts"])
+            measurements.append(measured)
+        else:
+            latencies = row["latencyTicks"]
+            require(stamps == [0, 0, 0] and whole(row["elapsedTicks"], 1) and whole(row["cpuTicks"]) and
+                    isinstance(latencies, list) and len(latencies) == completed and all(whole(t) for t in latencies),
+                    "invalid independent Unary performance window")
+            latencies = sorted(latencies)
+            return {"logicalRpcPerSecond": completed * report["frequency"] / row["elapsedTicks"],
+                    "attemptsPerSecond": row["attempts"] * report["frequency"] / row["elapsedTicks"],
+                    "totalCpuMicrosecondsPerLogicalRpc": row["cpuTicks"] / (10 * completed),
+                    "latencyMicroseconds": {f"p{int(p * 100)}": latencies[math.ceil(completed * p) - 1] *
+                                            1_000_000 / report["frequency"] for p in (0.50, 0.90, 0.99)}}
+    return {"windows": measurements, "controlSubtraction": False}
+
+
 def write_new(path, value):
     with path.open("x", encoding="utf-8") as stream:
         json.dump(value, stream, indent=2, allow_nan=False)
@@ -228,6 +310,8 @@ def run(args, plan):
         common = [dotnet, str(BENCHMARK)]
         if entry["adapter"] == "named-credit512":
             command = common + ["--rpc-feature-named-credit", entry["mode"], name, str(raw)]
+        elif entry["adapter"] == "unary-controls":
+            command = common + ["--rpc-feature-unary-controls", entry["mode"], name, str(raw)]
         elif entry["mode"] == "allocation":
             low, _ = entry["operationsPerWindow"]
             command = common + ["--rpc-allocation-baseline", "--profile", "sync-untimed",

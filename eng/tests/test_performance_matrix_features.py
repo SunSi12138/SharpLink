@@ -120,6 +120,72 @@ class FeatureMatrixTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 feature_matrix.validate_raw(entry, candidate)
 
+    def test_unary_control_profiles_are_individual_exact_cells(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "attempt"
+            names = ("tcp-unary-plain", "tcp-unary-typed-deadline", "tcp-named-stream-credit512",
+                     "tcp-unary-retry-first", "tcp-unary-typed", "tcp-unary-retry-once")
+            run = self.invoke(*names, output=out)
+            self.assertEqual(0, run.returncode, run.stderr)
+            profiles = json.loads(run.stdout)["profiles"]
+            self.assertEqual(list(names), [x["featureProfile"] for x in profiles])
+            self.assertEqual([1, 2, 1, 2], [x["witness"]["canaryAttempts"] for x in profiles
+                                          if x["adapter"] == "unary-controls"])
+            self.assertFalse(out.exists())
+
+    @staticmethod
+    def unary_feature_raw(case, mode="allocation"):
+        plan = feature_matrix.make_plan(Namespace(mode=mode, feature_profile=[f"tcp-unary-{case}"]))
+        entry = plan["profiles"][0]
+        retry = case.startswith("retry-")
+        measured = []
+        for kind, count in entry["windows"]:
+            completed = count if kind == "rpc" else 0
+            unavailable = completed if case == "retry-once" else 0
+            measured.append(dict(kind=kind, requested=count, logicalCompleted=completed, unavailable=unavailable,
+                                 attempts=completed + unavailable, sameSessionDrained=True,
+                                 startAllocatedBytes=0, logicalAllocatedBytes=0,
+                                 drainedAllocatedBytes=completed if mode == "allocation" else 0,
+                                 elapsedTicks=0 if mode == "allocation" else 1_000_000,
+                                 cpuTicks=0 if mode == "allocation" else 1_000,
+                                 latencyTicks=None if mode == "allocation" else [5] * completed))
+        deadline = 49_000_000 if case == "typed-deadline" else None
+        activation = dict(attempts=2 if retry else 1, unavailable=1 if retry else 0,
+                          clientTypedHits=0 if retry else 1, serverTypedHits=0 if retry else 1,
+                          clientCanaryDeadlineTicks=deadline, serverCanaryDeadlineTicks=deadline, sameSessionDrained=True)
+        return entry, dict(schemaVersion=1, featureProfile=entry["featureProfile"], mode=mode,
+                           transport=entry["transport"], shape=entry["shape"], runtimeProfile="Balanced",
+                           concurrency=1, accounting=entry["accounting"], configuration="Release", jit=True,
+                           runtimePatch="10.0.15", invocation="idempotent-retry" if retry else "typed-response",
+                           physicalSession="00000000-0000-0000-0000-000000000214",
+                           frequency=1_000_000, activation=activation, samples=measured)
+
+    def test_verifies_four_unary_profiles_in_both_independent_modes(self):
+        for case in ("typed", "typed-deadline", "retry-first", "retry-once"):
+            entry, raw = self.unary_feature_raw(case)
+            self.assertEqual(1, feature_matrix.validate_raw(entry, raw)["windows"][1]["bytesPerLogicalRpc"])
+            entry, raw = self.unary_feature_raw(case, "performance")
+            receipt = feature_matrix.validate_raw(entry, raw)
+            self.assertEqual(1024, receipt["logicalRpcPerSecond"])
+            self.assertEqual(2048 if case == "retry-once" else 1024, receipt["attemptsPerSecond"])
+
+    def test_unary_rejects_missing_deadline_hook_attempt_or_wrong_window(self):
+        for case, bad in (
+            ("typed-deadline", lambda r: r["activation"].update(serverCanaryDeadlineTicks=None)),
+            ("typed-deadline", lambda r: r["activation"].update(clientCanaryDeadlineTicks=0)),
+            ("typed", lambda r: r["activation"].update(serverTypedHits=0)),
+            ("typed", lambda r: r["activation"].update(clientCanaryDeadlineTicks=50_000)),
+            ("retry-first", lambda r: r["activation"].update(attempts=1)),
+            ("retry-first", lambda r: r["samples"][1].update(attempts=256, unavailable=128)),
+            ("retry-once", lambda r: r["samples"][1].update(attempts=128)),
+            ("retry-once", lambda r: r["samples"][1].update(sameSessionDrained=False)),
+            ("retry-once", lambda r: r["samples"].append(r["samples"][1])),
+        ):
+            entry, raw = self.unary_feature_raw(case)
+            bad(raw)
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                feature_matrix.validate_raw(entry, raw)
+
     def test_raw_schema_and_physical_session_are_required(self):
         for mode, version in (("allocation", 2), ("performance", 1)):
             entry = {"mode": mode, "featureProfile": "tcp-unary-plain"}
