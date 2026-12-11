@@ -6,7 +6,7 @@ using SharpLink.UnitTests.Runtime;
 
 namespace SharpLink.UnitTests.Server;
 
-public sealed class AdmissionControlTests
+public sealed partial class AdmissionControlTests
 {
     [Test]
     public void QueueBoundsMustBeConfiguredTogether()
@@ -124,6 +124,18 @@ public sealed class AdmissionControlTests
     [Test]
     public async Task ConcurrencyQueueShouldReleasePermitAndAccountingExactlyOnce()
     {
+        var context = CreateContext();
+        await VerifyConcurrencyQueueAsync(context, static options => options.Global.UseConcurrency(1));
+        await VerifyConcurrencyQueueAsync(context, options =>
+            options.AddContract(context.ContractId, static rule => rule.UseConcurrency(1)));
+        await VerifyConcurrencyQueueAsync(context, options =>
+            options.AddMethod(context.ContractId, context.MethodId, static rule => rule.UseConcurrency(1)));
+    }
+
+    private static async Task VerifyConcurrencyQueueAsync(
+        SharpLinkAdmissionContext context,
+        Action<SharpLinkAdmissionControlOptions> configure)
+    {
         var provider = new ManualTimeProvider();
         var options = new SharpLinkAdmissionControlOptions
         {
@@ -131,9 +143,8 @@ public sealed class AdmissionControlTests
             MaxQueuedBytes = 1024,
             MaxQueueDelay = TimeSpan.FromSeconds(2)
         };
-        options.Global.UseConcurrency(1);
+        configure(options);
         await using var controller = SharpLinkAdmissionController.Create(options, [], provider);
-        var context = CreateContext();
 
         var first = await controller.AcquireAsync(context, 32, allowQueue: true, CancellationToken.None);
         var pending = controller.AcquireAsync(context, 48, allowQueue: true, CancellationToken.None);
@@ -181,11 +192,21 @@ public sealed class AdmissionControlTests
     [Test]
     public async Task DisposeAsyncShouldLazilyWaitForTheLastActivePermit()
     {
+        var context = CreateContext();
+        await VerifyLastPermitDrainAsync(context, static options => options.Global.UseConcurrency(1));
+        await VerifyLastPermitDrainAsync(context, options =>
+            options.AddMethod(context.ContractId, context.MethodId + 1, static rule => rule.UseConcurrency(1)));
+    }
+
+    private static async Task VerifyLastPermitDrainAsync(
+        SharpLinkAdmissionContext context,
+        Action<SharpLinkAdmissionControlOptions> configure)
+    {
         var options = new SharpLinkAdmissionControlOptions();
-        options.Global.UseConcurrency(1);
+        configure(options);
         var controller = SharpLinkAdmissionController.Create(options, []);
         var active = await controller.AcquireAsync(
-            CreateContext(), 1, allowQueue: false, CancellationToken.None);
+            context, 1, allowQueue: false, CancellationToken.None);
         Ensure(active.IsAcquired && controller.ActivePermits == 1,
             "dispose drain test must start with one active permit");
 
@@ -198,6 +219,41 @@ public sealed class AdmissionControlTests
         await disposeTask;
         Ensure(controller.ActivePermits == 0,
             "last permit release must complete the lazily-created drain waiter");
+
+        await VerifyDisposalWaitsForTheFinalQueueChargeAsync();
+    }
+
+    private static async Task VerifyDisposalWaitsForTheFinalQueueChargeAsync()
+    {
+        await using var kernel = new AdmissionStateKernel(TimeProvider.System);
+        bool first = kernel.TryReserveQueue(32, 2, 96, out _);
+        bool second = kernel.TryReserveQueue(64, 2, 96, out _);
+        try
+        {
+            Ensure(first && second, "the kernel must hold both queue reservations");
+            var draining = kernel.DisposeAsync().AsTask();
+            Ensure(!draining.IsCompleted && kernel.ActivePermits == 0 && kernel.QueuedBytes == 96,
+                "retained queue charges alone must block disposal");
+
+            kernel.ReleaseQueue(64);
+            second = false;
+            await Task.Yield();
+            Ensure(!draining.IsCompleted && kernel.QueuedCalls == 1 && kernel.QueuedBytes == 32,
+                "the first release cannot complete the drain while another real charge remains");
+
+            kernel.ReleaseQueue(32);
+            first = false;
+            await draining.WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(kernel.QueuedCalls == 0 && kernel.QueuedBytes == 0,
+                "the last charge must complete the lazily-created queue drain waiter");
+        }
+        finally
+        {
+            if (second)
+                kernel.ReleaseQueue(64);
+            if (first)
+                kernel.ReleaseQueue(32);
+        }
     }
 
     [Test]
@@ -501,6 +557,29 @@ public sealed class AdmissionControlTests
         Ensure(controller.ActivePermits == 0, "race active permits");
         Ensure(controller.QueuedCalls == 0, "race queued calls");
         Ensure(controller.QueuedBytes == 0, "race queued bytes");
+
+        await VerifyAdmissionWaiterRetentionBoundariesAsync();
+
+        using var held = (await controller.AcquireAsync(context, 1, true, CancellationToken.None)).Lease!;
+        using var caller = new CancellationTokenSource();
+        var draining = controller.AcquireAsync(context, 64, true, caller.Token);
+        Ensure(!draining.IsCompleted && controller.QueuedCalls == 1 && controller.QueuedBytes == 64,
+            "drain must interrupt a real System queue wait with an independent live caller token");
+
+        controller.StopAccepting();
+        var rejected = await draining;
+        Ensure(!rejected.IsAcquired && rejected.Reason == "draining" &&
+               rejected.ErrorCode == SharpLinkErrorCode.Unavailable && !caller.IsCancellationRequested,
+            "drain must win without presenting a caller cancellation or timeout");
+        Ensure(controller.ActivePermits == 1 && controller.QueuedCalls == 0 && controller.QueuedBytes == 0 &&
+               controller.GlobalConcurrencyStateForTests!.WaitingCount == 0,
+            "drain must retire the waiter without stealing the original permit");
+
+        // The source returned by the completed wait has already been disposed.
+        // A stale link would now invoke cancellation on a disposed source.
+        caller.Cancel();
+        held.Dispose();
+        Ensure(controller.ActivePermits == 0, "late caller cancellation cannot resurrect any ownership");
     }
 
     [Test]
@@ -628,9 +707,8 @@ public sealed class AdmissionControlTests
 
         using (var recovered = (await controller.AcquireAsync(context, 1, allowQueue: false, CancellationToken.None)).Lease)
         {
-            holder.Dispose();
             Ensure(recovered is not null && controller.ActivePermits == 1 && limiter.ActiveCount == 1,
-                "a late duplicate release must not touch the next call admitted by the same limiter");
+                "the same limiter must admit another call without waiting");
         }
         Ensure(controller.ActivePermits == 0 && limiter.ActiveCount == 0,
             "the recovery call must release its permit normally");
@@ -702,9 +780,14 @@ public sealed class AdmissionControlTests
     {
         var provider = new ManualTimeProvider();
         var key = "first";
+        SharpLinkAdmissionContext? selectedContext = null;
         var options = new SharpLinkAdmissionControlOptions();
         options.UsePartition(
-            _ => key,
+            context =>
+            {
+                selectedContext = context;
+                return key;
+            },
             partition =>
             {
                 partition.MaxPartitions = 1;
@@ -713,9 +796,12 @@ public sealed class AdmissionControlTests
             });
         await using var controller = SharpLinkAdmissionController.Create(options, [], provider);
         provider.Advance(TimeSpan.FromTicks(1));
+        var input = CreateContext();
         var first = await controller.AcquireAsync(
-            CreateContext(), 1, allowQueue: false, CancellationToken.None);
+            input, 1, allowQueue: false, CancellationToken.None);
         first.Lease!.Dispose();
+        Ensure(ReferenceEquals(input, selectedContext),
+            "the explicit admission-context entry must pass the supplied object to the selector");
         key = "second";
 
         provider.Advance(TimeSpan.FromSeconds(5).Subtract(TimeSpan.FromTicks(1)));

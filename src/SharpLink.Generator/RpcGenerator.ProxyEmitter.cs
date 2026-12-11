@@ -62,6 +62,8 @@ public partial class RpcGenerator
         {
             if (GetPayloadParameters(method).Length != 0)
             {
+                if (method.UnaryRequest is { EmitDeclaration: true } request)
+                    AppendAutomaticUnaryRequest(sb, method, request);
                 AppendGeneratedRequest(sb, model, method, concreteCodecTypes);
                 emittedAny = true;
             }
@@ -136,7 +138,9 @@ public partial class RpcGenerator
         var parameterList = string.Join(", ", method.Parameters.Select(parameter => $"{parameter.DisplayType} {EscapeIdentifier(parameter.Name)}"));
         var payloadParameters = GetPayloadParameters(method);
         var streamParameters = GetStreamParameters(method);
-        var requestType = payloadParameters.Length == 0 ? "RpcEmptyRequest" : GetHelperTypeReference(model, GetRequestType(model, method));
+        var requestType = payloadParameters.Length == 0 ? "RpcEmptyRequest" :
+            method.UnaryRequest is { AutomaticName: not null } projection ? projection.TypeName :
+            GetHelperTypeReference(model, GetRequestType(model, method));
         var requestCodec = payloadParameters.Length == 0
             ? (model.Methods.Any(m => m.Name == "RpcEmptyRequestCodec") ||
                method.Parameters.Any(p => p.Name == "RpcEmptyRequestCodec")
@@ -269,24 +273,33 @@ public partial class RpcGenerator
         RpcMethodModel method,
         IReadOnlyDictionary<string, string> concreteCodecTypes)
     {
-        var requestType = GetRequestType(model, method);
+        var automatic = method.UnaryRequest is { AutomaticName: not null } projection ? projection : null;
+        var requestType = automatic?.TypeName ?? GetRequestType(model, method);
         var codecType = GetRequestCodecType(model, method);
         var parameters = GetPayloadParameters(method);
         var blittable = parameters.Where(static parameter => parameter.IsBlittable).ToArray();
         var complex = parameters.Where(static parameter => !parameter.IsBlittable).ToArray();
 
-        sb.AppendLine($"internal readonly struct {requestType}");
-        sb.AppendLine("{");
-        foreach (var parameter in parameters)
-            sb.AppendLine($"    internal readonly {parameter.DisplayType} {EscapeIdentifier(parameter.Name)};");
-        sb.AppendLine($"    internal {requestType}({string.Join(", ", parameters.Select(static parameter => $"{parameter.DisplayType} {EscapeIdentifier(parameter.Name)}"))})");
-        sb.AppendLine("    {");
-        foreach (var parameter in parameters)
-            sb.AppendLine($"        this.{EscapeIdentifier(parameter.Name)} = {EscapeIdentifier(parameter.Name)};");
-        sb.AppendLine("    }");
-        sb.AppendLine("}");
+        if (automatic is null)
+        {
+            sb.AppendLine($"internal readonly struct {requestType}");
+            sb.AppendLine("{");
+            foreach (var parameter in parameters)
+                sb.AppendLine($"    internal readonly {parameter.DisplayType} {EscapeIdentifier(parameter.Name)};");
+            sb.AppendLine($"    internal {requestType}({string.Join(", ", parameters.Select(static parameter => $"{parameter.DisplayType} {EscapeIdentifier(parameter.Name)}"))})");
+            sb.AppendLine("    {");
+            foreach (var parameter in parameters)
+                sb.AppendLine($"        this.{EscapeIdentifier(parameter.Name)} = {EscapeIdentifier(parameter.Name)};");
+            sb.AppendLine("    }");
+            sb.AppendLine("}");
+        }
 
-        sb.AppendLine($"internal sealed class {codecType} : IRpcCodec<{requestType}>");
+        // Member spelling is a CLR detail. Always lay the wire out using the original
+        // parameter classification and order, including the complex payload lengths.
+        string WireMember(RpcParameterModel parameter) => EscapeIdentifier(
+            automatic is null ? parameter.Name : automatic.Members[Array.IndexOf(parameters, parameter)]);
+
+        sb.AppendLine($"internal sealed class {codecType} : IRpcCodec<{requestType}>, IRpcGeneratedUnaryClientRequest<{requestType}>");
         sb.AppendLine("{");
         foreach (var parameter in complex)
             sb.AppendLine($"    private readonly {GetCodecStorageType(parameter.DisplayType, parameter.Type, concreteCodecTypes)} __codec_{parameter.Name};");
@@ -309,9 +322,9 @@ public partial class RpcGenerator
             {
                 var size = GetInlineSizeToken(parameter.Type);
                 if (IsBooleanType(parameter.Type))
-                    sb.AppendLine($"        fixedSpan[fixedOffset] = value.{EscapeIdentifier(parameter.Name)} ? (byte)1 : (byte)0;");
+                    sb.AppendLine($"        fixedSpan[fixedOffset] = value.{WireMember(parameter)} ? (byte)1 : (byte)0;");
                 else
-                    sb.AppendLine($"        Unsafe.WriteUnaligned(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(fixedSpan.Slice(fixedOffset, {size})), value.{EscapeIdentifier(parameter.Name)});");
+                    sb.AppendLine($"        Unsafe.WriteUnaligned(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(fixedSpan.Slice(fixedOffset, {size})), value.{WireMember(parameter)});");
                 sb.AppendLine($"        fixedOffset += {size};");
             }
             sb.AppendLine("        writer.Advance(fixedSize);");
@@ -324,7 +337,7 @@ public partial class RpcGenerator
             sb.AppendLine($"        var lengthOffset_{index} = rpcWriter.WrittenCount;");
             sb.AppendLine("        writer.Advance(sizeof(int));");
             sb.AppendLine($"        var start_{index} = rpcWriter.WrittenCount;");
-            sb.AppendLine($"        __codec_{parameter.Name}.Serialize(value.{EscapeIdentifier(parameter.Name)}!, writer);");
+            sb.AppendLine($"        __codec_{parameter.Name}.Serialize(value.{WireMember(parameter)}!, writer);");
             sb.AppendLine($"        var length_{index} = rpcWriter.WrittenCount - start_{index};");
             sb.AppendLine($"        var written_{index} = rpcWriter.WrittenSpan;");
             sb.AppendLine($"        BinaryPrimitives.WriteInt32LittleEndian(written_{index}.Slice(lengthOffset_{index}, sizeof(int)), length_{index});");
@@ -370,6 +383,7 @@ public partial class RpcGenerator
         sb.AppendLine("        if (reader.Remaining != 0) throw RpcGeneratedCodecWire.DataLoss(\"Request contains trailing data.\");");
         sb.AppendLine($"        return new {requestType}({string.Join(", ", parameters.Select(static parameter => $"value_{parameter.Name}"))});");
         sb.AppendLine("    }");
+        AppendUnaryClientProjection(sb, requestType, parameters, method.UnaryRequest);
         sb.AppendLine("}");
     }
 
@@ -428,12 +442,22 @@ public partial class RpcGenerator
             sb.AppendLine("    public async ValueTask WriteAsync(IRpcClientStreamSink sink, long requestId, CancellationToken cancellationToken)");
             sb.AppendLine("    {");
             for (var index = 0; index < streams.Length; index++)
-            {
                 sb.AppendLine($"        var pending_{index} = sink.SendClientStreamAsync(requestId, (ushort){index + 1}, {streamFields[index]}, {codecFields[index]}, cancellationToken);");
-            }
             sb.AppendLine($"        await Task.WhenAll({string.Join(", ", Enumerable.Range(0, streams.Length).Select(static index => $"pending_{index}"))}).ConfigureAwait(false);");
             sb.AppendLine("    }");
         }
+
+        var wrapped = string.Join(", ", streams.Select((stream, i) =>
+            $"interceptors.InterceptRequestMessages({streamFields[i]}, context, {(stream.PayloadNullable ? "true" : "false")}), {codecFields[i]}"));
+        sb.AppendLine($$"""
+                public __Writer WithRequestInterceptors<__Writer>(RpcGeneratedUnaryInterceptors interceptors, SharpLinkUnaryCallContext context)
+                    where __Writer : struct, IRpcClientStreamWriter
+                {
+                    if (typeof(__Writer) != typeof({{streamsType}})) throw new InvalidOperationException("Incompatible generated stream writer type.");
+                    var writer = new {{streamsType}}({{wrapped}});
+                    return Unsafe.As<{{streamsType}}, __Writer>(ref writer);
+                }
+            """);
         sb.AppendLine("}");
     }
 

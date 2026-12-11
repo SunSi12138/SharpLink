@@ -8,7 +8,7 @@ internal static class AdmissionRequestTestExtensions
     internal static bool TryAcquire(
         this AdmissionRequest request,
         SharpLinkAdmissionController owner,
-        out IAdmissionLease? admissionLease,
+        out AdmissionLease? admissionLease,
         out AdmissionLimiterSlot failedSlot)
         => request.TryAcquire(owner.Kernel, out admissionLease, out failedSlot);
 
@@ -17,7 +17,7 @@ internal static class AdmissionRequestTestExtensions
         SharpLinkAdmissionController owner,
         RateLimiter suppliedLimiter,
         RateLimitLease suppliedLease,
-        out IAdmissionLease? admissionLease,
+        out AdmissionLease? admissionLease,
         out AdmissionLimiterSlot failedSlot)
         => request.TryAcquireUsing(
             owner.Kernel,

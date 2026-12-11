@@ -201,7 +201,7 @@ public class AdmissionControllerBenchmarks
     private SharpLinkAdmissionController _immediate = null!;
     private SharpLinkAdmissionController _reject = null!;
     private SharpLinkAdmissionController _queue = null!;
-    private IAdmissionLease _rejectBlocker = null!;
+    private AdmissionLease _rejectBlocker = null!;
     private SharpLinkAdmissionContext _context = null!;
 
     [GlobalSetup]
