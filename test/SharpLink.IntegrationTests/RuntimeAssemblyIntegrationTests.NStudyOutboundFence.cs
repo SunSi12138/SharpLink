@@ -51,10 +51,10 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Ensure(acceptedBytes > heldBytes && NStudyCount(oldType, "Notifications") == 0,
                 "old OneWay is in the real queue behind the held B, not already at the peer");
 
-            client.ReplaceInterceptors([deferred]);
+            client.TryReplaceInterceptors([deferred]).RequirePublished();
             var stillBeforePublication = InvokeValueTaskAsync(a, contract, "NotifyAsync", 29, ct).AsTask();
             await deferred.Entered.Task.WaitAsync(ct);
-            client.ReplaceInterceptors([]);
+            client.TryReplaceInterceptors([]).RequirePublished();
 
             var readyPayload = new ArrayBufferWriter<byte>();
             var module = GetDynamicModule(client, contracts.ContractAssembly);

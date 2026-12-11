@@ -287,7 +287,7 @@ public sealed class ExtensionFaultContainmentLifecycleRaceTests
 
                 try
                 {
-                    _client.ReplaceInterceptors([]);
+                    _client.TryReplaceInterceptors([]).RequirePublished();
                     Interlocked.Increment(ref _reentryCount);
                 }
                 catch (Exception exception)

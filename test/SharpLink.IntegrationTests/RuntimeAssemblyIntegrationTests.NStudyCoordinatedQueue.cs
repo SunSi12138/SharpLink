@@ -28,7 +28,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             .Single(item => item.ContractId == original.Contract).Methods
             .Single(item => item.Name == "UnaryAsync").MethodId;
         var recorder = new NStudyFactsInterceptor();
-        server.ReplaceInterceptors([recorder]);
+        server.TryReplaceInterceptors([recorder]).RequirePublished();
         server.EnableAdmissionControl(options =>
         {
             options.AddContract(original.Contract, rule => rule.UseConcurrency(1));

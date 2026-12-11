@@ -13,15 +13,6 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientHeartbeatControl
             current.Timeout);
     }
 
-    public void UpdateHeartbeat(TimeSpan interval, TimeSpan timeout)
-        => ThrowIfHeartbeatPublicationRejected(TryUpdateHeartbeatCore(interval, timeout));
-
-    public void UpdateHeartbeatInterval(TimeSpan interval)
-        => ThrowIfHeartbeatPublicationRejected(TryUpdateHeartbeatIntervalCore(interval));
-
-    public void UpdateHeartbeatTimeout(TimeSpan timeout)
-        => ThrowIfHeartbeatPublicationRejected(TryUpdateHeartbeatTimeoutCore(timeout));
-
     SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientHeartbeatControl.TryUpdateHeartbeat(
         TimeSpan interval,
         TimeSpan timeout)
@@ -32,12 +23,6 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientHeartbeatControl
 
     SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientHeartbeatControl.TryUpdateHeartbeatTimeout(TimeSpan timeout)
         => TryUpdateHeartbeatTimeoutCore(timeout);
-
-    private static void ThrowIfHeartbeatPublicationRejected(SharpLinkRuntimeConfigurationUpdateResult result)
-    {
-        if (!result.Succeeded)
-            throw new InvalidOperationException(result.Message ?? "Heartbeat configuration publication was rejected.");
-    }
 
     private HeartbeatConfigurationGeneration CaptureHeartbeatConfiguration()
     {

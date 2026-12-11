@@ -157,9 +157,6 @@ namespace SharpLink.Abstractions
         SharpLink.Abstractions.IRpcContractChannel CreateContractChannel(SharpLink.Abstractions.RpcLocalContract local, SharpLink.Abstractions.RpcProxyOptions? options = null);
         SharpLink.Abstractions.RpcProxy<TContract> CreateProxy<TContract>(SharpLink.Abstractions.RpcProxyOptions? options = null)
             where TContract : SharpLink.Sdk.IService;
-        void DisableCircuitBreaker();
-        void DisableEndpointAdmissionPolicy();
-        void DisableRetry();
         SharpLink.Abstractions.SharpLinkCircuitBreakerPolicySnapshot GetCircuitBreakerPolicySnapshot();
         SharpLink.Abstractions.SharpLinkEndpointAdmissionPolicySnapshot GetEndpointAdmissionPolicySnapshot();
         SharpLink.Abstractions.SharpLinkHeartbeatConfigurationSnapshot GetHeartbeatConfigurationSnapshot();
@@ -169,19 +166,10 @@ namespace SharpLink.Abstractions
         SharpLink.Abstractions.SharpLinkReconnectPolicy GetReconnectPolicy();
         SharpLink.Abstractions.SharpLinkRequestTimeoutPolicySnapshot GetRequestTimeoutPolicySnapshot();
         SharpLink.Abstractions.SharpLinkRetryPolicySnapshot GetRetryPolicySnapshot();
-        void ReplaceInterceptors(System.Collections.Generic.IEnumerable<SharpLink.Abstractions.ISharpLinkClientInterceptor> interceptors);
         System.Threading.Tasks.ValueTask SetResponseCompressionPreferenceAsync(bool allowResponseCompression, System.Threading.CancellationToken cancellationToken = default);
         System.Threading.Tasks.ValueTask StartAsync(System.Threading.CancellationToken cancellationToken = default);
         System.Threading.Tasks.ValueTask StopAsync(System.Threading.CancellationToken cancellationToken = default);
-        void UpdateCircuitBreaker(SharpLink.Abstractions.ISharpLinkCircuitBreakerOptions options);
-        void UpdateEndpointAdmissionPolicy(SharpLink.Abstractions.ISharpLinkEndpointAdmissionPolicy policy);
-        void UpdateHeartbeat(System.TimeSpan interval, System.TimeSpan timeout);
-        void UpdateHeartbeatInterval(System.TimeSpan interval);
-        void UpdateHeartbeatTimeout(System.TimeSpan timeout);
         void UpdateRequestCompressionPolicy(SharpLink.Abstractions.SharpLinkCompressionSendPolicy policy);
-        void UpdateRetryPolicy(SharpLink.Abstractions.ISharpLinkRetryOptions options);
-        void UpdateRetryPolicy(SharpLink.Abstractions.ISharpLinkRetryPolicy policy);
-        void UpdateRetryPolicy(SharpLink.Abstractions.ISharpLinkRetryPolicy policy, SharpLink.Abstractions.ISharpLinkRetryOptions limits);
         System.Threading.Tasks.ValueTask WaitForReadyAsync(System.Threading.CancellationToken cancellationToken = default);
         System.Threading.Tasks.Task WaitForShutdownAsync(System.Threading.CancellationToken cancellationToken = default);
     }
@@ -385,7 +373,6 @@ namespace SharpLink.Abstractions
         SharpLink.Abstractions.SharpLinkServerLifecycleState LifecycleState { get; }
         SharpLink.Abstractions.SharpLinkInterceptorRegistry TypedInterceptors { get; }
         System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkServerDesiredSessionSnapshot> PublishDesiredSessionAsync(SharpLink.Abstractions.SharpLinkServerDesiredSessionConfiguration configuration, SharpLink.Abstractions.SharpLinkSessionRolloutMode rolloutMode = 0, System.Threading.CancellationToken cancellationToken = default);
-        void ReplaceInterceptors(System.Collections.Generic.IEnumerable<SharpLink.Abstractions.ISharpLinkServerInterceptor> interceptors);
         System.Threading.Tasks.ValueTask StartAsync(System.Threading.CancellationToken cancellationToken = default);
         System.Threading.Tasks.ValueTask StopAsync(System.TimeSpan gracefulTimeout, System.Threading.CancellationToken cancellationToken = default);
         void UpdateResponseCompressionPolicy(SharpLink.Abstractions.SharpLinkCompressionSendPolicy policy);

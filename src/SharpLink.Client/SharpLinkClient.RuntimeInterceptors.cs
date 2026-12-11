@@ -7,13 +7,6 @@ internal sealed partial class SharpLinkClient :
     // Test-only handshake used to order lifecycle races without relying on lock waiter fairness.
     private Action? _replacementStateGateEnteredForTesting = null;
 
-    public void ReplaceInterceptors(IEnumerable<ISharpLinkClientInterceptor> interceptors)
-    {
-        var result = TryReplaceInterceptorsCore(interceptors);
-        if (!result.Succeeded)
-            throw new InvalidOperationException(result.Message ?? "Runtime interceptor replacement was rejected.");
-    }
-
     SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientInterceptorReplacementControl.TryReplaceInterceptors(
         IEnumerable<ISharpLinkClientInterceptor> interceptors)
         => TryReplaceInterceptorsCore(interceptors);

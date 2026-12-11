@@ -30,12 +30,6 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientCircuitBreakerCo
         }
     }
 
-    public void UpdateCircuitBreaker(ISharpLinkCircuitBreakerOptions options)
-        => ThrowIfEndpointAdmissionPublicationRejected(TryUpdateCircuitBreakerCore(options));
-
-    public void DisableCircuitBreaker()
-        => ThrowIfEndpointAdmissionPublicationRejected(TryDisableCircuitBreakerCore());
-
     SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientCircuitBreakerControl.TryUpdateCircuitBreaker(
         ISharpLinkCircuitBreakerOptions options)
         => TryUpdateCircuitBreakerCore(options);

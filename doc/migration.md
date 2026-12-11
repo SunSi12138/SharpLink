@@ -246,7 +246,7 @@ SDK 中的 type forwards 也参与审计。下表补充上述专题，覆盖签�
 
 从正式发布的 2.0.3 迁移运行时写入时，使用下表中的结构化入口并检查 `Succeeded` 与
 `FailureCode`，不要靠异常或 `Message` 判断正常拒绝。非法参数、配置、调用方取消、
-provider 故障与非预期内部错误仍抛异常。其中客户端旧 runtime `UpdateReconnectPolicy`、`UpdateRequestTimeout` 和 `DisableRequestTimeout` 改用 Try 入口；其他旧入口的映射不代表全部已删除。应用启动时的 Builder 设置不改名。
+provider 故障与非预期内部错误仍抛异常。其中 reconnect、request timeout、heartbeat、retry、endpoint admission、circuit breaker 及两端旧 interceptor 链替换的根接口写入改用 Try。根读取、两个本地压缩旧写及两个异步写保留；应用启动时的 Builder 设置不改名。
 
 | 2.0.3 运行时入口 | 3.0 结构化替代 |
 | --- | --- |

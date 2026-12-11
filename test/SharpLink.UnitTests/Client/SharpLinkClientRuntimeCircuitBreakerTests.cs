@@ -197,7 +197,7 @@ public sealed class SharpLinkClientRuntimeCircuitBreakerTests
         var rejection = await EnsureThrows<SharpLinkException>(rejected);
         Ensure(rejection.Code == SharpLinkErrorCode.Unavailable, "open breaker rejection code");
 
-        client.DisableCircuitBreaker();
+        client.TryDisableCircuitBreaker().RequirePublished();
         var disabled = client.GetCircuitBreakerPolicySnapshot();
         Ensure(!disabled.Enabled, "runtime disable must publish disabled breaker state");
 
@@ -214,7 +214,7 @@ public sealed class SharpLinkClientRuntimeCircuitBreakerTests
             BreakDuration = TimeSpan.FromMinutes(1),
             HalfOpenMaxCalls = 1
         };
-        client.UpdateCircuitBreaker(options);
+        client.TryUpdateCircuitBreaker(options).RequirePublished();
         options.MinimumThroughput = 100;
         var enabled = client.GetCircuitBreakerPolicySnapshot();
         Ensure(enabled.Enabled && enabled.MinimumThroughput == 1,
@@ -245,7 +245,6 @@ public sealed class SharpLinkClientRuntimeCircuitBreakerTests
                SharpLinkRuntimeConfigurationUpdateFailureCode.ModeConflict &&
                endpointControl.GetEndpointAdmissionPolicySnapshot() == customSnapshot,
             "breaker operations refuse a custom mode without changing the shared generation");
-        EnsureThrowsInvalidOperation(() => client.UpdateCircuitBreaker(BreakerOptions(1, 1)));
 
         Ensure(endpointControl.TryDisableEndpointAdmissionPolicy().Succeeded,
             "a matching typed disable completes the explicit mode switch");
@@ -258,9 +257,9 @@ public sealed class SharpLinkClientRuntimeCircuitBreakerTests
                client.GetCircuitBreakerPolicySnapshot() == beforeStop &&
                endpointControl.GetEndpointAdmissionPolicySnapshot().Generation == beforeStop.Generation,
             "the consumer cannot mutate the active breaker and both capabilities observe one generation");
-        client.UpdateCircuitBreaker(BreakerOptions(1, 1));
+        breakerControl.TryUpdateCircuitBreaker(BreakerOptions(1, 1)).RequirePublished();
         Ensure(breakerControl.GetCircuitBreakerPolicySnapshot() == beforeStop,
-            "the legacy writer shares the same equal-config no-op");
+            "the explicit capability shares the facade equal-config no-op");
         Ensure(endpointControl.TryUpdateEndpointAdmissionPolicy(custom).FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.ModeConflict &&
                client.TryDisableEndpointAdmissionPolicy().FailureCode ==
@@ -275,26 +274,12 @@ public sealed class SharpLinkClientRuntimeCircuitBreakerTests
             "application getter exceptions propagate unmodified without publishing");
 
         await client.StopAsync();
-        EnsureThrowsInvalidOperation(() => client.UpdateCircuitBreaker(BreakerOptions(2, 0.5)));
-        EnsureThrowsInvalidOperation(client.DisableCircuitBreaker);
         Ensure(client.TryUpdateCircuitBreaker(BreakerOptions(2, 0.5)).FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
                breakerControl.TryDisableCircuitBreaker().FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
                client.GetCircuitBreakerPolicySnapshot() == beforeStop,
             "valid operations rejected by Stop must leave the published generation unchanged");
-    }
-
-    private static void EnsureThrowsInvalidOperation(Action action)
-    {
-        try
-        {
-            action();
-            throw new Exception("expected InvalidOperationException");
-        }
-        catch (InvalidOperationException)
-        {
-        }
     }
 
     private sealed class SingleReadBreakerOptions : ISharpLinkCircuitBreakerOptions

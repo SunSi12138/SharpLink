@@ -24,7 +24,7 @@ public class ClientStreamingResultStressTests
                 var x = new AwaitingServerInterceptor("X", log);
                 var y = new AwaitingServerInterceptor("Y", log);
                 var z = new AwaitingServerInterceptor("Z", log);
-                harness.Server.ReplaceInterceptors([a, b, c]);
+                harness.Server.TryReplaceInterceptors([a, b, c]).RequirePublished();
 
                 var input = new ObservedInput<int>(SingleValue());
                 var call = service.SumStreamAsync(input, CancellationToken.None).AsTask();
@@ -33,7 +33,7 @@ public class ClientStreamingResultStressTests
                 if (call.IsCompleted)
                     throw new InvalidOperationException("A gated interceptor must withhold the result without blocking the sender.");
 
-                harness.Server.ReplaceInterceptors([x, y, z]);
+                harness.Server.TryReplaceInterceptors([x, y, z]).RequirePublished();
                 b.Release();
                 if (await AwaitPhaseAsync(call, iteration, "captured client-streaming result") != 10 || input.Enumerators != 1)
                     throw new InvalidOperationException("The accepted original source must be read once and return 10.");
@@ -67,7 +67,7 @@ public class ClientStreamingResultStressTests
         try
         {
             var compression = await harness.Client.PrepareTestServiceAsync<ICompressionService>();
-            harness.Server.ReplaceInterceptors([gate]);
+            harness.Server.TryReplaceInterceptors([gate]).RequirePublished();
             var payload = Enumerable.Repeat((byte)0x41, 4096).ToArray();
             var input = new ObservedInput<byte[]>(SinglePayload(payload));
             var decodedBeforeInput = decoder.Decodes;
@@ -116,7 +116,7 @@ public class ClientStreamingResultStressTests
         {
             var unary = await harness.Client.PrepareTestServiceAsync<IInterceptorTestService>();
             var compression = await harness.Client.PrepareTestServiceAsync<ICompressionService>();
-            harness.Server.ReplaceInterceptors([gate]);
+            harness.Server.TryReplaceInterceptors([gate]).RequirePublished();
             var server = (SharpLinkServer)harness.Server;
             var kernel = server.CurrentAdmissionProgramForTests!.Kernel;
             var permitOwner = unary.DelayedAsync().AsTask();

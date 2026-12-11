@@ -57,7 +57,7 @@ Custom implementation 不会因为调用 structured path 而抛 `NotSupportedExc
 
 `SharpLink.Abstractions.ISharpLinkClientInterceptorReplacementControl` 与 `ISharpLinkServerInterceptorReplacementControl` 分别提供两端原有 interceptor 链的快照替换。扩展方法先校验空引用，再检查对应能力；不支持时不枚举调用方提供的序列。内建实现保留原有锁外枚举、完整校验和单次不可变快照发布；枚举故障或空元素仍是异常，不写入局部结果。已经捕获旧快照的 RPC 保留旧链；替换不会主动处置旧拦截器。这两个能力不涉及 `TypedInterceptors` 注册表。
 
-2.0.3 的 throwing `ReplaceInterceptors` 仍留作同一份 typed 发布的转发。Client 保留首次显式 Connect 失败时尚处 `Created` 的旧拒绝；此前的 Try 也统一到该边界。若本地生命周期仍 `Running`，物理重连的瞬态 Faulted 不会单独拒绝；此前的 throwing 入口也统一到该边界。实际 Stop/Dispose 和 Server 生命周期封口后拒绝，不替换原快照。
+2.0.3 的 `ReplaceInterceptors` 迁移为 `TryReplaceInterceptors`。Client 在首次显式 Connect 失败且仍处于 `Created` 时拒绝；本地生命周期已 `Running` 时，物理重连的瞬态 Faulted 不会单独拒绝。实际 Stop/Dispose 和 Server 生命周期封口后拒绝，不替换原快照。
 
 ### Discovery of the existing typed interceptor registry
 
@@ -101,13 +101,13 @@ Server 也使用生命周期边界：Stop 封口前成功提交完整代次，�
 
 可选的 `SharpLink.Abstractions.ISharpLinkClientRetryControl` 提供只读快照、三个 `TryUpdateRetryPolicy` 重载和 `TryDisableRetry`。扩展方法先检查空引用；未提供能力时返回 `UnsupportedByImplementation`，不读取应用自有 options 的属性。支持时，limits 的四个属性各读取一次，校验后以不可变快照分派；不会在能力调用时再读取调用方原 options。无效配置或属性 getter 抛出的异常照常传播。自定义策略对象仍保留其引用，不在发布时调用它。
 
-2.0.3 的旧写入口暂留，只转发到同一份发布逻辑。真正生命周期封口后返回 `LifecycleClosed`，瞬态连接 Faulted 不是单独的封口。设置相同完整配置或重复停用不推进代次；禁用是已支持能力的一种状态，不是“不支持”。只有后续符合条件的幂等 Unary 才捕获新代次，已开始的逻辑 RPC（即使挂起在拦截器或 retry delay 中）仍使用原策略与限额。既有默认重试边界、等待和取消语义不变。
+2.0.3 的三个 `UpdateRetryPolicy` 重载和 `DisableRetry` 改用同形 Try 入口。真正生命周期封口后返回 `LifecycleClosed`，瞬态连接 Faulted 不是单独的封口。设置相同完整配置或重复停用不推进代次；禁用是已支持能力的一种状态，不是“不支持”。只有后续符合条件的幂等 Unary 才捕获新代次，已开始的逻辑 RPC（即使挂起在拦截器或 retry delay 中）仍使用原策略与限额。既有默认重试边界、等待和取消语义不变。
 
 ### Live client heartbeat
 
 可选的 `SharpLink.Abstractions.ISharpLinkClientHeartbeatControl` 提供完整快照、`TryUpdateHeartbeat` 两值更新和 `TryUpdateHeartbeatInterval` / `TryUpdateHeartbeatTimeout` 单值更新。扩展方法在检查能力前校验 client 非空、正值与完整 pair 的 `timeout > interval`；仅传一个值时，不在扩展上读取快照，内建实现等到同一发布锁内读取另一值并完成交叉校验，避免两个并发单值更新互相覆盖。若已封口，正值单值更新先返回 `LifecycleClosed`；未提供能力的合法请求返回 `UnsupportedByImplementation`。
 
-2.0.3 的三个 throwing 写入口暂留并转发到同一写入核心，瞬态连接 Faulted 不会在 Client 生命周期仍开放时单独拒绝。相同完整配置不推进 generation 也不唤醒。真正变更在锁外唤醒旧等待，沿用最后 Ping 的调度锚和既有 peer-activity age，不从更新时间重新计时，Stop 也不创建新等待。
+2.0.3 的三个 heartbeat 写入口改用同形 Try 入口；瞬态连接 Faulted 不会在 Client 生命周期仍开放时单独拒绝。相同完整配置不推进 generation 也不唤醒。真正变更在锁外唤醒旧等待，沿用最后 Ping 的调度锚和既有 peer-activity age，不从更新时间重新计时，Stop 也不创建新等待。
 
 ### Live client connection-pool sizing
 
@@ -131,7 +131,7 @@ Server 也使用生命周期边界：Stop 封口前成功提交完整代次，�
 
 可选的 `SharpLink.Abstractions.ISharpLinkClientEndpointAdmissionControl` 和 `ISharpLinkClientCircuitBreakerControl` 分别提供快照、`TryUpdate...` 和 `TryDisable...`。实现自定义准入并不要求实现熔断器（反之亦然）；扩展方法先校验空引用，缺失能力返回 `UnsupportedByImplementation`。为配置熔断器，支持时只读取应用 options 的五个属性各一次，校验后把不可变值传给能力；无效值和用户 getter 异常照常传播。缺失能力时不会调用 options getter。
 
-内建 Client 的两组操作使用同一个发布锁和 generation：两种模式互斥，必须用匹配的入口停用当前模式再启用另一种，否则返回 `ModeConflict`；同一对象的自定义策略、等值熔断配置或停用已停用模式不推进代次。Stop 封口后返回 `LifecycleClosed`，保持最后快照；连接上的瞬态 Faulted 本身不封锁仍开放的本地生命周期。2.0.3 的 throwing 写入口暂留，仅转发到唯一 typed 实现并转回拒绝异常。
+内建 Client 的两组操作使用同一个发布锁和 generation：两种模式互斥，必须用匹配的入口停用当前模式再启用另一种，否则返回 `ModeConflict`；同一对象的自定义策略、等值熔断配置或停用已停用模式不推进代次。Stop 封口后返回 `LifecycleClosed`，保持最后快照；连接上的瞬态 Faulted 本身不封锁仍开放的本地生命周期。2.0.3 的四个 endpoint admission / circuit breaker 写入口改用对应 Try 方法，读取仍保留。
 
 自定义策略不在发布时执行。已开始的 attempt 继续与自己捕获的 admission owner 结算；更新已启用的熔断器仍保留既有状态和样本，停用后重新启用才创建全新的熔断器。重试、deadline、物理连接和热路本身不变。
 

@@ -88,27 +88,27 @@ public sealed class SharpLinkClientRuntimeConfigurationLifecycleResultTests
             var heartbeat = (ISharpLinkClientHeartbeatControl)client;
             Ensure(heartbeat.TryUpdateHeartbeat(TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(20)).Succeeded,
                 "typed heartbeat publication accepts an open lifecycle during transient connectivity Faulted");
-            client.UpdateHeartbeatTimeout(TimeSpan.FromSeconds(25));
+            client.TryUpdateHeartbeatTimeout(TimeSpan.FromSeconds(25)).RequirePublished();
             var heartbeatPolicy = heartbeat.GetHeartbeatConfigurationSnapshot();
             Ensure(heartbeatPolicy.Interval == TimeSpan.FromSeconds(8) &&
                    heartbeatPolicy.Timeout == TimeSpan.FromSeconds(25),
-                "legacy heartbeat publication uses the same open lifecycle and preserves the other value");
+                "heartbeat partial publication uses the same open lifecycle and preserves the other value");
 
             var retry = (ISharpLinkClientRetryControl)client;
-            client.UpdateRetryPolicy(new SharpLinkRetryOptions { MaxAttempts = 2 });
+            client.TryUpdateRetryPolicy(new SharpLinkRetryOptions { MaxAttempts = 2 }).RequirePublished();
             Ensure(retry.GetRetryPolicySnapshot().Kind == SharpLinkRetryPolicyKind.BuiltIn &&
                    retry.TryDisableRetry().Succeeded &&
                    retry.GetRetryPolicySnapshot().Kind == SharpLinkRetryPolicyKind.Disabled,
-                "legacy and typed retry updates accept an open lifecycle during transient connectivity Faulted");
+                "facade and explicit retry capability accept an open lifecycle during transient connectivity Faulted");
 
             var breaker = (ISharpLinkClientCircuitBreakerControl)client;
-            client.UpdateCircuitBreaker(new SharpLinkCircuitBreakerOptions());
+            client.TryUpdateCircuitBreaker(new SharpLinkCircuitBreakerOptions()).RequirePublished();
             Ensure(breaker.GetCircuitBreakerPolicySnapshot().Enabled &&
                    breaker.TryDisableCircuitBreaker().Succeeded &&
                    !breaker.GetCircuitBreakerPolicySnapshot().Enabled,
-                "legacy and typed endpoint circuit controls use true lifecycle, not physical Faulted");
+                "facade and explicit endpoint circuit controls use true lifecycle, not physical Faulted");
 
-            client.ReplaceInterceptors([]);
+            client.TryReplaceInterceptors([]).RequirePublished();
             var replacement = (ISharpLinkClientInterceptorReplacementControl)client;
             Ensure(replacement.TryReplaceInterceptors([]).Succeeded,
                 "transient physical Faulted with a Running client accepts both replacement inputs");

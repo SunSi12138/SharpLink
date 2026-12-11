@@ -182,13 +182,13 @@ public sealed class SharpLinkReconnectPolicyTests
         Ensure(client.GetReconnectPolicy() == reconnect,
             "reconnect publication must expose the complete immutable policy");
 
-        client.UpdateRetryPolicy(new SharpLinkRetryOptions
+        client.TryUpdateRetryPolicy(new SharpLinkRetryOptions
         {
             MaxAttempts = 2,
             InitialBackoff = TimeSpan.FromMilliseconds(5),
             MaxBackoff = TimeSpan.FromMilliseconds(20),
             JitterRatio = 0d
-        });
+        }).RequirePublished();
         Ensure(client.GetReconnectPolicy() == reconnect,
             "retry publication must not mutate the reconnect generation");
     }

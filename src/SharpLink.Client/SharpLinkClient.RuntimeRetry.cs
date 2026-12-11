@@ -24,18 +24,6 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientRetryControl
                 current.Settings.JitterRatio);
     }
 
-    public void UpdateRetryPolicy(ISharpLinkRetryOptions options)
-        => ThrowIfRetryPublicationRejected(TryUpdateRetryPolicyCore(options));
-
-    public void UpdateRetryPolicy(ISharpLinkRetryPolicy policy)
-        => ThrowIfRetryPublicationRejected(TryUpdateRetryPolicyCore(policy));
-
-    public void UpdateRetryPolicy(ISharpLinkRetryPolicy policy, ISharpLinkRetryOptions limits)
-        => ThrowIfRetryPublicationRejected(TryUpdateRetryPolicyCore(policy, limits));
-
-    public void DisableRetry()
-        => ThrowIfRetryPublicationRejected(TryDisableRetryCore());
-
     SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientRetryControl.TryUpdateRetryPolicy(ISharpLinkRetryOptions options)
         => TryUpdateRetryPolicyCore(options);
 
@@ -49,12 +37,6 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientRetryControl
 
     SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientRetryControl.TryDisableRetry()
         => TryDisableRetryCore();
-
-    private static void ThrowIfRetryPublicationRejected(SharpLinkRuntimeConfigurationUpdateResult result)
-    {
-        if (!result.Succeeded)
-            throw new InvalidOperationException(result.Message ?? "Retry policy publication was rejected.");
-    }
 
     private ClientRetryGeneration CaptureRetryGeneration()
     {

@@ -74,7 +74,7 @@ public sealed partial class SharpClientBuilder
         return this;
     }
 
-    /// <summary>Adds an interceptor to the initial client pipeline in registration order. After Build, use <see cref="ISharpLinkClient.ReplaceInterceptors"/> for runtime replacement.</summary>
+    /// <summary>Adds an interceptor to the initial client pipeline in registration order. After Build, use <c>TryReplaceInterceptors</c> and inspect the result for runtime replacement.</summary>
     public SharpClientBuilder AddInterceptor(ISharpLinkClientInterceptor interceptor)
     {
         Configure(() =>

@@ -4,6 +4,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="../Shared/RuntimeControlPublicationAssertions.cs" Link="Testing/RuntimeControlPublicationAssertions.cs" />
     <Compile Include="../Shared/UnobservedClientLifecycle.cs" Link="Testing/UnobservedClientLifecycle.cs" />
   </ItemGroup>
 

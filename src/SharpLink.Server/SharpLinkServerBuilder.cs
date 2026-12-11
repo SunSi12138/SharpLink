@@ -124,7 +124,7 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
         return this;
     }
 
-    /// <summary>Adds an interceptor to the initial server pipeline in registration order. After Build, use <see cref="ISharpLinkServer.ReplaceInterceptors"/> for runtime replacement.</summary>
+    /// <summary>Adds an interceptor to the initial server pipeline in registration order. After Build, use <c>TryReplaceInterceptors</c> and inspect the result for runtime replacement.</summary>
     public SharpLinkServerBuilder AddInterceptor(ISharpLinkServerInterceptor interceptor)
     {
         Configure(() =>
