@@ -164,7 +164,7 @@ internal sealed partial class SharpLinkServer
                     allowScopedContinuation: handoff.Enabled && method.Kind == RpcMethodKind.Unary &&
                         callContext is not (null or SharpLinkServerInvocationContext),
                     allowRuntimeScopedContinuation: handoff.MayDeferRuntimeScope &&
-                        method.Kind == RpcMethodKind.Unary && !supportsCooperativeCancellation &&
+                        method.Kind == RpcMethodKind.Unary &&
                         callContext is not (null or SharpLinkServerInvocationContext));
                 var scope = acknowledgementHandoff.DeferredServiceScope;
                 if (scope.Context is not null || !TryConsumeCompletedDispatch(invokeTask))
@@ -184,7 +184,8 @@ internal sealed partial class SharpLinkServer
                     }
                     // An inline Call handler can already have started async scope disposal.
                     var hasPendingScopedTail = scope.Context is not null ||
-                        ((acknowledgementHandoff.HasStaticCallScope || acknowledgementHandoff.HasRuntimeCallScope) &&
+                        ((acknowledgementHandoff.HasStaticCallScope ||
+                          (!supportsCooperativeCancellation && acknowledgementHandoff.HasRuntimeCallScope)) &&
                          !invokeTask.IsCompleted);
                     if (hasPendingScopedTail && ExecutionContext.Capture() is { } readyContext)
                     {
