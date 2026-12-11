@@ -162,7 +162,7 @@ internal sealed partial class SharpLinkClient
     }
 
     private static async Task DrainTypedOutputAsync<T>(Task? outstanding, IAsyncEnumerator<T>? enumerator,
-        ValueTask dispose, CancellationTokenSource? cancellation, NStudyServerOutputLifetime? lifetime)
+        ValueTask dispose, CancellationTokenSource? cancellation, PreparedServerOutputLifetime? lifetime)
     {
         try
         {

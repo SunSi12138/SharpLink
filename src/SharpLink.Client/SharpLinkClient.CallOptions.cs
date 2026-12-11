@@ -274,7 +274,7 @@ internal sealed partial class SharpLinkClient
         TimeProvider? TimeProvider = null,
         ClientRetryGeneration? RetryGeneration = null,
         NStudyPreparedSite? PreparedSite = null,
-        NStudyServerOutputLifetime? OutputLifetime = null,
+        PreparedServerOutputLifetime? OutputLifetime = null,
         SharpLinkClientStreamModuleLeaseOwner? InputLifetime = null)
     {
         internal NStudyPreparedSite SiteForDispatch => PreparedSite ?? NStudyPreparedSite.Unprepared;
