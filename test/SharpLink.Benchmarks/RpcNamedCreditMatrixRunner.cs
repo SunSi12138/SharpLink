@@ -413,7 +413,9 @@ internal static class RpcNamedCreditMatrixRunner
     {
         var start = new ProcessStartInfo(Environment.ProcessPath ?? throw new InvalidOperationException("Host path missing."))
         {
-            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
             UseShellExecute = false
         };
         if (string.Equals(Path.GetFileNameWithoutExtension(start.FileName), "dotnet", StringComparison.OrdinalIgnoreCase))
