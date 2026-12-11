@@ -50,4 +50,10 @@ A transport `ConnectAsync` that already crossed the dial boundary is not cancell
 
 `StableResetWindow` never manufactures stability. Existing Ready timestamps are preserved across updates and are evaluated against the policy effective when a later disconnect decides whether the backoff sequence is stable enough to reset. A zero window retains the legacy immediate-reset behavior for static/dynamic clusters.
 
-Initial connection attempts are deliberately outside reconnect policy. Logical RPC retry remains independent and continues to use its own retry policy/state. Ordinary RPC invocation does not read reconnect policy, so publication remains a lifecycle/control-plane operation.
+Logical RPC retry remains independent and continues to use its own retry policy/state. Ordinary RPC invocation does not read reconnect policy, so publication remains a lifecycle/control-plane operation.
+
+## Local startup vs. topology-owned reconnect
+
+The wait reconciliation above is for topology-owned reconnect workers, not the initial-connect supervisor started by `StartAsync()`. Local startup returns without requiring a Ready connection. The first dial has no reconnect delay. After a failed dial, if a policy publication wakes the initial-connect supervisor's armed wait, that existing supervisor retries immediately. Only if that next attempt also fails does it arm a wait from the new `InitialDelay`. This preserves the released 2.0.3 behavior. The policy update does not create a second supervisor. Cancelling `WaitForReadyAsync()` cancels only the caller's wait.
+
+In a dynamic topology, removing or replacing an endpoint invalidates the old generation, even when the new endpoint uses the same ID. An old wait that wakes after retirement does not start another dial. A dial already admitted before retirement cannot publish a late connection into the new generation. If the old owner was only waiting on a timer, the old factory can be released before that wait exits. The old timer and task can remain pending until the scheduled reconnect delay expires, a policy update wakes the wait, or the client shuts down. That is not a new dial or a transfer of ownership. `StopAsync()` cancels and drains these waits; it does not wait for their scheduled deadlines.

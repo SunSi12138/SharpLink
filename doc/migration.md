@@ -216,7 +216,7 @@ serverBuilder.UseConnectionAdmission(options =>
 
 ## Client readiness API
 
-`ISharpLinkClient` 新增 `GetReadinessSnapshot()` 和 `WaitForReadinessAsync(...)`。内置 Client 提供固定、静态与 resolver 拓扑的精确快照；`ConnectAsync` 仍只承担 connectivity，不会等待多 endpoint 收敛。第三方 `ISharpLinkClient` 实现必须随本次 major 升级重新编译，并实现新继承的 capability/registry 接口。readiness 的接口默认实现会明确抛出 `NotSupportedException`，不会伪造单 endpoint 数据；默认实现不是跨 major 二进制兼容承诺。包装或代理实现如果希望支持 readiness，应转发这两个成员并保留调用方独立取消与终止状态语义。
+端点拓扑就绪是可选能力 `ISharpLinkClientTopologyReadiness`，不是 `ISharpLinkClient` 的必需成员。内置固定、静态多端点与 resolver Client 提供该能力。在 `ISharpLinkClient` 上使用 `GetReadinessSnapshot()` 或 `WaitForReadinessAsync(minimumReadyEndpoints, token)` 时，扩展方法会转发给真实 provider；不支持时报告 `NotSupportedException`，不会伪造端点统计。第三方实现需要针对 3.0 重新编译；若实现或包装支持该能力，应显式提供或转发。拓扑阈值等待在需要时会加入共享连接操作，`ConnectAsync` 本身不承诺等待多个端点收敛。只想等待已启动 Client 的调用就绪时，用 `WaitForReadyAsync()`；取消只影响该调用方的等待。
 
 ## 包依赖变化
 
