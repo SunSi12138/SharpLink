@@ -1,0 +1,66 @@
+name: Temporary PR 1245 typed Call DI fallback proof
+on:
+  push:
+    branches: [validation/pr1245-typed-call-di-0ffbb0e8]
+permissions:
+  contents: read
+jobs:
+  typed-lease:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      EXACT_A: 8d6f4c7746db337c931378b8f25c4a0fa2c0b004
+      EXACT_B: 0ffbb0e8989f179f4002c2fe8f3b5edeab73b57b
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Compare existing and compact launch on one real typed fallback
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/pr1245-typed-lease"
+          mkdir -p "$out"
+          test "$(git rev-parse "$EXACT_B^")" = "$EXACT_A"
+          test "$(git rev-parse "$EXACT_B^{tree}")" = '8b724d89d80581c3415af20af283ba183c9d52ef'
+          for arm in A B; do
+            checkout="$RUNNER_TEMP/pr1245-$arm"
+            exact="$EXACT_A"
+            flag=0
+            if [[ "$arm" == B ]]; then exact="$EXACT_B"; flag=1; fi
+            git worktree add --detach "$checkout" "$exact"
+            cp "$GITHUB_WORKSPACE/test/SharpLink.IntegrationTests/RuntimeAssemblyIntegrationTests.RuntimeCallScope.cs" "$checkout/test/SharpLink.IntegrationTests/RuntimeAssemblyIntegrationTests.RuntimeCallScope.cs"
+            cp "$GITHUB_WORKSPACE/test/SharpLink.DynamicContracts/RuntimeCallScopeProbe.cs" "$checkout/test/SharpLink.DynamicContracts/RuntimeCallScopeProbe.cs"
+            cp "$GITHUB_WORKSPACE/test/SharpLink.DynamicServices/RuntimeCallScopeProbe.cs" "$checkout/test/SharpLink.DynamicServices/RuntimeCallScopeProbe.cs"
+            cp "$GITHUB_WORKSPACE/test/SharpLink.IntegrationTests/RuntimeAssemblyIntegrationTests.Support.cs" "$checkout/test/SharpLink.IntegrationTests/RuntimeAssemblyIntegrationTests.Support.cs"
+            cp "$GITHUB_WORKSPACE/eng/testing/tmp-pr1245-typed-fallback/Server-$arm.cs.in" "$checkout/src/SharpLink.Server/SharpLinkServer.Interceptors.cs"
+            (
+              cd "$checkout"
+              SHARPLINK_PR1245_COMPACT="$flag" SHARPLINK_PR1245_RECEIPT="$out/$arm.json" \
+                dotnet run -c Release --framework net10.0 --project test/SharpLink.IntegrationTests \
+                -- --treenode-filter '/*/*/RuntimeAssemblyIntegrationTests/NonCollectibleTypedRuntimeScopeShouldKeepFallbackAsync' \
+                | tee "$out/$arm.log"
+            )
+            test -f "$out/$arm.json"
+            cat "$out/$arm.json"
+            echo
+          done
+          python3 - "$out" <<'PY'
+          import json, pathlib, sys
+          out=pathlib.Path(sys.argv[1])
+          a,b=(json.loads((out/(arm+".json")).read_text()) for arm in ("A","B"))
+          assert a["Count"]==a["Pending"]==b["Count"]==b["Pending"]==256
+          assert a["Compact"]==0 and b["Compact"]==256
+          summary={"base":a,"compact":b,"delta_B_per_launch":b["BPerLaunch"]-a["BPerLaunch"],"scope":"synchronous fallback launch, allocation only; no throughput or whole RPC allocation"}
+          (out/"summary.json").write_text(json.dumps(summary,indent=2))
+          print("TYPED_LEASE_COMPARISON "+json.dumps(summary))
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: pr1245-typed-lease
+          path: ${{ runner.temp }}/pr1245-typed-lease
+          retention-days: 14

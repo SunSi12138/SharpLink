@@ -62,10 +62,10 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         internal Type ContractType { get; private set; }
         private Type? ServiceType { get; set; }
 
-        internal static PluginBundle Load(string contextName, bool loadService = true, bool replacement = false)
+        internal static PluginBundle Load(string contextName, bool loadService = true, bool replacement = false, bool collectible = true)
         {
             var directory = GetPluginOutputDirectory(replacement);
-            var context = new PluginLoadContext(contextName, directory);
+            var context = new PluginLoadContext(contextName, directory, collectible);
             var contract = context.LoadFromAssemblyPath(
                 Path.Combine(directory, "SharpLink.DynamicPlugin.Contracts.dll"));
             Assembly? service = null;
@@ -128,7 +128,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             ContractType = null!;
             ServiceType = null;
             _context = null;
-            context.Unload();
+            if (context.IsCollectible) context.Unload();
             return weak;
         }
 
@@ -155,8 +155,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         }
     }
 
-    private sealed class PluginLoadContext(string name, string directory)
-        : AssemblyLoadContext(name, isCollectible: true)
+    private sealed class PluginLoadContext(string name, string directory, bool collectible = true)
+        : AssemblyLoadContext(name, isCollectible: collectible)
     {
         protected override Assembly? Load(AssemblyName assemblyName)
         {
