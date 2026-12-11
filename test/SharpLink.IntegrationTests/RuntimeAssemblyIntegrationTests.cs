@@ -24,7 +24,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         ((System.Collections.IList)payloadType.GetProperty("Values")!.GetValue(payload)!).Add(7);
         var hold = suspendServerInterceptor ? new RegisteredServerInterceptorHold() : null;
         if (hold is not null)
-            harness.Server.ReplaceInterceptors([hold]);
+            harness.Server.TryReplaceInterceptors([hold]).RequirePublished();
         var invocation = InvokeValueTaskAsync<int>(
             proxy, plugin.ContractType, "UsePayloadAsync", payload, CancellationToken.None);
         if (hold is not null)
@@ -33,7 +33,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             {
                 await hold.Registered.Task.WaitAsync(TimeSpan.FromSeconds(5));
                 Ensure(!invocation.IsCompleted, "the old interceptor still owns the pending plugin invocation");
-                harness.Server.ReplaceInterceptors([]);
+                harness.Server.TryReplaceInterceptors([]).RequirePublished();
             }
             finally { hold.Release.TrySetResult(); }
         }

@@ -49,15 +49,6 @@ internal sealed partial class SharpLinkClient
         public int ActiveStreamCount => CountConnections(static connection =>
             connection.Session.StreamManager.ActiveStreamCount);
 
-        public SharpLinkEndpointSelectionPolicySnapshot GetEndpointSelectionPolicySnapshot()
-            => _topology.GetEndpointSelectionPolicySnapshot();
-
-        public void UpdateLoadBalancing(SharpLinkLoadBalancingStrategy strategy)
-            => _topology.UpdateLoadBalancing(strategy);
-
-        public void UpdateEndpointSelector(ISharpLinkEndpointSelector selector)
-            => _topology.UpdateEndpointSelector(selector);
-
         public void BeginStop()
         {
             lock (_gate)
@@ -75,7 +66,7 @@ internal sealed partial class SharpLinkClient
                     return ValueTask.FromException(CreateConnectionClosedException("Client has stopped."));
                 if (ReadyConnectionCount != 0)
                     return ValueTask.CompletedTask;
-                _client.TransitionTo(SharpLinkConnectionState.Connecting);
+                _client.TransitionTo(ClientDialPhase.Connecting);
                 // A cluster initialization attempt belongs to the client, not to the first caller.
                 // Individual callers still observe their own cancellation through WaitAsync below.
                 if (_connectTask is null || _connectTask.IsFaulted || _connectTask.IsCanceled)
@@ -99,12 +90,13 @@ internal sealed partial class SharpLinkClient
             return cancellationToken.CanBeCanceled ? new ValueTask(task.WaitAsync(cancellationToken)) : new ValueTask(task);
         }
 
-        public ClientConnection GetReadyConnection(
+        public ClientConnection? GetReadyConnection(
             RpcMethodDescriptor? method,
             scoped Span<EndpointRetrySelectionState> retrySelection,
             AttemptOutcomeState? attemptOutcome,
             bool reserveCall = true,
-            NStudyPreparedSite? prepared = null)
+            NStudyPreparedSite? prepared = null,
+            bool deferAdmissionDenial = false)
         {
             var snapshot = _topology.SelectionSnapshot;
             var selectionPolicy = _topology.CaptureSelectionPolicy();
@@ -124,6 +116,8 @@ internal sealed partial class SharpLinkClient
             if (!retrySelection.IsEmpty)
                 excluded |= retrySelection[0].GetExcludedMask(snapshot, endpoints.Length, unprepared);
             var all = endpoints.Length == 64 ? ulong.MaxValue : (1UL << endpoints.Length) - 1;
+            var policyDenied = false;
+            var reservationMissed = false;
             for (var attempt = 0; attempt < endpoints.Length; attempt++)
             {
                 if (prepared is not null && excluded == all)
@@ -138,6 +132,7 @@ internal sealed partial class SharpLinkClient
                 var candidate = snapshot.Candidates[selectedIndex];
                 if (method is not null && attemptOutcome is not null && !attemptOutcome.TryAcquire(candidate))
                 {
+                    policyDenied = true;
                     if (!retrySelection.IsEmpty)
                         retrySelection[0].Exclude(snapshot, selectedIndex);
                     excluded |= 1UL << selectedIndex;
@@ -153,6 +148,7 @@ internal sealed partial class SharpLinkClient
                         EnsureExpansion(endpoints[selectedIndex]);
                     return connection;
                 }
+                reservationMissed = true;
                 attemptOutcome?.CompleteWithoutPending(
                     PendingCallCompletionReason.ConnectionClosed,
                     CreateConnectionClosedException("The selected static endpoint connection is no longer ready."));
@@ -160,7 +156,9 @@ internal sealed partial class SharpLinkClient
             }
 
             SharpLinkTelemetry.RecordSelectionFailure("no_admitted_connection");
-            throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "No SharpLink endpoint connection is ready.");
+            if (deferAdmissionDenial && policyDenied && !reservationMissed)
+                return null;
+            throw CreateUnadmittedClusterException();
         }
 
         public void MarkConnectionDraining(ClientConnection connection)
@@ -208,7 +206,7 @@ internal sealed partial class SharpLinkClient
 
             EnsureReconnect(endpoint);
             if (ReadyConnectionCount == 0)
-                _client.TransitionTo(SharpLinkConnectionState.Reconnecting);
+                _client.TransitionTo(ClientDialPhase.Reconnecting);
         }
 
         public bool TryGetEndpointCandidate(ClientConnection connection, out SharpLinkEndpointCandidate candidate)
@@ -322,7 +320,7 @@ internal sealed partial class SharpLinkClient
                 EnsureMinimumReadyEndpoints();
                 if (ReadyConnectionCount == 0)
                 {
-                    _client.TransitionTo(SharpLinkConnectionState.Faulted);
+                    _client.TransitionTo(ClientDialPhase.Faulted);
                     throw new SharpLinkException(
                         SharpLinkErrorCode.Unavailable,
                         "No static SharpLink endpoint could connect.",
@@ -562,8 +560,8 @@ internal sealed partial class SharpLinkClient
             if (Volatile.Read(ref _stopping) == 0)
             {
                 _client.TransitionTo(ReadyConnectionCount == 0
-                    ? SharpLinkConnectionState.Reconnecting
-                    : SharpLinkConnectionState.Ready);
+                    ? ClientDialPhase.Reconnecting
+                    : ClientDialPhase.Ready);
                 EnsureReconnect(endpoint);
                 EnsureMinimumReadyEndpoints();
             }
@@ -734,7 +732,7 @@ internal sealed partial class SharpLinkClient
             if (ReadyConnectionCount == 0)
                 return;
             _client._readyTimestamp = _client._runtimeContext.TimeProvider.GetTimestamp();
-            _client.TransitionTo(SharpLinkConnectionState.Ready);
+            _client.TransitionTo(ClientDialPhase.Ready);
         }
 
         private void PublishReadySnapshotLocked()

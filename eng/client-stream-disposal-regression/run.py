@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the exact test-only old EOF failure and the actual candidate, without overlays."""
+"""Verify the exact old EOF failure and candidate with a historical restore-only overlay."""
 import argparse
 import hashlib
 import json
@@ -15,6 +15,13 @@ INTEGRATION = "test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj
 FIXTURE = "test/SharpLink.UnitTests/Client/ClientStreamProducerDeadlineTests.cs"
 FILTER = "/*/*/ClientStreamProducerDeadlineTests/ClientStreamTerminalShouldWaitForEnumeratorDisposal"
 FAILURE = "no clean or error stream terminal may be published while disposal is pending"
+HISTORICAL_RESTORE_PATCH = {
+    "path": "Directory.Packages.props",
+    "package": "System.Text.Json",
+    "from": "11.0.0",
+    "to": "11.0.1",
+    "advisory": "GHSA-jhxf-6qff-p2jg",
+}
 
 
 def sha(path):
@@ -23,6 +30,21 @@ def sha(path):
 
 def git(root, *args):
     return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+
+def patch_historical_restore(work, out):
+    patch = HISTORICAL_RESTORE_PATCH
+    path = work / patch["path"]
+    original = path.read_bytes()
+    old = f'<PackageVersion Include="{patch["package"]}" Version="{patch["from"]}" />'.encode()
+    new = f'<PackageVersion Include="{patch["package"]}" Version="{patch["to"]}" />'.encode()
+    if original.count(old) != 1:
+        raise RuntimeError("Historical dependency no longer matches the audited declaration")
+    path.write_bytes(original.replace(old, new, 1))
+    receipt = out / "old-restore-dependencies.patch"
+    receipt.write_bytes(subprocess.check_output(
+        ["git", "diff", "--binary", "HEAD", "--", patch["path"]], cwd=work))
+    return {**patch, "receipt": receipt.name, "patchSha256": sha(receipt)}
 
 
 def counts(log):
@@ -84,6 +106,7 @@ def main():
                 raise RuntimeError("old negative control must retain the exact old production tree")
             if git(work, "rev-parse", BASE + ":" + PRODUCT) != git(work, "rev-parse", revision + ":" + PRODUCT):
                 raise RuntimeError("old ClientConnection blob drift")
+            receipt["historicalRestoreDependencyOverlay"] = patch_historical_restore(work, out)
         receipt["sourceSha256"] = sha(work / PRODUCT)
         receipt["fixtureSha256"] = sha(work / FIXTURE)
         receipt["productTree"] = git(work, "rev-parse", revision + ":src")
@@ -103,9 +126,9 @@ def main():
         if args.arm == "current":
             run(["dotnet", "test", "--project", UNIT, "-c", "Release", "--no-build",
                  "--results-directory", str(out / "unit-reports")],
-                "full-unit", expected_count=dict(total=2426, failed=0, succeeded=2426, skipped=0))
+                "full-unit", expected_count=dict(total=2462, failed=0, succeeded=2462, skipped=0))
             run(["dotnet", "run", "--project", INTEGRATION, "-c", "Release"],
-                "full-integration", expected_count=dict(total=774, failed=0, succeeded=774, skipped=0))
+                "full-integration", expected_count=dict(total=824, failed=0, succeeded=824, skipped=0))
         receipt["status"] = "EXPECTED_OLD_RED" if failed else "CURRENT_GREEN"
         save()
         return 0

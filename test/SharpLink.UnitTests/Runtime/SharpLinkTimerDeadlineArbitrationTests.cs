@@ -129,6 +129,30 @@ public class SharpLinkTimerDeadlineArbitrationTests
 
         Ensure(!await delay,
             "a blocking delay that reaches the exact deadline must not start another attempt");
+
+        using var shutdown = new CancellationTokenSource();
+        var relative = TimeSpan.FromSeconds(5);
+        var budget = TimeSpan.FromSeconds(10);
+        var liveDeadline = RpcDeadline.Create(budget, provider);
+        var live = SharpLinkTimer.DelaySingleOwnedWithDeadlineAsync(
+            relative, liveDeadline, provider, shutdown.Token).AsTask();
+        Ensure(!live.IsCompleted && provider.ActiveTimerCount == 2,
+            "the owned relative timer and deadline must both be armed");
+        provider.Advance(relative);
+        Ensure(await live.WaitAsync(TimeSpan.FromSeconds(3)) && provider.ActiveTimerCount == 0,
+            "the earlier relative completion wins and retires the deadline timer");
+
+        var frozenDeadline = RpcDeadline.Create(budget, provider);
+        var frozen = SharpLinkTimer.DelaySingleOwnedWithDeadlineAsync(
+            relative, frozenDeadline, provider, shutdown.Token).AsTask();
+        Ensure(!frozen.IsCompleted && provider.ActiveTimerCount == 2,
+            "the paired race must hold real timer ownership before shutdown");
+        provider.AdvanceWithoutRunningTimers(budget);
+        shutdown.Cancel();
+        Ensure(!await frozen.WaitAsync(TimeSpan.FromSeconds(3)),
+            "the frozen deadline wins over a later shutdown even before its callback fires");
+        Ensure(provider.ActiveTimerCount == 0,
+            "the relative delay and deadline timer must both retire before reporting terminal completion");
     }
 
     [Test]

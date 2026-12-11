@@ -7,6 +7,29 @@ namespace SharpLink.IntegrationTests;
 public sealed partial class RuntimeAssemblyIntegrationTests
 {
     [Test]
+    public async Task IncorrectHandwrittenPreparedFactsShouldRejectBeforeServerBuildSucceeds()
+    {
+        var loaded = SharpLinkAssemblyManifestLoader.TryLoad(typeof(INStudyFactsProbe).Assembly, out var manifest);
+        Ensure(loaded.Succeeded, "the real generated manifest loads");
+        var contract = manifest!.Contracts.Single(item => item.ContractType == typeof(INStudyFactsProbe));
+        var count = new NStudyStubMetadataCounts { CorruptPreparedFacts = true };
+        var source = new FixedGeneratedManifestSource([new NStudyCountingManifest(manifest, contract.ContractId, count)]);
+        await using var provider = new ServiceCollection().AddSingleton(TimeProvider.System).BuildServiceProvider();
+        var builder = NewNStudyServer(source, provider)
+            .ReplaceService<INStudyFactsProbe>(new NStudyFactsProbe()).UseTcp(0, IPAddress.Loopback);
+
+        try
+        {
+            await using var unexpected = (SharpLinkServer)builder.Build();
+            throw new InvalidOperationException("The server must not accept a Stub with mismatching invocation facts.");
+        }
+        catch (InvalidOperationException error) when (error.Message.Contains("needs exact generated method facts", StringComparison.Ordinal))
+        {
+            Ensure(count.PreparedCount > 0 && count.Executed.IsEmpty, "registration fails before any bad executor is used");
+        }
+    }
+
+    [Test]
     [NotInParallel]
     [Arguments("tcp")]
     [Arguments("shared-memory")]
@@ -131,7 +154,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
             // Exercise ordinary application error mapping without interceptor
             // context. The original streaming call supplies its own method facts.
-            server.ReplaceInterceptors([]);
+            server.TryReplaceInterceptors([]).RequirePublished();
             Ensure(await a.MeasureAsync([17, 18], ct) == 19 && count.Invocations(methodId) == 2 &&
                    count.PreparedCount == cold && recorder.Visits(methodId) == 1,
                 "direct and intercepted calls reach the same prepared method without a legacy ID dispatch");
@@ -194,6 +217,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     private sealed class NStudyStubMetadataCounts
     {
         internal int Prepared;
+        internal bool CorruptPreparedFacts;
         internal readonly ConcurrentDictionary<long, int> Executed = new();
         internal int Invocations(long method) => Executed.GetValueOrDefault(method);
         internal int PreparedCount => Volatile.Read(ref Prepared);
@@ -208,6 +232,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Interlocked.Increment(ref count.Prepared);
             if (!inner.TryPrepareMethod(methodId, out method))
                 return false;
+            if (count.CorruptPreparedFacts)
+                method = method with { Descriptor = method.Descriptor with { IsIdempotent = !method.Descriptor.IsIdempotent } };
             var execute = method.Execute;
             var declared = method.Descriptor;
             method = method with

@@ -1,11 +1,41 @@
+using System.Runtime.CompilerServices;
+
 namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
 {
-    // Keep the async entry's ExecutionContext isolation, but leave the launch inputs
-    // (arguments, executor, bridge, writer and context) out of the pending cleanup frame.
-#pragma warning disable CS1998 // Launch always returns synchronously with the observable tail.
-    private async ValueTask<ValueTask> StartServiceWithLease(
+    private struct ServiceInvocationHandoff
+    {
+        internal SharpLinkTelemetry.CallScope DeferredMetrics;
+        internal PendingServiceScope DeferredServiceScope;
+        internal bool HasStaticCallScope;
+        internal bool HasRuntimeCallScope;
+    }
+
+    private static async ValueTask DisposeUnusedAcquisitionAsync(
+        ValueTask<ServiceLease> acquisition, Exception failure)
+    {
+        try
+        {
+            var lease = await acquisition.ConfigureAwait(false);
+            await lease.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            throw new AggregateException(failure, exception);
+        }
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+    }
+
+    private readonly record struct PendingServiceScope(ServiceLease Lease, ExecutionContext? Context);
+    private readonly record struct ScopedLeaseLaunch(ValueTask Invocation, PendingServiceScope Scope = default);
+
+    // Keep the existing async entry's ExecutionContext boundary, but do not
+    // store the dispatch arguments, writer or context in the pending state.
+#pragma warning disable CS1998 // The launcher always returns the observable tail synchronously.
+    // Return the handler result and captured scope together. The dispatcher
+    // transfers both to the same physical owner only after a genuine suspension.
+    private async ValueTask<ScopedLeaseLaunch> StartScopedCallWithLeaseAsync(
         RpcGeneratedMethodExecutor execute,
         ServiceLease lease,
         RpcSession session,
@@ -15,80 +45,103 @@ internal sealed partial class SharpLinkServer
         IRpcByteBufferWriter? output,
         CancellationToken cancellationToken,
         SharpLinkCallContextSnapshot context,
-        bool hasRequestStreams,
         InvocationMethod method)
     {
         ValueTask invocation = default;
         Exception? failure = null;
-        var disposeDirectly = false;
+        var invocationCompleted = false;
         try
         {
-            var launched = InvokeServiceTrackedAsync(
-                execute,
-                lease.Service,
-                session,
-                generatedBridge,
-                requestId,
-                arguments,
-                output,
-                cancellationToken,
-                context,
-                method, out _);
+            invocation = InvokeServiceTrackedAsync(execute, lease.Service, session, generatedBridge,
+                requestId, arguments, output, cancellationToken, context, method, out _);
+            if (invocation.IsCompleted)
+            {
+                invocation.GetAwaiter().GetResult();
+                invocationCompleted = true;
+            }
+            else if (ExecutionContext.Capture() is { } scopeContext)
+                return new ScopedLeaseLaunch(invocation, new PendingServiceScope(lease, scopeContext));
+        }
+        catch (Exception exception)
+        {
+            invocation = default;
+            failure = exception;
+        }
 
-            if (!hasRequestStreams && launched.IsCompletedSuccessfully)
-            {
-                launched.GetAwaiter().GetResult();
-                disposeDirectly = true;
-            }
-            else
-            {
-                invocation = launched;
-            }
+        return new ScopedLeaseLaunch(invocationCompleted ? lease.DisposeAsync() : FinishCallWithLeaseAsync(invocation, lease, failure));
+    }
+#pragma warning restore CS1998
+
+    internal static ValueTask ConsumeDeferredServiceScope(
+        ValueTask invocation, ServiceLease lease, bool canPoolDisposal = false)
+    {
+        try { invocation.GetAwaiter().GetResult(); }
+        catch (Exception exception) { return FinishCallWithLeaseAsync(default, lease, exception); }
+        return canPoolDisposal ? lease.DisposeForAwaitingCallAsync() : lease.DisposeAsync();
+    }
+
+    internal static ValueTask RestoreDeferredServiceScope(ValueTask invocation, ServiceLease lease, ExecutionContext context)
+    {
+        var startup = new ServiceScopeTailStartup(invocation, lease);
+        ExecutionContext.Run(context, static state => ((ServiceScopeTailStartup)state!).Start(), startup);
+        return startup.Tail;
+    }
+
+    private sealed class ServiceScopeTailStartup(ValueTask invocation, ServiceLease lease)
+    {
+        internal ValueTask Tail = invocation;
+        internal void Start() => Tail = FinishCallWithLeaseAsync(Tail, lease, null);
+    }
+
+    // This lane already has a physical owner. Either it observes the result
+    // inline or the response helper consumes the tail once, including on drain.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private static async ValueTask FinishCallWithLeaseAsync(
+        ValueTask invocation, ServiceLease lease, Exception? failure)
+    {
+        try { await invocation.ConfigureAwait(false); }
+        catch (Exception exception) { failure = exception; }
+        try { await lease.DisposeAsync().ConfigureAwait(false); }
+        catch (Exception exception) { failure = CombineTerminalExceptions(failure, exception); }
+        if (failure is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+    }
+
+    // Preserve the async entry's ExecutionContext boundary without carrying its
+    // launch parameters through the handler and physical disposal waits.
+#pragma warning disable CS1998 // This boundary returns the separately awaited tail synchronously.
+    private async ValueTask<ValueTask> StartTypedPayloadLeaseFallbackAsync(
+        RpcGeneratedMethodExecutor execute,
+        ServiceLease lease,
+        RpcSession session,
+        IRpcGeneratedServerBridge generatedBridge,
+        long requestId,
+        ReadOnlySequence<byte> arguments,
+        IRpcByteBufferWriter output,
+        CancellationToken cancellationToken,
+        SharpLinkCallContextSnapshot context,
+        InvocationMethod method)
+    {
+        ValueTask invocation = default;
+        Exception? failure = null;
+        try
+        {
+            invocation = InvokeServiceTrackedAsync(execute, lease.Service, session, generatedBridge,
+                requestId, arguments, output, cancellationToken, context, method, out _);
         }
         catch (Exception exception)
         {
             failure = exception;
         }
 
-        // The successful handler has already been observed exactly once. The
-        // privately joined lease still owns cleanup; if it faults, do not re-enter it.
-        if (disposeDirectly)
-            return lease.DisposeAsync();
-
-        return hasRequestStreams
-            ? FinishServiceLeaseAsync(invocation, new ServiceScopeWithInputDrain(lease, session, requestId), failure)
-            : FinishServiceLeaseAsync(invocation, new ServiceScopeOnly(lease), failure);
+        return FinishTypedPayloadLeaseFallbackAsync(invocation, lease, failure);
     }
 #pragma warning restore CS1998
 
-    // Only the dynamic input-drain tail needs a session and request id. The two
-    // server-owned shapes keep those fields out of an ordinary Call DI frame.
-    private interface IServiceInvocationCleanup
-    {
-        ValueTask CompleteRequestStreamsAsync();
-        ValueTask DisposeScopeAsync();
-    }
-
-    private readonly struct ServiceScopeOnly(ServiceLease lease) : IServiceInvocationCleanup
-    {
-        public ValueTask CompleteRequestStreamsAsync() => ValueTask.CompletedTask;
-        public ValueTask DisposeScopeAsync() => lease.DisposeAsync();
-    }
-
-    private readonly struct ServiceScopeWithInputDrain(
-        ServiceLease lease, RpcSession session, long requestId) : IServiceInvocationCleanup
-    {
-        public ValueTask CompleteRequestStreamsAsync()
-            => CompleteDynamicRequestStreamsAsync(session, requestId, hasRequestStreams: true);
-
-        public ValueTask DisposeScopeAsync() => lease.DisposeAsync();
-    }
-
-    private static async ValueTask FinishServiceLeaseAsync<TCleanup>(
-        ValueTask invocation,
-        TCleanup cleanup,
-        Exception? terminalException)
-        where TCleanup : struct, IServiceInvocationCleanup
+    // Keep the general Task-backed receipt at the dispatch boundary. Only the
+    // private disposal receipt is pooled and is consumed in this method.
+    private static async ValueTask FinishTypedPayloadLeaseFallbackAsync(
+        ValueTask invocation, ServiceLease lease, Exception? failure)
     {
         try
         {
@@ -96,33 +149,23 @@ internal sealed partial class SharpLinkServer
         }
         catch (Exception exception)
         {
-            terminalException = exception;
+            failure = exception;
         }
         finally
         {
-            // The consumed handler may hold user state. Keep only the cleanup owners.
             invocation = default;
         }
 
         try
         {
-            await cleanup.CompleteRequestStreamsAsync().ConfigureAwait(false);
+            await lease.DisposeForAwaitingCallAsync().ConfigureAwait(false);
         }
         catch (Exception exception)
         {
-            terminalException = CombineTerminalExceptions(terminalException, exception);
+            failure = CombineTerminalExceptions(failure, exception);
         }
 
-        try
-        {
-            await cleanup.DisposeScopeAsync().ConfigureAwait(false);
-        }
-        catch (Exception exception)
-        {
-            terminalException = CombineTerminalExceptions(terminalException, exception);
-        }
-
-        if (terminalException is not null)
-            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(terminalException).Throw();
+        if (failure is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
     }
 }

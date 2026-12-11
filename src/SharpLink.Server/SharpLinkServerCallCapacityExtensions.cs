@@ -8,6 +8,7 @@ public static class SharpLinkServerCallCapacityExtensions
     /// call acquisitions. Existing active calls are never cancelled solely because either limit
     /// is reduced.
     /// </summary>
+    /// <remarks>Compatibility adapter. Use the typed Try update for expected runtime rejection.</remarks>
     /// <param name="server">The server whose hard active-RPC limits are updated.</param>
     /// <param name="maxConcurrentCallsPerConnection">Maximum active calls on one connection.</param>
     /// <param name="maxConcurrentCallsPerServer">Maximum active calls across the server.</param>
@@ -20,22 +21,12 @@ public static class SharpLinkServerCallCapacityExtensions
         int maxConcurrentCallsPerConnection,
         int maxConcurrentCallsPerServer)
     {
-        ArgumentNullException.ThrowIfNull(server);
-        if (server is not ISharpLinkServerCallCapacityRuntimeControl runtimeControl)
-        {
-            throw new NotSupportedException(
-                "This ISharpLinkServer implementation does not support runtime call-capacity updates.");
-        }
-
-        runtimeControl.UpdateCallCapacity(
-            maxConcurrentCallsPerConnection,
-            maxConcurrentCallsPerServer);
+        var result = SharpLinkServerRuntimeConfigurationExtensions.TryUpdateCallCapacity(
+            server, maxConcurrentCallsPerConnection, maxConcurrentCallsPerServer);
+        if (result.Succeeded)
+            return;
+        if (result.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation)
+            throw new NotSupportedException(result.Message);
+        throw new InvalidOperationException(result.Message ?? "Runtime call-capacity publication was rejected.");
     }
-}
-
-internal interface ISharpLinkServerCallCapacityRuntimeControl
-{
-    void UpdateCallCapacity(
-        int maxConcurrentCallsPerConnection,
-        int maxConcurrentCallsPerServer);
 }

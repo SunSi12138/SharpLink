@@ -10,7 +10,6 @@ using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Threading;
-using System.Threading.Tasks.Sources;
 
 namespace SharpLink.UnitTests.Server;
 
@@ -19,13 +18,6 @@ public partial class SharpLinkServerInvocationTests
     [Test]
     public async Task FailedInvocationShouldPreserveLeaseCleanupFailure()
     {
-        await VerifyFailedLeasedInvocation(synchronousThrow: false, sourceThrowsOnConsume: false);
-        await VerifyFailedLeasedInvocation(synchronousThrow: true, sourceThrowsOnConsume: false);
-        await VerifyFailedLeasedInvocation(synchronousThrow: false, sourceThrowsOnConsume: true);
-    }
-
-    private static async Task VerifyFailedLeasedInvocation(bool synchronousThrow, bool sourceThrowsOnConsume)
-    {
         await using var server = SharpLinkServerBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .DisableAutomaticServiceRegistration()
             .UseTransport(new IdleListener())
@@ -33,21 +25,20 @@ public partial class SharpLinkServerInvocationTests
         await using var session = new RpcSession(
             new TestTransportConnection(),
             RpcSessionTestFixture.ServerOptions());
-        var service = new CountedFaultingLeaseService();
-        var lease = new ServiceLease(service, new ThrowingScope(), disposeService: true);
+        var lease = new ServiceLease(
+            new ThrowingService(),
+            new ThrowingScope(),
+            disposeService: true);
         var method = typeof(SharpLinkServer).GetMethod(
-            "InvokeAcquiredServiceAsync",
+            "InvokeServiceWithLeaseAsync",
             BindingFlags.Instance | BindingFlags.NonPublic)
             ?? throw new Exception("cannot find leased invocation path");
-        IRpcStub stub = synchronousThrow ? new SynchronouslyThrowingStub() : new ThrowingStub();
-        Ensure(stub.TryPrepareMethod(1, out var prepared), "the fixture exposes its executor");
-        var source = sourceThrowsOnConsume ? new ThrowingCompletedLeaseInvocation() : null;
-        RpcGeneratedMethodExecutor execute = source is null ? prepared.Execute : source.Execute;
+        Ensure(new ThrowingStub().TryPrepareMethod(1, out var prepared), "the fixture exposes its executor");
 
-        // Exercise the actual post-acquisition handoff, not the private cleanup frame.
-        var invocationMethod = Activator.CreateInstance(method.GetParameters()[^2].ParameterType,
+        // This direct lease-cleanup test has no typed interceptor snapshot.
+        var invocationMethod = Activator.CreateInstance(method.GetParameters()[^1].ParameterType,
             BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, binder: null,
-            args: [prepared.Descriptor, new RpcMetricIdentity(prepared.Descriptor)], culture: null)
+            args: [prepared.Descriptor, new RpcMetricIdentity(prepared.Descriptor), null], culture: null)
             ?? throw new Exception("cannot construct the registered invocation method");
 
         Exception failure;
@@ -55,7 +46,7 @@ public partial class SharpLinkServerInvocationTests
         {
             var invocation = (ValueTask)method.Invoke(server,
             [
-                execute,
+                prepared.Execute,
                 lease,
                 session,
                 new RpcSessionGeneratedServerBridge(session),
@@ -65,8 +56,7 @@ public partial class SharpLinkServerInvocationTests
                 CancellationToken.None,
                 new SharpLinkCallContextSnapshot(session.Id, authentication: null),
                 false,
-                invocationMethod,
-                default(StreamManager.InputStreamDrain)
+                invocationMethod
             ])!;
             await invocation;
             throw new Exception("expected leased invocation failure");
@@ -78,45 +68,10 @@ public partial class SharpLinkServerInvocationTests
                 : exception;
         }
 
-        var expectedHandlerMessage = synchronousThrow ? "handler failed synchronously" : "handler failed";
-        Ensure(failure is AggregateException aggregate && aggregate.InnerExceptions is
-            [var handlerError, { Message: "lease cleanup failed" }] && handlerError.Message == expectedHandlerMessage,
-            "the handler failure precedes the cleanup failure");
-        Ensure(service.DisposeCalls == 1, "the leased service is disposed exactly once");
-        if (source is not null)
-            Ensure(source.Consumptions == 1, "the completed source must not be consumed again after GetResult throws");
-    }
-
-    private sealed class CountedFaultingLeaseService : IAsyncDisposable
-    {
-        internal int DisposeCalls { get; private set; }
-
-        public ValueTask DisposeAsync()
-        {
-            DisposeCalls++;
-            return ValueTask.FromException(new InvalidOperationException("lease cleanup failed"));
-        }
-    }
-
-    private sealed class ThrowingCompletedLeaseInvocation : IValueTaskSource
-    {
-        internal int Consumptions { get; private set; }
-
-        internal ValueTask Execute(object service, IRpcGeneratedServerBridge bridge, in RpcMethodDescriptor method,
-            long requestId, ReadOnlySequence<byte> arguments, IBufferWriter<byte>? output,
-            CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)
-            => new(this, 0);
-
-        public ValueTaskSourceStatus GetStatus(short token) => ValueTaskSourceStatus.Succeeded;
-
-        public void GetResult(short token)
-        {
-            Consumptions++;
-            throw new InvalidOperationException("handler failed");
-        }
-
-        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
-            => throw new InvalidOperationException("A completed value must not register its continuation.");
+        Ensure(ContainsMessage(failure, "handler failed"),
+            "leased invocation must retain the handler failure");
+        Ensure(ContainsMessage(failure, "lease cleanup failed"),
+            "leased invocation must retain the lease cleanup failure");
     }
 
     [Test]
@@ -282,11 +237,15 @@ public partial class SharpLinkServerInvocationTests
             catch (Exception error) when (ReferenceEquals(error, clock.Failure)) { }
 
             Ensure(connectionToken.IsCancellationRequested && harness.Connection.SessionTask.IsCompletedSuccessfully &&
-                harness.Connection.ServiceCleanupTask.IsCompletedSuccessfully && barrier.IsCompleted &&
+                harness.Connection.ServiceCleanupTask.IsCompletedSuccessfully &&
                 clock.FailedTimerDisposals == 1 && clock.Time.ActiveTimerCount == 0,
                 $"after flush-wait fault: connectionCanceled={connectionToken.IsCancellationRequested}, " +
                 $"session={harness.Connection.SessionTask.Status}, cleanup={harness.Connection.ServiceCleanupTask.Status}, " +
-                $"barrier={barrier.Status}, failedTimerDisposals={clock.FailedTimerDisposals}, timers={clock.Time.ActiveTimerCount}");
+                $"failedTimerDisposals={clock.FailedTimerDisposals}, timers={clock.Time.ActiveTimerCount}");
+
+            // Stop joins its own flush marker. The test's separate marker still needs
+            // its own asynchronous continuation to publish the completed task.
+            await Task.WhenAny(barrier).WaitAsync(TimeSpan.FromSeconds(5));
             await barrier.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
         finally

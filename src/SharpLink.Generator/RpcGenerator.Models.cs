@@ -48,10 +48,19 @@ internal sealed record RpcMethodModel(
     string? StreamItemEnumUnderlyingType,
     Location? Location)
 {
+    internal UnaryRequestProjectionModel? UnaryRequest { get; init; }
+
     internal bool ReturnsValueTask => ReturnType.StartsWith(
         "global::System.Threading.Tasks.ValueTask",
         StringComparison.Ordinal);
 }
+
+internal sealed record UnaryRequestProjectionModel(
+    string TypeName,
+    string? AutomaticName,
+    bool EmitDeclaration,
+    EquatableArray<string> Members,
+    EquatableArray<int> ConstructorOrder);
 
 internal sealed record RpcParameterModel(
     string Name,
@@ -87,7 +96,9 @@ internal enum InvalidRpcMethodKind
     Static,
     ContractMember,
     OnewayReturn,
-    InheritedSignatureConflict
+    InheritedSignatureConflict,
+    UnaryRequestProjection,
+    WireOverloadCollision
 }
 internal readonly record struct InvalidCancellationTokenMethodModel(string MethodName, Location? Location);
 internal readonly record struct InvalidControlParameterOrderModel(string MethodName, Location? Location);

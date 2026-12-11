@@ -133,7 +133,8 @@ internal sealed class ServiceRegistration : IAsyncDisposable
                 prepared.Descriptor != method)
                 throw new InvalidOperationException("The private registration needs exact generated method facts.");
             methods.Add(method.MethodId, new(method, slot, !HasModule && Lifetime == SharpLinkServiceLifetime.Singleton &&
-                method.Kind == RpcMethodKind.Unary && prepared.CanOmitCallContext, prepared.UsesCallContextValue));
+                method.Kind == RpcMethodKind.Unary && prepared.CanOmitCallContext,
+                prepared.UsesCallContextValue, prepared.SupportsUnaryInterception));
             metricIdentities[slot] = new RpcMetricIdentity(method);
             executors[slot++] = prepared.Execute;
         }
@@ -504,7 +505,7 @@ internal sealed class ConnectionServiceInstance : IAsyncDisposable
     }
 }
 
-internal readonly struct ServiceLease : IAsyncDisposable
+internal readonly partial struct ServiceLease : IAsyncDisposable
 {
     private readonly IServiceScope? _scope;
     private readonly bool _disposeService;

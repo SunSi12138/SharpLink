@@ -1,20 +1,17 @@
 namespace SharpLink.Server;
 
-internal sealed partial class SharpLinkServer
+internal sealed partial class SharpLinkServer : ISharpLinkServerResponseCompressionControl
 {
     private readonly CompressionSendPolicyState _responseCompressionPolicy;
 
     public void UpdateResponseCompressionPolicy(SharpLinkCompressionSendPolicy policy)
     {
-        lock (_stateGate)
-        {
-            if (_lifecycle.HasStopStarted ||
-                CurrentState is ServerState.Draining or ServerState.Stopped or ServerState.Faulted)
-            {
-                throw new InvalidOperationException(
-                    $"Server state '{CurrentState}' does not accept response compression policy updates.");
-            }
-            _responseCompressionPolicy.Update(policy);
-        }
+        var result = TryUpdateResponseCompressionPolicyCore(policy);
+        if (!result.Succeeded)
+            throw new InvalidOperationException(result.Message ?? "Response compression policy publication was rejected.");
     }
+
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkServerResponseCompressionControl.TryUpdateResponseCompressionPolicy(
+        SharpLinkCompressionSendPolicy policy)
+        => TryUpdateResponseCompressionPolicyCore(policy);
 }

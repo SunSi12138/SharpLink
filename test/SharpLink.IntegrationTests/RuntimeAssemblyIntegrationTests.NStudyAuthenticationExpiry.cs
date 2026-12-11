@@ -24,7 +24,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         Ensure(identity.ExpiresAt.HasValue && !identity.IsExpired() && NStudyCount(originalType, "Created") == 0,
             "ordinary Prepare succeeds with a valid credential and no business activation");
         var observe = new NStudyDelayedNoticeCounter(binding.Contract);
-        server.ReplaceInterceptors([observe]);
+        server.TryReplaceInterceptors([observe]).RequirePublished();
         trace.Record("BoundWhileCredentialIsValidWithoutServiceActivation", binding, b);
 
         await WaitForNStudyAsync(() => identity.IsExpired(), ct);

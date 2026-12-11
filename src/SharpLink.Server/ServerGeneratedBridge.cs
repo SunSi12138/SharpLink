@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace SharpLink.Server;
 
 internal abstract class ServerGeneratedInputOwner
@@ -13,9 +15,24 @@ internal abstract class ServerGeneratedInputOwner
 internal sealed class ServerGeneratedBridge(
     SharpLinkServer server,
     RpcSession session,
-    StripedLongMap<ServerCallCancellationState> callCancellations) : IRpcGeneratedServerBridge
+    StripedLongMap<ServerCallCancellationState> callCancellations) : IRpcGeneratedServerBridge, IRpcGeneratedUnaryServerBridge
 {
     private readonly RpcSessionGeneratedServerBridge _protocolBridge = new(session);
+
+    // Older generated stubs query this property after legacy middleware. Once a
+    // chain has existed, these stubs must not skip a captured generation on disable.
+    public bool HasUnaryInterceptors => server.TypedInterceptors.EverEnabled;
+
+    public ValueTask<TResponse> InvokeUnary<TRequest, TResponse, TTerminal>(in RpcMethodDescriptor method, TRequest request,
+        CancellationToken cancellationToken, in RpcGeneratedEntryDeadline deadline,
+        TTerminal terminal)
+        where TTerminal : struct, IRpcGeneratedUnaryTerminal<TRequest, TResponse>
+    {
+        if (deadline.TypedInterceptors is not { } interceptors)
+            return terminal.InvokeAsync(request);
+        var context = new SharpLinkUnaryCallContext(method, deadline.GetCallContextValue(), cancellationToken);
+        return interceptors.InvokeAsync<TRequest, TResponse, TTerminal>(request, context, terminal);
+    }
 
     public void EnsureUserCodeEntry(long requestId)
     {
@@ -101,6 +118,14 @@ internal sealed class ServerGeneratedBridge(
     private bool TryCaptureCall(long requestId, out ServerCallCancellationLease lease)
         => callCancellations.TryCapture(requestId, static (id, state) => state.CaptureLease(id), out lease);
 
+    private bool HasStaticOutputRegistration(long requestId)
+    {
+        if (!TryCaptureCall(requestId, out var lease) || !lease.TryAcquire())
+            return false;
+        try { return !lease.State.HasDynamicExecutionLease; }
+        finally { lease.ReleaseUse(); }
+    }
+
     public ValueTask PumpOutboundStreamAsync<T>(
         long requestId,
         ushort streamId,
@@ -176,12 +201,13 @@ internal sealed class ServerGeneratedBridge(
         }
     }
 
-    private sealed class OutputInvocation<T>(
-        ServerGeneratedBridge bridge, long requestId, IAsyncEnumerable<T> stream)
-        : IAsyncEnumerable<T>, IGeneratedOutputPhysicalLifetime
+    private abstract class OutputInvocationLifetime(ServerGeneratedBridge bridge, long requestId, object stream)
+        : IGeneratedOutputPhysicalLifetime
     {
-        // Replaces the existing output-wrapper stream reference only on abandon.
         private object _streamOrTail = stream;
+        protected ServerGeneratedBridge Bridge { get; } = bridge;
+        protected long RequestId { get; } = requestId;
+        protected object Source => _streamOrTail;
 
         public GeneratedOutputPhysicalTail GetPhysicalTail()
         {
@@ -192,34 +218,49 @@ internal sealed class ServerGeneratedBridge(
             return tail;
         }
 
-        private ValueTask JoinPhysicalOutputAsync()
-            => _streamOrTail is GeneratedOutputPhysicalTail tail ? tail.JoinAsync() : ValueTask.CompletedTask;
-
-        internal async ValueTask PumpAsync(
-            ushort streamId, IRpcCodec<T> codec, RpcMethodDescriptor method, CancellationToken cancellationToken)
+        // This observer's state type must not close over a collectible application T.
+        // Its one caller consumes the internal ValueTask once after the physical join.
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        protected async ValueTask ObservePumpAsync(ValueTask pump, ushort streamId, RpcMethodDescriptor method)
         {
             try
             {
-                await bridge._protocolBridge.PumpOutboundStreamAsync(
-                    requestId, streamId, this, codec, method, cancellationToken).ConfigureAwait(false);
+                await pump.ConfigureAwait(false);
             }
             catch (Exception exception) when (exception is not OutOfMemoryException and not StackOverflowException)
             {
-                bridge.CompleteFailedOutput(requestId, streamId, method, exception);
+                Bridge.CompleteFailedOutput(RequestId, streamId, method, exception);
             }
             finally
             {
-                // Existing invocation ownership encloses this physical join, retaining
-                // the exact service/module lease, scope and original call-state CTS.
-                await JoinPhysicalOutputAsync().ConfigureAwait(false);
+                // Retain the exact service/module lease, scope and invocation CTS until
+                // the original protocol work has physically exited.
+                if (_streamOrTail is GeneratedOutputPhysicalTail tail)
+                    await tail.JoinAsync().ConfigureAwait(false);
             }
         }
+    }
+
+    private sealed class OutputInvocation<T>(
+        ServerGeneratedBridge bridge, long requestId, IAsyncEnumerable<T> stream)
+        : OutputInvocationLifetime(bridge, requestId, stream), IAsyncEnumerable<T>, IGeneratedOutputCreditRegistration
+    {
+        private bool? _staticCreditRegistration;
+
+        // One serialized output producer resolves the admitted generation at most once.
+        bool IGeneratedOutputCreditRegistration.IsStaticRegistration
+            => _staticCreditRegistration ??= Bridge.HasStaticOutputRegistration(RequestId);
+
+        internal ValueTask PumpAsync(
+            ushort streamId, IRpcCodec<T> codec, RpcMethodDescriptor method, CancellationToken cancellationToken)
+            => ObservePumpAsync(Bridge._protocolBridge.PumpOutboundStreamAsync(
+                RequestId, streamId, this, codec, method, cancellationToken), streamId, method);
 
         public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
         {
-            bridge.EnsureUserCodeEntry(requestId);
-            return new UserCodeEntryAsyncEnumerator<T>(bridge, requestId,
-                ((IAsyncEnumerable<T>)_streamOrTail).GetAsyncEnumerator(cancellationToken));
+            Bridge.EnsureUserCodeEntry(RequestId);
+            return new UserCodeEntryAsyncEnumerator<T>(Bridge, RequestId,
+                ((IAsyncEnumerable<T>)Source).GetAsyncEnumerator(cancellationToken));
         }
     }
 

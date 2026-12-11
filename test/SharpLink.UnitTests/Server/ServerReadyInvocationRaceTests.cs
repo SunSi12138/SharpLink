@@ -14,20 +14,42 @@ public partial class SharpLinkServerInvocationTests
     [NotInParallel]
     // Activity-Off cases execute this same body through the standalone
     // ready-context probe, outside the test runner and its global listeners.
-    // The in-process suite retains the explicit Activity-wrapped case.
+    // The in-process case checks both traced response-owner and traced wrapper paths.
     [Arguments(false, true, false)]
     public async Task ReadyInvocationPreservesBehaviorAcrossCompletionAndContextSchedules(
         bool completeDuringRegistration, bool tracing, bool inlineProducer)
     {
-        // Activity registration is process-wide. Isolate the no-Activity and
-        // explicit Activity cases, rather than assert compiler/awaiter flags
-        // against a source that might sit behind a telemetry wrapper.
+        await VerifyReadyRegistrationAsync(completeDuringRegistration, tracing, inlineProducer, foreignAmbient: false);
+        if (tracing)
+            await VerifyReadyRegistrationAsync(completeDuringRegistration, tracing, inlineProducer, foreignAmbient: true);
+    }
+
+    private static async Task VerifyReadyRegistrationAsync(
+        bool completeDuringRegistration, bool tracing, bool inlineProducer, bool foreignAmbient)
+    {
+        // A full current span can use the response owner. A full span with
+        // a different current Activity retains the independent observer.
         var stopped = 0;
+        var stopAmbientMatches = 0;
+        Activity? foreign = null;
+        var activitySource = SharpLinkTelemetry.ServerActivitySource;
         using var listener = tracing ? new ActivityListener
         {
-            ShouldListenTo = static source => ReferenceEquals(source, SharpLinkTelemetry.ServerActivitySource),
+            ShouldListenTo = source => ReferenceEquals(source, activitySource),
             Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
-            ActivityStopped = _ => Interlocked.Increment(ref stopped)
+            SampleUsingParentId = static (ref ActivityCreationOptions<string> _) => ActivitySamplingResult.AllData,
+            ActivityStarted = _ =>
+            {
+                if (foreignAmbient)
+                    foreign = new Activity("ready-race-foreign-ambient").Start();
+            },
+            ActivityStopped = activity =>
+            {
+                if (ReferenceEquals(Activity.Current, foreign ?? activity))
+                    Interlocked.Increment(ref stopAmbientMatches);
+                Interlocked.Increment(ref stopped);
+                foreign?.Stop();
+            },
         } : null;
         if (listener is not null)
             ActivitySource.AddActivityListener(listener);
@@ -55,8 +77,8 @@ public partial class SharpLinkServerInvocationTests
         ambient.Value = 31;
         var launch = harness.LaunchDetached(746, ProtocolV2FrameFlags.HasReturn);
         Ensure(launch.IsCompletedSuccessfully, "read loop must not await the original handler");
-        Ensure(source.RegisteredAfterHandoff == !tracing,
-            $"direct source vs Activity wrapper registration boundary; flags={source.Flags}, tracing={tracing}");
+        Ensure(source.RegisteredAfterHandoff == (!tracing || !foreignAmbient),
+            $"response owner vs Activity wrapper registration; flags={source.Flags}, tracing={tracing}, foreign={foreignAmbient}");
 
         if (!completeDuringRegistration)
         {
@@ -83,7 +105,8 @@ public partial class SharpLinkServerInvocationTests
         var entry = logger.Logs.Single(log => log.Message == "ready invocation consumed");
         Ensure(entry.Scopes.Count(s => s == "RequestId:746") == 1,
             "the original request scope survives completion without duplicating");
-        Ensure(!tracing || stopped == 1, "the original server Activity stops exactly once");
+        Ensure(!tracing || stopped == 1 && stopAmbientMatches == 1,
+            "the original server Activity stops exactly once in the original observer ambient");
         Ensure(harness.GlobalActiveCalls == 0 && harness.Connection.ActiveCalls == 0 &&
                harness.Connection.NStudyBindings.Snapshot().Users == 0 &&
                !harness.Connection.CallCancellations.TryGetValue(746, out _),

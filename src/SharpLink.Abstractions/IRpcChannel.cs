@@ -247,6 +247,12 @@ public interface IRpcClientStreamWriter
         IRpcClientStreamSink sink,
         long requestId,
         CancellationToken cancellationToken);
+
+    /// <summary>Projects the generated writer's input streams through the captured message configuration.</summary>
+    TWriter WithRequestInterceptors<TWriter>(RpcGeneratedUnaryInterceptors interceptors, SharpLinkUnaryCallContext context)
+        where TWriter : struct, IRpcClientStreamWriter
+        => throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition,
+            "Regenerate the local Client proxy to enable typed stream item interception.");
 }
 
 /// <summary>Sends typed client stream items on the connection selected for an invocation.</summary>
