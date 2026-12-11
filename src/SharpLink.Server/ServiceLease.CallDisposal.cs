@@ -45,9 +45,12 @@ internal readonly partial struct ServiceLease
 
         // The default receipt is already a successful disposal. Non-default
         // receipts still observe GetResult in the provider's original context.
-        return pendingScope.Equals(default(ValueTask))
-            ? ValueTask.CompletedTask
-            : AwaitLastScopeAsync(pendingScope, scope, Service);
+        if (!pendingScope.Equals(default(ValueTask)))
+            return AwaitLastScopeAsync(pendingScope, scope, Service);
+
+        GC.KeepAlive(Service);
+        GC.KeepAlive(scope);
+        return ValueTask.CompletedTask;
     }
 #pragma warning restore CS1998
 

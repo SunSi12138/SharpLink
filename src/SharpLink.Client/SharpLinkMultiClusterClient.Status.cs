@@ -23,7 +23,6 @@ internal sealed partial class SharpLinkMultiClusterClient
         var child = slot.Client;
         status = new SharpLinkClusterStatusSnapshot(
             cluster,
-            child.State,
             child.ClusterState,
             child.Readiness);
         return true;

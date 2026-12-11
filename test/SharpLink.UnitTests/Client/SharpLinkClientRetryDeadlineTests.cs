@@ -1,3 +1,4 @@
+using System.Threading;
 using SharpLink.Client;
 using SharpLink.UnitTests.Runtime;
 using static SharpLink.UnitTests.Client.SharpLinkClientRetryDeadlineSupport;
@@ -27,9 +28,15 @@ public sealed class SharpLinkClientRetryDeadlineTests
             var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
             var invocation = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared).AsTask();
             var request = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
+            var createdBeforeFailure = provider.CreatedTimerCount;
 
             await InjectErrorAsync(transport, request, SharpLinkErrorCode.Unavailable);
-            await Task.Yield();
+            Ensure(SpinWait.SpinUntil(
+                () => client.ActiveClientCallCount == 0 && admission.ReportCount == 1 &&
+                    provider.CreatedTimerCount > createdBeforeFailure &&
+                    provider.EarliestTimerTimestamp == TimeSpan.FromSeconds(5).Ticks,
+                TimeSpan.FromSeconds(2)),
+                "the first physical attempt must report and drain into an armed retry deadline");
             Ensure(!invocation.IsCompleted,
                 "a future deadline must remain a contender rather than completing the retry wait early");
             Ensure(!await transport.Connection.TryWaitForSentPacket(
@@ -39,12 +46,13 @@ public sealed class SharpLinkClientRetryDeadlineTests
             provider.Advance(TimeSpan.FromSeconds(5));
             var failure = await EnsureThrows<SharpLinkException>(invocation);
 
-            Ensure(failure.Code == SharpLinkErrorCode.DeadlineExceeded,
+            Ensure(failure.Code == SharpLinkErrorCode.DeadlineExceeded && failure.Message == "Request deadline exceeded.",
                 "the frozen deadline must terminate the retry wait at its boundary");
             Ensure(!await transport.Connection.TryWaitForSentPacket(
                 ProtocolV2FrameType.Request, TimeSpan.FromMilliseconds(100)),
                 "deadline completion must not publish a second request");
-            Ensure(client.ActiveClientCallCount == 0,
+            Ensure(admission.AcquireCount == 1 && admission.ReportCount == 1 &&
+                ((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0,
                 "deadline completion must release the complete logical invocation");
         }
         finally

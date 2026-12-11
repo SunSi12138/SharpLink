@@ -57,10 +57,32 @@ public sealed class ServerRequestEnvelopeReaderTests
                segmented.Metadata[1].Value == "42",
             "segmented metadata values");
 
+        var retainedCopy = new ReadOnlySequence<byte>((byte[])payload.Clone());
+        var laterClock = new FixedTimeProvider(UtcNow.AddSeconds(1), monotonicNow + Stopwatch.Frequency);
+        const ProtocolV2FrameFlags flags = ProtocolV2FrameFlags.HasTimeBudget | ProtocolV2FrameFlags.HasMetadata;
+        var resumed = ServerRequestEnvelopeReader.ReadRetainedAdmissionCopy(
+            session, retainedCopy, flags, MaxMetadataBytes, laterClock,
+            segmented.RpcDeadline, segmented.Metadata);
+        AssertEnvelope(resumed, expectedTimestamp, arguments);
+        Ensure(ReferenceEquals(segmented.Metadata, resumed.Metadata),
+            "the exact retained copy reuses its original immutable metadata snapshot");
+
+        var otherMetadata = new SharpLinkMetadata(
+            new KeyValuePair<string, string>("tenant", "factory-b"),
+            new KeyValuePair<string, string>("trace", "42"));
+        var decoded = new ReadOnlySequence<byte>(CreatePayload(budget.Ticks, otherMetadata, arguments));
+        var afterDecode = ServerRequestEnvelopeReader.ReadDecoded(
+            session, decoded, retainedCopy, in resumed, flags | ProtocolV2FrameFlags.Compressed,
+            MaxMetadataBytes, laterClock);
+        Ensure(afterDecode.Metadata is { Count: 2 } && afterDecode.Metadata[0].Value == "factory-b",
+            "changed decoded metadata must not be replaced with the previously validated wire snapshot");
+
         payload[^1] = 0x7A;
         Ensure(contiguous.Arguments.ToArray()[^1] == 0x7A &&
                segmented.Arguments.ToArray()[^1] == 0x7A,
             "arguments must remain slices over the original payload instead of being copied");
+        Ensure(resumed.Arguments.ToArray()[^1] == arguments[^1],
+            "the resumed request borrows only the retained frame, never the old pipe buffer");
     }
 
     [Test]

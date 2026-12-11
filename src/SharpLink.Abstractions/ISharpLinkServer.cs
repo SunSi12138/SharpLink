@@ -3,6 +3,9 @@ namespace SharpLink.Abstractions;
 /// <summary>Owns a SharpLink listener, its local runtime, and all sessions accepted from it.</summary>
 public interface ISharpLinkServer : ISharpLinkAssemblyRegistry, IAsyncDisposable
 {
+    /// <summary>Gets the typed interceptor registry for this Server instance.</summary>
+    SharpLinkInterceptorRegistry TypedInterceptors => throw new NotSupportedException("This Server does not expose a typed interceptor registry.");
+
     /// <summary>Gets the lifecycle state of the local server runtime.</summary>
     SharpLinkServerLifecycleState LifecycleState { get; }
 

@@ -70,9 +70,8 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
             throw new Exception($"assert failed: {message}");
     }
 
-    private sealed class CustomClient : ISharpLinkClient
+    private sealed class CustomClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient
     {
-        public SharpLinkConnectionState State => SharpLinkConnectionState.Created;
 
         public ValueTask ConnectAsync(CancellationToken cancellationToken = default)
             => ValueTask.CompletedTask;

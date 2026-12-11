@@ -65,7 +65,7 @@ internal sealed partial class SharpLinkClient
                 if (getReadyConnectionCount() != 0)
                     return ValueTask.CompletedTask;
 
-                _client.TransitionTo(SharpLinkConnectionState.Connecting);
+                _client.TransitionTo(ClientDialPhase.Connecting);
                 if (_connectTask is null ||
                     ((_connectTask.IsFaulted || _connectTask.IsCanceled) && _resolverTask is null))
                 {
