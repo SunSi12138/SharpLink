@@ -2,6 +2,8 @@
 
 这份说明覆盖常用的配置生效点，不是所有公开选项的清单。默认值与容量见[限制与调优](limits-and-tuning.md)，运行时写入的错误语义见[控制面结果与异常](control-plane-results.md)。区分四个时点：构建复制、物理连接或 Session 捕获、逻辑调用或尝试读取，以及控制面发布后各读者采用新值。源码和测试链接固定到 [dev `8d6f4c77`](https://github.com/SunSi12138/SharpLink/commit/8d6f4c7746db337c931378b8f25c4a0fa2c0b004)。
 
+逐项归属、去留裁决和剩余验证见[配置合同台账](configuration-contract-ledger.md)。
+
 ## 一、Build / Compile：冻结材料，不冻结外部对象内部状态
 
 | 配置与入口 | 所有者／优先级 | 生效点与既有对象 | 固定源码与既有用例 |
