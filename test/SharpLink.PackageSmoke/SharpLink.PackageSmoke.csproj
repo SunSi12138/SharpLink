@@ -17,6 +17,9 @@
     <PackageReference Include="SharpLink.Server" Version="$(SharpLinkPackageVersion)" />
     <PackageReference Include="SharpLink.Sdk" Version="$(SharpLinkPackageVersion)" />
     <PackageReference Include="SharpLink.Serializer.SharpPack" Version="$(SharpLinkPackageVersion)" />
+    <!-- Generic Host 11.0.0 brings older JSON through Configuration.Json and Console logging. -->
+    <PackageReference Include="System.Text.Json" Version="11.0.1" ExcludeAssets="build;buildTransitive;analyzers"
+                      Condition="'$(TargetFramework)' == 'net10.0'" />
   </ItemGroup>
 
   <ItemGroup>
