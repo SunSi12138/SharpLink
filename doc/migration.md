@@ -14,7 +14,7 @@ SharpLink 3.0 是破坏性 major 升级，不承诺与 2.0.3 的源代码、进�
 
 3.0 移除了 `SharpLink.Sdk.dll` 中 20 条旧类型转发。契约类型仍在 `SharpLink.Abstractions.dll`，C# 命名空间（包括 `SharpLink.Sdk`）不变；纯契约项目仍只需引用 `SharpLink.Sdk` 包，它会传递引入 Abstractions。若反射、配置或持久化数据使用了旧的程序集限定名，例如 `SharpLink.Sdk.IService, SharpLink.Sdk`，请改为 `SharpLink.Sdk.IService, SharpLink.Abstractions`。不能重编译且依赖旧程序集身份的插件需继续使用匹配的 2.x 环境。
 
-当前 Generated ABI 是 **API 5**，要求精确 identity `sharplink-3.0-api5-prepared-contract-v4`。契约清单的 JSON 格式仍为 **Manifest 2**，不会随 ABI 升为 5。API 3、API 4，以及使用其他开发期 API 5 identity 的程序集会在 Manifest 构造或发布前被拒绝；不能只比较整数 API 号。手写 locator 应使用当前 `SharpLinkGeneratedManifestVersions` 常量。自行实现生成接口的项目见[手写 Manifest 或 Stub 迁移到 API 5](rpc-channel-3.0-migration.md#手写-manifest-或-stub-迁移到-api-5)。
+当前 Generated ABI 是 **API 5**，要求精确 identity `sharplink-3.0-api5-prepared-contract-v5`。契约清单的 JSON 格式仍为 **Manifest 2**，不会随 ABI 升为 5。API 3、API 4，以及使用其他开发期 API 5 identity 的程序集会在 Manifest 构造或发布前被拒绝；不能只比较整数 API 号。手写 locator 应使用当前 `SharpLinkGeneratedManifestVersions` 常量。自行实现生成接口的项目见[手写 Manifest 或 Stub 迁移到 API 5](rpc-channel-3.0-migration.md#手写-manifest-或-stub-迁移到-api-5)。
 
 Generated ABI 与网络协议是独立版本轴：3.0 使用 **Protocol v2 / minor 6**，兼容下限为 6。旧 minor 在握手阶段拒绝，不把旧 ContractId 当作 3.0 的 Session BindingId。握手仍校验 required capabilities、compression profile 与 frame/window 限制；契约绑定按精确 `RpcAssemblyHash` 校验。不支持的 wire generation 或不匹配的契约不得被当作可执行业务的输入。
 
@@ -56,6 +56,25 @@ OneWay、流式、动态模块、其他服务生命周期、首次工厂激活�
 流式、动态服务、工厂激活和配置了中间件的调用从各自的正常上下文投影同一组事实。两种参数只能选一种。
 显式值不能让已有的 `SharpLinkAuthorization.Require…` 或普通 typed proxy 自动找到父调用；
 依赖这些 ambient 行为时保留 snapshot，或改为[逐次传父调用上限](calls-and-streaming.md#显式调用上下文与子调用)。
+
+## 手写 Generated Method Descriptor
+
+普通业务契约无需改声明，但须重新生成契约、服务和插件。2.0.3 的正式生成产物是 API 4；
+早期未发布的 3.0 草案虽同为 API 5，但使用旧精确 identity。新版在实例化 Manifest 之前拒绝它们，
+不要只替换 Runtime DLL，也不要继续部署旧生成源码；线上协议版本、方法标识和 schema 指纹不因这项变更而改变。
+
+手写 Manifest 或测试夹具现在通过五参数构造：
+
+```csharp
+var descriptor = new SharpLinkGeneratedMethodDescriptor(
+    name, requestSchema, responseSchema, fingerprint, invocation);
+var updated = descriptor with { Invocation = descriptor.Invocation with { MethodId = newId } };
+var (methodName, request, response, methodFingerprint, facts) = updated;
+```
+
+`invocation` 必须提供完整且准确的 `RpcMethodDescriptor`；其契约 ID 要匹配外层契约，
+服务端 Stub 如声明同一方法，也要准备出完全相同的描述符。`MethodId`、`Kind`、`SupportsCancellation` 仍可读取，
+不能再单独 `init`。修改这些值时在 `Invocation` 中更新；不要从旧七参数填造缺失的调用事实。
 
 ## 历史参考：1.1.1 → 2.0
 
