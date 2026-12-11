@@ -4,14 +4,23 @@ SharpLink 把传输机密性、连接认证和逐调用授权分开。生产部�
 
 ## Client 凭据
 
-`ISharpLinkClientAuthenticator.CreatePayloadAsync` 为每次物理连接尝试返回一个有界 opaque payload。回调可读取短期 token，但不得记录 token 或长期缓存已过期凭据。
+`ISharpLinkClientAuthenticator.CreatePayloadAsync` 为每次物理连接的 RPC 握手返回不透明字节。回调可获取短期凭据；返回的字节应在握手发送期间保持稳定。不要记录凭据，也不要把握手凭据放进调用 Metadata。
 
 ```csharp
 builder.UseAuthenticator(SharpLinkAuthenticator.CreateClient(
     cancellationToken => ValueTask.FromResult<ReadOnlyMemory<byte>>(tokenBytes)));
 ```
 
-payload 与 metadata 共享独立的配置上限概念，默认认证 payload 上限由 `MaxMetadataBytes` 的 16 KiB 默认值约束。凭据过大或 provider 失败会终止握手，不会进入业务协议。
+`SharpLinkProtocolOptions.MaxMetadataBytes` 默认 16 KiB，是两类数据共用的**配置值**，不是累计额度：
+
+| 数据 | 按什么计量 |
+| --- | --- |
+| 握手认证 payload | 每次物理连接握手，按原始凭据字节计算。Client 在发送前检查，Server 在调用认证 provider 前检查。 |
+| RPC 请求 Metadata | 每次请求，按编码后的 Metadata 块计算，含条目数量和键值长度字段，不含外层帧头或 Metadata 块长度字段。它跟随请求，不是流中每个 item 的 Metadata，也不建立连接身份。 |
+
+两端在 Build 时各自固定上限，并受适用的帧长限制。Metadata **支持能力**会在握手中协商，大小上限不会；调高 Client 不会放宽 Server。
+
+Client 本地凭据超限报 `ResourceExhausted`。`RpcProxyOptions.Metadata` 超限会在创建代理时被拒绝；发送时触发本地上限报 `ResourceExhausted`，未协商 Metadata 支持报 `Unimplemented`。Server 接收端超限按协议错误处理，不承诺 Client 收到相同错误码。见 [Protocol 默认值](limits-and-tuning.md#protocol-默认值)。
 
 ## Server 认证
 
@@ -22,13 +31,17 @@ serverBuilder
     .RequireAuthentication();
 ```
 
-若调用 `RequireAuthentication` 却未注册 provider，`Build()` 立即失败。provider 返回：
+若调用 `RequireAuthentication()` 却未注册 provider，`Build()` 立即失败。已配置的 provider 若拒绝，握手不会成功。它可返回：
 
-- `Authenticate(context)`：成功并保存 immutable identity context。
-- `Success`：成功但没有 identity；不适合后续授权。
-- `Reject(code, message)`：使用具体错误 code 拒绝。不要把内部异常、SQL、证书或 token 内容放入 peer-facing message。
+- `SharpLinkAuthenticationResult.Authenticate(context)`：成功，并为此物理连接保存不可变身份。
+- `SharpLinkAuthenticationResult.Success`：认证成功，但不提供身份。要求 subject、tenant 或 scope 的业务应由 provider 返回相应身份，不能只依赖 `RequireAuthentication()`。
+- `SharpLinkAuthenticationResult.Reject(code, message)`：以具体错误码拒绝。不要在对端可见的消息中包含内部异常、SQL、证书或 token。
 
-认证 context 会规范化 scope、按 ordinal 比较 claim/tenant，并可带 `ExpiresAt`。它在连接握手时建立。长连接不会自动刷新 token；如果调用到达服务实例解析阶段时凭据已经过期，服务端会在取得实例前拒绝。带响应的调用返回 `AuthenticationExpired`；OneWay 不增加回执。客户端需要用有效凭据建立新连接。
+原始凭据是握手输入，不作为连接身份保存，也不传入调用 Metadata。`SharpLinkAuthenticationContext` 的 scope、claim 及授权 helper 的 tenant 比较区分大小写；可指定 `ExpiresAt`，省略则没有框架可检查的到期时间。
+
+Server 在握手及新 RPC 进入服务时检查到期时间（UTC）。已过期的凭据不能启动新业务调用；有响应的调用报 `AuthenticationExpired`，OneWay 不增加回执。到期本身不会主动关闭连接、取消已接受的业务流或重新授权每个流消息。框架不会定期向 provider 查询撤销状态。
+
+已建立的连接不会原地刷新身份。重连或滚动替换会在**新**物理连接上获取凭据并重新握手，旧连接上已接受的调用可以排空。滚动替换不是即时撤销；动态契约/manifest 换代改变契约路由，不更新已建立的应用身份。见 [Session 配置生命周期](limits-and-tuning.md#session-配置生命周期与运行时更新)。
 
 ## 服务端授权
 
@@ -39,7 +52,7 @@ serverBuilder
 - `RequireScope("orders.read")`
 - `RequireTenant("tenant-a")`
 
-失败分别映射到 `AuthenticationRejected`、`AuthenticationExpired` 或 `AuthorizationDenied`。授权必须在业务副作用前完成。`demo/Security` 同时证明 token、subject、tenant、scope 和 expiry 检查。
+没有身份时返回 `AuthenticationRejected`，`RequireActiveToken()` 发现过期时返回 `AuthenticationExpired`，scope 或 tenant 不符时返回 `AuthorizationDenied`。单独调用 `RequireScope()` 或 `RequireTenant()` 不检查凭据到期或撤销状态。授权应在业务副作用前完成；需要即时撤销或逐消息授权的应用必须实现自己的策略。`demo/Security` 同时证明 token、subject、tenant、scope 和 expiry 检查。
 
 ## TLS
 
