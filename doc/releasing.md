@@ -33,6 +33,8 @@
 
 ### 3.0 完整性能验证
 
+[功能组合 smoke](../eng/perf/README.md#功能组合首批可执行-smoke) 与下面的正式性能矩阵、分配门独立；不能作为冻结候选的完整组合验收。
+
 实际执行入口是 [`eng/run-performance-matrix.sh`](../eng/run-performance-matrix.sh)。其默认 tier 为 `smoke`、默认 runtime 为 `jit`，不能省略配置后把结果称为完整 JIT/NativeAOT 矩阵。完整候选在支持的平台使用：
 
 ```bash
