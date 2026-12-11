@@ -1,0 +1,26 @@
+name: isolated-pr1164 cold dispatch tracking ownership only
+on:
+  push:
+    branches: [validation/pr1164-cold-only-9221c7d1]
+permissions:
+  contents: read
+jobs:
+  three-tcp-faults:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Inject precisely the three earlier tracking faults in the current cold-only code
+        shell: bash
+        run: |
+          set -euo pipefail
+          candidate='9221c7d1f3eb6157e6d37e0abe8b3d276a8d003e'
+          test "$(git rev-parse "$candidate^{tree}")" = 'a07ed103e934f41c8df6fadc2bcd582d4f83bbcd'
+          test -z "$(git diff --name-only "$candidate" "$GITHUB_SHA" -- src test)"
+          python3 eng/testing/tmp-pr1164-disposal/inject.py "$PWD" eng/testing/tmp-pr1164-disposal/case.cs.txt
+          p=test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj
+          dotnet build "$p" -c Release --framework net10.0
+          dotnet run -c Release --no-build --framework net10.0 --project "$p" -- --treenode-filter "/*/*/ServiceLifetimeIntegrationTests/TrackingFailureShouldStillConsumeTheScopeDisposalReceipt"
