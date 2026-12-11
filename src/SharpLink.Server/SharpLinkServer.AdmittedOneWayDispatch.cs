@@ -6,8 +6,8 @@ internal sealed partial class SharpLinkServer
     // The post-admission resource skeleton mirrors the immediate method and requires parity tests.
     private ValueTask DispatchAdmittedOneWayRpc(
         CancellationToken moduleCancellation,
-        NStudyMethodFacts facts,
-        NStudyServerBindings.Use binding,
+        PreparedMethodFacts facts,
+        ServerPreparedBindings.Use binding,
         ServerConnectionState connection,
         long requestId,
         ProtocolV2FrameFlags flags,

@@ -341,14 +341,14 @@ internal sealed partial class SharpLinkClient
                 $"Authentication payload exceeds {_protocolOptions.MaxMetadataBytes} bytes.");
         }
         var compressionProviders = _runtimeContext.Compression.ProviderBindings;
-        session.ConfigureNStudyCoordination(NStudyVersionCoordinationMode);
+        session.ConfigureVersionCoordination(VersionCoordinationMode);
         var negotiationPolicy = ProtocolV2ContractManifestNegotiation.CreateImplementedPolicy(
             _protocolOptions.MaxFramePayloadBytes,
             _runtimeContext.FlowControl.StreamReceiveWindowBytes,
             _runtimeContext.FlowControl.ConnectionReceiveWindowBytes,
             compressionProviders,
             enableSessionRefresh: session.SupportsSessionRefreshReplacement,
-            enableNStudyCoordination: session.NStudyHandshakeCoordinationMode != NStudyCoordinationMode.Disabled);
+            enableVersionCoordination: session.HandshakeVersionCoordinationPolicy != VersionCoordinationPolicy.Disabled);
         var handshakePreference = CaptureResponseCompressionPreference();
         var handshakeRequest = ProtocolV2Negotiator.CreateClientOffer(
             negotiationPolicy,
@@ -534,24 +534,24 @@ internal sealed partial class SharpLinkClient
                             case ProtocolV2FrameType.Pong:
                                 DebugLogServerHeartbeatReceived(_logger);
                                 break;
-                            case NStudyWire.BindAck:
-                                session.OnNStudyBindAck(header.RequestId, payload);
+                            case ContractBindingWire.BindAck:
+                                session.OnContractBindAck(header.RequestId, payload);
                                 break;
-                            case NStudyWire.TargetDeclarationReply:
-                                session.OnNStudyTargetDeclarationReply(header.RequestId, payload);
+                            case ContractBindingWire.TargetDeclarationReply:
+                                session.OnVersionTargetDeclarationReply(header.RequestId, payload);
                                 break;
-                            case NStudyWire.InventoryQuery:
-                                await HandleNStudyInventoryAsync(session, header.RequestId,
-                                    NStudyWire.ReadInventoryQueryAuthority(payload), ct).ConfigureAwait(false);
+                            case ContractBindingWire.InventoryQuery:
+                                await HandleVersionInventoryAsync(session, header.RequestId,
+                                    ContractBindingWire.ReadInventoryQueryAuthority(payload), ct).ConfigureAwait(false);
                                 break;
-                            case NStudyWire.InventoryReply:
-                                session.OnNStudyInventoryReply(header.RequestId, payload);
+                            case ContractBindingWire.InventoryReply:
+                                session.OnVersionInventoryReply(header.RequestId, payload);
                                 break;
-                            case NStudyWire.Invalidated:
-                                session.OnNStudyInvalidated(payload);
+                            case ContractBindingWire.Invalidated:
+                                session.OnPreparedBindingInvalidated(payload);
                                 break;
-                            case NStudyWire.Coordination:
-                                if (session.OnNStudyCoordination(header.RequestId, payload, () => NStudyVersionCoordinationMode) is { } offer)
+                            case ContractBindingWire.Coordination:
+                                if (session.OnVersionCoordination(header.RequestId, payload, () => VersionCoordinationMode) is { } offer)
                                     TrackFrameworkTask(offer, "NStudyOfferAdmission");
                                 break;
                             case ProtocolV2FrameType.ResponseCompressionPreferenceAck:

@@ -2,110 +2,110 @@ namespace SharpLink.Runtime;
 
 internal sealed partial class RpcSession
 {
-    internal static readonly TimeSpan NStudyTimeout = TimeSpan.FromSeconds(5);
-    private readonly Lock _nStudyGate = new();
-    private readonly Dictionary<long, NStudyClientRoute> _nStudyBindings = [];
-    private uint[]? _nStudyRetiredThrough;
-    private bool _nStudyReleasePending;
-    private PendingNStudyBind? _pendingNStudyBind;
-    private TaskCompletionSource? _nStudyBindingControlSettled;
-    private ulong _lastNStudyOperation;
-    private NStudyAuthority _nStudyAuthority;
+    internal static readonly TimeSpan ContractBindingTimeout = TimeSpan.FromSeconds(5);
+    private readonly Lock _preparedBindingGate = new();
+    private readonly Dictionary<long, PreparedContractRoute> _preparedBindings = [];
+    private uint[]? _preparedBindingRetiredThrough;
+    private bool _preparedBindingReleasePending;
+    private PendingContractBind? _pendingContractBind;
+    private TaskCompletionSource? _bindingControlSettled;
+    private ulong _lastContractBindOperation;
+    private VersionSessionAuthority _versionSessionAuthority;
 
-    internal long CaptureNStudyBinding(long contractId) => CaptureNStudyRoute(contractId).Token;
+    internal long CapturePreparedBinding(long contractId) => CapturePreparedRoute(contractId).Token;
 
-    internal int NStudyPreparedCount
+    internal int PreparedBindingCount
     {
-        get { lock (_nStudyGate) return _nStudyBindings.Count; }
+        get { lock (_preparedBindingGate) return _preparedBindings.Count; }
     }
 
-    internal ulong NStudyBindOperationForDiagnostics
+    internal ulong ContractBindOperationForDiagnostics
     {
-        get { lock (_nStudyGate) return _lastNStudyOperation; }
+        get { lock (_preparedBindingGate) return _lastContractBindOperation; }
     }
 
-    internal bool HasNStudyBinding(long contractId, long bindingId)
+    internal bool HasPreparedBinding(long contractId, long bindingId)
     {
-        lock (_nStudyGate)
-            return _nStudyBindings.TryGetValue(contractId, out var route) && route.Token == bindingId;
+        lock (_preparedBindingGate)
+            return _preparedBindings.TryGetValue(contractId, out var route) && route.Token == bindingId;
     }
 
-    internal NStudyClientRoute CaptureNStudyRoute(long contractId)
+    internal PreparedContractRoute CapturePreparedRoute(long contractId)
     {
-        lock (_nStudyGate)
-            return _nStudyBindings.TryGetValue(contractId, out var route) ? route :
+        lock (_preparedBindingGate)
+            return _preparedBindings.TryGetValue(contractId, out var route) ? route :
                 throw new SharpLinkException(SharpLinkErrorCode.Unavailable,
                     "No prepared private binding on the selected physical Session.");
     }
 
-    internal async Task<NStudyAck> PrepareNStudyBindAsync(NStudyBind bind, CancellationToken cancellationToken,
-        NStudyChange? resuming = null)
+    internal async Task<ContractBindAck> PrepareContractBindingAsync(ContractBind bind, CancellationToken cancellationToken,
+        VersionCoordinationChange? resuming = null)
     {
-        EnsureNStudyReady(RpcSessionRole.Client);
+        EnsureContractBindingReady(RpcSessionRole.Client);
         cancellationToken.ThrowIfCancellationRequested();
-        var pending = new PendingNStudyBind(bind);
+        var pending = new PendingContractBind(bind);
         ulong operation;
-        lock (_nStudyGate)
+        lock (_preparedBindingGate)
         {
             if (resuming is { } change)
             {
-                if (!_nStudySourceFrozen || _nStudyCandidate != change || bind.Contract != change.Contract ||
+                if (!_versionSourceFrozen || _versionCandidate != change || bind.Contract != change.Contract ||
                     bind.Expected != change.Target || bind.Hash != change.Hash)
-                    throw InvalidNStudy("A coordinated Bind requires the exact frozen transition.");
+                    throw InvalidContractBindingFrame("A coordinated Bind requires the exact frozen transition.");
             }
-            else if (_nStudyCandidate is { } candidate && candidate.Contract == bind.Contract)
+            else if (_versionCandidate is { } candidate && candidate.Contract == bind.Contract)
             {
                 throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The contract is awaiting its coordinated activation.");
             }
-            else if (_nStudySourceFrozen)
+            else if (_versionSourceFrozen)
             {
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
                     "Version activation owns the Session's binding control.");
             }
-            if (_pendingNStudyBind is not null || _nStudyReleasePending)
+            if (_pendingContractBind is not null || _preparedBindingReleasePending)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "A private Bind is already pending.");
-            operation = checked(++_lastNStudyOperation);
-            _pendingNStudyBind = pending;
+            operation = checked(++_lastContractBindOperation);
+            _pendingContractBind = pending;
         }
 
-        using var timer = new CancellationTokenSource(NStudyTimeout, RuntimeContext.TimeProvider);
+        using var timer = new CancellationTokenSource(ContractBindingTimeout, RuntimeContext.TimeProvider);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(LifetimeToken, timer.Token, cancellationToken);
         var ct = timeout.Token;
         try
         {
-            await SendNStudyBindAsync(operation, bind, ct).ConfigureAwait(false);
+            await SendContractBindAsync(operation, bind, ct).ConfigureAwait(false);
             var ack = await pending.Completion.Task.WaitAsync(ct).ConfigureAwait(false);
-            NStudyClientRoute? prior = null;
+            PreparedContractRoute? prior = null;
             Task? drained = null;
-            lock (_nStudyGate)
+            lock (_preparedBindingGate)
             {
                 ct.ThrowIfCancellationRequested();
-                if (_nStudyAuthority != default && _nStudyAuthority != ack.Authority)
-                    throw InvalidNStudy("Private Bind did not come from the same Session authority.");
-                _nStudyAuthority = ack.Authority;
-                if (ack.Status == NStudyBindStatus.Bound)
+                if (_versionSessionAuthority != default && _versionSessionAuthority != ack.Authority)
+                    throw InvalidContractBindingFrame("Private Bind did not come from the same Session authority.");
+                _versionSessionAuthority = ack.Authority;
+                if (ack.Status == ContractBindStatus.Bound)
                 {
                     // Registry cut can reach the peer before the original BindAck.
-                    if (IsNStudyRetired(ack.BindingId))
-                        return ack with { Status = NStudyBindStatus.Superseded, BindingId = 0, Target = default };
-                    var incarnation = NStudyWire.Incarnation(ack.BindingId);
+                    if (IsPreparedBindingRetired(ack.BindingId))
+                        return ack with { Status = ContractBindStatus.Superseded, BindingId = 0, Target = default };
+                    var incarnation = ContractBindingWire.Incarnation(ack.BindingId);
                     if (incarnation > 1)
                     {
                         // Reuse itself confirms prior incarnations are closed,
                         // even if the lightweight notice is still in flight.
-                        MarkNStudyRetiredThrough(NStudyWire.SlotIndex(ack.BindingId), incarnation - 1);
-                        RetireNStudyRoutes();
+                        MarkPreparedBindingRetiredThrough(ContractBindingWire.SlotIndex(ack.BindingId), incarnation - 1);
+                        RetirePreparedRoutes();
                     }
-                    var next = new NStudyClientRoute(this, ack);
-                    if (_nStudyBindings.TryGetValue(ack.Contract, out prior))
+                    var next = new PreparedContractRoute(this, ack);
+                    if (_preparedBindings.TryGetValue(ack.Contract, out prior))
                         drained = prior.Retire();
-                    _nStudyBindings[ack.Contract] = next;
+                    _preparedBindings[ack.Contract] = next;
                 }
             }
             if (drained is not null)
             {
                 await drained.WaitAsync(ct).ConfigureAwait(false);
-                await SendNStudyReleaseAsync(prior!.Token, ct).ConfigureAwait(false);
+                await SendContractBindingReleaseAsync(prior!.Token, ct).ConfigureAwait(false);
             }
             return ack;
         }
@@ -118,48 +118,48 @@ internal sealed partial class RpcSession
         }
         finally
         {
-            lock (_nStudyGate)
+            lock (_preparedBindingGate)
             {
-                _pendingNStudyBind = null;
-                SignalNStudyBindingControlSettled();
+                _pendingContractBind = null;
+                SignalBindingControlSettled();
             }
         }
     }
 
-    internal async Task<bool> ReleaseNStudyBindingAsync(long contract, CancellationToken cancellationToken,
+    internal async Task<bool> ReleasePreparedBindingAsync(long contract, CancellationToken cancellationToken,
         long? exactBindingId = null)
     {
-        EnsureNStudyReady(RpcSessionRole.Client);
+        EnsureContractBindingReady(RpcSessionRole.Client);
         cancellationToken.ThrowIfCancellationRequested();
         // An owned rollback also allows one bounded activation to settle. An
         // ordinary Release still never waits behind another local control.
-        var timeout = exactBindingId.HasValue ? VersionApprovalScheduler.ControlTimeout + NStudyTimeout : NStudyTimeout;
+        var timeout = exactBindingId.HasValue ? VersionApprovalScheduler.ControlTimeout + ContractBindingTimeout : ContractBindingTimeout;
         using var timer = new CancellationTokenSource(timeout, RuntimeContext.TimeProvider);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(LifetimeToken, timer.Token, cancellationToken);
-        NStudyClientRoute route;
+        PreparedContractRoute route;
         Task drained;
         while (true)
         {
             Task settled;
-            lock (_nStudyGate)
+            lock (_preparedBindingGate)
             {
                 budget.Token.ThrowIfCancellationRequested();
                 // Reconciliation may only detach the route installed by its own operation.
                 if (exactBindingId is { } expected &&
-                    (!_nStudyBindings.TryGetValue(contract, out var current) || current.Token != expected))
+                    (!_preparedBindings.TryGetValue(contract, out var current) || current.Token != expected))
                     return false;
-                if (!_nStudySourceFrozen && _pendingNStudyBind is null && !_nStudyReleasePending)
+                if (!_versionSourceFrozen && _pendingContractBind is null && !_preparedBindingReleasePending)
                 {
-                    if (!_nStudyBindings.Remove(contract, out route!))
+                    if (!_preparedBindings.Remove(contract, out route!))
                         return false;
                     drained = route.Retire();
-                    _nStudyReleasePending = true;
+                    _preparedBindingReleasePending = true;
                     break;
                 }
                 if (!exactBindingId.HasValue)
                     throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
                         "A private binding control is already pending.");
-                settled = (_nStudyBindingControlSettled ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+                settled = (_bindingControlSettled ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
             }
             // Recheck the exact grant and the current control owner after wake-up:
             // another ordinary Bind may have started when activation finished.
@@ -169,7 +169,7 @@ internal sealed partial class RpcSession
         try
         {
             await drained.WaitAsync(budget.Token).ConfigureAwait(false);
-            await SendNStudyReleaseAsync(route.Token, budget.Token).ConfigureAwait(false);
+            await SendContractBindingReleaseAsync(route.Token, budget.Token).ConfigureAwait(false);
             return true;
         }
         catch (Exception error)
@@ -179,23 +179,23 @@ internal sealed partial class RpcSession
         }
         finally
         {
-            lock (_nStudyGate)
+            lock (_preparedBindingGate)
             {
-                _nStudyReleasePending = false;
-                SignalNStudyBindingControlSettled();
+                _preparedBindingReleasePending = false;
+                SignalBindingControlSettled();
             }
         }
     }
 
-    // Caller owns _nStudyGate; continuations must never run inside it.
-    private void SignalNStudyBindingControlSettled()
+    // Caller owns _preparedBindingGate; continuations must never run inside it.
+    private void SignalBindingControlSettled()
     {
-        var settled = _nStudyBindingControlSettled;
-        _nStudyBindingControlSettled = null;
+        var settled = _bindingControlSettled;
+        _bindingControlSettled = null;
         settled?.TrySetResult();
     }
 
-    internal bool TryEnqueueNStudyRequest(NStudyClientRoute route, IRpcByteBufferWriter writer,
+    internal bool TryEnqueuePreparedRequest(PreparedContractRoute route, IRpcByteBufferWriter writer,
         bool observeEmission, CancellationToken ct, IRequestEmissionFailureObserver? observer,
         out ValueTask emission, out Exception? rejection, bool useInputHeadReceipt = false,
         IFrameFlushCompletion? directCompletion = null)
@@ -215,84 +215,84 @@ internal sealed partial class RpcSession
         finally { route.Leave(); }
     }
 
-    internal void OnNStudyBindAck(ulong operation, ReadOnlySequence<byte> payload)
+    internal void OnContractBindAck(ulong operation, ReadOnlySequence<byte> payload)
     {
-        EnsureNStudyReady(RpcSessionRole.Client);
-        var ack = NStudyWire.ReadAck(payload);
-        lock (_nStudyGate)
+        EnsureContractBindingReady(RpcSessionRole.Client);
+        var ack = ContractBindingWire.ReadAck(payload);
+        lock (_preparedBindingGate)
         {
-            if (_pendingNStudyBind is not { } pending || _lastNStudyOperation != operation ||
+            if (_pendingContractBind is not { } pending || _lastContractBindOperation != operation ||
                 pending.Bind.Contract != ack.Contract || pending.Bind.Hash != ack.Hash ||
-                (ack.Status == NStudyBindStatus.Bound && pending.Bind.Expected != default &&
+                (ack.Status == ContractBindStatus.Bound && pending.Bind.Expected != default &&
                  ack.Target != pending.Bind.Expected) || !pending.Completion.TrySetResult(ack))
-                throw InvalidNStudy("Private Bind acknowledgement does not match its outstanding operation.");
+                throw InvalidContractBindingFrame("Private Bind acknowledgement does not match its outstanding operation.");
         }
     }
 
-    internal void OnNStudyInvalidated(ReadOnlySequence<byte> payload)
+    internal void OnPreparedBindingInvalidated(ReadOnlySequence<byte> payload)
     {
-        EnsureNStudyRetirementPhase(RpcSessionRole.Client);
-        Span<long> tokens = stackalloc long[NStudyWire.BindingLimit];
-        var count = NStudyWire.ReadInvalidated(payload, tokens);
-        lock (_nStudyGate)
+        EnsureBindingRetirementPhase(RpcSessionRole.Client);
+        Span<long> tokens = stackalloc long[ContractBindingWire.BindingLimit];
+        var count = ContractBindingWire.ReadInvalidated(payload, tokens);
+        lock (_preparedBindingGate)
         {
             foreach (var token in tokens[..count])
-                MarkNStudyRetiredThrough(NStudyWire.SlotIndex(token), NStudyWire.Incarnation(token));
-            RetireNStudyRoutes();
+                MarkPreparedBindingRetiredThrough(ContractBindingWire.SlotIndex(token), ContractBindingWire.Incarnation(token));
+            RetirePreparedRoutes();
         }
     }
 
-    private void MarkNStudyRetiredThrough(int slot, uint incarnation)
+    private void MarkPreparedBindingRetiredThrough(int slot, uint incarnation)
     {
-        var retired = _nStudyRetiredThrough ??= new uint[NStudyWire.BindingLimit];
+        var retired = _preparedBindingRetiredThrough ??= new uint[ContractBindingWire.BindingLimit];
         retired[slot] = Math.Max(retired[slot], incarnation);
     }
 
-    private void RetireNStudyRoutes()
+    private void RetirePreparedRoutes()
     {
         // Dictionary removal does not invalidate enumeration. Closing the
         // append gate never joins old calls or blocks the receive loop.
-        foreach (var (contract, route) in _nStudyBindings)
+        foreach (var (contract, route) in _preparedBindings)
         {
-            if (IsNStudyRetired(route.Token))
+            if (IsPreparedBindingRetired(route.Token))
             {
                 _ = route.Retire();
-                _nStudyBindings.Remove(contract);
+                _preparedBindings.Remove(contract);
             }
         }
     }
 
-    private bool IsNStudyRetired(long token) =>
-        _nStudyRetiredThrough is { } retired &&
-        NStudyWire.Incarnation(token) <= retired[NStudyWire.SlotIndex(token)];
+    private bool IsPreparedBindingRetired(long token) =>
+        _preparedBindingRetiredThrough is { } retired &&
+        ContractBindingWire.Incarnation(token) <= retired[ContractBindingWire.SlotIndex(token)];
 
-    internal ValueTask SendNStudyInvalidatedAsync(ReadOnlyMemory<long> tokens, CancellationToken ct)
+    internal ValueTask SendBindingInvalidationsAsync(ReadOnlyMemory<long> tokens, CancellationToken ct)
     {
-        EnsureNStudyRetirementPhase(RpcSessionRole.Server);
-        return SendNStudyControlAsync(NStudyWire.Invalidated, 0, default, default, ct, retired: tokens);
+        EnsureBindingRetirementPhase(RpcSessionRole.Server);
+        return SendContractBindingControlAsync(ContractBindingWire.Invalidated, 0, default, default, ct, retired: tokens);
     }
 
-    private void EnsureNStudyRetirementPhase(RpcSessionRole role)
+    private void EnsureBindingRetirementPhase(RpcSessionRole role)
     {
         if (Role != role || ProtocolPhase is not (RpcSessionProtocolPhase.Ready or RpcSessionProtocolPhase.Draining) ||
-            NegotiatedOptions?.ProtocolMinorVersion != NStudyWire.Minor)
-            throw InvalidNStudy("Private retirement requires a compatible physical Session.");
+            NegotiatedOptions?.ProtocolMinorVersion != ContractBindingWire.Minor)
+            throw InvalidContractBindingFrame("Private retirement requires a compatible physical Session.");
     }
 
-    internal ValueTask SendNStudyBindAckAsync(ulong operation, NStudyAck ack, CancellationToken ct)
+    internal ValueTask SendContractBindAckAsync(ulong operation, ContractBindAck ack, CancellationToken ct)
     {
-        EnsureNStudyReady(RpcSessionRole.Server);
-        return SendNStudyControlAsync(NStudyWire.BindAck, operation, default, ack, ct);
+        EnsureContractBindingReady(RpcSessionRole.Server);
+        return SendContractBindingControlAsync(ContractBindingWire.BindAck, operation, default, ack, ct);
     }
 
-    private ValueTask SendNStudyBindAsync(ulong operation, NStudyBind bind, CancellationToken ct)
-        => SendNStudyControlAsync(NStudyWire.Bind, operation, bind, default, ct);
+    private ValueTask SendContractBindAsync(ulong operation, ContractBind bind, CancellationToken ct)
+        => SendContractBindingControlAsync(ContractBindingWire.Bind, operation, bind, default, ct);
 
-    private ValueTask SendNStudyReleaseAsync(long token, CancellationToken ct)
-        => SendNStudyControlAsync(NStudyWire.Release, 0, default, default, ct, token);
+    private ValueTask SendContractBindingReleaseAsync(long token, CancellationToken ct)
+        => SendContractBindingControlAsync(ContractBindingWire.Release, 0, default, default, ct, token);
 
-    private ValueTask SendNStudyControlAsync(ProtocolV2FrameType type, ulong operation,
-        NStudyBind bind, NStudyAck ack, CancellationToken ct, long retiredToken = 0,
+    private ValueTask SendContractBindingControlAsync(ProtocolV2FrameType type, ulong operation,
+        ContractBind bind, ContractBindAck ack, CancellationToken ct, long retiredToken = 0,
         ReadOnlyMemory<long> retired = default)
     {
         var writer = RentFrameWriter();
@@ -301,14 +301,14 @@ internal sealed partial class RpcSession
         {
             using (writer.BeginPacketScope(type, ProtocolV2FrameFlags.None, operation))
             {
-                if (type == NStudyWire.Bind)
-                    NStudyWire.WriteBind(writer, bind);
-                else if (type == NStudyWire.Release)
-                    NStudyWire.WriteRelease(writer, retiredToken);
-                else if (type == NStudyWire.Invalidated)
-                    NStudyWire.WriteInvalidated(writer, retired.Span);
+                if (type == ContractBindingWire.Bind)
+                    ContractBindingWire.WriteBind(writer, bind);
+                else if (type == ContractBindingWire.Release)
+                    ContractBindingWire.WriteRelease(writer, retiredToken);
+                else if (type == ContractBindingWire.Invalidated)
+                    ContractBindingWire.WriteInvalidated(writer, retired.Span);
                 else
-                    NStudyWire.WriteAck(writer, ack);
+                    ContractBindingWire.WriteAck(writer, ack);
             }
             ownsWriter = false;
             // Hand the packet to the existing FIFO/flush owner. Return its
@@ -323,20 +323,20 @@ internal sealed partial class RpcSession
         }
     }
 
-    internal void EnsureNStudyReady(RpcSessionRole role)
+    internal void EnsureContractBindingReady(RpcSessionRole role)
     {
         if (Role != role || ProtocolPhase != RpcSessionProtocolPhase.Ready ||
-            NegotiatedOptions?.ProtocolMinorVersion != NStudyWire.Minor)
-            throw InvalidNStudy("Private Bind requires a compatible Ready physical Session.");
+            NegotiatedOptions?.ProtocolMinorVersion != ContractBindingWire.Minor)
+            throw InvalidContractBindingFrame("Private Bind requires a compatible Ready physical Session.");
     }
 
-    internal static SharpLinkException InvalidNStudy(string reason) =>
+    internal static SharpLinkException InvalidContractBindingFrame(string reason) =>
         new SharpLinkProtocolViolationException(ProtocolViolationReason.ProtocolState, reason);
 
-    private sealed class PendingNStudyBind(NStudyBind bind)
+    private sealed class PendingContractBind(ContractBind bind)
     {
-        internal NStudyBind Bind { get; } = bind;
-        internal TaskCompletionSource<NStudyAck> Completion { get; } =
+        internal ContractBind Bind { get; } = bind;
+        internal TaskCompletionSource<ContractBindAck> Completion { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 }

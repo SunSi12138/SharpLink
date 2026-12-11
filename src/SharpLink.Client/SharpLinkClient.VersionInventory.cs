@@ -3,16 +3,16 @@ namespace SharpLink.Client;
 internal sealed partial class SharpLinkClient
 {
     internal SharpLinkVersionInventory ReadLocalVersionInventory()
-        => _assemblyRegistry.CaptureNStudyInventory(default, int.MaxValue).ToVersionInventory(remote: false);
+        => _assemblyRegistry.CaptureVersionInventory(default, int.MaxValue).ToVersionInventory(remote: false);
 
-    private async ValueTask HandleNStudyInventoryAsync(RpcSession session, ulong operation,
-        NStudyAuthority authority, CancellationToken ct)
+    private async ValueTask HandleVersionInventoryAsync(RpcSession session, ulong operation,
+        VersionSessionAuthority authority, CancellationToken ct)
     {
-        session.ValidateNStudyInventoryQueryAuthority(authority);
-        var snapshot = _assemblyRegistry.CaptureNStudyInventory(authority,
-            NStudyWire.GetInventoryCapacity(session.NegotiatedMaxFramePayloadBytes));
-        using var timer = new CancellationTokenSource(RpcSession.NStudyTimeout, _runtimeContext.TimeProvider);
+        session.ValidateVersionInventoryQueryAuthority(authority);
+        var snapshot = _assemblyRegistry.CaptureVersionInventory(authority,
+            ContractBindingWire.GetInventoryCapacity(session.NegotiatedMaxFramePayloadBytes));
+        using var timer = new CancellationTokenSource(RpcSession.ContractBindingTimeout, _runtimeContext.TimeProvider);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct, timer.Token);
-        await session.SendNStudyInventoryReplyAsync(operation, snapshot, budget.Token).ConfigureAwait(false);
+        await session.SendVersionInventoryReplyAsync(operation, snapshot, budget.Token).ConfigureAwait(false);
     }
 }

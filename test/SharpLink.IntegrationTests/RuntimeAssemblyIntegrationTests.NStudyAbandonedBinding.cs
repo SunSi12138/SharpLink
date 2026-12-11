@@ -9,7 +9,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     [Arguments("tcp")]
     [Arguments("shared-memory")]
     public Task NStudyDeclineAfterClientReadyReturnsTheAbandonedBinding(string transport)
-        => WithNStudyCoordinationPeersAsync(transport, NStudyCoordinationMode.Manual, twoPeers: false,
+        => WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
             VerifyAbandonedBindingAsync);
 
     private static async Task VerifyAbandonedBindingAsync(
@@ -23,7 +23,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var participant = new SharpLinkVersionParticipant(
             publicServer.GetVersionPeers().Single(), SharpLinkVersionInitiator.Server);
         var proxy = CreatePreparedGeneratedProxy(publicClient, contracts.ContractType);
-        var bindings = serverPeer.NStudyBindings;
+        var bindings = serverPeer.PreparedBindings;
         Ensure(bindings.Snapshot() == (2, 0, 0), "only the two original prepared bindings exist");
 
         static ValueTask<SharpLinkVersionDecision> Approve(SharpLinkVersionChange _, CancellationToken __)
@@ -47,10 +47,10 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         Ensure(!declined.Resumed && declined.DeclineReason == SharpLinkVersionDeclineReason.CandidateChanged &&
                !rejected.Replacement.Succeeded && rejected.Replacement.Error?.Code == SharpLinkAssemblyRegistrationErrorCode.InvalidObjectState &&
                rejected.Peers.Single() is { ActivationSent: false, PreparedClientRegistrationId: not null } peer &&
-               peer.Change == declined.Change && server.ReadNStudyTarget(oldAssembly, a.Contract) == a.Target &&
+               peer.Change == declined.Change && server.ReadVersionTarget(oldAssembly, a.Contract) == a.Target &&
                NStudyCount(newType, "Created") == 0 && ReferenceEquals(session, NStudyClientSession(client)),
             "the verified Ready cannot commit across a registry change, and the original publication survives");
-        Ensure(await sibling.TouchAsync(1, ct) == 101 && session.CaptureNStudyBinding(b.Contract) == b.BindingId,
+        Ensure(await sibling.TouchAsync(1, ct) == 101 && session.CapturePreparedBinding(b.Contract) == b.BindingId,
             "the unaffected contract remains available on the same connection");
         // The sibling response also proves earlier outbound cleanup crossed the ordinary reader.
         var afterDecline = bindings.Snapshot();
@@ -59,7 +59,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         trace.Record("AbortedCommitReturnsTheAbandonedRouteWithoutClosingB", a, b);
 
         await proxy.PrepareAsync(ct);
-        var restored = session.CaptureNStudyRoute(a.Contract).Acknowledgement;
+        var restored = session.CapturePreparedRoute(a.Contract).Acknowledgement;
         Ensure(restored.Target == a.Target && restored.BindingId != a.BindingId && bindings.Snapshot() == (2, 0, 0) &&
                await InvokeValueTaskAsync<int>(proxy.Service, contracts.ContractType, "UnaryAsync", 2, ct) == 3 &&
                await InvokeValueTaskAsync<int>(receiver.Service, contracts.ContractType, "UnaryAsync", 3, ct) == 4,

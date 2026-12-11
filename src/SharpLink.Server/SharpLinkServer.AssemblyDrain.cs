@@ -27,7 +27,7 @@ internal sealed partial class SharpLinkServer
             EnsureNoDynamicDependants(module);
             if (module.TryBeginDraining())
             {
-                invalidationWorkers = SealNStudyBindings(module);
+                invalidationWorkers = SealPreparedBindings(module);
                 // Keep active RPC codecs alive, but invalidate admission candidates now.
                 _registryGeneration++;
                 _runtimeContext.InvalidateGeneratedCodecPublication();
@@ -42,7 +42,7 @@ internal sealed partial class SharpLinkServer
                 "DynamicAssemblyUnregister",
                 TaskObservationMode.ExternallyObserved);
         }
-        PublishNStudyRetirement(invalidationWorkers);
+        PublishBindingRetirement(invalidationWorkers);
         return WaitForUnregisterAsync(operation, cancellationToken);
     }
 

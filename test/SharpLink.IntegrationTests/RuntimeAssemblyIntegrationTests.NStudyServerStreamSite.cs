@@ -60,9 +60,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Ensure(!retired.IsAlive, "the retired client output load context collects within the existing GC budget");
             Ensure(ReferenceEquals(NStudyClientSession(client), session),
                 "the client still uses the original physical session");
-            Ensure(session.CaptureNStudyBinding(aCid) == a2.BindingId,
+            Ensure(session.CapturePreparedBinding(aCid) == a2.BindingId,
                 "the replacement output binding stays current after the old context collects");
-            Ensure(session.CaptureNStudyBinding(bCid) == bBinding.BindingId,
+            Ensure(session.CapturePreparedBinding(bCid) == bBinding.BindingId,
                 "the sibling binding stays current after the old context collects");
             Ensure(await b.TouchAsync(4, ct) == 104, "the sibling RPC succeeds after the old context collects");
             trace.Record("OldOutputContextCollectsWhileCurrentSessionContinues", a2, bBinding);
@@ -75,10 +75,10 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static async Task<(WeakReference Old, NStudyAck Ready)> ExerciseNStudyPreparedOutputAsync(
+    private static async Task<(WeakReference Old, ContractBindAck Ready)> ExerciseNStudyPreparedOutputAsync(
         SharpLinkServer server, SharpLinkClient client, Type service, string directory, string path, Assembly newAssembly,
         SharpLink.UnitTests.Runtime.ManualTimeProvider clock, NStudyPreparedOutputServerObserver observer,
-        NStudyTrace trace, long aCid, IShutdownCleanupProbe b, NStudyAck bBinding, string? memory, CancellationToken ct)
+        NStudyTrace trace, long aCid, IShutdownCleanupProbe b, ContractBindAck bBinding, string? memory, CancellationToken ct)
     {
         var loader = new PluginLoadContext("prepared-output-client-r1", directory);
         var retired = new WeakReference(loader);
@@ -108,11 +108,11 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var connection = NStudyClientConnection(client);
             var session = connection.Session;
             var peer = NStudyServerConnection(server);
-            Ensure(a1.Authority == bBinding.Authority && a1.Authority.PhysicalSession == peer.NStudyPhysicalIdentity &&
+            Ensure(a1.Authority == bBinding.Authority && a1.Authority.PhysicalSession == peer.VersionSessionIdentity &&
                    peer.AuthenticationContext?.Subject == "n-validation" &&
                    (memory is null ? session.RemoteEndPoint is IPEndPoint : session.Input is SharedMemoryPipeReader),
                 "the prepared stream runs on the expected authenticated transport");
-            var bindSequence = session.NStudyBindOperationForDiagnostics;
+            var bindSequence = session.ContractBindOperationForDiagnostics;
 
             var deferred = original.Generated(true, ct);
             reader = deferred.GetAsyncEnumerator(ct);
@@ -136,8 +136,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 "the first enumeration uses the call-time interceptor and the original elapsed 12 s method deadline");
             Ensure((await CollectAsync(original.Manual(false, Metadata("manual-output"), ct)).WaitAsync(ct)).SequenceEqual(new[] { 10 }) &&
                    observer.Calls.Last().Label == "manual-output" && generationTwo.Calls == 1 &&
-                   FeedCount(oldCodec, "Deserialized") == 2 && session.NStudyBindOperationForDiagnostics == bindSequence &&
-                   session.CaptureNStudyBinding(aCid) == a1.BindingId,
+                   FeedCount(oldCodec, "Deserialized") == 2 && session.ContractBindOperationForDiagnostics == bindSequence &&
+                   session.CapturePreparedBinding(aCid) == a1.BindingId,
                 "the manual stream consumes the same prepared receiver and codec without a second Bind");
             trace.Record("FirstEnumerationUsesFrozenControlsAndSharedCodec", a1);
 
@@ -172,7 +172,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             service.GetMethod("FinishClosing")!.Invoke(null, null);
             EnsureReplacementReleased(await replacing.WaitAsync(ct), "the old client output drains physically");
             await WaitForNStudyAsync(() => connection.ActiveCallCount == 0 && peer.ActiveCalls == 0 &&
-                peer.NStudyBindings.Snapshot() == (2, 0, 0) && session.StreamManager.ActiveStreamCount == 0 &&
+                peer.PreparedBindings.Snapshot() == (2, 0, 0) && session.StreamManager.ActiveStreamCount == 0 &&
                 peer.Session.StreamManager.ActiveStreamCount == 0 && FeedCount(service, "ClosedFeeds") == 3, ct);
             Ensure(FeedCount(oldCodec, "Deserialized") == 3 && FeedCount(oldCodec, "Disposed") == 1 &&
                    FeedCount(newCodec, "Disposed") == 0 && sourceHandle.IsClosed &&
@@ -207,7 +207,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var requestCodec = site.Codecs.GetCodec<bool>();
         var responseCodec = site.Codecs.GetCodec<TReading>();
         // Inventory tests still use the private observation contract until the public receipt API exists.
-        var exact = (SharpLinkClient.NStudyContractSite)site.Channel;
+        var exact = (SharpLinkClient.PreparedContractSite)site.Channel;
         return new(site.Prepare, exact.PrepareExactAsync,
             (follow, ct) => ProjectFeed<TReading>(proxyRead.Invoke(site.Service, [follow, ct])!, ct),
             (follow, metadata, ct) => ProjectFeed<TReading>(site.Channel.InvokeServerStreamingAsync(method,
@@ -215,8 +215,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     }
 
     private sealed record NStudyPreparedFeed(
-        Func<TimeSpan, CancellationToken, ValueTask<NStudyAck>> Prepare,
-        Func<NStudyObservedTarget, TimeSpan, CancellationToken, ValueTask<NStudyAck>> PrepareExact,
+        Func<TimeSpan, CancellationToken, ValueTask<ContractBindAck>> Prepare,
+        Func<ObservedVersionTarget, TimeSpan, CancellationToken, ValueTask<ContractBindAck>> PrepareExact,
         Func<bool, CancellationToken, IAsyncEnumerable<int>> Generated,
         Func<bool, SharpLinkMetadata, CancellationToken, IAsyncEnumerable<int>> Manual);
 

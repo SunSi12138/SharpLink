@@ -38,7 +38,7 @@ public sealed class SharpLinkClientLogicalDeadlineTests
             RpcEmptyRequestCodec.Instance,
             metadata: null,
             cancellationToken: default,
-            SharpLinkClient.NStudyPreparedSite.Unprepared).AsTask();
+            SharpLinkClient.PreparedBindingSite.Unprepared).AsTask();
 
         await delayed.Entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
         for (var spin = 0; spin < 100 && timeProvider.ActiveTimerCount == 0; spin++)
@@ -89,7 +89,7 @@ public sealed class SharpLinkClientLogicalDeadlineTests
             RpcEmptyRequestCodec.Instance,
             metadata: null,
             cancellationToken: default,
-            SharpLinkClient.NStudyPreparedSite.Unprepared).GetAsyncEnumerator();
+            SharpLinkClient.PreparedBindingSite.Unprepared).GetAsyncEnumerator();
         try
         {
             Ensure(await enumerator.MoveNextAsync(), "short-circuit stream first item");

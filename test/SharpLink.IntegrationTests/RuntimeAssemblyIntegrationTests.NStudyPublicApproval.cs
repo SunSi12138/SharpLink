@@ -7,7 +7,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     [Arguments("tcp")]
     [Arguments("shared-memory")]
     public Task NStudyPublicApprovalCanCallSiblingBeforeDecliningOrApproving(string transport)
-        => WithNStudyCoordinationPeersAsync(transport, NStudyCoordinationMode.Manual, twoPeers: false,
+        => WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
             VerifyNStudyPublicApprovalAsync);
 
     [Test]
@@ -15,7 +15,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     [Arguments("tcp")]
     [Arguments("shared-memory")]
     public Task NStudyPublicApprovalCannotStartAnotherReplacementOnItsSession(string transport)
-        => WithNStudyCoordinationPeersAsync(transport, NStudyCoordinationMode.Manual, twoPeers: false,
+        => WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
             VerifyNStudyPublicApprovalReentryAsync);
 
     [Test]
@@ -30,7 +30,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     [Arguments("shared-memory", false, false)]
     public Task NStudyPublicApprovalFailureDoesNotRetireTheOriginalRoute(
         string transport, bool approvalOnClient, bool waitForTimeout)
-        => WithNStudyCoordinationPeersAsync(transport, NStudyCoordinationMode.Manual, twoPeers: false,
+        => WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
             (fixture, trace, ct) =>
                 VerifyPublicApprovalFailureAsync(fixture, trace, approvalOnClient, waitForTimeout, ct));
 
@@ -46,7 +46,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             publicServer.GetVersionPeers().Single(), SharpLinkVersionInitiator.Server);
         var contract = publicClient.GetLocalContract(contracts.ContractAssembly, a.Contract);
         var published = publicServer.GetLocalVersionInventory();
-        var binds = session.NStudyBindOperationForDiagnostics;
+        var binds = session.ContractBindOperationForDiagnostics;
         var approvals = (approvalOnClient ? session : serverConnection.Session).RuntimeContext.VersionApprovals;
         var entered = new TaskCompletionSource<(SharpLinkVersionChange Change, CancellationToken Token)>(
             TaskCreationOptions.RunContinuationsAsynchronously);
@@ -96,9 +96,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                    rejected.Peers.Single() is { ActivationSent: false, DeclineReason: SharpLinkVersionDeclineReason.Policy } peer &&
                    peer.Change == proposal && SamePrecommitInventory(published, publicServer.GetLocalVersionInventory()) &&
                    NStudyCount(newType, "Created") == 0 && ReferenceEquals(session, NStudyClientSession(client)) &&
-                   session.CaptureNStudyBinding(a.Contract) == a.BindingId &&
-                   session.CaptureNStudyBinding(b.Contract) == b.BindingId &&
-                   session.NStudyBindOperationForDiagnostics == binds &&
+                   session.CapturePreparedBinding(a.Contract) == a.BindingId &&
+                   session.CapturePreparedBinding(b.Contract) == b.BindingId &&
+                   session.ContractBindOperationForDiagnostics == binds &&
                    await InvokeValueTaskAsync<int>(receiver.Service, contracts.ContractType, "UnaryAsync", 2, ct) == 3,
                 "an expired or failed public approval settles without publishing or retiring either original route");
             trace.Record(waitForTimeout ? "PublicApprovalTimedOutWithoutRetiringR1" : "PublicApprovalFaultRetainsR1", a, b);
@@ -112,12 +112,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             EnsureReplacementReleased(replacement.Replacement, "a fresh approval succeeds after the prior attempt");
             Ensure(resumed.Resumed && resumed.Change.TransitionId > proposal.TransitionId &&
                    ReferenceEquals(session, NStudyClientSession(client)) &&
-                   session.CaptureNStudyBinding(b.Contract) == b.BindingId &&
+                   session.CapturePreparedBinding(b.Contract) == b.BindingId &&
                    await InvokeValueTaskAsync<int>(receiver.Service, contracts.ContractType, "UnaryAsync", 3, ct) == 4 &&
                    await sibling.TouchAsync(2, ct) == 102,
                 "a new transition resumes the original proxy and preserves the unrelated binding");
             trace.Record("PublicApprovalRetryResumesOnlyTheChangedRoute",
-                session.CaptureNStudyRoute(a.Contract).Acknowledgement, b);
+                session.CapturePreparedRoute(a.Contract).Acknowledgement, b);
         }
         finally
         {
@@ -135,7 +135,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var contract = publicClient.GetLocalContract(contracts.ContractAssembly, a.Contract);
         var participant = new SharpLinkVersionParticipant(
             publicServer.GetVersionPeers().Single(), SharpLinkVersionInitiator.Server);
-        var binds = session.NStudyBindOperationForDiagnostics;
+        var binds = session.ContractBindOperationForDiagnostics;
         var overlapDeclined = false;
         Ensure(await InvokeValueTaskAsync<int>(receiver.Service, contracts.ContractType, "UnaryAsync", 1, ct) == 2 &&
                NStudyCount(oldType, "Created") == 1,
@@ -168,12 +168,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var replaced = await replacing;
         Ensure(overlapDeclined, "the nested public call must return the busy-session error to the callback");
         EnsureReplacementReleased(replaced.Replacement, "the original approval does not wait on its own Session");
-        var active = session.CaptureNStudyRoute(a.Contract).Acknowledgement;
+        var active = session.CapturePreparedRoute(a.Contract).Acknowledgement;
         Ensure(joined.Resumed && replaced.Peers.Single() is { ActivationSent: true } activated &&
-               activated.Change == joined.Change && active.Target == server.ReadNStudyTarget(newAssembly, a.Contract) &&
+               activated.Change == joined.Change && active.Target == server.ReadVersionTarget(newAssembly, a.Contract) &&
                ReferenceEquals(session, NStudyClientSession(client)) &&
-               session.NStudyBindOperationForDiagnostics == binds + 1 &&
-               session.CaptureNStudyBinding(b.Contract) == b.BindingId && await sibling.TouchAsync(1, ct) == 101 &&
+               session.ContractBindOperationForDiagnostics == binds + 1 &&
+               session.CapturePreparedBinding(b.Contract) == b.BindingId && await sibling.TouchAsync(1, ct) == 101 &&
                await InvokeValueTaskAsync<int>(receiver.Service, contracts.ContractType, "UnaryAsync", 2, ct) == 3 &&
                NStudyCount(oldType, "Disposed") == 1 && NStudyCount(newType, "Created") == 1,
             "only the original change is published and both routes keep serving on the same Session");
@@ -190,7 +190,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var contract = publicClient.GetLocalContract(contracts.ContractAssembly, a.Contract);
         var participant = new SharpLinkVersionParticipant(
             publicServer.GetVersionPeers().Single(), SharpLinkVersionInitiator.Server);
-        var binds = session.NStudyBindOperationForDiagnostics;
+        var binds = session.ContractBindOperationForDiagnostics;
         var serverCallbackResult = 0;
         var clientCallbackResult = 0;
 
@@ -222,9 +222,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                refusal.Peers.Single() is { ActivationSent: false, DeclineReason: SharpLinkVersionDeclineReason.Policy } peer &&
                peer.Change == declined.Change && NStudyCount(newType, "Created") == 0 &&
                ReferenceEquals(session, NStudyClientSession(client)) &&
-               session.CaptureNStudyBinding(a.Contract) == a.BindingId &&
-               session.CaptureNStudyBinding(b.Contract) == b.BindingId &&
-               session.NStudyBindOperationForDiagnostics == binds,
+               session.CapturePreparedBinding(a.Contract) == a.BindingId &&
+               session.CapturePreparedBinding(b.Contract) == b.BindingId &&
+               session.ContractBindOperationForDiagnostics == binds,
             "the public server callback can await a real sibling RPC and decline without changing either route");
         trace.Record("PublicServerCallbackRpcThenRejectRetainsOriginalRoutes", a, b);
 
@@ -235,13 +235,13 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var joined = await joining;
         var replaced = await replacing;
         EnsureReplacementReleased(replaced.Replacement, "a new attempt succeeds after the explicit policy decline");
-        var current = session.CaptureNStudyRoute(a.Contract).Acknowledgement;
+        var current = session.CapturePreparedRoute(a.Contract).Acknowledgement;
         Ensure(clientCallbackResult == 102 && joined.Resumed && joined.Change.TransitionId > declined.Change.TransitionId &&
                replaced.Peers.Single() is { ActivationSent: true } activated && activated.Change == joined.Change &&
-               current.Target == server.ReadNStudyTarget(newAssembly, a.Contract) &&
+               current.Target == server.ReadVersionTarget(newAssembly, a.Contract) &&
                ReferenceEquals(session, NStudyClientSession(client)) &&
-               session.CaptureNStudyBinding(b.Contract) == b.BindingId &&
-               session.NStudyBindOperationForDiagnostics == binds + 1 &&
+               session.CapturePreparedBinding(b.Contract) == b.BindingId &&
+               session.ContractBindOperationForDiagnostics == binds + 1 &&
                await InvokeValueTaskAsync<int>(receiver.Service, contracts.ContractType, "UnaryAsync", 3, ct) == 4,
             "the public client callback can await a real sibling RPC and resume only the changed route");
         trace.Record("PublicClientCallbackRpcThenApproveResumesChangedRoute", current, b);

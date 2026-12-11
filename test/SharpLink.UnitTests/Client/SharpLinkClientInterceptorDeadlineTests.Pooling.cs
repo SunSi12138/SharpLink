@@ -434,7 +434,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
             interceptor.NextSource = source;
             ambient.Value = "caller-" + i;
             var expectedAmbient = ambient.Value;
-            var invocation = invocations[i] = InvokeUnary(client, SharpLinkClient.NStudyPreparedSite.Unprepared);
+            var invocation = invocations[i] = InvokeUnary(client, SharpLinkClient.PreparedBindingSite.Unprepared);
             Ensure(!invocation.IsCompleted && source.Calls == 1 &&
                 ReferenceEquals(interceptor.ObservedAmbient, expectedAmbient) && ambient.Value == expectedAmbient,
                 "async launch must restore caller context and suspend on the real interceptor source");
@@ -526,7 +526,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
                 : i % 3 == 1
                     ? ValueTask.FromException<SharpLinkClientInvocationResult>(fault)
                     : ValueTask.FromCanceled<SharpLinkClientInvocationResult>(cancellation.Token);
-            results[i] = InvokeUnary(client, SharpLinkClient.NStudyPreparedSite.Unprepared);
+            results[i] = InvokeUnary(client, SharpLinkClient.PreparedBindingSite.Unprepared);
             Ensure(results[i].IsCompleted && inspector.ActiveCallCount == 0,
                 "an already terminal chain must complete logical ownership before public consumption");
         }
@@ -574,7 +574,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
         var expected = Activator.CreateInstance<T>();
         var invocation = client.InvokeUnary(SMethod, in request, RpcEmptyRequestCodec.Instance,
             new ShortCircuitCodec<T>(), metadata: null, cancellationToken: default,
-            SharpLinkClient.NStudyPreparedSite.Unprepared);
+            SharpLinkClient.PreparedBindingSite.Unprepared);
         try
         {
             Ensure(!invocation.IsCompleted && interceptor.Calls == 1,

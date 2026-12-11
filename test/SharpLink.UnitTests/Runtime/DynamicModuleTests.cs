@@ -229,7 +229,7 @@ public class DynamicModuleTests
                 client.RuntimeContext.Codecs.GetCodec<int>(),
                 metadata: null,
                 cancellationToken: default,
-                prepared: SharpLinkClient.NStudyPreparedSite.Unprepared);
+                prepared: SharpLinkClient.PreparedBindingSite.Unprepared);
         }
         catch (SharpLinkException exception)
         {

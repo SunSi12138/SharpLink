@@ -2,15 +2,15 @@ namespace SharpLink.Runtime;
 
 // Private test grammar. Ordinary requests retain a 16-byte prefix but the
 // first eight bytes are a Session BindingId, never a ContractId fallback.
-internal readonly record struct NStudyAuthority(Guid Server, Guid RegistryEpoch, Guid PhysicalSession);
-internal readonly record struct NStudyTarget(Guid Registration, long Publication);
-internal readonly record struct NStudyBind(long Contract, RpcHash128 Hash, NStudyTarget Expected);
-internal enum NStudyBindStatus : long { Bound, Missing, Incompatible, Superseded, Full, Unavailable }
-internal readonly record struct NStudyAck(
-    NStudyBindStatus Status, long Contract, RpcHash128 Hash, NStudyAuthority Authority,
-    long BindingId, NStudyTarget Target);
+internal readonly record struct VersionSessionAuthority(Guid Server, Guid RegistryEpoch, Guid PhysicalSession);
+internal readonly record struct VersionTarget(Guid Registration, long Publication);
+internal readonly record struct ContractBind(long Contract, RpcHash128 Hash, VersionTarget Expected);
+internal enum ContractBindStatus : long { Bound, Missing, Incompatible, Superseded, Full, Unavailable }
+internal readonly record struct ContractBindAck(
+    ContractBindStatus Status, long Contract, RpcHash128 Hash, VersionSessionAuthority Authority,
+    long BindingId, VersionTarget Target);
 
-internal static partial class NStudyWire
+internal static partial class ContractBindingWire
 {
     internal const ushort Minor = ProtocolV2Constants.MinorVersion;
     internal const ProtocolV2FrameType Bind = (ProtocolV2FrameType)244;
@@ -115,7 +115,7 @@ internal static partial class NStudyWire
         writer.Advance(sizeof(long));
     }
 
-    internal static void WriteBind(IBufferWriter<byte> output, in NStudyBind bind)
+    internal static void WriteBind(IBufferWriter<byte> output, in ContractBind bind)
     {
         ValidateContract(bind.Contract, bind.Hash);
         ValidateTarget(bind.Expected);
@@ -125,7 +125,7 @@ internal static partial class NStudyWire
         output.Advance(BindBytes);
     }
 
-    internal static NStudyBind ReadBind(ReadOnlySequence<byte> input)
+    internal static ContractBind ReadBind(ReadOnlySequence<byte> input)
     {
         Span<byte> bytes = stackalloc byte[BindBytes];
         ReadFixed(input, bytes);
@@ -134,7 +134,7 @@ internal static partial class NStudyWire
         return new(cid, hash, expected);
     }
 
-    internal static void WriteAck(IBufferWriter<byte> output, in NStudyAck ack)
+    internal static void WriteAck(IBufferWriter<byte> output, in ContractBindAck ack)
     {
         ValidateAck(ack);
         var bytes = output.GetSpan(AckBytes)[..AckBytes];
@@ -148,27 +148,27 @@ internal static partial class NStudyWire
         output.Advance(AckBytes);
     }
 
-    internal static NStudyAck ReadAck(ReadOnlySequence<byte> input)
+    internal static ContractBindAck ReadAck(ReadOnlySequence<byte> input)
     {
         Span<byte> bytes = stackalloc byte[AckBytes];
         ReadFixed(input, bytes);
         var (cid, hash) = ReadContract(bytes[8..]);
-        var ack = new NStudyAck((NStudyBindStatus)BinaryPrimitives.ReadInt64LittleEndian(bytes),
+        var ack = new ContractBindAck((ContractBindStatus)BinaryPrimitives.ReadInt64LittleEndian(bytes),
             cid, hash, new(new Guid(bytes[32..48]), new Guid(bytes[48..64]), new Guid(bytes[64..80])),
             BinaryPrimitives.ReadInt64LittleEndian(bytes[80..]), ReadTarget(bytes[88..]));
         ValidateAck(ack);
         return ack;
     }
 
-    private static void ValidateAck(in NStudyAck ack)
+    private static void ValidateAck(in ContractBindAck ack)
     {
         ValidateContract(ack.Contract, ack.Hash);
         ValidateTarget(ack.Target);
         if (ack.Authority.Server == Guid.Empty || ack.Authority.RegistryEpoch == Guid.Empty ||
             ack.Authority.PhysicalSession == Guid.Empty ||
-            ack.Status is < NStudyBindStatus.Bound or > NStudyBindStatus.Unavailable)
+            ack.Status is < ContractBindStatus.Bound or > ContractBindStatus.Unavailable)
             throw Invalid("Invalid private Bind acknowledgement identity.");
-        if (ack.Status == NStudyBindStatus.Bound
+        if (ack.Status == ContractBindStatus.Bound
             ? !IsBindingId(ack.BindingId) || ack.Target == default
             : ack.BindingId != 0 || ack.Target != default)
             throw Invalid("Invalid private Bind acknowledgement result.");
@@ -196,20 +196,20 @@ internal static partial class NStudyWire
             throw Invalid("A private Bind requires a nonempty contract identity.");
     }
 
-    private static void WriteTarget(Span<byte> bytes, NStudyTarget target)
+    private static void WriteTarget(Span<byte> bytes, VersionTarget target)
     {
         _ = target.Registration.TryWriteBytes(bytes[..16]);
         BinaryPrimitives.WriteInt64LittleEndian(bytes[16..], target.Publication);
     }
 
-    private static NStudyTarget ReadTarget(ReadOnlySpan<byte> bytes)
+    private static VersionTarget ReadTarget(ReadOnlySpan<byte> bytes)
     {
-        var target = new NStudyTarget(new Guid(bytes[..16]), BinaryPrimitives.ReadInt64LittleEndian(bytes[16..]));
+        var target = new VersionTarget(new Guid(bytes[..16]), BinaryPrimitives.ReadInt64LittleEndian(bytes[16..]));
         ValidateTarget(target);
         return target;
     }
 
-    private static void ValidateTarget(NStudyTarget target)
+    private static void ValidateTarget(VersionTarget target)
     {
         if (target != default && (target.Registration == Guid.Empty || target.Publication <= 0))
             throw Invalid("Invalid exact registration in private Bind.");

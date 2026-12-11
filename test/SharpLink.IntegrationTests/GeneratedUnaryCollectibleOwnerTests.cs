@@ -51,7 +51,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await plugin.GetStaticTask("BlockStarted").WaitAsync(TimeSpan.FromSeconds(5));
             var peer = ServerRegistryTestAccessor.ActiveConnections((SharpLinkServer)harness.Server).Values.Single();
             Ensure(SpinWait.SpinUntil(() => peer.ActiveCalls == 1 &&
-                peer.NStudyBindings.Snapshot().Users == 1 && !call.IsCompleted, TimeSpan.FromSeconds(5)),
+                peer.PreparedBindings.Snapshot().Users == 1 && !call.IsCompleted, TimeSpan.FromSeconds(5)),
                 "real server generated invocation is pending");
         }
         finally { plugin.ReleaseBlock(); }

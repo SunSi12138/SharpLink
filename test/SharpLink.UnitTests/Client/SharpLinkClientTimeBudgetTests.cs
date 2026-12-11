@@ -313,7 +313,7 @@ public class SharpLinkClientTimeBudgetTests
             client.RuntimeContext.Codecs.GetCodec<int>(),
             metadata: null,
             cancellationToken: default,
-            prepared: SharpLinkClient.NStudyPreparedSite.Unprepared);
+            prepared: SharpLinkClient.PreparedBindingSite.Unprepared);
 
         // The dynamic wrapper freezes the logical lifetime at proxy invocation. Let that lifetime
         // expire without running timers, then make the module drain before enumeration. The earlier

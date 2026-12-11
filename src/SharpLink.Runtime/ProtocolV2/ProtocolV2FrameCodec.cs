@@ -114,8 +114,8 @@ public static class ProtocolV2FrameParser
             type = ParseType(typeRaw);
             flags = ParseFlags(flagsRaw);
             ValidateHeader(type, flags, requestId);
-            if (NStudyWire.IsBindingFrame(type))
-                NStudyWire.ValidateLength(type, payloadLength);
+            if (ContractBindingWire.IsBindingFrame(type))
+                ContractBindingWire.ValidateLength(type, payloadLength);
         }
         if (buffer.Length - ProtocolV2Constants.HeaderBytes < payloadLength)
             return false;
@@ -149,16 +149,16 @@ public static class ProtocolV2FrameParser
         (byte)ProtocolV2FrameType.ResponseCompressionPreferenceUpdate => ProtocolV2FrameType.ResponseCompressionPreferenceUpdate,
         (byte)ProtocolV2FrameType.ResponseCompressionPreferenceAck => ProtocolV2FrameType.ResponseCompressionPreferenceAck,
         (byte)ProtocolV2FrameType.SessionRefreshRequested => ProtocolV2FrameType.SessionRefreshRequested,
-        (byte)NStudyWire.Bind => NStudyWire.Bind,
-        (byte)NStudyWire.BindAck => NStudyWire.BindAck,
-        (byte)NStudyWire.Release => NStudyWire.Release,
-        (byte)NStudyWire.Invalidated => NStudyWire.Invalidated,
-        (byte)NStudyWire.OneWayInputRequest => NStudyWire.OneWayInputRequest,
-        (byte)NStudyWire.Coordination => NStudyWire.Coordination,
-        (byte)NStudyWire.InventoryQuery => NStudyWire.InventoryQuery,
-        (byte)NStudyWire.InventoryReply => NStudyWire.InventoryReply,
-        (byte)NStudyWire.TargetDeclaration => NStudyWire.TargetDeclaration,
-        (byte)NStudyWire.TargetDeclarationReply => NStudyWire.TargetDeclarationReply,
+        (byte)ContractBindingWire.Bind => ContractBindingWire.Bind,
+        (byte)ContractBindingWire.BindAck => ContractBindingWire.BindAck,
+        (byte)ContractBindingWire.Release => ContractBindingWire.Release,
+        (byte)ContractBindingWire.Invalidated => ContractBindingWire.Invalidated,
+        (byte)ContractBindingWire.OneWayInputRequest => ContractBindingWire.OneWayInputRequest,
+        (byte)ContractBindingWire.Coordination => ContractBindingWire.Coordination,
+        (byte)ContractBindingWire.InventoryQuery => ContractBindingWire.InventoryQuery,
+        (byte)ContractBindingWire.InventoryReply => ContractBindingWire.InventoryReply,
+        (byte)ContractBindingWire.TargetDeclaration => ContractBindingWire.TargetDeclaration,
+        (byte)ContractBindingWire.TargetDeclarationReply => ContractBindingWire.TargetDeclarationReply,
         _ => throw Violation($"Unknown Protocol v2 frame type {value}.")
     };
 
@@ -183,7 +183,7 @@ public static class ProtocolV2FrameParser
             ProtocolV2FrameType.ContractManifest or
             ProtocolV2FrameType.ResponseCompressionPreferenceUpdate or
             ProtocolV2FrameType.ResponseCompressionPreferenceAck or
-            ProtocolV2FrameType.SessionRefreshRequested or NStudyWire.Release or NStudyWire.Invalidated;
+            ProtocolV2FrameType.SessionRefreshRequested or ContractBindingWire.Release or ContractBindingWire.Invalidated;
         if (controlFrame && requestId != 0)
             throw Violation($"Connection-control frame {type} must use request ID 0.");
         if (!controlFrame && requestId == 0)
@@ -201,7 +201,7 @@ public static class ProtocolV2FrameParser
                                            ProtocolV2FrameFlags.Cancellable |
                                            ProtocolV2FrameFlags.OneWay |
                                            ProtocolV2FrameFlags.HasReturn,
-            NStudyWire.OneWayInputRequest => ProtocolV2FrameFlags.HasTimeBudget |
+            ContractBindingWire.OneWayInputRequest => ProtocolV2FrameFlags.HasTimeBudget |
                                              ProtocolV2FrameFlags.HasMetadata |
                                              ProtocolV2FrameFlags.Compressed |
                                              ProtocolV2FrameFlags.Cancellable |
@@ -237,7 +237,7 @@ public static class ProtocolV2FrameParser
         {
             throw Violation("One-way requests cannot request a return payload.");
         }
-        if (type == NStudyWire.OneWayInputRequest && (flags & ProtocolV2FrameFlags.OneWay) == 0)
+        if (type == ContractBindingWire.OneWayInputRequest && (flags & ProtocolV2FrameFlags.OneWay) == 0)
             throw Violation("A private OneWay input frame must use the OneWay flag.");
     }
 
@@ -272,8 +272,8 @@ public static class ProtocolV2FrameParser
             case ProtocolV2FrameType.Request:
                 ValidateRequestPayload(payload, flags, limits.MaxMetadataBytes);
                 break;
-            case NStudyWire.OneWayInputRequest:
-                _ = NStudyWire.ReadOneWayInputCount(payload);
+            case ContractBindingWire.OneWayInputRequest:
+                _ = ContractBindingWire.ReadOneWayInputCount(payload);
                 ValidateRequestPayload(payload.Slice(1), flags, limits.MaxMetadataBytes);
                 break;
             case ProtocolV2FrameType.Response:
@@ -346,14 +346,14 @@ public static class ProtocolV2FrameParser
             case ProtocolV2FrameType.SessionRefreshRequested:
                 _ = ProtocolV2PayloadCodec.ReadSessionRefreshRequested(payload);
                 break;
-            case NStudyWire.Bind:
-                _ = NStudyWire.ReadBind(payload);
+            case ContractBindingWire.Bind:
+                _ = ContractBindingWire.ReadBind(payload);
                 break;
-            case NStudyWire.BindAck:
-                _ = NStudyWire.ReadAck(payload);
+            case ContractBindingWire.BindAck:
+                _ = ContractBindingWire.ReadAck(payload);
                 break;
-            case NStudyWire.Release:
-                _ = NStudyWire.ReadRelease(payload);
+            case ContractBindingWire.Release:
+                _ = ContractBindingWire.ReadRelease(payload);
                 break;
         }
     }

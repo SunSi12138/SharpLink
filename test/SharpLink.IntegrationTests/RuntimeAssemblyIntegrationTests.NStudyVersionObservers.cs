@@ -11,7 +11,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     [Arguments("shared-memory", "client")]
     [Arguments("shared-memory", "server")]
     public Task NStudyObserverBacklogAndFaultCannotUndoARealSwitch(string transport, string slowSide)
-        => WithNStudyCoordinationPeersAsync(transport, NStudyCoordinationMode.Manual, twoPeers: false,
+        => WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
             (fixture, trace, ct) => VerifyNStudyObserversAsync(fixture, trace, slowSide == "client", ct));
 
     private static async Task VerifyNStudyObserversAsync(
@@ -23,7 +23,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var delivered = new ConcurrentQueue<VersionNotice>();
         var independent = new ConcurrentQueue<VersionNotice>();
-        var priorBind = session.NStudyBindOperationForDiagnostics;
+        var priorBind = session.ContractBindOperationForDiagnostics;
         async ValueTask SlowObserver(VersionNotice notice, CancellationToken token)
         {
             delivered.Enqueue(notice);
@@ -47,11 +47,11 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var fast = slowClient ? server.ConfigureVersionObserverCore(IndependentObserver) :
             client.ConfigureVersionObserverCore(IndependentObserver);
 
-        Task<NStudyClientActivation?> ClientAttempt(bool approve) =>
-            client.NegotiateNStudyReplacementAsync(NStudyInitiator.Server, (_, _) => ValueTask.FromResult(approve), ct);
-        Task<NStudyServerActivation> ServerAttempt() =>
-            server.StageNStudyReplacementAsync(peer, oldAssembly, newAssembly, a1.Contract,
-                NStudyInitiator.Server, static (_, _) => ValueTask.FromResult(true), TimeSpan.FromSeconds(15), ct);
+        Task<ClientVersionActivation?> ClientAttempt(bool approve) =>
+            client.NegotiateVersionReplacementAsync(WireVersionInitiator.Server, (_, _) => ValueTask.FromResult(approve), ct);
+        Task<ServerVersionActivation> ServerAttempt() =>
+            server.StageVersionReplacementAsync(peer, oldAssembly, newAssembly, a1.Contract,
+                WireVersionInitiator.Server, static (_, _) => ValueTask.FromResult(true), TimeSpan.FromSeconds(15), ct);
 
         async Task RefuseAsync()
         {
@@ -60,7 +60,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Ensure(await clientAttempt.WaitAsync(ct) is null, "ordinary Manual approval declines");
             var result = await serverAttempt.WaitAsync(ct);
             Ensure(!result.Replacement.Succeeded && result.Change is not null &&
-                   result.DeclineReason == NStudyDeclineReason.Policy,
+                   result.DeclineReason == WireVersionDeclineReason.Policy,
                 "declined negotiation remains a structured result");
             await WaitForNStudyAsync(() => fast.Snapshot() is { Active: false, Pending: 0 }, ct);
         }
@@ -94,8 +94,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var skippedOnCommit = slowClient ? 2 : 3;
             Ensure(committed.Active && committed.Pending == VersionObservationQueue.Capacity &&
                    committed.Dropped == full.Dropped + skippedOnCommit && delivered.Count == 1 &&
-                   activation.Binding.Target == server.ReadNStudyTarget(newAssembly, a1.Contract) &&
-                   session.NStudyBindOperationForDiagnostics == priorBind + 1 &&
+                   activation.Binding.Target == server.ReadVersionTarget(newAssembly, a1.Contract) &&
+                   session.ContractBindOperationForDiagnostics == priorBind + 1 &&
                    await InvokeValueTaskAsync<int>(receiver.Service, contracts.ContractType, "UnaryAsync", 3, ct) == 4 &&
                    await b.TouchAsync(2, ct) == 102,
                 "actual commit and prepared RPC do not wait for or rely on an observation slot");
@@ -110,14 +110,14 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await WaitForNStudyAsync(() => slow.Snapshot() is { Active: false, Pending: 0, Faults: 1 }, ct);
 
             var observed = delivered.ToArray();
-            var recovered = await client.QueryNStudyRemoteInventoryAsync(ct);
+            var recovered = await client.QueryRemoteVersionInventoryCoreAsync(ct);
             Ensure(observed.Length == VersionObservationQueue.Capacity + 1 &&
                    observed.All(notice => notice.Change != activation.Change) &&
                    observed.Select(notice => notice.Change.Id).SequenceEqual(
                        observed.Select(notice => notice.Change.Id).Order()),
                 "after the observer exception, retained events run in original order; none of the dropped R2 events were delivered");
             Ensure(independent.Any(notice => notice.Kind == VersionNoticeKind.Declined &&
-                       notice.DeclineReason == NStudyDeclineReason.Policy && !notice.LocalPublicationOccurred),
+                       notice.DeclineReason == WireVersionDeclineReason.Policy && !notice.LocalPublicationOccurred),
                 "the independent observer distinguishes refused changes from committed R2");
             Ensure(recovered.Select(a1.Contract).Target == activation.Binding.Target &&
                    ReferenceEquals(session, NStudyClientSession(client)) &&
@@ -139,7 +139,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     [Arguments("client")]
     [Arguments("server")]
     public Task NStudyObserverCanAwaitEndpointStopWithoutSelfJoining(string side)
-        => WithNStudyCoordinationPeersAsync("tcp", NStudyCoordinationMode.Manual, twoPeers: false,
+        => WithNStudyCoordinationPeersAsync("tcp", VersionCoordinationPolicy.Manual, twoPeers: false,
             (fixture, trace, ct) => VerifyNStudyObserverStopAsync(fixture, trace, side == "client", ct));
 
     private static async Task VerifyNStudyObserverStopAsync(
@@ -174,10 +174,10 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
         try
         {
-            var rejected = client.NegotiateNStudyReplacementAsync(NStudyInitiator.Server,
+            var rejected = client.NegotiateVersionReplacementAsync(WireVersionInitiator.Server,
                 static (_, _) => ValueTask.FromResult(false), ct);
-            var replacing = server.StageNStudyReplacementAsync(peer, oldAssembly, newAssembly, a1.Contract,
-                NStudyInitiator.Server, static (_, _) => ValueTask.FromResult(true), TimeSpan.FromSeconds(15), ct);
+            var replacing = server.StageVersionReplacementAsync(peer, oldAssembly, newAssembly, a1.Contract,
+                WireVersionInitiator.Server, static (_, _) => ValueTask.FromResult(true), TimeSpan.FromSeconds(15), ct);
             Ensure(await rejected.WaitAsync(ct) is null && !(await replacing.WaitAsync(ct)).Replacement.Succeeded,
                 "a normal declined transaction is already settled before observer reentry");
             var token = await entered.Task.WaitAsync(ct);

@@ -618,7 +618,7 @@ public partial class SharedMemoryTransportConnectionIntegrationTests
             "explicit preparation of the same handle binds to the replacement server");
 
         int OpenBindings() => ServerRegistryTestAccessor.ActiveConnections((SharpLinkServer)replacement)
-            .Values.Sum(connection => connection.NStudyBindings.Snapshot().Open);
+            .Values.Sum(connection => connection.PreparedBindings.Snapshot().Open);
     }
 
     private static async Task EnsureThrowsSharpLinkFast(Task task, string name,

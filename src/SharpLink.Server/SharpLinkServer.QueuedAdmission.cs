@@ -59,10 +59,10 @@ internal sealed partial class SharpLinkServer
         ProtocolV2FrameFlags flags,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         CancellationToken serverLoopToken,
-        NStudyMethodFacts facts,
+        PreparedMethodFacts facts,
         ServerCallCancellationState callState,
         AdmissionProgram admissionProgram,
-        NStudyServerBindings.Use binding,
+        ServerPreparedBindings.Use binding,
         CancellationToken moduleCancellation)
     {
         var transferred = false;
@@ -123,8 +123,8 @@ internal sealed partial class SharpLinkServer
         CancellationToken serverLoopToken,
         ServerCallCancellationState callState,
         AdmissionProgram admissionProgram,
-        NStudyServerBindings.Use binding,
-        NStudyMethodFacts facts,
+        ServerPreparedBindings.Use binding,
+        PreparedMethodFacts facts,
         CancellationToken moduleCancellation)
     {
         var transferred = false;
@@ -155,7 +155,7 @@ internal sealed partial class SharpLinkServer
                 callState.AttachAdmissionLease(decision.Lease!);
             if (!binding.CanPrepareDispatch())
             {
-                await PublishAdmissionError(connection.Session, requestId, callState, NStudyBindingRetiredError(),
+                await PublishAdmissionError(connection.Session, requestId, callState, PreparedBindingRetiredError(),
                     connection.ConnectionToken).ConfigureAwait(false);
                 return;
             }

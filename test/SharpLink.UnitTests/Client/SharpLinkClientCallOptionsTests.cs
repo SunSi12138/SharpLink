@@ -17,7 +17,7 @@ public class SharpLinkClientCallControlTests
         await using var client = ClientBuilderTestHelper.Build(transport);
 
         var exception = await CaptureSharpLinkException(
-            ClientInvokerTestHelper.InvokeUnaryAsync(client, SharpLinkClient.NStudyPreparedSite.Unprepared));
+            ClientInvokerTestHelper.InvokeUnaryAsync(client, SharpLinkClient.PreparedBindingSite.Unprepared));
         Ensure(exception.Code == SharpLinkErrorCode.Unavailable, "fail-fast error code");
     }
 

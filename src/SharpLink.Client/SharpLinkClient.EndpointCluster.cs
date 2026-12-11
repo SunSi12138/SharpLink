@@ -25,7 +25,7 @@ internal sealed partial class SharpLinkClient
             scoped Span<EndpointRetrySelectionState> retrySelection,
             AttemptOutcomeState? attemptOutcome,
             bool reserveCall = true,
-            NStudyPreparedSite? prepared = null,
+            PreparedBindingSite? prepared = null,
             bool deferAdmissionDenial = false);
         bool TryGetEndpointCandidate(ClientConnection connection, out SharpLinkEndpointCandidate candidate);
         void HandleConnectionFailure(ClientConnection connection, Exception exception);

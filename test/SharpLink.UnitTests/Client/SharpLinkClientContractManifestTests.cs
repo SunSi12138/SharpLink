@@ -168,7 +168,7 @@ public sealed class SharpLinkClientContractManifestTests : SharpLinkMultiCluster
     {
         while (await connection.TryReadNextSentFrameAsync(TimeSpan.FromMilliseconds(50)) is { } frame)
         {
-            Ensure(frame.Header.Type != NStudyWire.Bind && !NStudyWire.IsRequestFrame(frame.Header.Type),
+            Ensure(frame.Header.Type != ContractBindingWire.Bind && !ContractBindingWire.IsRequestFrame(frame.Header.Type),
                 "observing readiness or rejecting a known mismatch must not write Bind or any RPC Request");
         }
     }

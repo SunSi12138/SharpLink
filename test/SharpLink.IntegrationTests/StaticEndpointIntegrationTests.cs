@@ -711,7 +711,7 @@ public sealed partial class StaticEndpointIntegrationTests
         public int Port { get; }
         public ConnectionBehaviorService Service { get; }
         public int OpenBindings => ServerRegistryTestAccessor.ActiveConnections((SharpLinkServer)_server).Values
-            .Sum(connection => connection.NStudyBindings.Snapshot().Open);
+            .Sum(connection => connection.PreparedBindings.Snapshot().Open);
 
         public static Task<TcpServerScope> StartAsync(
             string endpointId = "default",

@@ -17,7 +17,7 @@ internal sealed partial class SharpLinkClient
         // for that one-attempt call.
         var generation = control.RetryGeneration;
         if (generation is { Enabled: false } ||
-            ReferenceEquals(control.SiteForDispatch, NStudyPreparedSite.Unprepared))
+            ReferenceEquals(control.SiteForDispatch, PreparedBindingSite.Unprepared))
             return false;
 
         if (generation is not null)

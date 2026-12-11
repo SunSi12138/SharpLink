@@ -7,7 +7,7 @@ internal sealed partial class SharpLinkServer
 
     // Capture after the selected service registration admitted execution. Later
     // policy edits cannot affect the current call even if legacy middleware suspends.
-    private InvocationMethod CaptureTypedInvocation(in NStudyMethodFacts facts, ServiceRegistration registration,
+    private InvocationMethod CaptureTypedInvocation(in PreparedMethodFacts facts, ServiceRegistration registration,
         out RpcGeneratedMethodExecutor execute)
     {
         var method = facts.Descriptor;
@@ -16,8 +16,8 @@ internal sealed partial class SharpLinkServer
             typed = null;
         execute = typed is not null && !facts.SupportsUnaryInterception
             ? RejectMissingTypedInterception
-            : registration.GetNStudyExecutor(facts.ExecutorSlot);
-        return new InvocationMethod(method, registration.GetNStudyMetricIdentity(facts.ExecutorSlot), typed);
+            : registration.GetPreparedExecutor(facts.ExecutorSlot);
+        return new InvocationMethod(method, registration.GetPreparedMethodMetricIdentity(facts.ExecutorSlot), typed);
     }
 
     // Run inside legacy middleware, so lack of generated support cannot bypass authorization.

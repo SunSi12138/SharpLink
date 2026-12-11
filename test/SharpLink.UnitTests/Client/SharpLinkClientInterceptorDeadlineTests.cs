@@ -36,7 +36,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
             });
 
         var failure = await CaptureSharpLinkException(
-            InvokeUnary(client, SharpLinkClient.NStudyPreparedSite.Unprepared).AsTask());
+            InvokeUnary(client, SharpLinkClient.PreparedBindingSite.Unprepared).AsTask());
 
         Ensure(failure.Code == SharpLinkErrorCode.DeadlineExceeded,
             "a short-circuit result returned after the frozen deadline must be rejected");
@@ -142,7 +142,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
             channel.RuntimeContext.Codecs.GetCodec<int>(),
             metadata: null,
             cancellationToken: default,
-            SharpLinkClient.NStudyPreparedSite.Unprepared);
+            SharpLinkClient.PreparedBindingSite.Unprepared);
         await using var enumerator = stream.GetAsyncEnumerator();
         var moveNext = enumerator.MoveNextAsync().AsTask();
         await Task.Yield();
@@ -213,7 +213,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
                             : TimeSpan.FromSeconds(5));
                         builder.AddInterceptor(interceptor);
                     });
-                    var invocation = InvokeUnary(client, SharpLinkClient.NStudyPreparedSite.Unprepared).AsTask();
+                    var invocation = InvokeUnary(client, SharpLinkClient.PreparedBindingSite.Unprepared).AsTask();
                     var published = false;
                     try
                     {
@@ -321,7 +321,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
                 builder.DisableRequestTimeout();
                 builder.AddInterceptor(interceptor);
             });
-            var invocation = InvokeUnary(client, SharpLinkClient.NStudyPreparedSite.Unprepared).AsTask();
+            var invocation = InvokeUnary(client, SharpLinkClient.PreparedBindingSite.Unprepared).AsTask();
             var published = false;
             try
             {
@@ -414,7 +414,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
             _source.OnCompleted(continuation, state, token, flags);
     }
 
-    private static ValueTask<int> InvokeUnary(SharpLinkClient client, SharpLinkClient.NStudyPreparedSite prepared)
+    private static ValueTask<int> InvokeUnary(SharpLinkClient client, SharpLinkClient.PreparedBindingSite prepared)
     {
         var channel = (SharpLinkClient)client;
         var request = default(RpcEmptyRequest);

@@ -273,11 +273,11 @@ internal sealed partial class SharpLinkClient
         SharpLinkTelemetryDetailMode TelemetryDetailMode = SharpLinkTelemetryDetailMode.Detailed,
         TimeProvider? TimeProvider = null,
         ClientRetryGeneration? RetryGeneration = null,
-        NStudyPreparedSite? PreparedSite = null,
+        PreparedBindingSite? PreparedSite = null,
         PreparedServerOutputLifetime? OutputLifetime = null,
         SharpLinkClientStreamModuleLeaseOwner? InputLifetime = null)
     {
-        internal NStudyPreparedSite SiteForDispatch => PreparedSite ?? NStudyPreparedSite.Unprepared;
+        internal PreparedBindingSite SiteForDispatch => PreparedSite ?? PreparedBindingSite.Unprepared;
         internal RpcGeneratedUnaryInterceptors? TypedInterceptors { get; init; }
     }
 }

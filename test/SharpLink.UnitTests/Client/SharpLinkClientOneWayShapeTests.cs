@@ -38,7 +38,7 @@ public sealed class SharpLinkClientOneWayShapeTests
             method, in request, RpcEmptyRequestCodec.Instance, in streams,
             metadata: null, cancellation.Token, prepared).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         var sent = await transport.Connection.WaitForSentFrame(
-            hasClientStreams ? NStudyWire.OneWayInputRequest : ProtocolV2FrameType.Request).WaitAsync(TimeSpan.FromSeconds(5));
+            hasClientStreams ? ContractBindingWire.OneWayInputRequest : ProtocolV2FrameType.Request).WaitAsync(TimeSpan.FromSeconds(5));
 
         Ensure(probe.Calls == (hasClientStreams ? 1 : 0),
             "only the client-stream shape may invoke the producer");

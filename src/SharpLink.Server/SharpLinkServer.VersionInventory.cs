@@ -2,11 +2,11 @@ namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
 {
-    private NStudyAuthority ReadNStudySessionAuthority(ServerConnectionState connection)
-        => new(_desiredSessionServerInstanceId, _nStudyRegistryEpoch, connection.NStudyPhysicalIdentity);
+    private VersionSessionAuthority ReadVersionSessionAuthority(ServerConnectionState connection)
+        => new(_desiredSessionServerInstanceId, _bindingRegistryEpoch, connection.VersionSessionIdentity);
 
     internal SharpLinkVersionInventory ReadLocalVersionInventory()
-        => CaptureNStudyServerInventory(default, int.MaxValue, peer: null, authenticated: false)
+        => CaptureServerVersionInventory(default, int.MaxValue, peer: null, authenticated: false)
             .ToVersionInventory(remote: false);
 
     internal IReadOnlyList<SharpLinkVersionSession> ReadVersionPeers()
@@ -14,7 +14,7 @@ internal sealed partial class SharpLinkServer
         var peers = new List<SharpLinkVersionSession>();
         foreach (var (_, connection) in _connectionRegistry.EnumerateActiveEntries())
             if (IsVersionPeerReady(connection))
-                peers.Add(NStudyInventorySnapshot.ToVersionSession(ReadNStudySessionAuthority(connection)));
+                peers.Add(WireVersionInventorySnapshot.ToVersionSession(ReadVersionSessionAuthority(connection)));
         return peers.AsReadOnly();
     }
 
@@ -23,7 +23,7 @@ internal sealed partial class SharpLinkServer
     {
         cancellationToken.ThrowIfCancellationRequested();
         var connection = RequireReadyVersionPeer(peer);
-        var snapshot = await QueryNStudyClientInventoryAsync(connection, cancellationToken).ConfigureAwait(false);
+        var snapshot = await QueryClientVersionInventoryCoreAsync(connection, cancellationToken).ConfigureAwait(false);
         if (!IsVersionPeerReady(connection))
             throw VersionPeerUnavailable();
         return snapshot.ToVersionInventory(remote: true);
@@ -32,7 +32,7 @@ internal sealed partial class SharpLinkServer
     private ServerConnectionState RequireReadyVersionPeer(SharpLinkVersionSession peer)
     {
         foreach (var (_, connection) in _connectionRegistry.EnumerateActiveEntries())
-            if (peer == NStudyInventorySnapshot.ToVersionSession(ReadNStudySessionAuthority(connection)) &&
+            if (peer == WireVersionInventorySnapshot.ToVersionSession(ReadVersionSessionAuthority(connection)) &&
                 IsVersionPeerReady(connection))
                 return connection;
         throw VersionPeerUnavailable();
@@ -47,34 +47,34 @@ internal sealed partial class SharpLinkServer
             connection.AuthenticationContext is { } auth && !auth.IsExpired() &&
             _connectionRegistry.TryGetValue(connection.Session.Id, out var current) && ReferenceEquals(current, connection);
 
-    internal Task<NStudyInventorySnapshot> QueryNStudyClientInventoryAsync(ServerConnectionState connection, CancellationToken ct)
+    internal Task<WireVersionInventorySnapshot> QueryClientVersionInventoryCoreAsync(ServerConnectionState connection, CancellationToken ct)
     {
         if (!_connectionRegistry.TryGetValue(connection.Session.Id, out var current) || !ReferenceEquals(current, connection) ||
             connection.LifecycleState != ServerConnectionLifecycleState.Ready ||
             connection.AuthenticationContext is not { } auth || auth.IsExpired())
             throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "No authenticated Ready peer for the private inventory query.");
-        return connection.Session.QueryNStudyClientInventoryAsync(ReadNStudySessionAuthority(connection), ct);
+        return connection.Session.QueryClientVersionInventoryCoreAsync(ReadVersionSessionAuthority(connection), ct);
     }
 
-    private async ValueTask HandleNStudyInventoryAsync(ServerConnectionState connection, ulong operation, CancellationToken ct)
+    private async ValueTask HandleVersionInventoryAsync(ServerConnectionState connection, ulong operation, CancellationToken ct)
     {
         var session = connection.Session;
-        var authority = ReadNStudySessionAuthority(connection);
+        var authority = ReadVersionSessionAuthority(connection);
         var authenticated = connection.AuthenticationContext is { } auth && !auth.IsExpired();
-        var snapshot = CaptureNStudyServerInventory(authority,
-            NStudyWire.GetInventoryCapacity(session.NegotiatedMaxFramePayloadBytes),
+        var snapshot = CaptureServerVersionInventory(authority,
+            ContractBindingWire.GetInventoryCapacity(session.NegotiatedMaxFramePayloadBytes),
             connection, authenticated);
-        using var timer = new CancellationTokenSource(RpcSession.NStudyTimeout, _runtimeContext.TimeProvider);
+        using var timer = new CancellationTokenSource(RpcSession.ContractBindingTimeout, _runtimeContext.TimeProvider);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct, timer.Token);
-        await session.SendNStudyInventoryReplyAsync(operation, snapshot, budget.Token).ConfigureAwait(false);
+        await session.SendVersionInventoryReplyAsync(operation, snapshot, budget.Token).ConfigureAwait(false);
     }
 
-    private NStudyInventorySnapshot CaptureNStudyServerInventory(
-        NStudyAuthority authority, int capacity, ServerConnectionState? peer, bool authenticated)
+    private WireVersionInventorySnapshot CaptureServerVersionInventory(
+        VersionSessionAuthority authority, int capacity, ServerConnectionState? peer, bool authenticated)
     {
-        var status = NStudyInventoryStatus.Unavailable;
+        var status = WireVersionInventoryStatus.Unavailable;
         var revision = 0L;
-        NStudyInventoryEntry[] entries = [];
+        WireVersionInventoryEntry[] entries = [];
         lock (_registryGate)
         {
             if (peer is null
@@ -86,17 +86,17 @@ internal sealed partial class SharpLinkServer
                 var services = Volatile.Read(ref _services);
                 if (services.Count > capacity)
                 {
-                    status = NStudyInventoryStatus.CapacityExceeded;
+                    status = WireVersionInventoryStatus.CapacityExceeded;
                 }
                 else
                 {
-                    status = NStudyInventoryStatus.Current;
-                    entries = new NStudyInventoryEntry[services.Count];
+                    status = WireVersionInventoryStatus.Current;
+                    entries = new WireVersionInventoryEntry[services.Count];
                     var written = 0;
                     foreach (var (id, service) in services)
                     {
                         if (service.AcceptsCalls)
-                            entries[written++] = new(id, service.NStudyContractHash, service.NStudyTarget);
+                            entries[written++] = new(id, service.RegisteredContractFingerprint, service.VersionTarget);
                     }
                     if (written != entries.Length)
                         Array.Resize(ref entries, written);
@@ -104,6 +104,6 @@ internal sealed partial class SharpLinkServer
             }
         }
         Array.Sort(entries, static (left, right) => left.Contract.CompareTo(right.Contract));
-        return new(authority, _nStudyRegistryEpoch, revision, status, entries);
+        return new(authority, _bindingRegistryEpoch, revision, status, entries);
     }
 }

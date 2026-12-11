@@ -148,7 +148,7 @@ public sealed class SharpLinkClientOneWayLeaseTests
     }
 
     private static Task Invoke(
-        SharpLinkClient client, SharpLinkClient.NStudyPreparedSite prepared, ProducerProbe producer, CancellationToken token)
+        SharpLinkClient client, SharpLinkClient.PreparedBindingSite prepared, ProducerProbe producer, CancellationToken token)
     {
         var request = default(RpcEmptyRequest);
         var streams = new GatedProducer(producer);

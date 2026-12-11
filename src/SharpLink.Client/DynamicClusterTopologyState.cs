@@ -190,7 +190,7 @@ internal sealed partial class SharpLinkClient
             };
         }
 
-        public static ClientConnection? SelectConnection(DynamicEndpointState endpoint, bool reserveCall, NStudyPreparedSite? prepared)
+        public static ClientConnection? SelectConnection(DynamicEndpointState endpoint, bool reserveCall, PreparedBindingSite? prepared)
             => EndpointSelectionKernel.SelectConnection(endpoint.ReadyConnections, reserveCall, prepared);
 
         public void Clear()

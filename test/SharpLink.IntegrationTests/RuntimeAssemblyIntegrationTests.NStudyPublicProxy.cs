@@ -48,7 +48,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         await client.ConnectAsync(ct);
         var session = NStudyClientSession(built);
         var peer = NStudyServerConnection(server);
-        Ensure(session.NStudyBindOperationForDiagnostics == 0 && peer.NStudyBindings.Snapshot() == (0, 0, 0) &&
+        Ensure(session.ContractBindOperationForDiagnostics == 0 && peer.PreparedBindings.Snapshot() == (0, 0, 0) &&
                peer.AuthenticationContext?.Subject == "n-validation" &&
                (memory is null ? session.RemoteEndPoint is IPEndPoint : session.Input is SharedMemoryPipeReader),
             "ordinary connect leaves the real authenticated physical Session unbound");
@@ -58,8 +58,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await handle.PrepareAsync(TimeSpan.FromSeconds(5), ct);
         else
             await manual.PrepareAsync(TimeSpan.FromSeconds(5), ct);
-        var binding = session.CaptureNStudyBinding(contract.ContractId);
-        Ensure(session.NStudyBindOperationForDiagnostics == 1 && peer.NStudyBindings.Snapshot() == (1, 0, 0) &&
+        var binding = session.CapturePreparedBinding(contract.ContractId);
+        Ensure(session.ContractBindOperationForDiagnostics == 1 && peer.PreparedBindings.Snapshot() == (1, 0, 0) &&
                observer.Calls.IsEmpty && ReferenceEquals(handle.Service, service),
             "public Prepare installs exactly one route without calling business or replacing the proxy");
         trace.Record("EitherPublicCallerCanPrepareWithoutBusinessWork");
@@ -73,7 +73,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                requestCodec.Writes == 2 && observer.Calls.Select(call => call.Label)
                    .SequenceEqual(["public-proxy", "handwritten-default", "handwritten-per-call"]) &&
                observer.Calls.All(call => call.Method == method && call.HasDeadline) &&
-               session.NStudyBindOperationForDiagnostics == 1 && session.CaptureNStudyBinding(contract.ContractId) == binding,
+               session.ContractBindOperationForDiagnostics == 1 && session.CapturePreparedBinding(contract.ContractId) == binding,
             "one prepared route serves actual generated and handwritten calls with original metadata, method facts and deadline");
         trace.Record("GeneratedAndHandwrittenUseOneExactRouteWithTheirOwnMetadata");
     }

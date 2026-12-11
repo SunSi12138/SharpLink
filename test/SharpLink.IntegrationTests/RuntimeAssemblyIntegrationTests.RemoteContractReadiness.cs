@@ -71,7 +71,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 "UnaryAsync", 6, timeout.Token) == 7,
                 "the new generated proxy calls the replaced service over the original data connection");
             Ensure(ReferenceEquals(dataSession, NStudyClientSession((SharpLinkClient)harness.Client)) &&
-                   dataSession.NStudyBindOperationForDiagnostics == 1,
+                   dataSession.ContractBindOperationForDiagnostics == 1,
                 "release permits one actual Bind on the same data Session");
         }
         finally
@@ -138,7 +138,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                     "UnaryAsync", 4, timeout.Token) == 5,
                 "the public barrier permits a real TCP call without polling or reconnect");
             Ensure(ReferenceEquals(dataSession, NStudyClientSession((SharpLinkClient)harness.Client)) &&
-                   dataSession.NStudyBindOperationForDiagnostics == 1,
+                   dataSession.ContractBindOperationForDiagnostics == 1,
                 "control success did not prepare the data Session; its own readiness enabled its first Bind");
         }
         finally
@@ -216,7 +216,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         {
         }
 
-        Ensure(session.NStudyBindOperationForDiagnostics == 0 && session.NStudyPreparedCount == 0,
+        Ensure(session.ContractBindOperationForDiagnostics == 0 && session.PreparedBindingCount == 0,
             "the compatible data manifest is checked before Bind");
     }
 }

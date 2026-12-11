@@ -84,7 +84,7 @@ public partial class SharpLinkServerInvocationTests
         {
             Ensure(source.IsReadyOwner(), "actual ready path is armed before external completion");
             Ensure(source.Consumptions == 0 && harness.GlobalActiveCalls == 1 &&
-                harness.Connection.NStudyBindings.Snapshot().Users == 1,
+                harness.Connection.PreparedBindings.Snapshot().Users == 1,
                 "source, physical call and binding remain owned");
         }
 
@@ -108,7 +108,7 @@ public partial class SharpLinkServerInvocationTests
         Ensure(!tracing || stopped == 1 && stopAmbientMatches == 1,
             "the original server Activity stops exactly once in the original observer ambient");
         Ensure(harness.GlobalActiveCalls == 0 && harness.Connection.ActiveCalls == 0 &&
-               harness.Connection.NStudyBindings.Snapshot().Users == 0 &&
+               harness.Connection.PreparedBindings.Snapshot().Users == 0 &&
                !harness.Connection.CallCancellations.TryGetValue(746, out _),
             "completion releases all original owners");
         await harness.Session.FlushSendQueueAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
@@ -137,7 +137,7 @@ public partial class SharpLinkServerInvocationTests
         }
         source.Complete();
         Ensure(SpinWait.SpinUntil(() => harness.GlobalActiveCalls == 0 &&
-            harness.Connection.ActiveCalls == 0 && harness.Connection.NStudyBindings.Snapshot().Users == 0,
+            harness.Connection.ActiveCalls == 0 && harness.Connection.PreparedBindings.Snapshot().Users == 0,
             TimeSpan.FromSeconds(5)), "fallback releases original owners");
         Ensure(source.Consumptions == 1 && !harness.Connection.CallCancellations.TryGetValue(747, out _),
             "fallback consumes exactly once");

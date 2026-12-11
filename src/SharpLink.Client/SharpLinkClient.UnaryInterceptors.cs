@@ -11,14 +11,14 @@ internal sealed partial class SharpLinkClient
 
     internal ValueTask<TResponse> InvokeUnary<TRequest, TResponse>(RpcMethodDescriptor method,
         in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
-        SharpLinkMetadata? metadata, CancellationToken cancellationToken, NStudyPreparedSite prepared,
+        SharpLinkMetadata? metadata, CancellationToken cancellationToken, PreparedBindingSite prepared,
         in SharpLinkCallContextValue parent = default, RpcMetricIdentity? metricIdentity = null,
         UnaryModuleLifetime? unaryLifetime = null, TypedInterceptorSelection typedSelection = default)
     {
         ArgumentNullException.ThrowIfNull(requestCodec);
         ArgumentNullException.ThrowIfNull(responseCodec);
         cancellationToken.ThrowIfCancellationRequested();
-        RequireNStudyShape(method);
+        RequirePreparedRpcShape(method);
         var interceptors = CaptureInterceptorGenerationForInvocation();
         var control = ResolveCallControlForInvocation(
             method, metadata, includeClientDefault: true, interceptors, in parent, metricIdentity, typedSelection) with
@@ -30,7 +30,7 @@ internal sealed partial class SharpLinkClient
         if (!telemetryEnabled && control.TypedInterceptors is null && interceptors.Count == 0 && _endpointAdmissionPolicy is null &&
             (!method.IsIdempotent ||
              (control.RetryGeneration is { Enabled: false } &&
-              !ReferenceEquals(control.SiteForDispatch, NStudyPreparedSite.Unprepared))))
+              !ReferenceEquals(control.SiteForDispatch, PreparedBindingSite.Unprepared))))
             return InvokeUnaryCoreAsync(method, request, requestCodec, responseCodec, control, cancellationToken,
                 completeLogicalWithResult: true);
         try

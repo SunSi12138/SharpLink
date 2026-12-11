@@ -21,9 +21,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     {
         var automatic = scenario is "automatic-client" or "automatic-server";
         var clientMode = automatic || scenario == "client-only"
-            ? NStudyCoordinationMode.Automatic : NStudyCoordinationMode.Disabled;
-        var serverMode = automatic ? NStudyCoordinationMode.Automatic : scenario == "server-only"
-            ? NStudyCoordinationMode.Manual : NStudyCoordinationMode.Disabled;
+            ? VersionCoordinationPolicy.Automatic : VersionCoordinationPolicy.Disabled;
+        var serverMode = automatic ? VersionCoordinationPolicy.Automatic : scenario == "server-only"
+            ? VersionCoordinationPolicy.Manual : VersionCoordinationPolicy.Disabled;
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(25));
         var ct = guard.Token;
         var trace = new NStudyTrace(transport);
@@ -45,8 +45,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var port = memoryName is null ? ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port : 0;
         await using var server = (SharpLinkServer)builder.Build();
         await using var client = NewNStudyClient(source, port, memoryName);
-        server.NStudyVersionCoordinationMode = serverMode;
-        client.NStudyVersionCoordinationMode = clientMode;
+        server.VersionCoordinationMode = serverMode;
+        client.VersionCoordinationMode = clientMode;
 
         var path = Path.Combine(Path.GetDirectoryName(contracts.ContractAssembly.Location)!,
             "SharpLink.DynamicPlugin.Services.dll");
@@ -67,14 +67,14 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var (b, bBinding) = await PrepareNStudySiblingAsync(client, bCid, ct);
             var a = CreateNStudyExactGenerated(client, contracts.ContractType);
             var a1 = await a.PrepareExact(new(bBinding.Authority, aCid, manifest.RpcAssemblyHash,
-                server.ReadNStudyTarget(oldAssembly, aCid)), TimeSpan.FromSeconds(5), ct);
+                server.ReadVersionTarget(oldAssembly, aCid)), TimeSpan.FromSeconds(5), ct);
             var connection = NStudyClientConnection(client);
             var peer = NStudyServerConnection(server);
-            Ensure(connection.Session.NStudyHandshakeCoordinationMode == clientMode &&
-                   peer.Session.NStudyHandshakeCoordinationMode == serverMode &&
-                   connection.Session.SupportsNStudyCoordination == automatic &&
-                   peer.Session.SupportsNStudyCoordination == automatic &&
-                   a1.Authority == bBinding.Authority && a1.Authority.PhysicalSession == peer.NStudyPhysicalIdentity &&
+            Ensure(connection.Session.HandshakeVersionCoordinationPolicy == clientMode &&
+                   peer.Session.HandshakeVersionCoordinationPolicy == serverMode &&
+                   connection.Session.SupportsVersionCoordination == automatic &&
+                   peer.Session.SupportsVersionCoordination == automatic &&
+                   a1.Authority == bBinding.Authority && a1.Authority.PhysicalSession == peer.VersionSessionIdentity &&
                    peer.AuthenticationContext?.Subject == "n-validation" &&
                    (memoryName is null ? connection.Session.RemoteEndPoint is IPEndPoint :
                        connection.Session.Input is SharedMemoryPipeReader), "actual handshake captures and intersects local modes");
@@ -105,54 +105,54 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var oldCall = InvokeValueTaskAsync<int>(a, contract, "BlockAsync", ct).AsTask();
         await ReadNStudyTask(oldType, "BlockStarted").WaitAsync(ct);
 
-        await ExpectNStudyCoordinationUnavailableAsync(client.NegotiateNStudyReplacementAsync(
-            NStudyInitiator.Client, approveLocally: null, ct));
-        await ExpectNStudyCoordinationUnavailableAsync(server.StageNStudyReplacementAsync(
-            peer, oldAssembly, newAssembly, a1.Contract, NStudyInitiator.Server, approveLocally: null,
+        await ExpectNStudyCoordinationUnavailableAsync(client.NegotiateVersionReplacementAsync(
+            WireVersionInitiator.Client, approveLocally: null, ct));
+        await ExpectNStudyCoordinationUnavailableAsync(server.StageVersionReplacementAsync(
+            peer, oldAssembly, newAssembly, a1.Contract, WireVersionInitiator.Server, approveLocally: null,
             TimeSpan.FromSeconds(15), ct));
-        Ensure(connection.Session.CaptureNStudyBinding(a1.Contract) == a1.BindingId &&
-               server.ReadNStudyTarget(oldAssembly, a1.Contract) == a1.Target &&
+        Ensure(connection.Session.CapturePreparedBinding(a1.Contract) == a1.BindingId &&
+               server.ReadVersionTarget(oldAssembly, a1.Contract) == a1.Target &&
                NStudyCount(newType, "Created") == 0 && await b.TouchAsync(1, ct) == 101,
             "one side alone cannot opt this Session into version coordination");
         trace.Record("UnnegotiatedCoordinationLeavesBothExistingRoutesUsable", a1, bBinding);
 
         // Changing only application policy cannot manufacture a capability absent
         // from the original handshake, even if both endpoints now want Automatic.
-        client.NStudyVersionCoordinationMode = server.NStudyVersionCoordinationMode = NStudyCoordinationMode.Automatic;
-        await ExpectNStudyCoordinationUnavailableAsync(client.NegotiateNStudyReplacementAsync(
-            NStudyInitiator.Client, approveLocally: null, ct));
-        await ExpectNStudyCoordinationUnavailableAsync(server.StageNStudyReplacementAsync(
-            peer, oldAssembly, newAssembly, a1.Contract, NStudyInitiator.Server, approveLocally: null,
+        client.VersionCoordinationMode = server.VersionCoordinationMode = VersionCoordinationPolicy.Automatic;
+        await ExpectNStudyCoordinationUnavailableAsync(client.NegotiateVersionReplacementAsync(
+            WireVersionInitiator.Client, approveLocally: null, ct));
+        await ExpectNStudyCoordinationUnavailableAsync(server.StageVersionReplacementAsync(
+            peer, oldAssembly, newAssembly, a1.Contract, WireVersionInitiator.Server, approveLocally: null,
             TimeSpan.FromSeconds(15), ct));
-        await ExpectNStudyCoordinationUnavailableAsync(client.DeclareNStudyTargetAsync(contract, ct));
-        Ensure(!connection.Session.SupportsNStudyCoordination && !peer.Session.SupportsNStudyCoordination &&
-               !connection.Session.SupportsNStudyTargetDeclaration && !peer.Session.SupportsNStudyTargetDeclaration &&
-               connection.Session.CaptureNStudyBinding(a1.Contract) == a1.BindingId &&
+        await ExpectNStudyCoordinationUnavailableAsync(client.DeclareVersionTargetCoreAsync(contract, ct));
+        Ensure(!connection.Session.SupportsVersionCoordination && !peer.Session.SupportsVersionCoordination &&
+               !connection.Session.SupportsVersionTargetDeclaration && !peer.Session.SupportsVersionTargetDeclaration &&
+               connection.Session.CapturePreparedBinding(a1.Contract) == a1.BindingId &&
                await b.TouchAsync(4, ct) == 104,
             "live policy enablement cannot grant a missing physical Session capability");
         trace.Record("LivePolicyCannotCreateAnUnnegotiatedCapability", a1, bBinding);
-        client.NStudyVersionCoordinationMode = connection.Session.NStudyHandshakeCoordinationMode;
-        server.NStudyVersionCoordinationMode = peer.Session.NStudyHandshakeCoordinationMode;
+        client.VersionCoordinationMode = connection.Session.HandshakeVersionCoordinationPolicy;
+        server.VersionCoordinationMode = peer.Session.HandshakeVersionCoordinationPolicy;
 
         // Disabled coordination must not suppress a normal local registry
         // retirement or allow later business to reach the old registration.
         var replacing = server.ReplaceAssemblyAsync(oldAssembly, newAssembly, TimeSpan.FromSeconds(15), ct).AsTask();
-        await WaitForNStudyAsync(() => connection.Session.NStudyPreparedCount == 1, ct);
+        await WaitForNStudyAsync(() => connection.Session.PreparedBindingCount == 1, ct);
         Ensure(!replacing.IsCompleted && !oldCall.IsCompleted &&
-               peer.NStudyBindings.Snapshot() == (1, 1, 1) && await b.TouchAsync(2, ct) == 102,
+               peer.PreparedBindings.Snapshot() == (1, 1, 1) && await b.TouchAsync(2, ct) == 102,
             "A's ordinary retirement and B availability are independent of the optional feature");
         trace.Record("OrdinaryRegistryCutStillRetiresOnlyAOnDisabledSession", a1, bBinding);
         var a2 = await preparedA.PrepareExact(new(a1.Authority, a1.Contract, a1.Hash,
-            server.ReadNStudyTarget(newAssembly, a1.Contract)), TimeSpan.FromSeconds(5), ct);
+            server.ReadVersionTarget(newAssembly, a1.Contract)), TimeSpan.FromSeconds(5), ct);
         Ensure(a2.Authority == a1.Authority &&
                await InvokeValueTaskAsync<int>(a, contract, "UnaryAsync", 10, ct) == 11 &&
                NStudyCount(newType, "Created") == 1, "ordinary exact Bind remains available without coordination");
         oldType.GetMethod("ReleaseBlock")!.Invoke(null, null);
         Ensure(await oldCall.WaitAsync(ct) == 42, "R1 still returns in its original registration");
         EnsureReplacementReleased(await replacing.WaitAsync(ct), "ordinary retirement after physical R1 exit");
-        await WaitForNStudyAsync(() => peer.NStudyBindings.Snapshot() == (2, 0, 0), ct);
+        await WaitForNStudyAsync(() => peer.PreparedBindings.Snapshot() == (2, 0, 0), ct);
         Ensure(ReferenceEquals(connection.Session, NStudyClientSession(client)) &&
-               connection.Session.CaptureNStudyBinding(bBinding.Contract) == bBinding.BindingId &&
+               connection.Session.CapturePreparedBinding(bBinding.Contract) == bBinding.BindingId &&
                NStudyCount(oldType, "Disposed") == 1, "original Session and unrelated binding survive");
         trace.Record("OrdinaryExactRebindWorksWithoutCoordination", a1, a2);
     }
@@ -162,7 +162,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     {
         var (server, client, connection, peer, a1, bBinding, preparedA, b,
             oldAssembly, newAssembly, oldType, newType) = fixture;
-        var initiator = scenario == "automatic-client" ? NStudyInitiator.Client : NStudyInitiator.Server;
+        var initiator = scenario == "automatic-client" ? WireVersionInitiator.Client : WireVersionInitiator.Server;
         using var local = PluginBundle.Load($"n-auto-local-{scenario}", loadService: false);
         var input = new NStudyInput();
         try
@@ -182,7 +182,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 TimeSpan.FromSeconds(15), ct).AsTask();
             var newClientModule = GetDynamicModule(client, local.ContractAssembly);
             Ensure(local.ContractType != original.ContractType &&
-                   newClientModule.NStudyRegistration != oldClientModule.NStudyRegistration &&
+                   newClientModule.VersionRegistration != oldClientModule.VersionRegistration &&
                    oldClientModule.State == SharpLinkDynamicModuleState.Draining &&
                    oldClientModule.RemainingStreams == 2 && !localDrain.IsCompleted &&
                    await b.TouchAsync(1, ct) == 101,
@@ -190,18 +190,18 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             trace.Record("ApplicationPublishesNewLocalContractWhileOldDuplexIsActive", a1);
 
             var newProxy = CreateNStudyExactGenerated(client, local.ContractType).Service;
-            var beforeActivation = connection.Session.NStudyBindOperationForDiagnostics;
-            var negotiate = client.NegotiateNStudyReplacementAsync(initiator, approveLocally: null, ct);
-            var replacing = server.StageNStudyReplacementAsync(peer, oldAssembly, newAssembly, a1.Contract,
+            var beforeActivation = connection.Session.ContractBindOperationForDiagnostics;
+            var negotiate = client.NegotiateVersionReplacementAsync(initiator, approveLocally: null, ct);
+            var replacing = server.StageVersionReplacementAsync(peer, oldAssembly, newAssembly, a1.Contract,
                 initiator, approveLocally: null, TimeSpan.FromSeconds(15), ct);
             var activated = await negotiate.WaitAsync(ct) ?? throw new InvalidOperationException("Expected automatic activation.");
             var a2 = activated.Binding;
             Ensure(activated.Change.Initiator == initiator && activated.Change.Original == a1.Target &&
-                   activated.LocalRegistration == newClientModule.NStudyRegistration &&
-                   a2.Authority == a1.Authority && a2.Target == server.ReadNStudyTarget(newAssembly, a1.Contract) &&
-                   connection.Session.CaptureNStudyBinding(bBinding.Contract) == bBinding.BindingId &&
-                   peer.NStudyBindings.Snapshot() == (2, 1, 1) &&
-                   connection.Session.NStudyBindOperationForDiagnostics == beforeActivation + 1,
+                   activated.LocalRegistration == newClientModule.VersionRegistration &&
+                   a2.Authority == a1.Authority && a2.Target == server.ReadVersionTarget(newAssembly, a1.Contract) &&
+                   connection.Session.CapturePreparedBinding(bBinding.Contract) == bBinding.BindingId &&
+                   peer.PreparedBindings.Snapshot() == (2, 1, 1) &&
+                   connection.Session.ContractBindOperationForDiagnostics == beforeActivation + 1,
                 "Automatic binds only the exact locally selected generation");
 
             var payloadType = local.GetContractType("SharpLink.DynamicPlugin.DynamicPayload");
@@ -214,7 +214,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                    await InvokeValueTaskAsync<int>(newProxy, local.ContractType, "UsePayloadAsync", payload, ct) == 14 &&
                    NStudyCount(newType, "Created") == 1 && await b.TouchAsync(2, ct) == 102 &&
                    !oldFlow.IsCompleted && !localDrain.IsCompleted && !replacing.IsCompleted &&
-                   connection.Session.NStudyBindOperationForDiagnostics == beforeActivation + 1,
+                   connection.Session.ContractBindOperationForDiagnostics == beforeActivation + 1,
                 "the actual new nominal type and generated payload Codec call R2 while original R1 and B remain live");
             trace.Record("AutomaticActivatesExactR2UsingNewLocalTypedProxy", a1, a2);
 
@@ -229,11 +229,11 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             EnsureReplacementReleased(await localDrain.WaitAsync(ct), "original client generation drained");
             var final = await replacing.WaitAsync(ct);
             EnsureReplacementReleased(final.Replacement, "original server generation drained");
-            await WaitForNStudyAsync(() => peer.NStudyBindings.Snapshot() == (2, 0, 0) &&
+            await WaitForNStudyAsync(() => peer.PreparedBindings.Snapshot() == (2, 0, 0) &&
                 connection.ActiveCallCount == 0, ct);
             Ensure(oldClientModule.State == SharpLinkDynamicModuleState.Released &&
                    oldClientModule.RemainingStreams == 0 && NStudyCount(oldType, "Disposed") == 1 &&
-                   final.PreparedClientRegistration == newClientModule.NStudyRegistration && input.ExitCount == 1 &&
+                   final.PreparedClientRegistration == newClientModule.VersionRegistration && input.ExitCount == 1 &&
                    ReferenceEquals(connection.Session, NStudyClientSession(client)) && await b.TouchAsync(3, ct) == 103,
                 "original physical owners close once on each side; only the application-selected module became live");
             trace.Record("OldClientAndServerGenerationsDrainOnOriginalSession", a1, a2);
@@ -256,7 +256,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     }
 
     private sealed record NStudyModePeer(SharpLinkServer Server, SharpLinkClient Client,
-        ClientConnection Connection, ServerConnectionState Peer, NStudyAck A, NStudyAck B,
+        ClientConnection Connection, ServerConnectionState Peer, ContractBindAck A, ContractBindAck B,
         NStudyExactGenerated PreparedA, IShutdownCleanupProbe Sibling,
         Assembly OldAssembly, Assembly NewAssembly, Type OldType, Type NewType);
 }

@@ -46,13 +46,13 @@ internal sealed class RpcAllocationBaselineFixture : IAsyncDisposable
             ?.GetValue(server) as ServerConnectionRegistry
             ?? throw new InvalidOperationException("Cannot resolve the server connection registry.");
         _serverConnection = _registry.SnapshotActive().Single();
-        if (selector.ObservedSession is not { } peer || peer.PhysicalSessionId != _serverConnection.NStudyPhysicalIdentity)
+        if (selector.ObservedSession is not { } peer || peer.PhysicalSessionId != _serverConnection.VersionSessionIdentity)
             throw new InvalidOperationException("The ready peers do not identify the same prepared physical Session.");
     }
 
     internal IRpcAllocationBaseline Rpc { get; }
 
-    internal Guid PhysicalSession => _serverConnection.NStudyPhysicalIdentity;
+    internal Guid PhysicalSession => _serverConnection.VersionSessionIdentity;
 
     internal static async Task<RpcAllocationBaselineFixture> CreateAsync(
         int concurrency, bool suspendHandler, bool timed)

@@ -108,8 +108,8 @@ public sealed class DirectionalCreditIntegrationTests
                 selector.TryGetConnection(out var current) && ReferenceEquals(current, clientConnection) &&
                 ReferenceEquals(registry.SnapshotActive().SingleOrDefault(), serverConnection) &&
                 clientConnection.ActiveCallCount == 0 && clientConnection.PendingCalls.ActiveCount == 0 &&
-                clientConnection.PendingCalls.NStudyProducerCount == 0 && serverConnection.ActiveCalls == 0 &&
-                serverConnection.CallCancellations.Count == 0 && serverConnection.NStudyBindings.Snapshot().Users == 0 &&
+                clientConnection.PendingCalls.ActiveInputProducerCount == 0 && serverConnection.ActiveCalls == 0 &&
+                serverConnection.CallCancellations.Count == 0 && serverConnection.PreparedBindings.Snapshot().Users == 0 &&
                 WholeCredit(clientSession, clientFlow) && WholeCredit(serverSession, serverFlow), ct);
             Require(input.Exits == 1, "An early EOF or cancellation did not retire its original input once.");
         }
@@ -186,7 +186,7 @@ public sealed class DirectionalCreditIntegrationTests
         await UntilAsync(() => selector.TryGetConnection(out var current) && ReferenceEquals(current, clientConnection) &&
             ReferenceEquals(registry.SnapshotActive().SingleOrDefault(), serverConnection) &&
             clientConnection.ActiveCallCount == 0 && serverConnection.ActiveCalls == 0 &&
-            serverConnection.CallCancellations.Count == 0 && serverConnection.NStudyBindings.Snapshot().Users == 0 &&
+            serverConnection.CallCancellations.Count == 0 && serverConnection.PreparedBindings.Snapshot().Users == 0 &&
             WholeCredit(clientSession, clientFlow) && WholeCredit(serverSession, serverFlow), ct);
 
         static void ConfigureCredit(SharpLinkRuntimeOptions options)
@@ -273,8 +273,8 @@ public sealed class DirectionalCreditIntegrationTests
             await UntilAsync(() => selector.TryGetConnection(out var current) && ReferenceEquals(current, clientConnection) &&
                 ReferenceEquals(registry.SnapshotActive().SingleOrDefault(), serverConnection) &&
                 clientConnection.ActiveCallCount == 0 && clientConnection.PendingCalls.ActiveCount == 0 &&
-                clientConnection.PendingCalls.NStudyProducerCount == 0 && serverConnection.ActiveCalls == 0 &&
-                serverConnection.CallCancellations.Count == 0 && serverConnection.NStudyBindings.Snapshot().Users == 0 &&
+                clientConnection.PendingCalls.ActiveInputProducerCount == 0 && serverConnection.ActiveCalls == 0 &&
+                serverConnection.CallCancellations.Count == 0 && serverConnection.PreparedBindings.Snapshot().Users == 0 &&
                 WholeCredit(clientSession, clientFlow) && WholeCredit(serverSession, serverFlow), ct);
             Require(left.Exits == 1 && right.Exits == 1, "Named producers did not retire exactly once.");
         }

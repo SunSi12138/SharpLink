@@ -7,7 +7,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     [Arguments("tcp")]
     [Arguments("shared-memory")]
     public Task NStudyLateApplicationApprovalCannotUndoTwoPublishedGenerations(string transport)
-        => WithNStudyCoordinationPeersAsync(transport, NStudyCoordinationMode.Manual, twoPeers: false,
+        => WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
             VerifyNStudyLateApprovalAcrossGenerationsAsync);
 
     private static async Task VerifyNStudyLateApprovalAcrossGenerationsAsync(
@@ -20,7 +20,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var participant = new SharpLinkVersionParticipant(
             server.GetVersionPeers().Single(), SharpLinkVersionInitiator.Server);
         var approvals = session.RuntimeContext.VersionApprovals;
-        var initialBinds = session.NStudyBindOperationForDiagnostics;
+        var initialBinds = session.ContractBindOperationForDiagnostics;
         var entered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
         var answer = new TaskCompletionSource<SharpLinkVersionDecision>(TaskCreationOptions.RunContinuationsAsynchronously);
         var callbackExited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -52,8 +52,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                    { ActivationSent: false, PreparedClientRegistrationId: null } &&
                    refusal.Peers[0].Change == abandoned.Change &&
                    !callbackExited.Task.IsCompleted && approvals.ActiveCount == 1 &&
-                   session.NStudyBindOperationForDiagnostics == initialBinds &&
-                   server.ReadNStudyTarget(oldAssembly, a1.Contract) == a1.Target &&
+                   session.ContractBindOperationForDiagnostics == initialBinds &&
+                   server.ReadVersionTarget(oldAssembly, a1.Contract) == a1.Target &&
                    NStudyCount(newType, "Created") == 0 && await b.TouchAsync(1, ct) == 101,
                 "the expired original attempt leaves R1, no Bind and one real callback still running");
             trace.Record("ExpiredStageLeavesR1AndPhysicalApprovalSlot", a1, b1);
@@ -73,10 +73,10 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var inventory = await client.QueryPeerVersionInventoryAsync(ct);
             Ensure(inventory.Session == participant.Session &&
                    inventory.Registrations.Single(registration => registration.ContractId == a1.Contract) == r3.Change.Candidate &&
-                   !peer.NStudyBindings.HasOpenTarget(a1.Target) && !peer.NStudyBindings.HasOpenTarget(r2.Binding.Target) &&
-                   session.CaptureNStudyBinding(a1.Contract) == r3.Binding.BindingId &&
-                   session.CaptureNStudyBinding(b1.Contract) == b1.BindingId &&
-                   session.NStudyBindOperationForDiagnostics == initialBinds + 2 &&
+                   !peer.PreparedBindings.HasOpenTarget(a1.Target) && !peer.PreparedBindings.HasOpenTarget(r2.Binding.Target) &&
+                   session.CapturePreparedBinding(a1.Contract) == r3.Binding.BindingId &&
+                   session.CapturePreparedBinding(b1.Contract) == b1.BindingId &&
+                   session.ContractBindOperationForDiagnostics == initialBinds + 2 &&
                    ReferenceEquals(session, NStudyClientSession(client)) &&
                    await InvokeValueTaskAsync<int>(a, contracts.ContractType, "UnaryAsync", 4, ct) == 5 &&
                    await b.TouchAsync(3, ct) == 103 &&
@@ -85,8 +85,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await WaitForNStudyAsync(() => CohortPeerDrained(first, NStudyClientConnection(client), 2), ct);
             trace.Record("LateApprovalFreesOnlyItsSlotAndLeavesR3Current", r3.Binding, b1);
 
-            async Task<(SharpLinkVersionChange Change, NStudyAck Binding)> PublishAsync(
-                System.Reflection.Assembly from, System.Reflection.Assembly to, NStudyAck original,
+            async Task<(SharpLinkVersionChange Change, ContractBindAck Binding)> PublishAsync(
+                System.Reflection.Assembly from, System.Reflection.Assembly to, ContractBindAck original,
                 ulong precedingTransition, int value, ulong binds)
             {
                 var joining = client.JoinVersionChangeAsync(local, participant, Approve, ct).AsTask();
@@ -95,7 +95,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 var outcome = await joining.WaitAsync(ct);
                 var replacement = await replacing.WaitAsync(ct);
                 EnsureReplacementReleased(replacement.Replacement, "the former generation retires physically");
-                var active = session.CaptureNStudyRoute(a1.Contract).Acknowledgement;
+                var active = session.CapturePreparedRoute(a1.Contract).Acknowledgement;
                 Ensure(outcome.Resumed && outcome.Change.TransitionId > precedingTransition &&
                        outcome.Change.Current.RegistrationId == original.Target.Registration &&
                        outcome.Change.Candidate.RegistrationId == active.Target.Registration &&
@@ -103,8 +103,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                        outcome.Change.Candidate != outcome.Change.Current &&
                        replacement.Peers.Single() is { ActivationSent: true } activated &&
                        activated.Change == outcome.Change && activated.PreparedClientRegistrationId == outcome.LocalRegistrationId &&
-                       active.Authority == original.Authority && active.Target == server.ReadNStudyTarget(to, a1.Contract) &&
-                       session.NStudyBindOperationForDiagnostics == initialBinds + binds &&
+                       active.Authority == original.Authority && active.Target == server.ReadVersionTarget(to, a1.Contract) &&
+                       session.ContractBindOperationForDiagnostics == initialBinds + binds &&
                        await InvokeValueTaskAsync<int>(a, contracts.ContractType, "UnaryAsync", value, ct) == value + 1,
                     "ordinary fresh approvals and an exact Bind reach only the newly published generation");
                 return (outcome.Change, active);

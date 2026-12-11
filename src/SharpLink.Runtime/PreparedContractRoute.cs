@@ -2,7 +2,7 @@ namespace SharpLink.Runtime;
 
 // The local publisher boundary is the actual prepared-frame append. Retire
 // joins only publishers already admitted there, never a compressor or old call.
-internal sealed class NStudyClientRoute(RpcSession session, NStudyAck ack)
+internal sealed class PreparedContractRoute(RpcSession session, ContractBindAck ack)
 {
     private const int Retired = int.MinValue;
     // The sign bit closes admission; the remaining bits count admitted appends.
@@ -10,9 +10,9 @@ internal sealed class NStudyClientRoute(RpcSession session, NStudyAck ack)
     private TaskCompletionSource? _drained;
 
     internal long Token => ack.BindingId;
-    internal NStudyTarget Target => ack.Target;
+    internal VersionTarget Target => ack.Target;
     internal RpcHash128 Hash => ack.Hash;
-    internal NStudyAck Acknowledgement => ack;
+    internal ContractBindAck Acknowledgement => ack;
 
     // Selection checks a snapshot; only TryEnter grants authority to append.
     // Retire closes that gate and drains the publishers admitted before its cut.

@@ -7,7 +7,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     [Arguments("tcp")]
     [Arguments("shared-memory")]
     public Task NStudyCohortDuplexCancellationDoesNotRetireTheOtherPeer(string transport)
-        => WithNStudyCoordinationPeersAsync(transport, NStudyCoordinationMode.Manual, twoPeers: true,
+        => WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: true,
             VerifyNStudyCohortDuplexAsync);
 
     private static async Task VerifyNStudyCohortDuplexAsync(
@@ -36,29 +36,29 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                    lead.A.Target == follower.A.Target && lead.A.BindingId == follower.A.BindingId &&
                    original.RemainingStreams == 2 && leadInput.Enumerators == 1 && followerInput.Enumerators == 1 &&
                    leadCalls.ActiveCallCount == 1 && followerCalls.ActiveCallCount == 1 &&
-                   lead.ServerConnection.NStudyBindings.Snapshot() == (2, 0, 1) &&
-                   follower.ServerConnection.NStudyBindings.Snapshot() == (2, 0, 1),
+                   lead.ServerConnection.PreparedBindings.Snapshot() == (2, 0, 1) &&
+                   follower.ServerConnection.PreparedBindings.Snapshot() == (2, 0, 1),
                 "two actual Sessions own independent admitted duplexes even with equal binding numbers");
             trace.Record("EqualBindingsKeepTwoIndependentR1DuplexOwners", lead.A, follower.A);
 
-            const NStudyInitiator initiator = NStudyInitiator.Server;
-            var leadBinds = lead.Session.NStudyBindOperationForDiagnostics;
-            var followerBinds = follower.Session.NStudyBindOperationForDiagnostics;
-            static ValueTask<bool> Approve(NStudyChange _, CancellationToken __) => ValueTask.FromResult(true);
-            var join = lead.Client.NegotiateNStudyReplacementAsync(initiator, Approve, ct);
-            var wait = follower.Client.NegotiateNStudyReplacementAsync(initiator, followerDecision.DecideAsync, ct);
-            var replace = server.StageNStudyReplacementOnSessionsAsync(
+            const WireVersionInitiator initiator = WireVersionInitiator.Server;
+            var leadBinds = lead.Session.ContractBindOperationForDiagnostics;
+            var followerBinds = follower.Session.ContractBindOperationForDiagnostics;
+            static ValueTask<bool> Approve(VersionCoordinationChange _, CancellationToken __) => ValueTask.FromResult(true);
+            var join = lead.Client.NegotiateVersionReplacementAsync(initiator, Approve, ct);
+            var wait = follower.Client.NegotiateVersionReplacementAsync(initiator, followerDecision.DecideAsync, ct);
+            var replace = server.StageVersionReplacementOnSessionsAsync(
                 [new(lead.ServerConnection, initiator, Approve), new(follower.ServerConnection, initiator, Approve)],
                 oldAssembly, newAssembly, lead.A.Contract, TimeSpan.FromSeconds(15), ct);
             var followerTicket = await followerDecision.Seen.WaitAsync(ct);
             var activation = await join.WaitAsync(ct) ?? throw new InvalidOperationException("Lead did not resume.");
             var r2 = activation.Binding;
-            await WaitForNStudyAsync(() => follower.Session.NStudyPreparedCount == 1, ct);
+            await WaitForNStudyAsync(() => follower.Session.PreparedBindingCount == 1, ct);
             Ensure(r2.Authority == lead.A.Authority && followerTicket.Authority == follower.A.Authority &&
                    r2.Target == followerTicket.Target && !wait.IsCompleted && !replace.IsCompleted &&
-                   !follower.ServerConnection.Session.MayBindNStudyTarget(r2.Target) &&
-                   lead.Session.NStudyBindOperationForDiagnostics == leadBinds + 1 &&
-                   follower.Session.NStudyBindOperationForDiagnostics == followerBinds &&
+                   !follower.ServerConnection.Session.MayBindVersionTarget(r2.Target) &&
+                   lead.Session.ContractBindOperationForDiagnostics == leadBinds + 1 &&
+                   follower.Session.ContractBindOperationForDiagnostics == followerBinds &&
                    (await CallNStudyInput(lead.Receiver.Service, contract, "duplex", Values(11, 13), ct).WaitAsync(ct))
                        .SequenceEqual([22, 26]) &&
                    NStudyCount(newType, "InputStreamExits") == 1 &&
@@ -68,8 +68,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
             followerDecision.Decline();
             Ensure(await wait.WaitAsync(ct) is null && !followerR1.IsCompleted &&
-                   !follower.ServerConnection.Session.MayBindNStudyTarget(r2.Target) &&
-                   follower.Session.NStudyBindOperationForDiagnostics == followerBinds,
+                   !follower.ServerConnection.Session.MayBindVersionTarget(r2.Target) &&
+                   follower.Session.ContractBindOperationForDiagnostics == followerBinds,
                 "ordinary follower decline adds no R2 binding and does not cancel admitted R1");
 
             var producerToken = leadInput.ProducerToken;
@@ -77,25 +77,25 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             cancelLead.Cancel();
             await ExpectNStudyCallerCancellation(leadR1, cancelLead.Token, ct);
             await leadInput.Disposing.WaitAsync(ct);
-            await WaitForNStudyAsync(() => lead.ServerConnection.NStudyBindings.Snapshot() == (2, 0, 0) &&
+            await WaitForNStudyAsync(() => lead.ServerConnection.PreparedBindings.Snapshot() == (2, 0, 0) &&
                                            original.RemainingStreams == 1, ct);
             Ensure(producerToken.IsCancellationRequested && !handle.IsClosed && leadInput.ExitCount == 0 &&
                    leadCalls.ActiveCallCount == 0 && followerCalls.ActiveCallCount == 1 &&
-                   leadClient.PendingCalls.NStudyProducerCount == 1 && followerClient.PendingCalls.NStudyProducerCount == 1 &&
-                   follower.ServerConnection.NStudyBindings.Snapshot() == (1, 1, 1) &&
+                   leadClient.PendingCalls.ActiveInputProducerCount == 1 && followerClient.PendingCalls.ActiveInputProducerCount == 1 &&
+                   follower.ServerConnection.PreparedBindings.Snapshot() == (1, 1, 1) &&
                    !followerR1.IsCompleted && !replace.IsCompleted && NStudyCount(oldType, "InputStreamExits") == 1 &&
                    await lead.Sibling.TouchAsync(2, ct) == 102 && await follower.Sibling.TouchAsync(2, ct) == 102,
                 "lead cancels logically and remotely, but its producer CTS and the independent follower R1 still have owners");
             trace.Record("LeadCancellationKeepsItsProducerAndTheOtherPeerIndependent", r2, follower.A);
 
             leadInput.ReleaseDisposal();
-            await WaitForNStudyAsync(() => leadClient.PendingCalls.NStudyProducerCount == 0 &&
+            await WaitForNStudyAsync(() => leadClient.PendingCalls.ActiveInputProducerCount == 0 &&
                                            handle.IsClosed && leadInput.ExitCount == 1, ct);
             followerInput.ReleaseItems();
             await followerInput.Disposing.WaitAsync(ct);
             await WaitForNStudyAsync(() => NStudyCount(oldType, "InputItemsConsumed") == 3, ct);
             Ensure(!followerR1.IsCompleted && !replace.IsCompleted && original.RemainingStreams == 1 &&
-                   NStudyCount(oldType, "Disposed") == 0 && follower.ServerConnection.NStudyBindings.Snapshot() == (1, 1, 1),
+                   NStudyCount(oldType, "Disposed") == 0 && follower.ServerConnection.PreparedBindings.Snapshot() == (1, 1, 1),
                 "the follower alone retains the old registration through its own final producer disposal");
             trace.Record("FollowerStillOwnsR1AfterLeadProducerExits", r2, follower.A);
 
@@ -106,7 +106,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var result = await replace.WaitAsync(ct);
             EnsureReplacementReleased(result.Replacement, "old cohort group exits physically");
             Ensure(result.Peers.Count == 2 && result.Peers[0].ActivationSent && !result.Peers[1].ActivationSent &&
-                   result.Peers[1].DeclineReason == NStudyDeclineReason.Policy && !result.Peers[1].Terminated &&
+                   result.Peers[1].DeclineReason == WireVersionDeclineReason.Policy && !result.Peers[1].Terminated &&
                    followerInput.ExitCount == 1 && NStudyCount(oldType, "InputStreamExits") == 2 &&
                    NStudyCount(oldType, "Disposed") == 1 &&
                    await InvokeValueTaskAsync<int>(lead.Receiver.Service, contract, "UnaryAsync", 8, ct) == 9 &&
@@ -127,8 +127,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     }
 
     private static bool CohortPeerDrained(NStudyTestPeer peer, ClientConnection client, int open)
-        => peer.ServerConnection.NStudyBindings.Snapshot() == (open, 0, 0) &&
-           client.PendingCalls.ActiveCount == 0 && client.PendingCalls.NStudyProducerCount == 0 &&
+        => peer.ServerConnection.PreparedBindings.Snapshot() == (open, 0, 0) &&
+           client.PendingCalls.ActiveCount == 0 && client.PendingCalls.ActiveInputProducerCount == 0 &&
            client.ActiveCallCount == 0 && peer.ServerConnection.ActiveCalls == 0 &&
            peer.Session.StreamManager.ActiveStreamCount == 0 &&
            peer.ServerConnection.Session.StreamManager.ActiveStreamCount == 0;

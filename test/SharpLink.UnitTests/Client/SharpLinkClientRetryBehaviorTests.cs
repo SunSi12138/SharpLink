@@ -771,7 +771,7 @@ public sealed class SharpLinkClientRetryBehaviorTests
     {
         var frame = await transport.Connection.WaitForSentFrame(ProtocolV2FrameType.Request)
             .WaitAsync(TimeSpan.FromSeconds(5));
-        Ensure(BinaryPrimitives.ReadInt64LittleEndian(frame.Payload) == NStudyWire.BindingId(slot, 1),
+        Ensure(BinaryPrimitives.ReadInt64LittleEndian(frame.Payload) == ContractBindingWire.BindingId(slot, 1),
             "the selected connection must emit the binding token prepared on that connection");
         return frame.Header;
     }

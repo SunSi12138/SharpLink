@@ -65,12 +65,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var (unrelated, bBinding) = await PrepareNStudySiblingAsync(client, bCid, ct);
             var receiver = CreateNStudyExactGenerated(client, contracts.ContractType);
             var timeout = TimeSpan.FromSeconds(5);
-            var r1 = server.ReadNStudyTarget(oldAssembly, aCid);
+            var r1 = server.ReadVersionTarget(oldAssembly, aCid);
             var a1 = await receiver.PrepareExact(new(bBinding.Authority, aCid, manifest.RpcAssemblyHash, r1), timeout, ct);
             var connection = NStudyClientConnection(client);
             var serverConnection = NStudyServerConnection(server);
             Ensure(a1.Authority == bBinding.Authority && bBinding.Hash == staticManifest.RpcAssemblyHash &&
-                   a1.Authority.PhysicalSession == serverConnection.NStudyPhysicalIdentity &&
+                   a1.Authority.PhysicalSession == serverConnection.VersionSessionIdentity &&
                    serverConnection.AuthenticationContext?.Subject == "n-validation" &&
                    (memoryName is null ? connection.Session.RemoteEndPoint is IPEndPoint :
                        connection.Session.Input is SharedMemoryPipeReader), "normal authenticated physical transport");
@@ -92,7 +92,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 await ExpectNStudyCallerCancellation(ordinaryCancelled, cancel.Token, ct);
                 await cancelledInput.Disposing.WaitAsync(ct);
                 cancelledInput.ReleaseDisposal();
-                await WaitForNStudyAsync(() => kernel.QueuedCalls == 0 && table.NStudyProducerCount == 0 &&
+                await WaitForNStudyAsync(() => kernel.QueuedCalls == 0 && table.ActiveInputProducerCount == 0 &&
                     server.PreAdmissionStreamBytesForDiagnostics == 0, ct);
                 Ensure(cancelledInput.ExitCount == 1 && NStudyCount(oldType, "InputStreamExits") == 0 &&
                        !busy.IsCompleted && await unrelated.TouchAsync(1, ct) == 101,
@@ -114,13 +114,13 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             trace.Record("AdmittedR1ConsumesEarlyInput", a1);
 
             var replacing = server.ReplaceAssemblyAsync(oldAssembly, newAssembly, TimeSpan.FromSeconds(15), ct).AsTask();
-            await WaitForNStudyAsync(() => connection.Session.NStudyPreparedCount == 1, ct);
-            var r2 = server.ReadNStudyTarget(newAssembly, aCid);
+            await WaitForNStudyAsync(() => connection.Session.PreparedBindingCount == 1, ct);
+            var r2 = server.ReadVersionTarget(newAssembly, aCid);
             var a2 = await receiver.PrepareExact(new(a1.Authority, aCid, manifest.RpcAssemblyHash, r2), timeout, ct);
             Ensure(r2.Registration != r1.Registration && a2.Authority == a1.Authority &&
-                   NStudyWire.SlotIndex(a2.BindingId) != NStudyWire.SlotIndex(a1.BindingId) &&
-                   serverConnection.NStudyBindings.Snapshot() == (2, 1, 1) &&
-                   connection.Session.CaptureNStudyBinding(bCid) == bBinding.BindingId &&
+                   ContractBindingWire.SlotIndex(a2.BindingId) != ContractBindingWire.SlotIndex(a1.BindingId) &&
+                   serverConnection.PreparedBindings.Snapshot() == (2, 1, 1) &&
+                   connection.Session.CapturePreparedBinding(bCid) == bBinding.BindingId &&
                    await unrelated.TouchAsync(3, ct) == 103,
                 "old input keeps its exact occupied slot across Replace and B is unaffected");
             trace.Record("R2BindsWhileR1InputStillOwnsItsOldSlot", a1, a2);
@@ -128,7 +128,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             input.ReleaseItems();
             await input.Disposing.WaitAsync(ct);
             Ensure(!replacing.IsCompleted && !call.IsCompleted && NStudyCount(oldType, "Disposed") == 0 &&
-                   NStudyCount(oldType, "InputStreamExits") == 0 && table.NStudyProducerCount == 1 &&
+                   NStudyCount(oldType, "InputStreamExits") == 0 && table.ActiveInputProducerCount == 1 &&
                    oldModule.RemainingStreams == 1 && NStudyCount(newType, "Created") == 0,
                 "the real final producer await keeps R1's receiver and physical ownership live");
             trace.Record("OldOwnersStayLiveDuringProducerCleanup", a1, a2);
@@ -138,8 +138,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Ensure(result.SequenceEqual(shape == "client-stream" ? [10] : new[] { 6, 14 }),
                 "original generated stream data finishes in R1 without rebinding");
             EnsureReplacementReleased(await replacing.WaitAsync(ct), "old physical input stream retired");
-            await WaitForNStudyAsync(() => table.ActiveCount == 0 && table.NStudyProducerCount == 0 &&
-                serverConnection.NStudyBindings.Snapshot() == (2, 0, 0) && kernel.ActivePermits == 0, ct);
+            await WaitForNStudyAsync(() => table.ActiveCount == 0 && table.ActiveInputProducerCount == 0 &&
+                serverConnection.PreparedBindings.Snapshot() == (2, 0, 0) && kernel.ActivePermits == 0, ct);
             Ensure(input.ExitCount == 1 && NStudyCount(oldType, "InputStreamExits") == 1 &&
                    NStudyCount(oldType, "Disposed") == 1, "producer, original handler and old service exit once");
             trace.Record("R1OwnersExitOnceAndResourcesDrain", a1, a2);
@@ -150,8 +150,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                    NStudyCount(newType, "InputStreamExits") == 1 &&
                    ReferenceEquals(connection.Session, NStudyClientSession(client)),
                 "ordinary R2 input also succeeds on the direct admission path on the original Session");
-            await WaitForNStudyAsync(() => table.ActiveCount == 0 && table.NStudyProducerCount == 0 &&
-                serverConnection.NStudyBindings.Snapshot() == (2, 0, 0), ct);
+            await WaitForNStudyAsync(() => table.ActiveCount == 0 && table.ActiveInputProducerCount == 0 &&
+                serverConnection.PreparedBindings.Snapshot() == (2, 0, 0), ct);
             trace.Record("R2DirectInputCompletesOnTheOriginalSession", a2);
 
             using var cancelActive = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -168,16 +168,16 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await activeCancelledInput.Disposing.WaitAsync(ct);
             await WaitForNStudyAsync(() => NStudyCount(newType, "InputStreamExits") == 2 &&
                 !serverConnection.CallCancellations.TryGetValue(activeId, out _), ct);
-            Ensure(table.ActiveCount == 0 && table.NStudyProducerCount == 1 &&
+            Ensure(table.ActiveCount == 0 && table.ActiveInputProducerCount == 1 &&
                    originalToken.IsCancellationRequested && !safeHandle.IsClosed &&
                    handle.WaitOne(0) && activeCancelledInput.ExitCount == 0 &&
                    await unrelated.TouchAsync(4, ct) == 104,
                 "logical cancellation and remote exit do not dispose the original producer CTS or interrupt B");
             trace.Record("ActiveCancellationFinishesLogicallyWhileProducerOwnsItsCts", a2);
             activeCancelledInput.ReleaseDisposal();
-            await WaitForNStudyAsync(() => table.NStudyProducerCount == 0 &&
+            await WaitForNStudyAsync(() => table.ActiveInputProducerCount == 0 &&
                 connection.ActiveCallCount == 0 && serverConnection.ActiveCalls == 0 &&
-                serverConnection.NStudyBindings.Snapshot() == (2, 0, 0) &&
+                serverConnection.PreparedBindings.Snapshot() == (2, 0, 0) &&
                 connection.Session.StreamManager.ActiveStreamCount == 0 &&
                 serverConnection.Session.StreamManager.ActiveStreamCount == 0, ct);
             Ensure(activeCancelledInput.Enumerators == 1 && activeCancelledInput.ExitCount == 1 &&

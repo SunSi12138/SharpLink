@@ -2,34 +2,34 @@ namespace SharpLink.Runtime;
 
 internal sealed partial class RpcSession
 {
-    private ulong _nStudyTargetDeclarationIssued;
-    private ulong _nStudyTargetDeclarationReceived;
-    private PendingNStudyTargetDeclaration? _nStudyTargetDeclaration;
+    private ulong _versionTargetDeclarationIssued;
+    private ulong _versionTargetDeclarationReceived;
+    private PendingVersionTargetDeclaration? _versionTargetDeclaration;
 
-    internal bool SupportsNStudyTargetDeclaration => SupportsNStudyCoordination &&
-        (NegotiatedCapabilities & NStudyWire.TargetDeclarationCapability) != 0;
+    internal bool SupportsVersionTargetDeclaration => SupportsVersionCoordination &&
+        (NegotiatedCapabilities & ContractBindingWire.TargetDeclarationCapability) != 0;
 
-    internal async Task<NStudyTargetDeclarationReply> DeclareNStudyTargetAsync(
-        NStudyTargetDeclaration declaration, CancellationToken cancellationToken)
+    internal async Task<WireVersionTargetDeclarationReply> DeclareVersionTargetCoreAsync(
+        WireVersionTargetDeclaration declaration, CancellationToken cancellationToken)
     {
-        EnsureNStudyReady(RpcSessionRole.Client);
-        if (!SupportsNStudyTargetDeclaration)
+        EnsureContractBindingReady(RpcSessionRole.Client);
+        if (!SupportsVersionTargetDeclaration)
             throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "The peer did not negotiate target declarations.");
         cancellationToken.ThrowIfCancellationRequested();
-        using var timer = new CancellationTokenSource(NStudyTimeout, RuntimeContext.TimeProvider);
+        using var timer = new CancellationTokenSource(ContractBindingTimeout, RuntimeContext.TimeProvider);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(LifetimeToken, timer.Token, cancellationToken);
         var ct = budget.Token;
-        PendingNStudyTargetDeclaration pending;
-        lock (_nStudyGate)
+        PendingVersionTargetDeclaration pending;
+        lock (_preparedBindingGate)
         {
-            if (_nStudyTargetDeclaration is not null)
+            if (_versionTargetDeclaration is not null)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "A target declaration is already pending.");
-            pending = new(checked(++_nStudyTargetDeclarationIssued), declaration);
-            _nStudyTargetDeclaration = pending;
+            pending = new(checked(++_versionTargetDeclarationIssued), declaration);
+            _versionTargetDeclaration = pending;
         }
         try
         {
-            await SendNStudyTargetFrameAsync(pending.Operation, declaration, null, ct).ConfigureAwait(false);
+            await SendVersionTargetFrameAsync(pending.Operation, declaration, null, ct).ConfigureAwait(false);
             var reply = await pending.Completion.Task.WaitAsync(ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
             return reply;
@@ -42,63 +42,63 @@ internal sealed partial class RpcSession
         finally
         {
             // There is no remote grant to unwind. An expired request can ignore its late reply.
-            lock (_nStudyGate)
-                _nStudyTargetDeclaration = null;
+            lock (_preparedBindingGate)
+                _versionTargetDeclaration = null;
         }
     }
 
-    internal void OnNStudyTargetDeclarationReply(ulong operation, ReadOnlySequence<byte> payload)
+    internal void OnVersionTargetDeclarationReply(ulong operation, ReadOnlySequence<byte> payload)
     {
-        ValidateNStudyTargetFrame(RpcSessionRole.Client);
-        lock (_nStudyGate)
+        ValidateVersionTargetFrame(RpcSessionRole.Client);
+        lock (_preparedBindingGate)
         {
-            if (operation == 0 || operation > _nStudyTargetDeclarationIssued)
-                throw InvalidNStudy("The target reply does not match an issued declaration.");
-            if (_nStudyTargetDeclaration is not { } pending || operation != pending.Operation)
+            if (operation == 0 || operation > _versionTargetDeclarationIssued)
+                throw InvalidContractBindingFrame("The target reply does not match an issued declaration.");
+            if (_versionTargetDeclaration is not { } pending || operation != pending.Operation)
                 return;
 
-            var reply = NStudyWire.ReadTargetDeclarationReply(payload);
+            var reply = ContractBindingWire.ReadTargetDeclarationReply(payload);
             if (reply.Declaration != pending.Declaration ||
-                (_nStudyAuthority != default && _nStudyAuthority != reply.Authority))
-                throw InvalidNStudy("The target reply changed the declaration or physical authority.");
-            _nStudyAuthority = reply.Authority;
+                (_versionSessionAuthority != default && _versionSessionAuthority != reply.Authority))
+                throw InvalidContractBindingFrame("The target reply changed the declaration or physical authority.");
+            _versionSessionAuthority = reply.Authority;
             pending.Completion.TrySetResult(reply);
         }
     }
 
-    internal void AcceptNStudyTargetDeclarationOperation(ulong operation)
+    internal void AcceptVersionTargetDeclarationOperation(ulong operation)
     {
-        ValidateNStudyTargetFrame(RpcSessionRole.Server);
-        if (operation <= _nStudyTargetDeclarationReceived)
-            throw InvalidNStudy("The target declaration did not advance on this physical Session.");
-        _nStudyTargetDeclarationReceived = operation;
+        ValidateVersionTargetFrame(RpcSessionRole.Server);
+        if (operation <= _versionTargetDeclarationReceived)
+            throw InvalidContractBindingFrame("The target declaration did not advance on this physical Session.");
+        _versionTargetDeclarationReceived = operation;
     }
 
-    internal ValueTask SendNStudyTargetDeclarationReplyAsync(
-        ulong operation, NStudyTargetDeclarationReply reply, CancellationToken ct)
-        => SendNStudyTargetFrameAsync(operation, reply.Declaration, reply, ct);
+    internal ValueTask SendVersionTargetDeclarationReplyAsync(
+        ulong operation, WireVersionTargetDeclarationReply reply, CancellationToken ct)
+        => SendVersionTargetFrameAsync(operation, reply.Declaration, reply, ct);
 
-    private void ValidateNStudyTargetFrame(RpcSessionRole role)
+    private void ValidateVersionTargetFrame(RpcSessionRole role)
     {
-        EnsureNStudyReady(role);
-        if (!SupportsNStudyTargetDeclaration)
-            throw InvalidNStudy("Target declaration was not negotiated on this physical Session.");
+        EnsureContractBindingReady(role);
+        if (!SupportsVersionTargetDeclaration)
+            throw InvalidContractBindingFrame("Target declaration was not negotiated on this physical Session.");
     }
 
-    private async ValueTask SendNStudyTargetFrameAsync(ulong operation, NStudyTargetDeclaration declaration,
-        NStudyTargetDeclarationReply? response, CancellationToken ct)
+    private async ValueTask SendVersionTargetFrameAsync(ulong operation, WireVersionTargetDeclaration declaration,
+        WireVersionTargetDeclarationReply? response, CancellationToken ct)
     {
         var writer = RentFrameWriter();
         var ownsWriter = true;
         try
         {
-            var type = response.HasValue ? NStudyWire.TargetDeclarationReply : NStudyWire.TargetDeclaration;
+            var type = response.HasValue ? ContractBindingWire.TargetDeclarationReply : ContractBindingWire.TargetDeclaration;
             using (writer.BeginPacketScope(type, ProtocolV2FrameFlags.None, operation))
             {
                 if (response is { } reply)
-                    NStudyWire.WriteTargetDeclarationReply(writer, reply);
+                    ContractBindingWire.WriteTargetDeclarationReply(writer, reply);
                 else
-                    NStudyWire.WriteTargetDeclaration(writer, declaration);
+                    ContractBindingWire.WriteTargetDeclaration(writer, declaration);
             }
             ownsWriter = false;
             await SendPacketAndFlushAsync(writer, ct).ConfigureAwait(false);
@@ -110,11 +110,11 @@ internal sealed partial class RpcSession
         }
     }
 
-    private sealed class PendingNStudyTargetDeclaration(ulong operation, NStudyTargetDeclaration declaration)
+    private sealed class PendingVersionTargetDeclaration(ulong operation, WireVersionTargetDeclaration declaration)
     {
         internal ulong Operation { get; } = operation;
-        internal NStudyTargetDeclaration Declaration { get; } = declaration;
-        internal TaskCompletionSource<NStudyTargetDeclarationReply> Completion { get; } =
+        internal WireVersionTargetDeclaration Declaration { get; } = declaration;
+        internal TaskCompletionSource<WireVersionTargetDeclarationReply> Completion { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 }

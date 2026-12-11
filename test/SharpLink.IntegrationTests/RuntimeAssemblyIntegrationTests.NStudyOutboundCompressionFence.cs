@@ -11,7 +11,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var probe = new NStudyOutboundProbe();
         var sender = new NStudyHeldCompression();
         var decoder = new NStudyCountingCompression();
-        return WithNStudyCoordinationPeersAsync(transport, NStudyCoordinationMode.Manual, twoPeers: false,
+        return WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
             (fixture, trace, ct) => VerifyNStudyCompressionFenceAsync(fixture, trace, probe, sender, decoder, ct),
             factory => new NStudyFenceTransportFactory(factory, probe),
             configureClient: builder => builder
@@ -32,7 +32,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var (server, contracts, oldAssembly, newAssembly, _, _, first, _, _) = fixture;
         var (client, session, peer, a1, b1, receiver, b) = first;
         var a = receiver.Service;
-        var priorBind = session.NStudyBindOperationForDiagnostics;
+        var priorBind = session.ContractBindOperationForDiagnostics;
         var payloadType = contracts.GetContractType("SharpLink.DynamicPlugin.DynamicPayload");
         object Payload()
         {
@@ -55,16 +55,16 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 "the genuine typed old request was encoded and is awaiting the negotiated compressor, not a published head");
             trace.Record("ActualEncodedOldRequestWaitsBeforeOutboundPublication", a1, b1);
 
-            static ValueTask<bool> Approve(NStudyChange _, CancellationToken __) => ValueTask.FromResult(true);
-            var clientAttempt = client.NegotiateNStudyReplacementAsync(NStudyInitiator.Server, Approve, ct);
-            var replacing = server.StageNStudyReplacementAsync(peer, oldAssembly, newAssembly, a1.Contract,
-                NStudyInitiator.Server, Approve, TimeSpan.FromSeconds(15), ct);
+            static ValueTask<bool> Approve(VersionCoordinationChange _, CancellationToken __) => ValueTask.FromResult(true);
+            var clientAttempt = client.NegotiateVersionReplacementAsync(WireVersionInitiator.Server, Approve, ct);
+            var replacing = server.StageVersionReplacementAsync(peer, oldAssembly, newAssembly, a1.Contract,
+                WireVersionInitiator.Server, Approve, TimeSpan.FromSeconds(15), ct);
             var activated = await clientAttempt.WaitAsync(ct) ?? throw new InvalidOperationException("Expected exact activation.");
             EnsureReplacementReleased((await replacing.WaitAsync(ct)).Replacement, "server can retire while unadmitted local payload waits");
-            Ensure(probe.Flushed.Any(frame => frame.Control is { Phase: NStudyPhase.Ready } control &&
+            Ensure(probe.Flushed.Any(frame => frame.Control is { Phase: VersionCoordinationPhase.Ready } control &&
                            control.Change == activated.Change) &&
-                   activated.Binding.Target == server.ReadNStudyTarget(newAssembly, a1.Contract) &&
-                   !withheld.IsCompleted && decoder.Decoded == 0 && session.NStudyBindOperationForDiagnostics == priorBind + 1 &&
+                   activated.Binding.Target == server.ReadVersionTarget(newAssembly, a1.Contract) &&
+                   !withheld.IsCompleted && decoder.Decoded == 0 && session.ContractBindOperationForDiagnostics == priorBind + 1 &&
                    !probe.Flushed.Any(IsCompressedRequest) && await b.TouchAsync(2, ct) == 102,
                 "Ready and activation do not include or wait on the held pre-admission encoded request");
             trace.Record("ExactReadyAndR2WhileOldCompressorStillWaits", a1, activated.Binding);
@@ -84,7 +84,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await WaitForNStudyAsync(() => probe.Flushed.Any(IsCompressedRequest), ct);
             Ensure(newValue == 4108 &&
                    sender.Compressed == 2 && decoder.Decoded == 1 && probe.Flushed.Count(IsCompressedRequest) == 1 &&
-                   session.CaptureNStudyBinding(b1.Contract) == b1.BindingId && await b.TouchAsync(3, ct) == 103 &&
+                   session.CapturePreparedBinding(b1.Contract) == b1.BindingId && await b.TouchAsync(3, ct) == 103 &&
                    ReferenceEquals(session, NStudyClientSession(client)),
                 "the same provider, real output and typed server decoder handle the new exact generation only");
             trace.Record("NewCompressedRequestUsesActualR2AndSameSession", a1, activated.Binding);

@@ -43,7 +43,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var connection = NStudyClientConnection(client);
         var peer = NStudyServerConnection(server);
         var session = connection.Session;
-        var initialBinds = session.NStudyBindOperationForDiagnostics;
+        var initialBinds = session.ContractBindOperationForDiagnostics;
         Ensure(initialBinds == 1 &&
                (memoryName is null ? session.RemoteEndPoint is IPEndPoint : session.Input is SharedMemoryPipeReader),
             "the generated proxy uses the selected actual transport and one prepared binding");
@@ -133,12 +133,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             }
         }
 
-        await WaitForNStudyAsync(() => peer.NStudyBindings.Snapshot() == (1, 0, 0) &&
-            connection.ActiveCallCount == 0 && connection.PendingCalls.NStudyProducerCount == 0 &&
+        await WaitForNStudyAsync(() => peer.PreparedBindings.Snapshot() == (1, 0, 0) &&
+            connection.ActiveCallCount == 0 && connection.PendingCalls.ActiveInputProducerCount == 0 &&
             session.QueuedSendBytes == 0 && session.StreamManager.ActiveStreamCount == 0 &&
             peer.Session.StreamManager.ActiveStreamCount == 0, ct);
         Ensure(ReferenceEquals(NStudyClientConnection(client), connection) &&
-               session.NStudyBindOperationForDiagnostics == initialBinds, "neither load shape reconnects or implicitly prepares");
+               session.ContractBindOperationForDiagnostics == initialBinds, "neither load shape reconnects or implicitly prepares");
     }
 }
 

@@ -1,30 +1,30 @@
 namespace SharpLink.Runtime;
 
-internal static class NStudyVersionProjection
+internal static class VersionCoordinationProjection
 {
-    internal static NStudyCoordinationMode ToMode(SharpLinkVersionCoordinationMode mode)
+    internal static VersionCoordinationPolicy ToMode(SharpLinkVersionCoordinationMode mode)
         => mode switch
         {
-            SharpLinkVersionCoordinationMode.Disabled => NStudyCoordinationMode.Disabled,
-            SharpLinkVersionCoordinationMode.Manual => NStudyCoordinationMode.Manual,
-            SharpLinkVersionCoordinationMode.Automatic => NStudyCoordinationMode.Automatic,
+            SharpLinkVersionCoordinationMode.Disabled => VersionCoordinationPolicy.Disabled,
+            SharpLinkVersionCoordinationMode.Manual => VersionCoordinationPolicy.Manual,
+            SharpLinkVersionCoordinationMode.Automatic => VersionCoordinationPolicy.Automatic,
             _ => throw new ArgumentOutOfRangeException(nameof(mode))
         };
 
-    internal static NStudyInitiator ToInitiator(SharpLinkVersionInitiator initiator)
+    internal static WireVersionInitiator ToInitiator(SharpLinkVersionInitiator initiator)
         => initiator switch
         {
-            SharpLinkVersionInitiator.Client => NStudyInitiator.Client,
-            SharpLinkVersionInitiator.Server => NStudyInitiator.Server,
+            SharpLinkVersionInitiator.Client => WireVersionInitiator.Client,
+            SharpLinkVersionInitiator.Server => WireVersionInitiator.Server,
             _ => throw new ArgumentOutOfRangeException(nameof(initiator))
         };
 
-    internal static Func<NStudyChange, CancellationToken, ValueTask<SharpLinkVersionDecision>>? ToApproval(
+    internal static Func<VersionCoordinationChange, CancellationToken, ValueTask<SharpLinkVersionDecision>>? ToApproval(
         Func<SharpLinkVersionChange, CancellationToken, ValueTask<SharpLinkVersionDecision>>? approval)
         => approval is null ? null : (change, ct) => approval(ToChange(change), ct);
 
-    internal static Func<NStudyChange, CancellationToken, ValueTask<SharpLinkVersionDecision>>? AdaptApproval(
-        Func<NStudyChange, CancellationToken, ValueTask<bool>>? approval)
+    internal static Func<VersionCoordinationChange, CancellationToken, ValueTask<SharpLinkVersionDecision>>? AdaptApproval(
+        Func<VersionCoordinationChange, CancellationToken, ValueTask<bool>>? approval)
         => approval is null ? null : async (change, ct) => await approval(change, ct).ConfigureAwait(false)
             ? SharpLinkVersionDecision.Approve : SharpLinkVersionDecision.Reject;
 
@@ -33,53 +33,53 @@ internal static class NStudyVersionProjection
     {
         ArgumentNullException.ThrowIfNull(observer);
         return (notice, ct) => observer(new(
-            notice.Kind == VersionNoticeKind.Declined && notice.DeclineReason == NStudyDeclineReason.PolicyDeferred
+            notice.Kind == VersionNoticeKind.Declined && notice.DeclineReason == WireVersionDeclineReason.PolicyDeferred
                 ? SharpLinkVersionChangeStage.Deferred : ToStage(notice.Kind), ToChange(notice.Change),
             notice.LocalPublicationOccurred, ToDeclineReason(notice.DeclineReason)), ct);
     }
 
-    internal static SharpLinkVersionChange ToChange(NStudyChange change)
-        => new(change.Id, NStudyInventorySnapshot.ToVersionSession(change.Authority),
-            change.Initiator == NStudyInitiator.Client ? SharpLinkVersionInitiator.Client : SharpLinkVersionInitiator.Server,
+    internal static SharpLinkVersionChange ToChange(VersionCoordinationChange change)
+        => new(change.Id, WireVersionInventorySnapshot.ToVersionSession(change.Authority),
+            change.Initiator == WireVersionInitiator.Client ? SharpLinkVersionInitiator.Client : SharpLinkVersionInitiator.Server,
             ToRegistration(change.Contract, change.Hash, change.Original),
             ToRegistration(change.Contract, change.Hash, change.Target));
 
-    internal static SharpLinkVersionRegistration ToRegistration(long contract, RpcHash128 hash, NStudyTarget target)
+    internal static SharpLinkVersionRegistration ToRegistration(long contract, RpcHash128 hash, VersionTarget target)
         => new(contract, hash, target.Registration, target.Publication);
 
-    internal static SharpLinkVersionDeclineReason ToDeclineReason(NStudyDeclineReason reason)
+    internal static SharpLinkVersionDeclineReason ToDeclineReason(WireVersionDeclineReason reason)
         => reason switch
         {
-            NStudyDeclineReason.None => SharpLinkVersionDeclineReason.None,
-            NStudyDeclineReason.Policy => SharpLinkVersionDeclineReason.Policy,
-            NStudyDeclineReason.LocalAssetMissing => SharpLinkVersionDeclineReason.MissingLocalRegistration,
-            NStudyDeclineReason.LocalAssetIncompatible => SharpLinkVersionDeclineReason.IncompatibleLocalRegistration,
-            NStudyDeclineReason.SourceUnavailable => SharpLinkVersionDeclineReason.SourceUnavailable,
-            NStudyDeclineReason.CandidateChanged => SharpLinkVersionDeclineReason.CandidateChanged,
-            NStudyDeclineReason.PeerDisabled => SharpLinkVersionDeclineReason.PeerDisabled,
-            NStudyDeclineReason.ApprovalRequired => SharpLinkVersionDeclineReason.ApprovalRequired,
-            NStudyDeclineReason.PeerNotEnrolled => SharpLinkVersionDeclineReason.PeerNotEnrolled,
-            NStudyDeclineReason.PolicyDeferred => SharpLinkVersionDeclineReason.PolicyDeferred,
+            WireVersionDeclineReason.None => SharpLinkVersionDeclineReason.None,
+            WireVersionDeclineReason.Policy => SharpLinkVersionDeclineReason.Policy,
+            WireVersionDeclineReason.LocalAssetMissing => SharpLinkVersionDeclineReason.MissingLocalRegistration,
+            WireVersionDeclineReason.LocalAssetIncompatible => SharpLinkVersionDeclineReason.IncompatibleLocalRegistration,
+            WireVersionDeclineReason.SourceUnavailable => SharpLinkVersionDeclineReason.SourceUnavailable,
+            WireVersionDeclineReason.CandidateChanged => SharpLinkVersionDeclineReason.CandidateChanged,
+            WireVersionDeclineReason.PeerDisabled => SharpLinkVersionDeclineReason.PeerDisabled,
+            WireVersionDeclineReason.ApprovalRequired => SharpLinkVersionDeclineReason.ApprovalRequired,
+            WireVersionDeclineReason.PeerNotEnrolled => SharpLinkVersionDeclineReason.PeerNotEnrolled,
+            WireVersionDeclineReason.PolicyDeferred => SharpLinkVersionDeclineReason.PolicyDeferred,
             _ => throw new ArgumentOutOfRangeException(nameof(reason))
         };
 
-    internal static NStudyDeclineReason FromNonApproval(SharpLinkVersionDecision decision)
-        => decision == SharpLinkVersionDecision.Defer ? NStudyDeclineReason.PolicyDeferred : NStudyDeclineReason.Policy;
+    internal static WireVersionDeclineReason FromNonApproval(SharpLinkVersionDecision decision)
+        => decision == SharpLinkVersionDecision.Defer ? WireVersionDeclineReason.PolicyDeferred : WireVersionDeclineReason.Policy;
 
-    internal static SharpLinkVersionDeclarationResult ToDeclaration(NStudyTargetDeclarationReply reply)
+    internal static SharpLinkVersionDeclarationResult ToDeclaration(WireVersionTargetDeclarationReply reply)
     {
         var declaration = reply.Declaration;
         var status = reply.Status switch
         {
-            NStudyTargetStatus.Missing => SharpLinkVersionDeclarationStatus.Missing,
-            NStudyTargetStatus.Incompatible => SharpLinkVersionDeclarationStatus.Incompatible,
-            NStudyTargetStatus.Disabled => SharpLinkVersionDeclarationStatus.Disabled,
-            NStudyTargetStatus.ApprovalRequired => SharpLinkVersionDeclarationStatus.ApprovalRequired,
-            NStudyTargetStatus.NotReady => SharpLinkVersionDeclarationStatus.NotReady,
-            NStudyTargetStatus.Observed => SharpLinkVersionDeclarationStatus.Observed,
+            WireVersionTargetStatus.Missing => SharpLinkVersionDeclarationStatus.Missing,
+            WireVersionTargetStatus.Incompatible => SharpLinkVersionDeclarationStatus.Incompatible,
+            WireVersionTargetStatus.Disabled => SharpLinkVersionDeclarationStatus.Disabled,
+            WireVersionTargetStatus.ApprovalRequired => SharpLinkVersionDeclarationStatus.ApprovalRequired,
+            WireVersionTargetStatus.NotReady => SharpLinkVersionDeclarationStatus.NotReady,
+            WireVersionTargetStatus.Observed => SharpLinkVersionDeclarationStatus.Observed,
             _ => throw new ArgumentOutOfRangeException(nameof(reply))
         };
-        return new(NStudyInventorySnapshot.ToVersionSession(reply.Authority),
+        return new(WireVersionInventorySnapshot.ToVersionSession(reply.Authority),
             ToRegistration(declaration.Contract, declaration.Hash, declaration.Local), status,
             status == SharpLinkVersionDeclarationStatus.Observed
                 ? ToRegistration(declaration.Contract, declaration.Hash, reply.Target)

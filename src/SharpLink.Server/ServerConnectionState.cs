@@ -62,8 +62,8 @@ internal sealed partial class ServerConnectionState
     }
 
     internal RpcSession Session { get; }
-    internal Guid NStudyPhysicalIdentity { get; } = Guid.NewGuid();
-    internal NStudyServerBindings NStudyBindings { get; } = new();
+    internal Guid VersionSessionIdentity { get; } = Guid.NewGuid();
+    internal ServerPreparedBindings PreparedBindings { get; } = new();
 
     internal IRpcGeneratedServerBridge GeneratedBridge { get; }
 
@@ -375,7 +375,7 @@ internal sealed partial class ServerConnectionState
 
         // The receive loop cannot publish another grant. Drop idle binding references
         // now, even when a retired connection still owns an unrelated physical call.
-        NStudyBindings.Close();
+        PreparedBindings.Close();
 
         try
         {

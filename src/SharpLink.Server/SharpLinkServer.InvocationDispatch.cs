@@ -14,7 +14,7 @@ internal sealed partial class SharpLinkServer
         AdmissionProgram? admissionProgram,
         ServerRequestEnvelope request,
         in DispatchPreparation preparation,
-        NStudyServerBindings.Use binding,
+        ServerPreparedBindings.Use binding,
         ServerCallCancellationState? admittedCallState = null,
         bool admissionGranted = false,
         ServerRetainedAdmissionPayload? retainedAdmissionPayload = null)
@@ -37,7 +37,7 @@ internal sealed partial class SharpLinkServer
         AdmissionProgram? admissionProgram,
         ServerRequestEnvelope request,
         in DispatchPreparation preparation,
-        NStudyServerBindings.Use binding,
+        ServerPreparedBindings.Use binding,
         ref DetachedResponseHandoff handoff,
         ServerCallCancellationState? admittedCallState = null,
         bool admissionGranted = false,
@@ -108,7 +108,7 @@ internal sealed partial class SharpLinkServer
             }
             var facts = preparation.Facts;
             if (!preparation.HasMethod ||
-                !IsSupportedNStudyTwoWayShape(facts.Descriptor, flags))
+                !IsSupportedPreparedTwoWayShape(facts.Descriptor, flags))
             {
                 return session.SendRpcErrorWithBackpressureAsync(requestId,
                     new SharpLinkException(SharpLinkErrorCode.Unimplemented,
@@ -262,7 +262,7 @@ internal sealed partial class SharpLinkServer
                 if (admittedCallState is not null)
                     ReleasePendingAdmissionState(session, requestCancellationMap, requestId, admittedCallState);
                 return session.SendRpcErrorWithBackpressureAsync(
-                    requestId, NStudyBindingRetiredError(), connection.ConnectionToken);
+                    requestId, PreparedBindingRetiredError(), connection.ConnectionToken);
             }
 
             // This applies only at the direct read-loop entry, never a queued/decode wrapper.
@@ -444,7 +444,7 @@ internal sealed partial class SharpLinkServer
         }
     }
 
-    private static bool IsSupportedNStudyTwoWayShape(RpcMethodDescriptor method, ProtocolV2FrameFlags flags)
+    private static bool IsSupportedPreparedTwoWayShape(RpcMethodDescriptor method, ProtocolV2FrameFlags flags)
     {
         var hasReturn = (flags & ProtocolV2FrameFlags.HasReturn) != 0;
         return method.Kind switch

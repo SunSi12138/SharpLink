@@ -8,13 +8,13 @@ public static class SharpLinkServerVersionCoordinationExtensions
     /// <summary>Sets policy for next attempts and handshakes. The initial mode is Disabled.</summary>
     /// <remarks>Changing mode does not add a capability to an existing session or alter an admitted attempt.</remarks>
     public static void SetVersionCoordinationMode(this ISharpLinkServer server, SharpLinkVersionCoordinationMode mode)
-        => GetBuiltInServer(server).NStudyVersionCoordinationMode = NStudyVersionProjection.ToMode(mode);
+        => GetBuiltInServer(server).VersionCoordinationMode = VersionCoordinationProjection.ToMode(mode);
 
     /// <summary>Registers one endpoint-lifetime, best-effort observer outside RPC and protocol processing.</summary>
     /// <remarks>Notifications can be dropped; read inventory to reconcile. A callback must honor cancellation.</remarks>
     public static void ObserveVersionChanges(this ISharpLinkServer server,
         Func<SharpLinkVersionChangeNotice, CancellationToken, ValueTask> observer)
-        => GetBuiltInServer(server).ConfigureVersionObserverCore(NStudyVersionProjection.ToObserver(observer));
+        => GetBuiltInServer(server).ConfigureVersionObserverCore(VersionCoordinationProjection.ToObserver(observer));
 
     /// <summary>Stages and negotiates replacement of an installed assembly group with an application-provided assembly.</summary>
     /// <remarks>

@@ -57,11 +57,11 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var clientOriginal = client.GetLocalVersionInventory();
         var originalA = serverOriginal.Registrations.Single(x => x.ContractId == aId);
         var localA = clientOriginal.Registrations.Single(x => x.ContractId == aId);
-        var oldAToken = old.Session.CaptureNStudyBinding(aId);
-        var oldBToken = old.Session.CaptureNStudyBinding(bId);
-        Ensure(oldPeer.AuthenticationContext?.Subject == "n-validation" && oldPeer.NStudyPhysicalIdentity == original.PhysicalSessionId &&
-               old.Session.NStudyHandshakeCoordinationMode == NStudyCoordinationMode.Manual &&
-               old.Session.SupportsNStudyOfferAdmission && old.Session.NegotiatedMaxFramePayloadBytes > 128 * 1024 &&
+        var oldAToken = old.Session.CapturePreparedBinding(aId);
+        var oldBToken = old.Session.CapturePreparedBinding(bId);
+        Ensure(oldPeer.AuthenticationContext?.Subject == "n-validation" && oldPeer.VersionSessionIdentity == original.PhysicalSessionId &&
+               old.Session.HandshakeVersionCoordinationPolicy == VersionCoordinationPolicy.Manual &&
+               old.Session.SupportsVersionOfferAdmission && old.Session.NegotiatedMaxFramePayloadBytes > 128 * 1024 &&
                (shm is null ? old.Session.RemoteEndPoint is IPEndPoint : old.Session.Input is SharedMemoryPipeReader),
             "genuine authenticated physical Manual Session");
         var started = new TaskCompletionSource<(SharpLinkVersionChange Change, long Started)>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -91,7 +91,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                    NStudyCount(abandoned.ServiceType, "Created") == 0 &&
                    SamePrecommitInventory(serverOriginal, server.GetLocalVersionInventory()) &&
                    SamePrecommitInventory(clientOriginal, client.GetLocalVersionInventory()) &&
-                   old.Session.CaptureNStudyBinding(aId) == oldAToken && old.Session.CaptureNStudyBinding(bId) == oldBToken &&
+                   old.Session.CapturePreparedBinding(aId) == oldAToken && old.Session.CapturePreparedBinding(bId) == oldBToken &&
                    await localLoad.Call("UnaryAsync", 7, ct) == 8 && await b.Service.TouchAsync(7, ct) == 107,
                 "admitted Manual callback, not committed; original published A and B still usable");
             PrecommitEvent(new
@@ -122,7 +122,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Ensure(freshSession.PhysicalSessionId != original.PhysicalSessionId && freshSession.ServerInstanceId == original.ServerInstanceId &&
                    freshSession.ServerRegistryEpoch == original.ServerRegistryEpoch && desired.Configuration.MaxFramePayloadBytes == 128 * 1024 &&
                    fresh.Session.NegotiatedMaxFramePayloadBytes == 128 * 1024 && freshPeer.AuthenticationContext?.Subject == "n-validation" &&
-                   freshPeer.NStudyPhysicalIdentity == freshSession.PhysicalSessionId &&
+                   freshPeer.VersionSessionIdentity == freshSession.PhysicalSessionId &&
                    SamePrecommitInventory(serverOriginal, remote) && SamePrecommitInventory(clientOriginal, remoteLocal) &&
                    SamePrecommitInventory(serverOriginal, server.GetLocalVersionInventory()), "new physical Ready without a registry transition");
             string clientOutcome;
@@ -146,7 +146,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Ensure(decisionElapsed < TimeSpan.FromSeconds(3) && !ct.IsCancellationRequested && decisionCancelled && !stopped.Replacement.Succeeded &&
                    stopped.Replacement.Error?.Code == SharpLinkAssemblyRegistrationErrorCode.InvalidObjectState &&
                    report.DeclineReason == SharpLinkVersionDeclineReason.None && !report.ActivationSent && report.Session == original && report.Change == proposed &&
-                   report.PreparedClientRegistrationId is null && !old.Session.NStudyOfferPendingForDiagnostics &&
+                   report.PreparedClientRegistrationId is null && !old.Session.VersionOfferPendingForDiagnostics &&
                    NStudyCount(abandoned.ServiceType, "Created") == 0 &&
                    SamePrecommitInventory(serverOriginal, server.GetLocalVersionInventory()) &&
                    SamePrecommitInventory(clientOriginal, client.GetLocalVersionInventory()),
@@ -179,8 +179,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 localLoad.Proxy.Local, participant, CountStaleVote, ct));
             await ExpectStaleParticipantAsync(() => publicServer.ReplaceAssemblyCoordinatedAsync(
                 sourceService.Assembly, abandoned.Assembly, aId, [participant], bound, CountStaleVote, ct));
-            Ensure(staleVotes == 0 && !fresh.Session.NStudyOfferPendingForDiagnostics &&
-                   fresh.Session.NStudyBindOperationForDiagnostics == 0 &&
+            Ensure(staleVotes == 0 && !fresh.Session.VersionOfferPendingForDiagnostics &&
+                   fresh.Session.ContractBindOperationForDiagnostics == 0 &&
                    SamePrecommitInventory(serverOriginal, server.GetLocalVersionInventory()),
                 "neither public operation moves the retired participant's decision onto the newer connection");
             PrecommitEvent(new
@@ -189,7 +189,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 old = original.PhysicalSessionId,
                 current = freshSession.PhysicalSessionId,
                 votes = staleVotes,
-                freshBinds = fresh.Session.NStudyBindOperationForDiagnostics
+                freshBinds = fresh.Session.ContractBindOperationForDiagnostics
             });
 
             var failedContext = abandoned.Retire();
@@ -198,7 +198,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await ExpectPrecommitUnavailableAsync(() => localLoad.Call("UnaryAsync", 8, ct));
             await ExpectPrecommitUnavailableAsync(() => b.Service.TouchAsync(8, ct));
             var empty = await CombinedCountersAsync("fresh before Prepare", client, fresh, freshPeer, 0, 0, ct);
-            Ensure(fresh.Session.NStudyBindOperationForDiagnostics == 0 && initialHeads == freshPeer.LastAcceptedRequestId,
+            Ensure(fresh.Session.ContractBindOperationForDiagnostics == 0 && initialHeads == freshPeer.LastAcceptedRequestId,
                 "fresh peer does not get grants from a cancelled attempt or inventory");
             PrecommitEvent(new
             {
@@ -209,13 +209,13 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 serverRev = remote.Revision,
                 clientRev = remoteLocal.Revision,
                 failedCollected = !failedContext.IsAlive,
-                bind = fresh.Session.NStudyBindOperationForDiagnostics,
+                bind = fresh.Session.ContractBindOperationForDiagnostics,
                 counts = empty
             });
 
             await b.PrepareAsync(bound, ct);
             await localLoad.Proxy.Prepare(bound, ct);
-            Ensure(fresh.Session.NStudyBindOperationForDiagnostics == 2 && await localLoad.Call("UnaryAsync", 8, ct) == 9 &&
+            Ensure(fresh.Session.ContractBindOperationForDiagnostics == 2 && await localLoad.Call("UnaryAsync", 8, ct) == 9 &&
                    NStudyCount(sourceService.ServiceType, "Created") == 1 && await b.Service.TouchAsync(8, ct) == 108,
                 "explicit Prepare reaches R1 and B again, independently of abandoned vote");
             PrecommitEvent(new
@@ -223,7 +223,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 edge = "OriginalPreparedAgain",
                 session = freshSession.PhysicalSessionId,
                 server = originalA.RegistrationId,
-                bind = fresh.Session.NStudyBindOperationForDiagnostics
+                bind = fresh.Session.ContractBindOperationForDiagnostics
             });
 
             var retryParticipant = new SharpLinkVersionParticipant(freshSession, SharpLinkVersionInitiator.Server);
@@ -248,7 +248,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                    sent.Change == resumed.Change && sent.ActivationSent && sent.PreparedClientRegistrationId == localA.RegistrationId &&
                    retryClientVotes == 1 && retryServerVotes == 1 && NStudyCount(sourceService.ServiceType, "Disposed") == 1 &&
                    await localLoad.Call("UnaryAsync", 9, ct) == 10 && NStudyCount(retry.ServiceType, "Created") == 1 &&
-                   await b.Service.TouchAsync(9, ct) == 109 && fresh.Session.NStudyBindOperationForDiagnostics == 3,
+                   await b.Service.TouchAsync(9, ct) == 109 && fresh.Session.ContractBindOperationForDiagnostics == 3,
                 "even when the transition number repeats, fresh Manual votes belong only to the new physical session");
             var current = await client.QueryPeerVersionInventoryAsync(ct);
             Ensure(current.Session == freshSession && current.Registrations.Contains(resumed.Change.Candidate) &&
@@ -268,7 +268,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 serverVote = retryServerVotes,
                 transition = resumed.Change.TransitionId,
                 originalTransition = proposed.TransitionId,
-                bind = fresh.Session.NStudyBindOperationForDiagnostics,
+                bind = fresh.Session.ContractBindOperationForDiagnostics,
                 counts = settled,
                 inactiveAlcs = 2
             });
@@ -333,9 +333,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var expected = new CombinedCounters(prepared, held, held, prepared, 0, held, 0, false, 0, 0);
         CombinedCounters Read()
         {
-            var (open, retiring, users) = sc.NStudyBindings.Snapshot();
-            return new(open, retiring, users, conn.Session.NStudyPreparedCount, client.NStudyPrepareWaitersForDiagnostics,
-                conn.PendingCalls.ActiveCount, conn.PendingCalls.NStudyProducerCount, conn.Session.NStudyOfferPendingForDiagnostics,
+            var (open, retiring, users) = sc.PreparedBindings.Snapshot();
+            return new(open, retiring, users, conn.Session.PreparedBindingCount, client.ContractPrepareWaitersForDiagnostics,
+                conn.PendingCalls.ActiveCount, conn.PendingCalls.ActiveInputProducerCount, conn.Session.VersionOfferPendingForDiagnostics,
                 conn.Session.StreamManager.ActiveStreamCount, sc.Session.StreamManager.ActiveStreamCount);
         }
         try

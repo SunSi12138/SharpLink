@@ -76,7 +76,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             settings => settings.UseRuntime(options => options.Compression.Providers.Add(sender)));
         var cold = count.PreparedCount;
         Ensure(cold == aContract.Methods.Count &&
-               !RuntimeHelpers.IsReferenceOrContainsReferences<NStudyMethodFacts>(),
+               !RuntimeHelpers.IsReferenceOrContainsReferences<PreparedMethodFacts>(),
             "each registered method is prepared once; the queued facts and executor slot hold no object reference");
         try
         {
@@ -87,10 +87,10 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await aProxy.PrepareAsync(TimeSpan.FromSeconds(5), ct);
             await bProxy.PrepareAsync(TimeSpan.FromSeconds(5), ct);
             var session = NStudyClientSession(client);
-            var aBinding = session.CaptureNStudyRoute(aCid).Acknowledgement;
-            var bBinding = session.CaptureNStudyRoute(bCid).Acknowledgement;
+            var aBinding = session.CapturePreparedRoute(aCid).Acknowledgement;
+            var bBinding = session.CapturePreparedRoute(bCid).Acknowledgement;
             var peer = NStudyServerConnection(server);
-            Ensure(peer.NStudyPhysicalIdentity == aBinding.Authority.PhysicalSession &&
+            Ensure(peer.VersionSessionIdentity == aBinding.Authority.PhysicalSession &&
                    peer.AuthenticationContext?.Subject == "n-validation" &&
                    (memoryName is null ? session.RemoteEndPoint is IPEndPoint : session.Input is SharedMemoryPipeReader),
                 "real Session and generated contract are authenticated");
@@ -132,7 +132,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await a.NotifySampleAsync(5);
             await a.NotifySamplesAsync(FactInput());
             await WaitForNStudyAsync(() => probe.NotifyValue == 5 && probe.NotifyStreamTotal == 23 &&
-                peer.NStudyBindings.Snapshot() == (2, 0, 0) && peer.Session.StreamManager.ActiveStreamCount == 0, ct);
+                peer.PreparedBindings.Snapshot() == (2, 0, 0) && peer.Session.StreamManager.ActiveStreamCount == 0, ct);
 
             foreach (var (name, kind, inputs) in new[]
             {
@@ -171,7 +171,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             {
                 Ensure(error.Message == "Samples are unavailable.", "wire mapping preserves the configured business status");
             }
-            await WaitForNStudyAsync(() => peer.NStudyBindings.Snapshot() == (2, 0, 0), ct);
+            await WaitForNStudyAsync(() => peer.PreparedBindings.Snapshot() == (2, 0, 0), ct);
             Ensure(mapper.Method is { } output && output.ContractId == aCid && output.MethodId == outputId &&
                    output.Kind == RpcMethodKind.ServerStreaming && output.SupportsCancellation &&
                    output == aContract.Methods.Single(item => item.MethodId == outputId).Invocation &&

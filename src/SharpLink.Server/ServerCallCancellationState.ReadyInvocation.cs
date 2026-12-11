@@ -74,7 +74,7 @@ internal sealed partial class ServerCallCancellationState
     internal bool HasReadyInvocationForDiagnostics => _readyConnection is not null;
 
     internal void ObserveReadyInvocation(
-        SharpLinkServer server, ref NStudyServerBindings.Use binding, ref IDisposable? requestScope)
+        SharpLinkServer server, ref ServerPreparedBindings.Use binding, ref IDisposable? requestScope)
     {
         TransferDetachedOwnership(server, ref binding, ref requestScope);
         var invocation = _detachedResponse;

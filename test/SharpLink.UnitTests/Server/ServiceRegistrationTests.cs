@@ -210,9 +210,9 @@ public partial class ServiceRegistrationTests
         var method = typeof(SharpLinkServer).GetMethod(
             "InvokeServiceAsync", BindingFlags.Instance | BindingFlags.NonPublic)
             ?? throw new MissingMethodException(nameof(SharpLinkServer), "InvokeServiceAsync");
-        if (!registration.TryGetNStudyMethod(17, out var facts))
+        if (!registration.TryGetPreparedMethod(17, out var facts))
             throw new InvalidOperationException("the registration must have the prepared method facts");
-        var table = connection.NStudyBindings;
+        var table = connection.PreparedBindings;
         Ensure(table.TryInstall(registration, out var id), "fixture installs the exact service binding");
         try
         {
@@ -274,7 +274,7 @@ public partial class ServiceRegistrationTests
         await using var registration = ServiceRegistration.CreatePerCall(
             typeof(object), new StubMarker(), scopeFactory,
             static _ => throw new InvalidOperationException("activation failed"), disposeService: true, module);
-        var bindings = new NStudyServerBindings();
+        var bindings = new ServerPreparedBindings();
         Ensure(bindings.TryInstall(registration, out var id), "the module is published on this binding");
         Ensure(bindings.TryBorrow(id, out _, out var binding), "the request borrows its exact binding");
         using var bindingUse = binding;
@@ -285,7 +285,7 @@ public partial class ServiceRegistrationTests
         try
         {
             await scopeFactory.Disposing.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            Ensure(module.TryBeginDraining() && bindings.Seal(registration.NStudyTarget),
+            Ensure(module.TryBeginDraining() && bindings.Seal(registration.VersionTarget),
                 "the normal module cut prevents later execution");
             Ensure(module.RemainingCalls == 1 && !module.WaitForDrainAsync().IsCompleted && !failing.IsCompleted,
                 "the failed activation's async scope cleanup still owns the old module");

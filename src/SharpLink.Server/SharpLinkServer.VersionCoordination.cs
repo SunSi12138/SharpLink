@@ -2,27 +2,27 @@ using System.Reflection;
 
 namespace SharpLink.Server;
 
-internal readonly record struct NStudyPeerOffer(ServerConnectionState Peer, NStudyInitiator Initiator,
-    Func<NStudyChange, CancellationToken, ValueTask<SharpLinkVersionDecision>>? DecideLocally)
+internal readonly record struct PeerVersionOffer(ServerConnectionState Peer, WireVersionInitiator Initiator,
+    Func<VersionCoordinationChange, CancellationToken, ValueTask<SharpLinkVersionDecision>>? DecideLocally)
 {
-    internal NStudyPeerOffer(ServerConnectionState peer, NStudyInitiator initiator,
-        Func<NStudyChange, CancellationToken, ValueTask<bool>>? approveLocally)
-        : this(peer, initiator, NStudyVersionProjection.AdaptApproval(approveLocally)) { }
+    internal PeerVersionOffer(ServerConnectionState peer, WireVersionInitiator initiator,
+        Func<VersionCoordinationChange, CancellationToken, ValueTask<bool>>? approveLocally)
+        : this(peer, initiator, VersionCoordinationProjection.AdaptApproval(approveLocally)) { }
 }
-internal readonly record struct NStudyPeerActivation(NStudyChange? Change, Guid ClientRegistration,
-    NStudyDeclineReason DeclineReason, bool ActivationSent, bool Terminated);
-internal readonly record struct NStudyCohortActivation(SharpLinkAssemblyReplacementResult Replacement,
-    IReadOnlyList<NStudyPeerActivation> Peers);
-internal readonly record struct NStudyServerActivation(SharpLinkAssemblyReplacementResult Replacement,
-    NStudyChange? Change, Guid PreparedClientRegistration, NStudyDeclineReason DeclineReason);
+internal readonly record struct PeerVersionActivation(VersionCoordinationChange? Change, Guid ClientRegistration,
+    WireVersionDeclineReason DeclineReason, bool ActivationSent, bool Terminated);
+internal readonly record struct VersionCohortActivation(SharpLinkAssemblyReplacementResult Replacement,
+    IReadOnlyList<PeerVersionActivation> Peers);
+internal readonly record struct ServerVersionActivation(SharpLinkAssemblyReplacementResult Replacement,
+    VersionCoordinationChange? Change, Guid PreparedClientRegistration, WireVersionDeclineReason DeclineReason);
 
 internal sealed partial class SharpLinkServer
 {
-    private volatile NStudyCoordinationMode _nStudyVersionCoordinationMode;
-    internal NStudyCoordinationMode NStudyVersionCoordinationMode
+    private volatile VersionCoordinationPolicy _versionCoordinationMode;
+    internal VersionCoordinationPolicy VersionCoordinationMode
     {
-        get => _nStudyVersionCoordinationMode;
-        set => _nStudyVersionCoordinationMode = value;
+        get => _versionCoordinationMode;
+        set => _versionCoordinationMode = value;
     }
 
     internal VersionObservationQueue ConfigureVersionObserverCore(
@@ -40,57 +40,57 @@ internal sealed partial class SharpLinkServer
         cancellationToken.ThrowIfCancellationRequested();
 
         var selected = new SharpLinkVersionSession[participants.Count];
-        var offers = new NStudyPeerOffer[selected.Length];
-        var approval = NStudyVersionProjection.ToApproval(approveLocally);
+        var offers = new PeerVersionOffer[selected.Length];
+        var approval = VersionCoordinationProjection.ToApproval(approveLocally);
         for (var i = 0; i < offers.Length; i++)
         {
             var participant = participants[i];
             selected[i] = participant.Session;
             offers[i] = new(RequireReadyVersionPeer(participant.Session),
-                NStudyVersionProjection.ToInitiator(participant.Initiator), approval);
+                VersionCoordinationProjection.ToInitiator(participant.Initiator), approval);
         }
-        var result = await StageNStudyReplacementOnSessionsAsync(offers, oldAssembly, newAssembly, contract,
+        var result = await StageVersionReplacementOnSessionsAsync(offers, oldAssembly, newAssembly, contract,
             gracefulTimeout, cancellationToken, publicPolicy: true).ConfigureAwait(false);
         var peers = new SharpLinkVersionPeerResult[selected.Length];
         for (var i = 0; i < peers.Length; i++)
         {
             var peer = result.Peers[i];
-            peers[i] = new(selected[i], peer.Change is { } change ? NStudyVersionProjection.ToChange(change) : null,
-                NStudyVersionProjection.ToDeclineReason(peer.DeclineReason),
+            peers[i] = new(selected[i], peer.Change is { } change ? VersionCoordinationProjection.ToChange(change) : null,
+                VersionCoordinationProjection.ToDeclineReason(peer.DeclineReason),
                 peer.ClientRegistration == Guid.Empty ? null : peer.ClientRegistration, peer.ActivationSent);
         }
         return new(result.Replacement, peers);
     }
 
-    internal async Task<NStudyServerActivation> StageNStudyReplacementAsync(
+    internal async Task<ServerVersionActivation> StageVersionReplacementAsync(
         ServerConnectionState peer,
-        Assembly oldAssembly, Assembly newAssembly, long contract, NStudyInitiator initiator,
-        Func<NStudyChange, CancellationToken, ValueTask<bool>>? approveLocally,
+        Assembly oldAssembly, Assembly newAssembly, long contract, WireVersionInitiator initiator,
+        Func<VersionCoordinationChange, CancellationToken, ValueTask<bool>>? approveLocally,
         TimeSpan gracefulTimeout, CancellationToken cancellationToken)
     {
-        var result = await StageNStudyReplacementOnSessionsAsync([new(peer, initiator, approveLocally)],
+        var result = await StageVersionReplacementOnSessionsAsync([new(peer, initiator, approveLocally)],
             oldAssembly, newAssembly, contract, gracefulTimeout, cancellationToken).ConfigureAwait(false);
         var single = result.Peers[0];
         return new(result.Replacement, single.Change, single.ClientRegistration, single.DeclineReason);
     }
 
-    internal async Task<NStudyCohortActivation> StageNStudyReplacementOnSessionsAsync(
-        IReadOnlyList<NStudyPeerOffer> offers, Assembly oldAssembly, Assembly newAssembly, long contract,
+    internal async Task<VersionCohortActivation> StageVersionReplacementOnSessionsAsync(
+        IReadOnlyList<PeerVersionOffer> offers, Assembly oldAssembly, Assembly newAssembly, long contract,
         TimeSpan gracefulTimeout, CancellationToken cancellationToken, bool publicPolicy = false)
     {
         ValidateReplacementInputs(oldAssembly, newAssembly, gracefulTimeout);
         ArgumentOutOfRangeException.ThrowIfLessThan(offers.Count, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(offers.Count, VersionApprovalScheduler.Capacity);
         cancellationToken.ThrowIfCancellationRequested();
-        var mode = NStudyVersionCoordinationMode;
-        if (publicPolicy && mode == NStudyCoordinationMode.Disabled)
+        var mode = VersionCoordinationMode;
+        if (publicPolicy && mode == VersionCoordinationPolicy.Disabled)
             throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "Local policy disabled version coordination.");
         var clock = _runtimeContext.TimeProvider;
         var controlDeadline = RpcDeadline.Create(VersionApprovalScheduler.ControlTimeout, clock);
         using var controlTimer = new CancellationTokenSource(controlDeadline.GetRemaining(clock), clock);
         using var controlBudget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, controlTimer.Token);
-        var participants = new List<NStudyParticipant>(offers.Count);
-        NStudyServerPreparation? preparation = null;
+        var participants = new List<VersionCoordinationParticipant>(offers.Count);
+        ServerVersionPreparation? preparation = null;
         var completed = false;
         try
         {
@@ -102,8 +102,8 @@ internal sealed partial class SharpLinkServer
                     throw new ArgumentException("A physical Session can participate only once.", nameof(offers));
                 if (!_connectionRegistry.TryGetValue(peer.Session.Id, out var current) || !ReferenceEquals(current, peer))
                     throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The selected data Session is no longer a server peer.");
-                var authority = ReadNStudySessionAuthority(peer);
-                participants.Add(NStudyParticipant.Acquire(offer, authority, mode, _logger, controlDeadline,
+                var authority = ReadVersionSessionAuthority(peer);
+                participants.Add(VersionCoordinationParticipant.Acquire(offer, authority, mode, _logger, controlDeadline,
                     controlBudget.Token, requirePolicyDeferral: publicPolicy));
             }
             // The application names the first peer as the commit authorizer.
@@ -132,19 +132,19 @@ internal sealed partial class SharpLinkServer
         }
     }
 
-    private sealed class NStudyServerPreparation(
-        IReadOnlyList<NStudyParticipant> peers, HashSet<ServerConnectionState> enrolled,
+    private sealed class ServerVersionPreparation(
+        IReadOnlyList<VersionCoordinationParticipant> peers, HashSet<ServerConnectionState> enrolled,
         ServerConnectionRegistry registry, long contract, SharpLinkRuntimeContext context)
     {
-        private NStudyTarget _original;
+        private VersionTarget _original;
         private bool _aborted;
         internal bool Published { get; private set; }
 
         internal bool CanCommit => peers[0].CanContinue && IsCohortStillComplete();
 
         private bool IsCohortStillComplete() => registry.SnapshotActive().All(peer =>
-            !peer.Session.SupportsNStudyCoordination || enrolled.Contains(peer) ||
-            !peer.NStudyBindings.HasOpenTarget(_original));
+            !peer.Session.SupportsVersionCoordination || enrolled.Contains(peer) ||
+            !peer.PreparedBindings.HasOpenTarget(_original));
 
         internal bool TryStage(FrozenDictionary<long, ServiceRegistration> current,
             FrozenDictionary<long, ServiceRegistration> candidate,
@@ -154,7 +154,7 @@ internal sealed partial class SharpLinkServer
                 !ReferenceEquals(before.Module, oldModule) || !candidate.TryGetValue(contract, out var after) ||
                 !ReferenceEquals(after.Module, newModule))
                 return false;
-            _original = before.NStudyTarget;
+            _original = before.VersionTarget;
             if (!IsCohortStillComplete() || peers.Any(static peer => !peer.CanContinue))
                 return false;
             var count = 0;
@@ -163,14 +163,14 @@ internal sealed partial class SharpLinkServer
                 if (!ReferenceEquals(service.Module, oldModule))
                     continue;
                 if (!candidate.TryGetValue(id, out var next) || !ReferenceEquals(next.Module, newModule) ||
-                    next.ContractType != service.ContractType || next.NStudyContractHash != service.NStudyContractHash)
+                    next.ContractType != service.ContractType || next.RegisteredContractFingerprint != service.RegisteredContractFingerprint)
                     return false;
                 count++;
             }
             if (candidate.Values.Count(service => ReferenceEquals(service.Module, newModule)) != count)
                 return false;
             foreach (var peer in peers)
-                peer.Stage(contract, before.NStudyContractHash, _original, after.NStudyTarget);
+                peer.Stage(contract, before.RegisteredContractFingerprint, _original, after.VersionTarget);
             return true;
         }
 
@@ -220,7 +220,7 @@ internal sealed partial class SharpLinkServer
                     continue;
                 var kind = completed && outcome.ActivationSent
                     ? VersionNoticeKind.Completed
-                    : outcome.DeclineReason != NStudyDeclineReason.None
+                    : outcome.DeclineReason != WireVersionDeclineReason.None
                         ? VersionNoticeKind.Declined
                         : VersionNoticeKind.Failed;
                 context.PublishVersionNotice(new(kind, change, Published, outcome.DeclineReason));
@@ -236,32 +236,32 @@ internal sealed partial class SharpLinkServer
         }
     }
 
-    private sealed class NStudyParticipant(
-        NStudyPeerOffer offer, NStudyAuthority authority, ILogger logger, RpcDeadline controlDeadline,
-        RpcSession.NStudyCoordinationScope scope, CancellationTokenSource budget) : IDisposable
+    private sealed class VersionCoordinationParticipant(
+        PeerVersionOffer offer, VersionSessionAuthority authority, ILogger logger, RpcDeadline controlDeadline,
+        RpcSession.VersionCoordinationScope scope, CancellationTokenSource budget) : IDisposable
     {
         private RpcSession Session => offer.Peer.Session;
         private CancellationToken ControlToken => budget.Token;
-        private NStudyChange? _change;
+        private VersionCoordinationChange? _change;
         private bool _declared;
         private bool _remoteEnrollment;
         internal bool OfferAdmitted { get; private set; }
         private Task<bool>? _decision;
         private Guid _clientRegistration;
-        private NStudyDeclineReason _declineReason;
+        private WireVersionDeclineReason _declineReason;
         private bool _activationSent;
         internal bool Terminated { get; private set; }
         internal bool CanContinue => !Terminated && !ControlToken.IsCancellationRequested &&
             offer.Peer.LifecycleState == ServerConnectionLifecycleState.Ready && Session.CanAcceptCalls &&
             offer.Peer.AuthenticationContext is { } authenticated && !authenticated.IsExpired();
-        internal NStudyPeerActivation Outcome => new(_change, _clientRegistration, _declineReason,
+        internal PeerVersionActivation Outcome => new(_change, _clientRegistration, _declineReason,
             _activationSent, Terminated);
 
-        internal static NStudyParticipant Acquire(NStudyPeerOffer offer, NStudyAuthority authority,
-            NStudyCoordinationMode mode, ILogger logger, RpcDeadline controlDeadline, CancellationToken ct,
+        internal static VersionCoordinationParticipant Acquire(PeerVersionOffer offer, VersionSessionAuthority authority,
+            VersionCoordinationPolicy mode, ILogger logger, RpcDeadline controlDeadline, CancellationToken ct,
             bool requirePolicyDeferral)
         {
-            var scope = offer.Peer.Session.EnterNStudyCoordination(mode, offer.Initiator, offer.DecideLocally, requirePolicyDeferral);
+            var scope = offer.Peer.Session.EnterVersionCoordination(mode, offer.Initiator, offer.DecideLocally, requirePolicyDeferral);
             try
             {
                 var budget = CancellationTokenSource.CreateLinkedTokenSource(ct,
@@ -275,27 +275,27 @@ internal sealed partial class SharpLinkServer
             }
         }
 
-        internal void Stage(long contract, RpcHash128 hash, NStudyTarget original, NStudyTarget target)
+        internal void Stage(long contract, RpcHash128 hash, VersionTarget original, VersionTarget target)
         {
-            var change = new NStudyChange(Session.NextNStudyTransitionId(), offer.Initiator, authority, contract, hash, original, target);
-            Session.BlockNStudyTargetBind(change);
+            var change = new VersionCoordinationChange(Session.NextVersionTransitionId(), offer.Initiator, authority, contract, hash, original, target);
+            Session.BlockVersionTargetBinding(change);
             _change = change;
         }
 
         internal async Task AdmitOfferAsync()
         {
-            if (!Session.SupportsNStudyOfferAdmission)
+            if (!Session.SupportsVersionOfferAdmission)
             {
                 OfferAdmitted = true;
                 return;
             }
             try
             {
-                await SendAsync(NStudyPhase.Offer).ConfigureAwait(false);
-                var reply = await Session.ReadNStudyCoordinationAsync(_change!.Value, NStudyPhase.Enrolled,
+                await SendAsync(VersionCoordinationPhase.Offer).ConfigureAwait(false);
+                var reply = await Session.ReadVersionCoordinationAsync(_change!.Value, VersionCoordinationPhase.Enrolled,
                     ControlToken, allowDecline: true).ConfigureAwait(false);
                 _declineReason = reply.DeclineReason;
-                OfferAdmitted = _remoteEnrollment = reply.Phase == NStudyPhase.Enrolled;
+                OfferAdmitted = _remoteEnrollment = reply.Phase == VersionCoordinationPhase.Enrolled;
             }
             catch (Exception error)
             {
@@ -307,7 +307,7 @@ internal sealed partial class SharpLinkServer
         {
             try
             {
-                await SendAsync(NStudyPhase.Candidate).ConfigureAwait(false);
+                await SendAsync(VersionCoordinationPhase.Candidate).ConfigureAwait(false);
                 _declared = true;
             }
             catch (Exception error) { Terminate(error); }
@@ -326,38 +326,38 @@ internal sealed partial class SharpLinkServer
             try
             {
                 var change = _change!.Value;
-                if (offer.Initiator == NStudyInitiator.Client)
-                    await Session.ReadNStudyCoordinationAsync(change, NStudyPhase.Propose, ControlToken).ConfigureAwait(false);
+                if (offer.Initiator == WireVersionInitiator.Client)
+                    await Session.ReadVersionCoordinationAsync(change, VersionCoordinationPhase.Propose, ControlToken).ConfigureAwait(false);
                 else
-                    await SendAsync(NStudyPhase.Propose).ConfigureAwait(false);
+                    await SendAsync(VersionCoordinationPhase.Propose).ConfigureAwait(false);
 
                 var localDecision = await scope.DecideAsync(change, logger, controlDeadline, ControlToken).ConfigureAwait(false);
                 if (localDecision != SharpLinkVersionDecision.Approve)
                 {
-                    await DeclineAsync(NStudyVersionProjection.FromNonApproval(localDecision)).ConfigureAwait(false);
+                    await DeclineAsync(VersionCoordinationProjection.FromNonApproval(localDecision)).ConfigureAwait(false);
                     return false;
                 }
                 if (!CanContinue)
                 {
-                    await DeclineAsync(NStudyDeclineReason.CandidateChanged).ConfigureAwait(false);
+                    await DeclineAsync(WireVersionDeclineReason.CandidateChanged).ConfigureAwait(false);
                     return false;
                 }
-                await SendAsync(NStudyPhase.Prepare).ConfigureAwait(false);
-                var reply = await Session.ReadNStudyCoordinationAsync(change, NStudyPhase.Ready, ControlToken,
+                await SendAsync(VersionCoordinationPhase.Prepare).ConfigureAwait(false);
+                var reply = await Session.ReadVersionCoordinationAsync(change, VersionCoordinationPhase.Ready, ControlToken,
                     allowDecline: true).ConfigureAwait(false);
                 _declineReason = reply.DeclineReason;
-                if (reply.Phase != NStudyPhase.Ready)
+                if (reply.Phase != VersionCoordinationPhase.Ready)
                     return false;
 
                 // The query supplies a fact, not permission: both policies and Ready
                 // already ran on this physical Session. Never substitute a different
                 // installed generation even if its contract hash is the same.
-                var inventory = await Session.QueryNStudyClientInventoryAsync(authority, ControlToken).ConfigureAwait(false);
-                if (!CanContinue || inventory.Status != NStudyInventoryStatus.Current ||
+                var inventory = await Session.QueryClientVersionInventoryCoreAsync(authority, ControlToken).ConfigureAwait(false);
+                if (!CanContinue || inventory.Status != WireVersionInventoryStatus.Current ||
                     !inventory.Entries.Any(entry => entry.Contract == change.Contract && entry.Hash == change.Hash &&
                         entry.Target.Registration == reply.ClientRegistration))
                 {
-                    await DeclineAsync(NStudyDeclineReason.CandidateChanged).ConfigureAwait(false);
+                    await DeclineAsync(WireVersionDeclineReason.CandidateChanged).ConfigureAwait(false);
                     return false;
                 }
                 _clientRegistration = reply.ClientRegistration;
@@ -370,7 +370,7 @@ internal sealed partial class SharpLinkServer
             }
         }
 
-        internal void KeepTargetBlocked() => Session.KeepNStudyTargetBlockUntilActivated(_change!.Value);
+        internal void KeepTargetBlocked() => Session.KeepVersionTargetBlockedUntilActivated(_change!.Value);
 
         internal async Task ActivateWhenReadyAsync()
         {
@@ -380,10 +380,10 @@ internal sealed partial class SharpLinkServer
             {
                 if (!CanContinue)
                 {
-                    await DeclineAsync(NStudyDeclineReason.CandidateChanged).ConfigureAwait(false);
+                    await DeclineAsync(WireVersionDeclineReason.CandidateChanged).ConfigureAwait(false);
                     return;
                 }
-                await SendAsync(NStudyPhase.Activated).ConfigureAwait(false);
+                await SendAsync(VersionCoordinationPhase.Activated).ConfigureAwait(false);
                 _activationSent = true;
             }
             catch (Exception error) { Terminate(error); }
@@ -395,7 +395,7 @@ internal sealed partial class SharpLinkServer
             {
                 if (_remoteEnrollment && !Terminated)
                 {
-                    try { await DeclineAsync(NStudyDeclineReason.CandidateChanged).ConfigureAwait(false); }
+                    try { await DeclineAsync(WireVersionDeclineReason.CandidateChanged).ConfigureAwait(false); }
                     catch (Exception error) { Terminate(error); }
                 }
                 return;
@@ -409,7 +409,7 @@ internal sealed partial class SharpLinkServer
             {
                 if (decision.Result)
                 {
-                    try { await DeclineAsync(NStudyDeclineReason.CandidateChanged).ConfigureAwait(false); }
+                    try { await DeclineAsync(WireVersionDeclineReason.CandidateChanged).ConfigureAwait(false); }
                     catch (Exception error) { Terminate(error); }
                 }
                 return;
@@ -420,15 +420,15 @@ internal sealed partial class SharpLinkServer
             await IsReadyAsync().ConfigureAwait(false);
         }
 
-        private async ValueTask DeclineAsync(NStudyDeclineReason reason)
+        private async ValueTask DeclineAsync(WireVersionDeclineReason reason)
         {
-            await Session.SendNStudyCoordinationAsync(new(NStudyPhase.Declined, _change!.Value, DeclineReason: reason),
+            await Session.SendVersionCoordinationAsync(new(VersionCoordinationPhase.Declined, _change!.Value, DeclineReason: reason),
                 ControlToken).ConfigureAwait(false);
             _declineReason = reason;
         }
 
-        private ValueTask SendAsync(NStudyPhase phase) =>
-            Session.SendNStudyCoordinationAsync(new(phase, _change!.Value), ControlToken);
+        private ValueTask SendAsync(VersionCoordinationPhase phase) =>
+            Session.SendVersionCoordinationAsync(new(phase, _change!.Value), ControlToken);
 
         private void Terminate(Exception error)
         {

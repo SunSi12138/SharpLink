@@ -2,49 +2,49 @@ namespace SharpLink.Runtime;
 
 internal sealed partial class RpcSession
 {
-    private ulong _nStudyInventoryIssued;
-    private ulong _nStudyInventoryReceived;
-    private Guid _nStudyInventoryPublisher;
-    private long _nStudyInventoryRevision = -1;
-    private PendingNStudyInventory? _nStudyInventory;
+    private ulong _versionInventoryIssued;
+    private ulong _versionInventoryReceived;
+    private Guid _versionInventoryPublisher;
+    private long _versionInventoryRevision = -1;
+    private PendingVersionInventory? _versionInventory;
 
-    internal bool HasNStudyAuthority(NStudyAuthority authority)
+    internal bool HasVersionSessionAuthority(VersionSessionAuthority authority)
     {
-        lock (_nStudyGate)
-            return _nStudyAuthority != default && _nStudyAuthority == authority;
+        lock (_preparedBindingGate)
+            return _versionSessionAuthority != default && _versionSessionAuthority == authority;
     }
 
-    internal SharpLinkVersionSession? ReadObservedNStudyVersionSession()
+    internal SharpLinkVersionSession? ReadObservedVersionSession()
     {
-        lock (_nStudyGate)
-            return _nStudyAuthority == default ? null : NStudyInventorySnapshot.ToVersionSession(_nStudyAuthority);
+        lock (_preparedBindingGate)
+            return _versionSessionAuthority == default ? null : WireVersionInventorySnapshot.ToVersionSession(_versionSessionAuthority);
     }
 
-    internal Task<NStudyInventorySnapshot> QueryNStudyInventoryAsync(CancellationToken cancellationToken)
-        => QueryNStudyPeerInventoryAsync(RpcSessionRole.Client, null, cancellationToken);
+    internal Task<WireVersionInventorySnapshot> QueryVersionInventoryCoreAsync(CancellationToken cancellationToken)
+        => QueryPeerVersionInventoryFrameAsync(RpcSessionRole.Client, null, cancellationToken);
 
-    internal Task<NStudyInventorySnapshot> QueryNStudyClientInventoryAsync(NStudyAuthority authority, CancellationToken cancellationToken)
-        => QueryNStudyPeerInventoryAsync(RpcSessionRole.Server, authority, cancellationToken);
+    internal Task<WireVersionInventorySnapshot> QueryClientVersionInventoryCoreAsync(VersionSessionAuthority authority, CancellationToken cancellationToken)
+        => QueryPeerVersionInventoryFrameAsync(RpcSessionRole.Server, authority, cancellationToken);
 
-    private async Task<NStudyInventorySnapshot> QueryNStudyPeerInventoryAsync(RpcSessionRole role,
-        NStudyAuthority? authority, CancellationToken cancellationToken)
+    private async Task<WireVersionInventorySnapshot> QueryPeerVersionInventoryFrameAsync(RpcSessionRole role,
+        VersionSessionAuthority? authority, CancellationToken cancellationToken)
     {
-        EnsureNStudyReady(role);
+        EnsureContractBindingReady(role);
         cancellationToken.ThrowIfCancellationRequested();
-        using var timer = new CancellationTokenSource(NStudyTimeout, RuntimeContext.TimeProvider);
+        using var timer = new CancellationTokenSource(ContractBindingTimeout, RuntimeContext.TimeProvider);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(LifetimeToken, timer.Token, cancellationToken);
         var ct = budget.Token;
-        PendingNStudyInventory pending;
-        lock (_nStudyGate)
+        PendingVersionInventory pending;
+        lock (_preparedBindingGate)
         {
-            if (_nStudyInventory is not null)
+            if (_versionInventory is not null)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "A private inventory query is already pending.");
-            pending = new(checked(++_nStudyInventoryIssued), authority);
-            _nStudyInventory = pending;
+            pending = new(checked(++_versionInventoryIssued), authority);
+            _versionInventory = pending;
         }
         try
         {
-            await SendNStudyInventoryFrameAsync(NStudyWire.InventoryQuery, pending.Operation, null, authority, ct)
+            await SendVersionInventoryFrameAsync(ContractBindingWire.InventoryQuery, pending.Operation, null, authority, ct)
                 .ConfigureAwait(false);
             var snapshot = await pending.Completion.Task.WaitAsync(ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
@@ -57,68 +57,68 @@ internal sealed partial class RpcSession
         finally
         {
             // A read-only request owns no remote binding. A late reply can simply be ignored.
-            lock (_nStudyGate)
-                _nStudyInventory = null;
+            lock (_preparedBindingGate)
+                _versionInventory = null;
         }
     }
 
-    internal void OnNStudyInventoryReply(ulong operation, ReadOnlySequence<byte> payload)
+    internal void OnVersionInventoryReply(ulong operation, ReadOnlySequence<byte> payload)
     {
-        EnsureNStudyReady(Role);
-        PendingNStudyInventory? pending;
-        lock (_nStudyGate)
+        EnsureContractBindingReady(Role);
+        PendingVersionInventory? pending;
+        lock (_preparedBindingGate)
         {
-            if (operation > _nStudyInventoryIssued)
-                throw InvalidNStudy("Inventory reply does not match an issued query.");
-            pending = _nStudyInventory;
+            if (operation > _versionInventoryIssued)
+                throw InvalidContractBindingFrame("Inventory reply does not match an issued query.");
+            pending = _versionInventory;
             if (pending?.Operation != operation)
                 return;
         }
-        var snapshot = NStudyWire.ReadInventory(payload);
-        lock (_nStudyGate)
+        var snapshot = ContractBindingWire.ReadInventory(payload);
+        lock (_preparedBindingGate)
         {
-            if (!ReferenceEquals(_nStudyInventory, pending))
+            if (!ReferenceEquals(_versionInventory, pending))
                 return;
-            var authority = pending!.Authority ?? _nStudyAuthority;
+            var authority = pending!.Authority ?? _versionSessionAuthority;
             if ((authority != default && authority != snapshot.Authority) ||
                 (Role == RpcSessionRole.Client && snapshot.PublisherEpoch != snapshot.Authority.RegistryEpoch))
-                throw InvalidNStudy("Private inventory did not name the current physical Session and publisher.");
-            if (snapshot.Status == NStudyInventoryStatus.Current)
+                throw InvalidContractBindingFrame("Private inventory did not name the current physical Session and publisher.");
+            if (snapshot.Status == WireVersionInventoryStatus.Current)
             {
-                if ((_nStudyInventoryPublisher != default && _nStudyInventoryPublisher != snapshot.PublisherEpoch) ||
-                    snapshot.Revision < _nStudyInventoryRevision)
-                    throw InvalidNStudy("Private inventory changed publisher or regressed revision on this Session.");
+                if ((_versionInventoryPublisher != default && _versionInventoryPublisher != snapshot.PublisherEpoch) ||
+                    snapshot.Revision < _versionInventoryRevision)
+                    throw InvalidContractBindingFrame("Private inventory changed publisher or regressed revision on this Session.");
                 if (Role == RpcSessionRole.Client)
-                    _nStudyAuthority = snapshot.Authority;
-                _nStudyInventoryPublisher = snapshot.PublisherEpoch;
-                _nStudyInventoryRevision = snapshot.Revision;
+                    _versionSessionAuthority = snapshot.Authority;
+                _versionInventoryPublisher = snapshot.PublisherEpoch;
+                _versionInventoryRevision = snapshot.Revision;
             }
             pending.Completion.TrySetResult(snapshot);
         }
     }
 
-    internal void ValidateNStudyInventoryQueryAuthority(NStudyAuthority authority)
+    internal void ValidateVersionInventoryQueryAuthority(VersionSessionAuthority authority)
     {
-        EnsureNStudyReady(RpcSessionRole.Client);
-        lock (_nStudyGate)
+        EnsureContractBindingReady(RpcSessionRole.Client);
+        lock (_preparedBindingGate)
         {
-            if (_nStudyAuthority != default && _nStudyAuthority != authority)
-                throw InvalidNStudy("Private client inventory query named another physical Session.");
+            if (_versionSessionAuthority != default && _versionSessionAuthority != authority)
+                throw InvalidContractBindingFrame("Private client inventory query named another physical Session.");
         }
     }
 
-    internal ValueTask SendNStudyInventoryReplyAsync(ulong operation, NStudyInventorySnapshot snapshot, CancellationToken ct)
+    internal ValueTask SendVersionInventoryReplyAsync(ulong operation, WireVersionInventorySnapshot snapshot, CancellationToken ct)
     {
-        EnsureNStudyReady(Role);
+        EnsureContractBindingReady(Role);
         // Only the receive loop answers a query; this sequence is independent of outgoing queries.
-        if (operation <= _nStudyInventoryReceived)
-            throw InvalidNStudy("Private inventory query did not advance.");
-        _nStudyInventoryReceived = operation;
-        return SendNStudyInventoryFrameAsync(NStudyWire.InventoryReply, operation, snapshot, null, ct);
+        if (operation <= _versionInventoryReceived)
+            throw InvalidContractBindingFrame("Private inventory query did not advance.");
+        _versionInventoryReceived = operation;
+        return SendVersionInventoryFrameAsync(ContractBindingWire.InventoryReply, operation, snapshot, null, ct);
     }
 
-    private async ValueTask SendNStudyInventoryFrameAsync(ProtocolV2FrameType type, ulong operation,
-        NStudyInventorySnapshot? snapshot, NStudyAuthority? queryAuthority, CancellationToken ct)
+    private async ValueTask SendVersionInventoryFrameAsync(ProtocolV2FrameType type, ulong operation,
+        WireVersionInventorySnapshot? snapshot, VersionSessionAuthority? queryAuthority, CancellationToken ct)
     {
         var writer = RentFrameWriter();
         var ownsWriter = true;
@@ -127,9 +127,9 @@ internal sealed partial class RpcSession
             using (writer.BeginPacketScope(type, ProtocolV2FrameFlags.None, operation))
             {
                 if (snapshot is not null)
-                    NStudyWire.WriteInventory(writer, snapshot);
+                    ContractBindingWire.WriteInventory(writer, snapshot);
                 else if (queryAuthority is { } authority)
-                    NStudyWire.WriteInventoryQueryAuthority(writer, authority);
+                    ContractBindingWire.WriteInventoryQueryAuthority(writer, authority);
             }
             ownsWriter = false;
             await SendPacketAndFlushAsync(writer, ct).ConfigureAwait(false);
@@ -141,11 +141,11 @@ internal sealed partial class RpcSession
         }
     }
 
-    private sealed class PendingNStudyInventory(ulong operation, NStudyAuthority? authority)
+    private sealed class PendingVersionInventory(ulong operation, VersionSessionAuthority? authority)
     {
         internal ulong Operation { get; } = operation;
-        internal NStudyAuthority? Authority { get; } = authority;
-        internal TaskCompletionSource<NStudyInventorySnapshot> Completion { get; } =
+        internal VersionSessionAuthority? Authority { get; } = authority;
+        internal TaskCompletionSource<WireVersionInventorySnapshot> Completion { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 }

@@ -34,9 +34,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var port = memory is null ? ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port : 0;
         await using var server = (SharpLinkServer)builder.Build();
         await using var client = NewNStudyClient(source, port, memory, settings => settings.UseTimeProvider(clock));
-        var site = client.CreateNStudyContractSite<INStudyUnarySiteProbe>(Metadata("shared-generated"));
+        var site = client.CreatePreparedContractSite<INStudyUnarySiteProbe>(Metadata("shared-generated"));
         var manual = site.BindUnary(contract.Methods.Single().MethodId);
-        var observedAck = new TaskCompletionSource<NStudyAck>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observedAck = new TaskCompletionSource<ContractBindAck>(TaskCreationOptions.RunContinuationsAsynchronously);
         var continuePublication = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         site.BeforePublishingPreparationForTests = (ack, token) =>
         {
@@ -50,14 +50,14 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var (b, bBinding) = await PrepareNStudySiblingAsync(client, bCid, ct);
             var session = NStudyClientSession(client);
             var peer = NStudyServerConnection(server);
-            var before = session.NStudyBindOperationForDiagnostics;
+            var before = session.ContractBindOperationForDiagnostics;
             var leader = site.PrepareAsync(TimeSpan.FromSeconds(4), firstCaller.Token).AsTask();
             var ack = await observedAck.Task.WaitAsync(ct);
             Ensure(!leader.IsCompleted && observer.Calls.IsEmpty &&
-                   session.NStudyBindOperationForDiagnostics == before + 1 &&
-                   session.CaptureNStudyBinding(contract.ContractId) == ack.BindingId &&
-                   peer.NStudyBindings.Snapshot() == (2, 0, 0) &&
-                   ack.Authority == bBinding.Authority && peer.NStudyPhysicalIdentity == ack.Authority.PhysicalSession &&
+                   session.ContractBindOperationForDiagnostics == before + 1 &&
+                   session.CapturePreparedBinding(contract.ContractId) == ack.BindingId &&
+                   peer.PreparedBindings.Snapshot() == (2, 0, 0) &&
+                   ack.Authority == bBinding.Authority && peer.VersionSessionIdentity == ack.Authority.PhysicalSession &&
                    peer.AuthenticationContext?.Subject == "n-validation" &&
                    (memory is null ? session.RemoteEndPoint is IPEndPoint : session.Input is SharedMemoryPipeReader),
                 "the genuine Binder received one server Ack and only local ready publication is paused");
@@ -66,8 +66,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             clock.Advance(TimeSpan.FromMilliseconds(250));
             var survivor = site.PrepareAsync(TimeSpan.FromSeconds(4), ct).AsTask();
             var impatient = site.PrepareAsync(TimeSpan.FromSeconds(1), ct).AsTask();
-            Ensure(client.NStudyPrepareWaitersForDiagnostics == 3 && !survivor.IsCompleted && !impatient.IsCompleted &&
-                   session.NStudyBindOperationForDiagnostics == before + 1,
+            Ensure(client.ContractPrepareWaitersForDiagnostics == 3 && !survivor.IsCompleted && !impatient.IsCompleted &&
+                   session.ContractBindOperationForDiagnostics == before + 1,
                 "three active waiters for the same site share the existing operation");
             trace.Record("ConcurrentWaitersShareOneBind", ack);
 
@@ -82,15 +82,15 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 throw new InvalidOperationException("The short Prepare waiter should expire without affecting the shared operation.");
             }
             catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.DeadlineExceeded) { }
-            Ensure(!survivor.IsCompleted && client.NStudyPrepareWaitersForDiagnostics == 1 &&
-                   session.NStudyBindOperationForDiagnostics == before + 1 && observer.Calls.IsEmpty &&
+            Ensure(!survivor.IsCompleted && client.ContractPrepareWaitersForDiagnostics == 1 &&
+                   session.ContractBindOperationForDiagnostics == before + 1 && observer.Calls.IsEmpty &&
                    await b.TouchAsync(2, ct) == 102,
                 "ordinary cancellation and timeout release only those waiters; original Session and B remain available");
             trace.Record("CallerCancellationAndTimeoutLeaveSharedOperationAlive", ack, bBinding);
 
             continuePublication.TrySetResult();
-            Ensure(await survivor.WaitAsync(ct) == ack && client.NStudyPrepareWaitersForDiagnostics == 0 &&
-                   session.NStudyBindOperationForDiagnostics == before + 1 &&
+            Ensure(await survivor.WaitAsync(ct) == ack && client.ContractPrepareWaitersForDiagnostics == 0 &&
+                   session.ContractBindOperationForDiagnostics == before + 1 &&
                    ReferenceEquals(NStudyClientSession(client), session),
                 "the survivor receives the one actual Ack after normal site publication");
             Ensure(await site.Service.ReportAsync(3, ct) == 103 &&
@@ -101,11 +101,11 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             trace.Record("SurvivingWaiterPublishesForBothCallers", ack);
 
             Ensure(await site.PrepareAsync(TimeSpan.FromSeconds(1), ct) == ack &&
-                   session.NStudyBindOperationForDiagnostics == before + 1 &&
-                   client.NStudyPrepareWaitersForDiagnostics == 0 &&
-                   session.CaptureNStudyBinding(bCid) == bBinding.BindingId,
+                   session.ContractBindOperationForDiagnostics == before + 1 &&
+                   client.ContractPrepareWaitersForDiagnostics == 0 &&
+                   session.CapturePreparedBinding(bCid) == bBinding.BindingId,
                 "ready Prepare reuses the result without a waiter or a second control operation");
-            await WaitForNStudyAsync(() => peer.NStudyBindings.Snapshot() == (2, 0, 0) && client.PendingCallCount == 0, ct);
+            await WaitForNStudyAsync(() => peer.PreparedBindings.Snapshot() == (2, 0, 0) && client.PendingCallCount == 0, ct);
             trace.Record("ReadyReuseDoesNotCreateAnotherOperation", ack, bBinding);
         }
         finally
@@ -160,20 +160,20 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         await client.ConnectAsync(ct);
         var session = NStudyClientSession(client);
         var peer = NStudyServerConnection(server);
-        Ensure(session.NStudyPreparedCount == 0, "connection alone does not prepare any business route");
+        Ensure(session.PreparedBindingCount == 0, "connection alone does not prepare any business route");
         var timeout = TimeSpan.FromSeconds(5);
         await site.PrepareAsync(timeout, ct);
-        var first = session.CaptureNStudyRoute(contract.ContractId).Acknowledgement;
+        var first = session.CapturePreparedRoute(contract.ContractId).Acknowledgement;
         var sharedPreparation = manual.PrepareAsync(timeout, ct);
         Ensure(sharedPreparation.IsCompletedSuccessfully, "the handwritten channel shares the generated preparation");
         await sharedPreparation;
         await other.PrepareAsync(timeout, ct);
-        var bBinding = session.CaptureNStudyRoute(bCid).Acknowledgement;
-        Ensure(first.Authority.PhysicalSession == peer.NStudyPhysicalIdentity &&
-               session.CaptureNStudyBinding(contract.ContractId) == first.BindingId &&
+        var bBinding = session.CapturePreparedRoute(bCid).Acknowledgement;
+        Ensure(first.Authority.PhysicalSession == peer.VersionSessionIdentity &&
+               session.CapturePreparedBinding(contract.ContractId) == first.BindingId &&
                peer.AuthenticationContext?.Subject == "n-validation" &&
                (memory is null ? session.RemoteEndPoint is IPEndPoint : session.Input is SharedMemoryPipeReader) &&
-               peer.NStudyBindings.Snapshot() == (2, 0, 0) && count.Invocations(method.MethodId) == 0,
+               peer.PreparedBindings.Snapshot() == (2, 0, 0) && count.Invocations(method.MethodId) == 0,
             "explicit readiness installs one route for this site; a ready Prepare does not Bind again");
         trace.Record("OnePreparedSiteOnTheAuthenticatedSession", first, bBinding);
 
@@ -185,7 +185,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                originals.All(call => call.Method == method.Invocation && call.HasDeadline) &&
                originals[0].Connection == originals[1].Connection && clientObserver.Calls == 2 &&
                requestCodec.Writes == 1 && count.Invocations(method.MethodId) == 2 && count.PreparedCount == 1 &&
-               session.CaptureNStudyBinding(contract.ContractId) == first.BindingId,
+               session.CapturePreparedBinding(contract.ContractId) == first.BindingId,
             "both share one Session route, server executor, client interceptor pipeline and generated method budget; metadata stays distinct");
         trace.Record("BothCallersReuseOneBindingAndServerEntry", first);
 
@@ -193,24 +193,24 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         Ensure(alternatePreparation.IsCompletedSuccessfully, "metadata does not select a different Bind");
         await alternatePreparation;
         Ensure(await alternate.Service.ReportAsync(7, ct) == 107 && recorder.Calls.Last().Label == "alternate" &&
-               session.CaptureNStudyBinding(contract.ContractId) == first.BindingId &&
+               session.CapturePreparedBinding(contract.ContractId) == first.BindingId &&
                await other.Service.TouchAsync(1, ct) == 101,
             "the other metadata handle reuses the exact binding and unrelated B remains usable");
         trace.Record("PreparedMetadataHandleAndUnrelatedContractStillWork", first, bBinding);
 
-        Ensure(await client.ReleaseNStudyContractAsync(contract.ContractId, ct),
+        Ensure(await client.ReleasePreparedContractAsync(contract.ContractId, ct),
             "the application can release its route in the ordinary way");
         await site.PrepareAsync(timeout, ct);
-        var second = session.CaptureNStudyRoute(contract.ContractId).Acknowledgement;
+        var second = session.CapturePreparedRoute(contract.ContractId).Acknowledgement;
         Ensure(second.BindingId != first.BindingId && second.Authority == first.Authority &&
                second.Target == first.Target && ReferenceEquals(NStudyClientSession(client), session) &&
                await site.Service.ReportAsync(12, ct) == 112 &&
                await manual.InvokeUnaryAsync(method.Invocation, 14, requestCodec, responseCodec, Metadata("manual-again"), ct) == 114,
             "both retained callers use a new exact Bind after explicit re-Prepare on the original Session");
-        await WaitForNStudyAsync(() => peer.NStudyBindings.Snapshot() == (2, 0, 0) && client.PendingCallCount == 0, ct);
+        await WaitForNStudyAsync(() => peer.PreparedBindings.Snapshot() == (2, 0, 0) && client.PendingCallCount == 0, ct);
         Ensure(recorder.Calls.Last().Label == "manual-again" && clientObserver.Calls == 5 &&
                requestCodec.Writes == 2 && count.Invocations(method.MethodId) == 5 && count.PreparedCount == 1 &&
-               session.CaptureNStudyBinding(bCid) == bBinding.BindingId,
+               session.CapturePreparedBinding(bCid) == bBinding.BindingId,
             "the same executor receives all five calls, and physical uses return to baseline");
         trace.Record("ExplicitReprepareRefreshesBothCallersWithoutReconnecting", first, second);
     }

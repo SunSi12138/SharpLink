@@ -1,23 +1,23 @@
 namespace SharpLink.Runtime;
 
-internal enum NStudyInventoryStatus : int { Current, Unavailable, CapacityExceeded }
-internal readonly record struct NStudyInventoryEntry(long Contract, RpcHash128 Hash, NStudyTarget Target);
-internal readonly record struct NStudyObservedTarget(
-    NStudyAuthority Authority, long Contract, RpcHash128 Hash, NStudyTarget Target);
+internal enum WireVersionInventoryStatus : int { Current, Unavailable, CapacityExceeded }
+internal readonly record struct WireVersionInventoryEntry(long Contract, RpcHash128 Hash, VersionTarget Target);
+internal readonly record struct ObservedVersionTarget(
+    VersionSessionAuthority Authority, long Contract, RpcHash128 Hash, VersionTarget Target);
 
-internal sealed class NStudyInventorySnapshot(
-    NStudyAuthority authority, Guid publisherEpoch, long revision, NStudyInventoryStatus status, NStudyInventoryEntry[] entries)
+internal sealed class WireVersionInventorySnapshot(
+    VersionSessionAuthority authority, Guid publisherEpoch, long revision, WireVersionInventoryStatus status, WireVersionInventoryEntry[] entries)
 {
-    internal NStudyAuthority Authority { get; } = authority;
+    internal VersionSessionAuthority Authority { get; } = authority;
     internal Guid PublisherEpoch { get; } = publisherEpoch;
     internal long Revision { get; } = revision;
-    internal NStudyInventoryStatus Status { get; } = status;
-    internal IReadOnlyList<NStudyInventoryEntry> Entries { get; } = Array.AsReadOnly(entries);
+    internal WireVersionInventoryStatus Status { get; } = status;
+    internal IReadOnlyList<WireVersionInventoryEntry> Entries { get; } = Array.AsReadOnly(entries);
 
     internal SharpLinkVersionInventory ToVersionInventory(bool remote)
     {
-        if (Status != NStudyInventoryStatus.Current)
-            throw new SharpLinkException(Status == NStudyInventoryStatus.CapacityExceeded
+        if (Status != WireVersionInventoryStatus.Current)
+            throw new SharpLinkException(Status == WireVersionInventoryStatus.CapacityExceeded
                 ? SharpLinkErrorCode.ResourceExhausted : SharpLinkErrorCode.Unavailable,
                 "A current version inventory could not be read.");
 
@@ -30,10 +30,10 @@ internal sealed class NStudyInventorySnapshot(
         return new(remote ? ToVersionSession(Authority) : null, PublisherEpoch, Revision, registrations);
     }
 
-    internal static SharpLinkVersionSession ToVersionSession(NStudyAuthority authority)
+    internal static SharpLinkVersionSession ToVersionSession(VersionSessionAuthority authority)
         => new(authority.Server, authority.RegistryEpoch, authority.PhysicalSession);
 
-    internal NStudyObservedTarget Select(long contract)
+    internal ObservedVersionTarget Select(long contract)
     {
         foreach (var entry in Entries)
         {
@@ -44,7 +44,7 @@ internal sealed class NStudyInventorySnapshot(
     }
 }
 
-internal static partial class NStudyWire
+internal static partial class ContractBindingWire
 {
     internal const ProtocolV2FrameType InventoryQuery = (ProtocolV2FrameType)251;
     internal const ProtocolV2FrameType InventoryReply = (ProtocolV2FrameType)252;
@@ -60,7 +60,7 @@ internal static partial class NStudyWire
         => size >= InventoryHeaderBytes && size <= InventoryHeaderBytes + InventoryEntryBytes * InventoryMaxEntries &&
             (size - InventoryHeaderBytes) % InventoryEntryBytes == 0;
 
-    internal static void WriteInventory(IBufferWriter<byte> writer, NStudyInventorySnapshot snapshot)
+    internal static void WriteInventory(IBufferWriter<byte> writer, WireVersionInventorySnapshot snapshot)
     {
         var size = InventoryHeaderBytes + InventoryEntryBytes * snapshot.Entries.Count;
         ValidateInventoryHeader(snapshot.PublisherEpoch, snapshot.Revision, snapshot.Status, snapshot.Entries.Count, size);
@@ -80,7 +80,7 @@ internal static partial class NStudyWire
         writer.Advance(size);
     }
 
-    internal static NStudyInventorySnapshot ReadInventory(ReadOnlySequence<byte> payload)
+    internal static WireVersionInventorySnapshot ReadInventory(ReadOnlySequence<byte> payload)
     {
         var size = checked((int)payload.Length);
         ValidateLength(InventoryReply, size);
@@ -92,10 +92,10 @@ internal static partial class NStudyWire
         var authority = ReadInventoryAuthority(header);
         var publisherEpoch = new Guid(header[48..64]);
         var revision = BinaryPrimitives.ReadInt64LittleEndian(header[64..]);
-        var status = (NStudyInventoryStatus)BinaryPrimitives.ReadInt32LittleEndian(header[72..]);
+        var status = (WireVersionInventoryStatus)BinaryPrimitives.ReadInt32LittleEndian(header[72..]);
         var count = BinaryPrimitives.ReadInt32LittleEndian(header[76..]);
         ValidateInventoryHeader(publisherEpoch, revision, status, count, size);
-        var entries = new NStudyInventoryEntry[count];
+        var entries = new WireVersionInventoryEntry[count];
         Span<byte> entry = stackalloc byte[InventoryEntryBytes];
         for (var i = 0; i < count; i++)
         {
@@ -111,13 +111,13 @@ internal static partial class NStudyWire
         return new(authority, publisherEpoch, revision, status, entries);
     }
 
-    internal static void WriteInventoryQueryAuthority(IBufferWriter<byte> writer, NStudyAuthority authority)
+    internal static void WriteInventoryQueryAuthority(IBufferWriter<byte> writer, VersionSessionAuthority authority)
     {
         WriteInventoryAuthority(writer.GetSpan(InventoryAuthorityBytes), authority);
         writer.Advance(InventoryAuthorityBytes);
     }
 
-    internal static NStudyAuthority ReadInventoryQueryAuthority(ReadOnlySequence<byte> payload)
+    internal static VersionSessionAuthority ReadInventoryQueryAuthority(ReadOnlySequence<byte> payload)
     {
         if (payload.Length != InventoryAuthorityBytes)
             throw Invalid("A client inventory query must name its physical Session.");
@@ -126,28 +126,28 @@ internal static partial class NStudyWire
         return ReadInventoryAuthority(authority);
     }
 
-    private static void WriteInventoryAuthority(Span<byte> bytes, NStudyAuthority authority)
+    private static void WriteInventoryAuthority(Span<byte> bytes, VersionSessionAuthority authority)
     {
         _ = authority.Server.TryWriteBytes(bytes[..16]);
         _ = authority.RegistryEpoch.TryWriteBytes(bytes[16..32]);
         _ = authority.PhysicalSession.TryWriteBytes(bytes[32..48]);
     }
 
-    private static NStudyAuthority ReadInventoryAuthority(ReadOnlySpan<byte> bytes)
+    private static VersionSessionAuthority ReadInventoryAuthority(ReadOnlySpan<byte> bytes)
     {
-        var authority = new NStudyAuthority(new Guid(bytes[..16]), new Guid(bytes[16..32]), new Guid(bytes[32..48]));
+        var authority = new VersionSessionAuthority(new Guid(bytes[..16]), new Guid(bytes[16..32]), new Guid(bytes[32..48]));
         if (authority.Server == Guid.Empty || authority.RegistryEpoch == Guid.Empty || authority.PhysicalSession == Guid.Empty)
             throw Invalid("Invalid private inventory authority.");
         return authority;
     }
 
     private static void ValidateInventoryHeader(Guid publisherEpoch, long revision,
-        NStudyInventoryStatus status, int count, int size)
+        WireVersionInventoryStatus status, int count, int size)
     {
         if (publisherEpoch == Guid.Empty || revision < 0 ||
-            status is < NStudyInventoryStatus.Current or > NStudyInventoryStatus.CapacityExceeded ||
+            status is < WireVersionInventoryStatus.Current or > WireVersionInventoryStatus.CapacityExceeded ||
             count < 0 || count > InventoryMaxEntries || size != InventoryHeaderBytes + InventoryEntryBytes * count ||
-            status != NStudyInventoryStatus.Current && count != 0)
+            status != WireVersionInventoryStatus.Current && count != 0)
             throw Invalid("Invalid private inventory header.");
     }
 }

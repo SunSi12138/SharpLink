@@ -60,7 +60,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Ensure((await CollectAsync(feed.Read(follow: false, ct)).WaitAsync(ct)).SequenceEqual(new[] { 20 }) &&
                    FeedCount(FeedType(newAssembly, "FeedReadingCodec"), "Serialized") == 2 &&
                    FeedCount(FeedType(clientAssembly, "FeedReadingCodec"), "Deserialized") == 4 &&
-                   NStudyClientSession(client).CaptureNStudyBinding(identity.A) == a2.BindingId &&
+                   NStudyClientSession(client).CapturePreparedBinding(identity.A) == a2.BindingId &&
                    await b.TouchAsync(3, ct) == 103,
                 "current R2 and B still respond on the original connection after the old context collects");
             trace.Record("OldCodecContextCollectsWhileR2AndBContinue", a2, bBinding);
@@ -73,7 +73,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static async Task<(WeakReference Retired, NStudyAck Current, NStudyAck Unrelated, IShutdownCleanupProbe Sibling)>
+    private static async Task<(WeakReference Retired, ContractBindAck Current, ContractBindAck Unrelated, IShutdownCleanupProbe Sibling)>
         ExerciseNStudyFeedReplacementAsync(
         SharpLinkServer server, SharpLinkClient client, string directory, string path, Assembly newAssembly,
         NStudyFeedClient feed, NStudyContractInputs identity, NStudyTrace trace, string? memoryName, CancellationToken ct)
@@ -98,11 +98,11 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var (b, bBinding) = await PrepareNStudySiblingAsync(client, identity.B, ct);
             var timeout = TimeSpan.FromSeconds(5);
             var a1 = await feed.Receiver.PrepareExact(new(bBinding.Authority, identity.A, identity.AHash,
-                server.ReadNStudyTarget(oldAssembly, identity.A)), timeout, ct);
+                server.ReadVersionTarget(oldAssembly, identity.A)), timeout, ct);
             var session = NStudyClientSession(client);
             var peer = NStudyServerConnection(server);
             Ensure(a1.Authority == bBinding.Authority && bBinding.Hash == identity.BHash &&
-                   peer.NStudyPhysicalIdentity == a1.Authority.PhysicalSession &&
+                   peer.VersionSessionIdentity == a1.Authority.PhysicalSession &&
                    peer.AuthenticationContext?.Subject == "n-validation" &&
                    (memoryName is null ? session.RemoteEndPoint is IPEndPoint : session.Input is SharedMemoryPipeReader),
                 "normal generated calls are on the authenticated physical connection");
@@ -117,9 +117,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             trace.Record("R1FeedUsesItsOwnStubAndCodec", a1);
 
             var replacing = server.ReplaceAssemblyAsync(oldAssembly, newAssembly, TimeSpan.FromSeconds(15), ct).AsTask();
-            await WaitForNStudyAsync(() => session.NStudyPreparedCount == 1, ct);
+            await WaitForNStudyAsync(() => session.PreparedBindingCount == 1, ct);
             var a2 = await feed.Receiver.PrepareExact(new(a1.Authority, identity.A, identity.AHash,
-                server.ReadNStudyTarget(newAssembly, identity.A)), timeout, ct);
+                server.ReadVersionTarget(newAssembly, identity.A)), timeout, ct);
             var current = ServerRegistryTestAccessor.Services(server)[identity.A];
             Ensure(a2.Authority == a1.Authority && a2.Target != a1.Target && a2.BindingId != a1.BindingId &&
                    ReferenceEquals(current.Stub.GetType().Assembly, newAssembly) &&
@@ -127,7 +127,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Ensure((await CollectAsync(feed.Read(follow: false, ct)).WaitAsync(ct)).SequenceEqual(new[] { 20 }) &&
                    FeedCount(newCodec, "Serialized") == 1 && FeedCount(oldCodec, "Serialized") == 1 &&
                    await b.TouchAsync(1, ct) == 101, "R2 uses a different Codec instance without blocking B or rerouting R1");
-            await WaitForNStudyAsync(() => peer.NStudyBindings.Snapshot() == (2, 1, 1), ct);
+            await WaitForNStudyAsync(() => peer.PreparedBindings.Snapshot() == (2, 1, 1), ct);
             trace.Record("R2FeedAndBRunWhileR1Waits", a1, a2);
 
             service.GetMethod("PublishUpdate")!.Invoke(null, null);
@@ -137,7 +137,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Ensure(FeedCount(oldCodec, "Serialized") == 2 && FeedCount(newCodec, "Serialized") == 1 &&
                    FeedCount(oldCodec, "Disposed") == 0 && FeedCount(service, "DisposedServices") == 0 &&
                    FeedCount(service, "ClosedFeeds") == 0 && !replacing.IsCompleted &&
-                   oldModule.RemainingStreams == 1 && peer.NStudyBindings.Snapshot() == (2, 1, 1) &&
+                   oldModule.RemainingStreams == 1 && peer.PreparedBindings.Snapshot() == (2, 1, 1) &&
                    await b.TouchAsync(2, ct) == 102,
                 "the old Codec performed the post-cut serialization and stays live during normal async cleanup");
             trace.Record("PostCutReadingAndAsyncCloseStillOwnR1Codec", a1, a2);
@@ -145,7 +145,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             service.GetMethod("FinishClosing")!.Invoke(null, null);
             Ensure(!await reader.MoveNextAsync().AsTask().WaitAsync(ct), "original feed reaches normal EOF");
             EnsureReplacementReleased(await replacing.WaitAsync(ct), "old feed owner finishes physically");
-            await WaitForNStudyAsync(() => peer.NStudyBindings.Snapshot() == (2, 0, 0) && peer.ActiveCalls == 0 &&
+            await WaitForNStudyAsync(() => peer.PreparedBindings.Snapshot() == (2, 0, 0) && peer.ActiveCalls == 0 &&
                 peer.Session.StreamManager.ActiveStreamCount == 0 && session.StreamManager.ActiveStreamCount == 0, ct);
             var disposed = (Feeds: FeedCount(service, "ClosedFeeds"), Services: FeedCount(service, "DisposedServices"),
                 OldCodec: FeedCount(oldCodec, "Disposed"), NewCodec: FeedCount(newCodec, "Disposed"));

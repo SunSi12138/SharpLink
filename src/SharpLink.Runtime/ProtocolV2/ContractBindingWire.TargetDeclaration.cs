@@ -1,11 +1,11 @@
 namespace SharpLink.Runtime;
 
-internal readonly record struct NStudyTargetDeclaration(long Contract, RpcHash128 Hash, NStudyTarget Local);
-internal enum NStudyTargetStatus : byte { Missing, Incompatible, Disabled, ApprovalRequired, NotReady, Observed }
-internal readonly record struct NStudyTargetDeclarationReply(
-    NStudyTargetDeclaration Declaration, NStudyAuthority Authority, NStudyTargetStatus Status, NStudyTarget Target);
+internal readonly record struct WireVersionTargetDeclaration(long Contract, RpcHash128 Hash, VersionTarget Local);
+internal enum WireVersionTargetStatus : byte { Missing, Incompatible, Disabled, ApprovalRequired, NotReady, Observed }
+internal readonly record struct WireVersionTargetDeclarationReply(
+    WireVersionTargetDeclaration Declaration, VersionSessionAuthority Authority, WireVersionTargetStatus Status, VersionTarget Target);
 
-internal static partial class NStudyWire
+internal static partial class ContractBindingWire
 {
     // Optional, private N study extension, not a public Protocol v2 assignment.
     internal const ProtocolV2Capabilities TargetDeclarationCapability = (ProtocolV2Capabilities)(1UL << 8);
@@ -14,20 +14,20 @@ internal static partial class NStudyWire
     private const int TargetDeclarationBytes = 48;
     private const int TargetDeclarationReplyBytes = 121;
 
-    internal static void WriteTargetDeclaration(IBufferWriter<byte> writer, NStudyTargetDeclaration declaration)
+    internal static void WriteTargetDeclaration(IBufferWriter<byte> writer, WireVersionTargetDeclaration declaration)
     {
         WriteTargetDeclaration(writer.GetSpan(TargetDeclarationBytes), declaration);
         writer.Advance(TargetDeclarationBytes);
     }
 
-    internal static NStudyTargetDeclaration ReadTargetDeclaration(ReadOnlySequence<byte> payload)
+    internal static WireVersionTargetDeclaration ReadTargetDeclaration(ReadOnlySequence<byte> payload)
     {
         Span<byte> bytes = stackalloc byte[TargetDeclarationBytes];
         ReadFixed(payload, bytes);
         return ReadTargetDeclaration(bytes);
     }
 
-    internal static void WriteTargetDeclarationReply(IBufferWriter<byte> writer, NStudyTargetDeclarationReply reply)
+    internal static void WriteTargetDeclarationReply(IBufferWriter<byte> writer, WireVersionTargetDeclarationReply reply)
     {
         ValidateTargetReply(reply.Status, reply.Target);
         var bytes = writer.GetSpan(TargetDeclarationReplyBytes)[..TargetDeclarationReplyBytes];
@@ -38,19 +38,19 @@ internal static partial class NStudyWire
         writer.Advance(bytes.Length);
     }
 
-    internal static NStudyTargetDeclarationReply ReadTargetDeclarationReply(ReadOnlySequence<byte> payload)
+    internal static WireVersionTargetDeclarationReply ReadTargetDeclarationReply(ReadOnlySequence<byte> payload)
     {
         Span<byte> bytes = stackalloc byte[TargetDeclarationReplyBytes];
         ReadFixed(payload, bytes);
         var declaration = ReadTargetDeclaration(bytes);
         var authority = ReadInventoryAuthority(bytes[48..96]);
-        var status = (NStudyTargetStatus)bytes[96];
+        var status = (WireVersionTargetStatus)bytes[96];
         var target = ReadTarget(bytes[97..]);
         ValidateTargetReply(status, target);
         return new(declaration, authority, status, target);
     }
 
-    private static void WriteTargetDeclaration(Span<byte> bytes, NStudyTargetDeclaration declaration)
+    private static void WriteTargetDeclaration(Span<byte> bytes, WireVersionTargetDeclaration declaration)
     {
         ValidateContract(declaration.Contract, declaration.Hash);
         ValidateLocalTarget(declaration.Local);
@@ -58,7 +58,7 @@ internal static partial class NStudyWire
         WriteTarget(bytes[24..], declaration.Local);
     }
 
-    private static NStudyTargetDeclaration ReadTargetDeclaration(ReadOnlySpan<byte> bytes)
+    private static WireVersionTargetDeclaration ReadTargetDeclaration(ReadOnlySpan<byte> bytes)
     {
         var (contract, hash) = ReadContract(bytes);
         var local = ReadTarget(bytes[24..]);
@@ -66,17 +66,17 @@ internal static partial class NStudyWire
         return new(contract, hash, local);
     }
 
-    private static void ValidateLocalTarget(NStudyTarget local)
+    private static void ValidateLocalTarget(VersionTarget local)
     {
         ValidateTarget(local);
         if (local == default)
             throw Invalid("A target declaration must name an actual local registration.");
     }
 
-    private static void ValidateTargetReply(NStudyTargetStatus status, NStudyTarget target)
+    private static void ValidateTargetReply(WireVersionTargetStatus status, VersionTarget target)
     {
         ValidateTarget(target);
-        if (status > NStudyTargetStatus.Observed || (status == NStudyTargetStatus.Observed) != (target != default))
+        if (status > WireVersionTargetStatus.Observed || (status == WireVersionTargetStatus.Observed) != (target != default))
             throw Invalid("A target declaration reply may only identify an observed exact registration.");
     }
 }

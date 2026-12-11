@@ -40,7 +40,7 @@ public sealed class ServerBackpressuredRejectionOwnershipTests
             await fixture.Output.FirstFlushEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
             var payload = new byte[deadlineExpired ? 24 : 16];
             // The ordinary two-way call reaches early rejection with no current binding.
-            BinaryPrimitives.WriteInt64LittleEndian(payload, NStudyWire.BindingId(0, 1));
+            BinaryPrimitives.WriteInt64LittleEndian(payload, ContractBindingWire.BindingId(0, 1));
             BinaryPrimitives.WriteInt64LittleEndian(payload.AsSpan(8), 1);
             var dispatch = PreparedServerDispatchFixture.DispatchRequestPayload(server, connection, 2L,
                 deadlineExpired ? ProtocolV2FrameFlags.HasTimeBudget : ProtocolV2FrameFlags.None, new(payload));

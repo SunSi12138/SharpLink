@@ -518,8 +518,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var handle = CreatePreparedGeneratedProxy(harness.Client, plugin.ContractType);
         await handle.PrepareAsync();
         var session = NStudyClientSession((SharpLinkClient)harness.Client);
-        var originalBinding = session.CaptureNStudyRoute(handle.ContractId).Acknowledgement;
-        var bindSequence = session.NStudyBindOperationForDiagnostics;
+        var originalBinding = session.CapturePreparedRoute(handle.ContractId).Acknowledgement;
+        var bindSequence = session.ContractBindOperationForDiagnostics;
         var peer = NStudyServerConnection((SharpLinkServer)harness.Server);
         using var callerCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(2));
         var blocked = InvokeValueTaskAsync<int>(
@@ -539,7 +539,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
             // With a retired prepared binding this is a local failure, not a
             // fresh request waiting for a remote module-draining response.
-            await WaitUntilAsync(() => !session.HasNStudyBinding(handle.ContractId, originalBinding.BindingId));
+            await WaitUntilAsync(() => !session.HasPreparedBinding(handle.ContractId, originalBinding.BindingId));
             var accepted = peer.LastAcceptedRequestId;
             try
             {
@@ -549,7 +549,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.Unavailable)
             {
             }
-            Ensure(peer.LastAcceptedRequestId == accepted && session.NStudyBindOperationForDiagnostics == bindSequence &&
+            Ensure(peer.LastAcceptedRequestId == accepted && session.ContractBindOperationForDiagnostics == bindSequence &&
                    ReferenceEquals(NStudyClientSession((SharpLinkClient)harness.Client), session) &&
                    plugin.GetStaticInt("Disposed") == 0,
                 "retirement does not admit another call, issue another Bind, or dispose the physically active R1 owner");

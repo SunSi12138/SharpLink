@@ -12,7 +12,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     [Arguments("shared-memory", "not-deployed")]
     [Arguments("shared-memory", "different-hash")]
     public Task NStudyAutomaticRequiresAnActuallyCompatibleLocalDeployment(string transport, string startingAsset)
-        => WithNStudyCoordinationPeersAsync(transport, NStudyCoordinationMode.Automatic, twoPeers: false,
+        => WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Automatic, twoPeers: false,
             async (fixture, trace, ct) =>
             {
                 var (server, contracts, oldAssembly, newAssembly, oldType, newType, first, _, _) = fixture;
@@ -42,19 +42,19 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 }
                 trace.Record("ClientLocalAssetsNoLongerMatchTheRemoteCandidate", a1);
 
-                var beforeDecline = first.Session.NStudyBindOperationForDiagnostics;
-                var declinedClient = first.Client.NegotiateNStudyReplacementAsync(NStudyInitiator.Server, approveLocally: null, ct);
-                var declinedServer = server.StageNStudyReplacementAsync(first.ServerConnection, oldAssembly,
-                    newAssembly, a1.Contract, NStudyInitiator.Server, approveLocally: null, TimeSpan.FromSeconds(10), ct);
+                var beforeDecline = first.Session.ContractBindOperationForDiagnostics;
+                var declinedClient = first.Client.NegotiateVersionReplacementAsync(WireVersionInitiator.Server, approveLocally: null, ct);
+                var declinedServer = server.StageVersionReplacementAsync(first.ServerConnection, oldAssembly,
+                    newAssembly, a1.Contract, WireVersionInitiator.Server, approveLocally: null, TimeSpan.FromSeconds(10), ct);
                 Ensure(await declinedClient.WaitAsync(ct) is null, "Automatic does not invent a compatible local asset");
                 var declined = await declinedServer.WaitAsync(ct);
                 var reason = alternate is null
-                    ? NStudyDeclineReason.LocalAssetMissing : NStudyDeclineReason.LocalAssetIncompatible;
+                    ? WireVersionDeclineReason.LocalAssetMissing : WireVersionDeclineReason.LocalAssetIncompatible;
                 Ensure(!declined.Replacement.Succeeded && declined.Change.HasValue &&
                        declined.DeclineReason == reason && declined.PreparedClientRegistration == Guid.Empty &&
-                       server.ReadNStudyTarget(oldAssembly, a1.Contract) == a1.Target &&
-                       first.Session.CaptureNStudyBinding(a1.Contract) == a1.BindingId &&
-                       first.Session.NStudyBindOperationForDiagnostics == beforeDecline &&
+                       server.ReadVersionTarget(oldAssembly, a1.Contract) == a1.Target &&
+                       first.Session.CapturePreparedBinding(a1.Contract) == a1.BindingId &&
+                       first.Session.ContractBindOperationForDiagnostics == beforeDecline &&
                        NStudyCount(newType, "Created") == 0 && await b.TouchAsync(1, ct) == 101,
                     "the real peer receives the specific readiness refusal and the original Session keeps serving B");
                 trace.Record("WireDeclineLeavesServerR1AndUnrelatedBAvailable", a1);
@@ -70,23 +70,23 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                     Ensure(first.Client.RegisterAssembly(supplied.ContractAssembly).Succeeded,
                         "the application explicitly registers compatible local code");
                 }
-                var preparedId = GetDynamicModule(first.Client, supplied.ContractAssembly).NStudyRegistration;
+                var preparedId = GetDynamicModule(first.Client, supplied.ContractAssembly).VersionRegistration;
                 var current = CreateNStudyExactGenerated(first.Client, supplied.ContractType).Service;
-                var negotiating = first.Client.NegotiateNStudyReplacementAsync(NStudyInitiator.Server, approveLocally: null, ct);
-                var replacing = server.StageNStudyReplacementAsync(first.ServerConnection, oldAssembly,
-                    newAssembly, a1.Contract, NStudyInitiator.Server, approveLocally: null, TimeSpan.FromSeconds(10), ct);
+                var negotiating = first.Client.NegotiateVersionReplacementAsync(WireVersionInitiator.Server, approveLocally: null, ct);
+                var replacing = server.StageVersionReplacementAsync(first.ServerConnection, oldAssembly,
+                    newAssembly, a1.Contract, WireVersionInitiator.Server, approveLocally: null, TimeSpan.FromSeconds(10), ct);
                 var resumed = await negotiating.WaitAsync(ct) ?? throw new InvalidOperationException("Expected the deployed asset to prepare.");
                 var replacement = await replacing.WaitAsync(ct);
                 EnsureReplacementReleased(replacement.Replacement, "normal retry uses the actually deployed compatible asset");
                 Ensure(resumed.LocalRegistration == preparedId && replacement.PreparedClientRegistration == preparedId &&
                        resumed.Change.Id > declined.Change!.Value.Id &&
                        resumed.Change.Target != declined.Change.Value.Target &&
-                       resumed.Binding.Target == server.ReadNStudyTarget(newAssembly, a1.Contract) &&
+                       resumed.Binding.Target == server.ReadVersionTarget(newAssembly, a1.Contract) &&
                        resumed.Binding.Authority == a1.Authority &&
                        await InvokeValueTaskAsync<int>(current, supplied.ContractType, "UnaryAsync", 5, ct) == 6 &&
                        NStudyCount(oldType, "Disposed") == 1 && NStudyCount(newType, "Created") == 1 &&
-                       first.Session.NStudyBindOperationForDiagnostics == beforeDecline + 1 &&
-                       first.Session.CaptureNStudyBinding(first.B.Contract) == first.B.BindingId &&
+                       first.Session.ContractBindOperationForDiagnostics == beforeDecline + 1 &&
+                       first.Session.CapturePreparedBinding(first.B.Contract) == first.B.BindingId &&
                        ReferenceEquals(first.Session, NStudyClientSession(first.Client)) && await b.TouchAsync(2, ct) == 102,
                     "only actual application preparation allows exact R2 business on the original Session");
                 trace.Record("ExplicitCompatibleDeploymentAllowsNewExactActivation", a1, resumed.Binding);
@@ -97,7 +97,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     [Arguments("tcp")]
     [Arguments("shared-memory")]
     public Task NStudyManualCohortResumesEachActualDataSessionAfterItsOwnReady(string transport)
-        => WithNStudyCoordinationPeersAsync(transport, NStudyCoordinationMode.Manual, twoPeers: true,
+        => WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: true,
             async (fixture, trace, ct) =>
             {
                 var (server, contracts, oldAssembly, newAssembly, oldType, newType, first, secondOrNull, _) = fixture;
@@ -120,14 +120,14 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 var laterDecision = new NStudyManualDecision();
                 try
                 {
-                    var leading = first.Client.NegotiateNStudyReplacementAsync(
-                        NStudyInitiator.Client, leadingDecision.DecideAsync, ct);
-                    var following = second.Client.NegotiateNStudyReplacementAsync(
-                        NStudyInitiator.Server, laterDecision.DecideAsync, ct);
-                    var replacing = server.StageNStudyReplacementOnSessionsAsync(
+                    var leading = first.Client.NegotiateVersionReplacementAsync(
+                        WireVersionInitiator.Client, leadingDecision.DecideAsync, ct);
+                    var following = second.Client.NegotiateVersionReplacementAsync(
+                        WireVersionInitiator.Server, laterDecision.DecideAsync, ct);
+                    var replacing = server.StageVersionReplacementOnSessionsAsync(
                         [
-                            new(first.ServerConnection, NStudyInitiator.Client, static (_, _) => ValueTask.FromResult(true)),
-                            new(second.ServerConnection, NStudyInitiator.Server, static (_, _) => ValueTask.FromResult(true))
+                            new(first.ServerConnection, WireVersionInitiator.Client, static (_, _) => ValueTask.FromResult(true)),
+                            new(second.ServerConnection, WireVersionInitiator.Server, static (_, _) => ValueTask.FromResult(true))
                         ],
                         oldAssembly, newAssembly, first.A.Contract, TimeSpan.FromSeconds(15), ct);
 
@@ -139,22 +139,22 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                            await secondB.TouchAsync(1, ct) == 101, "one staged registration has distinct actual Session receipts");
                     trace.Record("BothPreparedPeersSeeTheirOwnExactTicket", first.A, second.A);
 
-                    var priorLead = first.Session.NStudyBindOperationForDiagnostics;
-                    var priorFollower = second.Session.NStudyBindOperationForDiagnostics;
+                    var priorLead = first.Session.ContractBindOperationForDiagnostics;
+                    var priorFollower = second.Session.ContractBindOperationForDiagnostics;
                     leadingDecision.Approve();
                     var r2First = await leading.WaitAsync(ct) ?? throw new InvalidOperationException("Lead Session failed to resume.");
-                    await WaitForNStudyAsync(() => second.Session.NStudyPreparedCount == 1, ct);
+                    await WaitForNStudyAsync(() => second.Session.PreparedBindingCount == 1, ct);
                     Ensure(r2First.Binding.Authority == first.A.Authority &&
-                           r2First.Binding.Target == server.ReadNStudyTarget(newAssembly, first.A.Contract) &&
+                           r2First.Binding.Target == server.ReadVersionTarget(newAssembly, first.A.Contract) &&
                            !following.IsCompleted && !replacing.IsCompleted &&
-                           !second.ServerConnection.Session.MayBindNStudyTarget(r2First.Binding.Target) &&
-                           second.ServerConnection.NStudyBindings.Snapshot() == (1, 1, 1) &&
-                           second.Session.CaptureNStudyBinding(second.B.Contract) == second.B.BindingId &&
+                           !second.ServerConnection.Session.MayBindVersionTarget(r2First.Binding.Target) &&
+                           second.ServerConnection.PreparedBindings.Snapshot() == (1, 1, 1) &&
+                           second.Session.CapturePreparedBinding(second.B.Contract) == second.B.BindingId &&
                            await InvokeValueTaskAsync<int>(firstA, contracts.ContractType, "UnaryAsync", 8, ct) == 9 &&
                            await secondB.TouchAsync(2, ct) == 102 &&
                            !firstR1.IsCompleted && !secondR1.IsCompleted &&
-                           first.Session.NStudyBindOperationForDiagnostics == priorLead + 1 &&
-                           second.Session.NStudyBindOperationForDiagnostics == priorFollower,
+                           first.Session.ContractBindOperationForDiagnostics == priorLead + 1 &&
+                           second.Session.ContractBindOperationForDiagnostics == priorFollower,
                         "lead R2 becomes callable; lagging Session has only B/new-data gate closed and its admitted R1");
                     trace.Record("LeadSessionUsesR2WhileFollowerStillWaitsWithB", r2First.Binding, second.A);
 
@@ -166,8 +166,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                            r2First.Binding.BindingId == r2Second.Binding.BindingId &&
                            await InvokeValueTaskAsync<int>(secondA, contracts.ContractType, "UnaryAsync", 10, ct) == 11 &&
                            await firstB.TouchAsync(3, ct) == 103 && !firstR1.IsCompleted && !secondR1.IsCompleted &&
-                           first.Session.NStudyBindOperationForDiagnostics == priorLead + 1 &&
-                           second.Session.NStudyBindOperationForDiagnostics == priorFollower + 1,
+                           first.Session.ContractBindOperationForDiagnostics == priorLead + 1 &&
+                           second.Session.ContractBindOperationForDiagnostics == priorFollower + 1,
                         "follower requires its own real Ready/Activate/Bind; equal token values do not share ownership");
                     trace.Record("FollowerResumesR2OnlyWithItsOwnReadyAndBind", r2First.Binding, r2Second.Binding);
 
@@ -176,8 +176,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                         "original active calls both finish in R1");
                     var result = await replacing.WaitAsync(ct);
                     EnsureReplacementReleased(result.Replacement, "one coordinated group retired");
-                    await WaitForNStudyAsync(() => first.ServerConnection.NStudyBindings.Snapshot() == (2, 0, 0) &&
-                        second.ServerConnection.NStudyBindings.Snapshot() == (2, 0, 0), ct);
+                    await WaitForNStudyAsync(() => first.ServerConnection.PreparedBindings.Snapshot() == (2, 0, 0) &&
+                        second.ServerConnection.PreparedBindings.Snapshot() == (2, 0, 0), ct);
                     Ensure(result.Peers.Count == 2 && result.Peers[0].Change == leadingTicket &&
                            result.Peers[1].Change == followingTicket && result.Peers.All(peer => peer.ActivationSent && !peer.Terminated) &&
                            NStudyCount(oldType, "Disposed") == 1 && NStudyCount(newType, "Created") == 1 &&
@@ -198,7 +198,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     [Arguments("tcp")]
     [Arguments("shared-memory")]
     public Task NStudyDeclinedFollowerRecoversOnAFreshPhysicalSession(string transport)
-        => WithNStudyCoordinationPeersAsync(transport, NStudyCoordinationMode.Manual, twoPeers: true,
+        => WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: true,
             async (fixture, trace, ct) =>
             {
                 var (server, contracts, oldAssembly, newAssembly, oldType, _, first, secondOrNull, createClient) = fixture;
@@ -211,19 +211,19 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                     var secondB = second.Sibling;
                     var original = InvokeValueTaskAsync<int>(secondA, contracts.ContractType, "BlockAsync", ct).AsTask();
                     await ReadNStudyTask(oldType, "BlockStarted").WaitAsync(ct);
-                    var lead = first.Client.NegotiateNStudyReplacementAsync(
-                        NStudyInitiator.Server, static (_, _) => ValueTask.FromResult(true), ct);
-                    var lag = second.Client.NegotiateNStudyReplacementAsync(
-                        NStudyInitiator.Server, localChoice.DecideAsync, ct);
-                    var change = server.StageNStudyReplacementOnSessionsAsync(
+                    var lead = first.Client.NegotiateVersionReplacementAsync(
+                        WireVersionInitiator.Server, static (_, _) => ValueTask.FromResult(true), ct);
+                    var lag = second.Client.NegotiateVersionReplacementAsync(
+                        WireVersionInitiator.Server, localChoice.DecideAsync, ct);
+                    var change = server.StageVersionReplacementOnSessionsAsync(
                         [
-                            new(first.ServerConnection, NStudyInitiator.Server, static (_, _) => ValueTask.FromResult(true)),
-                            new(second.ServerConnection, NStudyInitiator.Server, static (_, _) => ValueTask.FromResult(true))
+                            new(first.ServerConnection, WireVersionInitiator.Server, static (_, _) => ValueTask.FromResult(true)),
+                            new(second.ServerConnection, WireVersionInitiator.Server, static (_, _) => ValueTask.FromResult(true))
                         ],
                         oldAssembly, newAssembly, first.A.Contract, TimeSpan.FromSeconds(15), ct);
                     _ = await localChoice.Seen.WaitAsync(ct);
                     var leadR2 = await lead.WaitAsync(ct) ?? throw new InvalidOperationException("Expected the first peer to activate.");
-                    await WaitForNStudyAsync(() => second.Session.NStudyPreparedCount == 1, ct);
+                    await WaitForNStudyAsync(() => second.Session.PreparedBindingCount == 1, ct);
                     Ensure(!lag.IsCompleted && !original.IsCompleted &&
                            await InvokeValueTaskAsync<int>(firstA, contracts.ContractType, "UnaryAsync", 8, ct) == 9,
                         "lead is in the committed R2 while the other physical peer has not decided");
@@ -237,9 +237,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                     var outcome = await change.WaitAsync(ct);
                     EnsureReplacementReleased(outcome.Replacement, "the published replacement survives a peer's ordinary decline");
                     Ensure(outcome.Peers[0].ActivationSent && !outcome.Peers[1].ActivationSent &&
-                           outcome.Peers[1].DeclineReason == NStudyDeclineReason.Policy &&
+                           outcome.Peers[1].DeclineReason == WireVersionDeclineReason.Policy &&
                            !outcome.Peers[1].Terminated && NStudyCount(oldType, "Disposed") == 1 &&
-                           !second.ServerConnection.Session.MayBindNStudyTarget(leadR2.Binding.Target) &&
+                           !second.ServerConnection.Session.MayBindVersionTarget(leadR2.Binding.Target) &&
                            second.Session.IsConnected, "decline preserves the exact target block after control completes");
                     trace.Record("FollowerDeclineKeepsItsOriginalSessionAndBButNotR2", leadR2.Binding, second.B);
 
@@ -250,7 +250,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                         throw new InvalidOperationException("A normal Bind cannot approve the declined target.");
                     }
                     catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.Unavailable) { }
-                    Ensure(second.Session.NStudyPreparedCount == 1 && await secondB.TouchAsync(4, ct) == 104 &&
+                    Ensure(second.Session.PreparedBindingCount == 1 && await secondB.TouchAsync(4, ct) == 104 &&
                            await InvokeValueTaskAsync<int>(firstA, contracts.ContractType, "UnaryAsync", 11, ct) == 12,
                         "the old physical Session neither resumes A nor interrupts either peer's B/R2 use");
                     trace.Record("DeclinedPeerCannotBindR2OnItsOldPhysicalSession", leadR2.Binding, second.B);
@@ -261,12 +261,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                     Ensure(fresh.RegisterAssembly(contracts.ContractAssembly).Succeeded, "the application supplies its compatible local contract");
                     await fresh.ConnectAsync(ct);
                     var freshSession = NStudyClientSession(fresh);
-                    Ensure(!ReferenceEquals(freshSession, second.Session) && freshSession.NStudyPreparedCount == 0,
+                    Ensure(!ReferenceEquals(freshSession, second.Session) && freshSession.PreparedBindingCount == 0,
                         "the fresh physical peer does not inherit the old data Session's prepared routes");
                     var (freshB, b) = await PrepareNStudySiblingAsync(fresh, second.B.Contract, ct);
                     var freshReceiver = CreateNStudyExactGenerated(fresh, contracts.ContractType);
                     var a = await freshReceiver.PrepareExact(new(b.Authority, second.A.Contract, second.A.Hash,
-                        server.ReadNStudyTarget(newAssembly, second.A.Contract)), TimeSpan.FromSeconds(5), ct);
+                        server.ReadVersionTarget(newAssembly, second.A.Contract)), TimeSpan.FromSeconds(5), ct);
                     Ensure(a.Authority.PhysicalSession != second.A.Authority.PhysicalSession &&
                            a.Authority.RegistryEpoch == second.A.Authority.RegistryEpoch &&
                            a.Authority == b.Authority && a.Target == leadR2.Binding.Target &&
@@ -281,7 +281,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             });
 
     private static async Task WithNStudyCoordinationPeersAsync(string transport,
-        NStudyCoordinationMode mode, bool twoPeers, Func<NStudyCoordinationFixture, NStudyTrace, CancellationToken, Task> run,
+        VersionCoordinationPolicy mode, bool twoPeers, Func<NStudyCoordinationFixture, NStudyTrace, CancellationToken, Task> run,
         Func<IClientTransportFactory, IClientTransportFactory>? decorateTransport = null,
         Action<SharpClientBuilder>? configureClient = null, Action<SharpLinkServerBuilder>? configureServer = null,
         Func<IServerTransportListener, IServerTransportListener>? decorateServerTransport = null)
@@ -316,7 +316,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         await using var server = (SharpLinkServer)builder.Build();
         await using var client1 = CreateClient();
         await using var client2 = twoPeers ? CreateClient() : null;
-        server.NStudyVersionCoordinationMode = mode;
+        server.VersionCoordinationMode = mode;
         var path = Path.Combine(Path.GetDirectoryName(contracts.ContractAssembly.Location)!,
             "SharpLink.DynamicPlugin.Services.dll");
         var oldLoader = new SharedContractServiceLoadContext(contracts.ContractAssembly);
@@ -342,12 +342,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 var (sibling, b) = await PrepareNStudySiblingAsync(client, bCid, ct);
                 var receiver = CreateNStudyExactGenerated(client, contracts.ContractType);
                 var a = await receiver.PrepareExact(new(b.Authority, aCid, manifest.RpcAssemblyHash,
-                    server.ReadNStudyTarget(oldAssembly, aCid)), TimeSpan.FromSeconds(5), ct);
+                    server.ReadVersionTarget(oldAssembly, aCid)), TimeSpan.FromSeconds(5), ct);
                 var session = NStudyClientSession(client);
                 var registry = (ServerConnectionRegistry)typeof(SharpLinkServer).GetField("_connectionRegistry",
                     BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(server)!;
-                var peer = registry.SnapshotActive().Single(item => item.NStudyPhysicalIdentity == a.Authority.PhysicalSession);
-                Ensure(session.SupportsNStudyCoordination && peer.Session.SupportsNStudyCoordination &&
+                var peer = registry.SnapshotActive().Single(item => item.VersionSessionIdentity == a.Authority.PhysicalSession);
+                Ensure(session.SupportsVersionCoordination && peer.Session.SupportsVersionCoordination &&
                        a.Authority == b.Authority && b.Hash == staticManifest.RpcAssemblyHash &&
                        peer.AuthenticationContext?.Subject == "n-validation" &&
                        (memoryName is null ? session.RemoteEndPoint is IPEndPoint : session.Input is SharedMemoryPipeReader),
@@ -370,13 +370,13 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                     builder.UseHeartbeat(TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2));
                 configureClient?.Invoke(builder);
             }, decorateTransport);
-            client.NStudyVersionCoordinationMode = mode;
+            client.VersionCoordinationMode = mode;
             return client;
         }
     }
 
     private sealed record NStudyTestPeer(SharpLinkClient Client, RpcSession Session,
-        ServerConnectionState ServerConnection, NStudyAck A, NStudyAck B,
+        ServerConnectionState ServerConnection, ContractBindAck A, ContractBindAck B,
         NStudyExactGenerated Receiver, IShutdownCleanupProbe Sibling);
     private sealed record NStudyCoordinationFixture(SharpLinkServer Server, PluginBundle Contracts,
         Assembly OldAssembly, Assembly NewAssembly, Type OldType, Type NewType,

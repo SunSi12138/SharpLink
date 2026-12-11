@@ -103,7 +103,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 ? s1.RemoteEndPoint is IPEndPoint && s2.RemoteEndPoint is IPEndPoint
                 : s1.Input is SharedMemoryPipeReader && s2.Input is SharedMemoryPipeReader),
                 "two independently connected physical peers use the selected real transport");
-            var original = server.ReadNStudyTarget(oldAssembly, identity.A);
+            var original = server.ReadVersionTarget(oldAssembly, identity.A);
             var (firstSibling, b1) = await PrepareNStudySiblingAsync(first, identity.B, ct);
             var (secondSibling, b2) = await PrepareNStudySiblingAsync(second, identity.B, ct);
             var firstSite = CreateNStudyExactGenerated(first, contracts.ContractType);
@@ -116,7 +116,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var peers = ((ServerConnectionRegistry)typeof(SharpLinkServer).GetField("_connectionRegistry",
                 BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(server)!).SnapshotActive();
             Ensure(peers.Length == 2 && peers.All(p => p.AuthenticationContext?.Subject == "n-validation") &&
-                   peers.Select(p => p.NStudyPhysicalIdentity).ToHashSet()
+                   peers.Select(p => p.VersionSessionIdentity).ToHashSet()
                     .SetEquals([a1.Authority.PhysicalSession, a2.Authority.PhysicalSession]) &&
                    a1.Authority.PhysicalSession != a2.Authority.PhysicalSession &&
                    a1.Authority.Server == a2.Authority.Server && a1.Authority.RegistryEpoch == a2.Authority.RegistryEpoch &&
@@ -124,8 +124,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                    b1.Hash == identity.BHash && b2.Hash == identity.BHash &&
                    a1.Target == original && a2.Target == original &&
                    a1.BindingId == a2.BindingId && b1.BindingId == b2.BindingId &&
-                   a1.BindingId != b1.BindingId && s1.CaptureNStudyBinding(identity.A) == a1.BindingId &&
-                   s2.CaptureNStudyBinding(identity.A) == a2.BindingId,
+                   a1.BindingId != b1.BindingId && s1.CapturePreparedBinding(identity.A) == a1.BindingId &&
+                   s2.CapturePreparedBinding(identity.A) == a2.BindingId,
                 "matching slot numbers are installed independently and in their actual Session authority");
             Ensure(await InvokeValueTaskAsync<int>(proxy1, contracts.ContractType, "UnaryAsync", 6, ct) == 7 &&
                    await InvokeValueTaskAsync<int>(proxy2, contracts.ContractType, "UnaryAsync", 8, ct) == 9,
@@ -142,35 +142,35 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Ensure(!replacing.IsCompleted && oldModule.State == SharpLinkDynamicModuleState.Draining &&
                    oldModule.RemainingCalls == 1 && NStudyCount(oldType, "Disposed") == 0,
                 "normal replacement does not retire the admitted R1 invocation");
-            var next = server.ReadNStudyTarget(newAssembly, identity.A);
+            var next = server.ReadVersionTarget(newAssembly, identity.A);
             Ensure(next.Registration != original.Registration && next.Publication > original.Publication,
                 "same contract hash does not equate two service registrations");
 
-            var firstPeer = peers.Single(p => p.NStudyPhysicalIdentity == a1.Authority.PhysicalSession);
-            var secondPeer = peers.Single(p => p.NStudyPhysicalIdentity == a2.Authority.PhysicalSession);
+            var firstPeer = peers.Single(p => p.VersionSessionIdentity == a1.Authority.PhysicalSession);
+            var secondPeer = peers.Single(p => p.VersionSessionIdentity == a2.Authority.PhysicalSession);
             // No client has requested Release or Bind since the registry cut.
-            await WaitForNStudyAsync(() => s1.NStudyPreparedCount == 1 && s2.NStudyPreparedCount == 1, ct);
-            Ensure(firstPeer.NStudyBindings.Snapshot() == (1, 1, 1) &&
-                   secondPeer.NStudyBindings.Snapshot() == (1, 0, 0) &&
-                   s1.CaptureNStudyBinding(identity.B) == b1.BindingId &&
-                   s2.CaptureNStudyBinding(identity.B) == b2.BindingId,
+            await WaitForNStudyAsync(() => s1.PreparedBindingCount == 1 && s2.PreparedBindingCount == 1, ct);
+            Ensure(firstPeer.PreparedBindings.Snapshot() == (1, 1, 1) &&
+                   secondPeer.PreparedBindings.Snapshot() == (1, 0, 0) &&
+                   s1.CapturePreparedBinding(identity.B) == b1.BindingId &&
+                   s2.CapturePreparedBinding(identity.B) == b2.BindingId,
                 "Replace proactively removes A on both peers, preserving B and the active R1 owner");
             trace.Record("ServerReplaceInvalidatesOnlyAOnBothSessions", a1, a2);
 
-            var firstCut = s1.NStudyBindOperationForDiagnostics;
-            var secondCut = s2.NStudyBindOperationForDiagnostics;
+            var firstCut = s1.ContractBindOperationForDiagnostics;
+            var secondCut = s2.ContractBindOperationForDiagnostics;
             Ensure(await firstSibling.TouchAsync(1, ct) == 101 && await secondSibling.TouchAsync(1, ct) == 101 &&
-                   s1.NStudyBindOperationForDiagnostics == firstCut && s2.NStudyBindOperationForDiagnostics == secondCut &&
-                   s1.NStudyPreparedCount == 1 && s2.NStudyPreparedCount == 1 && !originalCall.IsCompleted,
+                   s1.ContractBindOperationForDiagnostics == firstCut && s2.ContractBindOperationForDiagnostics == secondCut &&
+                   s1.PreparedBindingCount == 1 && s2.PreparedBindingCount == 1 && !originalCall.IsCompleted,
                 "both prepared B receivers work during A's cut without a new Bind or reconnect");
             trace.Record("BothPreparedSiblingsContinueBeforeEitherR2Bind", b1, b2);
 
             var next1 = await firstSite.PrepareExact(new(a1.Authority, identity.A, identity.AHash, next), timeout, ct);
             Ensure(next1.Authority == a1.Authority && next1.Target == next && next1.BindingId != a1.BindingId &&
-                   NStudyWire.SlotIndex(next1.BindingId) != NStudyWire.SlotIndex(a1.BindingId) &&
-                   s2.NStudyPreparedCount == 1 &&
-                   s1.CaptureNStudyBinding(identity.B) == b1.BindingId &&
-                   s2.CaptureNStudyBinding(identity.B) == b2.BindingId,
+                   ContractBindingWire.SlotIndex(next1.BindingId) != ContractBindingWire.SlotIndex(a1.BindingId) &&
+                   s2.PreparedBindingCount == 1 &&
+                   s1.CapturePreparedBinding(identity.B) == b1.BindingId &&
+                   s2.CapturePreparedBinding(identity.B) == b2.BindingId,
                 "the busy peer binds R2 separately without reusing the slot still owned by R1");
             Ensure(await InvokeValueTaskAsync<int>(proxy1, contracts.ContractType, "UnaryAsync", 10, ct) == 11 &&
                    await firstSibling.TouchAsync(2, ct) == 102 &&
@@ -181,8 +181,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
             var next2 = await secondSite.PrepareExact(new(a2.Authority, identity.A, identity.AHash, next), timeout, ct);
             Ensure(next2.Authority == a2.Authority && next2.Target == next &&
-                   NStudyWire.SlotIndex(next2.BindingId) == NStudyWire.SlotIndex(a2.BindingId) &&
-                   NStudyWire.Incarnation(next2.BindingId) == NStudyWire.Incarnation(a2.BindingId) + 1,
+                   ContractBindingWire.SlotIndex(next2.BindingId) == ContractBindingWire.SlotIndex(a2.BindingId) &&
+                   ContractBindingWire.Incarnation(next2.BindingId) == ContractBindingWire.Incarnation(a2.BindingId) + 1,
                 "the idle peer reuses its own cleared slot at the next incarnation");
             Ensure(await InvokeValueTaskAsync<int>(proxy2, contracts.ContractType, "UnaryAsync", 20, ct) == 21,
                 "new generated Unary on the second Session reaches R2");
@@ -202,12 +202,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             trace.Record("OriginalR1CompletedAndRetired");
 
             var removed = await server.UnregisterAssemblyAsync(newAssembly, TimeSpan.FromSeconds(10), ct);
-            await WaitForNStudyAsync(() => s1.NStudyPreparedCount == 1 && s2.NStudyPreparedCount == 1 &&
-                firstPeer.NStudyBindings.Snapshot() == (1, 0, 0) &&
-                secondPeer.NStudyBindings.Snapshot() == (1, 0, 0), ct);
+            await WaitForNStudyAsync(() => s1.PreparedBindingCount == 1 && s2.PreparedBindingCount == 1 &&
+                firstPeer.PreparedBindings.Snapshot() == (1, 0, 0) &&
+                secondPeer.PreparedBindings.Snapshot() == (1, 0, 0), ct);
             Ensure(removed.ReferencesReleased && NStudyCount(newType, "Disposed") == 1 &&
-                   s1.CaptureNStudyBinding(identity.B) == b1.BindingId &&
-                   s2.CaptureNStudyBinding(identity.B) == b2.BindingId &&
+                   s1.CapturePreparedBinding(identity.B) == b1.BindingId &&
+                   s2.CapturePreparedBinding(identity.B) == b2.BindingId &&
                    ReferenceEquals(s1, NStudyClientSession(first)) && ReferenceEquals(s2, NStudyClientSession(second)) &&
                    await firstSibling.TouchAsync(3, ct) == 103 &&
                    await secondSibling.TouchAsync(3, ct) == 103,
@@ -227,12 +227,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         }
     }
 
-    private static async Task<(IShutdownCleanupProbe Service, NStudyAck Ack)> PrepareNStudySiblingAsync(
+    private static async Task<(IShutdownCleanupProbe Service, ContractBindAck Ack)> PrepareNStudySiblingAsync(
         SharpLinkClient client, long contract, CancellationToken ct)
     {
         var proxy = client.CreateProxy<IShutdownCleanupProbe>();
         await proxy.PrepareAsync(TimeSpan.FromSeconds(5), ct);
-        return (proxy.Service, NStudyClientSession(client).CaptureNStudyRoute(contract).Acknowledgement);
+        return (proxy.Service, NStudyClientSession(client).CapturePreparedRoute(contract).Acknowledgement);
     }
 
     private static NStudyExactGenerated CreateNStudyExactGenerated(SharpLinkClient client, Type contract)
@@ -245,12 +245,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var proxy = client.CreateProxy<T>();
         // Exact observation is private until there is a public receipt API. It prepares
         // the same registration cell that the public generated receiver reads.
-        var channel = (SharpLinkClient.NStudyContractSite)client.CreateContractChannel(client.GetLocalContract<T>());
+        var channel = (SharpLinkClient.PreparedContractSite)client.CreateContractChannel(client.GetLocalContract<T>());
         return new(proxy.Service, channel.PrepareExactAsync);
     }
 
     private sealed record NStudyExactGenerated(object Service,
-        Func<NStudyObservedTarget, TimeSpan, CancellationToken, ValueTask<NStudyAck>> PrepareExact);
+        Func<ObservedVersionTarget, TimeSpan, CancellationToken, ValueTask<ContractBindAck>> PrepareExact);
 
     private static SharpLinkClient NewNStudyClient(IGeneratedManifestSource source, int port, string? memoryName,
         Action<SharpClientBuilder>? configure = null,
@@ -321,7 +321,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     private sealed class NStudyTrace(string transport)
     {
         private int _seq;
-        internal void Record(string edge, NStudyAck? first = null, NStudyAck? second = null) =>
+        internal void Record(string edge, ContractBindAck? first = null, ContractBindAck? second = null) =>
             Console.WriteLine("NSTUDY " + JsonSerializer.Serialize(new
             {
                 seq = ++_seq,
@@ -331,7 +331,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 second = Route(second)
             }));
 
-        private static object? Route(NStudyAck? ack) => ack is { } value
+        private static object? Route(ContractBindAck? ack) => ack is { } value
             ? new
             {
                 session = value.Authority.PhysicalSession,

@@ -17,7 +17,7 @@ public sealed class NStudyClientRouteTests
             "prepared", input.Reader, output.Writer, RpcSessionTestFixture.ClientOptions());
         await using var other = RpcSessionTestFixture.CreateSessionOverTestTransport(
             "different", otherInput.Reader, otherOutput.Writer, RpcSessionTestFixture.ClientOptions());
-        var route = new NStudyClientRoute(owner, default);
+        var route = new PreparedContractRoute(owner, default);
         if (!route.IsOpenOn(owner) || route.IsOpenOn(other) || route.TryEnter(other))
             throw new InvalidOperationException("Only the owning physical Session may acquire the publisher.");
 
@@ -58,7 +58,7 @@ public sealed class NStudyClientRouteTests
         await using var owner = RpcSessionTestFixture.CreateSessionOverTestTransport(
             "prepared", input.Reader, output.Writer, RpcSessionTestFixture.ClientOptions());
 
-        var route = new NStudyClientRoute(owner, default);
+        var route = new PreparedContractRoute(owner, default);
         if (!route.TryEnter(owner))
             throw new InvalidOperationException("The ready route must admit the append.");
         await Task.WhenAll(Task.Run(route.Retire), Task.Run(route.Leave)).WaitAsync(TimeSpan.FromSeconds(5));

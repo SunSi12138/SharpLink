@@ -12,7 +12,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     [Arguments("tcp")]
     [Arguments("shared-memory")]
     public Task NStudyCoordinatedReplacementPreservesAdmittedUploadThroughPhysicalExit(string transport)
-        => WithNStudyCoordinationPeersAsync(transport, NStudyCoordinationMode.Manual, twoPeers: false,
+        => WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
             VerifyCoordinatedUploadAsync,
             configureClient: builder => builder.UseRuntime(ConfigureCoordinatedUploadWindows),
             configureServer: builder => builder.UseRuntime(ConfigureCoordinatedUploadWindows));
@@ -50,18 +50,18 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var oldCall = CallNStudyInput(receiver.Service, contracts.ContractType, "client-stream", input, ct);
             await WaitForNStudyAsync(() => NStudyCount(oldType, "InputItemsConsumed") == 1, ct);
             Ensure(module.RemainingCalls == 1 && module.RemainingStreams == 1 &&
-                   peer.NStudyBindings.Snapshot() == (2, 0, 1) &&
-                   connection.PendingCalls.NStudyProducerCount == 1 && input.Enumerators == 1 && !oldCall.IsCompleted,
+                   peer.PreparedBindings.Snapshot() == (2, 0, 1) &&
+                   connection.PendingCalls.ActiveInputProducerCount == 1 && input.Enumerators == 1 && !oldCall.IsCompleted,
                 "the original R1 upload owns both ends before coordinated replacement");
             var joining = publicClient.JoinVersionChangeAsync(local, participant, Approve, ct).AsTask();
             var replacing = publicServer.ReplaceAssemblyCoordinatedAsync(oldAssembly, newAssembly, a.Contract,
                 [participant], TimeSpan.FromSeconds(10), Approve, ct).AsTask();
             var resumed = await joining.WaitAsync(ct);
-            var r2 = session.CaptureNStudyRoute(a.Contract).Acknowledgement;
-            Ensure(resumed.Resumed && r2.Target == server.ReadNStudyTarget(newAssembly, a.Contract) &&
+            var r2 = session.CapturePreparedRoute(a.Contract).Acknowledgement;
+            Ensure(resumed.Resumed && r2.Target == server.ReadVersionTarget(newAssembly, a.Contract) &&
                    r2.Target != a.Target && r2.Authority == a.Authority &&
-                   NStudyWire.SlotIndex(r2.BindingId) != NStudyWire.SlotIndex(a.BindingId) &&
-                   peer.NStudyBindings.Snapshot() == (2, 1, 1) && !replacing.IsCompleted && !oldCall.IsCompleted,
+                   ContractBindingWire.SlotIndex(r2.BindingId) != ContractBindingWire.SlotIndex(a.BindingId) &&
+                   peer.PreparedBindings.Snapshot() == (2, 1, 1) && !replacing.IsCompleted && !oldCall.IsCompleted,
                 "coordinated Resume publishes only R2 for new uploads while the original producer owns R1");
             Ensure((await CallNStudyInput(receiver.Service, contracts.ContractType, "client-stream", Values(11, 13), ct))
                        .SequenceEqual([24]) && NStudyCount(newType, "InputItemsConsumed") == 2 &&
@@ -73,7 +73,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await input.Disposing.WaitAsync(ct);
             await WaitForNStudyAsync(() => NStudyCount(oldType, "InputItemsConsumed") == 2, ct);
             Ensure(!oldCall.IsCompleted && !replacing.IsCompleted && module.RemainingStreams == 1 &&
-                   NStudyCount(oldType, "Disposed") == 0 && connection.PendingCalls.NStudyProducerCount == 1,
+                   NStudyCount(oldType, "Disposed") == 0 && connection.PendingCalls.ActiveInputProducerCount == 1,
                 "the final producer disposal await still protects the original stream and registration");
             input.ReleaseDisposal();
             Ensure((await oldCall.WaitAsync(ct)).SequenceEqual([10]), "the original R1 handler returns its own upload result");
@@ -83,7 +83,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 flow.SendConnectionCredit == CoordinatedUploadConnectionWindow && flow.ActiveSendStreamCount == 0, ct);
             Ensure(input.Enumerators == 1 && input.ExitCount == 1 && NStudyCount(oldType, "Disposed") == 1 &&
                    NStudyCount(oldType, "InputStreamExits") == 1 && ReferenceEquals(session, NStudyClientSession(client)) &&
-                   session.CaptureNStudyBinding(b.Contract) == b.BindingId && await sibling.TouchAsync(2, ct) == 102,
+                   session.CapturePreparedBinding(b.Contract) == b.BindingId && await sibling.TouchAsync(2, ct) == 102,
                 "both uploads return their credit and physical owners while the original Session remains Ready");
             trace.Record("R1PhysicalExitReturnsUploadCreditWithoutDisturbingR2", a, r2);
         }

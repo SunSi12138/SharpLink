@@ -100,7 +100,7 @@ internal sealed partial class SharpLinkServer
                             return SharpLinkAssemblyRegistrationResult.Failure(dependencyError);
                         }
 
-                        var nextNPublication = checked(_nStudyPublicationGeneration + 1);
+                        var nextNPublication = checked(_bindingPublicationGeneration + 1);
                         if (generation != _registryGeneration ||
                             !_runtimeContext.TryPublishGeneratedCodecs(candidate.Codecs, codecRegistration))
                         {
@@ -109,7 +109,7 @@ internal sealed partial class SharpLinkServer
                         else
                         {
                             _runtimeContext.AdoptGeneratedManifest(codecRegistration);
-                            module.NStudyPublication = _nStudyPublicationGeneration = nextNPublication;
+                            module.VersionPublication = _bindingPublicationGeneration = nextNPublication;
                             Volatile.Write(ref _services, candidate.Services);
                             _dynamicModules.Add(assembly, module);
                             _registryGeneration++;
@@ -176,7 +176,7 @@ internal sealed partial class SharpLinkServer
 
     private async ValueTask<SharpLinkAssemblyReplacementResult> ReplaceAssemblyCoreAsync(
         Assembly oldAssembly, Assembly newAssembly, TimeSpan gracefulTimeout, CancellationToken cancellationToken,
-        NStudyServerPreparation? coordinated = null)
+        ServerVersionPreparation? coordinated = null)
     {
         if (ReferenceEquals(oldAssembly, newAssembly))
         {
@@ -280,7 +280,7 @@ internal sealed partial class SharpLinkServer
                     {
                         // Reserve the exact candidate's identity; it will not be
                         // substituted or reused if this preparation is abandoned.
-                        newModule.NStudyPublication = _nStudyPublicationGeneration = checked(_nStudyPublicationGeneration + 1);
+                        newModule.VersionPublication = _bindingPublicationGeneration = checked(_bindingPublicationGeneration + 1);
                         if (generation != _registryGeneration ||
                             !coordinated.TryStage(Volatile.Read(ref _services), candidate.Services, oldModule, newModule))
                         {
@@ -335,7 +335,7 @@ internal sealed partial class SharpLinkServer
                             return SharpLinkAssemblyReplacementResult.Failure(rollbackError);
                         }
                         var nextNPublication = coordinated is null
-                            ? checked(_nStudyPublicationGeneration + 1) : newModule.NStudyPublication;
+                            ? checked(_bindingPublicationGeneration + 1) : newModule.VersionPublication;
                         if (generation != _registryGeneration ||
                             !_runtimeContext.TryPublishGeneratedCodecs(candidate.Codecs, codecRegistration))
                         {
@@ -351,12 +351,12 @@ internal sealed partial class SharpLinkServer
                             _unregisterOperations.Add(oldAssembly, drainOperation);
                             _runtimeContext.AdoptGeneratedManifest(codecRegistration);
                             if (coordinated is null)
-                                newModule.NStudyPublication = _nStudyPublicationGeneration = nextNPublication;
+                                newModule.VersionPublication = _bindingPublicationGeneration = nextNPublication;
                             else
                                 coordinated.MarkPublished();
                             // Close original starts before the exact next registration is bindable.
                             oldModule.TryBeginDraining();
-                            invalidationWorkers = SealNStudyBindings(oldModule);
+                            invalidationWorkers = SealPreparedBindings(oldModule);
                             Volatile.Write(ref _services, candidate.Services);
                             _registryGeneration++;
                             ScheduleContractManifestPublish();
@@ -410,7 +410,7 @@ internal sealed partial class SharpLinkServer
             }
         }
 
-        PublishNStudyRetirement(invalidationWorkers);
+        PublishBindingRetirement(invalidationWorkers);
         TrackFrameworkTask(
             drainOperation!,
             "DynamicAssemblyReplacementDrain",
@@ -543,7 +543,7 @@ internal sealed partial class SharpLinkServer
                     callerOwned: false);
                 var registration = definition.Build(_serviceProvider, module);
                 createdServices.Add(registration);
-                registration.PrepareNStudyMethods(contract.Manifest, contract.Contract);
+                registration.PrepareContractMethods(contract.Manifest, contract.Contract);
                 nextServices.Add(service.ContractId, registration);
             }
 

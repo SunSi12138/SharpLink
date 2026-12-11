@@ -8,16 +8,16 @@ internal static class ProtocolV2ContractManifestNegotiation
         int connectionReceiveWindowBytes,
         IReadOnlyList<SharpLinkCompressionProviderBinding> compressionProviders,
         bool enableSessionRefresh = true,
-        bool enableNStudyCoordination = false)
+        bool enableVersionCoordination = false)
     {
         ArgumentNullException.ThrowIfNull(compressionProviders);
         var capabilities = ProtocolV2Negotiator.AlwaysImplementedCapabilities |
                            ProtocolV2Capabilities.ContractManifest;
         if (enableSessionRefresh)
             capabilities |= ProtocolV2Capabilities.SessionRefresh;
-        if (enableNStudyCoordination)
-            capabilities |= NStudyWire.CoordinationCapability | NStudyWire.TargetDeclarationCapability |
-                NStudyWire.OfferAdmissionCapability | NStudyWire.PolicyDeferralCapability;
+        if (enableVersionCoordination)
+            capabilities |= ContractBindingWire.CoordinationCapability | ContractBindingWire.TargetDeclarationCapability |
+                ContractBindingWire.OfferAdmissionCapability | ContractBindingWire.PolicyDeferralCapability;
         if (compressionProviders.Count != 0)
             capabilities |= ProtocolV2Capabilities.Compression;
         return ProtocolV2NegotiationPolicy.Create(

@@ -11,9 +11,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     public Task NStudyOrdinaryPrepareDoesNotDisconnectAnOverlappingVersionChange(string transport, bool beforeReady)
     {
         var writer = new NStudyOutboundProbe(frame => beforeReady
-            ? frame.Header.Type == NStudyWire.BindAck
-            : frame.Control is { Phase: NStudyPhase.Activated });
-        return WithNStudyCoordinationPeersAsync(transport, NStudyCoordinationMode.Manual, twoPeers: false,
+            ? frame.Header.Type == ContractBindingWire.BindAck
+            : frame.Control is { Phase: VersionCoordinationPhase.Activated });
+        return WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
             (fixture, trace, ct) => VerifyBindingControlAsync(fixture, trace, writer, beforeReady, ct),
             decorateServerTransport: listener => new NStudyFenceListener(listener, writer));
     }
@@ -39,7 +39,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             return await vote.Task.WaitAsync(token);
         }
 
-        var initialBinds = peer.Session.NStudyBindOperationForDiagnostics;
+        var initialBinds = peer.Session.ContractBindOperationForDiagnostics;
         try
         {
             writer.StartRecording();
@@ -50,12 +50,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 await approves.Task.WaitAsync(ct);
                 var preparing = extra.PrepareAsync(TimeSpan.FromSeconds(5), ct).AsTask();
                 await writer.FlushEntered.Task.WaitAsync(ct);
-                Ensure(!preparing.IsCompleted && peer.Session.NStudyBindOperationForDiagnostics == initialBinds + 1,
+                Ensure(!preparing.IsCompleted && peer.Session.ContractBindOperationForDiagnostics == initialBinds + 1,
                     "ordinary Prepare owns the in-flight Bind before approval");
                 vote.TrySetResult(SharpLinkVersionDecision.Approve);
                 var refusal = await joining.WaitAsync(ct);
                 Ensure(!refusal.Resumed && refusal.DeclineReason == SharpLinkVersionDeclineReason.SourceUnavailable &&
-                       peer.Session.IsConnected && peer.Session.CaptureNStudyBinding(peer.A.Contract) == peer.A.BindingId,
+                       peer.Session.IsConnected && peer.Session.CapturePreparedBinding(peer.A.Contract) == peer.A.BindingId,
                     "local binding occupancy settles this attempt before removing the original grant");
                 writer.Release();
                 await preparing.WaitAsync(ct);
@@ -78,7 +78,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 }
                 catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.ResourceExhausted) { }
                 Ensure(peer.Session.IsConnected && !joining.IsCompleted &&
-                       peer.Session.NStudyBindOperationForDiagnostics == initialBinds,
+                       peer.Session.ContractBindOperationForDiagnostics == initialBinds,
                     "busy ordinary preparation sends no Bind while the exact activation is outstanding");
                 writer.Release();
             }
@@ -86,10 +86,10 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var replacement = await replacing.WaitAsync(ct);
             EnsureReplacementReleased(replacement.Replacement, "the accepted attempt releases the original group");
             await extra.PrepareAsync(TimeSpan.FromSeconds(5), ct);
-            var r2 = peer.Session.CaptureNStudyRoute(peer.A.Contract).Acknowledgement;
+            var r2 = peer.Session.CapturePreparedRoute(peer.A.Contract).Acknowledgement;
             Ensure(resumed.Resumed && r2.Authority == peer.A.Authority && r2.Target != peer.A.Target &&
                    ReferenceEquals(peer.Session, NStudyClientSession(peer.Client)) &&
-                   peer.Session.NStudyBindOperationForDiagnostics == initialBinds + 2 &&
+                   peer.Session.ContractBindOperationForDiagnostics == initialBinds + 2 &&
                    await InvokeValueTaskAsync<int>(peer.Receiver.Service, contracts.ContractType, "UnaryAsync", 3, ct) == 4 &&
                    await peer.Sibling.TouchAsync(2, ct) == 102 && await extra.Service.PingAsync(3) == 4,
                 "exact R2 and ordinary preparation both complete on the original Session; prepared traffic stays usable");
@@ -113,8 +113,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     public Task NStudyTimedOutPrepareReleasesItsExactGrantAfterActivation(string transport)
     {
         var clock = new SharpLink.UnitTests.Runtime.ManualTimeProvider();
-        var writer = new NStudyOutboundProbe(frame => frame.Control is { Phase: NStudyPhase.Activated });
-        return WithNStudyCoordinationPeersAsync(transport, NStudyCoordinationMode.Manual, twoPeers: false,
+        var writer = new NStudyOutboundProbe(frame => frame.Control is { Phase: VersionCoordinationPhase.Activated });
+        return WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
             async (fixture, trace, ct) =>
             {
                 var (server, contracts, oldAssembly, newAssembly, _, _, peer, _, _) = fixture;
@@ -123,8 +123,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 var participant = new SharpLinkVersionParticipant(publicServer.GetVersionPeers().Single(),
                     SharpLinkVersionInitiator.Server);
                 var local = client.GetLocalContract(contracts.ContractAssembly, peer.A.Contract);
-                var site = peer.Client.CreateNStudyContractSite<IConnectionBehaviorService>();
-                var bound = new TaskCompletionSource<NStudyAck>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var site = peer.Client.CreatePreparedContractSite<IConnectionBehaviorService>();
+                var bound = new TaskCompletionSource<ContractBindAck>(TaskCreationOptions.RunContinuationsAsynchronously);
                 site.BeforePublishingPreparationForTests = (ack, token) =>
                 {
                     bound.TrySetResult(ack);
@@ -144,7 +144,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                     await writer.FlushEntered.Task.WaitAsync(ct);
                     // Expire the shared Prepare as well as its shorter caller
                     // wait; the version control has a separate longer budget.
-                    clock.Advance(RpcSession.NStudyTimeout);
+                    clock.Advance(RpcSession.ContractBindingTimeout);
                     try
                     {
                         await preparing.WaitAsync(ct);
@@ -152,16 +152,16 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                     }
                     catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.DeadlineExceeded) { }
                     Ensure(peer.Session.IsConnected && !joining.IsCompleted &&
-                           peer.Session.HasNStudyBinding(ack.Contract, ack.BindingId),
+                           peer.Session.HasPreparedBinding(ack.Contract, ack.BindingId),
                         "a local deadline leaves the installed grant for exact cleanup without interrupting activation");
                     trace.Record("OrdinaryPrepareDeadlineDoesNotCloseTheActivatingSession", peer.A, ack);
 
                     writer.Release();
                     Ensure((await joining.WaitAsync(ct)).Resumed, "the same physical session resumes after the deadline");
                     EnsureReplacementReleased((await replacing.WaitAsync(ct)).Replacement, "normal activation retires R1");
-                    await WaitForNStudyAsync(() => !peer.Session.HasNStudyBinding(ack.Contract, ack.BindingId) &&
-                        peer.ServerConnection.NStudyBindings.Snapshot() == (2, 0, 0), ct);
-                    var r2 = peer.Session.CaptureNStudyRoute(peer.A.Contract).Acknowledgement;
+                    await WaitForNStudyAsync(() => !peer.Session.HasPreparedBinding(ack.Contract, ack.BindingId) &&
+                        peer.ServerConnection.PreparedBindings.Snapshot() == (2, 0, 0), ct);
+                    var r2 = peer.Session.CapturePreparedRoute(peer.A.Contract).Acknowledgement;
                     Ensure(r2.Authority == ack.Authority && r2.BindingId != ack.BindingId &&
                            ReferenceEquals(peer.Session, NStudyClientSession(peer.Client)) &&
                            await InvokeValueTaskAsync<int>(peer.Receiver.Service, contracts.ContractType, "UnaryAsync", 3, ct) == 4 &&
