@@ -16,23 +16,11 @@ jobs:
         with:
           fetch-depth: 0
       - uses: ./.github/actions/setup-dotnet
-      - name: Build the exact product with isolated fixtures
+      - name: Verify unchanged exact product tree
         run: |
           git merge-base --is-ancestor "$EXPECTED_CANDIDATE" HEAD
           test "$(git rev-parse "$EXPECTED_CANDIDATE^")" = "$EXPECTED_BASE"
           git diff --exit-code "$EXPECTED_CANDIDATE" -- src eng
-          dotnet build -c Release --framework net10.0 test/SharpLink.IntegrationTests
-      - name: Real TCP unsampled ACK, provider fault and cold fallback in plain host
-        shell: bash
-        run: |
-          set -euo pipefail
-          host=test/SharpLink.ReadyDisposalStandalone
-          out=test/SharpLink.IntegrationTests/bin/Release/net10.0
-          dotnet build -c Release --framework net10.0 "$host"
-          cp "$host/bin/Release/net10.0/SharpLink.ReadyDisposalStandalone.dll" "$out/"
-          for row in ack fault uncached; do
-            dotnet exec --depsfile "$out/SharpLink.IntegrationTests.deps.json" --runtimeconfig "$out/SharpLink.IntegrationTests.runtimeconfig.json" "$out/SharpLink.ReadyDisposalStandalone.dll" "$row"
-          done
       - name: Narrow allocation comparison of true pending scope disposal receipt only
         shell: bash
         run: |

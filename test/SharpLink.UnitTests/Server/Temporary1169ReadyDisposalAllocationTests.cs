@@ -22,7 +22,8 @@ public sealed class Temporary1169ReadyDisposalAllocationTests
         var b1 = Arm(true);
         var b2 = Arm(true);
         var a2 = Arm(false);
-        Ensure(a1 > b1 && a2 > b2, "the genuinely pending private ready receipt must remove an allocation in both orders");
+        if (!(a1 > b1 && a2 > b2))
+            throw new InvalidOperationException("the genuinely pending private ready receipt must remove an allocation in both orders");
         var receipt = $"READY_DISPOSAL_RECEIPT count={count} A1={a1} B1={b1} B2={b2} A2={a2}";
         File.WriteAllText(Environment.GetEnvironmentVariable("SHARPLINK_READY_ALLOCATION_RECEIPT")!, receipt);
 
