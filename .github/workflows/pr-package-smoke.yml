@@ -22,6 +22,7 @@ on:
       - 'eng/tests/test_release_versions.py'
       - 'eng/run-quickstart-package-smoke.sh'
       - 'eng/verify-packages.sh'
+      - 'eng/verify-sized-codec-package-boundary.sh'
       - 'eng/verify-public-api.py'
       - 'eng/verify-public-api.sh'
       - 'eng/tests/test_verify_public_api.py'
