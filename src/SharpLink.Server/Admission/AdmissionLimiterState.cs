@@ -59,6 +59,8 @@ internal sealed partial class ResizableConcurrencyState : RateLimiter
 
     internal bool TracksTargetVersion => _targetVersionOwner is not null;
 
+    internal bool IsOwnedBy(AdmissionStateKernel owner) => ReferenceEquals(_targetVersionOwner, owner);
+
     /// <summary>Deterministic test seam before an immediate acquisition inspects this state.</summary>
     internal Action? BeforeAttemptAcquireForTests { get; set; }
 
@@ -95,7 +97,7 @@ internal sealed partial class ResizableConcurrencyState : RateLimiter
             return TryReserveImmediatePermitLocked() ? new ConcurrencyLease(this) : FailedLease.Instance;
     }
 
-    internal bool TryReservePinnedPartitionPermit()
+    internal bool TryReserveImmediatePermit()
     {
         if (Volatile.Read(ref _fastRejectUnavailable) != 0)
             return false;
@@ -240,7 +242,7 @@ internal sealed partial class ResizableConcurrencyState : RateLimiter
         CompleteFailed(failed);
     }
 
-    internal void ReleasePinnedPartitionPermit() => ReleasePermit();
+    internal void ReleaseReservedPermit() => ReleasePermit();
 
     private void ReleasePermit()
     {
