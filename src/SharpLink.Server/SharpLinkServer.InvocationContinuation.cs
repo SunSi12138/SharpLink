@@ -325,7 +325,7 @@ internal sealed partial class SharpLinkServer
                 allowScopedContinuation: handoff.Enabled &&
                     responseCallContext is not (null or SharpLinkServerInvocationContext),
                 allowRuntimeScopedContinuation: handoff.MayDeferRuntimeScope &&
-                    method.Kind == RpcMethodKind.Unary && !supportsCooperativeCancellation &&
+                    method.Kind == RpcMethodKind.Unary &&
                     responseCallContext is not (null or SharpLinkServerInvocationContext));
             // The generated inline response returns default. A suspended writer may already have
             // finished by this check; consume its source before transferring ownership of the frame.
@@ -355,12 +355,13 @@ internal sealed partial class SharpLinkServer
                     if (serviceScope.Context is { } scopeContext)
                         callState.DeferServiceScope(serviceScope.Lease, scopeContext);
                     var runtimeReadyContext = invocationHandoff.HasRuntimeCallScope &&
-                        (hasDeferredScope || !invokeTask.IsCompleted) ? ExecutionContext.Capture() : null;
+                        (hasDeferredScope || (!supportsCooperativeCancellation && !invokeTask.IsCompleted))
+                            ? ExecutionContext.Capture() : null;
                     if (runtimeReadyContext is not null || (handoff.Enabled &&
                         (hasDeferredScope || !supportsCooperativeCancellation && !invokeTask.IsCompleted)))
                     {
                         // Arm before the inner response can clean up/return the state.
-                        // Cooperative Unary may join only an actually deferred static scope
+                        // Cooperative Unary may join only an actually deferred scope
                         // on its existing cancellation owner.
                         callState.ArmDetachedResponse();
                         handoff.State = callState;
