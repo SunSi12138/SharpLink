@@ -107,6 +107,72 @@ internal sealed partial class SharpLinkServer
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
     }
 
+    private ValueTask InvokeAcquiredServiceAsync(
+        RpcGeneratedMethodExecutor execute,
+        ServiceLease lease,
+        RpcSession session,
+        IRpcGeneratedServerBridge generatedBridge,
+        long requestId,
+        ReadOnlySequence<byte> arguments,
+        IRpcByteBufferWriter? output,
+        CancellationToken cancellationToken,
+        SharpLinkCallContextSnapshot context,
+        bool hasRequestStreams,
+        InvocationMethod method,
+        StreamManager.InputStreamDrain inputDrain)
+    {
+        if (!lease.RequiresDisposal && !hasRequestStreams && inputDrain.IsEmpty)
+        {
+            return InvokeServiceTrackedAsync(
+                execute,
+                lease.Service,
+                session,
+                generatedBridge,
+                requestId,
+                arguments,
+                output,
+                cancellationToken,
+                context,
+                method, out _);
+        }
+
+        if (!inputDrain.IsEmpty)
+        {
+            ValueTask invocation;
+            try
+            {
+                invocation = InvokeServiceTrackedAsync(execute, lease.Service, session, generatedBridge,
+                    requestId, arguments, output, cancellationToken, context, method, out _);
+            }
+            catch (Exception exception)
+            {
+                invocation = ValueTask.FromException(exception);
+            }
+            return CompleteDynamicOneWayInputAsync(invocation, lease, inputDrain);
+        }
+        // Only the typed payload fallback. Ready owners and status-only callers
+        // keep their existing paths; no stream ownership is moved here.
+        if (output is not null && method.TypedInterceptors is not null &&
+            method.Descriptor.Kind == RpcMethodKind.Unary && !hasRequestStreams &&
+            !ExecutionContext.IsFlowSuppressed())
+        {
+            return StartTypedPayloadLeaseFallbackAsync(execute, lease, session, generatedBridge,
+                requestId, arguments, output, cancellationToken, context, method).GetAwaiter().GetResult();
+        }
+        return InvokeServiceWithLeaseAsync(
+            execute,
+            lease,
+            session,
+            generatedBridge,
+            requestId,
+            arguments,
+            output,
+            cancellationToken,
+            context,
+            hasRequestStreams,
+            method);
+    }
+
     // Preserve the async entry's ExecutionContext boundary without carrying its
     // launch parameters through the handler and physical disposal waits.
 #pragma warning disable CS1998 // This boundary returns the separately awaited tail synchronously.
