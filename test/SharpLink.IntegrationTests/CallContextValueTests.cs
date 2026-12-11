@@ -61,6 +61,68 @@ public sealed class CallContextValueTests
             throw new InvalidOperationException("the proxy accepted a non-default injected value");
         }
         catch (ArgumentException e) when (e.ParamName == "context") { }
+
+        // The interceptor's worker queue above is not the production Admission queue.
+        if (!middleware && !queued)
+            await ExplicitValueSurvivesProductionAdmissionWaitAsync();
+    }
+
+    private static async Task ExplicitValueSurvivesProductionAdmissionWaitAsync()
+    {
+        var service = new ValueFactsService { InvokeChild = static _ => ValueTask.FromResult(42) };
+        var builder = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
+            .UseAuthenticator(SharpLinkAuthenticator.CreateServer(static (_, _) => ValueTask.FromResult(
+                SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("local-test")))))
+            .RequireAuthentication().ReplaceService<IValueFactsService>(service)
+            .UseAdmissionControl(options =>
+            {
+                options.Global.UseConcurrency(1);
+                options.MaxQueuedCalls = 1;
+                options.MaxQueuedBytes = 64 * 1024;
+                options.MaxQueueDelay = TimeSpan.FromSeconds(10);
+            });
+        var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using var server = builder.Build();
+        await using var client = SharpClientBuilder.Create().UseTcp("127.0.0.1", port).UseRequestTimeout()
+            .UseAuthenticator(SharpLinkAuthenticator.CreateClient(static _ =>
+                ValueTask.FromResult<ReadOnlyMemory<byte>>(new byte[] { 1 }))).Build();
+        await server.StartAsync(guard.Token);
+        await client.ConnectAsync(guard.Token);
+        var holder = client.CreateProxy<IValueFactsService>(new RpcProxyOptions { Metadata = Label("holder") });
+        var waiter = client.CreateProxy<IValueFactsService>(new RpcProxyOptions { Metadata = Label("waiter") });
+        await holder.PrepareAsync(TimeSpan.FromSeconds(5), guard.Token);
+        await waiter.PrepareAsync(TimeSpan.FromSeconds(5), guard.Token);
+
+        var kernel = ((SharpLinkServer)server).OwnedAdmissionProgramForTests?.Kernel ??
+            throw new InvalidOperationException("production Admission was not enabled");
+        var active = holder.Service.ParentAsync().AsTask();
+        Task<string> deferred;
+        try
+        {
+            if (await Task.WhenAny(service.Entered.Task, active).WaitAsync(guard.Token) == active)
+                await active;
+            if (active.IsCompleted)
+                throw new InvalidOperationException("the first handler did not hold the admission permit");
+
+            deferred = waiter.Service.ReadAsync().AsTask();
+            while (kernel.QueuedCalls == 0 && !active.IsCompleted && !deferred.IsCompleted)
+                await Task.Delay(5, guard.Token);
+            if (active.IsCompleted)
+                _ = await active;
+            if (deferred.IsCompleted)
+                _ = await deferred; // Surface the original fault, if any.
+            if (kernel.QueuedCalls != 1 || kernel.ActivePermits != 1 ||
+                active.IsCompleted || deferred.IsCompleted || Volatile.Read(ref service.ReadCalls) != 0)
+                throw new InvalidOperationException("the second RPC did not wait in production Admission before dispatch");
+        }
+        finally { service.Release.TrySetResult(); }
+
+        if (await active.WaitAsync(guard.Token) != 42 || await deferred.WaitAsync(guard.Token) != "waiter" ||
+            service.Saved.Metadata?[0].Value != "holder" || service.LastRead.SessionId != service.Saved.SessionId ||
+            kernel.QueuedCalls != 0 ||
+            Volatile.Read(ref service.ReadCalls) != 1 || SharpLinkCallContext.Current is not null)
+            throw new InvalidOperationException("queued explicit value crossed request/session boundaries or did not drain");
     }
 
     private static SharpLinkMetadata Label(string label) => new(new KeyValuePair<string, string>("label", label));
@@ -137,7 +199,8 @@ public sealed class ValueFactsService : IValueFactsService
     internal Func<SharpLinkCallContextValue, ValueTask<int>> InvokeChild = null!;
     internal readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    internal SharpLinkCallContextValue Saved;
+    internal SharpLinkCallContextValue Saved, LastRead;
+    internal int ReadCalls;
 
     private void Check(in SharpLinkCallContextValue context)
     {
@@ -149,6 +212,8 @@ public sealed class ValueFactsService : IValueFactsService
     public ValueTask<string> ReadAsync(SharpLinkCallContextValue context = default)
     {
         Check(in context);
+        LastRead = context;
+        Interlocked.Increment(ref ReadCalls);
         return ValueTask.FromResult(context.Metadata?[0].Value ?? "missing");
     }
 

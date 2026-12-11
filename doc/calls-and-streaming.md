@@ -14,12 +14,15 @@ Runtime 将选中的 `Timeout` 解析为进程本地、基于 monotonic clock �
 
 ## 显式调用上下文与子调用
 
-例如 `ValueTask<int> Lookup(int id, SharpLinkCallContextValue context = default)`。调用方写
-`service.Lookup(id)`；服务器可直接读取 `context.SessionId`、`context.Authentication` 和
-`context.Metadata`。这些值属于本次调用，可跨 await，也可在返回后保留；不会持有服务、连接或可复用的调用槽。
-传给 proxy 的服务端注入位置只接受默认占位值。
+- **只读取本次请求的信息**：使用 `SharpLinkCallContextValue context = default`。例如
+  `ValueTask<int> Lookup(int id, SharpLinkCallContextValue context = default)`，调用方仍写
+  `service.Lookup(id)`。服务端从值中读取 `SessionId`、`Authentication` 和 `Metadata`，也可以把它显式交给下层代码，不要求下层读取 `Current`。
+- **确实依赖 ambient 上下文**：使用 `SharpLinkCallContextSnapshot? context = null`。它显式要求框架在服务执行时提供可保留快照，并安装调用作用域，使下层能通过 `SharpLinkCallContext.Current` 读取。同一调用里不同时声明两种注入参数。
+- **兼容现有 ambient 读取方**：`SharpLinkCallContext.Current` 是只读、可为空的当前执行上下文入口，不是所有服务方法都有的全局状态。没有 ambient 需求的调用可能不安装它；配置、调用路径或既有 middleware 也可能使它存在。显式值不保证 `Current` 一定为空，因此只读取字段的代码应使用收到的值，不要回退到 `Current`。
 
-需要从这个方法发起子 Unary 时，预先准备目标 `IRpcContractChannel`，并预先绑定目标方法描述和 codecs。
+两种注入参数都只在服务端绑定，不是 wire payload；Client 只能省略参数或传默认占位值，不能伪造服务端身份或 metadata。值与快照都可跨 `await` 并在返回后保留，不借用活动连接或可复用调用槽。无期限且无 metadata 的调用可能复用同一连接的快照，不要以对象引用当作 RPC 标识。作用域退出会恢复调用者原来的 `Current`；若应用显式保留快照或让后台工作捕获了 `ExecutionContext`，作用域退出不会撤销已捕获的引用。独立后台工作不应假设捕获的上下文仍代表活动 RPC。
+
+需要从显式值发起子 Unary 时，预先准备目标 `IRpcContractChannel`，并预先绑定目标方法描述和 codecs。
 每次调用时传入本次父值，不重新 Prepare：
 
 ```csharp
@@ -27,10 +30,9 @@ return await childChannel.InvokeChildUnaryAsync(childMethod, request, requestCod
     responseCodec, in context, cancellationToken: cancellationToken);
 ```
 
-此参数只限制该次下游调用的 deadline，不复制身份、会话或 metadata。子调用同时受自身超时策略、
-显式父调用和当前 ambient 父调用（如有）约束，以最早期限为准。没有 deadline 的有效父值不新增期限；
-过期父值在发送前返回 `DeadlineExceeded`。如果要让普通类型代理和各流式调用自动继承父期限，应使用
-`SharpLinkCallContextSnapshot? context = null` 保留 ambient 上下文。
+此参数只限制该次下游调用的 deadline，不复制身份、会话或 metadata；子调用仍使用目标连接自己的身份和调用自己的 metadata。子调用同时受自身超时策略、显式父调用和当前 ambient 父调用（如有）约束，以最早期限为准。没有 deadline 的有效父值不新增期限；`default` 不是可传给此入口的有效父值，过期父值在发送前返回 `DeadlineExceeded`。自定义 `IRpcContractChannel` 若没有实现该可选入口，默认会抛出 `NotSupportedException`。
+
+需要让普通类型代理和流式调用自动继承父期限时，应使用 `SharpLinkCallContextSnapshot? context = null` 保留 ambient 作用域。仅注入显式值、没有 ambient、也没向子 Unary 传父值时，另一次调用按自身超时策略独立执行。
 
 ## Metadata
 
