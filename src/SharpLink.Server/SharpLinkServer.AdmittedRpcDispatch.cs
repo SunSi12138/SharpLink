@@ -25,8 +25,8 @@ internal sealed partial class SharpLinkServer
             var session = connection.Session;
             var isCompressed = (flags & ProtocolV2FrameFlags.Compressed) != 0;
 
-            var request = ReadRequestEnvelope(
-                session, payload, flags, admittedCallState?.Deadline ?? default);
+            var request = ReadRetainedAdmissionEnvelope(
+                session, payload, flags, admittedCallState?.Deadline ?? default, retainedAdmissionPayload?.TakeMetadata());
             if (IsDeadlineExceeded(request.RpcDeadline))
             {
                 ValueTask responseSend;

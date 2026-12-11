@@ -27,15 +27,22 @@ def resource_skeleton(source: str, name: str, start: str = '            var admi
 
 
 class AdmittedDispatchParityTests(unittest.TestCase):
-    def test_queued_and_decode_preparation_share_the_byte_owner(self):
+    def test_queued_and_decode_preparation_share_the_retained_owner(self):
         for suffix, dispatch in (
             ('AdmissionDispatch', 'DispatchOneWayRpc'),
             ('InvocationDispatch', 'DispatchRpcCore'),
-            ('PersistentDecodeDispatch', 'DispatchRpcWithPersistentDecodeAsync'),
         ):
             with self.subTest(dispatch=dispatch):
                 source = (SERVER / f'SharpLinkServer.{suffix}.cs').read_text()
-                self.assertIn('TryCopyAdmissionPayload(payload, flags, out ', method(source, dispatch))
+                self.assertIn('TryCopyQueuedAdmissionPayload(payload, flags, canUsePlainOwner,', method(source, dispatch))
+
+        queue = (SERVER / 'SharpLinkServer.QueuedAdmission.cs').read_text()
+        detached = (SERVER / 'SharpLinkServer.PersistentDecodeDispatch.cs').read_text()
+        copy = method(queue, 'TryCopyQueuedAdmissionPayload')
+        self.assertIn('canUsePlainOwner && metadata is null', copy)
+        self.assertIn('TryCopyAdmissionPayload(payload, flags, out var retained, metadata)', copy)
+        self.assertIn('TryCopyAdmissionPayload(payload, flags, out retainedPayload)',
+                      method(detached, 'DispatchRpcWithPersistentDecodeAsync'))
 
     def test_one_way_resource_skeleton(self):
         self.assert_pair('AdmissionDispatch', 'AdmittedOneWayDispatch', 'DispatchOneWayRpc')

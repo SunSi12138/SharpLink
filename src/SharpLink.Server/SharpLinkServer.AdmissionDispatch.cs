@@ -130,7 +130,11 @@ internal sealed partial class SharpLinkServer
                 }
                 if (!admissionTask.IsCompletedSuccessfully)
                 {
-                    if (!TryCopyAdmissionPayload(payload, flags, out var retainedPayload))
+                    var canUsePlainOwner = !isCompressed && descriptor.ClientStreamCount == 0 &&
+                        !admissionTask.IsCompleted;
+                    if (!TryCopyQueuedAdmissionPayload(payload, flags, canUsePlainOwner,
+                            canUsePlainOwner ? GetSmallQueuedMetadata(in request, payload.Length) : null,
+                            out var retainedPayload))
                     {
                         admittedCallState.TryCancel(ServerCallCancellationReason.AdmissionResourceExhausted);
                         return new ValueTask(RejectQueuedAdmissionForRetainedBudgetAsync(
@@ -145,13 +149,12 @@ internal sealed partial class SharpLinkServer
 
                     try
                     {
-                        ReservePreAdmissionRequestStreams(
+                        ReserveQueuedAdmissionRequestStreams(
                             connection, requestId, descriptor.ClientStreamCount, admittedCallState,
-                            retainUntilLocalCompletion: true);
+                            retainedPayload, retainUntilLocalCompletion: true);
                     }
                     catch (SharpLinkException exception) when (exception.Code == SharpLinkErrorCode.ResourceExhausted)
                     {
-                        retainedPayload!.Dispose();
                         // The route capacity failure already closes this peer.
                         admittedCallState.TryCancel(ServerCallCancellationReason.PreAdmissionStreamResourceExhausted);
                         return FinishRejectedQueuedAdmissionAsync(admissionTask, connection, requestId,
@@ -159,7 +162,7 @@ internal sealed partial class SharpLinkServer
                     }
                     return new ValueTask(AwaitOneWayAdmissionAsync(
                         admissionTask,
-                        retainedPayload!,
+                        retainedPayload,
                         connection,
                         requestId,
                         flags,

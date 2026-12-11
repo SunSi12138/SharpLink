@@ -340,7 +340,7 @@ internal sealed partial class SharpLinkServer
                     }
                     catch (Exception trackingError)
                     {
-                        // The cold owner, not the caller catch, must return the writer after the tail.
+                        // The cold owner, not the caller catch, returns the writer after the tail.
                         return CompleteFailedTrackedDispatchAsync(
                             trackingError, invokeTask, invocationHandoff, writer,
                             connection, requestId, requestCancellationMap, requestOwner, request.RpcDeadline,
