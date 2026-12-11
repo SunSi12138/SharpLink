@@ -57,11 +57,14 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 if (retired.IsAlive)
                     await Task.Delay(25, ct);
             }
-            Ensure(!retired.IsAlive && ReferenceEquals(NStudyClientSession(client), session) &&
-                   session.CaptureNStudyBinding(aCid) == a2.BindingId &&
-                   session.CaptureNStudyBinding(bCid) == bBinding.BindingId &&
-                   await b.TouchAsync(4, ct) == 104,
-                "the old local output context collects without invalidating the current two routes");
+            Ensure(!retired.IsAlive, "the retired client output load context collects within the existing GC budget");
+            Ensure(ReferenceEquals(NStudyClientSession(client), session),
+                "the client still uses the original physical session");
+            Ensure(session.CaptureNStudyBinding(aCid) == a2.BindingId,
+                "the replacement output binding stays current after the old context collects");
+            Ensure(session.CaptureNStudyBinding(bCid) == bBinding.BindingId,
+                "the sibling binding stays current after the old context collects");
+            Ensure(await b.TouchAsync(4, ct) == 104, "the sibling RPC succeeds after the old context collects");
             trace.Record("OldOutputContextCollectsWhileCurrentSessionContinues", a2, bBinding);
         }
         finally
