@@ -3,6 +3,8 @@ namespace SharpLink.Runtime;
 /// <summary>Instance-scoped pool for packet writers.</summary>
 public sealed class SharpLinkBufferWriterPool : IRpcBufferWriterPool, IDisposable
 {
+    internal static Action<IRpcByteBufferWriter>? TemporaryReturnWitness;
+    internal static Action<IRpcByteBufferWriter>? TemporaryRentWitness;
     private ConcurrentQueue<PooledByteBufferWriter>? _pool = [];
     private readonly int _initialCapacity;
     private readonly int _maxPooledWriters;
@@ -49,6 +51,7 @@ public sealed class SharpLinkBufferWriterPool : IRpcBufferWriterPool, IDisposabl
             Interlocked.Decrement(ref _pooledCount);
 
         writer.Activate(initialCapacity, maxWrittenBytes);
+        Volatile.Read(ref TemporaryRentWitness)?.Invoke(writer);
         return writer;
     }
 
@@ -56,6 +59,7 @@ public sealed class SharpLinkBufferWriterPool : IRpcBufferWriterPool, IDisposabl
     public void Return(IRpcByteBufferWriter writer)
     {
         ArgumentNullException.ThrowIfNull(writer);
+        Volatile.Read(ref TemporaryReturnWitness)?.Invoke(writer);
         if (writer is not PooledByteBufferWriter pooledWriter)
         {
             writer.Dispose();

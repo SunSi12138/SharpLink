@@ -1,0 +1,35 @@
+name: Temporary PR 1162 real runtime cooperative payload ownership
+on:
+  push:
+    branches: [validation/pr1162-runtime-coop-payload-ed23e3da]
+permissions:
+  contents: read
+jobs:
+  payload:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      EXPECTED_BASE: c69903ab16b11a83ebbf78f1c1b77399c9cb9272
+      EXPECTED_CANDIDATE: ed23e3da477ee6b93cd04eeacbb012d69d87395d
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Build exact product except isolated writer lifecycle witness
+        run: |
+          git merge-base --is-ancestor "$EXPECTED_CANDIDATE" HEAD
+          test "$(git rev-parse "$EXPECTED_CANDIDATE^")" = "$EXPECTED_BASE"
+          git diff --exit-code "$EXPECTED_CANDIDATE" -- src eng ':!src/SharpLink.Runtime/BufferWriterPool.cs'
+          test "$(git diff --numstat "$EXPECTED_CANDIDATE" -- src/SharpLink.Runtime/BufferWriterPool.cs | cut -f1-2)" = $'4\t0'
+          dotnet build -c Release --framework net10.0 test/SharpLink.IntegrationTests
+      - name: Real payload, cancellation, expiry and inline fallback with original writer counters
+        shell: bash
+        run: |
+          set -u
+          status=0
+          for row in RuntimeCooperativePayloadHoldsOriginalScopeForSuccess RuntimeCooperativePayloadHoldsScopeAfterRemoteCancel RuntimeCooperativePayloadHoldsScopeAfterDeadline RuntimeCooperativeInlinePayloadDoesNotDetachWithoutTransferredScope; do
+            echo "Physical TCP witness: $row"
+            dotnet run -c Release --no-build --framework net10.0 --project test/SharpLink.IntegrationTests -- --treenode-filter "/*/*/RuntimeAssemblyIntegrationTests/$row" || status=1
+          done
+          exit "$status"
