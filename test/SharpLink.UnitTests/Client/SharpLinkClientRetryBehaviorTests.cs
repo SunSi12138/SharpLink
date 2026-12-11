@@ -188,6 +188,8 @@ public sealed class SharpLinkClientRetryBehaviorTests
             ProtocolV2FrameType.Request, TimeSpan.FromMilliseconds(100)), "cancel no second request");
 
         await VerifyTimedRetryCallerCancellationAsync();
+        await VerifyRepeatedBackoffTerminalAsync(RepeatedBackoffTerminal.Caller);
+        await VerifyRepeatedBackoffTerminalAsync(RepeatedBackoffTerminal.Deadline);
     }
 
     [Test]
@@ -233,6 +235,104 @@ public sealed class SharpLinkClientRetryBehaviorTests
         }
 
         await VerifyTimedRetryShutdownAndDeadlineAsync();
+        await VerifyRepeatedBackoffTerminalAsync(RepeatedBackoffTerminal.Shutdown);
+    }
+
+    [Test]
+    public async Task TimedRetryShouldKeepAdmissionReportAndFinalZeroDelaySeparate()
+    {
+        var transport = new TestClientTransportFactory();
+        var admission = new RejectOnceWithRetryAfterPolicy(TimeSpan.FromMilliseconds(5));
+        await using var client = ClientBuilderTestHelper.BuildEndpoint(Endpoint("retry", 5001), transport, builder =>
+        {
+            ConfigureRetry(builder, RetryOptions(3, TimeSpan.Zero));
+            builder.UseRequestTimeout(TimeSpan.FromSeconds(5));
+            builder.UseEndpointAdmission(admission);
+        });
+        await client.ConnectAsync();
+        var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
+        using var caller = new CancellationTokenSource();
+        var invocation = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(
+            client, cancellationToken: caller.Token, prepared: prepared).AsTask();
+
+        // Attempt 1 was denied before transport and owned no lease. Attempt 2 goes over
+        // the wire after a real positive wait; its Unavailable makes the final delay zero.
+        var second = await WaitForBoundRequestAsync(transport, slot: 0);
+        await InjectErrorAsync(transport, second, SharpLinkErrorCode.Unavailable);
+        var third = await WaitForBoundRequestAsync(transport, slot: 0);
+        await transport.Connection.InjectInt32ResponseAsync(unchecked((long)third.RequestId));
+        Ensure(await invocation.WaitAsync(TimeSpan.FromSeconds(5)) == 0, "the final admitted attempt succeeds");
+        Ensure(admission.AcquireCount == 3 && admission.ReportCount == 2,
+            $"expected 3 acquisitions and 2 physical reports; got {admission.AcquireCount}/{admission.ReportCount}");
+    }
+
+    private enum RepeatedBackoffTerminal
+    {
+        Caller,
+        Deadline,
+        Shutdown
+    }
+
+    private static async Task VerifyRepeatedBackoffTerminalAsync(RepeatedBackoffTerminal terminal)
+    {
+        var clock = new ManualTimeProvider();
+        var transport = new TestClientTransportFactory();
+        var delay = TimeSpan.FromMilliseconds(10);
+        await using var client = ClientBuilderTestHelper.Build(transport, builder =>
+        {
+            builder.UseTimeProvider(clock);
+            ConfigureRetry(builder, RetryOptions(3, delay));
+            builder.UseRequestTimeout(terminal == RepeatedBackoffTerminal.Deadline
+                ? delay + delay
+                : TimeSpan.FromSeconds(5));
+        });
+        await client.ConnectAsync();
+        var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
+        using var caller = new CancellationTokenSource();
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        var invocation = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(
+            client, cancellationToken: caller.Token, prepared: prepared).AsTask();
+        await FailAttemptAndWaitForTimerAsync(0);
+        clock.Advance(delay);
+        await FailAttemptAndWaitForTimerAsync(delay.Ticks);
+        Ensure(!invocation.IsCompleted, "the second backoff is pending before the chosen terminal wins");
+
+        switch (terminal)
+        {
+            case RepeatedBackoffTerminal.Caller:
+                caller.Cancel();
+                var canceled = await EnsureThrows<OperationCanceledException>(invocation.WaitAsync(budget.Token));
+                Ensure(canceled.CancellationToken.IsCancellationRequested, "second backoff observes cancellation");
+                break;
+            case RepeatedBackoffTerminal.Deadline:
+                clock.Advance(delay);
+                var deadline = await EnsureThrows<SharpLinkException>(invocation.WaitAsync(budget.Token));
+                Ensure(deadline.Code == SharpLinkErrorCode.DeadlineExceeded,
+                    "the original deadline wins the exact second-backoff boundary");
+                break;
+            default:
+                var stop = client.StopAsync().AsTask();
+                var stopped = await EnsureThrows<SharpLinkException>(invocation.WaitAsync(budget.Token));
+                Ensure(stopped.Code == SharpLinkErrorCode.ConnectionClosed, "second backoff observes client stop");
+                await stop.WaitAsync(budget.Token);
+                break;
+        }
+
+        Ensure(clock.EarliestTimerTimestamp != 2 * delay.Ticks,
+            "the chosen terminal retires the already armed second-backoff timer");
+        if (terminal != RepeatedBackoffTerminal.Shutdown)
+            Ensure(!await transport.Connection.TryWaitForSentPacket(
+                ProtocolV2FrameType.Request, TimeSpan.FromMilliseconds(100)), "terminal must prevent the third request");
+
+        async Task FailAttemptAndWaitForTimerAsync(long now)
+        {
+            var frame = await WaitForBoundRequestAsync(transport, slot: 0);
+            int pastTimers = clock.CreatedTimerCount;
+            await InjectErrorAsync(transport, frame, SharpLinkErrorCode.Unavailable);
+            while (clock.CreatedTimerCount <= pastTimers || clock.EarliestTimerTimestamp != now + delay.Ticks)
+                await Task.Delay(1, budget.Token);
+        }
     }
 
     private static async Task VerifyTimedRetryShutdownAndDeadlineAsync()
