@@ -1,0 +1,61 @@
+name: Temporary PR 1221 immediate concurrency receipt
+on:
+  push:
+    branches: [validation/pr1221-immediate-concurrency-b0cf4f80]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      EXPECTED_BASE: ee50574cc3b03a0e23ec56e3424f54ff4def74dd
+      EXPECTED_CANDIDATE: b0cf4f80a00fce4175fb925c1b576f60fb4ee89e
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Verify the product-only diff and build both arms
+        run: |
+          test "$(git rev-parse HEAD^)" = "$EXPECTED_CANDIDATE"
+          test "$(git rev-parse "$EXPECTED_CANDIDATE^")" = "$EXPECTED_BASE"
+          git diff --exit-code "$EXPECTED_CANDIDATE" -- src eng
+          git worktree add --detach "$RUNNER_TEMP/pr1221-base" "$EXPECTED_BASE"
+          cp test/SharpLink.UnitTests/Server/Temporary1221ImmediateConcurrency.cs "$RUNNER_TEMP/pr1221-base/test/SharpLink.UnitTests/Server/Temporary1221ImmediateConcurrency.cs"
+          (cd "$RUNNER_TEMP/pr1221-base" && dotnet build -c Release --framework net10.0 test/SharpLink.UnitTests)
+          dotnet build -c Release --framework net10.0 test/SharpLink.UnitTests
+      - name: Single immediate concurrency slot matched allocation A B B A
+        shell: bash
+        run: |
+          set -euo pipefail
+          needle='/*/*/AdmissionControlTests/Temporary1221ImmediateConcurrencyReserveAllocation'
+          arm() {
+            local label=$1 checkout=$2 raw=$3
+            (cd "$checkout" && SHARPLINK_RESERVED="$raw" dotnet run -c Release --no-build --framework net10.0 --project test/SharpLink.UnitTests -- --treenode-filter "$needle") | tee "$RUNNER_TEMP/pr1221-$label.txt"
+          }
+          arm A1 "$RUNNER_TEMP/pr1221-base" 0
+          arm B1 "$GITHUB_WORKSPACE" 1
+          arm B2 "$GITHUB_WORKSPACE" 1
+          arm A2 "$RUNNER_TEMP/pr1221-base" 0
+          python3 - <<'PY'
+          import os,pathlib,re
+          rows={}
+          for name in ("A1","B1","B2","A2"):
+              p=pathlib.Path(os.environ["RUNNER_TEMP"], f"pr1221-{name}.txt")
+              values=re.findall(r"IMMEDIATE_RECEIPT raw=(?:True|False) calls=(\d+) allocated_bytes=(\d+)",p.read_text())
+              if len(values)!=1:
+                  raise SystemExit(f"{name}: expected a single exact receipt: {values}")
+              count, raw=map(int,values[0])
+              assert count==131072
+              rows[name]=raw/count
+          print(f"BYTES_PER_IMMEDIATE {rows}; AB={rows['A1']-rows['B1']:.4f} BA={rows['A2']-rows['B2']:.4f}")
+          assert rows["A1"]>rows["B1"] and rows["A2"]>rows["B2"]
+          PY
+      - name: Existing exact capacity, cancellation race and drain gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          for test in ConcurrencyQueueShouldReleasePermitAndAccountingExactlyOnce PermitCancellationRacesShouldLeaveAllAccountingAtZero DisposeAsyncShouldLazilyWaitForTheLastActivePermit; do
+            dotnet run -c Release --no-build --framework net10.0 --project test/SharpLink.UnitTests -- --treenode-filter "/*/*/AdmissionControlTests/$test"
+          done
