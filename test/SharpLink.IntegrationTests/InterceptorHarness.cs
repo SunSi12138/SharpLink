@@ -30,12 +30,15 @@ internal sealed class InterceptorHarness : IAsyncDisposable
         bool enableDetailedErrors = false,
         TimeSpan? requestTimeout = null,
         ISharpLinkRetryPolicy? retryPolicy = null,
-        bool prepare = true)
+        bool prepare = true,
+        InterceptorTestService? serviceOverride = null)
     {
         var cts = new CancellationTokenSource();
         var serverBuilder = SharpLinkServerBuilder.Create()
             .UseTcp(0, IPAddress.Loopback)
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2));
+        if (serviceOverride is not null)
+            serverBuilder.ReplaceService<IInterceptorTestService>(serviceOverride);
         if (serverInterceptor is not null)
             serverBuilder.AddInterceptor(serverInterceptor);
         if (exceptionMapper is not null)

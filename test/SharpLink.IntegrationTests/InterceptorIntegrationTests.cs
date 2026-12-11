@@ -1199,7 +1199,9 @@ public sealed class InterceptorTestService : IInterceptorTestService
         return count;
     }
 
-    public ValueTask NotifyAsync(int value) => ValueTask.CompletedTask;
+    internal Func<int, ValueTask>? NotifyHandler { get; init; }
+
+    public ValueTask NotifyAsync(int value) => NotifyHandler?.Invoke(value) ?? ValueTask.CompletedTask;
 
     public async ValueTask<int> SumStreamAsync(
         IAsyncEnumerable<int> values,

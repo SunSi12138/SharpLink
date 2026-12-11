@@ -3,6 +3,12 @@ using DemoBase;
 using SharpLink.Abstractions;
 using SharpLink.Sdk;
 
+if (args is ["--verify-single-none"])
+{
+    await SingleNoneVerification.RunAsync();
+    return;
+}
+
 var activityNames = new List<string>();
 using var listener = new ActivityListener
 {

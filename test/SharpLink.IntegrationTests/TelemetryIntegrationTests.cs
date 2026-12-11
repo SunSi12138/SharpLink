@@ -4,7 +4,7 @@ using System.Diagnostics.Metrics;
 namespace SharpLink.IntegrationTests;
 
 [NotInParallel]
-public class TelemetryIntegrationTests
+public partial class TelemetryIntegrationTests
 {
     [Test]
     public async Task EarlyClientStreamDisposalShouldNotReportSuccessfulCompletion()
@@ -471,6 +471,8 @@ public class TelemetryIntegrationTests
     [Test]
     public async Task RpcShouldPublishActivitiesAndRequiredMetrics()
     {
+        await VerifyOneWayBusinessTerminalAsync();
+
         var activities = new ConcurrentQueue<ActivitySnapshot>();
         using var activityListener = new ActivityListener
         {
