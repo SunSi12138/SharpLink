@@ -25,6 +25,7 @@ public sealed partial class GeneratedUnaryResultOwnerTests
         var serverSource = SharpLinkTelemetry.ServerActivitySource;
         var matchingStops = 0;
         var stopsWithCurrent = 0;
+        var actualMask = 0;
         using var listener = new ActivityListener
         {
             ShouldListenTo = source => ReferenceEquals(source, serverSource),
@@ -32,6 +33,12 @@ public sealed partial class GeneratedUnaryResultOwnerTests
                 ActivitySamplingResult.AllDataAndRecorded : ActivitySamplingResult.PropagationData,
             SampleUsingParentId = (ref ActivityCreationOptions<string> _) => fullSample ?
                 ActivitySamplingResult.AllDataAndRecorded : ActivitySamplingResult.PropagationData,
+            ActivityStarted = activity =>
+            {
+                var prior = activity.IsAllDataRequested;
+                if (!fullSample) activity.IsAllDataRequested = false;
+                Volatile.Write(ref actualMask, (prior ? 1 : 0) | (activity.IsAllDataRequested ? 2 : 0));
+            },
             ActivityStopped = stopped =>
             {
                 Interlocked.Increment(ref matchingStops);
@@ -57,13 +64,13 @@ public sealed partial class GeneratedUnaryResultOwnerTests
                 Volatile.Read(ref matchingStops) == 0, "activity and actual method remain pending");
             var candidate = Environment.GetEnvironmentVariable("SHARPLINK_PROBE_EXACT_CANDIDATE") == "1";
             Require(handoff == (candidate && fullSample && !explicitContext),
-                "only exactly full sampled contextless candidate may transfer Activity");
+                $"candidate={candidate} requestedFull={fullSample} actualBefore={(actualMask & 1) != 0} actualAfter={(actualMask & 2) != 0} context={explicitContext} handoff={handoff}");
             impl.Source.Complete(42);
             published = true;
             Require(await invocation.WaitAsync(guard.Token) == 42, "real generated response unchanged");
             Require(Volatile.Read(ref matchingStops) == 1 && Volatile.Read(ref stopsWithCurrent) == 1 &&
                 impl.Source.Consumptions == 1, "original Activity current at the sole Stop before response");
-            Console.WriteLine($"PROBE1228 candidate={candidate} full={fullSample} context={explicitContext} handoff={handoff} stops={matchingStops}");
+            Console.WriteLine($"PROBE1228 candidate={candidate} full={fullSample} context={explicitContext} handoff={handoff} stops={matchingStops} actualBefore={(actualMask & 1) != 0} actualAfter={(actualMask & 2) != 0}");
         }
         finally
         {
