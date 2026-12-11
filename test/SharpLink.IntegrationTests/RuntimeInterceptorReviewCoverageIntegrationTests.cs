@@ -12,9 +12,9 @@ public class RuntimeInterceptorReviewCoverageIntegrationTests
         var a = new TraceClientInterceptor("A", log);
         var b = new TraceClientInterceptor("B", log);
 
-        harness.Client.ReplaceInterceptors([a]);
+        harness.Client.TryReplaceInterceptors([a]).RequirePublished();
         var oldServerStream = harness.Service.OptionalNullStreamAsync();
-        harness.Client.ReplaceInterceptors([b]);
+        harness.Client.TryReplaceInterceptors([b]).RequirePublished();
         await DrainOptionalNullStreamAsync(oldServerStream);
         EnsureSequence(log, "A");
 
@@ -24,9 +24,9 @@ public class RuntimeInterceptorReviewCoverageIntegrationTests
         EnsureSequence(log, "B");
 
         Clear(log);
-        harness.Client.ReplaceInterceptors([a]);
+        harness.Client.TryReplaceInterceptors([a]).RequirePublished();
         var oldDuplexStream = harness.Service.FailDuplexAsync(SingleValue(), CancellationToken.None);
-        harness.Client.ReplaceInterceptors([b]);
+        harness.Client.TryReplaceInterceptors([b]).RequirePublished();
         await DrainFailingDuplexAsync(oldDuplexStream);
         EnsureSequence(log, "A");
 
@@ -51,8 +51,8 @@ public class RuntimeInterceptorReviewCoverageIntegrationTests
                 releaseReplacement.Wait();
             }));
 
-        var replacementTask = Task.Run(() => Capture(() =>
-            harness.Client.ReplaceInterceptors([new PassThroughClientInterceptor()])));
+        var replacementTask = Task.Run(() =>
+            harness.Client.TryReplaceInterceptors([new PassThroughClientInterceptor()]));
         await replacementEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
 
         var stopStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -73,12 +73,12 @@ public class RuntimeInterceptorReviewCoverageIntegrationTests
             releaseReplacement.Set();
         }
 
-        var replacementFailure = await replacementTask.WaitAsync(TimeSpan.FromSeconds(3));
-        Ensure(replacementFailure is null,
+        var replacement = await replacementTask.WaitAsync(TimeSpan.FromSeconds(3));
+        Ensure(replacement.Succeeded,
             "client replacement that already owns the lifecycle gate must complete before stop admission");
         await stopTask.WaitAsync(TimeSpan.FromSeconds(5));
-        Ensure(Capture(() => harness.Client.ReplaceInterceptors([new PassThroughClientInterceptor()]))
-                is InvalidOperationException,
+        Ensure(harness.Client.TryReplaceInterceptors([new PassThroughClientInterceptor()]).FailureCode ==
+               SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
             "client replacement must reject after stop admission closes");
     }
 
@@ -97,8 +97,8 @@ public class RuntimeInterceptorReviewCoverageIntegrationTests
                 releaseReplacement.Wait();
             }));
 
-        var replacementTask = Task.Run(() => Capture(() =>
-            harness.Server.ReplaceInterceptors([new PassThroughServerInterceptor()])));
+        var replacementTask = Task.Run(() =>
+            harness.Server.TryReplaceInterceptors([new PassThroughServerInterceptor()]));
         await replacementEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
 
         var stopStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -119,12 +119,12 @@ public class RuntimeInterceptorReviewCoverageIntegrationTests
             releaseReplacement.Set();
         }
 
-        var replacementFailure = await replacementTask.WaitAsync(TimeSpan.FromSeconds(3));
-        Ensure(replacementFailure is null,
+        var replacement = await replacementTask.WaitAsync(TimeSpan.FromSeconds(3));
+        Ensure(replacement.Succeeded,
             "server replacement that already owns the lifecycle gate must complete before stop admission");
         await stopTask.WaitAsync(TimeSpan.FromSeconds(5));
-        Ensure(Capture(() => harness.Server.ReplaceInterceptors([new PassThroughServerInterceptor()]))
-                is InvalidOperationException,
+        Ensure(harness.Server.TryReplaceInterceptors([new PassThroughServerInterceptor()]).FailureCode ==
+               SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
             "server replacement must reject after stop admission closes");
     }
 
@@ -137,16 +137,16 @@ public class RuntimeInterceptorReviewCoverageIntegrationTests
         var b = new CorrelatedClientInterceptor("B", traces);
         var c = new CorrelatedClientInterceptor("C", traces);
         var d = new CorrelatedClientInterceptor("D", traces);
-        harness.Client.ReplaceInterceptors([a, b]);
+        harness.Client.TryReplaceInterceptors([a, b]).RequirePublished();
 
         var nextRequest = 0;
         var updater = Task.Run(() =>
         {
             for (var index = 0; index < 1000; index++)
             {
-                harness.Client.ReplaceInterceptors((index & 1) == 0
+                harness.Client.TryReplaceInterceptors((index & 1) == 0
                     ? [a, b]
-                    : [c, d]);
+                    : [c, d]).RequirePublished();
             }
         });
 
@@ -180,16 +180,16 @@ public class RuntimeInterceptorReviewCoverageIntegrationTests
         var b = new CorrelatedServerInterceptor("B", traces);
         var c = new CorrelatedServerInterceptor("C", traces);
         var d = new CorrelatedServerInterceptor("D", traces);
-        harness.Server.ReplaceInterceptors([a, b]);
+        harness.Server.TryReplaceInterceptors([a, b]).RequirePublished();
 
         var nextRequest = 0;
         var updater = Task.Run(() =>
         {
             for (var index = 0; index < 1000; index++)
             {
-                harness.Server.ReplaceInterceptors((index & 1) == 0
+                harness.Server.TryReplaceInterceptors((index & 1) == 0
                     ? [a, b]
-                    : [c, d]);
+                    : [c, d]).RequirePublished();
             }
         });
 
@@ -270,19 +270,6 @@ public class RuntimeInterceptorReviewCoverageIntegrationTests
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
             ?? throw new Exception($"cannot find private field '{fieldName}'");
         field.SetValue(target, value);
-    }
-
-    private static Exception? Capture(Action action)
-    {
-        try
-        {
-            action();
-            return null;
-        }
-        catch (Exception exception)
-        {
-            return exception;
-        }
     }
 
     private static async Task<Exception?> CaptureAsync(Task task)

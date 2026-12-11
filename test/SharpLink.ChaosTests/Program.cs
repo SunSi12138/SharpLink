@@ -326,14 +326,14 @@ public static partial class Program
                     }
                     catch (OperationCanceledException) when (recoveryTimeout.IsCancellationRequested)
                     {
-                        RecordUnexpectedFailure(CreateRecoveryTimeoutException(client.State, clientLogs.Snapshot()));
+                        RecordUnexpectedFailure(CreateRecoveryTimeoutException(client.ClusterState, clientLogs.Snapshot()));
                         await duration.CancelAsync().ConfigureAwait(false);
                         return;
                     }
                     Interlocked.Increment(ref restartCount);
                     if (!await WaitForRecoveryAsync(proxy, recoveryTimeout.Token).ConfigureAwait(false))
                     {
-                        RecordUnexpectedFailure(CreateRecoveryTimeoutException(client.State, clientLogs.Snapshot()));
+                        RecordUnexpectedFailure(CreateRecoveryTimeoutException(client.ClusterState, clientLogs.Snapshot()));
                         await duration.CancelAsync().ConfigureAwait(false);
                         return;
                     }
@@ -759,7 +759,7 @@ public static partial class Program
     }
 
     private static TimeoutException CreateRecoveryTimeoutException(
-        SharpLinkConnectionState state,
+        SharpLinkClusterState state,
         IReadOnlyList<string> clientErrors)
     {
         var diagnostics = clientErrors.Count == 0

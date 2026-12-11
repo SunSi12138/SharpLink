@@ -87,6 +87,10 @@ internal static partial class SharpLinkTimer
     // Preserve a one-shot timer and the existing arm/dispose behavior for custom clocks.
     internal static ValueTask<bool> WaitForCustomGeneratedSendAsync(
         Task task, RpcDeadline deadline, TimeProvider timeProvider, CancellationToken cancellationToken)
+        => WaitForTaskOrDeadlineSignalAsync(task, deadline, timeProvider, cancellationToken);
+
+    private static ValueTask<bool> WaitForTaskOrDeadlineSignalAsync(
+        Task task, RpcDeadline deadline, TimeProvider timeProvider, CancellationToken cancellationToken)
     {
         if (deadline.IsExpired(timeProvider))
             return new(false);

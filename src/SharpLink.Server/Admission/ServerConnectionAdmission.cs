@@ -43,10 +43,10 @@ internal sealed class ServerConnectionAdmission
     internal int ActiveHandshakes => Volatile.Read(ref _activeHandshakes);
 
     internal void UpdateTargets(int maxConnections, int maxHandshakes)
-    {
-        var candidate = AdmissionTargets.Create(maxConnections, maxHandshakes);
-        Volatile.Write(ref _targets, candidate);
-    }
+        => PublishTargets(AdmissionTargets.Create(maxConnections, maxHandshakes));
+
+    internal void PublishTargets(AdmissionTargets candidate)
+        => Volatile.Write(ref _targets, candidate);
 
     internal bool TryAcquireConnection(out Lease lease)
     {
@@ -94,7 +94,7 @@ internal sealed class ServerConnectionAdmission
         SharpLinkTelemetry.AddActiveHandshakes(-1);
     }
 
-    private sealed class AdmissionTargets
+    internal sealed class AdmissionTargets
     {
         private AdmissionTargets(int maxConnections, int maxHandshakes)
         {

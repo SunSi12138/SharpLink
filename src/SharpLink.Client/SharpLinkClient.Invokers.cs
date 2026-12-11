@@ -19,8 +19,15 @@ internal sealed partial class SharpLinkClient
         Interlocked.Increment(ref _activeLogicalInvocations);
         try
         {
+            var telemetryEnabled = SharpLinkTelemetry.ClientCallsEnabled;
+            // Only bare OneWay can retain logical accounting in the existing send frame.
+            if (!telemetryEnabled && interceptors.Count == 0 && !method.HasClientStreams &&
+                control.TypedInterceptors is null && control.InputLifetime is null)
+                return InvokeOneWayPlainCoreAsync(method, request, requestCodec, control, cancellationToken,
+                    releaseLogicalInvocation: true);
+
             ValueTask invocation;
-            if (SharpLinkTelemetry.ClientCallsEnabled)
+            if (telemetryEnabled)
                 invocation = StartObservedOneWay(method, request, requestCodec, streams, interceptors, control, cancellationToken, metricIdentity)
                     .GetAwaiter().GetResult();
             else if (interceptors.Count != 0)
@@ -224,11 +231,11 @@ internal sealed partial class SharpLinkClient
         {
             if (_endpointAdmissionPolicy is not null)
             {
-                // Admission can be enabled after the caller selected the direct
-                // logical-owner path. Keep its existing lifetime in that race.
+                // If admission was enabled after selecting the bare logical-owner path,
+                // keep the original observer behavior for that call.
                 outcome = completeLogicalWithResult
                     ? new AttemptOutcomeState(this, method)
-                    : RentSingleAttemptOutcome(method);
+                    : RentRetryAttemptOutcome(method);
             }
             if (outcome is null)
                 SharpLinkTelemetry.RecordClientAttempt();
@@ -274,17 +281,10 @@ internal sealed partial class SharpLinkClient
         }
         finally
         {
-            if (completeLogicalWithResult)
-            {
-                if (!logicalTransferred)
-                    ReleaseDirectLogicalInvocation();
-            }
+            if (completeLogicalWithResult && !logicalTransferred)
+                ReleaseDirectLogicalInvocation();
             else if (outcome is RetryAttemptOutcomeState pooled)
-            {
-                // A published PendingCall retains its own reference through Report
-                // and physical cleanup, even after the invocation returns.
                 pooled.Release();
-            }
         }
     }
 
@@ -379,8 +379,10 @@ internal sealed partial class SharpLinkClient
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
         ResolvedCallControl control,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool releaseLogicalInvocation = false)
     {
+        using var logical = new DirectLogicalInvocationRelease(releaseLogicalInvocation ? this : null);
         var outcome = _endpointAdmissionPolicy is null ? null : new AttemptOutcomeState(this, method);
         if (outcome is null)
             SharpLinkTelemetry.RecordClientAttempt();

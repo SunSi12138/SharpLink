@@ -108,6 +108,11 @@ public sealed partial class GlobalUnaryInterceptorTests
         var pair = new PairAround();
         var cc = client.TypedInterceptors;
         var sc = server.TypedInterceptors;
+        Check(client.TryGetTypedInterceptors(out var clientRegistry) && ReferenceEquals(clientRegistry, cc) &&
+              server.TryGetTypedInterceptors(out var serverRegistry) && ReferenceEquals(serverRegistry, sc) &&
+              ReferenceEquals(((ISharpLinkTypedInterceptorRegistryProvider)client).TypedInterceptors, cc) &&
+              ReferenceEquals(((ISharpLinkTypedInterceptorRegistryProvider)server).TypedInterceptors, sc),
+            "discovery returns the very same runtime registries used by live typed calls");
         var plus = cc.Add(request);
         var repeat = cc.Add(request);
         var responseId = cc.Add(SharpLinkInterceptorRegistration.Response(oldClient));

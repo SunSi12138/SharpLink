@@ -19,6 +19,19 @@ public readonly record struct SharpLinkEndpointSelectionPolicySnapshot(
     SharpLinkEndpointSelectionPolicyKind Kind,
     SharpLinkLoadBalancingStrategy? BuiltInStrategy);
 
+/// <summary>Optional runtime endpoint-selection control for a Client that owns an endpoint cluster.</summary>
+public interface ISharpLinkClientEndpointSelectionControl
+{
+    /// <summary>Gets one complete policy snapshot when the active topology has an endpoint selector.</summary>
+    bool TryGetEndpointSelectionPolicySnapshot(out SharpLinkEndpointSelectionPolicySnapshot snapshot);
+
+    /// <summary>Attempts to publish a built-in strategy for future physical attempts.</summary>
+    SharpLinkRuntimeConfigurationUpdateResult TryUpdateLoadBalancing(SharpLinkLoadBalancingStrategy strategy);
+
+    /// <summary>Attempts to publish an application-owned selector for future physical attempts.</summary>
+    SharpLinkRuntimeConfigurationUpdateResult TryUpdateEndpointSelector(ISharpLinkEndpointSelector selector);
+}
+
 /// <summary>Runtime endpoint-selection configuration for multi-endpoint SharpLink clients.</summary>
 /// <remarks>
 /// Publication changes only how a future physical attempt selects from its captured Ready endpoint
@@ -30,7 +43,25 @@ public static class SharpLinkEndpointSelectionRuntimeExtensions
     /// <summary>Gets the currently published endpoint-selection policy generation.</summary>
     public static SharpLinkEndpointSelectionPolicySnapshot GetEndpointSelectionPolicySnapshot(
         this ISharpLinkClient client)
-        => GetRuntime(client).CaptureEndpointSelectionPolicySnapshot();
+        => client.TryGetEndpointSelectionPolicySnapshot(out var snapshot)
+            ? snapshot
+            : throw new NotSupportedException("This Client does not expose a runtime endpoint-selection policy.");
+
+    /// <summary>Gets a policy snapshot without requiring the implementation or active topology to own a selector.</summary>
+    public static bool TryGetEndpointSelectionPolicySnapshot(
+        this ISharpLinkClient client,
+        out SharpLinkEndpointSelectionPolicySnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        if (client is ISharpLinkClientEndpointSelectionControl runtime &&
+            runtime.TryGetEndpointSelectionPolicySnapshot(out snapshot))
+        {
+            return true;
+        }
+
+        snapshot = default;
+        return false;
+    }
 
     /// <summary>
     /// Atomically publishes a built-in strategy for future physical attempts without reconnecting
@@ -41,11 +72,7 @@ public static class SharpLinkEndpointSelectionRuntimeExtensions
     public static void UpdateLoadBalancing(
         this ISharpLinkClient client,
         SharpLinkLoadBalancingStrategy strategy)
-    {
-        if (!Enum.IsDefined(strategy))
-            throw new ArgumentOutOfRangeException(nameof(strategy));
-        GetRuntime(client).PublishEndpointSelectionStrategy(strategy);
-    }
+        => RequireSucceeded(client.TryUpdateLoadBalancing(strategy));
 
     /// <summary>
     /// Atomically publishes an application-owned selector for future physical attempts without
@@ -56,15 +83,17 @@ public static class SharpLinkEndpointSelectionRuntimeExtensions
     public static void UpdateEndpointSelector(
         this ISharpLinkClient client,
         ISharpLinkEndpointSelector selector)
-    {
-        ArgumentNullException.ThrowIfNull(selector);
-        GetRuntime(client).PublishEndpointSelector(selector);
-    }
+        => RequireSucceeded(client.TryUpdateEndpointSelector(selector));
 
-    private static SharpLinkClient GetRuntime(ISharpLinkClient client)
+    private static void RequireSucceeded(SharpLinkRuntimeConfigurationUpdateResult result)
     {
-        ArgumentNullException.ThrowIfNull(client);
-        return client as SharpLinkClient ?? throw new NotSupportedException(
-            "This ISharpLinkClient implementation does not support runtime endpoint-selection updates.");
+        if (result.Succeeded)
+            return;
+        if (result.FailureCode is SharpLinkRuntimeConfigurationUpdateFailureCode.ModeConflict or
+            SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation)
+        {
+            throw new NotSupportedException(result.Message ?? "This Client does not support runtime endpoint selection.");
+        }
+        throw new InvalidOperationException(result.Message ?? "Endpoint-selection publication was rejected.");
     }
 }

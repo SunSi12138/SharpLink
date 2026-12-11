@@ -59,6 +59,8 @@ internal sealed partial class ResizableConcurrencyState : RateLimiter
 
     internal bool TracksTargetVersion => _targetVersionOwner is not null;
 
+    internal bool IsOwnedBy(AdmissionStateKernel owner) => ReferenceEquals(_targetVersionOwner, owner);
+
     /// <summary>Deterministic test seam before an immediate acquisition inspects this state.</summary>
     internal Action? BeforeAttemptAcquireForTests { get; set; }
 
@@ -92,17 +94,25 @@ internal sealed partial class ResizableConcurrencyState : RateLimiter
         BeforeAttemptAcquireForTests?.Invoke();
 
         lock (_gate)
-        {
-            if (_disposed != 0)
-                return FailedLease.Instance;
+            return TryReserveImmediatePermitLocked() ? new ConcurrencyLease(this) : FailedLease.Instance;
+    }
 
-            if (_waitingCount != 0 || _active >= _permitLimit)
-                return FailedLease.Instance;
+    internal bool TryReserveImmediatePermit()
+    {
+        if (Volatile.Read(ref _fastRejectUnavailable) != 0)
+            return false;
+        BeforeAttemptAcquireForTests?.Invoke();
+        lock (_gate)
+            return TryReserveImmediatePermitLocked();
+    }
 
-            _active++;
-            RefreshFastRejectStateLocked();
-            return new ConcurrencyLease(this);
-        }
+    private bool TryReserveImmediatePermitLocked()
+    {
+        if (_disposed != 0 || _waitingCount != 0 || _active >= _permitLimit)
+            return false;
+        _active++;
+        RefreshFastRejectStateLocked();
+        return true;
     }
 
     internal ValueTask<RateLimitLease> AcquireAsyncForAdmission(
@@ -231,6 +241,8 @@ internal sealed partial class ResizableConcurrencyState : RateLimiter
 
         CompleteFailed(failed);
     }
+
+    internal void ReleaseReservedPermit() => ReleasePermit();
 
     private void ReleasePermit()
     {

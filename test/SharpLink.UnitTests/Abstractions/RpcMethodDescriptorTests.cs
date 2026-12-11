@@ -6,6 +6,35 @@ namespace SharpLink.UnitTests.Abstractions;
 public class RpcMethodDescriptorTests
 {
     [Test]
+    public async Task GeneratedMethodDescriptorShouldUseInvocationAsTheOnlySourceOfMethodFacts()
+    {
+        var invocation = new RpcMethodDescriptor(11, 22, RpcMethodKind.Unary, true, false, true, TimeSpan.FromTicks(-17))
+        {
+            SupportsCancellation = true
+        };
+        var original = new SharpLinkGeneratedMethodDescriptor("Call", "request", "response", "fingerprint", invocation);
+        var adjusted = original with
+        {
+            Invocation = original.Invocation with { MethodId = 23, Kind = RpcMethodKind.OneWay, SupportsCancellation = false }
+        };
+        var (name, request, response, fingerprint, adjustedInvocation) = adjusted;
+
+        await Assert.That(original.Invocation).IsEqualTo(invocation);
+        await Assert.That(original.MethodId).IsEqualTo(22L);
+        await Assert.That(original.Kind).IsEqualTo(RpcMethodKind.Unary);
+        await Assert.That(original.SupportsCancellation).IsTrue();
+        await Assert.That(adjusted.MethodId).IsEqualTo(23L);
+        await Assert.That(adjusted.Kind).IsEqualTo(RpcMethodKind.OneWay);
+        await Assert.That(adjusted.SupportsCancellation).IsFalse();
+        await Assert.That(adjustedInvocation).IsEqualTo(adjusted.Invocation);
+        await Assert.That(adjustedInvocation.MethodTimeout).IsEqualTo(TimeSpan.FromTicks(-17));
+        await Assert.That((name, request, response, fingerprint))
+            .IsEqualTo((original.Name, original.RequestSchema, original.ResponseSchema, original.Fingerprint));
+        await Assert.That(adjusted == original).IsFalse();
+        await Assert.That(adjusted == new SharpLinkGeneratedMethodDescriptor(name, request, response, fingerprint, adjustedInvocation)).IsTrue();
+    }
+
+    [Test]
     public async Task FlagsMustRemainPackedAndBothDeconstructionShapesMustRemainCompatible()
     {
         var timeout = TimeSpan.FromSeconds(3);

@@ -12,7 +12,7 @@
 
 使用 SDK 生成代理和 Stub 的项目只需重新生成。只有自行实现这些接口，才需要同步调整以下三处：
 
-1. **Manifest：让代理绑定契约，让方法携带完整描述符。** `SharpLinkGeneratedContractDescriptor` 第六项 `ProxyFactory` 现在是 `Func<IRpcContractChannel, IRpcCodecProvider, object>`；用传入的契约通道构造代理，第七项 `StubFactory` 不变。`SharpLinkGeneratedMethodDescriptor` 保留原七项，再传第八项 `RpcMethodDescriptor Invocation`。这是该方法实际用于调用的描述符，参数名是 `Invocation` 而非 `Facts`。见[当前 Manifest 声明](../src/SharpLink.Abstractions/SharpLinkGeneratedAssemblyManifest.cs)。
+1. **Manifest：让代理绑定契约，让方法携带完整描述符。** `SharpLinkGeneratedContractDescriptor` 第六项 `ProxyFactory` 现在是 `Func<IRpcContractChannel, IRpcCodecProvider, object>`；用传入的契约通道构造代理，第七项 `StubFactory` 不变。`SharpLinkGeneratedMethodDescriptor` 改用五参数 `new SharpLinkGeneratedMethodDescriptor(name, requestSchema, responseSchema, fingerprint, invocation)`。`MethodId`、`Kind` 和 `SupportsCancellation` 从 `Invocation` 派生，仍可读取，不再单独设置。正式 2.0.3/API 4 的七参数构造没有 `Invocation`；第八参数仅存在于未发布的早期 API 5 草案。不要用旧参数填造缺失的调用事实。见[当前 Manifest 声明](../src/SharpLink.Abstractions/SharpLinkGeneratedAssemblyManifest.cs)。
 2. **Stub：在注册时交付描述符和执行委托。** 保留 `InterfaceHash`，用 [`TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)`](../src/SharpLink.Abstractions/IRpcStub.cs) 替代旧的四个 `Invoke*`、`SupportsCancellation` 和 `TryGetMethodDescriptor`。已知方法返回 `true`，其 `Descriptor` 必须与 Manifest 的 `Invocation` 相等，且 `Execute` 指向该方法的执行体；未知 ID 置 `method = default` 并返回 `false`。服务端在[注册时校验这对值](../src/SharpLink.Server/ServiceRegistration.cs)，不是在首次请求时再解析。
 3. **输出流：传本次已选方法。** [`PumpOutboundStreamAsync<T>`](../src/SharpLink.Abstractions/IRpcGeneratedServerBridge.cs) 将原来的 `payloadNullable, contractId, methodId` 三个参数换成一个**按值传入**的 `RpcMethodDescriptor method`；保留原 `requestId, streamId, stream, codec` 和末尾的 `cancellationToken`。入站 `CreateInboundStream<T>` 不作这项替换。
 

@@ -119,16 +119,23 @@ internal sealed partial class SharpLinkServer
             var moduleCancellation = preparation.ModuleCancellation;
             if (admissionProgram is not null && !admissionGranted)
             {
+                var descriptor = facts.Descriptor;
+                // Inline plain unary has neither an admission wait nor a consumer of
+                // the private invocation token. Still track the original terminal state.
+                bool needsInvocationToken = admissionProgram.Controller.CanQueueCalls ||
+                    descriptor.Kind != RpcMethodKind.Unary || descriptor.HasClientStreams ||
+                    isCompressed || (flags & ProtocolV2FrameFlags.Cancellable) != 0 ||
+                    moduleCancellation.CanBeCanceled;
                 admittedCallState = CreateAdmissionWaitState(
                     connection,
                     requestId,
                     request.RpcDeadline,
                     serverLoopToken,
                     moduleCancellation,
-                    requestCancellationMap);
+                    requestCancellationMap,
+                    needsInvocationToken);
                 admittedCallState.AttachAdmissionProgramUse(admissionProgram);
                 ownsAdmissionProgramUse = false;
-                var descriptor = facts.Descriptor;
                 if (descriptor.HasClientStreams)
                     admittedCallState.SetEarlyInputStreamCount(descriptor.ClientStreamCount);
                 ValueTask<AdmissionDecision> admissionTask;
@@ -170,7 +177,11 @@ internal sealed partial class SharpLinkServer
                 }
                 if (!admissionTask.IsCompletedSuccessfully)
                 {
-                    if (!TryCopyAdmissionPayload(payload, flags, out var queuedRetainedPayload))
+                    var canUsePlainOwner = !isCompressed && descriptor.Kind == RpcMethodKind.Unary &&
+                        descriptor.ClientStreamCount == 0 && !admissionTask.IsCompleted;
+                    if (!TryCopyQueuedAdmissionPayload(payload, flags, canUsePlainOwner,
+                            canUsePlainOwner ? GetSmallQueuedMetadata(in request, payload.Length) : null,
+                            out var queuedRetainedPayload))
                     {
                         admittedCallState.TryCancel(ServerCallCancellationReason.AdmissionResourceExhausted);
                         return RejectQueuedAdmissionForRetainedBudgetAsync(
@@ -182,24 +193,30 @@ internal sealed partial class SharpLinkServer
                             oneWay: false);
                     }
 
-                    ReservePreAdmissionRequestStreams(
+                    ReserveQueuedAdmissionRequestStreams(
                         connection,
                         requestId,
                         descriptor.ClientStreamCount,
-                        admittedCallState);
+                        admittedCallState,
+                        queuedRetainedPayload);
                     if (handoff.Enabled && !isCompressed && descriptor.Kind == RpcMethodKind.Unary &&
                         !moduleCancellation.CanBeCanceled && !admissionTask.IsCompleted)
                     {
-                        var work = new QueuedRpcDispatchWork(admissionTask, queuedRetainedPayload!, connection, flags,
+                        var work = new QueuedRpcDispatchWork(admissionTask, queuedRetainedPayload, connection, flags,
                             requestCancellationMap, serverLoopToken, admissionProgram, facts, moduleCancellation);
-                        admittedCallState.PrepareQueuedRpcDispatch(in work);
+                        try { admittedCallState.PrepareQueuedRpcDispatch(in work); }
+                        catch
+                        {
+                            queuedRetainedPayload.Release(_runtimeContext.Buffers);
+                            throw;
+                        }
                         handoff.State = admittedCallState;
                         handoff.QueuedAdmission = true;
                         return default;
                     }
                     return AwaitRpcAdmissionAsync(
                         admissionTask,
-                        queuedRetainedPayload!,
+                        queuedRetainedPayload,
                         connection,
                         requestId,
                         flags,

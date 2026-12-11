@@ -169,7 +169,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         }
     }
 
-    private sealed class ControlledDynamicAssemblyClient : ISharpLinkClient, IDynamicAssemblyRegistrationInspector
+    private sealed class ControlledDynamicAssemblyClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient, IDynamicAssemblyRegistrationInspector
     {
         private readonly Lock _gate = new();
         private readonly HashSet<Assembly> _registeredAssemblies = new(ReferenceEqualityComparer.Instance);
@@ -196,7 +196,6 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         private TaskCompletionSource<SharpLinkAssemblyUnregisterResult> RejectedUnregisterCompletion { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public SharpLinkConnectionState State => SharpLinkConnectionState.Ready;
 
         public SharpLinkAssemblyRegistrationResult RegisterAssembly(Assembly assembly)
         {
@@ -297,13 +296,13 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         internal int UnregisterCalls => Volatile.Read(ref _unregisterCalls);
     }
 
-    private sealed class BlockingConnectClient : ISharpLinkClient
+    private sealed class BlockingConnectClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient
     {
         private readonly bool _releaseWhenStopped;
         private readonly bool _ignoreCancellation;
         private readonly TaskCompletionSource _connectRelease =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private int _state = (int)SharpLinkConnectionState.Created;
+        private int _state = (int)SharpLinkClusterState.Inactive;
 
         internal BlockingConnectClient(bool releaseWhenStopped = true, bool ignoreCancellation = false)
         {
@@ -314,7 +313,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         internal TaskCompletionSource ConnectStarted { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public SharpLinkConnectionState State => (SharpLinkConnectionState)Volatile.Read(ref _state);
+        public override SharpLinkClusterState ClusterState => (SharpLinkClusterState)Volatile.Read(ref _state);
 
         public async ValueTask ConnectAsync(CancellationToken cancellationToken = default)
         {
@@ -323,7 +322,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 await _connectRelease.Task.ConfigureAwait(false);
             else
                 await _connectRelease.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
-            Volatile.Write(ref _state, (int)SharpLinkConnectionState.Ready);
+            Volatile.Write(ref _state, (int)SharpLinkClusterState.Ready);
         }
 
         public ValueTask StopAsync(CancellationToken cancellationToken = default)
@@ -331,7 +330,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             _ = cancellationToken;
             if (_releaseWhenStopped)
                 _connectRelease.TrySetResult();
-            Volatile.Write(ref _state, (int)SharpLinkConnectionState.Stopped);
+            Volatile.Write(ref _state, (int)SharpLinkClusterState.Stopped);
             return ValueTask.CompletedTask;
         }
 

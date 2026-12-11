@@ -1,7 +1,7 @@
-namespace SharpLink.Abstractions;
+namespace SharpLink.Client;
 
-/// <summary>Describes the lifecycle state of one SharpLink client.</summary>
-public enum SharpLinkConnectionState
+/// <summary>Physical dial ownership. Local lifecycle and public call readiness remain independent.</summary>
+internal enum ClientDialPhase
 {
     /// <summary>The client has been built but has not started connecting.</summary>
     Created,

@@ -8,6 +8,25 @@ namespace SharpLink.Client
         public System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkEndpointSnapshot> ResolveAsync(System.Threading.CancellationToken cancellationToken) { }
         public System.Collections.Generic.IAsyncEnumerable<SharpLink.Abstractions.SharpLinkEndpointSnapshot> WatchAsync([System.Runtime.CompilerServices.EnumeratorCancellation] System.Threading.CancellationToken cancellationToken) { }
     }
+    public interface ISharpLinkClientConnectionPoolSizingControl
+    {
+        SharpLink.Client.SharpLinkConnectionPoolSizingSnapshot GetConnectionPoolSizingSnapshot();
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateClusterConnectionPoolSizing(int maxConnections, int maxConnectionsPerEndpoint);
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateFixedConnectionPoolSizing(int minConnections, int maxConnections);
+    }
+    public interface ISharpLinkClientEndpointSelectionControl
+    {
+        bool TryGetEndpointSelectionPolicySnapshot(out SharpLink.Client.SharpLinkEndpointSelectionPolicySnapshot snapshot);
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateEndpointSelector(SharpLink.Abstractions.ISharpLinkEndpointSelector selector);
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateLoadBalancing(SharpLink.Client.SharpLinkLoadBalancingStrategy strategy);
+    }
+    public interface ISharpLinkMultiClusterMutationControl
+    {
+        System.Threading.Tasks.ValueTask<SharpLink.Client.SharpLinkClusterAddResult> AddClusterAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, SharpLink.Client.SharpClientBuilder builder, bool allowDynamicContracts, System.Threading.CancellationToken cancellationToken);
+        void ConfigureChildBuilder(SharpLink.Client.SharpClientBuilder builder);
+        System.Threading.Tasks.ValueTask<SharpLink.Client.SharpLinkClusterRemovalResult> RemoveClusterAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, System.TimeSpan gracefulTimeout, System.Threading.CancellationToken cancellationToken);
+        System.Threading.Tasks.ValueTask<SharpLink.Client.SharpLinkClusterReplacementResult> ReplaceClusterAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, SharpLink.Client.SharpClientBuilder builder, System.TimeSpan gracefulTimeout, System.Threading.CancellationToken cancellationToken);
+    }
     public sealed class SharpClientBuilder
     {
         public SharpClientBuilder() { }
@@ -92,12 +111,11 @@ namespace SharpLink.Client
     }
     public sealed class SharpLinkClientSupportSnapshot : System.IEquatable<SharpLink.Client.SharpLinkClientSupportSnapshot>
     {
-        public const int CurrentSchemaVersion = 1;
+        public const int CurrentSchemaVersion = 2;
         public SharpLinkClientSupportSnapshot(int SchemaVersion, System.DateTimeOffset CapturedAtUtc, SharpLink.Client.SharpLinkSupportRuntimeSnapshot Runtime, SharpLink.Client.SharpLinkSupportConfigurationSnapshot Configuration, SharpLink.Abstractions.SharpLinkClientReadinessSnapshot Readiness, SharpLink.Client.SharpLinkSupportTopologySnapshot Topology, SharpLink.Client.SharpLinkSupportResourceSnapshot Resources, SharpLink.Client.SharpLinkConnectionFailureSnapshot? LastConnectionFailure) { }
         public System.DateTimeOffset CapturedAtUtc { get; init; }
         public SharpLink.Abstractions.SharpLinkClusterState ClusterState { get; init; }
         public SharpLink.Client.SharpLinkSupportConfigurationSnapshot Configuration { get; init; }
-        public SharpLink.Abstractions.SharpLinkConnectionState ConnectionState { get; init; }
         public SharpLink.Client.SharpLinkConnectionFailureSnapshot? LastConnectionFailure { get; init; }
         public SharpLink.Abstractions.SharpLinkClientLifecycleState LifecycleState { get; init; }
         public SharpLink.Abstractions.SharpLinkClientReadinessSnapshot Readiness { get; init; }
@@ -157,6 +175,7 @@ namespace SharpLink.Client
         RouteConflict = 5,
         CapacityExceeded = 6,
         CandidateUnavailable = 7,
+        UnsupportedByImplementation = 8,
     }
     public sealed class SharpLinkClusterOptions
     {
@@ -278,6 +297,7 @@ namespace SharpLink.Client
     public static class SharpLinkEndpointSelectionRuntimeExtensions
     {
         public static SharpLink.Client.SharpLinkEndpointSelectionPolicySnapshot GetEndpointSelectionPolicySnapshot(this SharpLink.Abstractions.ISharpLinkClient client) { }
+        public static bool TryGetEndpointSelectionPolicySnapshot(this SharpLink.Abstractions.ISharpLinkClient client, out SharpLink.Client.SharpLinkEndpointSelectionPolicySnapshot snapshot) { }
         public static void UpdateEndpointSelector(this SharpLink.Abstractions.ISharpLinkClient client, SharpLink.Abstractions.ISharpLinkEndpointSelector selector) { }
         public static void UpdateLoadBalancing(this SharpLink.Abstractions.ISharpLinkClient client, SharpLink.Client.SharpLinkLoadBalancingStrategy strategy) { }
     }

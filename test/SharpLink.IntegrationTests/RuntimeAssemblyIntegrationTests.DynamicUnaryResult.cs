@@ -101,7 +101,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await WaitForRemoteContractManifestAsync(harness.Client, contract);
             var proxy = await PrepareGeneratedServiceAsync(harness.Client, contract);
             if (intercepted)
-                harness.Client.ReplaceInterceptors([interceptor]);
+                harness.Client.TryReplaceInterceptors([interceptor]).RequirePublished();
             var observed = 0;
             using var listener = new ActivityListener
             {
@@ -118,7 +118,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 ActivitySource.AddActivityListener(listener);
             if (collectibleResult)
             {
-                harness.Server.ReplaceInterceptors([hold]);
+                harness.Server.TryReplaceInterceptors([hold]).RequirePublished();
                 var read = (Task<int>)typeof(RuntimeAssemblyIntegrationTests)
                     .GetMethod(nameof(ReadDynamicUnaryEchoAsync), BindingFlags.Static | BindingFlags.NonPublic)!
                     .MakeGenericMethod(payload).Invoke(null, [proxy, contract, Activator.CreateInstance(payload, 37)!, ct])!;
@@ -141,7 +141,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             if (intercepted)
             {
                 Ensure(interceptor.Calls == 1, "the timed collectible call must traverse the actual client interceptor");
-                harness.Client.ReplaceInterceptors([]);
+                harness.Client.TryReplaceInterceptors([]).RequirePublished();
             }
             var retired = await harness.Client.UnregisterAssemblyAsync(assembly, TimeSpan.FromSeconds(5), ct);
             Ensure(retired.ReferencesReleased, "the completed Unary releases its original client module lease");
@@ -149,18 +149,27 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         }
         finally
         {
-            if (intercepted)
-                harness.Client.ReplaceInterceptors([]);
-            if (collectibleResult)
+            try
             {
-                hold.Release.TrySetResult();
-                harness.Server.ReplaceInterceptors([]);
+                if (intercepted)
+                    harness.Client.TryReplaceInterceptors([]).RequirePublished();
             }
-            else
+            finally
             {
-                service.GetMethod("Release")!.Invoke(null, null);
+                try
+                {
+                    if (collectibleResult)
+                    {
+                        hold.Release.TrySetResult();
+                        harness.Server.TryReplaceInterceptors([]).RequirePublished();
+                    }
+                    else
+                    {
+                        service.GetMethod("Release")!.Invoke(null, null);
+                    }
+                }
+                finally { clientContext.Unload(); }
             }
-            clientContext.Unload();
         }
     }
 
