@@ -159,7 +159,9 @@ ActivitySource：
 
 ### Runtime telemetry detail
 
-Client 和 Server 都可以通过 `UpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode)` 原子发布 SharpLink 自己拥有的可选 trace detail。默认 `Detailed` 保持历史行为；`Basic` 保留逻辑调用 activity、稳定 RPC identity 和全部核心 metrics，但省略现有的诊断性 detail，例如 Server request id、Client lifetime-source enrichment 和 retry-attempt 子 activity。
+Client 和 Server 都可以通过 `TryUpdateTelemetryDetailPolicy(mode)` 原子发布 SharpLink 自己拥有的可选 trace detail；根据结果的 `Succeeded` 或 `FailureCode` 处理发布结果。默认 `Detailed` 保持历史行为；`Basic` 保留逻辑调用 activity、稳定 RPC identity 和全部核心 metrics，但省略现有的诊断性 detail，例如 Server request id、Client lifetime-source enrichment 和 retry-attempt 子 activity。
+
+运行时发布是可选能力 `ISharpLinkTelemetryDetailControl`。对于未实现该能力的 Client 或 Server，合法的 `TryUpdateTelemetryDetailPolicy(mode)` 返回 `UnsupportedByImplementation`；无效 mode 仍抛出参数异常。旧 `UpdateTelemetryDetailPolicy(mode)` 扩展保留，转发同一发布逻辑并将拒绝转成异常。读取 `GetTelemetryDetailPolicySnapshot()` 时，未实现能力会抛出 `NotSupportedException`，不会提供默认快照。参见[运行时控制面结果](control-plane-results.md#live-telemetry-detail-policy)。
 
 Client 在逻辑调用创建边界捕获一次 detail generation，因此 interceptor suspension、延迟开始的流式枚举和 retry attempts 不会在同一 logical RPC 中混用不同 generation。Server 在 call telemetry 启动边界捕获当前 generation。更新只影响后续调用/事件；`GetTelemetryDetailPolicySnapshot()` 可读取当前 generation 和 mode。
 
