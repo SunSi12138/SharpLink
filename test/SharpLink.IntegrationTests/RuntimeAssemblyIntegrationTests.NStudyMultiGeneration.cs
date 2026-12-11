@@ -19,7 +19,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var local = client.GetLocalContract(contracts.ContractAssembly, a1.Contract);
         var participant = new SharpLinkVersionParticipant(
             server.GetVersionPeers().Single(), SharpLinkVersionInitiator.Server);
-        var approvals = session.RuntimeContext.NStudyApprovals;
+        var approvals = session.RuntimeContext.VersionApprovals;
         var initialBinds = session.NStudyBindOperationForDiagnostics;
         var entered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
         var answer = new TaskCompletionSource<SharpLinkVersionDecision>(TaskCreationOptions.RunContinuationsAsynchronously);

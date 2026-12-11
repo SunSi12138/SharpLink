@@ -133,7 +133,7 @@ internal sealed partial class RpcSession
         cancellationToken.ThrowIfCancellationRequested();
         // An owned rollback also allows one bounded activation to settle. An
         // ordinary Release still never waits behind another local control.
-        var timeout = exactBindingId.HasValue ? NStudyApprovalScheduler.ControlTimeout + NStudyTimeout : NStudyTimeout;
+        var timeout = exactBindingId.HasValue ? VersionApprovalScheduler.ControlTimeout + NStudyTimeout : NStudyTimeout;
         using var timer = new CancellationTokenSource(timeout, RuntimeContext.TimeProvider);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(LifetimeToken, timer.Token, cancellationToken);
         NStudyClientRoute route;

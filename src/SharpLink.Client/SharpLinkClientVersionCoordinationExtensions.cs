@@ -12,7 +12,7 @@ public static class SharpLinkClientVersionCoordinationExtensions
     /// <remarks>Notifications can be dropped; read inventory to reconcile. A callback must honor cancellation.</remarks>
     public static void ObserveVersionChanges(this ISharpLinkClient client,
         Func<SharpLinkVersionChangeNotice, CancellationToken, ValueTask> observer)
-        => GetBuiltInClient(client).ConfigureNStudyVersionObserver(NStudyVersionProjection.ToObserver(observer));
+        => GetBuiltInClient(client).ConfigureVersionObserverCore(NStudyVersionProjection.ToObserver(observer));
 
     /// <summary>Declares an installed dynamic contract on the single Ready connection, without changing either registration.</summary>
     public static ValueTask<SharpLinkVersionDeclarationResult> DeclareVersionTargetAsync(

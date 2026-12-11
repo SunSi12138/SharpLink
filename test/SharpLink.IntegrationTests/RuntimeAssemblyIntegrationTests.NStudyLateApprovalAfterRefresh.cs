@@ -19,7 +19,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var originalInventory = server.GetLocalVersionInventory();
         var originalParticipant = new SharpLinkVersionParticipant(
             server.GetVersionPeers().Single(), SharpLinkVersionInitiator.Server);
-        var approvals = originalSession.RuntimeContext.NStudyApprovals;
+        var approvals = originalSession.RuntimeContext.VersionApprovals;
         var oldEntered = new TaskCompletionSource<(SharpLinkVersionChange Change, CancellationToken Cancellation)>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         var oldAnswer = new TaskCompletionSource<SharpLinkVersionDecision>(TaskCreationOptions.RunContinuationsAsynchronously);

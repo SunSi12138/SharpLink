@@ -238,7 +238,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var entered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
         var approval = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var callbackExited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var approvals = (waitingPolicy == "client" ? session : peer.Session).RuntimeContext.NStudyApprovals;
+        var approvals = (waitingPolicy == "client" ? session : peer.Session).RuntimeContext.VersionApprovals;
         var originalBindCount = session.NStudyBindOperationForDiagnostics;
 
         async ValueTask<bool> WaitForApprovalAsync(NStudyChange _, CancellationToken decisionToken)
@@ -307,7 +307,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 var (nextB, nextBinding) = await PrepareNStudySiblingAsync(client, bBinding.Contract, ct);
                 var freshPeer = NStudyServerRegistry(server).SnapshotActive()
                     .Single(item => item.NStudyPhysicalIdentity == nextBinding.Authority.PhysicalSession);
-                var freshApprovals = (waitingPolicy == "client" ? fresh : freshPeer.Session).RuntimeContext.NStudyApprovals;
+                var freshApprovals = (waitingPolicy == "client" ? fresh : freshPeer.Session).RuntimeContext.VersionApprovals;
                 Ensure(nextBinding.Authority.PhysicalSession != bBinding.Authority.PhysicalSession &&
                        ReferenceEquals(approvals, freshApprovals) && freshApprovals.ActiveCount == 1 &&
                        !callbackExited.Task.IsCompleted && await nextB.TouchAsync(31, ct) == 131,

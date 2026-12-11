@@ -86,7 +86,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var initial = await CombinedCountersAsync("before publish or client vote", client, old, oldPeer, 2, 0, ct);
             Ensure(proposed.Session == original && proposed.Current == originalA && proposed.Candidate != originalA &&
                    proposed.Candidate.AssemblyHash == originalA.AssemblyHash && firstServerVotes == 1 &&
-                   old.Session.RuntimeContext.NStudyApprovals.ActiveCount == 1 &&
+                   old.Session.RuntimeContext.VersionApprovals.ActiveCount == 1 &&
                    !pendingJoin.IsCompleted && !pendingReplace.IsCompleted && !decisionExited.Task.IsCompleted &&
                    NStudyCount(abandoned.ServiceType, "Created") == 0 &&
                    SamePrecommitInventory(serverOriginal, server.GetLocalVersionInventory()) &&
@@ -106,7 +106,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 client = localA.RegistrationId,
                 serverRev = serverOriginal.Revision,
                 clientRev = clientOriginal.Revision,
-                approvalActive = old.Session.RuntimeContext.NStudyApprovals.ActiveCount,
+                approvalActive = old.Session.RuntimeContext.VersionApprovals.ActiveCount,
                 counts = initial
             });
             var desired = await server.PublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 128 * 1024 },
@@ -141,8 +141,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var report = stopped.Peers.Single();
             var decisionCancelled = await decisionExited.Task.WaitAsync(ct);
             var decisionElapsed = Stopwatch.GetElapsedTime(callbackStart);
-            await WaitForNStudyAsync(() => old.Session.RuntimeContext.NStudyApprovals.ActiveCount == 0 &&
-                                           oldPeer.Session.RuntimeContext.NStudyApprovals.ActiveCount == 0, ct);
+            await WaitForNStudyAsync(() => old.Session.RuntimeContext.VersionApprovals.ActiveCount == 0 &&
+                                           oldPeer.Session.RuntimeContext.VersionApprovals.ActiveCount == 0, ct);
             Ensure(decisionElapsed < TimeSpan.FromSeconds(3) && !ct.IsCancellationRequested && decisionCancelled && !stopped.Replacement.Succeeded &&
                    stopped.Replacement.Error?.Code == SharpLinkAssemblyRegistrationErrorCode.InvalidObjectState &&
                    report.DeclineReason == SharpLinkVersionDeclineReason.None && !report.ActivationSent && report.Session == original && report.Change == proposed &&
@@ -163,7 +163,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 cancelled = decisionCancelled,
                 elapsedWithinApproval = true,
                 sourceClosed = !old.Session.IsConnected,
-                approvals = old.Session.RuntimeContext.NStudyApprovals.ActiveCount
+                approvals = old.Session.RuntimeContext.VersionApprovals.ActiveCount
             });
 
             ISharpLinkClient publicClient = client;

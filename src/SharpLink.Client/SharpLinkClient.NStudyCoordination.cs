@@ -14,9 +14,9 @@ internal sealed partial class SharpLinkClient
         set => _nStudyVersionCoordinationMode = value;
     }
 
-    internal NStudyVersionObservationQueue ConfigureNStudyVersionObserver(
-        Func<NStudyVersionNotice, CancellationToken, ValueTask> observer)
-        => _runtimeContext.ConfigureNStudyVersionObserver(observer, _logger);
+    internal VersionObservationQueue ConfigureVersionObserverCore(
+        Func<VersionNotice, CancellationToken, ValueTask> observer)
+        => _runtimeContext.ConfigureVersionObserverCore(observer, _logger);
 
     internal async Task<NStudyClientActivation?> NegotiateNStudyReplacementAsync(
         NStudyInitiator localChoice,
@@ -60,13 +60,13 @@ internal sealed partial class SharpLinkClient
         using var ownership = session.EnterNStudyCoordination(mode, localChoice, approveLocally,
             requirePolicyDeferral: expectedSession.HasValue);
         var clock = _runtimeContext.TimeProvider;
-        var controlDeadline = RpcDeadline.Create(NStudyApprovalScheduler.ControlTimeout, clock);
+        var controlDeadline = RpcDeadline.Create(VersionApprovalScheduler.ControlTimeout, clock);
         using var timer = new CancellationTokenSource(controlDeadline.GetRemaining(clock), clock);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timer.Token, session.LifetimeToken);
         var ct = budget.Token;
         NStudyContractPreparation? reserved = null;
         NStudyChange? observedChange = null;
-        var observation = NStudyVersionNoticeKind.Failed;
+        var observation = VersionNoticeKind.Failed;
         var declineReason = NStudyDeclineReason.None;
 
         try
@@ -84,7 +84,7 @@ internal sealed partial class SharpLinkClient
             if (change.Initiator != localChoice)
                 throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "The announced candidate has a different initiator.");
             observedChange = change;
-            _runtimeContext.PublishNStudyVersionNotice(new(NStudyVersionNoticeKind.Proposed, change, false));
+            _runtimeContext.PublishVersionNotice(new(VersionNoticeKind.Proposed, change, false));
             if (localChoice == NStudyInitiator.Client)
                 await session.SendNStudyCoordinationAsync(new(NStudyPhase.Propose, change), ct).ConfigureAwait(false);
             else
@@ -163,7 +163,7 @@ internal sealed partial class SharpLinkClient
                         throw NStudyPreparedSite.Unavailable();
                     preparation.PublishResume(connection, sourceReceipt, new(connection, route, binding), establishPin);
                 }
-                observation = NStudyVersionNoticeKind.Completed;
+                observation = VersionNoticeKind.Completed;
                 return new(change, new(change, binding, module.NStudyRegistration), NStudyDeclineReason.None);
             }
         }
@@ -192,14 +192,14 @@ internal sealed partial class SharpLinkClient
             }
             if (observedChange is { } change)
             {
-                _runtimeContext.PublishNStudyVersionNotice(new(observation, change,
-                    observation == NStudyVersionNoticeKind.Completed, declineReason));
+                _runtimeContext.PublishVersionNotice(new(observation, change,
+                    observation == VersionNoticeKind.Completed, declineReason));
             }
         }
 
         NStudyClientOutcome Declined(NStudyChange change, NStudyDeclineReason reason)
         {
-            observation = NStudyVersionNoticeKind.Declined;
+            observation = VersionNoticeKind.Declined;
             declineReason = reason;
             return new(change, null, reason);
         }

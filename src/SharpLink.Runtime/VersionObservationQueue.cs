@@ -2,24 +2,24 @@ using Microsoft.Extensions.Logging;
 
 namespace SharpLink.Runtime;
 
-internal enum NStudyVersionNoticeKind : byte { Proposed, Published, Completed, Declined, Failed }
+internal enum VersionNoticeKind : byte { Proposed, Published, Completed, Declined, Failed }
 
 // Scalar state only. A mention of a generation is not a lease, approval or Bind.
-internal readonly record struct NStudyVersionNotice(NStudyVersionNoticeKind Kind,
+internal readonly record struct VersionNotice(VersionNoticeKind Kind,
     NStudyChange Change, bool LocalPublicationOccurred, NStudyDeclineReason DeclineReason = NStudyDeclineReason.None);
 
-internal readonly record struct NStudyVersionObserverSnapshot(
+internal readonly record struct VersionObserverSnapshot(
     int Pending, bool Active, bool Sealed, long Dropped, long Faults, long TimedOut);
 
-internal sealed partial class NStudyVersionObservationQueue
+internal sealed partial class VersionObservationQueue
 {
     internal const int Capacity = 8;
     private static readonly TimeSpan CallbackTimeout = TimeSpan.FromSeconds(2);
 
     private readonly Lock _gate = new();
-    private readonly Queue<NStudyVersionNotice> _pending = new(Capacity);
+    private readonly Queue<VersionNotice> _pending = new(Capacity);
     private readonly TaskCompletionSource _stopping = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly Func<NStudyVersionNotice, CancellationToken, ValueTask> _observer;
+    private readonly Func<VersionNotice, CancellationToken, ValueTask> _observer;
     private readonly TimeProvider _clock;
     private readonly ILogger _logger;
     private TaskCompletionSource? _workAvailable;
@@ -29,7 +29,7 @@ internal sealed partial class NStudyVersionObservationQueue
     private long _faults;
     private long _timedOut;
 
-    internal NStudyVersionObservationQueue(Func<NStudyVersionNotice, CancellationToken, ValueTask> observer,
+    internal VersionObservationQueue(Func<VersionNotice, CancellationToken, ValueTask> observer,
         TimeProvider clock, ILogger logger)
     {
         _observer = observer;
@@ -47,14 +47,14 @@ internal sealed partial class NStudyVersionObservationQueue
 
     internal Task Completion { get; }
 
-    internal NStudyVersionObserverSnapshot Snapshot()
+    internal VersionObserverSnapshot Snapshot()
     {
         lock (_gate)
             return new(_pending.Count, _active, _sealed, _dropped, Interlocked.Read(ref _faults),
                 Interlocked.Read(ref _timedOut));
     }
 
-    internal void TryPublish(NStudyVersionNotice notice)
+    internal void TryPublish(VersionNotice notice)
     {
         TaskCompletionSource? wake;
         lock (_gate)
@@ -98,7 +98,7 @@ internal sealed partial class NStudyVersionObservationQueue
     {
         while (true)
         {
-            NStudyVersionNotice next;
+            VersionNotice next;
             Task? wait = null;
             lock (_gate)
             {
@@ -127,7 +127,7 @@ internal sealed partial class NStudyVersionObservationQueue
         }
     }
 
-    private async Task DeliverAsync(NStudyVersionNotice notice)
+    private async Task DeliverAsync(VersionNotice notice)
     {
         using var application = new CancellationTokenSource();
         // A synchronous observer must be subject to the same bounded wait as an async one.
@@ -158,7 +158,7 @@ internal sealed partial class NStudyVersionObservationQueue
         }
     }
 
-    private async Task InvokeAsync(NStudyVersionNotice notice, CancellationToken token)
+    private async Task InvokeAsync(VersionNotice notice, CancellationToken token)
     {
         if (_stopping.Task.IsCompleted)
             return;

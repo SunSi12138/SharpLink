@@ -47,7 +47,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var contract = publicClient.GetLocalContract(contracts.ContractAssembly, a.Contract);
         var published = publicServer.GetLocalVersionInventory();
         var binds = session.NStudyBindOperationForDiagnostics;
-        var approvals = (approvalOnClient ? session : serverConnection.Session).RuntimeContext.NStudyApprovals;
+        var approvals = (approvalOnClient ? session : serverConnection.Session).RuntimeContext.VersionApprovals;
         var entered = new TaskCompletionSource<(SharpLinkVersionChange Change, CancellationToken Token)>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         var finishCheck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

@@ -3,7 +3,7 @@ using Microsoft.Extensions.Logging;
 namespace SharpLink.Runtime;
 
 /// <summary>Bounds local version approval without transferring its physical lifetime to a Session.</summary>
-internal sealed partial class NStudyApprovalScheduler
+internal sealed partial class VersionApprovalScheduler
 {
     internal static readonly TimeSpan ControlTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan ApprovalTimeout = TimeSpan.FromSeconds(3);
