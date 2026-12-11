@@ -1150,7 +1150,7 @@ namespace SharpLink.Abstractions
     }
     public static class SharpLinkGeneratedManifestVersions
     {
-        public const string AbiIdentity = "sharplink-3.0-api5-prepared-contract-v4-method-facts";
+        public const string AbiIdentity = "sharplink-3.0-api5-prepared-contract-v5";
         public const int Api = 5;
         public const int Protocol = 2;
     }
