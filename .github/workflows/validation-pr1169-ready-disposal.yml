@@ -1,0 +1,43 @@
+name: Temporary PR 1169 narrow ready scope physical consumption
+on:
+  push:
+    branches: [validation/pr1169-ready-disposal-409cfa96]
+permissions:
+  contents: read
+jobs:
+  ready:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    env:
+      EXPECTED_BASE: 8909d5d2b787e32894da92a4c01e7a8310f03bda
+      EXPECTED_CANDIDATE: 409cfa9675bab506a407c12eb0f08d61753f4457
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Build the exact product with isolated fixtures
+        run: |
+          git merge-base --is-ancestor "$EXPECTED_CANDIDATE" HEAD
+          test "$(git rev-parse "$EXPECTED_CANDIDATE^")" = "$EXPECTED_BASE"
+          git diff --exit-code "$EXPECTED_CANDIDATE" -- src eng
+          dotnet build -c Release --framework net10.0 test/SharpLink.IntegrationTests
+      - name: Real TCP receipt and exactly once generation for ACK, sampled payload cancel, provider fault, cold fallback
+        shell: bash
+        run: |
+          set -u
+          status=0
+          for row in RuntimeReadyDisposalReturnsAckLeaseReceiptOnce RuntimeReadySampledPayloadCancellationConsumesLeaseReceipt RuntimeReadyProviderFaultKeepsIdentityAndConsumesLeaseReceipt RuntimeReadyUncachedObserverKeepsOriginalDisposalReceipt; do
+            echo "Physical TCP witness: $row"
+            dotnet run -c Release --no-build --framework net10.0 --project test/SharpLink.IntegrationTests -- --treenode-filter "/*/*/RuntimeAssemblyIntegrationTests/$row" || status=1
+          done
+          exit "$status"
+      - name: Narrow allocation comparison of true pending scope disposal receipt only
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet build -c Release --framework net10.0 test/SharpLink.UnitTests
+          export SHARPLINK_READY_ALLOCATION_RECEIPT="$RUNNER_TEMP/ready-receipt.txt"
+          dotnet run -c Release --no-build --framework net10.0 --project test/SharpLink.UnitTests -- --treenode-filter "/*/*/Temporary1169ReadyDisposalAllocationTests/CompareTheOnlyDisposalReceiptInMatchedOrder"
+          cat "$SHARPLINK_READY_ALLOCATION_RECEIPT"
+          echo
