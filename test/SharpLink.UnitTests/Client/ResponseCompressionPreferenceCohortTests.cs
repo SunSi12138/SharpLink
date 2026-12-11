@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO.Pipelines;
+using System.Reflection;
 using SharpLink.Client;
 
 namespace SharpLink.UnitTests.Client;
@@ -83,11 +84,18 @@ public class ResponseCompressionPreferenceCohortTests
             policy);
         using var cancellation = new CancellationTokenSource();
 
-        var desired = new ResponseCompressionPreferenceSnapshot(1, false);
-        var convergence = SharpLinkClient.ApplyResponseCompressionPreferenceToCohortAsync(
-            [firstSession, secondSession],
-            desired,
-            cancellation.Token).AsTask();
+        await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory());
+        await using var firstConnection = new ClientConnection(
+            client, firstSession, new CancellationTokenSource(), 8, firstContext);
+        await using var secondConnection = new ClientConnection(
+            client, secondSession, new CancellationTokenSource(), 8, secondContext);
+        var ready = (typeof(SharpLinkClient).GetField("_readyConnections", BindingFlags.Instance | BindingFlags.NonPublic)
+            ?? throw new InvalidOperationException("the deterministic cohort requires the Ready snapshot"));
+        ready.SetValue(client, new ClientConnection[] { firstConnection, secondConnection });
+
+        var prior = ResponseCompressionPreferenceSnapshot.InitialAllowed;
+        var desired = new ResponseCompressionPreferenceSnapshot(prior.Generation + 1, false);
+        var convergence = client.TrySetResponseCompressionPreferenceAsync(false, cancellation.Token).AsTask();
 
         var firstUpdate = await ReadPreferenceUpdateAsync(firstOutput.Reader, firstContext.Protocol);
         var secondUpdate = await ReadPreferenceUpdateAsync(secondOutput.Reader, secondContext.Protocol);
@@ -102,6 +110,22 @@ public class ResponseCompressionPreferenceCohortTests
             "caller cancellation must remain a cancellation for a multi-session cohort");
         Ensure(failure is not AggregateException,
             "caller cancellation must not be aggregated as a session convergence failure");
+
+        // Repeating the value must not create a generation, but must still await every member of this cohort.
+        var retry = ((ISharpLinkClientResponseCompressionPreferenceControl)client)
+            .TrySetResponseCompressionPreferenceAsync(false).AsTask();
+        Ensure(!retry.IsCompleted, "a same-value caller still awaits the outstanding generation");
+        firstSession.ApplyResponseCompressionPreferenceAck(desired.Generation);
+        Ensure(!retry.IsCompleted, "the first acknowledgement cannot complete a two-member cohort");
+        secondSession.ApplyResponseCompressionPreferenceAck(desired.Generation);
+        Ensure((await retry.WaitAsync(TimeSpan.FromSeconds(2))).Succeeded &&
+               firstSession.RemoteResponseCompressionAppliedGeneration == desired.Generation &&
+               secondSession.RemoteResponseCompressionAppliedGeneration == desired.Generation,
+            "the original published generation converges for another caller after the first wait is cancelled");
+        ready.SetValue(client, Array.Empty<ClientConnection>());
+        var sameEmpty = client.SetResponseCompressionPreferenceAsync(false, cancellation.Token);
+        Ensure(sameEmpty.IsCompletedSuccessfully, "legacy caller with an empty cohort retains synchronous success");
+        await sameEmpty;
 
         await firstOutput.Reader.CompleteAsync();
         await firstInput.Writer.CompleteAsync();

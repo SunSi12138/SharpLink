@@ -39,7 +39,7 @@ public sealed class SharpLinkReconnectPolicyLifecycleRaceTests
             // The update must preserve that active position, then a successful reconnect under the
             // replacement generation must reset the next failure sequence to its one-second initial.
             var beforePolicyWake = time.CreatedTimerCount;
-            client.UpdateReconnectPolicy(Policy(1_000, 10_000, 3d, 0));
+            Ensure(client.TryUpdateReconnectPolicy(Policy(1_000, 10_000, 3d, 0)).Succeeded, "reconnect policy publication should succeed");
             await time.WaitForCreatedTimerCountAsync(beforePolicyWake + 1);
 
             time.Advance(TimeSpan.FromSeconds(2));
@@ -105,7 +105,7 @@ public sealed class SharpLinkReconnectPolicyLifecycleRaceTests
             await time.WaitForCreatedTimerCountAsync(beforeDisconnect + 1);
 
             runtime.UpdateFixedConnectionPoolSizing(1, 1);
-            runtime.UpdateReconnectPolicy(Policy(1_000, 1_000, 1d, 0));
+            Ensure(runtime.TryUpdateReconnectPolicy(Policy(1_000, 1_000, 1d, 0)).Succeeded, "reconnect policy publication should succeed");
             await YieldAsync();
             time.Advance(TimeSpan.FromSeconds(2));
             await YieldAsync();
@@ -169,7 +169,7 @@ public sealed class SharpLinkReconnectPolicyLifecycleRaceTests
             var beforeReplacement = time.CreatedTimerCount;
 
             resolver.Publish(new SharpLinkEndpointSnapshot(2, [CreateEndpoint("new", 5702)]));
-            client.UpdateReconnectPolicy(Policy(1_000, 1_000, 1d, 0));
+            Ensure(client.TryUpdateReconnectPolicy(Policy(1_000, 1_000, 1d, 0)).Succeeded, "reconnect policy publication should succeed");
             await replacementFactoryMaterialized.Task.WaitAsync(TimeSpan.FromSeconds(3));
             await resolver.PublishedSnapshotProcessed.WaitAsync(TimeSpan.FromSeconds(3));
 

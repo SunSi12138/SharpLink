@@ -2,25 +2,6 @@ namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkClient
 {
-    internal SharpLinkRuntimeConfigurationUpdateResult TryReplaceInterceptorsCore(
-        IEnumerable<ISharpLinkClientInterceptor> interceptors)
-    {
-        var candidate = ClientInterceptorGeneration.Create(CreateInterceptorSnapshot(interceptors));
-        lock (_stateGate)
-        {
-            Volatile.Read(ref _replacementStateGateEnteredForTesting)?.Invoke();
-            lock (_readinessGate)
-            {
-                var state = DialPhase;
-                if (IsRuntimeConfigurationPublicationClosed(state))
-                    return LifecycleClosed($"Client state '{state}' does not accept runtime interceptor replacement.");
-
-                Volatile.Write(ref _clientInterceptorGeneration, candidate);
-                return SharpLinkRuntimeConfigurationUpdateResult.Success();
-            }
-        }
-    }
-
     internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateRequestTimeoutCore(TimeSpan timeout)
         => TryPublishRequestTimeoutPolicy(ClientRequestTimeoutPolicy.Custom(timeout));
 
@@ -49,13 +30,13 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateRetryPolicyCore(ISharpLinkRetryOptions options)
+    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateRetryPolicyCore(ISharpLinkRetryOptions options)
     {
         var settings = ClientRetrySettings.CopyValidated(options);
         return TryPublishRetryGeneration(SharpLinkRetryPolicyKind.BuiltIn, settings, policy: null);
     }
 
-    internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateRetryPolicyCore(ISharpLinkRetryPolicy policy)
+    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateRetryPolicyCore(ISharpLinkRetryPolicy policy)
     {
         ArgumentNullException.ThrowIfNull(policy);
         return TryPublishRetryGeneration(
@@ -64,7 +45,7 @@ internal sealed partial class SharpLinkClient
             policy);
     }
 
-    internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateRetryPolicyCore(
+    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateRetryPolicyCore(
         ISharpLinkRetryPolicy policy,
         ISharpLinkRetryOptions limits)
     {
@@ -73,7 +54,7 @@ internal sealed partial class SharpLinkClient
         return TryPublishRetryGeneration(SharpLinkRetryPolicyKind.Custom, settings, policy);
     }
 
-    internal SharpLinkRuntimeConfigurationUpdateResult TryDisableRetryCore()
+    private SharpLinkRuntimeConfigurationUpdateResult TryDisableRetryCore()
         => TryPublishRetryGeneration(SharpLinkRetryPolicyKind.Disabled, default, policy: null);
 
     private SharpLinkRuntimeConfigurationUpdateResult TryPublishRetryGeneration(
@@ -100,58 +81,52 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeatCore(
+    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeatCore(
         TimeSpan interval,
         TimeSpan timeout)
     {
         ValidateHeartbeatConfiguration(interval, timeout);
-        HeartbeatConfigurationGeneration? previous;
-        lock (_stateGate)
-        {
-            var state = DialPhase;
-            if (IsRuntimeConfigurationPublicationClosed(state))
-                return LifecycleClosed($"Client state '{state}' does not accept heartbeat configuration updates.");
-            previous = PublishHeartbeatConfigurationLocked(interval, timeout);
-        }
-        previous?.SignalChanged();
-        return SharpLinkRuntimeConfigurationUpdateResult.Success();
+        return TryPublishHeartbeatConfiguration(interval, timeout);
     }
 
-    internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeatIntervalCore(TimeSpan interval)
+    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeatIntervalCore(TimeSpan interval)
     {
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(interval, TimeSpan.Zero);
-        HeartbeatConfigurationGeneration? previous;
-        lock (_stateGate)
-        {
-            var state = DialPhase;
-            if (IsRuntimeConfigurationPublicationClosed(state))
-                return LifecycleClosed($"Client state '{state}' does not accept heartbeat configuration updates.");
-            var current = CaptureHeartbeatConfiguration();
-            ValidateHeartbeatConfiguration(interval, current.Timeout);
-            previous = PublishHeartbeatConfigurationLocked(interval, current.Timeout);
-        }
-        previous?.SignalChanged();
-        return SharpLinkRuntimeConfigurationUpdateResult.Success();
+        return TryPublishHeartbeatConfiguration(interval, timeout: null);
     }
 
-    internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeatTimeoutCore(TimeSpan timeout)
+    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeatTimeoutCore(TimeSpan timeout)
     {
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
+        return TryPublishHeartbeatConfiguration(interval: null, timeout);
+    }
+
+    private SharpLinkRuntimeConfigurationUpdateResult TryPublishHeartbeatConfiguration(
+        TimeSpan? interval,
+        TimeSpan? timeout)
+    {
         HeartbeatConfigurationGeneration? previous;
         lock (_stateGate)
         {
             var state = DialPhase;
             if (IsRuntimeConfigurationPublicationClosed(state))
                 return LifecycleClosed($"Client state '{state}' does not accept heartbeat configuration updates.");
+
+            // A partial update must resolve the other value at the same linearization point as publication.
             var current = CaptureHeartbeatConfiguration();
-            ValidateHeartbeatConfiguration(current.Interval, timeout);
-            previous = PublishHeartbeatConfigurationLocked(current.Interval, timeout);
+            var resolvedInterval = interval ?? current.Interval;
+            var resolvedTimeout = timeout ?? current.Timeout;
+            if (!interval.HasValue || !timeout.HasValue)
+                ValidateHeartbeatConfiguration(resolvedInterval, resolvedTimeout);
+
+            previous = PublishHeartbeatConfigurationLocked(current, resolvedInterval, resolvedTimeout);
         }
+
         previous?.SignalChanged();
         return SharpLinkRuntimeConfigurationUpdateResult.Success();
     }
 
-    internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateReconnectPolicyCore(SharpLinkReconnectPolicy policy)
+    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateReconnectPolicyCore(SharpLinkReconnectPolicy policy)
     {
         ArgumentNullException.ThrowIfNull(policy);
         ReconnectPolicyGeneration? previous;
@@ -167,15 +142,18 @@ internal sealed partial class SharpLinkClient
                 throw new InvalidOperationException("The reconnect policy generation is exhausted.");
 
             var candidate = new ReconnectPolicyGeneration(current.Generation + 1, policy);
+            // Link the captured generation before publishing the new head so an in-flight dial can
+            // reconcile against the latest complete policy even when several updates race with it.
             current.SetSuccessor(candidate);
             Volatile.Write(ref _reconnectPolicyConfiguration, candidate);
             previous = current;
         }
+        // Only wake waits after leaving the gate; the existing reconnect owner keeps its backoff and Ready history.
         previous.SignalChanged();
         return SharpLinkRuntimeConfigurationUpdateResult.Success();
     }
 
-    internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateEndpointAdmissionPolicyCore(
+    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateEndpointAdmissionPolicyCore(
         ISharpLinkEndpointAdmissionPolicy policy)
     {
         ArgumentNullException.ThrowIfNull(policy);
@@ -208,7 +186,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    internal SharpLinkRuntimeConfigurationUpdateResult TryDisableEndpointAdmissionPolicyCore()
+    private SharpLinkRuntimeConfigurationUpdateResult TryDisableEndpointAdmissionPolicyCore()
     {
         lock (_stateGate)
         {
@@ -232,7 +210,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateCircuitBreakerCore(
+    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateCircuitBreakerCore(
         ISharpLinkCircuitBreakerOptions options)
     {
         var candidate = SharpLinkCircuitBreakerOptions.CopyValidated(options);
@@ -266,7 +244,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    internal SharpLinkRuntimeConfigurationUpdateResult TryDisableCircuitBreakerCore()
+    private SharpLinkRuntimeConfigurationUpdateResult TryDisableCircuitBreakerCore()
     {
         lock (_stateGate)
         {
@@ -289,9 +267,10 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateRequestCompressionPolicyCore(
+    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateRequestCompressionPolicyCore(
         SharpLinkCompressionSendPolicy policy)
     {
+        CompressionSendPolicySnapshot.Validate(policy);
         lock (_stateGate)
         {
             var state = DialPhase;
@@ -300,36 +279,6 @@ internal sealed partial class SharpLinkClient
             _requestCompressionPolicy.Update(policy);
             return SharpLinkRuntimeConfigurationUpdateResult.Success();
         }
-    }
-
-    internal async ValueTask<SharpLinkRuntimeConfigurationUpdateResult> TrySetResponseCompressionPreferenceCoreAsync(
-        bool allowResponseCompression,
-        CancellationToken cancellationToken)
-    {
-        ResponseCompressionPreferenceSnapshot desired;
-        lock (_stateGate)
-        {
-            var state = DialPhase;
-            if (IsRuntimeConfigurationPublicationClosed(state))
-                return LifecycleClosed($"Client state '{state}' does not accept response compression preference updates.");
-
-            var current = Volatile.Read(ref _responseCompressionPreference);
-            if (current.Allowed == allowResponseCompression)
-            {
-                desired = current;
-            }
-            else
-            {
-                if (current.Generation == ulong.MaxValue)
-                    throw new InvalidOperationException("The response compression preference generation is exhausted.");
-                desired = new ResponseCompressionPreferenceSnapshot(current.Generation + 1, allowResponseCompression);
-                Volatile.Write(ref _responseCompressionPreference, desired);
-            }
-        }
-
-        var cohort = CaptureResponseCompressionPreferenceCohort();
-        await ApplyResponseCompressionPreferenceToCohortAsync(cohort, desired, cancellationToken).ConfigureAwait(false);
-        return SharpLinkRuntimeConfigurationUpdateResult.Success();
     }
 
     private bool IsRuntimeConfigurationPublicationClosed(ClientDialPhase _)

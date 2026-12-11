@@ -121,7 +121,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         Check(events.SequenceEqual(["c.request", "client.in", "c.outer"]), "short circuit does not enter inner hooks or the Server");
 
         events.Clear();
-        server.ReplaceInterceptors([new DenyLegacy()]);
+        server.TryReplaceInterceptors([new DenyLegacy()]).RequirePublished();
         try
         {
             _ = await proxy.Service.EchoAsync(10);

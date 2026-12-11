@@ -25,8 +25,8 @@ public class RuntimeInterceptorFaultRaceIntegrationTests
                 releaseReplacement.Wait();
             }));
 
-        var replacementTask = Task.Run(() => Capture(() =>
-            client.ReplaceInterceptors([new PassThroughClientInterceptor()])));
+        var replacementTask = Task.Run(() =>
+            client.TryReplaceInterceptors([new PassThroughClientInterceptor()]));
 
         try
         {
@@ -38,17 +38,22 @@ public class RuntimeInterceptorFaultRaceIntegrationTests
             var connectFailure = await CaptureAsync(connectTask);
             Ensure(connectFailure is InvalidOperationException { Message: "client connect failed" },
                 "client connect failure must surface");
-            Ensure(client.ClusterState == SharpLinkClusterState.Unavailable,
-                "client fault must publish while replacement is paused before the readiness gate");
+            Ensure(client.ClusterState == SharpLinkClusterState.Unavailable &&
+                   client.LifecycleState == SharpLinkClientLifecycleState.Created,
+                "explicit first-dial fault must publish while the local lifecycle is still Created");
         }
         finally
         {
             releaseReplacement.Set();
         }
 
-        var replacementFailure = await replacementTask.WaitAsync(TimeSpan.FromSeconds(3));
-        Ensure(replacementFailure is InvalidOperationException,
+        var replacement = await replacementTask.WaitAsync(TimeSpan.FromSeconds(3));
+        Ensure(!replacement.Succeeded && replacement.FailureCode ==
+               SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
             "replacement must reject the Faulted state published before its readiness-gate check");
+        Ensure(client.TryReplaceInterceptors([new PassThroughClientInterceptor()]).FailureCode ==
+               SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
+            "typed replacement must now report the same Created/first-dial rejection");
     }
 
     [Test]
@@ -88,9 +93,9 @@ public class RuntimeInterceptorFaultRaceIntegrationTests
             "server accept failure must surface");
         Ensure(server.HealthStatus == SharpLinkHealthStatus.Unhealthy,
             "server must publish Faulted after the accept loop failure");
-        Ensure(Capture(() => server.ReplaceInterceptors([new PassThroughServerInterceptor()]))
-                is InvalidOperationException,
-            "server replacement after fault must be rejected");
+        Ensure(server.TryReplaceInterceptors([new PassThroughServerInterceptor()]).FailureCode ==
+               SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
+            "typed replacement must share the same terminal Server seal");
 
         var disposeFailure = await CaptureAsync(server.DisposeAsync().AsTask());
         Ensure(disposeFailure is InvalidOperationException { Message: "server accept failed" },
@@ -104,19 +109,6 @@ public class RuntimeInterceptorFaultRaceIntegrationTests
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
             ?? throw new Exception($"cannot find private field '{fieldName}'");
         field.SetValue(target, value);
-    }
-
-    private static Exception? Capture(Action action)
-    {
-        try
-        {
-            action();
-            return null;
-        }
-        catch (Exception exception)
-        {
-            return exception;
-        }
     }
 
     private static async Task<Exception?> CaptureAsync(Task task)

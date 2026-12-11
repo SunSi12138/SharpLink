@@ -107,10 +107,13 @@ Contract，不在消费者重复生成。更早的生成产物继续按原有 AB
 var transform = SharpLinkInterceptorRegistration.Request(new NormalizeOperands());
 serverBuilder.AddTypedInterceptorRegistration(transform);
 
-// 已构建的 Client 或 Server 也可以发布新的配置。
-var id = client.TypedInterceptors.Add(transform);
-client.TypedInterceptors.SetEnabled(id, false);
-client.TypedInterceptors.SetEnabled(id, true);
+// 已构建的 Client 或 Server 若提供 typed registry，可找到原注册表并发布配置。
+if (client.TryGetTypedInterceptors(out var registry))
+{
+    var id = registry.Add(transform);
+    registry.SetEnabled(id, false);
+    registry.SetEnabled(id, true);
+}
 
 public sealed class NormalizeOperands : ISharpLinkRequestInterceptor<Operands>
 {

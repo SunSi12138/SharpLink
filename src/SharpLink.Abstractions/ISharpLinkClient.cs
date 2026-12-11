@@ -4,7 +4,11 @@ namespace SharpLink.Abstractions;
 public interface ISharpLinkClient : ISharpLinkAssemblyRegistry, IAsyncDisposable
 {
     /// <summary>Gets the typed interceptor registry for this Client instance.</summary>
-    SharpLinkInterceptorRegistry TypedInterceptors => throw new NotSupportedException("This Client does not expose a typed interceptor registry.");
+    /// <remarks>Use <c>TryGetTypedInterceptors</c> to discover capability before reading the registry.</remarks>
+    SharpLinkInterceptorRegistry TypedInterceptors
+        => this.TryGetTypedInterceptors(out var registry)
+            ? registry
+            : throw new NotSupportedException("This Client does not expose a typed interceptor registry.");
 
     /// <summary>Gets the lifecycle of the local client runtime.</summary>
     SharpLinkClientLifecycleState LifecycleState { get; }
@@ -15,84 +19,15 @@ public interface ISharpLinkClient : ISharpLinkAssemblyRegistry, IAsyncDisposable
     /// <summary>Gets current connectivity state of this client's configured cluster.</summary>
     SharpLinkClusterState ClusterState { get; }
 
-    /// <summary>
-    /// Atomically replaces the client interceptor pipeline for logical RPCs that start after this call returns.
-    /// Calls already in progress retain the interceptor generation captured at their invocation boundary.
-    /// </summary>
-    /// <param name="interceptors">The complete interceptor pipeline in execution order. The sequence is copied before publication.</param>
-    /// <exception cref="ArgumentNullException"><paramref name="interceptors"/> is null.</exception>
-    /// <exception cref="ArgumentException"><paramref name="interceptors"/> contains a null element.</exception>
-    /// <exception cref="InvalidOperationException">The client is draining, stopped, or faulted.</exception>
-    /// <exception cref="NotSupportedException">This implementation does not support runtime interceptor replacement.</exception>
-    void ReplaceInterceptors(IEnumerable<ISharpLinkClientInterceptor> interceptors)
-    {
-        ArgumentNullException.ThrowIfNull(interceptors);
-        throw new NotSupportedException(
-            "This ISharpLinkClient implementation does not support runtime interceptor replacement.");
-    }
-
     /// <summary>Gets the currently published immutable reconnect policy.</summary>
     SharpLinkReconnectPolicy GetReconnectPolicy()
         => throw new NotSupportedException(
             "This ISharpLinkClient implementation does not expose runtime reconnect policy state.");
 
-    /// <summary>
-    /// Atomically publishes a reconnect policy for future reconnect waits. An armed reconnect delay
-    /// is explicitly woken and rescheduled against the new generation; a connection attempt that has
-    /// already started is allowed to finish under its captured lifecycle.
-    /// </summary>
-    /// <param name="policy">The complete immutable reconnect timing policy.</param>
-    void UpdateReconnectPolicy(SharpLinkReconnectPolicy policy)
-    {
-        ArgumentNullException.ThrowIfNull(policy);
-        throw new NotSupportedException(
-            "This ISharpLinkClient implementation does not support runtime reconnect policy updates.");
-    }
-
     /// <summary>Gets the currently published heartbeat scheduling and liveness configuration.</summary>
     SharpLinkHeartbeatConfigurationSnapshot GetHeartbeatConfigurationSnapshot()
         => throw new NotSupportedException(
             "This ISharpLinkClient implementation does not expose runtime heartbeat configuration state.");
-
-    /// <summary>
-    /// Atomically publishes a complete heartbeat interval/timeout pair and explicitly wakes active
-    /// heartbeat loops so they can reschedule against the new generation without reconnecting.
-    /// </summary>
-    /// <param name="interval">The positive heartbeat scheduling interval.</param>
-    /// <param name="timeout">The liveness timeout, which must be greater than <paramref name="interval"/>.</param>
-    void UpdateHeartbeat(TimeSpan interval, TimeSpan timeout)
-    {
-        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(interval, TimeSpan.Zero);
-        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
-        if (timeout <= interval)
-            throw new ArgumentException("Heartbeat timeout must be greater than interval.");
-        throw new NotSupportedException(
-            "This ISharpLinkClient implementation does not support runtime heartbeat configuration updates.");
-    }
-
-    /// <summary>
-    /// Atomically updates the heartbeat interval while retaining the current timeout. Active heartbeat
-    /// loops are woken and rescheduled from the last actual Ping scheduling anchor.
-    /// </summary>
-    /// <param name="interval">The positive interval, which must remain smaller than the current timeout.</param>
-    void UpdateHeartbeatInterval(TimeSpan interval)
-    {
-        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(interval, TimeSpan.Zero);
-        throw new NotSupportedException(
-            "This ISharpLinkClient implementation does not support runtime heartbeat configuration updates.");
-    }
-
-    /// <summary>
-    /// Atomically updates the heartbeat liveness timeout while retaining the current interval. The
-    /// existing peer-activity timestamp is preserved, so shortening can immediately expire an idle session.
-    /// </summary>
-    /// <param name="timeout">The positive timeout, which must remain greater than the current interval.</param>
-    void UpdateHeartbeatTimeout(TimeSpan timeout)
-    {
-        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
-        throw new NotSupportedException(
-            "This ISharpLinkClient implementation does not support runtime heartbeat configuration updates.");
-    }
 
     /// <summary>
     /// Gets the currently published client-wide request-timeout fallback generation.
@@ -102,146 +37,20 @@ public interface ISharpLinkClient : ISharpLinkAssemblyRegistry, IAsyncDisposable
         => throw new NotSupportedException(
             "This ISharpLinkClient implementation does not expose runtime request-timeout policy state.");
 
-    /// <summary>
-    /// Atomically publishes a custom client-wide request-timeout fallback for future logical RPCs.
-    /// A logical RPC that already captured an earlier generation keeps its frozen deadline across
-    /// interceptor suspension, retry attempts, and streaming lifetime.
-    /// </summary>
-    /// <param name="timeout">The positive timeout to publish.</param>
-    /// <exception cref="ArgumentOutOfRangeException"><paramref name="timeout"/> is not positive.</exception>
-    /// <exception cref="InvalidOperationException">The client is draining, stopped, or faulted.</exception>
-    /// <exception cref="NotSupportedException">This implementation does not support runtime request-timeout updates.</exception>
-    void UpdateRequestTimeout(TimeSpan timeout)
-    {
-        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
-        throw new NotSupportedException(
-            "This ISharpLinkClient implementation does not support runtime request-timeout updates.");
-    }
-
-    /// <summary>
-    /// Atomically disables the client-wide request-timeout fallback for future logical RPCs.
-    /// Calls that already captured a timeout generation keep their existing deadline.
-    /// </summary>
-    /// <exception cref="InvalidOperationException">The client is draining, stopped, or faulted.</exception>
-    /// <exception cref="NotSupportedException">This implementation does not support runtime request-timeout updates.</exception>
-    void DisableRequestTimeout()
-        => throw new NotSupportedException(
-            "This ISharpLinkClient implementation does not support runtime request-timeout updates.");
-
     /// <summary>Gets the currently published retry-policy generation.</summary>
     SharpLinkRetryPolicySnapshot GetRetryPolicySnapshot()
         => throw new NotSupportedException(
             "This ISharpLinkClient implementation does not expose runtime retry policy state.");
-
-    /// <summary>
-    /// Atomically publishes a built-in retry-policy generation for future logical RPCs.
-    /// The supplied values are copied and validated before publication.
-    /// </summary>
-    /// <param name="options">The complete bounded built-in retry settings.</param>
-    void UpdateRetryPolicy(ISharpLinkRetryOptions options)
-    {
-        ArgumentNullException.ThrowIfNull(options);
-        throw new NotSupportedException(
-            "This ISharpLinkClient implementation does not support runtime retry policy updates.");
-    }
-
-    /// <summary>
-    /// Atomically publishes a custom retry-policy generation for future logical RPCs using the same
-    /// default attempt bounds as <c>UseRetry(ISharpLinkRetryPolicy)</c>.
-    /// </summary>
-    /// <param name="policy">The application-owned synchronous retry decision policy.</param>
-    void UpdateRetryPolicy(ISharpLinkRetryPolicy policy)
-    {
-        ArgumentNullException.ThrowIfNull(policy);
-        throw new NotSupportedException(
-            "This ISharpLinkClient implementation does not support runtime retry policy updates.");
-    }
-
-    /// <summary>
-    /// Atomically publishes a custom retry-policy generation and explicit bounded attempt settings
-    /// for future logical RPCs. The options are copied before publication.
-    /// </summary>
-    /// <param name="policy">The application-owned synchronous retry decision policy.</param>
-    /// <param name="limits">The complete bounded attempt settings captured with the custom policy.</param>
-    void UpdateRetryPolicy(ISharpLinkRetryPolicy policy, ISharpLinkRetryOptions limits)
-    {
-        ArgumentNullException.ThrowIfNull(policy);
-        ArgumentNullException.ThrowIfNull(limits);
-        throw new NotSupportedException(
-            "This ISharpLinkClient implementation does not support runtime retry policy updates.");
-    }
-
-    /// <summary>
-    /// Atomically disables retries for future logical RPCs. Calls already in progress retain their
-    /// captured retry generation through interceptor suspension, backoff and subsequent attempts.
-    /// </summary>
-    void DisableRetry()
-        => throw new NotSupportedException(
-            "This ISharpLinkClient implementation does not support runtime retry policy updates.");
 
     /// <summary>Gets the currently published endpoint-admission generation and mode.</summary>
     SharpLinkEndpointAdmissionPolicySnapshot GetEndpointAdmissionPolicySnapshot()
         => throw new NotSupportedException(
             "This ISharpLinkClient implementation does not expose runtime endpoint admission policy state.");
 
-    /// <summary>
-    /// Atomically publishes an application-owned endpoint admission policy for future endpoint attempts.
-    /// An attempt that has already been admitted remains permanently paired with the exact policy and
-    /// opaque token that admitted it until its terminal report completes.
-    /// </summary>
-    /// <param name="policy">The application-owned synchronous endpoint admission policy.</param>
-    /// <exception cref="ArgumentNullException"><paramref name="policy"/> is null.</exception>
-    /// <exception cref="ArgumentException"><paramref name="policy"/> is the built-in circuit-breaker implementation.</exception>
-    /// <exception cref="InvalidOperationException">The built-in circuit breaker is active, or the client is draining, stopped, or faulted.</exception>
-    /// <exception cref="NotSupportedException">This implementation does not support runtime endpoint admission updates.</exception>
-    void UpdateEndpointAdmissionPolicy(ISharpLinkEndpointAdmissionPolicy policy)
-    {
-        ArgumentNullException.ThrowIfNull(policy);
-        throw new NotSupportedException(
-            "This ISharpLinkClient implementation does not support runtime endpoint admission updates.");
-    }
-
-    /// <summary>
-    /// Disables the application-owned endpoint admission policy for future endpoint attempts.
-    /// Already admitted attempts retain their exact policy/token lease through terminal reporting.
-    /// </summary>
-    /// <exception cref="InvalidOperationException">The built-in circuit breaker is active, or the client is draining, stopped, or faulted.</exception>
-    /// <exception cref="NotSupportedException">This implementation does not support runtime endpoint admission updates.</exception>
-    void DisableEndpointAdmissionPolicy()
-        => throw new NotSupportedException(
-            "This ISharpLinkClient implementation does not support runtime endpoint admission updates.");
-
     /// <summary>Gets the currently published built-in endpoint circuit-breaker configuration.</summary>
     SharpLinkCircuitBreakerPolicySnapshot GetCircuitBreakerPolicySnapshot()
         => throw new NotSupportedException(
             "This ISharpLinkClient implementation does not expose runtime circuit-breaker state.");
-
-    /// <summary>
-    /// Enables or atomically replaces the built-in endpoint-generation circuit-breaker settings.
-    /// Ordinary option updates preserve live Closed/Open/HalfOpen state and retained sample history;
-    /// enabling from disabled starts with a fresh Closed breaker.
-    /// </summary>
-    /// <param name="options">The complete circuit-breaker settings copied before publication.</param>
-    /// <exception cref="ArgumentNullException"><paramref name="options"/> is null.</exception>
-    /// <exception cref="ArgumentOutOfRangeException">One or more option values are invalid.</exception>
-    /// <exception cref="InvalidOperationException">Custom endpoint admission is active, or the client is draining, stopped, or faulted.</exception>
-    /// <exception cref="NotSupportedException">This implementation does not support runtime circuit-breaker updates.</exception>
-    void UpdateCircuitBreaker(ISharpLinkCircuitBreakerOptions options)
-    {
-        ArgumentNullException.ThrowIfNull(options);
-        throw new NotSupportedException(
-            "This ISharpLinkClient implementation does not support runtime circuit-breaker updates.");
-    }
-
-    /// <summary>
-    /// Disables the built-in circuit breaker for future endpoint attempts. Re-enabling later creates
-    /// fresh endpoint-generation breaker state rather than reviving retired Open/HalfOpen history.
-    /// </summary>
-    /// <exception cref="InvalidOperationException">Custom endpoint admission is active, or the client is draining, stopped, or faulted.</exception>
-    /// <exception cref="NotSupportedException">This implementation does not support runtime circuit-breaker updates.</exception>
-    void DisableCircuitBreaker()
-        => throw new NotSupportedException(
-            "This ISharpLinkClient implementation does not support runtime circuit-breaker updates.");
 
     /// <summary>
     /// Atomically replaces the client-local Request compression policy. The next Request or

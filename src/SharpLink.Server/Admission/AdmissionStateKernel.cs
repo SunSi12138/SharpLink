@@ -5,7 +5,7 @@ namespace SharpLink.Server;
 /// immutable publications that hold references into this kernel; ordinary program retirement does
 /// not cancel queued or active work.
 /// </summary>
-internal sealed class AdmissionStateKernel : IAsyncDisposable
+internal sealed partial class AdmissionStateKernel : IAsyncDisposable
 {
     private readonly Lock _accountingGate = new();
     private readonly Lock _registryGate = new();
@@ -251,59 +251,6 @@ internal sealed class AdmissionStateKernel : IAsyncDisposable
         }
     }
 
-    internal AdmissionProgram CreateProgram(
-        SharpLinkAdmissionControlOptions options,
-        IReadOnlyList<ISharpLinkGeneratedAssemblyManifest> manifests)
-    {
-        if (IsDraining)
-            throw new InvalidOperationException("Admission state is sealed for shutdown.");
-        var controller = SharpLinkAdmissionController.Create(
-            this,
-            options,
-            manifests,
-            _timeProvider,
-            ownsKernel: false);
-        try
-        {
-            return new AdmissionProgram(controller);
-        }
-        catch
-        {
-            ReleaseUnpublishedBindings(controller);
-            throw;
-        }
-    }
-
-    internal AdmissionProgram CreateUpdateProgram(
-        AdmissionProgram source,
-        SharpLinkAdmissionControlOptions options,
-        IReadOnlyList<ISharpLinkGeneratedAssemblyManifest> manifests,
-        out AdmissionUpdatePlan updatePlan)
-    {
-        ArgumentNullException.ThrowIfNull(source);
-        if (!ReferenceEquals(source.Kernel, this))
-            throw new InvalidOperationException("Admission update source belongs to a different state kernel.");
-        if (IsDraining)
-            throw new InvalidOperationException("Admission state is sealed for shutdown.");
-
-        var controller = SharpLinkAdmissionController.CreateUpdate(
-            this,
-            source.Controller,
-            options,
-            manifests,
-            _timeProvider,
-            out updatePlan);
-        try
-        {
-            return new AdmissionProgram(controller);
-        }
-        catch
-        {
-            ReleaseUnpublishedBindings(controller);
-            throw;
-        }
-    }
-
     internal AdmissionRuleStateBinding AcquireRuleState(
         AdmissionRuleStateKey key,
         SharpLinkAdmissionRuleOptions options,
@@ -312,7 +259,7 @@ internal sealed class AdmissionStateKernel : IAsyncDisposable
     {
         lock (_registryGate)
         {
-            ThrowIfDisposed();
+            ThrowIfProgramBuildClosed();
             var concurrency = options.Concurrency is { } concurrencyOptions
                 ? AcquireCompatibleConcurrencyLocked(key, concurrencyOptions.PermitLimit)
                 : null;
@@ -335,7 +282,7 @@ internal sealed class AdmissionStateKernel : IAsyncDisposable
     {
         lock (_registryGate)
         {
-            ThrowIfDisposed();
+            ThrowIfProgramBuildClosed();
 
             ResizableConcurrencyState? concurrency = null;
             if (options.Concurrency is { } concurrencyOptions)
@@ -390,7 +337,7 @@ internal sealed class AdmissionStateKernel : IAsyncDisposable
     {
         lock (_registryGate)
         {
-            ThrowIfDisposed();
+            ThrowIfProgramBuildClosed();
             if (_hasPublishedPartitionLineage &&
                 _publishedPartitionState is { } published &&
                 SelectorsAreCompatible(published.Selector, selector) &&
@@ -439,7 +386,7 @@ internal sealed class AdmissionStateKernel : IAsyncDisposable
     {
         lock (_registryGate)
         {
-            ThrowIfDisposed();
+            ThrowIfProgramBuildClosed();
             if (sourceBinding is { } source &&
                 SelectorsAreCompatible(source.Selector, selector) &&
                 _partitionStates.TryGetValue(source.Key, out var sourceEntry) &&
@@ -466,7 +413,7 @@ internal sealed class AdmissionStateKernel : IAsyncDisposable
     {
         lock (_registryGate)
         {
-            ThrowIfDisposed();
+            ThrowIfProgramBuildClosed();
             if (!_programs.Add(program))
                 throw new InvalidOperationException("Admission program was registered twice.");
             if (_programs.Count == 1)

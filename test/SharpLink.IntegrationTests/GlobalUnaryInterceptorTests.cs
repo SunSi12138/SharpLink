@@ -36,7 +36,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         Check(clientStage.Entries == 3 && serverStage.Entries == 3 && service.Entries == 3,
             "the same installed stages see all three methods, including an acknowledgement");
 
-        server.ReplaceInterceptors([new DenyLegacy()]);
+        server.TryReplaceInterceptors([new DenyLegacy()]).RequirePublished();
         try
         {
             _ = await proxy.EchoAsync(1);

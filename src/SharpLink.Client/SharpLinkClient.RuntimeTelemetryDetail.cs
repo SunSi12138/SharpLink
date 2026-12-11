@@ -1,39 +1,34 @@
 namespace SharpLink.Client;
 
-internal sealed partial class SharpLinkClient : ISharpLinkTelemetryDetailRuntime
+internal sealed partial class SharpLinkClient : ISharpLinkTelemetryDetailControl
 {
     private SharpLinkTelemetryDetailGeneration? _telemetryDetailGeneration;
 
-    public SharpLinkTelemetryDetailPolicySnapshot GetTelemetryDetailPolicySnapshot()
+    SharpLinkTelemetryDetailPolicySnapshot ISharpLinkTelemetryDetailControl.GetTelemetryDetailPolicySnapshot()
     {
         var current = CaptureTelemetryDetailGeneration();
         return new SharpLinkTelemetryDetailPolicySnapshot(current.Generation, current.Mode);
     }
 
-    public void UpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode mode)
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkTelemetryDetailControl.TryUpdateTelemetryDetailPolicy(
+        SharpLinkTelemetryDetailMode mode)
     {
         SharpLinkTelemetryDetailExtensions.Validate(mode);
         lock (_stateGate)
         {
-            var state = DialPhase;
-            if (Volatile.Read(ref _stopStarted) != 0 ||
-                state is ClientDialPhase.Draining or
-                    ClientDialPhase.Stopped or
-                    ClientDialPhase.Faulted)
-            {
-                throw new InvalidOperationException(
-                    $"Telemetry detail policy cannot be updated while the client is {state}.");
-            }
+            if (IsRuntimeConfigurationPublicationClosed(DialPhase))
+                return LifecycleClosed($"Telemetry detail policy cannot be updated while the Client lifecycle is {LifecycleState}.");
 
             var current = CaptureTelemetryDetailGeneration();
             if (current.Mode == mode)
-                return;
+                return SharpLinkRuntimeConfigurationUpdateResult.Success();
             if (current.Generation == ulong.MaxValue)
                 throw new InvalidOperationException("Telemetry detail policy generation is exhausted.");
 
             Volatile.Write(
                 ref _telemetryDetailGeneration,
                 new SharpLinkTelemetryDetailGeneration(current.Generation + 1, mode));
+            return SharpLinkRuntimeConfigurationUpdateResult.Success();
         }
     }
 

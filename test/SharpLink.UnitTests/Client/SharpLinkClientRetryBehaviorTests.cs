@@ -491,9 +491,9 @@ public sealed class SharpLinkClientRetryBehaviorTests
         Ensure(!await first.Connection.TryWaitForSentPacket(
             ProtocolV2FrameType.Request, TimeSpan.FromMilliseconds(100)), "rejected endpoint has no request");
 
-        client.UpdateRetryPolicy(RetryOptions(2, TimeSpan.Zero));
+        client.TryUpdateRetryPolicy(RetryOptions(2, TimeSpan.Zero)).RequirePublished();
         var deniesBothOnce = new RejectInitialAcquisitionsPolicy(denied: 2);
-        client.UpdateEndpointAdmissionPolicy(deniesBothOnce);
+        client.TryUpdateEndpointAdmissionPolicy(deniesBothOnce).RequirePublished();
         var retry = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared: prepared).AsTask();
         var admitted = await WaitForBoundRequestAsync(first, slot: 0);
         await first.Connection.InjectInt32ResponseAsync(unchecked((long)admitted.RequestId));
@@ -503,7 +503,7 @@ public sealed class SharpLinkClientRetryBehaviorTests
             "the first selection denies both candidates; only the admitted retry obtains a lease and reports");
 
         var deniesEveryCandidate = new RejectInitialAcquisitionsPolicy(int.MaxValue);
-        client.UpdateEndpointAdmissionPolicy(deniesEveryCandidate);
+        client.TryUpdateEndpointAdmissionPolicy(deniesEveryCandidate).RequirePublished();
         var terminal = await EnsureThrows<SharpLinkException>(
             ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared: prepared).AsTask());
         Ensure(terminal.Code == SharpLinkErrorCode.Unavailable &&
@@ -539,8 +539,8 @@ public sealed class SharpLinkClientRetryBehaviorTests
 
         var rejects = new RejectFirstEndpointPolicy();
         var retry = new RecordingRetryPolicy();
-        client.UpdateEndpointAdmissionPolicy(rejects);
-        client.UpdateRetryPolicy(retry, RetryOptions(2, TimeSpan.Zero));
+        client.TryUpdateEndpointAdmissionPolicy(rejects).RequirePublished();
+        client.TryUpdateRetryPolicy(retry, RetryOptions(2, TimeSpan.Zero)).RequirePublished();
         var failure = await EnsureThrows<SharpLinkException>(
             ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared: prepared).AsTask());
         var laterFailure = await EnsureThrows<SharpLinkException>(
@@ -555,7 +555,7 @@ public sealed class SharpLinkClientRetryBehaviorTests
         Ensure(rejects.AcquireCount == 4 && rejects.ReportCount == 0,
             "rejected attempts never own a lease");
 
-        client.UpdateRetryPolicy(RetryOptions(2, TimeSpan.Zero));
+        client.TryUpdateRetryPolicy(RetryOptions(2, TimeSpan.Zero)).RequirePublished();
         var previousFailure = laterFailure;
         for (var i = 0; i < 2; i++)
         {

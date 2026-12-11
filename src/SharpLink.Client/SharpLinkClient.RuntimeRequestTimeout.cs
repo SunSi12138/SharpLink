@@ -1,6 +1,6 @@
 namespace SharpLink.Client;
 
-internal sealed partial class SharpLinkClient
+internal sealed partial class SharpLinkClient : ISharpLinkClientRequestTimeoutControl
 {
     private ClientRequestTimeoutGeneration? _requestTimeoutGeneration;
 
@@ -19,37 +19,12 @@ internal sealed partial class SharpLinkClient
             current.Policy.TimeoutOrNull);
     }
 
-    public void UpdateRequestTimeout(TimeSpan timeout)
-        => PublishRequestTimeoutPolicy(ClientRequestTimeoutPolicy.Custom(timeout));
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientRequestTimeoutControl.TryUpdateRequestTimeout(
+        TimeSpan timeout)
+        => TryUpdateRequestTimeoutCore(timeout);
 
-    public void DisableRequestTimeout()
-        => PublishRequestTimeoutPolicy(ClientRequestTimeoutPolicy.Disabled);
-
-    private void PublishRequestTimeoutPolicy(ClientRequestTimeoutPolicy policy)
-    {
-        lock (_stateGate)
-        {
-            var state = DialPhase;
-            if (Volatile.Read(ref _stopStarted) != 0 ||
-                state is ClientDialPhase.Draining or
-                    ClientDialPhase.Stopped or
-                    ClientDialPhase.Faulted)
-            {
-                throw new InvalidOperationException(
-                    $"Request-timeout policy cannot be updated while the client is {state}.");
-            }
-
-            var current = CaptureRequestTimeoutGeneration();
-            if (current.Policy == policy)
-                return;
-            if (current.Generation == ulong.MaxValue)
-                throw new InvalidOperationException("Request-timeout policy generation is exhausted.");
-
-            Volatile.Write(
-                ref _requestTimeoutGeneration,
-                new ClientRequestTimeoutGeneration(current.Generation + 1, policy));
-        }
-    }
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientRequestTimeoutControl.TryDisableRequestTimeout()
+        => TryDisableRequestTimeoutCore();
 
     private ClientRequestTimeoutGeneration CaptureRequestTimeoutGeneration()
     {
