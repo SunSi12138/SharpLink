@@ -19,24 +19,12 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientRequestTimeoutCo
             current.Policy.TimeoutOrNull);
     }
 
-    public void UpdateRequestTimeout(TimeSpan timeout)
-        => ThrowIfRequestTimeoutPublicationRejected(TryUpdateRequestTimeoutCore(timeout));
-
-    public void DisableRequestTimeout()
-        => ThrowIfRequestTimeoutPublicationRejected(TryDisableRequestTimeoutCore());
-
     SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientRequestTimeoutControl.TryUpdateRequestTimeout(
         TimeSpan timeout)
         => TryUpdateRequestTimeoutCore(timeout);
 
     SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientRequestTimeoutControl.TryDisableRequestTimeout()
         => TryDisableRequestTimeoutCore();
-
-    private static void ThrowIfRequestTimeoutPublicationRejected(SharpLinkRuntimeConfigurationUpdateResult result)
-    {
-        if (!result.Succeeded)
-            throw new InvalidOperationException(result.Message ?? "Request-timeout policy publication was rejected.");
-    }
 
     private ClientRequestTimeoutGeneration CaptureRequestTimeoutGeneration()
     {

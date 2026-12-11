@@ -7,13 +7,6 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientReconnectControl
     public SharpLinkReconnectPolicy GetReconnectPolicy()
         => CaptureReconnectPolicy().Policy;
 
-    public void UpdateReconnectPolicy(SharpLinkReconnectPolicy policy)
-    {
-        var result = TryUpdateReconnectPolicyCore(policy);
-        if (!result.Succeeded)
-            throw new InvalidOperationException(result.Message ?? "Reconnect policy publication was rejected.");
-    }
-
     SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientReconnectControl.TryUpdateReconnectPolicy(
         SharpLinkReconnectPolicy policy)
         => TryUpdateReconnectPolicyCore(policy);

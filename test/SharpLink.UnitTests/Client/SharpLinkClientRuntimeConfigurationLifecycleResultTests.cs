@@ -23,7 +23,7 @@ public sealed class SharpLinkClientRuntimeConfigurationLifecycleResultTests
         var reconnect = (ISharpLinkClientReconnectControl)client;
         var typedPolicy = new SharpLinkReconnectPolicy(
             TimeSpan.FromMilliseconds(400), TimeSpan.FromSeconds(2), 2d, 1d, 1d, TimeSpan.Zero);
-        var legacyPolicy = new SharpLinkReconnectPolicy(
+        var laterPolicy = new SharpLinkReconnectPolicy(
             TimeSpan.FromMilliseconds(800), TimeSpan.FromSeconds(4), 2d, 1d, 1d, TimeSpan.Zero);
         try
         {
@@ -47,14 +47,15 @@ public sealed class SharpLinkClientRuntimeConfigurationLifecycleResultTests
                 "accepted publication should advance exactly one complete request-timeout generation");
 
             var timeoutControl = (ISharpLinkClientRequestTimeoutControl)client;
-            client.UpdateRequestTimeout(TimeSpan.FromSeconds(4));
-            var legacy = timeoutControl.GetRequestTimeoutPolicySnapshot();
-            Ensure(legacy.Generation == after.Generation + 1 && legacy.Timeout == TimeSpan.FromSeconds(4),
-                "throwing forwarder follows the same lifecycle rule in the transient connectivity fault");
+            var secondTimeout = timeoutControl.TryUpdateRequestTimeout(TimeSpan.FromSeconds(4));
+            var updatedTimeout = client.GetRequestTimeoutPolicySnapshot();
+            Ensure(secondTimeout.Succeeded && updatedTimeout.Generation == after.Generation + 1 &&
+                   updatedTimeout.Timeout == TimeSpan.FromSeconds(4),
+                "facade and explicit capability publish and observe the same generation during transient connectivity fault");
             Ensure(timeoutControl.TryDisableRequestTimeout().Succeeded,
                 "disabling through the optional capability uses that same open lifecycle");
             var disabled = timeoutControl.GetRequestTimeoutPolicySnapshot();
-            Ensure(disabled.Generation == legacy.Generation + 1 && !disabled.Enabled &&
+            Ensure(disabled.Generation == updatedTimeout.Generation + 1 && !disabled.Enabled &&
                    client.TryDisableRequestTimeout().Succeeded &&
                    timeoutControl.GetRequestTimeoutPolicySnapshot() == disabled,
                 "explicit and facade disable see one generation and a second disable is a no-op");
@@ -80,9 +81,9 @@ public sealed class SharpLinkClientRuntimeConfigurationLifecycleResultTests
             Ensure(client.TryUpdateReconnectPolicy(typedPolicy).Succeeded &&
                    ReferenceEquals(reconnect.GetReconnectPolicy(), typedPolicy),
                 "typed reconnect publication accepts an open lifecycle during transient connectivity Faulted");
-            client.UpdateReconnectPolicy(legacyPolicy);
-            Ensure(ReferenceEquals(reconnect.GetReconnectPolicy(), legacyPolicy),
-                "legacy reconnect publication uses the same open lifecycle rule");
+            Ensure(reconnect.TryUpdateReconnectPolicy(laterPolicy).Succeeded &&
+                   ReferenceEquals(client.GetReconnectPolicy(), laterPolicy),
+                "facade and explicit reconnect capability observe the same open lifecycle and last published policy");
 
             var heartbeat = (ISharpLinkClientHeartbeatControl)client;
             Ensure(heartbeat.TryUpdateHeartbeat(TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(20)).Succeeded,
@@ -134,7 +135,7 @@ public sealed class SharpLinkClientRuntimeConfigurationLifecycleResultTests
         await client.StopAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         Ensure(reconnect.TryUpdateReconnectPolicy(typedPolicy).FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
-               ReferenceEquals(reconnect.GetReconnectPolicy(), legacyPolicy),
+               ReferenceEquals(reconnect.GetReconnectPolicy(), laterPolicy),
             "normal Stop rejects reconnect publication without replacing the last accepted policy");
     }
 

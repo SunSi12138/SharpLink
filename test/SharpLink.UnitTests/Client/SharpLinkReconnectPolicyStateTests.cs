@@ -67,7 +67,7 @@ public sealed class SharpLinkReconnectPolicyStateTests
             Ensure(factory.ConnectCount == 2,
                 "the first reconnect failure must advance the live position to two seconds");
 
-            client.UpdateReconnectPolicy(Policy(500, 10_000, 3d, 1d, 1d, 0));
+            Ensure(client.TryUpdateReconnectPolicy(Policy(500, 10_000, 3d, 1d, 1d, 0)).Succeeded, "reconnect policy publication should succeed");
             await time.WaitForCreatedTimerCountAsync(3);
 
             time.Advance(TimeSpan.FromMilliseconds(1_999));
@@ -115,7 +115,7 @@ public sealed class SharpLinkReconnectPolicyStateTests
             await time.WaitForCreatedTimerCountAsync(2);
             Ensure(factory.ConnectCount == 2, "the active backoff must have reached two seconds");
 
-            client.UpdateReconnectPolicy(Policy(500, 1_500, 2d, 1d, 1d, 0));
+            Ensure(client.TryUpdateReconnectPolicy(Policy(500, 1_500, 2d, 1d, 1d, 0)).Succeeded, "reconnect policy publication should succeed");
             await time.WaitForCreatedTimerCountAsync(3);
 
             time.Advance(TimeSpan.FromMilliseconds(1_499));
@@ -151,7 +151,7 @@ public sealed class SharpLinkReconnectPolicyStateTests
             await EnsureInitialConnectFailureAsync(client);
             await time.WaitForCreatedTimerCountAsync(1);
 
-            client.UpdateReconnectPolicy(Policy(1_000, 8_000, 2d, 0.5d, 0.5d, 0));
+            Ensure(client.TryUpdateReconnectPolicy(Policy(1_000, 8_000, 2d, 0.5d, 0.5d, 0)).Succeeded, "reconnect policy publication should succeed");
             await time.WaitForCreatedTimerCountAsync(2);
 
             time.Advance(TimeSpan.FromMilliseconds(499));
@@ -193,7 +193,7 @@ public sealed class SharpLinkReconnectPolicyStateTests
             var capability = (ISharpLinkClientReconnectControl)client;
             Ensure(capability.TryUpdateReconnectPolicy(Policy(500, 10_000, 3d, 1d, 1d, 0)).Succeeded,
                 "the direct typed capability accepts an update while a reconnect attempt is in flight");
-            client.UpdateReconnectPolicy(Policy(500, 10_000, 4d, 1d, 1d, 0));
+            Ensure(client.TryUpdateReconnectPolicy(Policy(500, 10_000, 4d, 1d, 1d, 0)).Succeeded, "reconnect policy publication should succeed");
             await YieldAsync();
             Ensure(factory.ConnectCount == 2,
                 "rapid policy publication must not restart the connection attempt already in progress");
@@ -233,13 +233,13 @@ public sealed class SharpLinkReconnectPolicyStateTests
         Ensure(readyTimestamp == 0, "the regression requires a valid zero monotonic timestamp");
         time.Advance(TimeSpan.FromSeconds(5));
 
-        client.UpdateReconnectPolicy(Policy(1_000, 8_000, 2d, 1d, 1d, 4_000));
+        Ensure(client.TryUpdateReconnectPolicy(Policy(1_000, 8_000, 2d, 1d, 1d, 4_000)).Succeeded, "reconnect policy publication should succeed");
         Ensure(
             implementation.HasReachedReconnectStableWindow(
                 readyTimestamp, hasReadyTimestamp: true, client.GetReconnectPolicy()),
             "decreasing StableResetWindow must evaluate a preserved Ready timestamp even when its valid value is zero");
 
-        client.UpdateReconnectPolicy(Policy(1_000, 8_000, 2d, 1d, 1d, 6_000));
+        Ensure(client.TryUpdateReconnectPolicy(Policy(1_000, 8_000, 2d, 1d, 1d, 6_000)).Succeeded, "reconnect policy publication should succeed");
         Ensure(
             !implementation.HasReachedReconnectStableWindow(
                 readyTimestamp, hasReadyTimestamp: true, client.GetReconnectPolicy()),
@@ -317,7 +317,7 @@ public sealed class SharpLinkReconnectPolicyStateTests
                     1d,
                     1d,
                     index);
-                client.UpdateReconnectPolicy(last);
+                Ensure(client.TryUpdateReconnectPolicy(last).Succeeded, "reconnect policy publication should succeed");
             }
 
             Ensure(last is not null && client.GetReconnectPolicy() == last,
@@ -326,8 +326,9 @@ public sealed class SharpLinkReconnectPolicyStateTests
                 "policy publication before connectivity must not manufacture reconnect timers");
 
             await client.StopAsync();
-            EnsureThrows<InvalidOperationException>(() =>
-                client.UpdateReconnectPolicy(Policy(25, 250, 2d, 1d, 1d, 0)));
+            var closed = client.TryUpdateReconnectPolicy(Policy(25, 250, 2d, 1d, 1d, 0));
+            Ensure(!closed.Succeeded && closed.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
+                "stopped client must reject reconnect policy publication");
         }
         finally
         {

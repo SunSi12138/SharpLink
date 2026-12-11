@@ -159,7 +159,6 @@ namespace SharpLink.Abstractions
             where TContract : SharpLink.Sdk.IService;
         void DisableCircuitBreaker();
         void DisableEndpointAdmissionPolicy();
-        void DisableRequestTimeout();
         void DisableRetry();
         SharpLink.Abstractions.SharpLinkCircuitBreakerPolicySnapshot GetCircuitBreakerPolicySnapshot();
         SharpLink.Abstractions.SharpLinkEndpointAdmissionPolicySnapshot GetEndpointAdmissionPolicySnapshot();
@@ -179,9 +178,7 @@ namespace SharpLink.Abstractions
         void UpdateHeartbeat(System.TimeSpan interval, System.TimeSpan timeout);
         void UpdateHeartbeatInterval(System.TimeSpan interval);
         void UpdateHeartbeatTimeout(System.TimeSpan timeout);
-        void UpdateReconnectPolicy(SharpLink.Abstractions.SharpLinkReconnectPolicy policy);
         void UpdateRequestCompressionPolicy(SharpLink.Abstractions.SharpLinkCompressionSendPolicy policy);
-        void UpdateRequestTimeout(System.TimeSpan timeout);
         void UpdateRetryPolicy(SharpLink.Abstractions.ISharpLinkRetryOptions options);
         void UpdateRetryPolicy(SharpLink.Abstractions.ISharpLinkRetryPolicy policy);
         void UpdateRetryPolicy(SharpLink.Abstractions.ISharpLinkRetryPolicy policy, SharpLink.Abstractions.ISharpLinkRetryOptions limits);

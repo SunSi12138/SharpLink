@@ -37,7 +37,7 @@ Mutation result 只描述该 control-plane operation 的结果，不承诺远端
 
 ## Runtime configuration updates
 
-Client 和 Server 的 live runtime configuration 继续保留现有 throwing API 以兼容调用方，同时提供对应的 `Try...` structured path。built-in runtime 在预期 control-plane 拒绝时返回 `SharpLinkRuntimeConfigurationUpdateResult`；调用方应根据 `Succeeded` 与 `FailureCode` 分支，而不是捕获并解析 `InvalidOperationException`。
+Client 和 Server 的 live runtime configuration 使用对应的 `Try...` structured path；当前仍保留的 throwing 兼容入口见各节。built-in runtime 在预期 control-plane 拒绝时返回 `SharpLinkRuntimeConfigurationUpdateResult`；调用方应根据 `Succeeded` 与 `FailureCode` 分支，而不是捕获并解析 `InvalidOperationException`。
 
 稳定 failure code 包括：
 
@@ -93,9 +93,9 @@ Server 也使用生命周期边界：Stop 封口前成功提交完整代次，�
 
 ### Live client request-timeout fallback
 
-可选的 `SharpLink.Abstractions.ISharpLinkClientRequestTimeoutControl` 同时提供快照、`TryUpdateRequestTimeout` 和 `TryDisableRequestTimeout`。扩展方法先做公共参数检查，再返回 `UnsupportedByImplementation` 或调用相应能力。内建的旧 throwing 写入口只转发到同一份 typed 发布；在重连的连接瞬态 Faulted 中，只要真实 Client lifecycle 仍允许发布，旧写入口现在也可以写入。Stop 封口后拒绝，不改变当前 generation。
+可选的 `SharpLink.Abstractions.ISharpLinkClientRequestTimeoutControl` 同时提供快照、`TryUpdateRequestTimeout` 和 `TryDisableRequestTimeout`。扩展方法先做公共参数检查，再返回 `UnsupportedByImplementation` 或调用相应能力。只保留结构化写入口；旧 `UpdateRequestTimeout` / `DisableRequestTimeout` 迁移到相应 Try 方法。读取和 Builder 配置保持。连接瞬态 Faulted 不封口；Stop 封口后拒绝，不改变当前 generation。
 
-这里改的是未来 logical RPC 的客户端默认超时，方法超时或继承期限依然可以优先，已捕获的调用、拦截器恢复、重试和流不会被重新计算。显式设置与自动推荐来源仍有区别；重复同一完整策略是无变更。旧接口声明暂留，从 2.0.3 迁移时使用 typed 入口处理预期拒绝。
+这里改的是未来 logical RPC 的客户端默认超时，方法超时或继承期限依然可以优先，已捕获的调用、拦截器恢复、重试和流不会被重新计算。显式设置与自动推荐来源仍有区别；重复同一完整策略是无变更。
 
 ### Live client logical RPC retries
 
@@ -123,7 +123,7 @@ Server 也使用生命周期边界：Stop 封口前成功提交完整代次，�
 
 ### Live client reconnect timing
 
-可选的 `SharpLink.Abstractions.ISharpLinkClientReconnectControl` 提供只读策略与 `TryUpdateReconnectPolicy(policy)`。扩展方法先检查 client/policy 非空，再分派到能力；未支持返回 `UnsupportedByImplementation`。策略是构造时已验证的不可变值；同值成功但不替换、不唤醒等待。内建 Client 封口后返回 `LifecycleClosed`，仍能读取最后一次策略。2.0.3 的旧 `UpdateReconnectPolicy` 暂留，仅转发到同一写入核心；若 Client 仍 Running，重连期间暂态连接 Faulted 不再让旧入口单独拒绝。
+可选的 `SharpLink.Abstractions.ISharpLinkClientReconnectControl` 提供只读策略与 `TryUpdateReconnectPolicy(policy)`。扩展方法先检查 client/policy 非空，再分派到能力；未支持返回 `UnsupportedByImplementation`。策略是构造时已验证的不可变值；同值成功但不替换、不唤醒等待。内建 Client 封口后返回 `LifecycleClosed`，仍能读取最后一次策略。2.0.3 的旧 `UpdateReconnectPolicy` 迁移为 `TryUpdateReconnectPolicy`，保 `GetReconnectPolicy` 读端；若 Client 仍 Running，重连期间暂态连接 Faulted 不影响发布。
 
 成功更新仅唤醒已挂起的重连延时，不取消正在拨号的连接，也不发起首次 Connect。正在拨号的重连在返回后按最新完整策略结算，原退避位置、失败连续次数和 Ready 计时历史保留。逻辑 RPC 重试和 heartbeat 调度不变。
 
