@@ -1,0 +1,96 @@
+name: temporary-pr1241 single pooled Call DI fallback with steady paired witness
+on:
+  push:
+    branches: [validation/pr1241-single-pooled-tail-b77f55a0]
+permissions:
+  contents: read
+env:
+  STOCK: 21c0637e8657401d6c988dde58aef5e7773499af
+  CANDIDATE: b77f55a0ee4da81e0e53974c172aba952dff0ab4
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+jobs:
+  ownership:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Current exact disposal failure and Call DI ownership controls
+        run: |
+          set -euo pipefail
+          test -z "$(git diff "$CANDIDATE" --name-only -- src eng/tests)"
+          dotnet run --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release -- --treenode-filter "/*/*/Temporary1241PrivateProviderTests/*"
+          dotnet run --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release -- --treenode-filter "/*/*/SharpLinkServerInvocationTests/FailedInvocationShouldPreserveLeaseCleanupFailure"
+          dotnet run --project test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj -c Release -- --treenode-filter "/*/*/ServiceLifetimeIntegrationTests/*"
+  allocation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Build both sources and prove the actual legacy-context mandatory-await route
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "$CANDIDATE^{tree}")" = '646affad44a18085def607413137343b64edd186'
+          r="$RUNNER_TEMP/pr1241-fallback"
+          mkdir -p "$r"
+          git worktree add --detach "$RUNNER_TEMP/product-A" "$STOCK"
+          git worktree add --detach "$RUNNER_TEMP/product-B" "$CANDIDATE"
+          for arm in A B; do
+            tree="$RUNNER_TEMP/product-$arm"
+            proj="$tree/test/SharpLink.Benchmarks"
+            cp eng/testing/tmp-pr1241-provider-tail/PrivatelyAwaitedProviderTail.cs "$proj/"
+            python3 - "$proj/Program.cs" <<'PY'
+          import sys
+          from pathlib import Path
+          prog = Path(sys.argv[1])
+          source = prog.read_text()
+          head = "public static async Task Main(string[] args)\n    {"
+          assert source.count(head) == 1
+          prog.write_text(source.replace(head, head + """
+                  if (args is ["--privately-awaited-provider-tail", ..])
+                  {
+                      await PrivatelyAwaitedProviderTail.RunAsync(args[1..]);
+                      return;
+                  }
+          """))
+          PY
+            test -z "$(cd "$tree" && git diff --name-only HEAD -- src)"
+            if [[ "$arm" = B ]]; then
+              f="$tree/src/SharpLink.Server/ServiceLease.CallDisposal.cs"
+              cp "$f" "$RUNNER_TEMP/exact-provider-tail.cs"
+              python3 - "$f" <<'PY'
+          import sys
+          from pathlib import Path
+          p=Path(sys.argv[1]); s=p.read_text()
+          first="internal readonly partial struct ServiceLease\n{"
+          target="    private static async ValueTask DisposeCallScopePooledAsync(IServiceScope scope, object service, bool disposeService)\n    {"
+          assert s.count(first)==s.count(target)==1
+          s=s.replace(first,first+"\n    internal static int Temporary1241ProviderHits;")
+          s=s.replace(target,target+"\n        Interlocked.Increment(ref Temporary1241ProviderHits);")
+          p.write_text(s)
+          PY
+            fi
+            (cd "$tree" && dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -f net10.0 -c Release)
+          done
+          python3 eng/testing/tmp-pr1241-provider-tail/paired.py --probe "$RUNNER_TEMP/product-A/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" "$RUNNER_TEMP/product-B/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" --output "$r"
+          tree="$RUNNER_TEMP/product-B"
+          cp "$RUNNER_TEMP/exact-provider-tail.cs" "$tree/src/SharpLink.Server/ServiceLease.CallDisposal.cs"
+          touch "$tree/src/SharpLink.Server/ServiceLease.CallDisposal.cs"
+          (cd "$tree" && git diff --exit-code HEAD -- src &&
+            dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -f net10.0 -c Release)
+      - name: Pinned warm exact same-shape paired CPU and allocation with A/A anchors
+        run: |
+          set -euo pipefail
+          r="$RUNNER_TEMP/pr1241-fallback"
+          python3 eng/testing/tmp-pr1241-provider-tail/paired.py "$RUNNER_TEMP/product-A/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" "$RUNNER_TEMP/product-B/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" --output "$r"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: pr1241-verified-fallback-local-allocation
+          path: ${{ runner.temp }}/pr1241-fallback
+          retention-days: 14
