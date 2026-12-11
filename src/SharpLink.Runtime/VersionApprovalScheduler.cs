@@ -16,8 +16,8 @@ internal sealed partial class VersionApprovalScheduler
 
     internal int ActiveCount => Volatile.Read(ref _activeCount);
 
-    internal async ValueTask<SharpLinkVersionDecision> DecideAsync(NStudyChange change,
-        Func<NStudyChange, CancellationToken, ValueTask<SharpLinkVersionDecision>> approve, ILogger logger,
+    internal async ValueTask<SharpLinkVersionDecision> DecideAsync(VersionCoordinationChange change,
+        Func<VersionCoordinationChange, CancellationToken, ValueTask<SharpLinkVersionDecision>> approve, ILogger logger,
         TimeProvider clock, RpcDeadline controlDeadline, CancellationToken controlToken)
     {
         controlToken.ThrowIfCancellationRequested();
@@ -66,8 +66,8 @@ internal sealed partial class VersionApprovalScheduler
         }
     }
 
-    private static async Task<SharpLinkVersionDecision> InvokeAsync(NStudyChange change,
-        Func<NStudyChange, CancellationToken, ValueTask<SharpLinkVersionDecision>> approve, ILogger logger, CancellationToken token)
+    private static async Task<SharpLinkVersionDecision> InvokeAsync(VersionCoordinationChange change,
+        Func<VersionCoordinationChange, CancellationToken, ValueTask<SharpLinkVersionDecision>> approve, ILogger logger, CancellationToken token)
     {
         if (token.IsCancellationRequested)
             return SharpLinkVersionDecision.Reject;

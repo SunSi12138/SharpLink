@@ -4,57 +4,57 @@ namespace SharpLink.Client;
 
 internal sealed partial class ClientAssemblyRegistry
 {
-    internal RpcLocalContract CaptureNStudyLocalContract(Type contractType) =>
-        CreateNStudyLocalContract(ResolveNStudyLocalRegistration(contractType));
+    internal RpcLocalContract CapturePreparedLocalContract(Type contractType) =>
+        CreatePreparedLocalContract(ResolvePreparedLocalRegistration(contractType));
 
-    internal SharpLinkClient.ClientProxyRegistration ResolveNStudyLocalRegistration(Type contractType)
+    internal SharpLinkClient.ClientProxyRegistration ResolvePreparedLocalRegistration(Type contractType)
     {
         lock (_gate)
         {
-            if (_proxyLookup.TryGetValue(contractType, out var registration) && IsNStudyLocalCurrent(registration))
+            if (_proxyLookup.TryGetValue(contractType, out var registration) && IsPreparedLocalContractCurrent(registration))
                 return registration;
         }
-        throw MissingNStudyLocalContract();
+        throw MissingPreparedLocalContract();
     }
 
-    internal RpcLocalContract CaptureNStudyLocalContract(Assembly assembly, long contractId)
+    internal RpcLocalContract CapturePreparedLocalContract(Assembly assembly, long contractId)
     {
         lock (_gate)
         {
             foreach (var registration in _proxyLookup.Capture().Values)
                 if (registration.Descriptor.ContractId == contractId &&
-                    ReferenceEquals(registration.Descriptor.ContractType.Assembly, assembly) && IsNStudyLocalCurrent(registration))
-                    return CreateNStudyLocalContract(registration);
+                    ReferenceEquals(registration.Descriptor.ContractType.Assembly, assembly) && IsPreparedLocalContractCurrent(registration))
+                    return CreatePreparedLocalContract(registration);
         }
-        throw MissingNStudyLocalContract();
+        throw MissingPreparedLocalContract();
     }
 
-    internal SharpLinkClient.ClientProxyRegistration ResolveNStudyLocalContract(RpcLocalContract local)
+    internal SharpLinkClient.ClientProxyRegistration ResolvePreparedLocalContract(RpcLocalContract local)
     {
-        if (local.Issuer != _nStudyInventoryEpoch)
+        if (local.Issuer != _versionInventoryEpoch)
             throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "The local contract belongs to another client.");
 
         lock (_gate)
         {
             foreach (var registration in _proxyLookup.Capture().Values)
-                if (registration.Descriptor.ContractId == local.ContractId && registration.NStudyAssemblyHash == local.Hash &&
-                    ResolveNStudyLocalGeneration(registration) == local.Generation && IsNStudyLocalCurrent(registration))
+                if (registration.Descriptor.ContractId == local.ContractId && registration.AssemblyFingerprint == local.Hash &&
+                    ResolvePreparedLocalGeneration(registration) == local.Generation && IsPreparedLocalContractCurrent(registration))
                     return registration;
         }
-        throw MissingNStudyLocalContract();
+        throw MissingPreparedLocalContract();
     }
 
-    private RpcLocalContract CreateNStudyLocalContract(SharpLinkClient.ClientProxyRegistration registration) =>
-        new(_nStudyInventoryEpoch, ResolveNStudyLocalGeneration(registration), registration.Descriptor.ContractId,
-            registration.NStudyAssemblyHash);
+    private RpcLocalContract CreatePreparedLocalContract(SharpLinkClient.ClientProxyRegistration registration) =>
+        new(_versionInventoryEpoch, ResolvePreparedLocalGeneration(registration), registration.Descriptor.ContractId,
+            registration.AssemblyFingerprint);
 
-    private static long ResolveNStudyLocalGeneration(SharpLinkClient.ClientProxyRegistration registration) =>
-        registration.Module?.NStudyPublication ?? NStudyStaticPublication;
+    private static long ResolvePreparedLocalGeneration(SharpLinkClient.ClientProxyRegistration registration) =>
+        registration.Module?.VersionPublication ?? StaticVersionPublication;
 
-    private bool IsNStudyLocalCurrent(SharpLinkClient.ClientProxyRegistration registration) =>
+    private bool IsPreparedLocalContractCurrent(SharpLinkClient.ClientProxyRegistration registration) =>
         !_shutdownStarted && (registration.Module is null || registration.Module.State == SharpLinkDynamicModuleState.Running);
 
-    private void CarryNStudyResumeReceipts(SharpLinkDynamicModule previous, SharpLinkDynamicModule replacement,
+    private void CarryVersionResumeReceipts(SharpLinkDynamicModule previous, SharpLinkDynamicModule replacement,
         FrozenDictionary<Type, SharpLinkClient.ClientProxyRegistration> candidate)
     {
         if (previous.Manifest.RpcAssemblyHash != replacement.Manifest.RpcAssemblyHash)
@@ -66,10 +66,10 @@ internal sealed partial class ClientAssemblyRegistry
         {
             if (ReferenceEquals(registration.Module, replacement) &&
                 sources.TryGetValue(registration.Descriptor.ContractId, out var source))
-                registration.NStudyPreparation.InheritResumeReceipts(source.NStudyPreparation);
+                registration.ContractPreparationState.InheritResumeReceipts(source.ContractPreparationState);
         }
     }
 
-    private static SharpLinkException MissingNStudyLocalContract() =>
+    private static SharpLinkException MissingPreparedLocalContract() =>
         new(SharpLinkErrorCode.Unavailable, "That local RPC contract registration is not current on this client.");
 }

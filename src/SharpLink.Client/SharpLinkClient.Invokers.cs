@@ -4,13 +4,13 @@ internal sealed partial class SharpLinkClient
 {
     internal ValueTask InvokeOneWay<TRequest, TStreams>(RpcMethodDescriptor method,
         in TRequest request, IRpcCodec<TRequest> requestCodec, in TStreams streams, SharpLinkMetadata? metadata,
-        CancellationToken cancellationToken, NStudyPreparedSite prepared, RpcMetricIdentity? metricIdentity = null,
+        CancellationToken cancellationToken, PreparedBindingSite prepared, RpcMetricIdentity? metricIdentity = null,
         SharpLinkClientStreamModuleLeaseOwner? typedLifetime = null, TypedInterceptorSelection typedSelection = default)
         where TStreams : struct, IRpcClientStreamWriter
     {
         ArgumentNullException.ThrowIfNull(requestCodec);
         cancellationToken.ThrowIfCancellationRequested();
-        RequireNStudyShape(method);
+        RequirePreparedRpcShape(method);
         var interceptors = CaptureInterceptorGenerationForInvocation();
         var control = ResolveCallControlForInvocation(
             method, metadata, includeClientDefault: false, interceptors, metricIdentity: metricIdentity,
@@ -45,7 +45,7 @@ internal sealed partial class SharpLinkClient
 
     internal ValueTask<TResponse> InvokeClientStreaming<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
         in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec, in TStreams streams,
-        SharpLinkMetadata? metadata, CancellationToken cancellationToken, NStudyPreparedSite prepared,
+        SharpLinkMetadata? metadata, CancellationToken cancellationToken, PreparedBindingSite prepared,
         SharpLinkClientStreamModuleLeaseOwner? producerLifetime, RpcMetricIdentity? metricIdentity = null,
         TypedInterceptorSelection typedSelection = default)
         where TStreams : struct, IRpcClientStreamWriter
@@ -53,7 +53,7 @@ internal sealed partial class SharpLinkClient
         ArgumentNullException.ThrowIfNull(requestCodec);
         ArgumentNullException.ThrowIfNull(responseCodec);
         cancellationToken.ThrowIfCancellationRequested();
-        RequireNStudyShape(method);
+        RequirePreparedRpcShape(method);
         var interceptors = CaptureInterceptorGenerationForInvocation();
         var control = ResolveCallControlForInvocation(
             method, metadata, includeClientDefault: false, interceptors, metricIdentity: metricIdentity,
@@ -98,7 +98,7 @@ internal sealed partial class SharpLinkClient
         ArgumentNullException.ThrowIfNull(responseCodec);
         ArgumentNullException.ThrowIfNull(interceptors);
         EnsureLogicalCallProgress(control);
-        RequireNStudyShape(method);
+        RequirePreparedRpcShape(method);
         Interlocked.Increment(ref _activeLogicalInvocations);
         try
         {
@@ -172,7 +172,7 @@ internal sealed partial class SharpLinkClient
         ArgumentNullException.ThrowIfNull(responseCodec);
         ArgumentNullException.ThrowIfNull(interceptors);
         EnsureLogicalCallProgress(control);
-        RequireNStudyShape(method);
+        RequirePreparedRpcShape(method);
         Interlocked.Increment(ref _activeLogicalInvocations);
         try
         {
@@ -586,7 +586,7 @@ internal sealed partial class SharpLinkClient
         var sentEof = false;
         try
         {
-            admission = table.RetainNStudyProducer(requestId);
+            admission = table.RetainInputProducer(requestId);
             if (admission is not null)
             {
                 var streamCancellationToken = admission.ProducerToken;
@@ -607,7 +607,7 @@ internal sealed partial class SharpLinkClient
                     oneWayInputCount: method.ClientStreamCount);
                 await emission.ConfigureAwait(false);
                 // No receipt is involved: the exact local head append is sufficient.
-                if (table.TryStartNStudyProducer(requestId, admission))
+                if (table.TryStartInputProducer(requestId, admission))
                 {
                     await streams.WriteAsync(connection, requestId, streamCancellationToken).ConfigureAwait(false);
                     sentEof = true;
@@ -627,9 +627,9 @@ internal sealed partial class SharpLinkClient
                 try
                 {
                     if (!sentEof && admission.RequestPublished)
-                        EndNStudyOneWayInput(connection.Session, requestId, method.ClientStreamCount);
+                        CompleteOneWayInputProducer(connection.Session, requestId, method.ClientStreamCount);
                 }
-                finally { table.ReleaseNStudyProducer(admission); }
+                finally { table.ReleaseInputProducer(admission); }
             }
         }
 
@@ -638,7 +638,7 @@ internal sealed partial class SharpLinkClient
         _ = await oneWayStreamLease.Operation.AsValueTask().ConfigureAwait(false);
     }
 
-    private void EndNStudyOneWayInput(RpcSession session, long requestId, int count)
+    private void CompleteOneWayInputProducer(RpcSession session, long requestId, int count)
     {
         if (!session.IsConnected)
             return;
@@ -711,7 +711,7 @@ internal sealed partial class SharpLinkClient
         SharpLinkDynamicModuleLease producerLease = default;
         try
         {
-            admission = table.RetainNStudyProducer(requestId);
+            admission = table.RetainInputProducer(requestId);
             if (admission is not null)
             {
                 var streamCancellationToken = admission.ProducerToken;
@@ -750,7 +750,7 @@ internal sealed partial class SharpLinkClient
             finally
             {
                 if (admission is not null)
-                    table.ReleaseNStudyProducer(admission);
+                    table.ReleaseInputProducer(admission);
             }
         }
 
@@ -837,7 +837,7 @@ internal sealed partial class SharpLinkClient
                     dispatcher, PendingCallKind.DuplexStreaming, method, control, cancellationToken);
                 connection = registration.Connection;
                 requestId = registration.RequestId;
-                admission = connection.PendingCalls.RetainNStudyProducer(requestId);
+                admission = connection.PendingCalls.RetainInputProducer(requestId);
                 if (admission is null)
                     return Task.CompletedTask;
                 producerLease = control.InputLifetime?.TakeLease() ?? default;
@@ -899,7 +899,7 @@ internal sealed partial class SharpLinkClient
             // A duplex handler may respond before reading any input. Keep that
             // output observable even when the producer has a synchronous prefix.
             await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
-            if (connection.PendingCalls.TryStartNStudyProducer(requestId, admission, pooledSizedCreditInputCount))
+            if (connection.PendingCalls.TryStartInputProducer(requestId, admission, pooledSizedCreditInputCount))
                 await streams.WriteAsync(connection, requestId, admission.ProducerToken).ConfigureAwait(false);
         }
         catch (Exception exception)
@@ -925,7 +925,7 @@ internal sealed partial class SharpLinkClient
             try
             {
                 if (admission is not null)
-                    connection!.PendingCalls.ReleaseNStudyProducer(admission);
+                    connection!.PendingCalls.ReleaseInputProducer(admission);
             }
             finally { dispatcher.ReleaseRegistrationRetention(registrationLease); }
         }

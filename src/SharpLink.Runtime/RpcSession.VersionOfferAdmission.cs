@@ -2,50 +2,50 @@ namespace SharpLink.Runtime;
 
 internal sealed partial class RpcSession
 {
-    private static readonly TimeSpan NStudyEnrollmentWindow = TimeSpan.FromMilliseconds(500);
-    private PendingNStudyOffer? _nStudyIncomingOffer;
+    private static readonly TimeSpan VersionOfferEnrollmentWindow = TimeSpan.FromMilliseconds(500);
+    private PendingVersionOffer? _incomingVersionOffer;
 
-    internal bool SupportsNStudyOfferAdmission => SupportsNStudyCoordination &&
-        (NegotiatedCapabilities & NStudyWire.OfferAdmissionCapability) != 0;
+    internal bool SupportsVersionOfferAdmission => SupportsVersionCoordination &&
+        (NegotiatedCapabilities & ContractBindingWire.OfferAdmissionCapability) != 0;
 
-    internal bool NStudyOfferPendingForDiagnostics
+    internal bool VersionOfferPendingForDiagnostics
     {
-        get { lock (_nStudyCoordinationGate) return _nStudyIncomingOffer is not null; }
+        get { lock (_versionCoordinationGate) return _incomingVersionOffer is not null; }
     }
 
-    private static bool UsesNStudyOfferAdmission(in NStudyCoordinationMessage message) =>
-        message.Phase is NStudyPhase.Offer or NStudyPhase.Enrolled ||
-        message.DeclineReason is NStudyDeclineReason.PeerDisabled or
-            NStudyDeclineReason.ApprovalRequired or NStudyDeclineReason.PeerNotEnrolled;
+    private static bool UsesVersionOfferAdmission(in VersionCoordinationMessage message) =>
+        message.Phase is VersionCoordinationPhase.Offer or VersionCoordinationPhase.Enrolled ||
+        message.DeclineReason is WireVersionDeclineReason.PeerDisabled or
+            WireVersionDeclineReason.ApprovalRequired or WireVersionDeclineReason.PeerNotEnrolled;
 
-    private Task ObserveNStudyOffer(NStudyChange change, Func<NStudyCoordinationMode> readLivePolicy)
+    private Task ObserveVersionOffer(VersionCoordinationChange change, Func<VersionCoordinationPolicy> readLivePolicy)
     {
-        PendingNStudyOffer pending;
-        lock (_nStudyCoordinationGate)
+        PendingVersionOffer pending;
+        lock (_versionCoordinationGate)
         {
-            if (_nStudyIncomingOffer is not null || _nStudyCoordinationScope?.AdmittedOffer is not null)
-                throw InvalidNStudy("The physical Session already has an offer.");
-            lock (_nStudyGate)
+            if (_incomingVersionOffer is not null || _versionCoordinationScope?.AdmittedOffer is not null)
+                throw InvalidContractBindingFrame("The physical Session already has an offer.");
+            lock (_preparedBindingGate)
             {
-                if (_nStudyAuthority != default && _nStudyAuthority != change.Authority)
-                    throw InvalidNStudy("An incoming offer changed the physical Session authority.");
+                if (_versionSessionAuthority != default && _versionSessionAuthority != change.Authority)
+                    throw InvalidContractBindingFrame("An incoming offer changed the physical Session authority.");
                 // An authenticated Ready peer can offer before any business Binding.
                 // This observes identity only; Candidate still needs the exact source route.
-                _nStudyAuthority = change.Authority;
+                _versionSessionAuthority = change.Authority;
             }
-            ObserveNStudyTransitionId(change.Id);
-            _nStudyIncomingOffer = pending = new(change);
+            ObserveVersionTransitionId(change.Id);
+            _incomingVersionOffer = pending = new(change);
         }
-        return SettleNStudyOfferAsync(pending, readLivePolicy);
+        return SettleVersionOfferAsync(pending, readLivePolicy);
     }
 
-    private async Task SettleNStudyOfferAsync(PendingNStudyOffer pending, Func<NStudyCoordinationMode> readLivePolicy)
+    private async Task SettleVersionOfferAsync(PendingVersionOffer pending, Func<VersionCoordinationPolicy> readLivePolicy)
     {
         try
         {
             bool mayAwaitEnrollment;
-            lock (_nStudyCoordinationGate)
-                mayAwaitEnrollment = _nStudyCoordinationScope is null && readLivePolicy() != NStudyCoordinationMode.Disabled;
+            lock (_versionCoordinationGate)
+                mayAwaitEnrollment = _versionCoordinationScope is null && readLivePolicy() != VersionCoordinationPolicy.Disabled;
 
             // A server may start first. Leave the regular receive loop free for unrelated
             // RPCs while an application decides whether to enroll; no policy is invoked here.
@@ -53,37 +53,37 @@ internal sealed partial class RpcSession
             {
                 try
                 {
-                    await pending.EnrollmentChanged.Task.WaitAsync(NStudyEnrollmentWindow,
+                    await pending.EnrollmentChanged.Task.WaitAsync(VersionOfferEnrollmentWindow,
                         RuntimeContext.TimeProvider, LifetimeToken).ConfigureAwait(false);
                 }
                 catch (TimeoutException) { }
             }
 
-            NStudyDeclineReason reason;
-            lock (_nStudyCoordinationGate)
+            WireVersionDeclineReason reason;
+            lock (_versionCoordinationGate)
             {
-                if (_nStudyCoordinationScope is { EnrollmentClosed: false } scope &&
+                if (_versionCoordinationScope is { EnrollmentClosed: false } scope &&
                     scope.Initiator == pending.Change.Initiator)
                 {
                     scope.AdmittedOffer = pending.Change;
-                    reason = NStudyDeclineReason.None;
+                    reason = WireVersionDeclineReason.None;
                 }
                 else
                 {
                     reason = readLivePolicy() switch
                     {
-                        NStudyCoordinationMode.Disabled => NStudyDeclineReason.PeerDisabled,
-                        NStudyCoordinationMode.Manual => NStudyDeclineReason.ApprovalRequired,
-                        _ => NStudyDeclineReason.PeerNotEnrolled
+                        VersionCoordinationPolicy.Disabled => WireVersionDeclineReason.PeerDisabled,
+                        VersionCoordinationPolicy.Manual => WireVersionDeclineReason.ApprovalRequired,
+                        _ => WireVersionDeclineReason.PeerNotEnrolled
                     };
                 }
-                _nStudyIncomingOffer = null;
+                _incomingVersionOffer = null;
             }
 
-            using var timer = new CancellationTokenSource(NStudyTimeout, RuntimeContext.TimeProvider);
+            using var timer = new CancellationTokenSource(ContractBindingTimeout, RuntimeContext.TimeProvider);
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(timer.Token, LifetimeToken);
-            var phase = reason == NStudyDeclineReason.None ? NStudyPhase.Enrolled : NStudyPhase.Declined;
-            await SendNStudyCoordinationAsync(new(phase, pending.Change, DeclineReason: reason), budget.Token)
+            var phase = reason == WireVersionDeclineReason.None ? VersionCoordinationPhase.Enrolled : VersionCoordinationPhase.Declined;
+            await SendVersionCoordinationAsync(new(phase, pending.Change, DeclineReason: reason), budget.Token)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (LifetimeToken.IsCancellationRequested) { }
@@ -94,17 +94,17 @@ internal sealed partial class RpcSession
         }
         finally
         {
-            lock (_nStudyCoordinationGate)
+            lock (_versionCoordinationGate)
             {
-                if (ReferenceEquals(_nStudyIncomingOffer, pending))
-                    _nStudyIncomingOffer = null;
+                if (ReferenceEquals(_incomingVersionOffer, pending))
+                    _incomingVersionOffer = null;
             }
         }
     }
 
-    private sealed class PendingNStudyOffer(NStudyChange change)
+    private sealed class PendingVersionOffer(VersionCoordinationChange change)
     {
-        internal NStudyChange Change { get; } = change;
+        internal VersionCoordinationChange Change { get; } = change;
         internal TaskCompletionSource EnrollmentChanged { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
     }

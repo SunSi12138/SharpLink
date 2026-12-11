@@ -157,7 +157,7 @@ public sealed class SharpLinkClientSessionRefreshTests
         });
 
     private static async Task<ulong> WaitForBoundRequestAsync(
-        TestTransportConnection transport, SharpLinkClient.NStudyPreparedSite site)
+        TestTransportConnection transport, SharpLinkClient.PreparedBindingSite site)
     {
         var request = await transport.WaitForSentFrame(ProtocolV2FrameType.Request)
             .WaitAsync(TimeSpan.FromSeconds(2));

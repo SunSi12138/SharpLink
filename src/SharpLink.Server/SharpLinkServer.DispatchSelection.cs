@@ -6,7 +6,7 @@ internal sealed partial class SharpLinkServer
     // Keep only scalar facts and the original cancellation token. The binding
     // borrow identifies the registration; it does not keep a dynamic service alive.
     internal readonly record struct DispatchPreparation(
-        NStudyMethodFacts Facts,
+        PreparedMethodFacts Facts,
         CancellationToken ModuleCancellation,
         bool IsBound,
         bool AcceptsCalls,

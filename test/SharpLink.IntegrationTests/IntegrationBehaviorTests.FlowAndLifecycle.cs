@@ -37,7 +37,7 @@ public partial class IntegrationBehaviorTests
         var timeout = TimeSpan.FromSeconds(5);
         await handle.PrepareAsync(timeout);
         var original = ReadCreditTestField<ClientConnection[]>(client, "_readyConnections").Single().Session;
-        var originalBind = original.NStudyBindOperationForDiagnostics;
+        var originalBind = original.ContractBindOperationForDiagnostics;
         var svc = handle.Service;
 
         var first = svc.SlowAddWithoutTimeoutAsync(20, 1).AsTask();
@@ -48,12 +48,12 @@ public partial class IntegrationBehaviorTests
         Ensure(await first == 21 && await second == 21, "in-flight calls complete during bounded expansion");
         var added = ReadCreditTestField<ClientConnection[]>(client, "_readyConnections")
             .Select(connection => connection.Session).Single(session => !ReferenceEquals(session, original));
-        Ensure(original.NStudyPreparedCount == 1 && original.NStudyBindOperationForDiagnostics == originalBind &&
-               added.NStudyPreparedCount == 0 && added.NStudyBindOperationForDiagnostics == 0,
+        Ensure(original.PreparedBindingCount == 1 && original.ContractBindOperationForDiagnostics == originalBind &&
+               added.PreparedBindingCount == 0 && added.ContractBindOperationForDiagnostics == 0,
             "pressure creates one new Ready connection but does not give it a route");
         await handle.PrepareAsync(timeout);
-        Ensure(client.ReadyConnectionCount == 2 && original.NStudyBindOperationForDiagnostics == originalBind &&
-               added.NStudyPreparedCount == 1 && added.NStudyBindOperationForDiagnostics == 1 &&
+        Ensure(client.ReadyConnectionCount == 2 && original.ContractBindOperationForDiagnostics == originalBind &&
+               added.PreparedBindingCount == 1 && added.ContractBindOperationForDiagnostics == 1 &&
                await svc.AddAsync(20, 22) == 42,
             "explicit Prepare extends the cohort to the new physical Session and reuses the original route");
     }

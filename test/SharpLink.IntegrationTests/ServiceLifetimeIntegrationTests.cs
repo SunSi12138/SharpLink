@@ -179,7 +179,7 @@ public sealed partial class ServiceLifetimeIntegrationTests
             var disposal = await tail.DisposalEntered.Task.WaitAsync(guard.Token);
             Ensure(ReferenceEquals(handler, disposal), "cleanup runs in the original call context");
             Ensure(CallLifetimeProbe.Disposed == 0 && connection.ActiveCalls == 1 &&
-                connection.NStudyBindings.Snapshot().Users == 1,
+                connection.PreparedBindings.Snapshot().Users == 1,
                 "the original capacity and binding stay owned through asynchronous cleanup, even on disconnect");
 
             if (!disconnect)
@@ -226,7 +226,7 @@ public sealed partial class ServiceLifetimeIntegrationTests
         Ensure(await log.ScopeExited(requestId).WaitAsync(guard.Token) is null,
             "the outer request log scope is released outside the response call context");
         await WaitUntilAsync(() => server.ActiveCallCountForDiagnostics == 0 && connection.ActiveCalls == 0 &&
-            connection.NStudyBindings.Snapshot().Users == 0 && !connection.CallCancellations.TryGetValue(requestId, out _));
+            connection.PreparedBindings.Snapshot().Users == 0 && !connection.CallCancellations.TryGetValue(requestId, out _));
         if (disconnect)
             Ensure(CallLifetimeProbe.Disposed == 1, "the disconnected call disposes once after physical drain");
         await client.StopAsync();
@@ -276,7 +276,7 @@ public sealed partial class ServiceLifetimeIntegrationTests
                 call.Reason == ServerCallCancellationReason.DeadlineExceeded);
             Ensure(!invocation.IsCompletedSuccessfully && CallLifetimeProbe.Disposed == 0 &&
                 server.ActiveCallCountForDiagnostics == 1 && connection.ActiveCalls == 1 &&
-                connection.NStudyBindings.Snapshot().Users == 1,
+                connection.PreparedBindings.Snapshot().Users == 1,
                 "actual server expiry cannot return the binding, permit or scope while disposal awaits");
         }
         finally
@@ -284,7 +284,7 @@ public sealed partial class ServiceLifetimeIntegrationTests
             tail.ReleaseDisposal.TrySetResult();
         }
         await WaitUntilAsync(() => connection.ActiveCalls == 0 && server.ActiveCallCountForDiagnostics == 0 &&
-            connection.NStudyBindings.Snapshot().Users == 0 && !connection.CallCancellations.TryGetValue(requestId, out _));
+            connection.PreparedBindings.Snapshot().Users == 0 && !connection.CallCancellations.TryGetValue(requestId, out _));
         Ensure(CallLifetimeProbe.Disposed == 1, "the expired call's scope is disposed exactly once");
 
         // A later response on the same ordered TCP session would follow any erroneous late success.

@@ -23,7 +23,7 @@ public static class SharpLinkClientVersionInventoryExtensions
     /// </remarks>
     public static async ValueTask<SharpLinkVersionInventory> QueryPeerVersionInventoryAsync(
         this ISharpLinkClient client, CancellationToken cancellationToken = default)
-        => (await GetBuiltInClient(client).QueryNStudyRemoteInventoryAsync(cancellationToken).ConfigureAwait(false))
+        => (await GetBuiltInClient(client).QueryRemoteVersionInventoryCoreAsync(cancellationToken).ConfigureAwait(false))
             .ToVersionInventory(remote: true);
 
     private static SharpLinkClient GetBuiltInClient(ISharpLinkClient client)

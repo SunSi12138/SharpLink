@@ -113,13 +113,13 @@ public class NegotiatedSessionOptionsTests
             "pre-deferral-policy", input.Reader, output.Writer, RpcSessionTestFixture.ClientOptions(),
             completeHandshake: false);
         Ensure(session.TryCompleteHandshake(
-            CreateOptions(NStudyWire.CoordinationCapability | NStudyWire.OfferAdmissionCapability, 4096)),
+            CreateOptions(ContractBindingWire.CoordinationCapability | ContractBindingWire.OfferAdmissionCapability, 4096)),
             "a valid prior coordination session can become Ready");
 
         var decisions = 0;
         var failure = CaptureSharpLinkException(() =>
         {
-            using var _ = session.EnterNStudyCoordination(NStudyCoordinationMode.Manual, NStudyInitiator.Client,
+            using var _ = session.EnterVersionCoordination(VersionCoordinationPolicy.Manual, WireVersionInitiator.Client,
                 (_, _) =>
                 {
                     decisions++;
@@ -129,9 +129,9 @@ public class NegotiatedSessionOptionsTests
         Ensure(failure.Code == SharpLinkErrorCode.FailedPrecondition && decisions == 0 &&
                session.ProtocolPhase == RpcSessionProtocolPhase.Ready,
             "the missing capability rejects only the new Manual operation, before selection or callback");
-        using var automatic = session.EnterNStudyCoordination(NStudyCoordinationMode.Automatic, NStudyInitiator.Client,
+        using var automatic = session.EnterVersionCoordination(VersionCoordinationPolicy.Automatic, WireVersionInitiator.Client,
             manualDecision: null, requirePolicyDeferral: true);
-        Ensure(automatic.Mode == NStudyCoordinationMode.Automatic, "the earlier Session still supports Automatic");
+        Ensure(automatic.Mode == VersionCoordinationPolicy.Automatic, "the earlier Session still supports Automatic");
     }
 
     [Test]

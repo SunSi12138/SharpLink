@@ -243,7 +243,7 @@ internal sealed partial class SharpLinkServer
             session.StreamManager.AbandonExistingRequestStreams(requestId, clientStreamCount);
     }
 
-    private static int ResolveRejectedNStudyOneWayCount(
+    private static int ResolveRejectedOneWayInputCount(
         ServerConnectionState connection, ReadOnlySequence<byte> payload, int declaredCount)
     {
         if (declaredCount != 0)
@@ -255,9 +255,9 @@ internal sealed partial class SharpLinkServer
             return UnresolvedClientStreamCount;
         }
 
-        return connection.NStudyBindings.IsRetired(bindingId) ||
-            (connection.NStudyBindings.TryResolve(bindingId, out var registration) &&
-             registration.TryGetNStudyMethod(methodId, out var facts) &&
+        return connection.PreparedBindings.IsRetired(bindingId) ||
+            (connection.PreparedBindings.TryResolve(bindingId, out var registration) &&
+             registration.TryGetPreparedMethod(methodId, out var facts) &&
              facts.Descriptor.Kind == RpcMethodKind.OneWay && !facts.Descriptor.HasClientStreams)
             ? 0 : UnresolvedClientStreamCount;
     }

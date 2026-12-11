@@ -77,7 +77,7 @@ public sealed partial class ServiceLifetimeIntegrationTests
             }
             Ensure(!acknowledgement.IsCompletedSuccessfully && !log.ScopeExited(requestId).IsCompleted &&
                 CallLifetimeProbe.Disposed == 0 && connection.ActiveCalls == 1 &&
-                server.ActiveCallCountForDiagnostics == 1 && connection.NStudyBindings.Snapshot().Users == 1,
+                server.ActiveCallCountForDiagnostics == 1 && connection.PreparedBindings.Snapshot().Users == 1,
                 "an ACK cannot succeed or retire the log, permit, binding or DI service while cleanup is pending");
         }
         finally
@@ -106,7 +106,7 @@ public sealed partial class ServiceLifetimeIntegrationTests
         Ensure(await log.ScopeExited(requestId).WaitAsync(guard.Token) is null,
             "the log scope is disposed outside the response context");
         await WaitUntilAsync(() => connection.ActiveCalls == 0 && server.ActiveCallCountForDiagnostics == 0 &&
-            connection.NStudyBindings.Snapshot().Users == 0 &&
+            connection.PreparedBindings.Snapshot().Users == 0 &&
             !connection.CallCancellations.TryGetValue(requestId, out _));
         Ensure(CallLifetimeProbe.Disposed == 1, "the ACK scope is disposed exactly once");
         Ensure(await service.GetInstanceIdAsync().AsTask().WaitAsync(guard.Token) == 2 &&

@@ -6,74 +6,74 @@ internal sealed partial class SharpLinkClient
 {
     public RpcProxy<T> CreateProxy<T>(RpcProxyOptions? options = null) where T : IService
     {
-        var metadata = ValidateNStudyFactory(options);
-        var registration = _assemblyRegistry.ResolveNStudyLocalRegistration(typeof(T));
-        var site = new NStudyContractSite<T>(this, registration, metadata, registration.NStudyPreparation.Get(),
+        var metadata = ValidatePreparedFactory(options);
+        var registration = _assemblyRegistry.ResolvePreparedLocalRegistration(typeof(T));
+        var site = new PreparedContractSite<T>(this, registration, metadata, registration.ContractPreparationState.Get(),
             balancePreparedEndpoints: options?.BalancePreparedEndpoints == true);
         return new(site.Service, site);
     }
 
     public RpcLocalContract GetLocalContract<T>() where T : IService
     {
-        EnsureNStudyFactoryAvailable();
-        return _assemblyRegistry.CaptureNStudyLocalContract(typeof(T));
+        EnsurePreparedFactoryAvailable();
+        return _assemblyRegistry.CapturePreparedLocalContract(typeof(T));
     }
 
     public RpcLocalContract GetLocalContract(Assembly registeredAssembly, long contractId)
     {
         ArgumentNullException.ThrowIfNull(registeredAssembly);
-        EnsureNStudyFactoryAvailable();
-        return _assemblyRegistry.CaptureNStudyLocalContract(registeredAssembly, contractId);
+        EnsurePreparedFactoryAvailable();
+        return _assemblyRegistry.CapturePreparedLocalContract(registeredAssembly, contractId);
     }
 
     public IRpcContractChannel CreateContractChannel(RpcLocalContract local, RpcProxyOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(local);
-        var metadata = ValidateNStudyFactory(options);
-        var registration = _assemblyRegistry.ResolveNStudyLocalContract(local);
-        return new NStudyContractSite(this, registration, metadata, registration.NStudyPreparation.Get(),
+        var metadata = ValidatePreparedFactory(options);
+        var registration = _assemblyRegistry.ResolvePreparedLocalContract(local);
+        return new PreparedContractSite(this, registration, metadata, registration.ContractPreparationState.Get(),
             balancePreparedEndpoints: options?.BalancePreparedEndpoints == true);
     }
 
-    private SharpLinkMetadata? ValidateNStudyFactory(RpcProxyOptions? options)
+    private SharpLinkMetadata? ValidatePreparedFactory(RpcProxyOptions? options)
     {
         var metadata = options?.Metadata;
         if (metadata is { Count: > 0 } && ProtocolV2PayloadCodec.GetMetadataPayloadLength(metadata) > _protocolOptions.MaxMetadataBytes)
             throw new ArgumentOutOfRangeException(nameof(options), "Proxy metadata exceeds the client size limit.");
-        EnsureNStudyFactoryAvailable();
+        EnsurePreparedFactoryAvailable();
         return metadata;
     }
 
-    private void EnsureNStudyFactoryAvailable()
+    private void EnsurePreparedFactoryAvailable()
     {
         if (Volatile.Read(ref _stopStarted) != 0 || DialPhase is ClientDialPhase.Faulted)
             throw CreateConnectionClosedException("Client is not accepting new contract sites.");
     }
 
     // Internal fixtures isolate their cold preparation state but use the same typed receiver.
-    internal NStudyContractSite<T> CreateNStudyContractSite<T>(SharpLinkMetadata? metadata = null) where T : IService
+    internal PreparedContractSite<T> CreatePreparedContractSite<T>(SharpLinkMetadata? metadata = null) where T : IService
     {
-        EnsureNStudyFactoryAvailable();
+        EnsurePreparedFactoryAvailable();
         if (!Volatile.Read(ref _proxies).TryGetValue(typeof(T), out var registration))
             throw new InvalidOperationException($"Proxy for service interface {typeof(T).FullName} is not registered.");
-        return new NStudyContractSite<T>(this, registration, metadata, new());
+        return new PreparedContractSite<T>(this, registration, metadata, new());
     }
 
-    internal sealed class NStudyPreparedSite
+    internal sealed class PreparedBindingSite
     {
         // An interceptor may complete a local call without a prepared route. Remote dispatch may not.
-        internal static NStudyPreparedSite Unprepared { get; } = new();
+        internal static PreparedBindingSite Unprepared { get; } = new();
 
-        private readonly NStudyPreparedRoute? _single;
-        private readonly NStudyPreparedRoute[]? _cohort;
+        private readonly PreparedRoute? _single;
+        private readonly PreparedRoute[]? _cohort;
 
-        private NStudyPreparedSite() { }
+        private PreparedBindingSite() { }
 
-        internal NStudyPreparedSite(NStudyPreparedRoute single) => _single = single;
-        internal NStudyPreparedSite(NStudyPreparedRoute[] cohort) => _cohort = cohort;
+        internal PreparedBindingSite(PreparedRoute single) => _single = single;
+        internal PreparedBindingSite(PreparedRoute[] cohort) => _cohort = cohort;
 
         internal bool IsBalanced => _cohort is not null;
-        internal NStudyAck Ack => _single?.Ack ?? (_cohort is { Length: > 0 } cohort
+        internal ContractBindAck Ack => _single?.Ack ?? (_cohort is { Length: > 0 } cohort
             ? cohort[0].Ack : throw Unavailable());
 
         internal bool TryGetConnection(out ClientConnection connection)
@@ -88,9 +88,9 @@ internal sealed partial class SharpLinkClient
             return _single?.TryGetReadyConnection(out connection) == true;
         }
 
-        internal NStudyPreparedRoute? Find(ClientConnection connection) => Find(connection, out _);
+        internal PreparedRoute? Find(ClientConnection connection) => Find(connection, out _);
 
-        private NStudyPreparedRoute? Find(ClientConnection connection, out NStudyClientRoute? route)
+        private PreparedRoute? Find(ClientConnection connection, out PreparedContractRoute? route)
         {
             if (_cohort is null)
             {
@@ -104,19 +104,19 @@ internal sealed partial class SharpLinkClient
             return null;
         }
 
-        internal NStudyClientRoute RequireRoute(ClientConnection connection)
+        internal PreparedContractRoute RequireRoute(ClientConnection connection)
         {
             // Reuse the route from the readiness check, not a second weak lookup.
             _ = Find(connection, out var route);
             return route ?? throw Unavailable();
         }
 
-        internal bool ContainsReceipt(ClientConnection connection, NStudyAck receipt)
+        internal bool ContainsReceipt(ClientConnection connection, ContractBindAck receipt)
             => _cohort is null ? _single?.MatchesReceipt(connection, receipt) == true
                 : FindCohortReceipt(connection, receipt) >= 0;
 
-        internal NStudyPreparedSite? ResumeReceipt(
-            ClientConnection connection, NStudyAck receipt, NStudyPreparedRoute replacement)
+        internal PreparedBindingSite? ResumeReceipt(
+            ClientConnection connection, ContractBindAck receipt, PreparedRoute replacement)
         {
             if (_cohort is null)
                 return _single?.MatchesReceipt(connection, receipt) == true ? new(replacement) : null;
@@ -124,18 +124,18 @@ internal sealed partial class SharpLinkClient
             var index = FindCohortReceipt(connection, receipt);
             if (index < 0)
                 return null;
-            var cohort = (NStudyPreparedRoute[])_cohort.Clone();
+            var cohort = (PreparedRoute[])_cohort.Clone();
             cohort[index] = replacement;
             return new(cohort);
         }
 
-        internal NStudyPreparedSite AppendApprovedMember(NStudyPreparedRoute route)
+        internal PreparedBindingSite AppendApprovedMember(PreparedRoute route)
             => new([.. _cohort!, route]);
 
-        internal void CopyCohortReceiptsTo(List<NStudyPreparedRoute> destination)
+        internal void CopyCohortReceiptsTo(List<PreparedRoute> destination)
             => destination.AddRange(_cohort!);
 
-        private int FindCohortReceipt(ClientConnection connection, NStudyAck receipt)
+        private int FindCohortReceipt(ClientConnection connection, ContractBindAck receipt)
         {
             var cohort = _cohort!;
             for (var i = 0; i < cohort.Length; i++)
@@ -156,12 +156,12 @@ internal sealed partial class SharpLinkClient
             => new(SharpLinkErrorCode.Unavailable, "The private RPC site needs a current prepared Session.");
     }
 
-    internal sealed class NStudyPreparedRoute(ClientConnection connection, NStudyClientRoute route, NStudyAck ack)
+    internal sealed class PreparedRoute(ClientConnection connection, PreparedContractRoute route, ContractBindAck ack)
     {
         // A prepared site is not an owner of a retired physical Session.
         private readonly WeakReference<ClientConnection> _connection = new(connection);
-        private readonly WeakReference<NStudyClientRoute> _route = new(route);
-        internal NStudyAck Ack { get; } = ack;
+        private readonly WeakReference<PreparedContractRoute> _route = new(route);
+        internal ContractBindAck Ack { get; } = ack;
 
         internal bool TryGetConnection(out ClientConnection connection) => _connection.TryGetTarget(out connection!);
         internal bool TryGetReadyConnection(out ClientConnection connection)
@@ -169,38 +169,38 @@ internal sealed partial class SharpLinkClient
 
         // During coordinated resume the old business gate is already closed.
         // Match the exact earlier publication even though it is no longer callable.
-        internal bool MatchesReceipt(ClientConnection connection, NStudyAck receipt)
+        internal bool MatchesReceipt(ClientConnection connection, ContractBindAck receipt)
             => Ack == receipt && _connection.TryGetTarget(out var original) && ReferenceEquals(original, connection);
-        internal NStudyClientRoute? ReadReadyRouteOn(ClientConnection connection)
+        internal PreparedContractRoute? ReadReadyRouteOn(ClientConnection connection)
             => _connection.TryGetTarget(out var original) && ReferenceEquals(original, connection)
                 ? ReadOpenRouteOn(connection) : null;
 
         internal bool IsReadyOn(ClientConnection connection) => ReadReadyRouteOn(connection) is not null;
 
-        private NStudyClientRoute? ReadOpenRouteOn(ClientConnection connection)
+        private PreparedContractRoute? ReadOpenRouteOn(ClientConnection connection)
             => _route.TryGetTarget(out var route) && route.IsOpenOn(connection.Session) ? route : null;
 
     }
 
-    internal readonly record struct NStudyClientMethodFacts(RpcMethodDescriptor Descriptor, RpcMetricIdentity MetricIdentity);
+    internal readonly record struct PreparedClientMethodFacts(RpcMethodDescriptor Descriptor, RpcMetricIdentity MetricIdentity);
 
-    internal sealed class NStudyPreparationCell
+    internal sealed class ContractPreparationCell
     {
-        private NStudyContractPreparation? _state;
-        private FrozenDictionary<long, NStudyClientMethodFacts>? _methods;
+        private ContractPreparation? _state;
+        private FrozenDictionary<long, PreparedClientMethodFacts>? _methods;
 
-        internal NStudyContractPreparation Get() => LazyInitializer.EnsureInitialized(ref _state);
+        internal ContractPreparation Get() => LazyInitializer.EnsureInitialized(ref _state);
 
         // Only a not-yet-published replacement cell receives these dormant receipts.
-        internal void InheritResumeReceipts(NStudyPreparationCell previous)
+        internal void InheritResumeReceipts(ContractPreparationCell previous)
             => _state = Volatile.Read(ref previous._state)?.CreateDormantResumeLineage();
 
-        internal FrozenDictionary<long, NStudyClientMethodFacts> GetMethods(SharpLinkGeneratedContractDescriptor contract)
+        internal FrozenDictionary<long, PreparedClientMethodFacts> GetMethods(SharpLinkGeneratedContractDescriptor contract)
             => Volatile.Read(ref _methods) ?? PublishMethods(contract);
 
-        private FrozenDictionary<long, NStudyClientMethodFacts> PublishMethods(SharpLinkGeneratedContractDescriptor contract)
+        private FrozenDictionary<long, PreparedClientMethodFacts> PublishMethods(SharpLinkGeneratedContractDescriptor contract)
         {
-            var methods = new Dictionary<long, NStudyClientMethodFacts>(contract.Methods.Count);
+            var methods = new Dictionary<long, PreparedClientMethodFacts>(contract.Methods.Count);
             foreach (var method in contract.Methods)
             {
                 if (!methods.TryAdd(method.MethodId, new(method.Invocation, new RpcMetricIdentity(method.Invocation))))
@@ -212,24 +212,24 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    internal sealed class NStudyContractPreparation
+    internal sealed class ContractPreparation
     {
         internal const int MaximumCohortSize = 64;
         internal readonly Lock Gate = new();
-        internal NStudyPreparedSite? Ready;
-        internal NStudyPreparedSite? BalancedReady;
+        internal PreparedBindingSite? Ready;
+        internal PreparedBindingSite? BalancedReady;
         internal PrepareOperation? InFlight;
         private HashSet<ClientConnection>? _coordinating;
         // Old local-generation membership is evidence for negotiation, not a
         // callable site. These snapshots contain only value receipts and weak references.
-        private NStudyPreparedSite? _priorPinned;
-        private List<NStudyPreparedRoute>? _priorCohort;
+        private PreparedBindingSite? _priorPinned;
+        private List<PreparedRoute>? _priorCohort;
 
         // Under Gate. An ordinary Prepare remains exclusive, but distinct
         // physical sessions may each resume a member of the published cohort.
         internal bool Coordinating => _coordinating is { Count: > 0 };
 
-        internal bool TryReserveResume(ClientConnection connection, NStudyAck source,
+        internal bool TryReserveResume(ClientConnection connection, ContractBindAck source,
             bool soleReadyConnection, out bool establishPin)
         {
             establishPin = false;
@@ -252,20 +252,20 @@ internal sealed partial class SharpLinkClient
             return (_coordinating ??= []).Add(connection);
         }
 
-        internal void PublishResume(ClientConnection connection, NStudyAck source, NStudyPreparedRoute resumed, bool establishPin)
+        internal void PublishResume(ClientConnection connection, ContractBindAck source, PreparedRoute resumed, bool establishPin)
         {
-            var pinned = establishPin ? new NStudyPreparedSite(resumed) : Ready?.ResumeReceipt(connection, source, resumed);
+            var pinned = establishPin ? new PreparedBindingSite(resumed) : Ready?.ResumeReceipt(connection, source, resumed);
             var balanced = BalancedReady?.ResumeReceipt(connection, source, resumed);
             if (Ready is null && _priorPinned?.ContainsReceipt(connection, source) == true)
                 pinned = new(resumed);
             var inheritedIndex = FindPriorCohortReceipt(connection, source);
             if (inheritedIndex >= 0)
             {
-                balanced ??= BalancedReady?.AppendApprovedMember(resumed) ?? new NStudyPreparedSite([resumed]);
+                balanced ??= BalancedReady?.AppendApprovedMember(resumed) ?? new PreparedBindingSite([resumed]);
                 _priorCohort!.RemoveAt(inheritedIndex);
             }
             if (pinned is null && balanced is null)
-                throw NStudyPreparedSite.Unavailable();
+                throw PreparedBindingSite.Unavailable();
             if (pinned is not null)
             {
                 _priorPinned = null;
@@ -277,10 +277,10 @@ internal sealed partial class SharpLinkClient
 
         internal void ReleaseResume(ClientConnection connection) => _coordinating!.Remove(connection);
 
-        private int FindPriorCohortReceipt(ClientConnection connection, NStudyAck source)
+        private int FindPriorCohortReceipt(ClientConnection connection, ContractBindAck source)
             => _priorCohort?.FindIndex(route => route.MatchesReceipt(connection, source)) ?? -1;
 
-        internal void PublishPrepared(NStudyPreparedSite ready)
+        internal void PublishPrepared(PreparedBindingSite ready)
         {
             if (ready.IsBalanced)
             {
@@ -294,12 +294,12 @@ internal sealed partial class SharpLinkClient
             }
         }
 
-        internal NStudyContractPreparation? CreateDormantResumeLineage()
+        internal ContractPreparation? CreateDormantResumeLineage()
         {
             lock (Gate)
             {
                 var pinned = Ready ?? _priorPinned;
-                List<NStudyPreparedRoute>? cohort = null;
+                List<PreparedRoute>? cohort = null;
                 if (BalancedReady is not null || _priorCohort is { Count: > 0 })
                 {
                     cohort = _priorCohort is null ? [] : new(_priorCohort);
@@ -311,53 +311,53 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    internal sealed class PrepareOperation(ClientConnection? connection, NStudyObservedTarget? observation, ClientConnection[]? cohort)
+    internal sealed class PrepareOperation(ClientConnection? connection, ObservedVersionTarget? observation, ClientConnection[]? cohort)
     {
         internal ClientConnection? FixedConnection { get; } = connection;
-        internal NStudyObservedTarget? Observation { get; } = observation;
+        internal ObservedVersionTarget? Observation { get; } = observation;
         internal ClientConnection[]? Cohort { get; } = cohort;
-        internal TaskCompletionSource<NStudyPreparedSite> Completion { get; } =
+        internal TaskCompletionSource<PreparedBindingSite> Completion { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
-    internal class NStudyContractSite : IRpcContractChannel
+    internal class PreparedContractSite : IRpcContractChannel
     {
         private readonly SharpLinkClient _client;
         private readonly ClientProxyRegistration _registration;
         private readonly RpcHash128 _hash;
         private readonly SharpLinkMetadata? _metadata;
-        private readonly NStudyContractPreparation _preparation;
+        private readonly ContractPreparation _preparation;
         private readonly bool _balancePreparedEndpoints;
-        private readonly FrozenDictionary<long, NStudyClientMethodFacts> _methods;
+        private readonly FrozenDictionary<long, PreparedClientMethodFacts> _methods;
 
-        internal NStudyContractSite(SharpLinkClient client, ClientProxyRegistration registration,
-            SharpLinkMetadata? metadata, NStudyContractPreparation preparation, bool balancePreparedEndpoints = false)
+        internal PreparedContractSite(SharpLinkClient client, ClientProxyRegistration registration,
+            SharpLinkMetadata? metadata, ContractPreparation preparation, bool balancePreparedEndpoints = false)
         {
             _client = client;
             _registration = registration;
-            _hash = registration.NStudyAssemblyHash;
+            _hash = registration.AssemblyFingerprint;
             _metadata = metadata;
             _preparation = preparation;
             _balancePreparedEndpoints = balancePreparedEndpoints;
-            _methods = registration.NStudyPreparation.GetMethods(registration.Descriptor);
+            _methods = registration.ContractPreparationState.GetMethods(registration.Descriptor);
         }
 
         public IRpcRuntimeContext RuntimeContext => _client.RuntimeContext;
         internal IRpcCodec<TValue> GetCodec<TValue>() => _registration.Codecs.GetCodec<TValue>();
-        internal Func<NStudyAck, CancellationToken, ValueTask>? BeforePublishingPreparationForTests { get; set; }
+        internal Func<ContractBindAck, CancellationToken, ValueTask>? BeforePublishingPreparationForTests { get; set; }
 
-        internal ValueTask<NStudyAck> PrepareAsync(TimeSpan timeout, CancellationToken cancellationToken)
+        internal ValueTask<ContractBindAck> PrepareAsync(TimeSpan timeout, CancellationToken cancellationToken)
             => PrepareAsync(timeout, cancellationToken, null);
 
         async ValueTask IRpcContractChannel.PrepareAsync(TimeSpan timeout, CancellationToken cancellationToken)
             => _ = await PrepareAsync(timeout, cancellationToken).ConfigureAwait(false);
 
-        internal ValueTask<NStudyAck> PrepareExactAsync(NStudyObservedTarget observed, TimeSpan timeout,
+        internal ValueTask<ContractBindAck> PrepareExactAsync(ObservedVersionTarget observed, TimeSpan timeout,
             CancellationToken cancellationToken)
             => PrepareAsync(timeout, cancellationToken, observed);
 
-        private ValueTask<NStudyAck> PrepareAsync(TimeSpan timeout, CancellationToken cancellationToken,
-            NStudyObservedTarget? observed)
+        private ValueTask<ContractBindAck> PrepareAsync(TimeSpan timeout, CancellationToken cancellationToken,
+            ObservedVersionTarget? observed)
         {
             ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
             ArgumentOutOfRangeException.ThrowIfGreaterThan(timeout, SharpLinkTimer.MaximumDelay);
@@ -369,17 +369,17 @@ internal sealed partial class SharpLinkClient
             {
                 if (observed is not null)
                     throw new NotSupportedException("An exact observed registration names one physical Session, not a cohort.");
-                cohort = _client.CaptureNStudyReadyConnections();
+                cohort = _client.CaptureReadyPreparationConnections();
                 if (cohort.Length == 0)
-                    throw NStudyPreparedSite.Unavailable();
-                if (cohort.Length > NStudyContractPreparation.MaximumCohortSize)
+                    throw PreparedBindingSite.Unavailable();
+                if (cohort.Length > ContractPreparation.MaximumCohortSize)
                     throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Too many Ready Sessions for one prepared cohort.");
             }
             // Only the shared operation leader consults a cluster endpoint selector. Reusing a
             // live Ready site must not consult it again, even if the ranking policy changes.
-            var connection = observed is not null ? _client.RequireSingleNStudyConnection() : null;
+            var connection = observed is not null ? _client.RequireSingleVersionConnection() : null;
             if (observed is { } exact && (exact.Contract != _registration.Descriptor.ContractId ||
-                exact.Hash != _hash || exact.Target == default || !connection!.Session.HasNStudyAuthority(exact.Authority)))
+                exact.Hash != _hash || exact.Target == default || !connection!.Session.HasVersionSessionAuthority(exact.Authority)))
                 throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition,
                     "The observed registration does not belong to this contract and physical Session.");
             if (ReadPrepared() is { } current && CanReuse(current, connection, observed, cohort))
@@ -388,15 +388,15 @@ internal sealed partial class SharpLinkClient
             return AwaitPreparationAsync(connection, deadline, cancellationToken, observed, cohort);
         }
 
-        private async ValueTask<NStudyAck> AwaitPreparationAsync(ClientConnection? connection, RpcDeadline deadline,
-            CancellationToken cancellationToken, NStudyObservedTarget? observed, ClientConnection[]? cohort)
+        private async ValueTask<ContractBindAck> AwaitPreparationAsync(ClientConnection? connection, RpcDeadline deadline,
+            CancellationToken cancellationToken, ObservedVersionTarget? observed, ClientConnection[]? cohort)
         {
-            _client.ReserveNStudyPrepareWaiter();
+            _client.ReserveContractPrepareWaiter();
             try
             {
                 PrepareOperation operation;
                 var start = false;
-                NStudyPreparedSite? alreadyReady = null;
+                PreparedBindingSite? alreadyReady = null;
                 lock (_preparation.Gate)
                 {
                     if (ReadPrepared() is { } current && CanReuse(current, connection, observed, cohort))
@@ -406,13 +406,13 @@ internal sealed partial class SharpLinkClient
                     }
                     else if (_preparation.Coordinating)
                     {
-                        throw NStudyPreparedSite.Unavailable();
+                        throw PreparedBindingSite.Unavailable();
                     }
                     else if (_preparation.InFlight is { } pending)
                     {
                         if (!ReferenceEquals(pending.FixedConnection, connection) || pending.Observation != observed ||
                             (pending.Cohort is null) != (cohort is null))
-                            throw NStudyPreparedSite.Unavailable();
+                            throw PreparedBindingSite.Unavailable();
                         operation = pending;
                     }
                     else
@@ -431,7 +431,7 @@ internal sealed partial class SharpLinkClient
                 var remaining = deadline.GetRemaining(clock);
                 if (remaining <= TimeSpan.Zero)
                     throw CreateDeadlineExceededException();
-                NStudyPreparedSite prepared;
+                PreparedBindingSite prepared;
                 try
                 {
                     prepared = await operation.Completion.Task.WaitAsync(remaining, clock, cancellationToken)
@@ -440,14 +440,14 @@ internal sealed partial class SharpLinkClient
                 catch (TimeoutException) { throw CreateDeadlineExceededException(); }
                 return ConfirmWaiter(prepared, cohort, deadline, cancellationToken);
             }
-            finally { _client.ReturnNStudyPrepareWaiter(); }
+            finally { _client.ReturnContractPrepareWaiter(); }
         }
 
-        private NStudyPreparedSite? ReadPrepared() => _balancePreparedEndpoints
+        private PreparedBindingSite? ReadPrepared() => _balancePreparedEndpoints
             ? Volatile.Read(ref _preparation.BalancedReady) : Volatile.Read(ref _preparation.Ready);
 
-        private static bool CanReuse(NStudyPreparedSite prepared, ClientConnection? expected,
-            NStudyObservedTarget? observed, ClientConnection[]? cohort)
+        private static bool CanReuse(PreparedBindingSite prepared, ClientConnection? expected,
+            ObservedVersionTarget? observed, ClientConnection[]? cohort)
         {
             if (cohort is not null)
             {
@@ -461,7 +461,7 @@ internal sealed partial class SharpLinkClient
                 connection.CanAcceptCalls && prepared.Find(connection) is not null;
         }
 
-        private NStudyAck ConfirmWaiter(NStudyPreparedSite prepared, ClientConnection[]? cohort, RpcDeadline deadline,
+        private ContractBindAck ConfirmWaiter(PreparedBindingSite prepared, ClientConnection[]? cohort, RpcDeadline deadline,
             CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -471,12 +471,12 @@ internal sealed partial class SharpLinkClient
             if (cohort is not null)
             {
                 foreach (var peer in cohort)
-                    if (prepared.Find(peer) is null || !_client.IsNStudyPreparationConnectionCurrent(peer))
-                        throw NStudyPreparedSite.Unavailable();
+                    if (prepared.Find(peer) is null || !_client.IsPreparationConnectionCurrent(peer))
+                        throw PreparedBindingSite.Unavailable();
             }
             else if (!prepared.TryGetConnection(out var connection) || prepared.Find(connection) is null ||
-                     !_client.IsNStudyPreparationConnectionCurrent(connection))
-                throw NStudyPreparedSite.Unavailable();
+                     !_client.IsPreparationConnectionCurrent(connection))
+                throw PreparedBindingSite.Unavailable();
             return prepared.Ack;
         }
 
@@ -502,11 +502,11 @@ internal sealed partial class SharpLinkClient
 
         private async Task RunPreparationAsync(PrepareOperation operation)
         {
-            NStudyPreparedSite? ready = null;
+            PreparedBindingSite? ready = null;
             Exception? failure = null;
             var clock = _client._runtimeContext.TimeProvider;
-            var deadline = RpcDeadline.Create(RpcSession.NStudyTimeout, clock);
-            using var timer = new CancellationTokenSource(RpcSession.NStudyTimeout, clock);
+            var deadline = RpcDeadline.Create(RpcSession.ContractBindingTimeout, clock);
+            using var timer = new CancellationTokenSource(RpcSession.ContractBindingTimeout, clock);
             try
             {
                 using var budget = CancellationTokenSource.CreateLinkedTokenSource(timer.Token, _client._shutdownCts.Token);
@@ -518,10 +518,10 @@ internal sealed partial class SharpLinkClient
                 }
                 else
                 {
-                    var connection = operation.FixedConnection ?? _client.SelectNStudyPreparationConnection();
+                    var connection = operation.FixedConnection ?? _client.SelectPreparationConnection();
                     var route = operation.Observation is null ? FindExistingRoute(connection) : null;
                     route ??= await PreparePhysicalAsync(connection, operation.Observation, deadline, ct).ConfigureAwait(false);
-                    ready = new NStudyPreparedSite(route);
+                    ready = new PreparedBindingSite(route);
                 }
             }
             catch (OperationCanceledException) when (timer.IsCancellationRequested)
@@ -536,14 +536,14 @@ internal sealed partial class SharpLinkClient
             finally { FinishPreparation(operation, ready, failure); }
         }
 
-        private NStudyPreparedRoute? FindExistingRoute(ClientConnection connection) =>
+        private PreparedRoute? FindExistingRoute(ClientConnection connection) =>
             Volatile.Read(ref _preparation.Ready)?.Find(connection) ??
             Volatile.Read(ref _preparation.BalancedReady)?.Find(connection);
 
-        private async Task<NStudyPreparedSite> PrepareCohortAsync(ClientConnection[] peers, RpcDeadline deadline, CancellationToken ct)
+        private async Task<PreparedBindingSite> PrepareCohortAsync(ClientConnection[] peers, RpcDeadline deadline, CancellationToken ct)
         {
-            var routes = new NStudyPreparedRoute[peers.Length];
-            var installed = new List<(ClientConnection Peer, NStudyPreparedRoute Route)>();
+            var routes = new PreparedRoute[peers.Length];
+            var installed = new List<(ClientConnection Peer, PreparedRoute Route)>();
             try
             {
                 for (var i = 0; i < peers.Length; i++)
@@ -563,9 +563,9 @@ internal sealed partial class SharpLinkClient
                 if (deadline.IsExpired(_client._runtimeContext.TimeProvider))
                     throw CreateDeadlineExceededException();
                 for (var i = 0; i < peers.Length; i++)
-                    if (!routes[i].IsReadyOn(peers[i]) || !_client.IsNStudyPreparationConnectionCurrent(peers[i]))
-                        throw NStudyPreparedSite.Unavailable();
-                return new NStudyPreparedSite(routes);
+                    if (!routes[i].IsReadyOn(peers[i]) || !_client.IsPreparationConnectionCurrent(peers[i]))
+                        throw PreparedBindingSite.Unavailable();
+                return new PreparedBindingSite(routes);
             }
             catch
             {
@@ -577,28 +577,28 @@ internal sealed partial class SharpLinkClient
             }
         }
 
-        private async ValueTask<NStudyPreparedRoute> PreparePhysicalAsync(ClientConnection connection,
-            NStudyObservedTarget? observation, RpcDeadline deadline, CancellationToken operationToken)
+        private async ValueTask<PreparedRoute> PreparePhysicalAsync(ClientConnection connection,
+            ObservedVersionTarget? observation, RpcDeadline deadline, CancellationToken operationToken)
         {
             var contract = _registration.Descriptor.ContractId;
             var session = connection.Session;
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(operationToken, session.LifetimeToken);
             var ct = budget.Token;
-            var bound = default(NStudyAck);
+            var bound = default(ContractBindAck);
             try
             {
                 EnsureLocalReady();
                 ct.ThrowIfCancellationRequested();
-                if (!_client.IsNStudyPreparationConnectionCurrent(connection))
-                    throw NStudyPreparedSite.Unavailable();
+                if (!_client.IsPreparationConnectionCurrent(connection))
+                    throw PreparedBindingSite.Unavailable();
                 // Exact observations bypass only the broadcast manifest, not the peer's registry gate.
                 if (observation is null)
-                    _client.ValidateNStudyRemoteContractOn(_registration, session);
-                var ack = await session.PrepareNStudyBindAsync(new NStudyBind(contract, _hash,
+                    _client.ValidateRemoteContractOnConnection(_registration, session);
+                var ack = await session.PrepareContractBindingAsync(new ContractBind(contract, _hash,
                     observation?.Target ?? default), ct).ConfigureAwait(false);
-                if (ack.Status == NStudyBindStatus.Full)
+                if (ack.Status == ContractBindStatus.Full)
                     throw CreatePreparedBindingCapacityError();
-                if (ack.Status != NStudyBindStatus.Bound)
+                if (ack.Status != ContractBindStatus.Bound)
                     throw new SharpLinkException(SharpLinkErrorCode.Unavailable, $"Private Bind outcome: {ack.Status}.");
                 bound = ack;
                 if (BeforePublishingPreparationForTests is { } beforePublish)
@@ -607,11 +607,11 @@ internal sealed partial class SharpLinkClient
                 if (deadline.IsExpired(_client._runtimeContext.TimeProvider))
                     throw CreateDeadlineExceededException();
                 EnsureLocalReady();
-                var route = session.CaptureNStudyRoute(contract);
+                var route = session.CapturePreparedRoute(contract);
                 if (route.Token != bound.BindingId || route.Target != bound.Target || route.Hash != _hash ||
-                    !route.IsOpenOn(session) || !_client.IsNStudyPreparationConnectionCurrent(connection))
-                    throw NStudyPreparedSite.Unavailable();
-                return new NStudyPreparedRoute(connection, route, bound);
+                    !route.IsOpenOn(session) || !_client.IsPreparationConnectionCurrent(connection))
+                    throw PreparedBindingSite.Unavailable();
+                return new PreparedRoute(connection, route, bound);
             }
             catch
             {
@@ -620,22 +620,22 @@ internal sealed partial class SharpLinkClient
             }
         }
 
-        private async ValueTask ReleaseFailedPreparationAsync(RpcSession session, NStudyAck bound)
+        private async ValueTask ReleaseFailedPreparationAsync(RpcSession session, ContractBindAck bound)
         {
             var contract = _registration.Descriptor.ContractId;
-            if (bound.BindingId == 0 || !session.HasNStudyBinding(contract, bound.BindingId))
+            if (bound.BindingId == 0 || !session.HasPreparedBinding(contract, bound.BindingId))
                 return;
             // Once a grant is installed its cleanup belongs to the Session, not to the
             // already-failed caller. Release has its own send deadline.
-            try { await session.ReleaseNStudyBindingAsync(contract, session.LifetimeToken, bound.BindingId).ConfigureAwait(false); }
+            try { await session.ReleasePreparedBindingAsync(contract, session.LifetimeToken, bound.BindingId).ConfigureAwait(false); }
             catch (Exception cleanup) when (cleanup is not OutOfMemoryException and not StackOverflowException)
             {
-                if (session.HasNStudyBinding(contract, bound.BindingId))
+                if (session.HasPreparedBinding(contract, bound.BindingId))
                     session.NotifyDisconnected(cleanup);
             }
         }
 
-        private void FinishPreparation(PrepareOperation operation, NStudyPreparedSite? ready, Exception? error)
+        private void FinishPreparation(PrepareOperation operation, PreparedBindingSite? ready, Exception? error)
         {
             lock (_preparation.Gate)
             {
@@ -654,19 +654,19 @@ internal sealed partial class SharpLinkClient
             if (_client._shutdownCts.IsCancellationRequested || _client.DialPhase == ClientDialPhase.Stopped)
                 throw CreateConnectionClosedException("Client is not accepting new calls.");
             if (_registration.Module is { State: not SharpLinkDynamicModuleState.Running })
-                throw NStudyPreparedSite.Unavailable();
+                throw PreparedBindingSite.Unavailable();
         }
 
         internal ManualUnary BindUnary(long methodId) => new(this, FindMethod(methodId, RpcMethodKind.Unary));
 
-        private NStudyClientMethodFacts FindMethod(long methodId, RpcMethodKind kind)
+        private PreparedClientMethodFacts FindMethod(long methodId, RpcMethodKind kind)
         {
             if (_methods.TryGetValue(methodId, out var method) && method.Descriptor.Kind == kind)
                 return method;
             throw new ArgumentOutOfRangeException(nameof(methodId), $"No such local generated {kind} method.");
         }
 
-        internal sealed class ManualUnary(NStudyContractSite site, NStudyClientMethodFacts method)
+        internal sealed class ManualUnary(PreparedContractSite site, PreparedClientMethodFacts method)
         {
             internal ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(in TRequest request,
                 IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
@@ -674,7 +674,7 @@ internal sealed partial class SharpLinkClient
                 => site.InvokeUnary(method, request, requestCodec, responseCodec, metadata, cancellationToken);
         }
 
-        private NStudyClientMethodFacts ValidateMethod(RpcMethodDescriptor method)
+        private PreparedClientMethodFacts ValidateMethod(RpcMethodDescriptor method)
         {
             if (!_methods.TryGetValue(method.MethodId, out var canonical) || canonical.Descriptor != method)
                 throw new ArgumentException("The method does not match the local contract's generated declaration.", nameof(method));
@@ -695,7 +695,7 @@ internal sealed partial class SharpLinkClient
             return InvokeUnary(ValidateMethod(method), request, requestCodec, responseCodec, metadata, cancellationToken, in parent);
         }
 
-        private ValueTask<TResponse> InvokeUnary<TRequest, TResponse>(NStudyClientMethodFacts facts,
+        private ValueTask<TResponse> InvokeUnary<TRequest, TResponse>(PreparedClientMethodFacts facts,
             in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
             SharpLinkMetadata? metadata, CancellationToken cancellationToken, in SharpLinkCallContextValue parent = default)
         {
@@ -713,7 +713,7 @@ internal sealed partial class SharpLinkClient
             IRpcCodec<TRequest> codec, in TStreams streams, SharpLinkMetadata? metadata, CancellationToken ct)
             => InvokeOneWay(ValidateMethod(method), request, codec, streams, metadata, ct);
 
-        private ValueTask InvokeOneWay<TRequest, TStreams>(NStudyClientMethodFacts facts, in TRequest request,
+        private ValueTask InvokeOneWay<TRequest, TStreams>(PreparedClientMethodFacts facts, in TRequest request,
             IRpcCodec<TRequest> codec, in TStreams streams, SharpLinkMetadata? metadata, CancellationToken ct)
             where TStreams : struct, IRpcClientStreamWriter
         {
@@ -726,12 +726,12 @@ internal sealed partial class SharpLinkClient
                 : _client.InvokeOneWay(method, request, codec, streams, metadata ?? _metadata, ct, prepared, facts.MetricIdentity);
         }
 
-        private NStudyPreparedSite CaptureSiteForCall(RpcMethodDescriptor method, RpcMethodKind kind)
+        private PreparedBindingSite CaptureSiteForCall(RpcMethodDescriptor method, RpcMethodKind kind)
         {
             if (method.ContractId != _registration.Descriptor.ContractId || method.Kind != kind)
                 throw new InvalidOperationException("The method does not use this private contract receiver.");
             // Capture once even when no binding exists. A later Prepare affects only new calls.
-            return ReadPrepared() ?? NStudyPreparedSite.Unprepared;
+            return ReadPrepared() ?? PreparedBindingSite.Unprepared;
         }
 
         ValueTask<TResponse> IRpcContractChannel.InvokeClientStreamingAsync<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
@@ -739,7 +739,7 @@ internal sealed partial class SharpLinkClient
             SharpLinkMetadata? metadata, CancellationToken ct)
             => InvokeClientStream(ValidateMethod(method), request, codec, responseCodec, streams, metadata, ct);
 
-        private ValueTask<TResponse> InvokeClientStream<TRequest, TResponse, TStreams>(NStudyClientMethodFacts facts,
+        private ValueTask<TResponse> InvokeClientStream<TRequest, TResponse, TStreams>(PreparedClientMethodFacts facts,
             in TRequest request, IRpcCodec<TRequest> codec, IRpcCodec<TResponse> responseCodec, in TStreams streams,
             SharpLinkMetadata? metadata, CancellationToken ct)
             where TStreams : struct, IRpcClientStreamWriter
@@ -759,7 +759,7 @@ internal sealed partial class SharpLinkClient
             SharpLinkMetadata? metadata, CancellationToken ct)
             => InvokeServerStream(ValidateMethod(method), request, codec, responseCodec, metadata, ct);
 
-        private IAsyncEnumerable<TResponse> InvokeServerStream<TRequest, TResponse>(NStudyClientMethodFacts facts,
+        private IAsyncEnumerable<TResponse> InvokeServerStream<TRequest, TResponse>(PreparedClientMethodFacts facts,
             in TRequest request, IRpcCodec<TRequest> codec, IRpcCodec<TResponse> responseCodec,
             SharpLinkMetadata? metadata, CancellationToken ct)
         {
@@ -774,7 +774,7 @@ internal sealed partial class SharpLinkClient
             SharpLinkMetadata? metadata, CancellationToken ct)
             => InvokeDuplex(ValidateMethod(method), request, codec, responseCodec, streams, metadata, ct);
 
-        private IAsyncEnumerable<TResponse> InvokeDuplex<TRequest, TResponse, TStreams>(NStudyClientMethodFacts facts,
+        private IAsyncEnumerable<TResponse> InvokeDuplex<TRequest, TResponse, TStreams>(PreparedClientMethodFacts facts,
             in TRequest request, IRpcCodec<TRequest> codec, IRpcCodec<TResponse> responseCodec, in TStreams streams,
             SharpLinkMetadata? metadata, CancellationToken ct)
             where TStreams : struct, IRpcClientStreamWriter
@@ -785,10 +785,10 @@ internal sealed partial class SharpLinkClient
                 codec, responseCodec, streams, metadata ?? _metadata, ct, prepared, facts.MetricIdentity);
         }
     }
-    internal sealed class NStudyContractSite<T> : NStudyContractSite where T : IService
+    internal sealed class PreparedContractSite<T> : PreparedContractSite where T : IService
     {
-        internal NStudyContractSite(SharpLinkClient client, ClientProxyRegistration registration,
-            SharpLinkMetadata? metadata, NStudyContractPreparation preparation, bool balancePreparedEndpoints = false)
+        internal PreparedContractSite(SharpLinkClient client, ClientProxyRegistration registration,
+            SharpLinkMetadata? metadata, ContractPreparation preparation, bool balancePreparedEndpoints = false)
             : base(client, registration, metadata, preparation, balancePreparedEndpoints)
             => Service = (T)registration.Descriptor.ProxyFactory(this, registration.Codecs);
 

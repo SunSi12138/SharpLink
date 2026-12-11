@@ -44,8 +44,8 @@ public sealed class SharpLinkClientOneWayTimeBudgetTests
             metadata: null,
             cancellationToken: default, prepared).AsTask();
 
-        var sent = await transport.Connection.WaitForSentFrame(NStudyWire.OneWayInputRequest).WaitAsync(TimeSpan.FromSeconds(5));
-        Ensure(NStudyWire.ReadOneWayInputCount(new ReadOnlySequence<byte>(sent.Payload)) == 1,
+        var sent = await transport.Connection.WaitForSentFrame(ContractBindingWire.OneWayInputRequest).WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(ContractBindingWire.ReadOneWayInputCount(new ReadOnlySequence<byte>(sent.Payload)) == 1,
             "the bound OneWay request must declare its owned input stream");
         Ensure(ReadTimeBudget(sent) == TimeSpan.FromSeconds(5),
             "the wire TimeBudget must be the remaining sampled once when the frame is created");

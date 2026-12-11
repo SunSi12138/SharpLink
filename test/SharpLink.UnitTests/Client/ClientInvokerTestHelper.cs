@@ -47,19 +47,19 @@ internal static class ClientInvokerTestHelper
         HasMethodTimeout: false,
         MethodTimeout: null);
 
-    internal static Task<SharpLinkClient.NStudyPreparedSite> PrepareAsync(
+    internal static Task<SharpLinkClient.PreparedBindingSite> PrepareAsync(
         SharpLinkClient client, params TestClientTransportFactory[] transports)
         => PrepareConnectionsAsync(client, Array.ConvertAll(transports, factory => factory.Connection), transports.Length > 1);
 
-    internal static Task<SharpLinkClient.NStudyPreparedSite> PrepareAsync(
+    internal static Task<SharpLinkClient.PreparedBindingSite> PrepareAsync(
         SharpLinkClient client, TestTransportConnection transport)
         => PrepareConnectionsAsync(client, [transport], balance: false);
 
-    internal static Task<SharpLinkClient.NStudyPreparedSite> PrepareCohortAsync(
+    internal static Task<SharpLinkClient.PreparedBindingSite> PrepareCohortAsync(
         SharpLinkClient client, params TestTransportConnection[] transports)
         => PrepareConnectionsAsync(client, transports, balance: true);
 
-    internal static async Task<SharpLinkClient.NStudyPreparedSite> PreparePublishedAsync(
+    internal static async Task<SharpLinkClient.PreparedBindingSite> PreparePublishedAsync(
         SharpLinkClient client, TestTransportConnection transport, TimeSpan timeout)
     {
         // SessionRefresh's fixed-pool cut hook runs before the Ready snapshot is published.
@@ -73,13 +73,13 @@ internal static class ClientInvokerTestHelper
         return new(await transport.BindInvocationRouteAsync(connection, FixtureContractId));
     }
 
-    private static async Task<SharpLinkClient.NStudyPreparedSite> PrepareConnectionsAsync(
+    private static async Task<SharpLinkClient.PreparedBindingSite> PrepareConnectionsAsync(
         SharpLinkClient client, TestTransportConnection[] transports, bool balance)
     {
         if (transports.Length == 0)
             throw new ArgumentException("Specify the connected test transport(s) to prepare.", nameof(transports));
         var ready = CaptureReady(client);
-        var routes = new SharpLinkClient.NStudyPreparedRoute[transports.Length];
+        var routes = new SharpLinkClient.PreparedRoute[transports.Length];
         for (var i = 0; i < transports.Length; i++)
         {
             var transport = transports[i];
@@ -91,7 +91,7 @@ internal static class ClientInvokerTestHelper
     }
 
     private static readonly MethodInfo SCaptureReady = typeof(SharpLinkClient).GetMethod(
-        "CaptureNStudyReadyConnections", BindingFlags.Instance | BindingFlags.NonPublic)
+        "CaptureReadyPreparationConnections", BindingFlags.Instance | BindingFlags.NonPublic)
         ?? throw new InvalidOperationException("The client ready-connection snapshot is unavailable.");
 
     private static ClientConnection[] CaptureReady(SharpLinkClient client)
@@ -102,7 +102,7 @@ internal static class ClientInvokerTestHelper
 
     public static ValueTask<int> InvokeUnaryAsync(
         SharpLinkClient client,
-        SharpLinkClient.NStudyPreparedSite prepared,
+        SharpLinkClient.PreparedBindingSite prepared,
         SharpLinkMetadata? metadata = null,
         CancellationToken cancellationToken = default)
     {
@@ -119,7 +119,7 @@ internal static class ClientInvokerTestHelper
 
     public static ValueTask<int> InvokeIdempotentUnaryAsync(
         SharpLinkClient client,
-        SharpLinkClient.NStudyPreparedSite prepared,
+        SharpLinkClient.PreparedBindingSite prepared,
         SharpLinkMetadata? metadata = null,
         CancellationToken cancellationToken = default)
     {
@@ -135,7 +135,7 @@ internal static class ClientInvokerTestHelper
     }
 
     public static ValueTask InvokeOneWayAsync(
-        SharpLinkClient client, SharpLinkClient.NStudyPreparedSite prepared)
+        SharpLinkClient client, SharpLinkClient.PreparedBindingSite prepared)
     {
         var request = default(RpcEmptyRequest);
         var streams = default(RpcNoClientStreams);
@@ -151,7 +151,7 @@ internal static class ClientInvokerTestHelper
 
     public static IAsyncEnumerable<int> InvokeServerStreaming(
         SharpLinkClient client,
-        SharpLinkClient.NStudyPreparedSite prepared,
+        SharpLinkClient.PreparedBindingSite prepared,
         CancellationToken cancellationToken = default)
     {
         var request = default(RpcEmptyRequest);

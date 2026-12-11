@@ -7,7 +7,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     [Arguments("tcp")]
     [Arguments("shared-memory")]
     public Task NStudyExpiredAuthenticatedCallDoesNotActivateTheService(string transport)
-        => WithNStudyCoordinationPeersAsync(transport, NStudyCoordinationMode.Manual, twoPeers: false,
+        => WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
             VerifyNStudyAuthenticationExpiryAsync,
             configureServer: builder => builder.UseAuthenticator(SharpLinkAuthenticator.CreateServer((request, _) =>
                 ValueTask.FromResult(request.Payload.Span.SequenceEqual(NStudyAuthenticationPayload)
@@ -37,7 +37,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
         var count = NStudyCount(originalType, "Created");
         Ensure(count == 0 && observe.Calls == 0 &&
-               session.CaptureNStudyBinding(b.Contract) == b.BindingId &&
+               session.CapturePreparedBinding(b.Contract) == b.BindingId &&
                ReferenceEquals(NStudyClientSession(client), session),
             $"credential expiry must reject before creating the original service or running an interceptor (created={count})");
         trace.Record("ExpiredAuthenticatedCallRefusesBeforeCreatingTheOriginalService", binding, b);

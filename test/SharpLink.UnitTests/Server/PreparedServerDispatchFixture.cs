@@ -19,7 +19,7 @@ internal sealed class PreparedServerDispatchFixture
         ProtocolV2FrameFlags flags, ReadOnlySequence<byte> payload,
         StripedLongMap<ServerCallCancellationState> calls, CancellationToken serverLoopToken,
         AdmissionProgram? program, ServerRequestEnvelope request, in SharpLinkServer.DispatchPreparation preparation,
-        NStudyServerBindings.Use binding, int declaredClientStreamCount,
+        ServerPreparedBindings.Use binding, int declaredClientStreamCount,
         ServerCallCancellationState? admittedCallState, bool admissionGranted, int admittedClientStreamCount,
         ServerRetainedAdmissionPayload? retainedPayload);
 
@@ -40,7 +40,7 @@ internal sealed class PreparedServerDispatchFixture
             throw new InvalidOperationException("The fixture does not expose its expected method.");
 
         PrepareRegistration(registration, prepared.Descriptor);
-        if (!connection.NStudyBindings.TryInstall(registration, out _binding))
+        if (!connection.PreparedBindings.TryInstall(registration, out _binding))
             throw new InvalidOperationException("The fixture could not install its prepared Session binding.");
     }
 
@@ -51,7 +51,7 @@ internal sealed class PreparedServerDispatchFixture
             [new("Invoke", "test", "test", "fixture", method)],
             static (_, _) => throw new NotSupportedException("A server-only fixture has no proxy."),
             _ => registration.Stub);
-        registration.PrepareNStudyMethods(new FixtureManifest(contract), contract);
+        registration.PrepareContractMethods(new FixtureManifest(contract), contract);
     }
 
     internal Task Dispatch(long requestId, ProtocolV2FrameFlags flags = ProtocolV2FrameFlags.None,
@@ -76,7 +76,7 @@ internal sealed class PreparedServerDispatchFixture
     // real binding for that test and retains it through completion, as the request entry does.
     internal async ValueTask DispatchOneWayInsideCallerScope(long requestId)
     {
-        var preparation = _connection.NStudyBindings.BorrowDispatch(_binding, _methodId, out var use);
+        var preparation = _connection.PreparedBindings.BorrowDispatch(_binding, _methodId, out var use);
         using (use)
         {
             if (!preparation.IsBound || !preparation.HasMethod)

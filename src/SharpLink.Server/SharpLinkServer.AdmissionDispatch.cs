@@ -12,7 +12,7 @@ internal sealed partial class SharpLinkServer
         AdmissionProgram? admissionProgram,
         ServerRequestEnvelope request,
         in DispatchPreparation preparation,
-        NStudyServerBindings.Use binding,
+        ServerPreparedBindings.Use binding,
         int declaredClientStreamCount,
         ServerCallCancellationState? admittedCallState = null,
         bool admissionGranted = false,
@@ -39,7 +39,7 @@ internal sealed partial class SharpLinkServer
                     DrainRejectedOneWayStreams(session, requestId, declaredClientStreamCount);
                     return ValueTask.CompletedTask;
                 }
-                if (connection.NStudyBindings.IsRetired(request.InterfaceHash))
+                if (connection.PreparedBindings.IsRetired(request.InterfaceHash))
                     return ValueTask.CompletedTask;
                 return TerminateUnresolvableOneWayRequest(session, requestId);
             }

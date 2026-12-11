@@ -48,14 +48,14 @@ internal sealed partial class SharpLinkClient
                 if (method.HasResponsePayload &&
                     (!method.IsIdempotent ||
                      (control.RetryGeneration is { Enabled: true } && !scope.HasActivity &&
-                      !ReferenceEquals(control.SiteForDispatch, NStudyPreparedSite.Unprepared))) &&
+                      !ReferenceEquals(control.SiteForDispatch, PreparedBindingSite.Unprepared))) &&
                     !typeof(TResponse).IsCollectible)
                     return new(ObservePooledUnaryAsync(invocation, scope));
 
                 if (method.HasResponsePayload && method.IsIdempotent && scope.HasAllActivityData &&
                     control.TypedInterceptors is null && unaryLifetime is null &&
                     control.RetryGeneration is { Enabled: true } &&
-                    !ReferenceEquals(control.SiteForDispatch, NStudyPreparedSite.Unprepared) &&
+                    !ReferenceEquals(control.SiteForDispatch, PreparedBindingSite.Unprepared) &&
                     !typeof(TResponse).IsCollectible)
                 {
                     return new(ObservePooledUnaryAsync(invocation, scope), ConsumeObserverBeforeHandoff: true);

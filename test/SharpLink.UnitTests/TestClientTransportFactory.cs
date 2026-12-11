@@ -139,34 +139,34 @@ internal sealed class TestTransportConnection : ITransportConnection
         return InjectFrameAsync(ProtocolV2FrameType.StreamData, ProtocolV2FrameFlags.None, requestId, payload);
     }
 
-    internal async Task<SharpLinkClient.NStudyPreparedSite> PrepareInvocationRouteAsync(
+    internal async Task<SharpLinkClient.PreparedBindingSite> PrepareInvocationRouteAsync(
         ClientConnection connection, long contractId)
         => new(await BindInvocationRouteAsync(connection, contractId));
 
-    internal async Task<SharpLinkClient.NStudyPreparedRoute> BindInvocationRouteAsync(
+    internal async Task<SharpLinkClient.PreparedRoute> BindInvocationRouteAsync(
         ClientConnection connection, long contractId, int bindingSlot = 0)
     {
         var session = connection.Session;
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        var request = new NStudyBind(contractId, new RpcHash128(1, 1), default);
-        var preparing = session.PrepareNStudyBindAsync(request, guard.Token);
-        var sent = await WaitForSentFrame(NStudyWire.Bind).WaitAsync(guard.Token);
-        if (NStudyWire.ReadBind(new ReadOnlySequence<byte>(sent.Payload)) != request)
+        var request = new ContractBind(contractId, new RpcHash128(1, 1), default);
+        var preparing = session.PrepareContractBindingAsync(request, guard.Token);
+        var sent = await WaitForSentFrame(ContractBindingWire.Bind).WaitAsync(guard.Token);
+        if (ContractBindingWire.ReadBind(new ReadOnlySequence<byte>(sent.Payload)) != request)
             throw new InvalidOperationException("The fixture observed a different setup Bind.");
 
-        var ack = new NStudyAck(NStudyBindStatus.Bound, contractId, request.Hash,
-            new NStudyAuthority(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()),
-            NStudyWire.BindingId(bindingSlot, 1), new NStudyTarget(Guid.NewGuid(), 1));
+        var ack = new ContractBindAck(ContractBindStatus.Bound, contractId, request.Hash,
+            new VersionSessionAuthority(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()),
+            ContractBindingWire.BindingId(bindingSlot, 1), new VersionTarget(Guid.NewGuid(), 1));
         using var payload = new PooledByteBufferWriter();
-        NStudyWire.WriteAck(payload, ack);
-        await InjectFrameAsync(NStudyWire.BindAck, ProtocolV2FrameFlags.None, sent.Header.RequestId,
+        ContractBindingWire.WriteAck(payload, ack);
+        await InjectFrameAsync(ContractBindingWire.BindAck, ProtocolV2FrameFlags.None, sent.Header.RequestId,
             payload.WrittenMemory, guard.Token);
         var confirmed = await preparing;
-        var route = session.CaptureNStudyRoute(contractId);
+        var route = session.CapturePreparedRoute(contractId);
         if (confirmed != ack || route.Token != ack.BindingId)
             throw new InvalidOperationException("The fixture did not establish its ordinary bound route.");
         await session.FlushSendQueueAsync(guard.Token);
-        return new SharpLinkClient.NStudyPreparedRoute(connection, route, confirmed);
+        return new SharpLinkClient.PreparedRoute(connection, route, confirmed);
     }
 
     public async Task InjectFrameAsync(

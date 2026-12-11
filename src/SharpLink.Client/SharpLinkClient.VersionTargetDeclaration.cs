@@ -2,25 +2,25 @@ namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkClient
 {
-    internal async Task<NStudyTargetDeclarationReply> DeclareNStudyTargetAsync(Type localContract, CancellationToken ct)
+    internal async Task<WireVersionTargetDeclarationReply> DeclareVersionTargetCoreAsync(Type localContract, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(localContract);
-        RequireNStudyTargetDeclarationsEnabled(ct);
+        RequireVersionTargetDeclarationsEnabled(ct);
         if (!_assemblyRegistry.CaptureProxySnapshot().TryGetValue(localContract, out var registration))
             throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "No actual local dynamic contract for the declaration.");
-        return await DeclareNStudyTargetCoreAsync(registration, ct).ConfigureAwait(false);
+        return await DeclareVersionTargetOnConnectionAsync(registration, ct).ConfigureAwait(false);
     }
 
     internal async ValueTask<SharpLinkVersionDeclarationResult> DeclareVersionTargetAsync(
         RpcLocalContract localContract, CancellationToken ct, SharpLinkVersionConnection? selector = null)
     {
         ArgumentNullException.ThrowIfNull(localContract);
-        RequireNStudyTargetDeclarationsEnabled(ct);
-        var registration = _assemblyRegistry.ResolveNStudyLocalContract(localContract);
-        return NStudyVersionProjection.ToDeclaration(await DeclareNStudyTargetCoreAsync(registration, ct, selector).ConfigureAwait(false));
+        RequireVersionTargetDeclarationsEnabled(ct);
+        var registration = _assemblyRegistry.ResolvePreparedLocalContract(localContract);
+        return VersionCoordinationProjection.ToDeclaration(await DeclareVersionTargetOnConnectionAsync(registration, ct, selector).ConfigureAwait(false));
     }
 
-    private async Task<NStudyTargetDeclarationReply> DeclareNStudyTargetCoreAsync(
+    private async Task<WireVersionTargetDeclarationReply> DeclareVersionTargetOnConnectionAsync(
         ClientProxyRegistration registration, CancellationToken ct, SharpLinkVersionConnection? selector = null)
     {
         if (registration.Module is not { } module || !module.TryAcquire(stream: false, out var use))
@@ -28,24 +28,24 @@ internal sealed partial class SharpLinkClient
 
         using (use)
         {
-            var connection = selector is null ? RequireSingleNStudyConnection() : RequireVersionConnection(selector);
-            var declaration = new NStudyTargetDeclaration(registration.Descriptor.ContractId, registration.NStudyAssemblyHash,
-                new(module.NStudyRegistration, module.NStudyPublication));
-            var reply = await connection.Session.DeclareNStudyTargetAsync(declaration, ct).ConfigureAwait(false);
+            var connection = selector is null ? RequireSingleVersionConnection() : RequireVersionConnection(selector);
+            var declaration = new WireVersionTargetDeclaration(registration.Descriptor.ContractId, registration.AssemblyFingerprint,
+                new(module.VersionRegistration, module.VersionPublication));
+            var reply = await connection.Session.DeclareVersionTargetCoreAsync(declaration, ct).ConfigureAwait(false);
             if ((selector is null
-                    ? !ReferenceEquals(RequireSingleNStudyConnection(), connection)
-                    : !IsNStudyPreparationConnectionCurrent(connection)) ||
+                    ? !ReferenceEquals(RequireSingleVersionConnection(), connection)
+                    : !IsPreparationConnectionCurrent(connection)) ||
                 !_assemblyRegistry.CaptureProxySnapshot().TryGetValue(registration.Descriptor.ContractType, out var current) ||
                 !ReferenceEquals(registration, current) || module.State != SharpLinkDynamicModuleState.Running)
-                throw NStudyPreparedSite.Unavailable();
+                throw PreparedBindingSite.Unavailable();
             return reply;
         }
     }
 
-    private void RequireNStudyTargetDeclarationsEnabled(CancellationToken ct)
+    private void RequireVersionTargetDeclarationsEnabled(CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        if (NStudyVersionCoordinationMode == NStudyCoordinationMode.Disabled)
+        if (VersionCoordinationMode == VersionCoordinationPolicy.Disabled)
             throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "Local policy has disabled target declarations.");
     }
 }

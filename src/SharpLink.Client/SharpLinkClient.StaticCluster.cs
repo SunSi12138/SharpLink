@@ -95,7 +95,7 @@ internal sealed partial class SharpLinkClient
             scoped Span<EndpointRetrySelectionState> retrySelection,
             AttemptOutcomeState? attemptOutcome,
             bool reserveCall = true,
-            NStudyPreparedSite? prepared = null,
+            PreparedBindingSite? prepared = null,
             bool deferAdmissionDenial = false)
         {
             var snapshot = _topology.SelectionSnapshot;

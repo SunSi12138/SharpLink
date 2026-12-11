@@ -7,7 +7,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     [Arguments("tcp")]
     [Arguments("shared-memory")]
     public Task NStudyCoordinatedCutIncludesEveryContractInItsAssemblyGroup(string transport)
-        => WithNStudyCoordinationPeersAsync(transport, NStudyCoordinationMode.Manual, twoPeers: false,
+        => WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
             VerifyCoordinatedGroupAsync);
 
     private static async Task VerifyCoordinatedGroupAsync(NStudyCoordinationFixture fixture, NStudyTrace trace, CancellationToken ct)
@@ -28,18 +28,18 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var followerC = CreatePreparedGeneratedProxy(followerClient, cType);
         await leadC.PrepareAsync(ct);
         await followerC.PrepareAsync(ct);
-        var c = session.CaptureNStudyRoute(leadC.ContractId).Acknowledgement;
-        var secondC = followerSession.CaptureNStudyRoute(followerC.ContractId).Acknowledgement;
-        var secondPeer = NStudyServerRegistry(server).SnapshotActive().Single(p => p.NStudyPhysicalIdentity == secondC.Authority.PhysicalSession);
+        var c = session.CapturePreparedRoute(leadC.ContractId).Acknowledgement;
+        var secondC = followerSession.CapturePreparedRoute(followerC.ContractId).Acknowledgement;
+        var secondPeer = NStudyServerRegistry(server).SnapshotActive().Single(p => p.VersionSessionIdentity == secondC.Authority.PhysicalSession);
         var participants = publicServer.GetVersionPeers();
         var leadParticipant = new SharpLinkVersionParticipant(participants.Single(p => p.PhysicalSessionId == a.Authority.PhysicalSession),
             SharpLinkVersionInitiator.Server);
         var followerParticipant = new SharpLinkVersionParticipant(participants.Single(p => p.PhysicalSessionId == secondC.Authority.PhysicalSession),
             SharpLinkVersionInitiator.Server);
         Ensure(c.Contract != a.Contract && c.Contract == secondC.Contract && c.Target == a.Target && secondC.Target == a.Target &&
-               secondC.Authority.PhysicalSession != a.Authority.PhysicalSession && followerSession.NStudyPreparedCount == 2 &&
-               followerSession.CaptureNStudyBinding(followerB.Contract) == followerB.BindingId &&
-               !followerSession.HasNStudyBinding(a.Contract, a.BindingId) &&
+               secondC.Authority.PhysicalSession != a.Authority.PhysicalSession && followerSession.PreparedBindingCount == 2 &&
+               followerSession.CapturePreparedBinding(followerB.Contract) == followerB.BindingId &&
+               !followerSession.HasPreparedBinding(a.Contract, a.BindingId) &&
                await InvokeValueTaskAsync<int>(leadC.Service, cType, "TouchAsync", 1, ct) == 11 &&
                await InvokeValueTaskAsync<int>(followerC.Service, cType, "TouchAsync", 2, ct) == 12,
             "both peers use C in A's assembly, but only the lead has prepared A");
@@ -50,8 +50,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var incomplete = await publicServer.ReplaceAssemblyCoordinatedAsync(oldAssembly, newAssembly, a.Contract,
             [leadParticipant], time, Approve, ct);
         Ensure(!incomplete.Replacement.Succeeded && incomplete.Peers.Single().Change is null &&
-               server.ReadNStudyTarget(oldAssembly, a.Contract) == a.Target &&
-               secondPeer.NStudyBindings.HasOpenTarget(a.Target) &&
+               server.ReadVersionTarget(oldAssembly, a.Contract) == a.Target &&
+               secondPeer.PreparedBindings.HasOpenTarget(a.Target) &&
                await InvokeValueTaskAsync<int>(followerC.Service, cType, "TouchAsync", 3, ct) == 13,
             "an active peer that holds only C still belongs to the old group and cannot be omitted");
         trace.Record("AGroupCannotExcludeAPeerThatPreparedOnlyCompanionC", a, secondC);
@@ -80,10 +80,10 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await deciding.Task.WaitAsync(ct);
             Ensure((await leadJoin.WaitAsync(ct)).Resumed && !followerJoin.IsCompleted && !oldCall.IsCompleted && !replace.IsCompleted,
                 "the lead resumes before either the follower approval or its original physical call ends");
-            var r2 = session.CaptureNStudyRoute(a.Contract).Acknowledgement;
-            Ensure(r2.Target != a.Target && !peer.NStudyBindings.HasOpenTarget(a.Target) &&
-                   !secondPeer.NStudyBindings.HasOpenTarget(a.Target) &&
-                   !peer.NStudyBindings.TryResolve(c.BindingId, out _) && !secondPeer.NStudyBindings.TryResolve(secondC.BindingId, out _) &&
+            var r2 = session.CapturePreparedRoute(a.Contract).Acknowledgement;
+            Ensure(r2.Target != a.Target && !peer.PreparedBindings.HasOpenTarget(a.Target) &&
+                   !secondPeer.PreparedBindings.HasOpenTarget(a.Target) &&
+                   !peer.PreparedBindings.TryResolve(c.BindingId, out _) && !secondPeer.PreparedBindings.TryResolve(secondC.BindingId, out _) &&
                    NStudyCount(oldCType, "Disposed") == 0 &&
                    await sibling.TouchAsync(1, ct) == 101 && await followerSibling.TouchAsync(1, ct) == 101,
                 "the publication cuts both old C bindings without cancelling the admitted A or changing B on either peer");
@@ -93,8 +93,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Ensure((await followerJoin.WaitAsync(ct)).Resumed, "the follower completes its own A resume");
             await leadC.PrepareAsync(ct);
             await followerC.PrepareAsync(ct);
-            Ensure(session.CaptureNStudyRoute(c.Contract).Target == r2.Target &&
-                   followerSession.CaptureNStudyRoute(c.Contract).Target == r2.Target &&
+            Ensure(session.CapturePreparedRoute(c.Contract).Target == r2.Target &&
+                   followerSession.CapturePreparedRoute(c.Contract).Target == r2.Target &&
                    await InvokeValueTaskAsync<int>(leadC.Service, cType, "TouchAsync", 4, ct) == 14 &&
                    await InvokeValueTaskAsync<int>(followerC.Service, cType, "TouchAsync", 5, ct) == 15 && !oldCall.IsCompleted,
                 "companion C requires fresh grants for the one R2 group and can run while the original A is held");
@@ -102,8 +102,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Ensure(await oldCall.WaitAsync(ct) == 42, "the previously admitted A finishes in the old group");
             EnsureReplacementReleased((await replace.WaitAsync(ct)).Replacement, "old whole group drains once");
             Ensure(NStudyCount(oldType, "Disposed") == 1 && NStudyCount(oldCType, "Disposed") == 1 &&
-                   session.CaptureNStudyBinding(b.Contract) == b.BindingId &&
-                   followerSession.CaptureNStudyBinding(followerB.Contract) == followerB.BindingId,
+                   session.CapturePreparedBinding(b.Contract) == b.BindingId &&
+                   followerSession.CapturePreparedBinding(followerB.Contract) == followerB.BindingId,
                 "both old services retire once with no B rebind");
             trace.Record("NewGroupServesBothContractsWhileOriginalGroupDrainsOnce", r2, b);
         }

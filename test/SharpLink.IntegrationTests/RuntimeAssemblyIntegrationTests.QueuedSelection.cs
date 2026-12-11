@@ -30,7 +30,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var proxy = CreatePreparedGeneratedProxy(harness.Client, plugin.ContractType);
         await proxy.PrepareAsync();
         var session = NStudyClientSession((SharpLinkClient)harness.Client);
-        var originalBinding = session.CaptureNStudyRoute(proxy.ContractId).Acknowledgement;
+        var originalBinding = session.CapturePreparedRoute(proxy.ContractId).Acknowledgement;
         var server = (SharpLinkServer)harness.Server;
         var holder = await HoldQueuedAdmissionAsync(server);
         var admission = server.CurrentAdmissionProgramForTests!;
@@ -187,7 +187,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static async Task<(WeakReference Context, Task Queued, PreparedGeneratedProxy Proxy, RpcSession Session, NStudyAck Binding)>
+    private static async Task<(WeakReference Context, Task Queued, PreparedGeneratedProxy Proxy, RpcSession Session, ContractBindAck Binding)>
         QueueAndRetireCollectibleServiceAsync(
         SharpLinkServer server, ISharpLinkClient client, Type contractType, string servicePath, Assembly replacement)
     {
@@ -198,7 +198,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var proxy = CreatePreparedGeneratedProxy(client, contractType);
         await proxy.PrepareAsync();
         var session = NStudyClientSession((SharpLinkClient)client);
-        var binding = session.CaptureNStudyRoute(proxy.ContractId).Acknowledgement;
+        var binding = session.CapturePreparedRoute(proxy.ContractId).Acknowledgement;
         var queued = InvokeValueTaskAsync<int>(proxy.Service, contractType, "UnaryAsync", 1, CancellationToken.None).AsTask();
         await WaitUntilAsync(() => server.CurrentAdmissionProgramForTests!.Kernel.QueuedCalls == 1);
         var result = await server.ReplaceAssemblyAsync(assembly, replacement, TimeSpan.Zero);
@@ -210,13 +210,13 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     }
 
     private static async Task PrepareReplacementOnSameSessionAsync(
-        ISharpLinkClient client, PreparedGeneratedProxy proxy, RpcSession session, NStudyAck prior)
+        ISharpLinkClient client, PreparedGeneratedProxy proxy, RpcSession session, ContractBindAck prior)
     {
-        await WaitUntilAsync(() => !session.HasNStudyBinding(proxy.ContractId, prior.BindingId));
+        await WaitUntilAsync(() => !session.HasPreparedBinding(proxy.ContractId, prior.BindingId));
         Ensure(ReferenceEquals(session, NStudyClientSession((SharpLinkClient)client)),
             "retirement must not replace the data Session");
         await proxy.PrepareAsync();
-        var current = session.CaptureNStudyRoute(proxy.ContractId).Acknowledgement;
+        var current = session.CapturePreparedRoute(proxy.ContractId).Acknowledgement;
         Ensure(current.Authority == prior.Authority && current.Target != prior.Target && current.BindingId != prior.BindingId,
             "the same proxy explicitly prepares the distinct replacement registration on the original Session");
     }

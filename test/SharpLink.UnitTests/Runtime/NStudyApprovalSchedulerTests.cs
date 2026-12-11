@@ -15,7 +15,7 @@ public sealed class NStudyApprovalSchedulerTests
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var count = 0;
 
-        async ValueTask<SharpLinkVersionDecision> AwaitDecisionAsync(NStudyChange _, CancellationToken token)
+        async ValueTask<SharpLinkVersionDecision> AwaitDecisionAsync(VersionCoordinationChange _, CancellationToken token)
         {
             if (Interlocked.Increment(ref count) == VersionApprovalScheduler.Capacity)
                 entered.TrySetResult();
@@ -62,7 +62,7 @@ public sealed class NStudyApprovalSchedulerTests
         var entered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        async ValueTask<SharpLinkVersionDecision> AwaitDecisionAsync(NStudyChange _, CancellationToken token)
+        async ValueTask<SharpLinkVersionDecision> AwaitDecisionAsync(VersionCoordinationChange _, CancellationToken token)
         {
             entered.SetResult(token);
             await release.Task;

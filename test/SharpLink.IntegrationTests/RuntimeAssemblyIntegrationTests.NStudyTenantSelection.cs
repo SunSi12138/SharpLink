@@ -44,8 +44,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var contract = manifest!.Contracts.Single(entry => entry.ContractType == contractType).ContractId;
         var firstSession = NStudyClientSession((SharpLinkClient)first);
         var secondSession = NStudyClientSession((SharpLinkClient)second);
-        var firstRoute = firstSession.CaptureNStudyRoute(contract);
-        var secondRoute = secondSession.CaptureNStudyRoute(contract);
+        var firstRoute = firstSession.CapturePreparedRoute(contract);
+        var secondRoute = secondSession.CapturePreparedRoute(contract);
         var firstSelector = first.GetVersionConnections().Single();
         var secondSelector = second.GetVersionConnections().Single();
         var firstInventory = await first.QueryPeerVersionInventoryAsync(firstSelector, ct);
@@ -75,7 +75,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         await ExpectAsync(second.QueryPeerVersionInventoryAsync(secondSelector, ct).AsTask(), SharpLinkErrorCode.Unavailable);
         var freshA = NStudyClientSession((SharpLinkClient)first);
         var freshB = NStudyClientSession((SharpLinkClient)second);
-        Ensure(freshA.NStudyPreparedCount == 0 && freshB.NStudyPreparedCount == 0 &&
+        Ensure(freshA.PreparedBindingCount == 0 && freshB.PreparedBindingCount == 0 &&
                !firstRoute.IsOpenOn(freshA) && !secondRoute.IsOpenOn(freshB),
             "ordinary refresh leaves both fresh sessions without a prepared grant");
         await firstProxy.PrepareAsync(TimeSpan.FromSeconds(5), ct);
@@ -84,7 +84,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                await secondProxy.Service.RequireTenantAsync(tenantB) == 1,
             "explicit Prepare restores each service on its newly authenticated connection");
         trace.Record("RefreshedTenantsMustPrepareTheirOwnFreshBinding",
-            freshA.CaptureNStudyRoute(contract).Acknowledgement, freshB.CaptureNStudyRoute(contract).Acknowledgement);
+            freshA.CapturePreparedRoute(contract).Acknowledgement, freshB.CapturePreparedRoute(contract).Acknowledgement);
 
         ISharpLinkClient BuildClient(string tenant)
         {

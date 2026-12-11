@@ -109,7 +109,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             catch (SharpLinkException exception) when (exception.Code == SharpLinkErrorCode.ResourceExhausted)
             {
             }
-            await WaitForNStudyAsync(() => connection.PendingCalls.NStudyProducerCount == 0 &&
+            await WaitForNStudyAsync(() => connection.PendingCalls.ActiveInputProducerCount == 0 &&
                 flow.SendConnectionCredit == initialCredit && flow.RetainedSendStreamCount == 0 &&
                 peerFlow.RetainedReceiveStreamCount == 0 &&
                 (queued || peer.Session.StreamManager.DroppedStreamFrames > initialDropped), ct);
@@ -236,7 +236,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                     await Task.Delay(25, ct);
             }
             Ensure(!retired.IsAlive && ReferenceEquals(NStudyClientSession(client), session) &&
-                   session.CaptureNStudyBinding(aCid) == a2.BindingId && session.CaptureNStudyBinding(bCid) == bBinding.BindingId &&
+                   session.CapturePreparedBinding(aCid) == a2.BindingId && session.CapturePreparedBinding(bCid) == bBinding.BindingId &&
                    await b.TouchAsync(4, ct) == 104,
                 "the old client input context collects without closing the current Session or unrelated route");
             trace.Record("ReplacedInputContextCollectsOnSameSession", a2, bBinding);
@@ -249,9 +249,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static async Task<(WeakReference Old, NStudyAck Ready)> ExerciseNStudyPreparedTwoWayAsync(
+    private static async Task<(WeakReference Old, ContractBindAck Ready)> ExerciseNStudyPreparedTwoWayAsync(
         SharpLinkServer server, SharpLinkClient client, Type service, string directory, string path, Assembly newAssembly,
-        NStudyUnarySiteObserver observer, NStudyTrace trace, long aCid, long bCid, IShutdownCleanupProbe b, NStudyAck bBinding,
+        NStudyUnarySiteObserver observer, NStudyTrace trace, long aCid, long bCid, IShutdownCleanupProbe b, ContractBindAck bBinding,
         string? memory, string shape, CancellationToken ct)
     {
         var loader = new PluginLoadContext("prepared-input-client-r1", directory);
@@ -275,9 +275,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var connection = NStudyClientConnection(client);
             var session = connection.Session;
             var peer = NStudyServerConnection(server);
-            var bindSequence = session.NStudyBindOperationForDiagnostics;
+            var bindSequence = session.ContractBindOperationForDiagnostics;
             var kernel = server.CurrentAdmissionProgramForTests!.Kernel;
-            Ensure(a1.Authority == bBinding.Authority && a1.Authority.PhysicalSession == peer.NStudyPhysicalIdentity &&
+            Ensure(a1.Authority == bBinding.Authority && a1.Authority.PhysicalSession == peer.VersionSessionIdentity &&
                    peer.AuthenticationContext?.Subject == "n-validation" &&
                    (memory is null ? session.RemoteEndPoint is IPEndPoint : session.Input is SharedMemoryPipeReader),
                 "prepared input uses the actual authenticated data Session");
@@ -285,7 +285,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var occupying = original.Occupy(ct).AsTask();
             await ReadNStudyTask(service, "WaitingForApproval").WaitAsync(ct);
             var queued = original.Generated(queuedInput, ct);
-            await WaitForNStudyAsync(() => kernel.QueuedCalls == 1 && connection.PendingCalls.NStudyProducerCount == 1, ct);
+            await WaitForNStudyAsync(() => kernel.QueuedCalls == 1 && connection.PendingCalls.ActiveInputProducerCount == 1, ct);
             await WaitForNStudyAsync(() => server.PreAdmissionStreamBytesForDiagnostics > 0, ct);
             Ensure(queuedInput.Enumerators == 1 && FeedCount(oldCodec, "Serialized") == 1,
                 "the input is sent while the ordinary admission queue is occupied");
@@ -298,7 +298,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             {
                 queuedInput.ReleaseItems();
                 queuedInput.ReleaseDisposal();
-                await WaitForNStudyAsync(() => connection.PendingCalls.NStudyProducerCount == 0, ct);
+                await WaitForNStudyAsync(() => connection.PendingCalls.ActiveInputProducerCount == 0, ct);
                 Ensure(await b.TouchAsync(5, ct) == 105 &&
                     FeedCount(oldCodec, "Serialized") == 2 &&
                     FeedCount(serverCodec, "Deserialized") == 0 &&
@@ -333,12 +333,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var requestId = peer.LastAcceptedRequestId;
             var producerToken = activeInput.ProducerToken;
             var handle = producerToken.WaitHandle.SafeWaitHandle;
-            Ensure(oldModule.RemainingStreams == 2 && connection.PendingCalls.NStudyProducerCount == 1 &&
+            Ensure(oldModule.RemainingStreams == 2 && connection.PendingCalls.ActiveInputProducerCount == 1 &&
                    FeedCount(oldCodec, "Serialized") == 3 && observer.Calls.Last().Label == "manual-input-r1" &&
                    observer.Calls.Any(call => call.Label == "generated-input-r1" &&
                        call.Method.Kind == (duplex ? RpcMethodKind.DuplexStreaming : RpcMethodKind.ClientStreaming)) &&
-                   session.NStudyBindOperationForDiagnostics == bindSequence &&
-                   session.CaptureNStudyBinding(aCid) == a1.BindingId,
+                   session.ContractBindOperationForDiagnostics == bindSequence &&
+                   session.CapturePreparedBinding(aCid) == a1.BindingId,
                 "the manual typed producer and generated caller use their one original prepared site");
             trace.Record("GeneratedAndManualSharePreparedInputSite", a1);
 
@@ -357,7 +357,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await ExpectNStudyCallerCancellation(running, cancel.Token, ct);
             await WaitForNStudyAsync(() => !peer.CallCancellations.TryGetValue(requestId, out _) &&
                 FeedCount(service, "TwoWayInputExits") == 3, ct);
-            Ensure(connection.PendingCalls.ActiveCount == 0 && connection.PendingCalls.NStudyProducerCount == 1 &&
+            Ensure(connection.PendingCalls.ActiveCount == 0 && connection.PendingCalls.ActiveInputProducerCount == 1 &&
                    producerToken.IsCancellationRequested && !handle.IsClosed && activeInput.ExitCount == 0 &&
                    oldModule.RemainingStreams >= 1 && !replacing.IsCompleted &&
                    FeedCount(oldCodec, "Disposed") == 0 && await b.TouchAsync(3, ct) == 103,
@@ -367,12 +367,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             activeInput.ReleaseDisposal();
             EnsureReplacementReleased(await replacing.WaitAsync(ct), "old client input retires after the real producer exits");
             await WaitForNStudyAsync(() => connection.ActiveCallCount == 0 && peer.ActiveCalls == 0 &&
-                peer.NStudyBindings.Snapshot() == (2, 0, 0) && session.StreamManager.ActiveStreamCount == 0 &&
+                peer.PreparedBindings.Snapshot() == (2, 0, 0) && session.StreamManager.ActiveStreamCount == 0 &&
                 peer.Session.StreamManager.ActiveStreamCount == 0, ct);
             Ensure(activeInput.Enumerators == 1 && activeInput.ExitCount == 1 && handle.IsClosed &&
                    FeedCount(oldCodec, "Disposed") == 1 && FeedCount(newCodec, "Disposed") == 0 &&
                    FeedCount(serverCodec, "Deserialized") == 5 && FeedCount(service, "Reconciled") == 37 &&
-                   session.CaptureNStudyBinding(aCid) == a2.BindingId && session.CaptureNStudyBinding(bCid) == bBinding.BindingId,
+                   session.CapturePreparedBinding(aCid) == a2.BindingId && session.CapturePreparedBinding(bCid) == bBinding.BindingId,
                 "the original physical producer exits once; CTS, codec, pending and route accounting recover");
             trace.Record("OriginalPhysicalExitReleasesBothRoutesAndCodec", a1, a2);
             if (!earlyEof)
@@ -464,7 +464,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             {
                 source.ReleaseItems();
                 source.ReleaseDisposal();
-                await WaitForNStudyAsync(() => connection.PendingCalls.NStudyProducerCount == 0, ct);
+                await WaitForNStudyAsync(() => connection.PendingCalls.ActiveInputProducerCount == 0, ct);
                 Ensure(await sibling.TouchAsync(7, ct) == 107, "the peer observes the published input EOF");
             }
             Ensure(flow.SendConnectionCredit < credit && peerFlow.RetainedReceiveStreamCount == 1,
@@ -551,7 +551,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     }
 
     private sealed record NStudyPreparedTwoWay(
-        Func<TimeSpan, CancellationToken, ValueTask<NStudyAck>> Prepare,
+        Func<TimeSpan, CancellationToken, ValueTask<ContractBindAck>> Prepare,
         Func<CancellationToken, ValueTask<int>> Occupy,
         Func<IAsyncEnumerable<int>, CancellationToken, Task<int[]>> Generated,
         Func<IAsyncEnumerable<int>, SharpLinkMetadata, CancellationToken, Task<int[]>> Manual,

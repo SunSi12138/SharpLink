@@ -20,7 +20,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var oldLoader = new PluginLoadContext($"inventory-server-r1-{transport}", directory);
         var newLoader = new PluginLoadContext($"inventory-server-r2-{transport}", directory);
         var seq = 0;
-        void Record(string edge, NStudyInventorySnapshot snapshot, NStudyObservedTarget? selected = null, NStudyAck? bound = null)
+        void Record(string edge, WireVersionInventorySnapshot snapshot, ObservedVersionTarget? selected = null, ContractBindAck? bound = null)
             => Console.WriteLine("NSTUDY " + JsonSerializer.Serialize(new
             {
                 seq = ++seq,
@@ -59,18 +59,18 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await using var client = NewNStudyClient(source, port, memory);
             Ensure(client.RegisterAssembly(localAssembly).Succeeded, "the client already has the genuine target asset");
             var feed = BuildNStudyPreparedFeed(client, localAssembly, "inventory-feed");
-            var bSite = client.CreateNStudyContractSite<IShutdownCleanupProbe>();
+            var bSite = client.CreatePreparedContractSite<IShutdownCleanupProbe>();
             await server.StartAsync(ct);
             await client.ConnectAsync(ct);
             var firstSession = NStudyClientSession(client);
             var firstPeer = NStudyServerConnection(server);
-            var baseline = await client.QueryNStudyRemoteInventoryAsync(ct);
+            var baseline = await client.QueryRemoteVersionInventoryCoreAsync(ct);
             var b1 = baseline.Select(bCid);
-            Ensure(baseline.Authority.PhysicalSession == firstPeer.NStudyPhysicalIdentity &&
+            Ensure(baseline.Authority.PhysicalSession == firstPeer.VersionSessionIdentity &&
                    firstPeer.AuthenticationContext?.Subject == "n-validation" &&
                    (memory is null ? firstSession.RemoteEndPoint is IPEndPoint : firstSession.Input is SharedMemoryPipeReader) &&
-                   baseline.Entries.All(e => e.Contract != aCid) && firstSession.NStudyPreparedCount == 0 &&
-                   firstSession.NStudyBindOperationForDiagnostics == 0,
+                   baseline.Entries.All(e => e.Contract != aCid) && firstSession.PreparedBindingCount == 0 &&
+                   firstSession.ContractBindOperationForDiagnostics == 0,
                 "initial real status query has this Session's authority and creates no binding");
             Record("InitialInventoryOnAuthenticatedSessionIsReadOnly", baseline, b1);
             var bBound = await bSite.PrepareExactAsync(b1, TimeSpan.FromSeconds(5), ct);
@@ -84,18 +84,18 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 broadcastHeld.TrySetResult();
                 return publish.Task;
             };
-            NStudyInventorySnapshot replaced;
-            NStudyObservedTarget r2;
+            WireVersionInventorySnapshot replaced;
+            ObservedVersionTarget r2;
             try
             {
                 var registered = server.RegisterAssembly(oldAssembly);
                 Ensure(registered.Succeeded, $"normal R1 registration: {registered.Error}");
                 await broadcastHeld.Task.WaitAsync(ct);
-                var first = await client.QueryNStudyRemoteInventoryAsync(ct);
+                var first = await client.QueryRemoteVersionInventoryCoreAsync(ct);
                 var r1 = first.Select(aCid);
                 Ensure(!legacyReady.IsCompleted && first.Revision > baseline.Revision && first.Authority == baseline.Authority &&
                        first.Select(bCid) == b1 && r1.Hash == localManifest.RpcAssemblyHash &&
-                       r1.Target == server.ReadNStudyTarget(oldAssembly, aCid) && firstSession.NStudyPreparedCount == 1,
+                       r1.Target == server.ReadVersionTarget(oldAssembly, aCid) && firstSession.PreparedBindingCount == 1,
                     "a real inventory response sees the new exact registration while the pushed Manifest is still old");
                 Record("InventorySeesR1BeforeOrdinaryManifestBroadcast", first, r1);
                 var a1 = await feed.PrepareExact(r1, TimeSpan.FromSeconds(5), ct);
@@ -107,25 +107,25 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
                 EnsureReplacementReleased(await server.ReplaceAssemblyAsync(oldAssembly, newAssembly, TimeSpan.FromSeconds(10), ct),
                     "normal R1 to R2 replacement");
-                await WaitForNStudyAsync(() => firstSession.NStudyPreparedCount == 1, ct);
-                var operation = firstSession.NStudyBindOperationForDiagnostics;
+                await WaitForNStudyAsync(() => firstSession.PreparedBindingCount == 1, ct);
+                var operation = firstSession.ContractBindOperationForDiagnostics;
                 try
                 {
                     _ = await feed.PrepareExact(r1, TimeSpan.FromSeconds(5), ct);
                     throw new InvalidOperationException("An ordinary stale observed target should not prepare the new implementation.");
                 }
                 catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.Unavailable) { }
-                Ensure(firstSession.NStudyBindOperationForDiagnostics == operation + 1 &&
-                       firstPeer.NStudyBindings.Snapshot() == (1, 0, 0) &&
-                       firstSession.CaptureNStudyBinding(bCid) == bBound.BindingId &&
+                Ensure(firstSession.ContractBindOperationForDiagnostics == operation + 1 &&
+                       firstPeer.PreparedBindings.Snapshot() == (1, 0, 0) &&
+                       firstSession.CapturePreparedBinding(bCid) == bBound.BindingId &&
                        await bSite.Service.TouchAsync(2, ct) == 102,
                     "an obsolete inventory observation is declined normally by the exact remote registration check");
-                replaced = await client.QueryNStudyRemoteInventoryAsync(ct);
+                replaced = await client.QueryRemoteVersionInventoryCoreAsync(ct);
                 r2 = replaced.Select(aCid);
                 var a2 = await feed.PrepareExact(r2, TimeSpan.FromSeconds(5), ct);
                 Ensure(replaced.Revision > first.Revision && replaced.Authority == first.Authority &&
                        replaced.Select(bCid) == b1 && r2.Hash == r1.Hash && r2.Target != r1.Target &&
-                       r2.Target == server.ReadNStudyTarget(newAssembly, aCid) && a2.Target == r2.Target &&
+                       r2.Target == server.ReadVersionTarget(newAssembly, aCid) && a2.Target == r2.Target &&
                        !legacyReady.IsCompleted && (await CollectAsync(feed.Manual(false, Metadata("inventory-r2"), ct))
                            .WaitAsync(ct)).SequenceEqual(new[] { 20 }),
                     "re-query on the same Session selects only R2; B and the unchanged hash did not retarget an obsolete receipt");
@@ -145,7 +145,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await WaitForNStudyAsync(() => client.ReadyConnectionCount == 1 &&
                 !ReferenceEquals(firstSession, NStudyClientSession(client)), ct);
             var fresh = NStudyClientSession(client);
-            var afterRefresh = await client.QueryNStudyRemoteInventoryAsync(ct);
+            var afterRefresh = await client.QueryRemoteVersionInventoryCoreAsync(ct);
             var freshA = afterRefresh.Select(aCid);
             var freshB = afterRefresh.Select(bCid);
             try
@@ -159,14 +159,14 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                    afterRefresh.Authority.PhysicalSession != replaced.Authority.PhysicalSession &&
                    afterRefresh.Revision == replaced.Revision && freshA.Target == r2.Target && freshB.Target == b1.Target &&
                    fresh.NegotiatedMaxFramePayloadBytes == refreshedFrameLimit &&
-                   fresh.NStudyPreparedCount == 0 && fresh.NStudyBindOperationForDiagnostics == 0,
+                   fresh.PreparedBindingCount == 0 && fresh.ContractBindOperationForDiagnostics == 0,
                 "rolling refresh yields a fresh physical authority, no old grants or borrowed observation");
             Record("RefreshRequiresObservationFromTheFreshPhysicalSession", afterRefresh, freshA);
             var freshBound = await feed.PrepareExact(freshA, TimeSpan.FromSeconds(5), ct);
             var freshBStrong = await bSite.PrepareExactAsync(freshB, TimeSpan.FromSeconds(5), ct);
             Ensure(freshBound.Authority == afterRefresh.Authority && freshBStrong.Authority == afterRefresh.Authority &&
                    freshBound.Target == r2.Target && (await CollectAsync(feed.Generated(false, ct)).WaitAsync(ct)).SequenceEqual(new[] { 20 }) &&
-                   await bSite.Service.TouchAsync(3, ct) == 103 && fresh.NStudyPreparedCount == 2,
+                   await bSite.Service.TouchAsync(3, ct) == 103 && fresh.PreparedBindingCount == 2,
                 "both retained generated sites use independently prepared exact targets on the refreshed Session");
             Record("FreshObservationRestoresExactAAndB", afterRefresh, freshA, freshBound);
         }

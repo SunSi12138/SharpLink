@@ -88,7 +88,7 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
         {
             var manifest = _staticManifests.First(
                 manifest => ReferenceEquals(manifest.OwnerAssembly, registration.ContractType.Assembly));
-            registration.PrepareNStudyMethods(manifest,
+            registration.PrepareContractMethods(manifest,
                 manifest.Contracts.Single(contract => contract.ContractType == registration.ContractType));
         }
         _admissionController = composition.AdmissionController;

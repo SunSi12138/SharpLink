@@ -73,8 +73,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             }
             Ensure(!retired.OldContext.IsAlive && ReferenceEquals(NStudyClientSession(client), session) &&
                    await b.TouchAsync(4, ct) == 104 &&
-                   session.CaptureNStudyBinding(aCid) == retired.Ready.BindingId &&
-                   session.CaptureNStudyBinding(bCid) == bBinding.BindingId,
+                   session.CapturePreparedBinding(aCid) == retired.Ready.BindingId &&
+                   session.CapturePreparedBinding(bCid) == bBinding.BindingId,
                 "the replaced local context collects without dropping either current site on this Session");
             trace.Record("RetiredClientContextCollectsOnOriginalSession", retired.Ready, bBinding);
         }
@@ -86,9 +86,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static async Task<(WeakReference OldContext, NStudyAck Ready)> ExerciseNStudyPreparedDeliveryAsync(
+    private static async Task<(WeakReference OldContext, ContractBindAck Ready)> ExerciseNStudyPreparedDeliveryAsync(
         SharpLinkServer server, SharpLinkClient client, Type service, string directory, string path, Assembly newAssembly,
-        NStudyUnarySiteObserver observer, NStudyTrace trace, long aCid, long bCid, IShutdownCleanupProbe b, NStudyAck bBinding,
+        NStudyUnarySiteObserver observer, NStudyTrace trace, long aCid, long bCid, IShutdownCleanupProbe b, ContractBindAck bBinding,
         string? memory, int streamWindow, int connectionWindow, CancellationToken ct)
     {
         var oldLoader = new PluginLoadContext("delivery-client-r1", directory);
@@ -108,11 +108,11 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var connection = NStudyClientConnection(client);
             var session = connection.Session;
             var peer = NStudyServerConnection(server);
-            var bindSequence = session.NStudyBindOperationForDiagnostics;
+            var bindSequence = session.ContractBindOperationForDiagnostics;
             var kernel = server.CurrentAdmissionProgramForTests!.Kernel;
             var flow = ((RpcSessionProtocolState)typeof(RpcSession).GetField("_protocolState",
                 BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(session)!).FlowController!;
-            Ensure(a1.Authority == bBinding.Authority && a1.Authority.PhysicalSession == peer.NStudyPhysicalIdentity &&
+            Ensure(a1.Authority == bBinding.Authority && a1.Authority.PhysicalSession == peer.VersionSessionIdentity &&
                    peer.AuthenticationContext?.Subject == "n-validation" &&
                    (memory is null ? session.RemoteEndPoint is IPEndPoint : session.Input is SharedMemoryPipeReader) &&
                    session.NegotiatedOptions?.StreamReceiveWindowBytes == streamWindow &&
@@ -127,7 +127,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 peer.Session.StreamManager.ActiveStreamCount == 1, ct);
             Ensure(!blocked.IsCompleted && FeedCount(service, "Posted") == 0 && FeedCount(service, "Uploaded") == 0 &&
                    FeedCount(oldCodec, "Serialized") == 2 && FeedCount(serverCodec, "Deserialized") == 0 &&
-                   connection.PendingCalls.NStudyProducerCount == 0 && session.NStudyBindOperationForDiagnostics == bindSequence &&
+                   connection.PendingCalls.ActiveInputProducerCount == 0 && session.ContractBindOperationForDiagnostics == bindSequence &&
                    await b.TouchAsync(1, ct) == 101,
                 "plain and typed OneWay complete locally without waiting for remote handlers or a receipt");
             trace.Record("PlainAndTypedOneWayFinishLocallyBeforeRemoteAdmission", a1, bBinding);
@@ -148,7 +148,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await WaitForNStudyAsync(() => FeedCount(service, "Uploaded") == 10, ct);
             var requestId = peer.LastAcceptedRequestId;
             var sourceHandle = oldInput.ProducerToken.WaitHandle.SafeWaitHandle;
-            Ensure(oldModule.RemainingStreams == 1 && connection.PendingCalls.NStudyProducerCount == 1 &&
+            Ensure(oldModule.RemainingStreams == 1 && connection.PendingCalls.ActiveInputProducerCount == 1 &&
                    FeedCount(oldCodec, "Serialized") == 3, "original local module and its typed codec own the active producer");
             var replacing = client.ReplaceAssemblyAsync(oldAssembly, newAssembly, TimeSpan.FromSeconds(15), ct).AsTask();
             Ensure(!replacing.IsCompleted && oldModule.State == SharpLinkDynamicModuleState.Draining,
@@ -157,7 +157,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var a2 = await current.Prepare(TimeSpan.FromSeconds(5), ct);
             await current.PostGenerated(11, ct).AsTask().WaitAsync(ct);
             await WaitForNStudyAsync(() => FeedCount(service, "Posted") == 23 &&
-                peer.NStudyBindings.Snapshot() == (2, 1, 1), ct);
+                peer.PreparedBindings.Snapshot() == (2, 1, 1), ct);
             Ensure(a2.Authority == a1.Authority && a2.Target == a1.Target && a2.BindingId != a1.BindingId &&
                    oldModule.RemainingStreams == 1 && FeedCount(oldCodec, "Disposed") == 0 &&
                    !sourceHandle.IsClosed && await b.TouchAsync(2, ct) == 102,
@@ -169,7 +169,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await WaitForNStudyAsync(() => FeedCount(service, "Uploaded") == 17, ct);
             cancel.Cancel();
             await WaitForNStudyAsync(() => !peer.CallCancellations.TryGetValue(requestId, out _), ct);
-            Ensure(connection.PendingCalls.ActiveCount == 0 && connection.PendingCalls.NStudyProducerCount == 1 &&
+            Ensure(connection.PendingCalls.ActiveCount == 0 && connection.PendingCalls.ActiveInputProducerCount == 1 &&
                    oldModule.RemainingStreams == 1 && !replacing.IsCompleted && !running.IsCompleted &&
                    FeedCount(oldCodec, "Serialized") == 4 && FeedCount(oldCodec, "Disposed") == 0 &&
                    FeedCount(newCodec, "Serialized") == 0 && observer.Calls.Any(call => call.Label == "manual-r1-input") &&
@@ -180,12 +180,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await ExpectNStudyCallerCancellation(running, cancel.Token, ct);
             EnsureReplacementReleased(await replacing.WaitAsync(ct), "client retires the original physical OneWay input");
             await WaitForNStudyAsync(() => connection.ActiveCallCount == 0 &&
-                peer.NStudyBindings.Snapshot() == (2, 0, 0) && peer.Session.StreamManager.ActiveStreamCount == 0 &&
+                peer.PreparedBindings.Snapshot() == (2, 0, 0) && peer.Session.StreamManager.ActiveStreamCount == 0 &&
                 flow.SendConnectionCredit == connectionWindow && flow.ActiveSendStreamCount == 0, ct);
             Ensure(sourceHandle.IsClosed && oldInput.ExitCount == 1 && FeedCount(oldCodec, "Disposed") == 1 &&
                    FeedCount(newCodec, "Disposed") == 0 && FeedCount(serverCodec, "Deserialized") == 4 &&
                    ReferenceEquals(NStudyClientSession(client), session) &&
-                   session.CaptureNStudyBinding(aCid) == a2.BindingId && session.CaptureNStudyBinding(bCid) == bBinding.BindingId,
+                   session.CapturePreparedBinding(aCid) == a2.BindingId && session.CapturePreparedBinding(bCid) == bBinding.BindingId,
                 "physical exit returns original CTS, codec scope and credit once while the current site is untouched");
             trace.Record("OriginalPhysicalTailReturnsCodecCreditAndBinding", a1, a2);
             return (weak, a2);
@@ -224,7 +224,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     }
 
     private sealed record NStudyDeliveryCalls(
-        Func<TimeSpan, CancellationToken, ValueTask<NStudyAck>> Prepare,
+        Func<TimeSpan, CancellationToken, ValueTask<ContractBindAck>> Prepare,
         Func<CancellationToken, ValueTask<int>> WaitForApproval,
         Func<int, CancellationToken, ValueTask> PostGenerated,
         Func<int, SharpLinkMetadata, CancellationToken, ValueTask> PostManual,

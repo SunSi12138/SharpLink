@@ -52,7 +52,7 @@ partial class PendingRequestTable
         IRequestEmissionFailureObserver? failureObserver,
         out ValueTask emission,
         out Exception? rejection,
-        NStudyClientRoute? binding = null,
+        PreparedContractRoute? binding = null,
         bool useInputHeadReceipt = false)
     {
         emission = default;
@@ -85,7 +85,7 @@ partial class PendingRequestTable
                 // the queue now or it was already returned. Marking the call published on a faulted
                 // or deferred send is what produced a cancel for a Request the peer never received.
                 var published = binding is not null
-                    ? session.TryEnqueueNStudyRequest(binding, writer, observeEmission, cancellationToken,
+                    ? session.TryEnqueuePreparedRequest(binding, writer, observeEmission, cancellationToken,
                         failureObserver, out emission, out rejection, useInputHeadReceipt)
                     : session.TryEnqueuePreparedFrame(writer, observeEmission, cancellationToken,
                         failureObserver, out emission, out rejection, useInputHeadReceipt);

@@ -395,13 +395,13 @@ public sealed class RuntimeMultiClusterIntegrationTests
         var runtime = typeof(SharpLinkClient).GetField("_cluster", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
         var ready = (ClientConnection[])runtime.GetType().GetMethod("CaptureReadyConnections")!.Invoke(runtime, null)!;
         var sessionA = ready.Single().Session;
-        var initialOperations = sessionA.NStudyBindOperationForDiagnostics;
+        var initialOperations = sessionA.ContractBindOperationForDiagnostics;
         resolver.Publish(new SharpLinkEndpointSnapshot(2, [a, b]));
         await client.WaitForReadinessAsync(2, ct);
 
         var result = await CaptureExceptionAsync(cohort.PrepareAsync(TimeSpan.FromSeconds(4), ct).AsTask());
         Ensure(result is SharpLinkException { Code: SharpLinkErrorCode.FailedPrecondition } &&
-               sessionA.NStudyBindOperationForDiagnostics == initialOperations + 1,
+               sessionA.ContractBindOperationForDiagnostics == initialOperations + 1,
             "A actually bound before B reported the ordinary missing deployment");
         await WaitUntilAsync(() => first.OpenBindings == 0, ct);
         async Task CallUnpreparedAsync() => _ = await cohort.Service.GetEndpointIdAsync();
@@ -574,7 +574,7 @@ public sealed class RuntimeMultiClusterIntegrationTests
         internal int Port { get; }
         internal int ActiveConnections => ServerRegistryTestAccessor.ActiveConnectionCount((SharpLinkServer)_server);
         internal int OpenBindings => ServerRegistryTestAccessor.ActiveConnections((SharpLinkServer)_server).Values
-            .Sum(connection => connection.NStudyBindings.Snapshot().Open);
+            .Sum(connection => connection.PreparedBindings.Snapshot().Open);
         private string? MemoryName { get; }
 
         internal void ConfigureClient(SharpClientBuilder client)

@@ -66,7 +66,7 @@ public partial class ServiceRegistrationTests
         var module = new SharpLinkDynamicModule(typeof(ServiceRegistrationTests).Assembly, manifest, codecs);
         using var provider = new ServiceCollection().BuildServiceProvider();
         await using var registration = CreateClassificationRegistration(provider, SharpLinkServiceLifetime.Singleton, module);
-        var table = new NStudyServerBindings();
+        var table = new ServerPreparedBindings();
         Ensure(table.TryInstall(registration, out var binding), "install the current module route");
         Ensure(table.TryBorrow(binding, out _, out var running), "borrow the executing request's route");
         using (running)
@@ -95,7 +95,7 @@ public partial class ServiceRegistrationTests
                     Ensure(!preparing.TryEnterExecution(isStream: true, out _, out var denied) && !denied.IsAcquired,
                         "passing preparation cannot bypass either final admission gate");
                     if (moduleClosesFirst)
-                        Ensure(table.Seal(registration.NStudyTarget), "seal the retiring module's exact slot");
+                        Ensure(table.Seal(registration.VersionTarget), "seal the retiring module's exact slot");
                     else
                         Ensure(module.TryBeginDraining(), "begin module retirement after releasing the slot");
 

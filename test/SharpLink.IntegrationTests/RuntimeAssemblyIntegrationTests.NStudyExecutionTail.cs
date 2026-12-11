@@ -14,7 +14,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var selectorEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var selectorRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         long selectedContract = 0;
-        return WithNStudyCoordinationPeersAsync(transport, NStudyCoordinationMode.Manual, twoPeers: true,
+        return WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: true,
             async (fixture, trace, ct) =>
             {
                 var (server, contracts, oldAssembly, newAssembly, oldType, _, first, secondOrNull, _) = fixture;
@@ -101,7 +101,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     public Task NStudyDynamicExecutionOwnsOldModuleThroughExceptionMapping(string transport)
     {
         var mapper = new HeldDynamicExceptionMapper();
-        return WithNStudyCoordinationPeersAsync(transport, NStudyCoordinationMode.Manual, twoPeers: true,
+        return WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: true,
             async (fixture, trace, ct) =>
             {
                 var (server, contracts, oldAssembly, newAssembly, oldType, _, first, secondOrNull, _) = fixture;

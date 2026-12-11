@@ -7,8 +7,8 @@ internal sealed partial class SharpLinkServer
     private ValueTask InvokeServiceAsync(
         ServerConnectionState connection,
         RpcSession session,
-        NStudyMethodFacts facts,
-        NStudyServerBindings.Use binding,
+        PreparedMethodFacts facts,
+        ServerPreparedBindings.Use binding,
         ServerCallCancellationState? callState,
         long requestId,
         ReadOnlySequence<byte> arguments,
@@ -22,8 +22,8 @@ internal sealed partial class SharpLinkServer
     private ValueTask InvokeServiceWithResponseHandoffAsync(
         ServerConnectionState connection,
         RpcSession session,
-        NStudyMethodFacts facts,
-        NStudyServerBindings.Use binding,
+        PreparedMethodFacts facts,
+        ServerPreparedBindings.Use binding,
         ServerCallCancellationState? callState,
         long requestId,
         ReadOnlySequence<byte> arguments,
@@ -54,7 +54,7 @@ internal sealed partial class SharpLinkServer
             RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming;
         if (!binding.TryEnterExecution(isStream, out var registration, out var executionLease))
         {
-            var error = NStudyBindingRetiredError();
+            var error = PreparedBindingRetiredError();
             var rejectedTelemetry = StartServerTelemetryCall(
                 methodDescriptor, requestId, binding.GetMetricIdentity(facts.ExecutorSlot));
             rejectedTelemetry.Complete(error);

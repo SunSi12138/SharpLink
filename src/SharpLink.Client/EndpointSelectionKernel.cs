@@ -46,7 +46,7 @@ internal static class EndpointSelectionKernel
     }
 
     public static ClientConnection? SelectConnection(ClientConnection[] connections, bool reserveCall = true,
-        SharpLinkClient.NStudyPreparedSite? prepared = null)
+        SharpLinkClient.PreparedBindingSite? prepared = null)
     {
         ArgumentNullException.ThrowIfNull(connections);
         if (connections.Length == 0)
@@ -75,7 +75,7 @@ internal static class EndpointSelectionKernel
     }
 
     private static ClientConnection? SelectEligible(ClientConnection connection, bool reserveCall,
-        SharpLinkClient.NStudyPreparedSite? prepared)
+        SharpLinkClient.PreparedBindingSite? prepared)
     {
         if (prepared is not null)
             return prepared.Find(connection) is not null && connection.TryReserveExactCallAdmission() ? connection : null;

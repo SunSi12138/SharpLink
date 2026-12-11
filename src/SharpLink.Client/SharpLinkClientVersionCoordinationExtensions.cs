@@ -6,13 +6,13 @@ public static class SharpLinkClientVersionCoordinationExtensions
     /// <summary>Sets policy for next attempts and handshakes. The initial mode is Disabled.</summary>
     /// <remarks>Changing mode does not add a capability to an existing session or alter an admitted attempt.</remarks>
     public static void SetVersionCoordinationMode(this ISharpLinkClient client, SharpLinkVersionCoordinationMode mode)
-        => GetBuiltInClient(client).NStudyVersionCoordinationMode = NStudyVersionProjection.ToMode(mode);
+        => GetBuiltInClient(client).VersionCoordinationMode = VersionCoordinationProjection.ToMode(mode);
 
     /// <summary>Registers one endpoint-lifetime, best-effort observer outside RPC and protocol processing.</summary>
     /// <remarks>Notifications can be dropped; read inventory to reconcile. A callback must honor cancellation.</remarks>
     public static void ObserveVersionChanges(this ISharpLinkClient client,
         Func<SharpLinkVersionChangeNotice, CancellationToken, ValueTask> observer)
-        => GetBuiltInClient(client).ConfigureVersionObserverCore(NStudyVersionProjection.ToObserver(observer));
+        => GetBuiltInClient(client).ConfigureVersionObserverCore(VersionCoordinationProjection.ToObserver(observer));
 
     /// <summary>Declares an installed dynamic contract on the single Ready connection, without changing either registration.</summary>
     public static ValueTask<SharpLinkVersionDeclarationResult> DeclareVersionTargetAsync(

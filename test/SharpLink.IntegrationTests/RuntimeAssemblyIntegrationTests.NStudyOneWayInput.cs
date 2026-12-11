@@ -82,14 +82,14 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var receiver = CreateNStudyExactGenerated(client, contracts.ContractType);
             var timeout = TimeSpan.FromSeconds(5);
             var a1 = await receiver.PrepareExact(new(bBinding.Authority, aCid, manifest.RpcAssemblyHash,
-                server.ReadNStudyTarget(oldAssembly, aCid)), timeout, ct);
+                server.ReadVersionTarget(oldAssembly, aCid)), timeout, ct);
             var connection = NStudyClientConnection(client);
             var session = connection.Session;
             var peer = NStudyServerConnection(server);
             var flow = ((RpcSessionProtocolState)typeof(RpcSession).GetField("_protocolState",
                 BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(session)!).FlowController!;
             Ensure(a1.Authority == bBinding.Authority && bBinding.Hash == staticManifest.RpcAssemblyHash &&
-                   a1.Authority.PhysicalSession == peer.NStudyPhysicalIdentity &&
+                   a1.Authority.PhysicalSession == peer.VersionSessionIdentity &&
                    peer.AuthenticationContext?.Subject == "n-validation" &&
                    (memoryName is null ? session.RemoteEndPoint is IPEndPoint :
                        session.Input is SharedMemoryPipeReader) &&
@@ -110,7 +110,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await Notify(Values(1, 2), ct).WaitAsync(ct);
             Ensure(await b.TouchAsync(1, ct) == 101 && !busy.IsCompleted &&
                    kernel.QueuedCalls == 1 && peer.Session.StreamManager.ActiveStreamCount == 1 &&
-                   NStudyCount(oldType, "Notifications") == 0 && connection.PendingCalls.NStudyProducerCount == 0,
+                   NStudyCount(oldType, "Notifications") == 0 && connection.PendingCalls.ActiveInputProducerCount == 0,
                 "OneWay finishes local input while the ordinary remote handler is still awaiting admission");
             var creditBeforeReject = flow.SendConnectionCredit;
             var rejectedCounter = typeof(SharpLinkServer).GetField("_rejectedOneWayCalls",
@@ -140,12 +140,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await oldInput.Started.WaitAsync(ct);
             await WaitForNStudyAsync(() => NStudyCount(oldType, "Notifications") == 6, ct);
             var replacing = server.ReplaceAssemblyAsync(oldAssembly, newAssembly, TimeSpan.FromSeconds(15), ct).AsTask();
-            await WaitForNStudyAsync(() => session.NStudyPreparedCount == 1, ct);
+            await WaitForNStudyAsync(() => session.PreparedBindingCount == 1, ct);
             var a2 = await receiver.PrepareExact(new(a1.Authority, aCid, manifest.RpcAssemblyHash,
-                server.ReadNStudyTarget(newAssembly, aCid)), timeout, ct);
-            Ensure(peer.NStudyBindings.Snapshot() == (2, 1, 1) && a1.Authority == a2.Authority &&
-                   NStudyWire.SlotIndex(a1.BindingId) != NStudyWire.SlotIndex(a2.BindingId) &&
-                   session.CaptureNStudyBinding(bCid) == bBinding.BindingId &&
+                server.ReadVersionTarget(newAssembly, aCid)), timeout, ct);
+            Ensure(peer.PreparedBindings.Snapshot() == (2, 1, 1) && a1.Authority == a2.Authority &&
+                   ContractBindingWire.SlotIndex(a1.BindingId) != ContractBindingWire.SlotIndex(a2.BindingId) &&
+                   session.CapturePreparedBinding(bCid) == bBinding.BindingId &&
                    await b.TouchAsync(3, ct) == 103, "the new binding cannot take an active OneWay input slot");
             oldInput.ReleaseItems();
             await oldInput.Disposing.WaitAsync(ct);
@@ -163,7 +163,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await NotifyBatch().WaitAsync(ct);
             await WaitForNStudyAsync(() => NStudyCount(newType, "NotifiedBatchBytes") == 512 + 2 * itemsPerStream * itemBytes &&
                 flow.SendConnectionCredit == connectionWindow && peer.Session.StreamManager.ActiveStreamCount == 0 &&
-                peer.NStudyBindings.Snapshot() == (2, 0, 0), ct);
+                peer.PreparedBindings.Snapshot() == (2, 0, 0), ct);
             Ensure(receiverCompression.Decoded == 1 + 2 * itemsPerStream,
                 "new R2 decodes the actual compressed head and both typed inputs under the same windows");
             trace.Record("R2DecodesTwoCompressedInputsOnTheOriginalSession", a2);
@@ -177,7 +177,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             cancel.Cancel();
             await activeInput.Disposing.WaitAsync(ct);
             await WaitForNStudyAsync(() => !peer.CallCancellations.TryGetValue(activeRequestId, out _), ct);
-            Ensure(connection.PendingCalls.ActiveCount == 0 && connection.PendingCalls.NStudyProducerCount == 1 &&
+            Ensure(connection.PendingCalls.ActiveCount == 0 && connection.PendingCalls.ActiveInputProducerCount == 1 &&
                    !cancellationHandle.IsClosed && !cancelled.IsCompleted &&
                    peer.Session.StreamManager.ActiveStreamCount == 1,
                 "one discard route and original CTS outlive the OneWay logical cancellation");
@@ -185,7 +185,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             activeInput.ReleaseDisposal();
             await ExpectNStudyCallerCancellation(cancelled, cancel.Token, ct);
             await WaitForNStudyAsync(() => peer.Session.StreamManager.ActiveStreamCount == 0 &&
-                peer.NStudyBindings.Snapshot() == (2, 0, 0) && flow.SendConnectionCredit == connectionWindow &&
+                peer.PreparedBindings.Snapshot() == (2, 0, 0) && flow.SendConnectionCredit == connectionWindow &&
                 flow.ActiveSendStreamCount == 0 && connection.ActiveCallCount == 0, ct);
             Ensure(cancellationHandle.IsClosed && activeInput.ExitCount == 1 &&
                    ReferenceEquals(session, NStudyClientSession(client)) && await b.TouchAsync(4, ct) == 104,

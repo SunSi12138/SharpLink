@@ -17,7 +17,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var proxy = CreatePreparedGeneratedProxy(harness.Client, plugin.ContractType);
         await proxy.PrepareAsync();
         var session = NStudyClientSession((SharpLinkClient)harness.Client);
-        var originalBinding = session.CaptureNStudyRoute(proxy.ContractId).Acknowledgement;
+        var originalBinding = session.CapturePreparedRoute(proxy.ContractId).Acknowledgement;
         var payloadType = plugin.ContractAssembly.GetType("SharpLink.DynamicPlugin.DynamicPayload", throwOnError: true)!;
         var payload = Activator.CreateInstance(payloadType)!;
         payloadType.GetProperty("Value")!.SetValue(payload, 42);

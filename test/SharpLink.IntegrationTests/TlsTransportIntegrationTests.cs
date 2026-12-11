@@ -482,7 +482,7 @@ public class TlsTransportIntegrationTests
         private int _stopped;
         public int Port { get; } = port;
         public bool HasPreparedPeer => ServerRegistryTestAccessor.ActiveConnections((SharpLinkServer)server)
-            .Values.Single().NStudyBindings.Snapshot() == (1, 0, 0);
+            .Values.Single().PreparedBindings.Snapshot() == (1, 0, 0);
 
         public async Task StopAsync()
         {

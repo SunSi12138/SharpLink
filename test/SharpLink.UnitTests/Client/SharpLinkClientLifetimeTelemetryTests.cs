@@ -118,7 +118,7 @@ public class SharpLinkClientLifetimeTelemetryTests
                 channel.RuntimeContext.Codecs.GetCodec<int>(),
                 metadata: null,
                 cancellationToken: default,
-                SharpLinkClient.NStudyPreparedSite.Unprepared);
+                SharpLinkClient.PreparedBindingSite.Unprepared);
         }
         catch (SharpLinkException exception)
         {

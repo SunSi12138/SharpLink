@@ -542,7 +542,7 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
             deadline = current.Deadline;
             poolPendingSizedCredit = streamId != 0 &&
                 current.Kind is (PendingCallKind.ClientStreaming or PendingCallKind.DuplexStreaming) &&
-                current.NStudyAdmission is { } admission && streamId <= admission.PooledSizedCreditInputCount;
+                current.InputProducer is { } admission && streamId <= admission.PooledSizedCreditInputCount;
             return true;
         }
     }
@@ -1169,8 +1169,8 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         public RpcDeadline Deadline { get; private set; }
         public CancellationToken CancellationToken { get; private set; }
         public CancellationToken ProducerCancellationToken
-            => NStudyAdmission?.ProducerToken ?? CancellationToken.None;
-        public PendingInputProducer? NStudyAdmission { get; private set; }
+            => InputProducer?.ProducerToken ?? CancellationToken.None;
+        public PendingInputProducer? InputProducer { get; private set; }
         public IPendingCallCompletionObserver? CompletionObserver => _completionObserver;
 
         /// <summary>
@@ -1188,7 +1188,7 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         public void MarkRequestPublished()
         {
             _requestPublished = true;
-            NStudyAdmission?.MarkRequestPublished();
+            InputProducer?.MarkRequestPublished();
         }
 
         public static PendingCall Rent(
@@ -1216,7 +1216,7 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
             call.Deadline = deadline;
             call.CancellationToken = cancellationToken;
             call._completionObserver = completionObserver;
-            call.NStudyAdmission = kind switch
+            call.InputProducer = kind switch
             {
                 PendingCallKind.ClientStreaming or PendingCallKind.DuplexStreaming or
                     PendingCallKind.OneWayClientStreaming => new(),
@@ -1248,15 +1248,15 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
 
         public Exception? CancelProducer(PendingCallCompletionReason reason)
         {
-            var admission = NStudyAdmission;
-            NStudyAdmission = null;
+            var admission = InputProducer;
+            InputProducer = null;
             return admission?.Terminate(reason);
         }
 
         public void ReturnUnused()
         {
             _cancellationRegistration.Dispose();
-            NStudyAdmission?.Release();
+            InputProducer?.Release();
             ReturnCore();
         }
 
@@ -1283,7 +1283,7 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
             Deadline = default;
             CancellationToken = CancellationToken.None;
             _completionObserver = null;
-            NStudyAdmission = null;
+            InputProducer = null;
             _cancellationRegistration = default;
             Volatile.Write(ref _registered, 0);
             observer?.ReleasePendingCall();

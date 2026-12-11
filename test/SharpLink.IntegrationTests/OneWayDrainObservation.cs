@@ -24,7 +24,7 @@ internal sealed class OneWayDrainObservation(ISharpLinkClient client, ISharpLink
         var flow = Flow;
         var window = _connection.Session.NegotiatedOptions!.ConnectionReceiveWindowBytes;
         await WaitUntilAsync(() => flow.SendConnectionCredit == window && flow.RetainedSendStreamCount == 0 &&
-            _connection.PendingCalls.NStudyProducerCount == 0 && _peer.Session.StreamManager.ActiveStreamCount == 0, timeout,
+            _connection.PendingCalls.ActiveInputProducerCount == 0 && _peer.Session.StreamManager.ActiveStreamCount == 0, timeout,
             "The OneWay producer, credit and peer stream route did not drain.");
         if (!ReferenceEquals(ReadyConnection(client), _connection))
             throw new InvalidOperationException("Stream drain must leave the original physical connection usable.");

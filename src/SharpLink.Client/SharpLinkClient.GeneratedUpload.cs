@@ -21,7 +21,7 @@ internal sealed partial class SharpLinkClient
             // The caller must get its result handle without running the synchronously
             // executing prefix of the application's input iterator.
             await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
-            if (connection.PendingCalls.TryStartNStudyProducer(requestId, admission, pooledSizedCreditInputCount))
+            if (connection.PendingCalls.TryStartInputProducer(requestId, admission, pooledSizedCreditInputCount))
                 await streams.WriteAsync(connection, requestId, admission.ProducerToken).ConfigureAwait(false);
         }
         catch (Exception exception)
@@ -31,7 +31,7 @@ internal sealed partial class SharpLinkClient
         finally
         {
             try { producerLease.Dispose(); }
-            finally { connection.PendingCalls.ReleaseNStudyProducer(admission); }
+            finally { connection.PendingCalls.ReleaseInputProducer(admission); }
         }
     }
 }

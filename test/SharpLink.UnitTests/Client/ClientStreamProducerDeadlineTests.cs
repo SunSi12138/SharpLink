@@ -299,7 +299,7 @@ public class ClientStreamProducerDeadlineTests
         var operation = table.Rent(codec, PendingCallKind.ClientStreaming, deadline, caller.Token,
             out var requestId, hasResponsePayload: true, responseNullable: false);
         var outcome = operation.AsValueTask().AsTask();
-        var admission = table.RetainNStudyProducer(requestId)
+        var admission = table.RetainInputProducer(requestId)
             ?? throw new InvalidOperationException("missing input producer lease");
         var stateField = typeof(RpcSession).GetField("_protocolState", BindingFlags.Instance | BindingFlags.NonPublic)
             ?? throw new InvalidOperationException("missing session protocol state");
@@ -311,7 +311,7 @@ public class ClientStreamProducerDeadlineTests
         try
         {
             PublishDisposalFixtureRequest(session, table, requestId, deadline, clock);
-            Ensure(admission.RequestPublished && table.TryStartNStudyProducer(requestId, admission),
+            Ensure(admission.RequestPublished && table.TryStartInputProducer(requestId, admission),
                 "producer must own an actually published Request");
             send = connection.SendClientStreamAsync(requestId, streamId, producer, codec, admission.ProducerToken);
             await producer.DisposalEntered.Task.WaitAsync(timeout);
@@ -323,7 +323,7 @@ public class ClientStreamProducerDeadlineTests
                 before.TrueForAll(frame => frame.RequestId == unchecked((ulong)requestId)),
                 "the published Request and its actual data must precede any terminal");
             var debt = checked((int)(windowBytes - flow.SendConnectionCredit));
-            Ensure(debt > 0 && flow.ActiveSendStreamCount == 1 && table.NStudyProducerCount == 1,
+            Ensure(debt > 0 && flow.ActiveSendStreamCount == 1 && table.ActiveInputProducerCount == 1,
                 "the suspended producer must own a real send-credit debt and producer lease");
 
             var closed = new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "injected connection closure");
@@ -351,7 +351,7 @@ public class ClientStreamProducerDeadlineTests
                 _ => ReferenceEquals(terminal, closed)
             }, "the public operation must preserve the selected terminal");
             Ensure(!table.Contains(requestId) && admission.ProducerToken.IsCancellationRequested &&
-                table.NStudyProducerCount == 1 && !send.IsCompleted,
+                table.ActiveInputProducerCount == 1 && !send.IsCompleted,
                 "logical terminal must cancel but not prematurely release the physical producer");
             var terminalFrames = await FlushAndReadDisposalFramesAsync(session, output);
             Ensure(reason == PendingCallCompletionReason.ConnectionClosed ? terminalFrames.Count == 0 :
@@ -374,9 +374,9 @@ public class ClientStreamProducerDeadlineTests
             session.ApplyWindowUpdate(requestId, new ProtocolV2WindowUpdate(streamId, checked((uint)debt)));
             Ensure(flow.RetainedSendStreamCount == 0 && flow.SendConnectionCredit == windowBytes,
                 "all send-flow state and connection credit must drain");
-            table.ReleaseNStudyProducer(admission);
+            table.ReleaseInputProducer(admission);
             released = true;
-            Ensure(table.ActiveCount == 0 && table.NStudyProducerCount == 0 && connection.ActiveCallCount == 0,
+            Ensure(table.ActiveCount == 0 && table.ActiveInputProducerCount == 0 && connection.ActiveCallCount == 0,
                 "no pending or producer ownership may remain after physical disposal");
         }
         finally
@@ -386,7 +386,7 @@ public class ClientStreamProducerDeadlineTests
                 _ = await CaptureDisposalFailureAsync(send);
             table.TryComplete(requestId, PendingCallCompletionReason.ConsumerAbandoned);
             if (!released)
-                table.ReleaseNStudyProducer(admission);
+                table.ReleaseInputProducer(admission);
             _ = await CaptureDisposalFailureAsync(outcome);
             await output.Reader.CompleteAsync();
             await input.Writer.CompleteAsync();

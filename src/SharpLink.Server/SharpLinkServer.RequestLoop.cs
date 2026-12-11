@@ -119,11 +119,11 @@ internal sealed partial class SharpLinkServer
                             allowRequestWhileDraining: true);
 
                         var oneWayInputCount = 0;
-                        if (header.Type == NStudyWire.OneWayInputRequest)
+                        if (header.Type == ContractBindingWire.OneWayInputRequest)
                         {
                             // Count is independent of the registry. Check the entire
                             // compressed envelope before stripping the count byte.
-                            oneWayInputCount = NStudyWire.ReadOneWayInputCount(payload);
+                            oneWayInputCount = ContractBindingWire.ReadOneWayInputCount(payload);
                             session.ValidateInboundPayloadEnvelope(header.Type, header.Flags, payload);
                             payload = payload.Slice(1);
                             header = header with { Type = ProtocolV2FrameType.Request };
@@ -213,7 +213,7 @@ internal sealed partial class SharpLinkServer
                                         DrainRejectedOneWayStreams(
                                             session,
                                             failedRequestId,
-                                            ResolveRejectedNStudyOneWayCount(connection, payload, oneWayInputCount));
+                                            ResolveRejectedOneWayInputCount(connection, payload, oneWayInputCount));
                                     }
                                     else
                                     {
@@ -292,29 +292,29 @@ internal sealed partial class SharpLinkServer
                                 case ProtocolV2FrameType.Pong:
                                     DebugLogClientHeartbeatReceived(_logger);
                                     break;
-                                case NStudyWire.Bind:
-                                    await HandleNStudyBindAsync(connection, header.RequestId,
-                                        NStudyWire.ReadBind(payload), ct).ConfigureAwait(false);
+                                case ContractBindingWire.Bind:
+                                    await HandleContractBindAsync(connection, header.RequestId,
+                                        ContractBindingWire.ReadBind(payload), ct).ConfigureAwait(false);
                                     break;
-                                case NStudyWire.TargetDeclaration:
-                                    await HandleNStudyTargetDeclarationAsync(connection, header.RequestId,
-                                        NStudyWire.ReadTargetDeclaration(payload), ct).ConfigureAwait(false);
+                                case ContractBindingWire.TargetDeclaration:
+                                    await HandleVersionTargetDeclarationAsync(connection, header.RequestId,
+                                        ContractBindingWire.ReadTargetDeclaration(payload), ct).ConfigureAwait(false);
                                     break;
-                                case NStudyWire.InventoryQuery:
+                                case ContractBindingWire.InventoryQuery:
                                     if (!payload.IsEmpty)
-                                        throw RpcSession.InvalidNStudy("A server inventory query does not carry a Session scope.");
-                                    await HandleNStudyInventoryAsync(connection, header.RequestId, ct).ConfigureAwait(false);
+                                        throw RpcSession.InvalidContractBindingFrame("A server inventory query does not carry a Session scope.");
+                                    await HandleVersionInventoryAsync(connection, header.RequestId, ct).ConfigureAwait(false);
                                     break;
-                                case NStudyWire.InventoryReply:
-                                    session.OnNStudyInventoryReply(header.RequestId, payload);
+                                case ContractBindingWire.InventoryReply:
+                                    session.OnVersionInventoryReply(header.RequestId, payload);
                                     break;
-                                case NStudyWire.Release:
-                                    session.EnsureNStudyReady(RpcSessionRole.Server);
-                                    connection.NStudyBindings.Release(NStudyWire.ReadRelease(payload));
+                                case ContractBindingWire.Release:
+                                    session.EnsureContractBindingReady(RpcSessionRole.Server);
+                                    connection.PreparedBindings.Release(ContractBindingWire.ReadRelease(payload));
                                     break;
-                                case NStudyWire.Coordination:
+                                case ContractBindingWire.Coordination:
                                     // Client-to-server coordination messages are queued synchronously.
-                                    _ = session.OnNStudyCoordination(header.RequestId, payload);
+                                    _ = session.OnVersionCoordination(header.RequestId, payload);
                                     break;
                                 case ProtocolV2FrameType.ResponseCompressionPreferenceUpdate:
                                     var responseCompressionPreference =
@@ -447,7 +447,7 @@ internal sealed partial class SharpLinkServer
     {
         var requestScope = BeginDispatchRequestLogScope(_logger, requestId,
             probeAmbient: detachResponse && (flags & ProtocolV2FrameFlags.HasReturn) != 0, out var hasRequestLogAmbient);
-        NStudyServerBindings.Use bindingUse = default;
+        ServerPreparedBindings.Use bindingUse = default;
         try
         {
             if (!TryAcceptRequest(connection, requestId))
@@ -459,7 +459,7 @@ internal sealed partial class SharpLinkServer
                     DrainRejectedOneWayStreams(
                         connection.Session,
                         requestId,
-                        ResolveRejectedNStudyOneWayCount(connection, payload, oneWayInputCount));
+                        ResolveRejectedOneWayInputCount(connection, payload, oneWayInputCount));
                     return;
                 }
 
@@ -480,7 +480,7 @@ internal sealed partial class SharpLinkServer
             try
             {
                 var request = ReadRequestEnvelope(connection.Session, payload, flags);
-                var preparation = connection.NStudyBindings.BorrowDispatch(request.InterfaceHash, request.MethodHash,
+                var preparation = connection.PreparedBindings.BorrowDispatch(request.InterfaceHash, request.MethodHash,
                     out bindingUse);
                 var admissionProgram = CaptureAdmissionProgram(requestId);
                 dispatchTask = (flags & ProtocolV2FrameFlags.OneWay) != 0

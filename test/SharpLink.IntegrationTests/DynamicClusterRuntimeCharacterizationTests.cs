@@ -350,7 +350,7 @@ public sealed class DynamicClusterRuntimeCharacterizationTests
 
         public int Port { get; }
         public int OpenBindings => ServerRegistryTestAccessor.ActiveConnections((SharpLinkServer)_server)
-            .Values.Single().NStudyBindings.Snapshot().Open;
+            .Values.Single().PreparedBindings.Snapshot().Open;
 
         public async ValueTask StopAsync()
         {

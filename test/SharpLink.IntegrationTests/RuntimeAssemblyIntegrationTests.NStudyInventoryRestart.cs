@@ -28,7 +28,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var releaseObserver = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         var seq = 0;
-        void Record(string edge, NStudyInventorySnapshot snapshot, NStudyObservedTarget selection, NStudyAck? bound = null)
+        void Record(string edge, WireVersionInventorySnapshot snapshot, ObservedVersionTarget selection, ContractBindAck? bound = null)
             => Console.WriteLine("NSTUDY " + JsonSerializer.Serialize(new
             {
                 seq = ++seq,
@@ -59,7 +59,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var port = memory is null ? ((IPEndPoint)firstBuilder.Transport!.LocalEndPoint!).Port : 0;
             await using var original = (SharpLinkServer)firstBuilder.Build();
             await using var client = NewNStudyClient(source, port, memory);
-            original.NStudyVersionCoordinationMode = client.NStudyVersionCoordinationMode = NStudyCoordinationMode.Manual;
+            original.VersionCoordinationMode = client.VersionCoordinationMode = VersionCoordinationPolicy.Manual;
             Ensure(original.RegisterAssembly(contracts.ContractAssembly).Succeeded &&
                    original.RegisterAssembly(r1Assembly).Succeeded &&
                    client.RegisterAssembly(contracts.ContractAssembly).Succeeded, "both endpoints own the original compatible deployment");
@@ -69,14 +69,14 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var oldPeer = NStudyServerConnection(original);
             var receiver = CreateNStudyExactGenerated(client, contracts.ContractType);
             var a = receiver.Service;
-            var b = client.CreateNStudyContractSite<IShutdownCleanupProbe>();
-            var initial = await client.QueryNStudyRemoteInventoryAsync(ct);
+            var b = client.CreatePreparedContractSite<IShutdownCleanupProbe>();
+            var initial = await client.QueryRemoteVersionInventoryCoreAsync(ct);
             var r1 = initial.Select(aCid);
             var originalA = await receiver.PrepareExact(r1, TimeSpan.FromSeconds(5), ct);
             var originalB = await b.PrepareExactAsync(initial.Select(bCid), TimeSpan.FromSeconds(5), ct);
-            var reverseBefore = await original.QueryNStudyClientInventoryAsync(oldPeer, ct);
+            var reverseBefore = await original.QueryClientVersionInventoryCoreAsync(oldPeer, ct);
             Ensure(initial.Authority == reverseBefore.Authority &&
-                   initial.Authority.PhysicalSession == oldPeer.NStudyPhysicalIdentity &&
+                   initial.Authority.PhysicalSession == oldPeer.VersionSessionIdentity &&
                    oldPeer.AuthenticationContext?.Subject == "n-validation" &&
                    (memory is null ? oldSession.RemoteEndPoint is IPEndPoint : oldSession.Input is SharedMemoryPipeReader) &&
                    await InvokeValueTaskAsync<int>(a, contracts.ContractType, "UnaryAsync", 1, ct) == 2 &&
@@ -93,10 +93,10 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                     await releaseObserver.Task;
             });
 
-            (Task<NStudyClientActivation?> Client, Task<NStudyServerActivation> Server) Attempt(bool approve)
-                => (client.NegotiateNStudyReplacementAsync(NStudyInitiator.Server,
+            (Task<ClientVersionActivation?> Client, Task<ServerVersionActivation> Server) Attempt(bool approve)
+                => (client.NegotiateVersionReplacementAsync(WireVersionInitiator.Server,
                         (_, _) => ValueTask.FromResult(approve), ct),
-                    original.StageNStudyReplacementAsync(oldPeer, r1Assembly, r2Assembly, aCid, NStudyInitiator.Server,
+                    original.StageVersionReplacementAsync(oldPeer, r1Assembly, r2Assembly, aCid, WireVersionInitiator.Server,
                         static (_, _) => ValueTask.FromResult(true), TimeSpan.FromSeconds(10), ct));
 
             for (var index = 0; index <= VersionObservationQueue.Capacity / 2; index++)
@@ -114,7 +114,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var switched = Attempt(approve: true);
             var active = await switched.Client.WaitAsync(ct) ?? throw new InvalidOperationException("Expected real old-server R2.");
             EnsureReplacementReleased((await switched.Server.WaitAsync(ct)).Replacement, "first server really publishes R2");
-            var previous = await client.QueryNStudyRemoteInventoryAsync(ct);
+            var previous = await client.QueryRemoteVersionInventoryCoreAsync(ct);
             var r2 = previous.Select(aCid);
             Ensure(previous.Authority == initial.Authority && previous.Revision > initial.Revision &&
                    r2.Target == active.Binding.Target && r2.Target != r1.Target &&
@@ -134,7 +134,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
             await using var replacementProvider = new ServiceCollection().AddSingleton(TimeProvider.System).BuildServiceProvider();
             await using var replacement = (SharpLinkServer)ConfigureEndpoint(replacementProvider, port).Build();
-            replacement.NStudyVersionCoordinationMode = NStudyCoordinationMode.Manual;
+            replacement.VersionCoordinationMode = VersionCoordinationPolicy.Manual;
             Ensure(replacement.RegisterAssembly(contracts.ContractAssembly).Succeeded &&
                    replacement.RegisterAssembly(restartedAssembly).Succeeded, "replacement deploys exact fresh server module");
             await replacement.StartAsync(ct);
@@ -142,8 +142,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var freshSession = NStudyClientSession(client);
             var freshPeer = NStudyServerConnection(replacement);
             Ensure(!ReferenceEquals(freshSession, oldSession) && freshPeer.AuthenticationContext?.Subject == "n-validation" &&
-                   freshSession.NStudyPreparedCount == 0 && freshSession.NStudyBindOperationForDiagnostics == 0 &&
-                   freshPeer.NStudyBindings.Snapshot() == (0, 0, 0) && NStudyCount(restartedType, "Created") == 0,
+                   freshSession.PreparedBindingCount == 0 && freshSession.ContractBindOperationForDiagnostics == 0 &&
+                   freshPeer.PreparedBindings.Snapshot() == (0, 0, 0) && NStudyCount(restartedType, "Created") == 0,
                 "actual new authenticated Ready Session cannot inherit any prepared registration or service execution");
 
             await ExpectPostRestartUnavailableAsync(async () =>
@@ -151,16 +151,16 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 _ = await InvokeValueTaskAsync<int>(a, contracts.ContractType, "UnaryAsync", 3, ct);
             });
             await ExpectPostRestartUnavailableAsync(async () => { _ = await b.Service.TouchAsync(3, ct); });
-            var fresh = await client.QueryNStudyRemoteInventoryAsync(ct);
+            var fresh = await client.QueryRemoteVersionInventoryCoreAsync(ct);
             var restarted = fresh.Select(aCid);
-            var locallyReported = await replacement.QueryNStudyClientInventoryAsync(freshPeer, ct);
+            var locallyReported = await replacement.QueryClientVersionInventoryCoreAsync(freshPeer, ct);
             Ensure(fresh.Authority.Server != previous.Authority.Server &&
                    fresh.Authority.RegistryEpoch != previous.Authority.RegistryEpoch &&
                    fresh.Authority.PhysicalSession != previous.Authority.PhysicalSession &&
-                   fresh.Authority.PhysicalSession == freshPeer.NStudyPhysicalIdentity &&
+                   fresh.Authority.PhysicalSession == freshPeer.VersionSessionIdentity &&
                    fresh.PublisherEpoch != previous.PublisherEpoch && fresh.Revision < previous.Revision &&
                    restarted.Hash == r2.Hash && restarted.Target != r2.Target && restarted.Target != r1.Target &&
-                   restarted.Target == replacement.ReadNStudyTarget(restartedAssembly, aCid) &&
+                   restarted.Target == replacement.ReadVersionTarget(restartedAssembly, aCid) &&
                    locallyReported.Authority == fresh.Authority &&
                    locallyReported.PublisherEpoch == reverseBefore.PublisherEpoch &&
                    locallyReported.Revision == reverseBefore.Revision &&
@@ -170,8 +170,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
             await ExpectPriorObservationRejectedAsync(r1);
             await ExpectPriorObservationRejectedAsync(r2);
-            Ensure(freshSession.NStudyBindOperationForDiagnostics == 0 &&
-                   freshPeer.NStudyBindings.Snapshot() == (0, 0, 0) && NStudyCount(restartedType, "Created") == 0,
+            Ensure(freshSession.ContractBindOperationForDiagnostics == 0 &&
+                   freshPeer.PreparedBindings.Snapshot() == (0, 0, 0) && NStudyCount(restartedType, "Created") == 0,
                 "old real receipts from either prior generation fail before any Bind or dispatch");
             Record("NewAuthorityRejectsBothPreviousRealInventoryObservations", fresh, restarted);
 
@@ -179,8 +179,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var newB = await b.PrepareExactAsync(fresh.Select(bCid), TimeSpan.FromSeconds(5), ct);
             Ensure(newA.Authority == fresh.Authority && newB.Authority == fresh.Authority &&
                    newA.BindingId == originalA.BindingId && newB.BindingId == originalB.BindingId &&
-                   newA.Target == restarted.Target && freshSession.NStudyBindOperationForDiagnostics == 2 &&
-                   freshPeer.NStudyBindings.Snapshot() == (2, 0, 0) &&
+                   newA.Target == restarted.Target && freshSession.ContractBindOperationForDiagnostics == 2 &&
+                   freshPeer.PreparedBindings.Snapshot() == (2, 0, 0) &&
                    await InvokeValueTaskAsync<int>(a, contracts.ContractType, "UnaryAsync", 4, ct) == 5 &&
                    await b.Service.TouchAsync(4, ct) == 104 && NStudyCount(restartedType, "Created") == 1,
                 "fresh exact preparation is the only authority; stock numeric slots may repeat on the new physical Session");
@@ -190,7 +190,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await WaitForNStudyAsync(() => observer.Snapshot() is { Active: false, Pending: 0 }, ct);
             Ensure(delivered.Count == VersionObservationQueue.Capacity + 1 &&
                    delivered.All(notice => notice.Change != active.Change) &&
-                   freshSession.NStudyBindOperationForDiagnostics == 2 && await b.Service.TouchAsync(5, ct) == 105,
+                   freshSession.ContractBindOperationForDiagnostics == 2 && await b.Service.TouchAsync(5, ct) == 105,
                 "draining the real observer cannot replay the missed R2 notice, change the new authority, or create a Bind");
             Record("NoReplayOfLostR2NoticesNeededForNewRegistryRecovery", fresh, restarted, newA);
 
@@ -204,7 +204,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 return builder;
             }
 
-            async Task ExpectPriorObservationRejectedAsync(NStudyObservedTarget oldObservation)
+            async Task ExpectPriorObservationRejectedAsync(ObservedVersionTarget oldObservation)
             {
                 try
                 {

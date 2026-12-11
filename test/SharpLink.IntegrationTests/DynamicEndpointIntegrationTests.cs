@@ -949,7 +949,7 @@ public sealed partial class DynamicEndpointIntegrationTests
         public Task<string> StreamStarted { get; }
         public int ActiveConnections => ServerRegistryTestAccessor.ActiveConnectionCount((SharpLinkServer)_server);
         public int OpenBindings => ServerRegistryTestAccessor.ActiveConnections((SharpLinkServer)_server).Values
-            .Sum(connection => connection.NStudyBindings.Snapshot().Open);
+            .Sum(connection => connection.PreparedBindings.Snapshot().Open);
 
         public async ValueTask StopAsync()
         {

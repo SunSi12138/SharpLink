@@ -284,11 +284,11 @@ internal sealed partial class RpcSession
                 throw ProtocolV2FrameParser.Violation("StreamData stream ID is truncated.");
             return sizeof(ushort);
         }
-        if (!NStudyWire.IsRequestFrame(type))
+        if (!ContractBindingWire.IsRequestFrame(type))
             return -1;
 
         var reader = new SequenceReader<byte>(payload);
-        var routingBytes = ProtocolV2Constants.RequestPrefixBytes + (type == NStudyWire.OneWayInputRequest ? 1 : 0);
+        var routingBytes = ProtocolV2Constants.RequestPrefixBytes + (type == ContractBindingWire.OneWayInputRequest ? 1 : 0);
         if (reader.Remaining < routingBytes)
             throw ProtocolV2FrameParser.Violation("Request routing prefix is truncated.");
         reader.Advance(routingBytes);

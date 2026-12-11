@@ -11,7 +11,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     public Task NStudyCutRejectsAnActualOldCallBeforeItsNoticeArrives(string transport)
     {
         var flush = new NStudyHeldResponseFlush();
-        return WithNStudyCoordinationPeersAsync(transport, NStudyCoordinationMode.Manual, twoPeers: false,
+        return WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
             (fixture, trace, ct) => VerifyNStudyDelayedNoticeAsync(fixture, trace, flush, ct),
             decorateServerTransport: inner => new NStudyHeldResponseListener(inner, flush));
     }
@@ -23,7 +23,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     public Task NStudyBindAckDelayedAcrossRetirementCannotPublishTheOldRoute(string transport)
     {
         var flush = new NStudyHeldResponseFlush();
-        return WithNStudyCoordinationPeersAsync(transport, NStudyCoordinationMode.Manual, twoPeers: false,
+        return WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
             (fixture, trace, ct) => VerifyLateBindAckAfterRetirementAsync(fixture, trace, flush, ct),
             decorateServerTransport: inner => new NStudyHeldResponseListener(inner, flush));
     }
@@ -34,14 +34,14 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var (server, contracts, oldAssembly, newAssembly, _, _, first, _, _) = fixture;
         var (client, session, peer, a, b, receiver, sibling) = first;
         IRpcContractChannel channel = client.CreateContractChannel(client.GetLocalContract(contracts.ContractAssembly, a.Contract));
-        var site = (SharpLinkClient.NStudyContractSite)channel;
+        var site = (SharpLinkClient.PreparedContractSite)channel;
         var permitPublication = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var counter = new NStudyDelayedNoticeCounter(a.Contract);
         server.TryReplaceInterceptors([counter]).RequirePublished();
-        Ensure(await client.ReleaseNStudyContractAsync(a.Contract, ct) && await sibling.TouchAsync(1, ct) == 101 &&
-               peer.NStudyBindings.Snapshot() == (1, 0, 0),
+        Ensure(await client.ReleasePreparedContractAsync(a.Contract, ct) && await sibling.TouchAsync(1, ct) == 101 &&
+               peer.PreparedBindings.Snapshot() == (1, 0, 0),
             "normal release leaves a single independent sibling binding before starting a new Prepare");
-        var operations = session.NStudyBindOperationForDiagnostics;
+        var operations = session.ContractBindOperationForDiagnostics;
         await WaitForNStudyAsync(() => peer.ActiveCalls == 0 && peer.Session.QueuedSendBytes == 0, ct);
         // If the Ack is applied before the ordered invalidation is read, hold only
         // local publication; the actual reader can consume both messages normally.
@@ -52,15 +52,15 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             flush.Arm();
             var pending = channel.PrepareAsync(TimeSpan.FromSeconds(5), ct).AsTask();
             await flush.Entered.Task.WaitAsync(ct);
-            var delayedToken = NStudyWire.BindingId(NStudyWire.SlotIndex(a.BindingId), NStudyWire.Incarnation(a.BindingId) + 1);
-            Ensure(!pending.IsCompleted && session.NStudyPreparedCount == 1 &&
-                   session.NStudyBindOperationForDiagnostics == operations + 1 &&
-                   peer.NStudyBindings.TryResolve(delayedToken, out var delayedService) && delayedService.NStudyTarget == a.Target,
+            var delayedToken = ContractBindingWire.BindingId(ContractBindingWire.SlotIndex(a.BindingId), ContractBindingWire.Incarnation(a.BindingId) + 1);
+            Ensure(!pending.IsCompleted && session.PreparedBindingCount == 1 &&
+                   session.ContractBindOperationForDiagnostics == operations + 1 &&
+                   peer.PreparedBindings.TryResolve(delayedToken, out var delayedService) && delayedService.VersionTarget == a.Target,
                 "the normal Bind installed another R1 grant before its real Ack reached the client");
             EnsureReplacementReleased(await server.ReplaceAssemblyAsync(oldAssembly, newAssembly,
                 TimeSpan.FromSeconds(5), ct), "publish R2 while the real BindAck is held in the writer");
-            var target = server.ReadNStudyTarget(newAssembly, a.Contract);
-            Ensure(target != a.Target && !peer.NStudyBindings.HasOpenTarget(a.Target) && !pending.IsCompleted,
+            var target = server.ReadVersionTarget(newAssembly, a.Contract);
+            Ensure(target != a.Target && !peer.PreparedBindings.HasOpenTarget(a.Target) && !pending.IsCompleted,
                 "group cut retires the granted R1 route before the delayed acknowledgement leaves the writer");
             trace.Record("RealBindAckIsStillHeldWhenItsRegistrationRetires", a with { BindingId = delayedToken }, b);
 
@@ -74,8 +74,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 throw new InvalidOperationException("A retired grant must not be published after its invalidation.");
             }
             catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.Unavailable) { }
-            Ensure(session.NStudyPreparedCount == 1 && session.CaptureNStudyBinding(b.Contract) == b.BindingId &&
-                   peer.NStudyBindings.Snapshot() == (1, 0, 0) && counter.Calls == 0,
+            Ensure(session.PreparedBindingCount == 1 && session.CapturePreparedBinding(b.Contract) == b.BindingId &&
+                   peer.PreparedBindings.Snapshot() == (1, 0, 0) && counter.Calls == 0,
                 "neither the client nor the server retained the retired A grant; B was not rebound");
 
             var ready = await receiver.PrepareExact(new(a.Authority, a.Contract, a.Hash, target),
@@ -114,7 +114,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 options.Compression.Providers.Add(provider);
         }
 
-        return WithNStudyCoordinationPeersAsync(transport, NStudyCoordinationMode.Manual, twoPeers: false,
+        return WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
             (fixture, trace, ct) => VerifyRetiredOneWayInputAsync(fixture, trace, flush, sender, receiver, compressed, ct),
             configureClient: builder => builder.UseRuntime(options => Configure(options, sender))
                 .UseRequestCompressionPolicy(new SharpLinkCompressionSendPolicy
@@ -134,7 +134,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     {
         var (server, contracts, oldAssembly, newAssembly, oldType, newType, first, _, _) = fixture;
         var (client, session, peer, a1, _, receiver, sibling) = first;
-        var route = session.CaptureNStudyRoute(a1.Contract);
+        var route = session.CapturePreparedRoute(a1.Contract);
         var counter = new NStudyDelayedNoticeCounter(a1.Contract);
         server.TryReplaceInterceptors([counter]).RequirePublished();
         var drain = new OneWayDrainObservation(client, server);
@@ -147,7 +147,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await flush.Entered.Task.WaitAsync(ct);
             EnsureReplacementReleased(await server.ReplaceAssemblyAsync(oldAssembly, newAssembly,
                 TimeSpan.FromSeconds(5), ct), "R1 retired while the prior response delayed its notice");
-            Ensure(route.IsOpenOn(session) && !peer.NStudyBindings.HasOpenTarget(a1.Target),
+            Ensure(route.IsOpenOn(session) && !peer.PreparedBindings.HasOpenTarget(a1.Target),
                 "the client still has its R1 route while the server has sealed it");
 
             var previousId = peer.LastAcceptedRequestId;
@@ -180,8 +180,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var (server, contracts, oldAssembly, newAssembly, oldType, newType, first, _, _) = fixture;
         var (client, session, peer, a1, b1, receiver, b) = first;
         var a = receiver.Service;
-        var route = session.CaptureNStudyRoute(a1.Contract);
-        var binds = session.NStudyBindOperationForDiagnostics;
+        var route = session.CapturePreparedRoute(a1.Contract);
+        var binds = session.ContractBindOperationForDiagnostics;
         var counter = new NStudyDelayedNoticeCounter(a1.Contract);
         server.TryReplaceInterceptors([counter]).RequirePublished();
         Ensure(await InvokeValueTaskAsync<int>(a, contracts.ContractType, "UnaryAsync", 1, ct) == 2 &&
@@ -196,9 +196,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
             EnsureReplacementReleased(await server.ReplaceAssemblyAsync(oldAssembly, newAssembly,
                 TimeSpan.FromSeconds(5), ct), "the server cuts R1 while output is held");
-            var target = server.ReadNStudyTarget(newAssembly, a1.Contract);
-            Ensure(target != a1.Target && !peer.NStudyBindings.HasOpenTarget(a1.Target) &&
-                   route.IsOpenOn(session) && session.CaptureNStudyBinding(a1.Contract) == a1.BindingId,
+            var target = server.ReadVersionTarget(newAssembly, a1.Contract);
+            Ensure(target != a1.Target && !peer.PreparedBindings.HasOpenTarget(a1.Target) &&
+                   route.IsOpenOn(session) && session.CapturePreparedBinding(a1.Contract) == a1.BindingId,
                 "server admission is sealed although the client still holds the original route");
             trace.Record("ServerCutPrecedesDeliveryOfRetirementNotice", a1, b1);
 
@@ -219,14 +219,14 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             }
             catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.Unavailable) { }
             await WaitForNStudyAsync(() => !route.IsOpenOn(session), ct);
-            Ensure(counter.Calls == 1 && session.NStudyBindOperationForDiagnostics == binds,
+            Ensure(counter.Calls == 1 && session.ContractBindOperationForDiagnostics == binds,
                 "the old request never invokes an interceptor or implicitly binds R2");
             var a2 = await receiver.PrepareExact(new(a1.Authority, a1.Contract, a1.Hash, target),
                 TimeSpan.FromSeconds(5), ct);
             Ensure(a2.Authority == a1.Authority && a2.Target != a1.Target &&
                    await InvokeValueTaskAsync<int>(a, contracts.ContractType, "UnaryAsync", 4, ct) == 5 &&
                    await b.TouchAsync(3, ct) == 103 && counter.Calls == 2 && NStudyCount(newType, "Created") == 1 &&
-                   session.NStudyBindOperationForDiagnostics == binds + 1 &&
+                   session.ContractBindOperationForDiagnostics == binds + 1 &&
                    ReferenceEquals(NStudyClientSession(client), session), "explicit R2 preparation restores A without replacing B or the Session");
             await WaitForNStudyAsync(() => CohortPeerDrained(first, NStudyClientConnection(client), 2), ct);
             trace.Record("RetiredCallRejectsAndExplicitBindRestoresOnlyR2", a1, a2);

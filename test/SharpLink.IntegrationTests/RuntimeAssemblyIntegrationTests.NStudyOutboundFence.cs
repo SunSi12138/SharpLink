@@ -12,7 +12,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     public Task NStudyApprovedChangeFencesActuallyQueuedOldHeadsBeforeReady(string transport)
     {
         var probe = new NStudyOutboundProbe();
-        return WithNStudyCoordinationPeersAsync(transport, NStudyCoordinationMode.Manual, twoPeers: false,
+        return WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
             (fixture, trace, ct) => VerifyNStudyOutboundFenceAsync(fixture, trace, probe, ct),
             factory => new NStudyFenceTransportFactory(factory, probe));
     }
@@ -24,8 +24,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var (client, session, peer, a1, b1, receiver, b) = first;
         var contract = contracts.ContractType;
         var a = receiver.Service;
-        var originalRoute = session.CaptureNStudyRoute(a1.Contract);
-        var priorBinds = session.NStudyBindOperationForDiagnostics;
+        var originalRoute = session.CapturePreparedRoute(a1.Contract);
+        var priorBinds = session.ContractBindOperationForDiagnostics;
         var vote = new NStudyManualDecision();
         var deferred = new NStudyDeferredFenceInvocation();
         var activeOriginal = InvokeValueTaskAsync<int>(a, contract, "BlockAsync", ct).AsTask();
@@ -33,9 +33,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         {
             // Already admitted business may outlive the head fence and the update.
             await ReadNStudyTask(oldType, "BlockStarted").WaitAsync(ct);
-            var reply = client.NegotiateNStudyReplacementAsync(NStudyInitiator.Server, vote.DecideAsync, ct);
-            var replacement = server.StageNStudyReplacementAsync(peer, oldAssembly, newAssembly, a1.Contract,
-                NStudyInitiator.Server, static (_, _) => ValueTask.FromResult(true), TimeSpan.FromSeconds(15), ct);
+            var reply = client.NegotiateVersionReplacementAsync(WireVersionInitiator.Server, vote.DecideAsync, ct);
+            var replacement = server.StageVersionReplacementAsync(peer, oldAssembly, newAssembly, a1.Contract,
+                WireVersionInitiator.Server, static (_, _) => ValueTask.FromResult(true), TimeSpan.FromSeconds(15), ct);
             var change = await vote.Seen.WaitAsync(ct);
 
             await WaitForNStudyAsync(() => session.QueuedSendBytes == 0, ct);
@@ -58,13 +58,13 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
             var readyPayload = new ArrayBufferWriter<byte>();
             var module = GetDynamicModule(client, contracts.ContractAssembly);
-            NStudyWire.WriteCoordination(readyPayload, new(NStudyPhase.Ready, change, module.NStudyRegistration));
+            ContractBindingWire.WriteCoordination(readyPayload, new(VersionCoordinationPhase.Ready, change, module.VersionRegistration));
             var readyBytes = ProtocolV2Constants.HeaderBytes + readyPayload.WrittenCount;
             vote.Approve();
             await WaitForNStudyAsync(() => !originalRoute.IsOpenOn(session) &&
                 session.QueuedSendBytes == acceptedBytes + readyBytes, ct);
             Ensure(!reply.IsCompleted && !replacement.IsCompleted &&
-                   server.ReadNStudyTarget(oldAssembly, a1.Contract) == a1.Target &&
+                   server.ReadVersionTarget(oldAssembly, a1.Contract) == a1.Target &&
                    NStudyCount(newType, "Created") == 0 && probe.Flushed.IsEmpty,
                 "approval closes old enqueue but cannot be real on-wire Ready or remote activation before the writer drains");
             trace.Record("ApprovalQueuedReadyWhileOldHeadStillPhysicallyHeld", a1, b1);
@@ -75,12 +75,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var frames = probe.Flushed.ToArray();
             var oldIndex = Array.FindIndex(frames, frame => frame.Binding == a1.BindingId);
             var readyIndex = Array.FindIndex(frames, frame =>
-                frame.Control is { Phase: NStudyPhase.Ready } control && control.Change == change);
+                frame.Control is { Phase: VersionCoordinationPhase.Ready } control && control.Change == change);
             var bIndex = Array.FindIndex(frames, frame => frame.Binding == b1.BindingId);
             Ensure(bIndex >= 0 && oldIndex > bIndex && readyIndex > oldIndex &&
                    frames[oldIndex].Header.Flags.HasFlag(ProtocolV2FrameFlags.OneWay) &&
                    peer.LastAcceptedRequestId == unchecked((long)frames[oldIndex].Header.RequestId) &&
-                   resumed.Change == change && resumed.Binding.Target == server.ReadNStudyTarget(newAssembly, a1.Contract) &&
+                   resumed.Change == change && resumed.Binding.Target == server.ReadVersionTarget(newAssembly, a1.Contract) &&
                    resumed.Binding.Authority == a1.Authority && !activeOriginal.IsCompleted && !replacement.IsCompleted,
                 "the same physical writer emits old head before Ready; receiver observes old RequestId before committing");
             trace.Record("PhysicalFifoEmitsActualOldHeadBeforeExactReady", a1, resumed.Binding);
@@ -96,7 +96,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                    await b.TouchAsync(2, ct) == 102 &&
                    probe.Flushed.Count(frame => frame.Binding == a1.BindingId) == 1 &&
                    NStudyCount(newType, "Notifications") == 0 &&
-                   session.NStudyBindOperationForDiagnostics == priorBinds + 1 && ReferenceEquals(session, NStudyClientSession(client)),
+                   session.ContractBindOperationForDiagnostics == priorBinds + 1 && ReferenceEquals(session, NStudyClientSession(client)),
                 "a deferred old call cannot publish after Ready or become R2, while new A and unrelated B still work");
             trace.Record("DeferredOldInvocationCannotPublishBehindReady", a1, resumed.Binding);
 
@@ -150,7 +150,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     }
 
     private readonly record struct NStudyWriterFrame(
-        ProtocolV2FrameHeader Header, long Binding, NStudyCoordinationMessage? Control);
+        ProtocolV2FrameHeader Header, long Binding, VersionCoordinationMessage? Control);
 
     private sealed class NStudyFenceTransportFactory(IClientTransportFactory inner, NStudyOutboundProbe probe)
         : IClientTransportFactory
@@ -202,12 +202,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                     Ensure(ProtocolV2FrameParser.TryReadFrame(ref buffer, _limits, out var header, out var payload),
                         "the real send pump supplies complete frames for this fixture");
                     var binding = 0L;
-                    NStudyCoordinationMessage? control = null;
+                    VersionCoordinationMessage? control = null;
                     if (header.Type == ProtocolV2FrameType.Request &&
                         !header.Flags.HasFlag(ProtocolV2FrameFlags.Compressed))
                         binding = BinaryPrimitives.ReadInt64LittleEndian(payload.FirstSpan);
-                    else if (header.Type == NStudyWire.Coordination)
-                        control = NStudyWire.ReadCoordination(header.RequestId, payload);
+                    else if (header.Type == ContractBindingWire.Coordination)
+                        control = ContractBindingWire.ReadCoordination(header.RequestId, payload);
                     _batch.Add(new(header, binding, control));
                 }
             }

@@ -9,14 +9,14 @@ internal sealed partial class SharpLinkServer
     {
         BindDesiredSessionSnapshot(session, desiredSession);
         var compressionProviders = _runtimeContext.Compression.ProviderBindings;
-        session.ConfigureNStudyCoordination(NStudyVersionCoordinationMode);
+        session.ConfigureVersionCoordination(VersionCoordinationMode);
         var negotiationPolicy = ProtocolV2ContractManifestNegotiation.CreateImplementedPolicy(
             desiredSession.Configuration.MaxFramePayloadBytes,
             _runtimeContext.FlowControl.StreamReceiveWindowBytes,
             _runtimeContext.FlowControl.ConnectionReceiveWindowBytes,
             compressionProviders,
             enableSessionRefresh: session.SupportsSessionRefreshReplacement,
-            enableNStudyCoordination: session.NStudyHandshakeCoordinationMode != NStudyCoordinationMode.Disabled);
+            enableVersionCoordination: session.HandshakeVersionCoordinationPolicy != VersionCoordinationPolicy.Disabled);
         var reader = session.Input;
         SharpLinkAuthenticationResult? handshakeResult = null;
 

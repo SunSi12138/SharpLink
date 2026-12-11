@@ -4,7 +4,7 @@ internal sealed partial class SharpLinkClient
 {
     private ValueTask SendRpcCall<TRequest>(
         RpcSession session,
-        NStudyClientRoute binding,
+        PreparedContractRoute binding,
         long methodId,
         long requestId,
         ProtocolV2FrameFlags flags,
@@ -49,7 +49,7 @@ internal sealed partial class SharpLinkClient
         try
         {
             using (writer.BeginPacketScope(
-                       oneWayInputCount == 0 ? ProtocolV2FrameType.Request : NStudyWire.OneWayInputRequest,
+                       oneWayInputCount == 0 ? ProtocolV2FrameType.Request : ContractBindingWire.OneWayInputRequest,
                        flags,
                        unchecked((ulong)requestId)))
             {
@@ -142,7 +142,7 @@ internal sealed partial class SharpLinkClient
                 throw CreateDeadlineExceededException();
             }
 
-            if (!session.TryEnqueueNStudyRequest(
+            if (!session.TryEnqueuePreparedRequest(
                     binding,
                     plain,
                     observeEmission,

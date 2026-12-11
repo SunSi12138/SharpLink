@@ -8,8 +8,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     [Arguments("shared-memory")]
     public Task NStudyCancellationAfterPublicationDoesNotRollBackOrResumeOldLink(string transport)
     {
-        var serverWriter = new NStudyOutboundProbe(static frame => frame.Control is { Phase: NStudyPhase.Activated });
-        return WithNStudyCoordinationPeersAsync(transport, NStudyCoordinationMode.Manual, twoPeers: false,
+        var serverWriter = new NStudyOutboundProbe(static frame => frame.Control is { Phase: VersionCoordinationPhase.Activated });
+        return WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
             (fixture, trace, ct) => VerifyNStudyCancellationAfterPublicationAsync(fixture, trace, serverWriter, ct),
             decorateServerTransport: inner => new NStudyFenceListener(inner, serverWriter));
     }
@@ -22,8 +22,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var contract = contracts.ContractType;
         var participant = new SharpLinkVersionParticipant(server.GetVersionPeers().Single(), SharpLinkVersionInitiator.Server);
         var local = client.GetLocalContract(contracts.ContractAssembly, a1.Contract);
-        var originalRoute = session.CaptureNStudyRoute(a1.Contract);
-        var initialBinds = session.NStudyBindOperationForDiagnostics;
+        var originalRoute = session.CapturePreparedRoute(a1.Contract);
+        var initialBinds = session.ContractBindOperationForDiagnostics;
         using var caller = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var prepared = new TaskCompletionSource<SharpLinkVersionChange>(TaskCreationOptions.RunContinuationsAsynchronously);
         ValueTask<SharpLinkVersionDecision> ApproveAfterPrepare(SharpLinkVersionChange change, CancellationToken _)
@@ -44,13 +44,13 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         {
             var change = await prepared.Task.WaitAsync(ct);
             await serverWriter.FlushEntered.Task.WaitAsync(ct);
-            var target = server.ReadNStudyTarget(newAssembly, a1.Contract);
+            var target = server.ReadVersionTarget(newAssembly, a1.Contract);
             var atCommit = server.GetLocalVersionInventory();
             Ensure(atCommit.Registrations.Single(registration => registration.ContractId == a1.Contract) == change.Candidate &&
                    target.Registration == change.Candidate.RegistrationId && target != a1.Target &&
                    !joining.IsCompleted && !originalRoute.IsOpenOn(session) &&
-                   session.NStudyBindOperationForDiagnostics == initialBinds &&
-                   serverWriter.Flushed.All(frame => frame.Control is not { Phase: NStudyPhase.Activated }) &&
+                   session.ContractBindOperationForDiagnostics == initialBinds &&
+                   serverWriter.Flushed.All(frame => frame.Control is not { Phase: VersionCoordinationPhase.Activated }) &&
                    NStudyCount(newType, "Created") == 0, "R2 is published but the actual activation has not flushed");
             trace.Record("CandidateCommittedWhileActivateIsStillHeld", a1, b1);
 
@@ -62,11 +62,11 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await peer.SessionTask.WaitAsync(ct);
             var after = server.GetLocalVersionInventory();
             Ensure(!ct.IsCancellationRequested && !session.IsConnected &&
-                   session.NStudyBindOperationForDiagnostics == initialBinds &&
+                   session.ContractBindOperationForDiagnostics == initialBinds &&
                    settled.Peers.Single().Change == change &&
                    after.PublisherEpoch == atCommit.PublisherEpoch && after.Revision == atCommit.Revision &&
                    after.Registrations.SequenceEqual(atCommit.Registrations) &&
-                   server.ReadNStudyTarget(newAssembly, a1.Contract) == target &&
+                   server.ReadVersionTarget(newAssembly, a1.Contract) == target &&
                    NStudyCount(oldType, "Disposed") == 1 && NStudyCount(newType, "Created") == 0,
                 "the canceled client did not resume, and the published registry did not roll back");
             trace.Record("CallerCancellationLeavesR2PublishedButOldLinkUnresumed", a1, b1);
@@ -77,14 +77,14 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var freshSession = NStudyClientSession(fresh);
             var observed = await fresh.QueryPeerVersionInventoryAsync(ct);
             Ensure(observed.Registrations.Contains(change.Candidate) &&
-                   observed.Session != participant.Session && freshSession.NStudyPreparedCount == 0 &&
-                   freshSession.NStudyBindOperationForDiagnostics == 0, "inventory observes R2 without importing an old grant");
+                   observed.Session != participant.Session && freshSession.PreparedBindingCount == 0 &&
+                   freshSession.ContractBindOperationForDiagnostics == 0, "inventory observes R2 without importing an old grant");
             var (freshB, b2) = await PrepareNStudySiblingAsync(fresh, b1.Contract, ct);
             var freshA = CreateNStudyExactGenerated(fresh, contract);
             var r2 = await freshA.PrepareExact(new(b2.Authority, a1.Contract, a1.Hash, target),
                 TimeSpan.FromSeconds(5), ct);
             Ensure(r2.Authority.PhysicalSession != a1.Authority.PhysicalSession && r2.Target == target &&
-                   freshSession.NStudyBindOperationForDiagnostics == 2 &&
+                   freshSession.ContractBindOperationForDiagnostics == 2 &&
                    await InvokeValueTaskAsync<int>(freshA.Service, contract, "UnaryAsync", 3, ct) == 4 &&
                    await freshB.TouchAsync(3, ct) == 103 && NStudyCount(newType, "Created") == 1,
                 "fresh explicit preparation reaches the committed R2 and independent B");
@@ -101,7 +101,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     {
         var serverFlush = new NStudyHeldResponseFlush();
         var clientWriter = new NStudyOutboundProbe();
-        return WithNStudyCoordinationPeersAsync(transport, NStudyCoordinationMode.Manual, twoPeers: false,
+        return WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
             (fixture, trace, ct) => VerifyNStudyReadyCancellationAsync(fixture, trace, serverFlush, clientWriter, ct),
             decorateTransport: inner => new NStudyFenceTransportFactory(inner, clientWriter),
             decorateServerTransport: inner => new NStudyHeldResponseListener(inner, serverFlush));
@@ -116,7 +116,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var participant = new SharpLinkVersionParticipant(server.GetVersionPeers().Single(), SharpLinkVersionInitiator.Server);
         var local = client.GetLocalContract(contracts.ContractAssembly, a1.Contract);
         var inventory = server.GetLocalVersionInventory();
-        var originalRoute = session.CaptureNStudyRoute(a1.Contract);
+        var originalRoute = session.CapturePreparedRoute(a1.Contract);
         using var caller = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var prepared = new TaskCompletionSource<SharpLinkVersionChange>(TaskCreationOptions.RunContinuationsAsynchronously);
         var vote = new TaskCompletionSource<SharpLinkVersionDecision>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -147,10 +147,10 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             clientWriter.StartRecording();
             vote.TrySetResult(SharpLinkVersionDecision.Approve);
             await WaitForNStudyAsync(() => clientWriter.Flushed.Any(frame =>
-                frame.Control is { Phase: NStudyPhase.Ready } ready && ready.Change.Id == proposal.TransitionId) &&
+                frame.Control is { Phase: VersionCoordinationPhase.Ready } ready && ready.Change.Id == proposal.TransitionId) &&
                 peer.Session.QueuedSendBytes > heldBytes, ct);
             Ensure(!joining.IsCompleted && !replacing.IsCompleted && !originalRoute.IsOpenOn(session) &&
-                   server.ReadNStudyTarget(oldAssembly, a1.Contract) == a1.Target &&
+                   server.ReadVersionTarget(oldAssembly, a1.Contract) == a1.Target &&
                    NStudyCount(newType, "Created") == 0 && !bResponse.IsCompleted,
                 "the actual Ready froze the source, while server confirmation is held before publication");
             trace.Record("ActualReadyLeavesBeforeServerCommitCanProceed", a1, b1);
@@ -165,7 +165,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                    declined.PreparedClientRegistrationId is null && !ct.IsCancellationRequested &&
                    after.PublisherEpoch == inventory.PublisherEpoch && after.Revision == inventory.Revision &&
                    after.Registrations.SequenceEqual(inventory.Registrations) &&
-                   server.ReadNStudyTarget(oldAssembly, a1.Contract) == a1.Target &&
+                   server.ReadVersionTarget(oldAssembly, a1.Contract) == a1.Target &&
                    NStudyCount(newType, "Created") == 0 && NStudyCount(oldType, "Disposed") == 0,
                 "ordinary caller cancellation after Ready cannot publish or activate the staged generation");
             await peer.SessionTask.WaitAsync(ct);
@@ -176,8 +176,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await fresh.ConnectAsync(ct);
             var freshConnection = NStudyClientConnection(fresh);
             Ensure(!ReferenceEquals(freshConnection.Session, session) &&
-                   freshConnection.Session.NStudyPreparedCount == 0 &&
-                   freshConnection.Session.NStudyBindOperationForDiagnostics == 0,
+                   freshConnection.Session.PreparedBindingCount == 0 &&
+                   freshConnection.Session.ContractBindOperationForDiagnostics == 0,
                 "a fresh physical link inherits no readiness or binding from the aborted Ready");
             var (freshB, b2) = await PrepareNStudySiblingAsync(fresh, b1.Contract, ct);
             var freshA = CreateNStudyExactGenerated(fresh, contract);
@@ -185,7 +185,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 TimeSpan.FromSeconds(5), ct);
             Ensure(sameR1.Authority.PhysicalSession != a1.Authority.PhysicalSession &&
                    sameR1.Target == a1.Target && sameR1.Authority == b2.Authority &&
-                   freshConnection.Session.NStudyBindOperationForDiagnostics == 2 &&
+                   freshConnection.Session.ContractBindOperationForDiagnostics == 2 &&
                    await InvokeValueTaskAsync<int>(freshA.Service, contract, "UnaryAsync", 3, ct) == 4 &&
                    await freshB.TouchAsync(3, ct) == 103 && NStudyCount(newType, "Created") == 0,
                 "only explicit fresh prepares restore the unchanged R1 and unrelated B");

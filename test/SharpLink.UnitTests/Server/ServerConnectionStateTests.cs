@@ -193,14 +193,14 @@ public class ServerConnectionStateTests
     {
         var state = CreateState(static () => { });
         Ensure(state.MarkReady(null), "connection ready");
-        var bindings = state.NStudyBindings;
+        var bindings = state.PreparedBindings;
         await using var active = CreateConnectionRegistration(new ThrowingService("never activated"));
         await using var idle = CreateConnectionRegistration(new ThrowingService("never activated"));
         await using var invalidating = CreateConnectionRegistration(new ThrowingService("never activated"));
         Ensure(bindings.TryInstall(active, out var activeId), "install the active grant");
         Ensure(bindings.TryInstall(idle, out var idleId), "install another independent idle grant");
         Ensure(bindings.TryInstall(invalidating, out _), "install a different registration");
-        Ensure(bindings.Seal(invalidating.NStudyTarget), "an invalidation is pending before closure");
+        Ensure(bindings.Seal(invalidating.VersionTarget), "an invalidation is pending before closure");
         Ensure(bindings.TryBorrow(activeId, out _, out var use), "borrow the original slot");
         using (use)
         {
@@ -209,7 +209,7 @@ public class ServerConnectionStateTests
             Ensure(bindings.Snapshot() == (0, 1, 1) && !use.CanPrepareDispatch() &&
                    !use.TryEnterExecution(isStream: false, out _, out _) &&
                    !bindings.TryResolve(idleId, out _) && !bindings.TryInstall(idle, out _) &&
-                   bindings.TakeInvalidated(new long[NStudyWire.BindingLimit]) == 0,
+                   bindings.TakeInvalidated(new long[ContractBindingWire.BindingLimit]) == 0,
                 "close drops idle grants and pending notices without forgetting the exact physical borrower");
         }
         Ensure(bindings.Snapshot() == (0, 0, 0), "the last original borrow can return normally");
@@ -218,7 +218,7 @@ public class ServerConnectionStateTests
     [Test]
     public async Task BindingGroupCutClosesOldStartsAndKeepsTheirSlotsUntilReturn()
     {
-        var table = new NStudyServerBindings();
+        var table = new ServerPreparedBindings();
         await using var group = CreateConnectionRegistration(new ThrowingService("never activated"));
         await using var sibling = CreateConnectionRegistration(new ThrowingService("never activated"));
         Ensure(table.TryInstall(group, out var first), "install the first group member");
@@ -232,7 +232,7 @@ public class ServerConnectionStateTests
             {
                 Ensure(firstUse.CanPrepareDispatch() && secondUse.CanPrepareDispatch(),
                     "both original routes pass preparation before the cut");
-                Ensure(table.Seal(group.NStudyTarget), "the group has pending invalidations");
+                Ensure(table.Seal(group.VersionTarget), "the group has pending invalidations");
                 Ensure(!firstUse.CanPrepareDispatch() && !secondUse.CanPrepareDispatch() &&
                        !firstUse.TryEnterExecution(isStream: false, out _, out _) &&
                        !secondUse.TryEnterExecution(isStream: true, out _, out _) && table.Snapshot() == (1, 2, 2),
@@ -243,7 +243,7 @@ public class ServerConnectionStateTests
         }
 
         Ensure(table.Snapshot() == (1, 0, 0), "both old slots are reclaimable only after return");
-        Ensure(table.TryInstall(sibling, out var replacement) && NStudyWire.SlotIndex(replacement) == NStudyWire.SlotIndex(first) &&
+        Ensure(table.TryInstall(sibling, out var replacement) && ContractBindingWire.SlotIndex(replacement) == ContractBindingWire.SlotIndex(first) &&
                replacement != first && !table.TryResolve(first, out _), "slot reuse does not reopen the previous incarnation");
         Ensure(table.TryBorrow(replacement, out _, out var nextUse), "capture the new incarnation");
         using (nextUse)
@@ -260,7 +260,7 @@ public class ServerConnectionStateTests
     [Test]
     public async Task BindingTableGrowthPreservesRetiringBorrowAndPendingNotice()
     {
-        var table = new NStudyServerBindings();
+        var table = new ServerPreparedBindings();
         await using var retiring = CreateConnectionRegistration(new ThrowingService("never activated"));
         await using var live = CreateConnectionRegistration(new ThrowingService("never activated"));
         Ensure(table.TryInstall(retiring, out var original), "install the initial grant");
@@ -268,25 +268,25 @@ public class ServerConnectionStateTests
         long last = 0;
         using (borrow)
         {
-            Ensure(table.Seal(retiring.NStudyTarget), "retirement records a notice while the borrower is active");
-            for (var index = 1; index < NStudyWire.BindingLimit; index++)
+            Ensure(table.Seal(retiring.VersionTarget), "retirement records a notice while the borrower is active");
+            for (var index = 1; index < ContractBindingWire.BindingLimit; index++)
             {
-                Ensure(table.TryInstall(live, out var binding) && NStudyWire.SlotIndex(binding) == index &&
+                Ensure(table.TryInstall(live, out var binding) && ContractBindingWire.SlotIndex(binding) == index &&
                        table.TryResolve(binding, out var current) && ReferenceEquals(current, live),
                     "growing the table must retain published indices and exact service selection");
                 last = binding;
             }
 
             Ensure(!borrow.CanPrepareDispatch() && !borrow.TryEnterExecution(isStream: false, out _, out _) &&
-                   table.Snapshot() == (NStudyWire.BindingLimit - 1, 1, 1) &&
+                   table.Snapshot() == (ContractBindingWire.BindingLimit - 1, 1, 1) &&
                    !table.TryInstall(live, out _), "an old physical borrower still occupies one of the 64 slots");
-            var notices = new long[NStudyWire.BindingLimit];
+            var notices = new long[ContractBindingWire.BindingLimit];
             Ensure(table.TakeInvalidated(notices) == 1 && notices[0] == original && table.TakeInvalidated(notices) == 0,
                 "growth preserves the queued notice for the exact original token");
         }
 
         Ensure(table.TryInstall(live, out var replacement) &&
-               NStudyWire.SlotIndex(replacement) == NStudyWire.SlotIndex(original) && replacement != original &&
+               ContractBindingWire.SlotIndex(replacement) == ContractBindingWire.SlotIndex(original) && replacement != original &&
                !table.TryResolve(original, out _) && table.IsRetired(original),
             "only physical return enables reuse at the next incarnation");
         Ensure(table.TryBorrow(last, out _, out var lastUse), "borrow the last protocol slot after growth");
@@ -304,14 +304,14 @@ public class ServerConnectionStateTests
     [Test]
     public async Task OpenBorrowAdmitsOriginalStaticRegistrationAfterTableGrowth()
     {
-        var table = new NStudyServerBindings();
+        var table = new ServerPreparedBindings();
         await using var first = CreateConnectionRegistration(new ThrowingService("never activated"));
         await using var sibling = CreateConnectionRegistration(new ThrowingService("never activated"));
         Ensure(table.TryInstall(first, out var original), "publish the original static binding");
         Ensure(table.TryBorrow(original, out _, out var borrow), "borrow it before table growth");
         using (borrow)
         {
-            for (var index = 1; index < NStudyWire.BindingLimit; index++)
+            for (var index = 1; index < ContractBindingWire.BindingLimit; index++)
                 Ensure(table.TryInstall(sibling, out _), "fill the table through every growth step");
 
             Ensure(borrow.TryEnterExecution(isStream: false, out var selected, out var lease) &&
@@ -323,7 +323,7 @@ public class ServerConnectionStateTests
         }
 
         Ensure(table.TryInstall(sibling, out var next) && next != original &&
-               NStudyWire.SlotIndex(next) == NStudyWire.SlotIndex(original),
+               ContractBindingWire.SlotIndex(next) == ContractBindingWire.SlotIndex(original),
             "return frees the old slot for a new incarnation");
     }
 

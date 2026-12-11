@@ -55,16 +55,16 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var session = conn.Session;
             var sc = NStudyServerConnection(server);
             var authority = server.GetVersionPeers().Single();
-            Ensure(sc.AuthenticationContext?.Subject == "n-validation" && session.SupportsNStudyCoordination &&
-                   authority.PhysicalSessionId == sc.NStudyPhysicalIdentity &&
+            Ensure(sc.AuthenticationContext?.Subject == "n-validation" && session.SupportsVersionCoordination &&
+                   authority.PhysicalSessionId == sc.VersionSessionIdentity &&
                    (shm is null ? session.RemoteEndPoint is IPEndPoint : session.Input is SharedMemoryPipeReader),
                 "real authenticated original physical Session and transport");
             var participant = new SharpLinkVersionParticipant(authority, SharpLinkVersionInitiator.Server);
             var serverReg = server.GetLocalVersionInventory().Registrations.Single(x => x.ContractId == aId);
             var clientReg = client.GetLocalVersionInventory().Registrations.Single(x => x.ContractId == aId);
-            var bToken = session.CaptureNStudyBinding(bId);
-            var aToken = session.CaptureNStudyBinding(aId);
-            var bind = session.NStudyBindOperationForDiagnostics;
+            var bToken = session.CapturePreparedBinding(bId);
+            var aToken = session.CapturePreparedBinding(aId);
+            var bind = session.ContractBindOperationForDiagnostics;
             var (serverRev, localRev) = (server.GetLocalVersionInventory().Revision, client.GetLocalVersionInventory().Revision);
             await CombinedCountersAsync("start", client, conn, sc, 2, 0, ct);
             CombinedEvent(new
@@ -102,9 +102,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                     participant = new SharpLinkVersionParticipant(authority, SharpLinkVersionInitiator.Server);
                     serverReg = result.Change.Candidate;
                     clientReg = result.Local;
-                    aToken = session.CaptureNStudyBinding(aId);
-                    bToken = session.CaptureNStudyBinding(bId);
-                    bind = session.NStudyBindOperationForDiagnostics;
+                    aToken = session.CapturePreparedBinding(aId);
+                    bToken = session.CapturePreparedBinding(bId);
+                    bind = session.ContractBindOperationForDiagnostics;
                     serverReleased.Add(sl.Retire());
                     clientReleased.Add(cl.Retire());
                     sl = nextService;
@@ -143,7 +143,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             clientReleased.Add(cl.Retire());
             await RequireCombinedCollectionAsync(serverReleased, clientReleased, ct);
             var last = await CombinedCountersAsync("after unregister", client, conn, sc, 1, 0, ct);
-            Ensure(session.NStudyBindOperationForDiagnostics == bind && session.CaptureNStudyBinding(bId) == bToken &&
+            Ensure(session.ContractBindOperationForDiagnostics == bind && session.CapturePreparedBinding(bId) == bToken &&
                    await b.Service.TouchAsync(990, ct) == 1090 && server.GetVersionPeers().Single() == authority,
                 "unregister clears A while original B and the same Session live");
             CombinedEvent(new
@@ -221,11 +221,11 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                    change.Candidate.PublicationGeneration > remote.PublicationGeneration &&
                    change.Candidate.ContractId == aId && change.Candidate.AssemblyHash == remote.AssemblyHash &&
                    change.Session == peer.Session, $"round {step}: paired Resume exact: {resumed.DeclineReason}");
-            token = conn.Session.CaptureNStudyBinding(aId);
+            token = conn.Session.CapturePreparedBinding(aId);
             Ensure(await nextClient.Call("UnaryAsync", step, ct) == step + 1 && NStudyCount(nextServer.ServiceType, "Created") == 1 &&
                    await b.Service.TouchAsync(step, ct) == step + 100 &&
-                   conn.Session.NStudyBindOperationForDiagnostics == priorBind + 1 &&
-                   conn.Session.CaptureNStudyBinding(bId) == bToken, $"round {step}: new A and original B on exact paths");
+                   conn.Session.ContractBindOperationForDiagnostics == priorBind + 1 &&
+                   conn.Session.CapturePreparedBinding(bId) == bToken, $"round {step}: new A and original B on exact paths");
             var served = await client.QueryPeerVersionInventoryAsync(ct);
             var reverse = await server.QueryPeerVersionInventoryAsync(peer.Session, ct);
             Ensure(served.Session == peer.Session && reverse.Session == peer.Session &&
@@ -243,7 +243,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 binding = token,
                 originalAToken,
                 bToken,
-                bind = conn.Session.NStudyBindOperationForDiagnostics,
+                bind = conn.Session.ContractBindOperationForDiagnostics,
                 server = change.Candidate.RegistrationId,
                 local = targetClient.RegistrationId,
                 counts = held
@@ -269,8 +269,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             $"round {step}: server ActivationSent matches actual Resume and old handler disposed once");
         await WaitForNStudyAsync(() => !conn.Session.IsConnected &&
             NStudyServerRegistry(server).SnapshotActive().All(p => !ReferenceEquals(p, sc)) &&
-            sc.NStudyBindings.Snapshot() == (0, 0, 0) &&
-            conn.PendingCalls.ActiveCount == 0 && conn.PendingCalls.NStudyProducerCount == 0 &&
+            sc.PreparedBindings.Snapshot() == (0, 0, 0) &&
+            conn.PendingCalls.ActiveCount == 0 && conn.PendingCalls.ActiveInputProducerCount == 0 &&
             conn.Session.StreamManager.ActiveStreamCount == 0 && sc.Session.StreamManager.ActiveStreamCount == 0, ct);
         Ensure(ReferenceEquals(NStudyClientConnection(client), refreshed.Connection) &&
                server.GetVersionPeers().Single() == refreshed.Authority, $"round {step}: source session physically retired");
@@ -286,7 +286,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             disposed = 1,
             oldConnected = conn.Session.IsConnected,
             oldPending = conn.PendingCalls.ActiveCount,
-            oldBindings = sc.NStudyBindings.Snapshot().Item1
+            oldBindings = sc.PreparedBindings.Snapshot().Item1
         });
         return (resumed.Change, targetClient, refreshed, settled);
     }
@@ -312,7 +312,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var current = NStudyClientConnection(client);
         var queried = await client.QueryPeerVersionInventoryAsync(ct);
         var authority = queried.Session!.Value;
-        var newPeer = NStudyServerRegistry(server).SnapshotActive().Single(p => p.NStudyPhysicalIdentity == authority.PhysicalSessionId);
+        var newPeer = NStudyServerRegistry(server).SnapshotActive().Single(p => p.VersionSessionIdentity == authority.PhysicalSessionId);
         var reverse = await server.QueryPeerVersionInventoryAsync(authority, ct);
         Ensure(authority.PhysicalSessionId != prior.PhysicalSessionId && authority.ServerInstanceId == prior.ServerInstanceId &&
                authority.ServerRegistryEpoch == prior.ServerRegistryEpoch &&
@@ -331,7 +331,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         await ExpectPrecommitUnavailableAsync(() => successor.Call("UnaryAsync", step, ct));
         await ExpectPrecommitUnavailableAsync(() => b.Service.TouchAsync(step, ct));
         var empty = await CombinedCountersAsync("fresh session before explicit Prepare", client, current, newPeer, 0, 0, ct);
-        Ensure(current.Session.NStudyBindOperationForDiagnostics == 0 &&
+        Ensure(current.Session.ContractBindOperationForDiagnostics == 0 &&
                sourceHeads == oldPeer.LastAcceptedRequestId && freshHeads == newPeer.LastAcceptedRequestId,
             $"round {step}: inventory and old proxy calls did not prepare or enter business on either link");
         CombinedEvent(new
@@ -356,9 +356,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         // The same application handles are explicitly prepared on the new Session.
         await b.PrepareAsync(bound, ct);
         await successor.Proxy.Prepare(bound, ct);
-        var nowA = current.Session.CaptureNStudyBinding(aId);
-        var nowB = current.Session.CaptureNStudyBinding(bId);
-        Ensure(current.Session.NStudyBindOperationForDiagnostics == 2 && nowA == previousAToken && nowB == previousBToken &&
+        var nowA = current.Session.CapturePreparedBinding(aId);
+        var nowB = current.Session.CapturePreparedBinding(bId);
+        Ensure(current.Session.ContractBindOperationForDiagnostics == 2 && nowA == previousAToken && nowB == previousBToken &&
                await successor.Call("UnaryAsync", step + 100, ct) == step + 101 &&
                await b.Service.TouchAsync(step + 100, ct) == step + 200 &&
                newPeer.LastAcceptedRequestId != freshHeads && oldPeer.LastAcceptedRequestId == sourceHeads &&

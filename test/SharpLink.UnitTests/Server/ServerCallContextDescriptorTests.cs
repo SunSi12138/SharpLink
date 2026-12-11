@@ -67,7 +67,7 @@ public partial class SharpLinkServerInvocationTests
             var rejected = false;
             try { PreparedServerDispatchFixture.PrepareRegistration(incomplete, descriptor); }
             catch (InvalidOperationException) { rejected = true; }
-            Ensure(rejected && missing.LookupCount == 1 && !incomplete.TryGetNStudyMethod(descriptor.MethodId, out _),
+            Ensure(rejected && missing.LookupCount == 1 && !incomplete.TryGetPreparedMethod(descriptor.MethodId, out _),
                 "an absent descriptor must stop publication without leaving a fallback method");
         }
         finally
@@ -139,7 +139,7 @@ public partial class SharpLinkServerInvocationTests
     private static RpcMethodDescriptor PrepareContextDescriptor(ServiceRegistration registration, RpcMethodDescriptor descriptor)
     {
         PreparedServerDispatchFixture.PrepareRegistration(registration, descriptor);
-        if (!registration.TryGetNStudyMethod(descriptor.MethodId, out var facts))
+        if (!registration.TryGetPreparedMethod(descriptor.MethodId, out var facts))
             throw new InvalidOperationException("the registration must publish its prepared method");
         return facts.Descriptor;
     }

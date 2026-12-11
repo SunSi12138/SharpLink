@@ -333,7 +333,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         await proxy.PrepareAsync();
         var child = ReadDynamicMultiClusterChild(client);
         var session = NStudyClientSession(child);
-        var priorBind = session.NStudyBindOperationForDiagnostics;
+        var priorBind = session.ContractBindOperationForDiagnostics;
         var activeCall = InvokeValueTaskAsync<int>(
             proxy.Service, oldPlugin.ContractType, "BlockAsync", CancellationToken.None).AsTask();
         await oldPlugin.GetStaticTask("BlockStarted").WaitAsync(TimeSpan.FromSeconds(2));
@@ -353,7 +353,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                !activeCall.IsCompleted && !replacement.IsCompleted &&
                ReferenceEquals(child, ReadDynamicMultiClusterChild(client)) &&
                ReferenceEquals(session, NStudyClientSession(child)) &&
-               session.NStudyBindOperationForDiagnostics == priorBind + 1,
+               session.ContractBindOperationForDiagnostics == priorBind + 1,
             "the new local generation prepares once on the same child Session while the original call drains");
 
         cancellation.Cancel();

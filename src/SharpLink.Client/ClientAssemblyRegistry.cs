@@ -173,7 +173,7 @@ internal sealed partial class ClientAssemblyRegistry
                         else
                         {
                             _runtimeContext.AdoptGeneratedManifest(codecRegistration);
-                            module.NStudyPublication = NextNStudyPublication;
+                            module.VersionPublication = NextVersionPublication;
                             _proxyLookup.Publish(candidate.Proxies);
                             _dynamicModules.Add(assembly, module);
                             _generation++;
@@ -360,8 +360,8 @@ internal sealed partial class ClientAssemblyRegistry
                             _dynamicModules.Add(newAssembly, newModule);
                             _unregisterOperations.Add(oldAssembly, drainOperation);
                             _runtimeContext.AdoptGeneratedManifest(codecRegistration);
-                            newModule.NStudyPublication = NextNStudyPublication;
-                            CarryNStudyResumeReceipts(oldModule, newModule, candidate.Proxies);
+                            newModule.VersionPublication = NextVersionPublication;
+                            CarryVersionResumeReceipts(oldModule, newModule, candidate.Proxies);
                             _proxyLookup.Publish(candidate.Proxies);
                             _generation++;
                             oldModule.TryBeginDraining();

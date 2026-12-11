@@ -98,10 +98,10 @@ public sealed class DynamicCompressionPolicyBuildAndReconnectTests
                 "the fixed client must reconnect to the replacement server");
 
             var peer = ServerRegistryTestAccessor.ActiveConnections((SharpLinkServer)replacement.Server).Values.Single();
-            Ensure(peer.NStudyBindings.Snapshot() == (0, 0, 0),
+            Ensure(peer.PreparedBindings.Snapshot() == (0, 0, 0),
                 "readiness after reconnect must not implicitly bind the contract");
             await proxy.PrepareAsync(TimeSpan.FromSeconds(5));
-            Ensure(peer.NStudyBindings.Snapshot() == (1, 0, 0),
+            Ensure(peer.PreparedBindings.Snapshot() == (1, 0, 0),
                 "the original proxy must explicitly bind on the replacement connection");
             var clientDecompressBefore = clientProvider.DecompressCount;
             Ensure((await service.EchoBytesAsync(payload)).SequenceEqual(payload),

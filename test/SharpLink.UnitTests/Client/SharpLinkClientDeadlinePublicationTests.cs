@@ -67,7 +67,7 @@ public sealed class SharpLinkClientDeadlinePublicationTests
         // Neither half of the pair may reach the peer: the Request was refused, so the cancel that
         // the terminal transition wanted to publish belongs to no Request at all.
         var frames = await ReadSentFramesAsync(transport, TimeSpan.FromMilliseconds(200));
-        Ensure(frames.TrueForAll(static frame => !NStudyWire.IsRequestFrame(frame.Header.Type)),
+        Ensure(frames.TrueForAll(static frame => !ContractBindingWire.IsRequestFrame(frame.Header.Type)),
             "a Request the send queue refused must not reach the peer");
         Ensure(frames.TrueForAll(static frame => frame.Header.Type is not ProtocolV2FrameType.Cancel),
             "a Request that never entered the send queue must never produce a cancel");
@@ -115,7 +115,7 @@ public sealed class SharpLinkClientDeadlinePublicationTests
             "an elapsed deadline that the scheduler has not reported yet must still fail the call");
 
         var frames = await ReadSentFramesAsync(transport, TimeSpan.FromMilliseconds(200));
-        Ensure(frames.TrueForAll(static frame => !NStudyWire.IsRequestFrame(frame.Header.Type)),
+        Ensure(frames.TrueForAll(static frame => !ContractBindingWire.IsRequestFrame(frame.Header.Type)),
             "a Request whose budget already elapsed must not be published by the gate that admits it");
         Ensure(frames.TrueForAll(static frame => frame.Header.Type is not ProtocolV2FrameType.Cancel),
             "no cancel may be emitted for a request the gate refused to publish");
@@ -163,7 +163,7 @@ public sealed class SharpLinkClientDeadlinePublicationTests
             "a deadline that elapses inside the compression provider must fail the call");
 
         var frames = await ReadSentFramesAsync(transport, TimeSpan.FromMilliseconds(200));
-        Ensure(frames.TrueForAll(static frame => !NStudyWire.IsRequestFrame(frame.Header.Type)),
+        Ensure(frames.TrueForAll(static frame => !ContractBindingWire.IsRequestFrame(frame.Header.Type)),
             "a deadline that won during frame preparation must leave the Request unpublished");
         Ensure(frames.TrueForAll(static frame => frame.Header.Type is not ProtocolV2FrameType.Cancel),
             "no cancel may be emitted for a request that was never published");
@@ -221,7 +221,7 @@ public sealed class SharpLinkClientDeadlinePublicationTests
 
             stall.Set();
             var published = await transport.Connection.TryReadNextSentFrameAsync(TimeSpan.FromSeconds(5));
-            Ensure(published?.Header.Type == NStudyWire.OneWayInputRequest,
+            Ensure(published?.Header.Type == ContractBindingWire.OneWayInputRequest,
                 "the accepted Request still reaches the peer after the deadline stopped the caller");
             var tail = await ReadSentFramesAsync(transport, TimeSpan.FromMilliseconds(200));
             var requestId = published!.Value.Header.RequestId;
@@ -425,7 +425,7 @@ public sealed class SharpLinkClientDeadlinePublicationTests
             "a plain OneWay whose budget elapsed during preparation must fail at its deadline");
 
         var frames = await ReadSentFramesAsync(transport, TimeSpan.FromMilliseconds(200));
-        Ensure(frames.TrueForAll(static frame => !NStudyWire.IsRequestFrame(frame.Header.Type)),
+        Ensure(frames.TrueForAll(static frame => !ContractBindingWire.IsRequestFrame(frame.Header.Type)),
             "a Request that expired before admission must never be published");
         Ensure(frames.TrueForAll(static frame => frame.Header.Type is not ProtocolV2FrameType.Cancel),
             "no cancel may be emitted for a request that was never published");
@@ -556,7 +556,7 @@ public sealed class SharpLinkClientDeadlinePublicationTests
             "a deadline that elapses while a plain OneWay is serialized must fail the call");
 
         var frames = await ReadSentFramesAsync(transport, TimeSpan.FromMilliseconds(200));
-        Ensure(frames.TrueForAll(static frame => !NStudyWire.IsRequestFrame(frame.Header.Type)),
+        Ensure(frames.TrueForAll(static frame => !ContractBindingWire.IsRequestFrame(frame.Header.Type)),
             "an already expired plain OneWay must not be published at all");
         Ensure(frames.TrueForAll(static frame => frame.Header.Type is not ProtocolV2FrameType.Cancel),
             "no cancel may follow a Request that was never published");
@@ -674,7 +674,7 @@ public sealed class SharpLinkClientDeadlinePublicationTests
         waiter.SkipWait(frameAccepted: false);
 
         var frames = await ReadSentFramesAsync(transport, TimeSpan.FromMilliseconds(200));
-        Ensure(frames.TrueForAll(static frame => !NStudyWire.IsRequestFrame(frame.Header.Type)
+        Ensure(frames.TrueForAll(static frame => !ContractBindingWire.IsRequestFrame(frame.Header.Type)
                 && frame.Header.Type is not ProtocolV2FrameType.Cancel),
             "a refused Request and its Cancel must both stay off the wire");
     }
@@ -760,7 +760,7 @@ public sealed class SharpLinkClientDeadlinePublicationTests
         return entered.Task;
     }
 
-    private static Task<SharpLinkClient.NStudyPreparedSite> PrepareCallAsync(
+    private static Task<SharpLinkClient.PreparedBindingSite> PrepareCallAsync(
         SharpLinkClient client, TestClientTransportFactory transport)
         => transport.Connection.PrepareInvocationRouteAsync(GetOnlyReadyConnection(client), FixtureContractId);
 

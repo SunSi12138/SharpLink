@@ -11,7 +11,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     public Task NStudyCoordinatedCommitDoesNotRetargetAnAlreadyQueuedUnary(string transport)
     {
         var writer = new NStudyOutboundProbe();
-        return WithNStudyCoordinationPeersAsync(transport, NStudyCoordinationMode.Manual, twoPeers: false,
+        return WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
             (fixture, _, ct) => VerifyNStudyCoordinatedQueueAsync(fixture, transport, writer, ct),
             factory => new NStudyFenceTransportFactory(factory, writer));
     }
@@ -37,13 +37,13 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             options.MaxQueueDelay = TimeSpan.FromSeconds(15);
         });
         var kernel = server.CurrentAdmissionProgramForTests!.Kernel;
-        var oldRoute = session.CaptureNStudyRoute(original.Contract);
-        var initialBinds = session.NStudyBindOperationForDiagnostics;
+        var oldRoute = session.CapturePreparedRoute(original.Contract);
+        var initialBinds = session.ContractBindOperationForDiagnostics;
         var vote = new NStudyManualDecision();
         var seq = 0;
         ulong queuedId = 0;
         ulong transaction = 0;
-        NStudyAck? next = null;
+        ContractBindAck? next = null;
         void Record(string step) => Console.WriteLine("NQUEUE " + JsonSerializer.Serialize(new
         {
             step,
@@ -72,15 +72,15 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             queuedId = writer.Flushed.Last(frame => frame.Binding == original.BindingId).Header.RequestId;
             Ensure(queuedId != 0 && !queued.IsCompleted && !active.IsCompleted && recorder.Visits(unaryId) == 0 &&
                    NStudyCount(r1, "Created") == 1 && NStudyCount(r2, "Created") == 0 &&
-                   server.ReadNStudyTarget(r1Assembly, original.Contract) == original.Target,
+                   server.ReadVersionTarget(r1Assembly, original.Contract) == original.Target,
                 "the one normal former R1 Unary has reached the server admission queue behind an actual A service call");
-            Ensure(await b.TouchAsync(1, ct) == 101 && session.CaptureNStudyBinding(sibling.Contract) == sibling.BindingId,
+            Ensure(await b.TouchAsync(1, ct) == 101 && session.CapturePreparedBinding(sibling.Contract) == sibling.BindingId,
                 "independent B continues while only A's contract permit is held");
             Record("OnlyOldUnaryParsedAndQueued");
 
-            var joining = client.NegotiateNStudyReplacementAsync(NStudyInitiator.Server, vote.DecideAsync, ct);
-            var replacing = server.StageNStudyReplacementAsync(connection, r1Assembly, r2Assembly, original.Contract,
-                NStudyInitiator.Server, static (_, _) => ValueTask.FromResult(true), TimeSpan.FromSeconds(15), ct);
+            var joining = client.NegotiateVersionReplacementAsync(WireVersionInitiator.Server, vote.DecideAsync, ct);
+            var replacing = server.StageVersionReplacementAsync(connection, r1Assembly, r2Assembly, original.Contract,
+                WireVersionInitiator.Server, static (_, _) => ValueTask.FromResult(true), TimeSpan.FromSeconds(15), ct);
             var change = await vote.Seen.WaitAsync(ct);
             transaction = change.Id;
             Ensure(change.Authority == original.Authority && change.Original == original.Target &&
@@ -92,15 +92,15 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var activated = await joining.WaitAsync(ct) ?? throw new InvalidOperationException("Expected a current R2 binding.");
             next = activated.Binding;
             await WaitForNStudyAsync(() => writer.Flushed.Any(frame =>
-                frame.Control is { Phase: NStudyPhase.Ready } ready && ready.Change == change), ct);
+                frame.Control is { Phase: VersionCoordinationPhase.Ready } ready && ready.Change == change), ct);
             var observed = writer.Flushed.ToArray();
             var oldIndex = Array.FindIndex(observed, frame => frame.Binding == original.BindingId &&
                 frame.Header.RequestId == queuedId);
             var readyIndex = Array.FindIndex(observed, frame =>
-                frame.Control is { Phase: NStudyPhase.Ready } ready && ready.Change == change);
+                frame.Control is { Phase: VersionCoordinationPhase.Ready } ready && ready.Change == change);
             Ensure(oldIndex >= 0 && readyIndex > oldIndex && activated.Change == change &&
                    next.Value.Authority == original.Authority && next.Value.Target == change.Target &&
-                   next.Value.Target == server.ReadNStudyTarget(r2Assembly, original.Contract) &&
+                   next.Value.Target == server.ReadVersionTarget(r2Assembly, original.Contract) &&
                    next.Value.Target != original.Target && next.Value.BindingId != original.BindingId &&
                    !oldRoute.IsOpenOn(session) && kernel.QueuedCalls == 1 && !queued.IsCompleted &&
                    !active.IsCompleted && !replacing.IsCompleted &&
@@ -123,9 +123,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                    await b.TouchAsync(3, ct) == 103 &&
                    recorder.Visits(unaryId) == 1 && NStudyCount(r2, "Created") == 1 &&
                    ReferenceEquals(NStudyClientSession(client), session) &&
-                   session.CaptureNStudyBinding(original.Contract) == next.Value.BindingId &&
-                   session.CaptureNStudyBinding(sibling.Contract) == sibling.BindingId &&
-                   session.NStudyBindOperationForDiagnostics == initialBinds + 1,
+                   session.CapturePreparedBinding(original.Contract) == next.Value.BindingId &&
+                   session.CapturePreparedBinding(sibling.Contract) == sibling.BindingId &&
+                   session.ContractBindOperationForDiagnostics == initialBinds + 1,
                 "one distinct new generated Unary uses only R2 on the original session and B stays unaffected");
             await WaitForNStudyAsync(() => client.PendingCallCount == 0 && connection.ActiveCalls == 0 &&
                 kernel.QueuedCalls == 0 && kernel.ActivePermits == 0, ct);

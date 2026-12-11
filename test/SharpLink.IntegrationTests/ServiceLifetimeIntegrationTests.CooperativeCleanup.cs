@@ -42,7 +42,7 @@ public sealed partial class ServiceLifetimeIntegrationTests
             if (cancelDuringDisposal)
                 await CancelRemotelyAsync(requestId);
 
-            Ensure(connection.ActiveCalls == 1 && connection.NStudyBindings.Snapshot().Users == 1 &&
+            Ensure(connection.ActiveCalls == 1 && connection.PreparedBindings.Snapshot().Users == 1 &&
                 CallLifetimeProbe.Disposed == 0 && !log.ScopeExited(requestId).IsCompleted,
                 "client cancellation cannot retire the physical call, binding or log scope before asynchronous disposal");
         }
@@ -54,7 +54,7 @@ public sealed partial class ServiceLifetimeIntegrationTests
 
         Ensure(await log.ScopeExited(requestId).WaitAsync(guard.Token) is null,
             "the detached log scope is not released inside the call context");
-        await WaitUntilAsync(() => connection.ActiveCalls == 0 && connection.NStudyBindings.Snapshot().Users == 0 &&
+        await WaitUntilAsync(() => connection.ActiveCalls == 0 && connection.PreparedBindings.Snapshot().Users == 0 &&
             !connection.CallCancellations.TryGetValue(requestId, out _));
         Ensure(await service.GetInstanceIdAsync().AsTask().WaitAsync(guard.Token) == 2 &&
             CallLifetimeProbe.Disposed == 2 && !invocation.IsCompletedSuccessfully,

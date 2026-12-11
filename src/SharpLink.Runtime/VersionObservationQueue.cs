@@ -6,7 +6,7 @@ internal enum VersionNoticeKind : byte { Proposed, Published, Completed, Decline
 
 // Scalar state only. A mention of a generation is not a lease, approval or Bind.
 internal readonly record struct VersionNotice(VersionNoticeKind Kind,
-    NStudyChange Change, bool LocalPublicationOccurred, NStudyDeclineReason DeclineReason = NStudyDeclineReason.None);
+    VersionCoordinationChange Change, bool LocalPublicationOccurred, WireVersionDeclineReason DeclineReason = WireVersionDeclineReason.None);
 
 internal readonly record struct VersionObserverSnapshot(
     int Pending, bool Active, bool Sealed, long Dropped, long Faults, long TimedOut);

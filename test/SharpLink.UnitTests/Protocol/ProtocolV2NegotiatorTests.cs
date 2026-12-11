@@ -187,10 +187,10 @@ public class ProtocolV2NegotiatorTests
     public void VersionPolicyDeferralRequiresBilateralNegotiation()
     {
         var current = ProtocolV2ContractManifestNegotiation.CreateImplementedPolicy(
-            8192, 2048, 4096, [], enableNStudyCoordination: true);
-        var prior = CreatePolicy(current.SupportedCapabilities & ~NStudyWire.PolicyDeferralCapability);
+            8192, 2048, 4096, [], enableVersionCoordination: true);
+        var prior = CreatePolicy(current.SupportedCapabilities & ~ContractBindingWire.PolicyDeferralCapability);
         var disabled = ProtocolV2ContractManifestNegotiation.CreateImplementedPolicy(
-            8192, 2048, 4096, [], enableNStudyCoordination: false);
+            8192, 2048, 4096, [], enableVersionCoordination: false);
 
         Check(current, current, coordination: true, deferral: true);
         Check(current, prior, coordination: true, deferral: false);
@@ -205,8 +205,8 @@ public class ProtocolV2NegotiatorTests
             var server = ProtocolV2Negotiator.NegotiateServer(offer, serverPolicy);
             var client = ProtocolV2Negotiator.ValidateServerResponse(offer, server.Response, clientPolicy);
             Ensure(client.Capabilities == server.Options.Capabilities &&
-                   ((client.Capabilities & NStudyWire.CoordinationCapability) != 0) == coordination &&
-                   ((client.Capabilities & NStudyWire.PolicyDeferralCapability) != 0) == deferral,
+                   ((client.Capabilities & ContractBindingWire.CoordinationCapability) != 0) == coordination &&
+                   ((client.Capabilities & ContractBindingWire.PolicyDeferralCapability) != 0) == deferral,
                 "Ordinary compatibility remains, and Defer requires support at both endpoints.");
         }
     }

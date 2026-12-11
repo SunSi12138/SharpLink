@@ -41,10 +41,10 @@ internal sealed class PendingInputProducer : CancellationTokenSource
 
 internal sealed partial class PendingRequestTable
 {
-    private int _nStudyProducerCount;
-    internal int NStudyProducerCount => Volatile.Read(ref _nStudyProducerCount);
+    private int _activeInputProducerCount;
+    internal int ActiveInputProducerCount => Volatile.Read(ref _activeInputProducerCount);
 
-    internal PendingInputProducer? RetainNStudyProducer(long id)
+    internal PendingInputProducer? RetainInputProducer(long id)
     {
         ref var slot = ref ReadSlot(id);
         if (Volatile.Read(ref slot) is not { } call)
@@ -52,11 +52,11 @@ internal sealed partial class PendingRequestTable
         lock (call.CompletionGate)
         {
             if (call.Id != id || !ReferenceEquals(Volatile.Read(ref slot), call) ||
-                call.NStudyAdmission is not { } admission || Volatile.Read(ref _disposed) != 0)
+                call.InputProducer is not { } admission || Volatile.Read(ref _disposed) != 0)
                 return null;
-            if (Interlocked.Increment(ref _nStudyProducerCount) > _capacity)
+            if (Interlocked.Increment(ref _activeInputProducerCount) > _capacity)
             {
-                Interlocked.Decrement(ref _nStudyProducerCount);
+                Interlocked.Decrement(ref _activeInputProducerCount);
                 throw CreateResourceExhaustedException();
             }
             admission.Retain();
@@ -64,14 +64,14 @@ internal sealed partial class PendingRequestTable
         }
     }
 
-    internal void ReleaseNStudyProducer(PendingInputProducer admission)
+    internal void ReleaseInputProducer(PendingInputProducer admission)
     {
         admission.Release();
-        if (Interlocked.Decrement(ref _nStudyProducerCount) == 0)
+        if (Interlocked.Decrement(ref _activeInputProducerCount) == 0)
             _owner.OnPendingCallCapacityIdle();
     }
 
-    internal bool TryStartNStudyProducer(long id, PendingInputProducer admission, int pooledSizedCreditInputCount = 0)
+    internal bool TryStartInputProducer(long id, PendingInputProducer admission, int pooledSizedCreditInputCount = 0)
     {
         ref var slot = ref ReadSlot(id);
         if (Volatile.Read(ref slot) is not { } call)
@@ -79,7 +79,7 @@ internal sealed partial class PendingRequestTable
         lock (call.CompletionGate)
         {
             if (call.Id != id || !ReferenceEquals(Volatile.Read(ref slot), call) ||
-                !call.RequestPublished || !ReferenceEquals(call.NStudyAdmission, admission) ||
+                !call.RequestPublished || !ReferenceEquals(call.InputProducer, admission) ||
                 admission.Started)
                 return false;
             if (!call.Deadline.IsExpired(_timeProvider))

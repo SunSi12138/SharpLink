@@ -197,19 +197,19 @@ internal sealed partial class SharpLinkClient
         RpcMethodDescriptor method,
         scoped Span<EndpointRetrySelectionState> retrySelection,
         AttemptOutcomeState? attemptOutcome,
-        NStudyPreparedSite prepared)
+        PreparedBindingSite prepared)
         => GetReadyConnectionOrAdmissionDenial(method, retrySelection, attemptOutcome, prepared, deferFixedDenial: false)!;
 
     private ClientConnection? GetReadyConnectionOrAdmissionDenial(
         RpcMethodDescriptor method,
         scoped Span<EndpointRetrySelectionState> retrySelection,
         AttemptOutcomeState? attemptOutcome,
-        NStudyPreparedSite prepared,
+        PreparedBindingSite prepared,
         bool deferFixedDenial)
     {
         // Reached only by a remote continuation, not by a local interceptor result.
-        if (ReferenceEquals(prepared, NStudyPreparedSite.Unprepared))
-            throw NStudyPreparedSite.Unavailable();
+        if (ReferenceEquals(prepared, PreparedBindingSite.Unprepared))
+            throw PreparedBindingSite.Unavailable();
 
         if (_cluster is not null)
             return !prepared.IsBalanced
@@ -244,7 +244,7 @@ internal sealed partial class SharpLinkClient
     private static SharpLinkException CreateFixedAdmissionRejection()
         => new(SharpLinkErrorCode.Unavailable, "The configured endpoint admission policy rejected the endpoint.");
 
-    private ClientConnection ReserveClusterPreparedSite(NStudyPreparedSite prepared, AttemptOutcomeState? outcome)
+    private ClientConnection ReserveClusterPreparedSite(PreparedBindingSite prepared, AttemptOutcomeState? outcome)
     {
         // Without endpoint admission policy, the captured binding and the exact connection's
         // reservation gate are sufficient. Refresh, endpoint retirement and failure close that
@@ -255,8 +255,8 @@ internal sealed partial class SharpLinkClient
         if (_shutdownCts.IsCancellationRequested || DialPhase == ClientDialPhase.Stopped)
             throw CreateConnectionClosedException("Client is not accepting new calls.");
         if (!prepared.TryGetReadyPinnedConnection(out var owner) ||
-            !TryGetNStudyClusterCandidate(owner, out var candidate))
-            throw NStudyPreparedSite.Unavailable();
+            !TryGetPreparationClusterCandidate(owner, out var candidate))
+            throw PreparedBindingSite.Unavailable();
         if (!outcome.TryAcquire(candidate))
             throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The endpoint admission policy rejected the prepared endpoint.");
         try
@@ -271,7 +271,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private ClientConnection ReservePreparedSite(NStudyPreparedSite prepared)
+    private ClientConnection ReservePreparedSite(PreparedBindingSite prepared)
     {
         if (_shutdownCts.IsCancellationRequested || DialPhase == ClientDialPhase.Stopped)
             throw CreateConnectionClosedException("Client is not accepting new calls.");
@@ -280,11 +280,11 @@ internal sealed partial class SharpLinkClient
 
         if (!prepared.TryGetReadyPinnedConnection(out var connection) ||
             !connection.TryReserveExactCallAdmission())
-            throw NStudyPreparedSite.Unavailable();
+            throw PreparedBindingSite.Unavailable();
         return connection;
     }
 
-    private ClientConnection ReserveFixedPoolPreparedCohort(NStudyPreparedSite prepared)
+    private ClientConnection ReserveFixedPoolPreparedCohort(PreparedBindingSite prepared)
     {
         for (var snapshotAttempt = 0; snapshotAttempt < 2; snapshotAttempt++)
         {
@@ -312,7 +312,7 @@ internal sealed partial class SharpLinkClient
             }
         }
 
-        throw NStudyPreparedSite.Unavailable();
+        throw PreparedBindingSite.Unavailable();
     }
 
     private bool RemoveReadyConnection(ClientConnection connection)

@@ -63,7 +63,7 @@ public sealed partial class GeneratedUnaryResultOwnerTests
             Require(leaseHeld, "hold the original call generation for final inspection");
             Require(implementation.SawCallContext == !ready &&
                 source.Consumptions == 0 && server.ActiveCallCountForDiagnostics == 1 &&
-                connection.ActiveCalls == 1 && connection.NStudyBindings.Snapshot().Users == 1 &&
+                connection.ActiveCalls == 1 && connection.PreparedBindings.Snapshot().Users == 1 &&
                 (int)ReadOwnerField(writer, "_active")! == 1 &&
                 !slots.Cast<object?>().Any(x => ReferenceEquals(x, owner)),
                 "generated result, frame writer, capacity and binding physically retained");
@@ -75,7 +75,7 @@ public sealed partial class GeneratedUnaryResultOwnerTests
                 (stopServer ? ServerCallCancellationReason.ServerStopping : ServerCallCancellationReason.ConnectionClosed),
                 TimeSpan.FromSeconds(5)), "shutdown terminal winner established while invocation is pending");
             Require(source.Consumptions == 0 && server.ActiveCallCountForDiagnostics == 1 &&
-                connection.ActiveCalls == 1 && connection.NStudyBindings.Snapshot().Users == 1 &&
+                connection.ActiveCalls == 1 && connection.PreparedBindings.Snapshot().Users == 1 &&
                 (int)ReadOwnerField(writer, "_active")! == 1,
                 "shutdown cannot release live generated invocation resources");
 
@@ -87,7 +87,7 @@ public sealed partial class GeneratedUnaryResultOwnerTests
             Require(clientCall.IsFaulted || clientCall.IsCanceled, "client cannot receive a late successful RPC");
             Require(SpinWait.SpinUntil(() => server.ActiveCallCountForDiagnostics == 0 &&
                 connection.ActiveCalls == 0 && connection.CallCancellations.Count == 0 &&
-                connection.NStudyBindings.Snapshot().Users == 0 &&
+                connection.PreparedBindings.Snapshot().Users == 0 &&
                 ReadOwnerField(pending, "_detachedServer") is null &&
                 ReadOwnerField(pending, "_detachedRequestScope") is null &&
                 slots.Cast<object?>().Count(x => ReferenceEquals(x, owner)) == 1 &&

@@ -7,7 +7,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     [Arguments("tcp")]
     [Arguments("shared-memory")]
     public Task NStudyLateApplicationApprovalDoesNotApproveTheRefreshedSession(string transport)
-        => WithNStudyCoordinationPeersAsync(transport, NStudyCoordinationMode.Manual, twoPeers: false,
+        => WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
             VerifyLateApplicationApprovalAfterRefreshAsync);
 
     private static async Task VerifyLateApplicationApprovalAfterRefreshAsync(
@@ -78,7 +78,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var freshSession = NStudyClientSession(client);
             var freshIdentity = server.GetVersionPeers().Single();
             Ensure(freshIdentity.PhysicalSessionId != originalParticipant.Session.PhysicalSessionId &&
-                   freshSession.NStudyPreparedCount == 0 && freshSession.NStudyBindOperationForDiagnostics == 0,
+                   freshSession.PreparedBindingCount == 0 && freshSession.ContractBindOperationForDiagnostics == 0,
                 "the replacement connection inherits no binding or approval");
             var (sibling, freshB) = await PrepareNStudySiblingAsync(client, originalB.Contract, ct);
             var receiver = CreateNStudyExactGenerated(client, contracts.ContractType);
@@ -97,9 +97,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await WaitForNStudyAsync(() => approvals.ActiveCount == 1, ct);
             Ensure(!join.IsCompleted && !replace.IsCompleted &&
                    SamePrecommitInventory(originalInventory, server.GetLocalVersionInventory()) &&
-                   freshSession.CaptureNStudyBinding(originalA.Contract) == freshA.BindingId &&
-                   freshSession.CaptureNStudyBinding(originalB.Contract) == freshB.BindingId &&
-                   freshSession.NStudyBindOperationForDiagnostics == 2 && NStudyCount(newType, "Created") == 0,
+                   freshSession.CapturePreparedBinding(originalA.Contract) == freshA.BindingId &&
+                   freshSession.CapturePreparedBinding(originalB.Contract) == freshB.BindingId &&
+                   freshSession.ContractBindOperationForDiagnostics == 2 && NStudyCount(newType, "Created") == 0,
                 "a late application approval releases only its old slot; it does not complete the new change");
             trace.Record("LateApplicationApprovalLeavesRefreshedAttemptPending", freshA, freshB);
 
@@ -107,11 +107,11 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var resumed = await join.WaitAsync(ct);
             var committed = await replace.WaitAsync(ct);
             EnsureReplacementReleased(committed.Replacement, "the independently approved fresh attempt publishes");
-            var active = freshSession.CaptureNStudyRoute(originalA.Contract).Acknowledgement;
+            var active = freshSession.CapturePreparedRoute(originalA.Contract).Acknowledgement;
             Ensure(resumed.Resumed && resumed.Change == current && committed.Peers.Single().ActivationSent &&
                    active.Target.Registration == current.Candidate.RegistrationId &&
-                   freshSession.NStudyBindOperationForDiagnostics == 3 &&
-                   freshSession.CaptureNStudyBinding(originalB.Contract) == freshB.BindingId &&
+                   freshSession.ContractBindOperationForDiagnostics == 3 &&
+                   freshSession.CapturePreparedBinding(originalB.Contract) == freshB.BindingId &&
                    await InvokeValueTaskAsync<int>(receiver.Service, contracts.ContractType, "UnaryAsync", 2, ct) == 3 &&
                    await sibling.TouchAsync(2, ct) == 102 &&
                    ReferenceEquals(NStudyClientSession(client), freshSession),

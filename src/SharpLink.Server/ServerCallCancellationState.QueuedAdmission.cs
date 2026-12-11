@@ -8,7 +8,7 @@ internal readonly record struct QueuedRpcDispatchWork(
     StripedLongMap<ServerCallCancellationState> CancellationMap,
     CancellationToken ServerLoopToken,
     AdmissionProgram Program,
-    NStudyMethodFacts Facts,
+    PreparedMethodFacts Facts,
     CancellationToken ModuleCancellation);
 
 internal sealed partial class ServerCallCancellationState
@@ -23,7 +23,7 @@ internal sealed partial class ServerCallCancellationState
     }
 
     internal void ObserveQueuedRpcDispatch(
-        SharpLinkServer server, ref NStudyServerBindings.Use binding, ref IDisposable? requestScope)
+        SharpLinkServer server, ref ServerPreparedBindings.Use binding, ref IDisposable? requestScope)
     {
         TransferDetachedOwnership(server, ref binding, ref requestScope);
         _queuedRpcResume!.Observe();
