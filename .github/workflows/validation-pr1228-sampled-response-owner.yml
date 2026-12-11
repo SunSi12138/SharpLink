@@ -26,5 +26,5 @@ jobs:
             echo "Begin exact production arm $arm at $hash"
             git restore --source="$hash" --worktree src
             test -z "$(git diff "$hash" --name-only -- src)"
-            SHARPLINK_PROBE_EXACT_CANDIDATE="$flag" dotnet run --project test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj -c Release -- --treenode-filter "/*/*/GeneratedUnaryResultOwnerTests/Temporary1228SampledOwnerHandoff"
+            SHARPLINK_PROBE_EXACT_CANDIDATE="$flag" dotnet run --project test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj -c Release -- --treenode-filter "/*/*/GeneratedUnaryResultOwnerTests/Temporary1228DifferentAmbientFallsBack"
           done

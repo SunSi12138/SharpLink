@@ -6,7 +6,14 @@ public sealed partial class GeneratedUnaryResultOwnerTests
     [Arguments(true, false)]
     [Arguments(false, false)]
     [Arguments(true, true)]
-    public async Task Temporary1228SampledOwnerHandoff(bool fullSample, bool explicitContext)
+    public Task Temporary1228SampledOwnerHandoff(bool fullSample, bool explicitContext)
+        => RunTemporary1228Handoff(fullSample, explicitContext, foreignAmbient: false);
+
+    [Test]
+    public Task Temporary1228DifferentAmbientFallsBack()
+        => RunTemporary1228Handoff(fullSample: true, explicitContext: false, foreignAmbient: true);
+
+    private static async Task RunTemporary1228Handoff(bool fullSample, bool explicitContext, bool foreignAmbient)
     {
         var impl = new GeneratedOwnerShutdownService();
         var transport = new RecordingListener();
@@ -26,6 +33,7 @@ public sealed partial class GeneratedUnaryResultOwnerTests
         var matchingStops = 0;
         var stopsWithCurrent = 0;
         var actualMask = 0;
+        Activity? foreign = null;
         using var listener = new ActivityListener
         {
             ShouldListenTo = source => ReferenceEquals(source, serverSource),
@@ -37,12 +45,15 @@ public sealed partial class GeneratedUnaryResultOwnerTests
             {
                 var prior = activity.IsAllDataRequested;
                 if (!fullSample) activity.IsAllDataRequested = false;
+                if (foreignAmbient) foreign = new Activity("probe-request-ambient-override").Start();
                 Volatile.Write(ref actualMask, (prior ? 1 : 0) | (activity.IsAllDataRequested ? 2 : 0));
             },
             ActivityStopped = stopped =>
             {
                 Interlocked.Increment(ref matchingStops);
-                if (ReferenceEquals(stopped, Activity.Current)) Interlocked.Increment(ref stopsWithCurrent);
+                if (ReferenceEquals(foreignAmbient ? foreign : stopped, Activity.Current))
+                    Interlocked.Increment(ref stopsWithCurrent);
+                foreign?.Stop();
             },
         };
         ActivitySource.AddActivityListener(listener);
@@ -63,13 +74,13 @@ public sealed partial class GeneratedUnaryResultOwnerTests
             Require(!invocation.IsCompleted && impl.Source.Consumptions == 0 &&
                 Volatile.Read(ref matchingStops) == 0, "activity and actual method remain pending");
             var candidate = Environment.GetEnvironmentVariable("SHARPLINK_PROBE_EXACT_CANDIDATE") == "1";
-            Require(handoff == (candidate && fullSample && !explicitContext),
+            Require(handoff == (candidate && fullSample && !explicitContext && !foreignAmbient),
                 $"candidate={candidate} requestedFull={fullSample} actualBefore={(actualMask & 1) != 0} actualAfter={(actualMask & 2) != 0} context={explicitContext} handoff={handoff}");
             impl.Source.Complete(42);
             published = true;
             Require(await invocation.WaitAsync(guard.Token) == 42, "real generated response unchanged");
             Require(Volatile.Read(ref matchingStops) == 1 && Volatile.Read(ref stopsWithCurrent) == 1 &&
-                impl.Source.Consumptions == 1, "original Activity current at the sole Stop before response");
+                impl.Source.Consumptions == 1, "selected original or deliberately overridden Activity current at sole Stop before response");
             Console.WriteLine($"PROBE1228 candidate={candidate} full={fullSample} context={explicitContext} handoff={handoff} stops={matchingStops} actualBefore={(actualMask & 1) != 0} actualAfter={(actualMask & 2) != 0}");
         }
         finally
