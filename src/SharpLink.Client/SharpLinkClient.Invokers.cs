@@ -589,7 +589,7 @@ internal sealed partial class SharpLinkClient
             admission = table.RetainNStudyProducer(requestId);
             if (admission is not null)
             {
-                var streamCancellationToken = admission.Token;
+                var streamCancellationToken = admission.ProducerToken;
                 // The pending call owns producer cancellation and request publication.
                 var emission = SendRpcCall(
                     connection.Session,
@@ -714,7 +714,7 @@ internal sealed partial class SharpLinkClient
             admission = table.RetainNStudyProducer(requestId);
             if (admission is not null)
             {
-                var streamCancellationToken = admission.Token;
+                var streamCancellationToken = admission.ProducerToken;
                 producerLease = moduleProducerLifetime?.TakeLease() ?? default;
                 // Same ownership rule as the one-way client-stream shape: this call is owned by
                 // its pending entry, so the emission wait has to observe the token that entry
@@ -853,7 +853,7 @@ internal sealed partial class SharpLinkClient
                     control.Deadline,
                     control.Metadata,
                     observeEmission: control.Deadline.HasValue,
-                    cancellationToken: admission.Token,
+                    cancellationToken: admission.ProducerToken,
                     publicationTable: connection.PendingCalls,
                     useInputHeadReceipt: true);
                 // Only the producer's live owners cross the asynchronous boundary.
@@ -900,7 +900,7 @@ internal sealed partial class SharpLinkClient
             // output observable even when the producer has a synchronous prefix.
             await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
             if (connection.PendingCalls.TryStartNStudyProducer(requestId, admission, pooledSizedCreditInputCount))
-                await streams.WriteAsync(connection, requestId, admission.Token).ConfigureAwait(false);
+                await streams.WriteAsync(connection, requestId, admission.ProducerToken).ConfigureAwait(false);
         }
         catch (Exception exception)
         {

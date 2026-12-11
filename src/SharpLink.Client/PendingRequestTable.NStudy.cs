@@ -2,18 +2,19 @@ namespace SharpLink.Client;
 
 // The pending slot owns terminal notification. Its producer keeps a second
 // reference through the real writer/iterator exit, including user DisposeAsync.
-internal sealed class PendingInputProducer
+// Expose only the token; keep this owner free of connection, codec and application references.
+internal sealed class PendingInputProducer : CancellationTokenSource
 {
-    private readonly CancellationTokenSource _source = new();
     private int _owners = 1;
     private bool _requestPublished;
     internal bool Started { get; set; }
     // Generated request writers assign one producer to each input direction 1..count.
     internal int PooledSizedCreditInputCount { get; set; }
-    internal CancellationToken Token { get; }
+    // Reading the cached token remains safe when the pending entry loses its last owner.
+    internal CancellationToken ProducerToken { get; }
     internal bool RequestPublished => Volatile.Read(ref _requestPublished);
 
-    internal PendingInputProducer() => Token = _source.Token;
+    internal PendingInputProducer() => ProducerToken = base.Token;
 
     internal void MarkRequestPublished() => Volatile.Write(ref _requestPublished, true);
 
@@ -22,7 +23,7 @@ internal sealed class PendingInputProducer
     internal void Release()
     {
         if (Interlocked.Decrement(ref _owners) == 0)
-            _source.Dispose();
+            base.Dispose();
     }
 
     internal Exception? Terminate(PendingCallCompletionReason reason)
@@ -32,7 +33,7 @@ internal sealed class PendingInputProducer
             Release();
             return null;
         }
-        try { _source.Cancel(); return null; }
+        try { base.Cancel(); return null; }
         catch (Exception exception) { return exception; }
         finally { Release(); }
     }

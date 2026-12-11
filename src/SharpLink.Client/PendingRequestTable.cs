@@ -1169,7 +1169,7 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         public RpcDeadline Deadline { get; private set; }
         public CancellationToken CancellationToken { get; private set; }
         public CancellationToken ProducerCancellationToken
-            => NStudyAdmission?.Token ?? CancellationToken.None;
+            => NStudyAdmission?.ProducerToken ?? CancellationToken.None;
         public PendingInputProducer? NStudyAdmission { get; private set; }
         public IPendingCallCompletionObserver? CompletionObserver => _completionObserver;
 

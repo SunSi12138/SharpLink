@@ -22,7 +22,7 @@ internal sealed partial class SharpLinkClient
             // executing prefix of the application's input iterator.
             await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
             if (connection.PendingCalls.TryStartNStudyProducer(requestId, admission, pooledSizedCreditInputCount))
-                await streams.WriteAsync(connection, requestId, admission.Token).ConfigureAwait(false);
+                await streams.WriteAsync(connection, requestId, admission.ProducerToken).ConfigureAwait(false);
         }
         catch (Exception exception)
         {
