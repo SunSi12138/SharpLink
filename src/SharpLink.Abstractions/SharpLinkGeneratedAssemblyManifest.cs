@@ -73,13 +73,20 @@ public sealed class SharpLinkGeneratedAssemblyManifestAttribute : Attribute
 /// <summary>Describes one generated RPC method for compatibility and conflict validation.</summary>
 public sealed record SharpLinkGeneratedMethodDescriptor(
     string Name,
-    long MethodId,
-    RpcMethodKind Kind,
-    bool SupportsCancellation,
     string RequestSchema,
     string ResponseSchema,
     string Fingerprint,
-    RpcMethodDescriptor Invocation);
+    RpcMethodDescriptor Invocation)
+{
+    /// <summary>Gets the generated method identifier from the invocation facts.</summary>
+    public long MethodId => Invocation.MethodId;
+
+    /// <summary>Gets the RPC shape from the invocation facts.</summary>
+    public RpcMethodKind Kind => Invocation.Kind;
+
+    /// <summary>Gets the cancellation capability from the invocation facts.</summary>
+    public bool SupportsCancellation => Invocation.SupportsCancellation;
+}
 
 /// <summary>Describes the contract-owned generated artifacts in one assembly.</summary>
 public sealed record SharpLinkGeneratedContractDescriptor(
@@ -161,7 +168,7 @@ public static class SharpLinkGeneratedManifestVersions
     public const int Api = 5;
 
     /// <summary>Exact discriminator for the #999 study generated receiver ABI.</summary>
-    public const string AbiIdentity = "sharplink-3.0-api5-prepared-contract-v4";
+    public const string AbiIdentity = "sharplink-3.0-api5-prepared-contract-v4-method-facts";
 
     /// <summary>The unchanged SharpLink wire protocol version.</summary>
     public const int Protocol = 2;

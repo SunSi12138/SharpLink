@@ -1150,21 +1150,21 @@ namespace SharpLink.Abstractions
     }
     public static class SharpLinkGeneratedManifestVersions
     {
-        public const string AbiIdentity = "sharplink-3.0-api5-prepared-contract-v4";
+        public const string AbiIdentity = "sharplink-3.0-api5-prepared-contract-v4-method-facts";
         public const int Api = 5;
         public const int Protocol = 2;
     }
     public sealed class SharpLinkGeneratedMethodDescriptor : System.IEquatable<SharpLink.Abstractions.SharpLinkGeneratedMethodDescriptor>
     {
-        public SharpLinkGeneratedMethodDescriptor(string Name, long MethodId, SharpLink.Abstractions.RpcMethodKind Kind, bool SupportsCancellation, string RequestSchema, string ResponseSchema, string Fingerprint, SharpLink.Abstractions.RpcMethodDescriptor Invocation) { }
+        public SharpLinkGeneratedMethodDescriptor(string Name, string RequestSchema, string ResponseSchema, string Fingerprint, SharpLink.Abstractions.RpcMethodDescriptor Invocation) { }
         public string Fingerprint { get; init; }
         public SharpLink.Abstractions.RpcMethodDescriptor Invocation { get; init; }
-        public SharpLink.Abstractions.RpcMethodKind Kind { get; init; }
-        public long MethodId { get; init; }
+        public SharpLink.Abstractions.RpcMethodKind Kind { get; }
+        public long MethodId { get; }
         public string Name { get; init; }
         public string RequestSchema { get; init; }
         public string ResponseSchema { get; init; }
-        public bool SupportsCancellation { get; init; }
+        public bool SupportsCancellation { get; }
     }
     public sealed class SharpLinkGeneratedServiceDescriptor : System.IEquatable<SharpLink.Abstractions.SharpLinkGeneratedServiceDescriptor>
     {

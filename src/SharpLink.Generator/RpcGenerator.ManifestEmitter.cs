@@ -4,7 +4,7 @@ public partial class RpcGenerator
 {
     private const int GeneratedManifestApi = 5;
     private const int GeneratedProtocolVersion = 2;
-    private const string GeneratedAbiIdentity = "sharplink-3.0-api5-prepared-contract-v4";
+    private const string GeneratedAbiIdentity = "sharplink-3.0-api5-prepared-contract-v4-method-facts";
     private static string GenerateAssemblyManifest(
         ImmutableArray<RpcInterfaceModel?> interfaces,
         ImmutableArray<RpcServiceModel?> services,
@@ -210,9 +210,6 @@ public partial class RpcGenerator
             {
                 sb.AppendLine("                new SharpLinkGeneratedMethodDescriptor(");
                 sb.AppendLine($"                    \"{EscapeString(method.Name)}\",");
-                sb.AppendLine($"                    {method.Hash}L,");
-                sb.AppendLine($"                    RpcMethodKind.{GetMethodKind(method)},");
-                sb.AppendLine($"                    {(StubSupportsCancellation(method) ? "true" : "false")},");
                 sb.AppendLine($"                    \"{EscapeString(method.RequestSchema)}\",");
                 sb.AppendLine($"                    \"{EscapeString(method.ResponseSchema)}\",");
                 sb.AppendLine($"                    \"{method.Fingerprint}\",");
