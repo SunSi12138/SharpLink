@@ -1,5 +1,7 @@
 # 拦截器与可观测性
 
+公开名称、3.0 迁移、验证收据与尚未覆盖边界见[可观测性合同台账](observability-contract-ledger.md)。
+
 ## Client Interceptor
 
 `ISharpLinkClientInterceptor` 在逻辑调用层执行，可通过 `SharpLinkClientInvocationContext.Metadata` 添加或替换 envelope metadata、短路调用或观察结果。每个 `next` 只能调用一次；返回前必须等待它完成，不能启动后丢弃 `ValueTask`。
