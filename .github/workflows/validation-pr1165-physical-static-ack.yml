@@ -1,0 +1,23 @@
+name: isolated-pr1165 actual static ACK and scope disposal ownership
+on:
+  push:
+    branches: [validation/pr1165-static-ack-physical-disposal-fd8ed744]
+permissions:
+  contents: read
+jobs:
+  actual-ack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Exact product; two real static disposal-only ACK success/fault cases
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "fd8ed7441addc8ce221b5da71fc74841ac1fb43d^{tree}")" = 'f1af4396c90af4a6720cd961524a05153c805f9c'
+          test -z "$(git diff 'fd8ed7441addc8ce221b5da71fc74841ac1fb43d' --name-only -- src)"
+          p=test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj
+          dotnet run -c Release --framework net10.0 --project "$p" -- --treenode-filter "/*/*/ServiceLifetimeIntegrationTests/Temporary1165StaticInlineAckWaitsForOnePhysicalScopeDisposal"
