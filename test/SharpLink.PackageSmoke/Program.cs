@@ -147,6 +147,7 @@ public static class Program
         AssertEnginePublicApiBoundary();
         AssertStandaloneUnsafeBlitRequiresRegistration();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await PackagedHostingExtensionSmoke.RunAsync(timeout.Token);
         await RunTransportSmokeAsync(useSharedMemory: false, timeout.Token);
         await RunTransportSmokeAsync(useSharedMemory: true, timeout.Token);
         await RunStaticEndpointSmokeAsync(timeout.Token);

@@ -20,7 +20,7 @@ The policy applies to production projects discovered under `src/`. The current r
 
 The registered set is exact, not merely a list of projects that happen to be checked. A future guard must enumerate every `.csproj` matching `scope.production_project_glob` under `scope.production_root`, normalize the repository-relative paths, and require that discovered set to equal the paths in `projects`. An unregistered production project is therefore a policy violation even before its references are evaluated.
 
-This policy does not define `PackageReference` semantics, package dependency closure, test-project topology, or sample/demo topology. Test-originating `ProjectReference` policy was deliberately split from #371 and is tracked in #431. Production projects must not reference projects under `test/`, `samples/`, or other non-canonical project roots.
+This policy does not define `PackageReference` semantics, package dependency closure, test-project topology, or sample/demo topology. See [NuGet package and consumer boundaries](nuget-package-boundaries.md) for the measured package dependency closure and shipped assets. Test-originating `ProjectReference` policy was deliberately split from #371 and is tracked in #431. Production projects must not reference projects under `test/`, `samples/`, or other non-canonical project roots.
 
 ## Canonical graph
 
