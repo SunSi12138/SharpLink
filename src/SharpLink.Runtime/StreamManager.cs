@@ -982,33 +982,36 @@ internal sealed partial class StreamManager
 
         public RequestDrainEntry[] TakeAllForDrain()
         {
-            var entries = new List<RequestDrainEntry>();
             var defaultDispatcher = Interlocked.Exchange(ref _defaultDispatcher, null);
-            if (defaultDispatcher is not null)
-            {
-                defaultDispatcher.Close();
-                entries.Add(new RequestDrainEntry(0, defaultDispatcher));
-            }
+            defaultDispatcher?.Close();
 
             lock (NamedRouteGate)
             {
-                if (_namedRoutes is DispatcherEntry first)
+                var first = _namedRoutes as DispatcherEntry;
+                var named = _namedRoutes as Dictionary<ushort, DispatcherEntry>;
+                var count = (defaultDispatcher is null ? 0 : 1) +
+                    (first is not null ? 1 : named?.Count ?? 0);
+                var entries = count == 0 ? [] : new RequestDrainEntry[count];
+                var index = 0;
+                if (defaultDispatcher is not null)
+                    entries[index++] = new RequestDrainEntry(0, defaultDispatcher);
+                if (first is not null)
                 {
                     first.Close();
-                    entries.Add(new RequestDrainEntry(FirstInputStreamId, first));
+                    entries[index] = new RequestDrainEntry(FirstInputStreamId, first);
                     _namedRoutes = null;
                 }
-                else if (_namedRoutes is Dictionary<ushort, DispatcherEntry> named)
+                else if (named is not null)
                 {
                     foreach (var pair in named)
                     {
                         pair.Value.Close();
-                        entries.Add(new RequestDrainEntry(pair.Key, pair.Value));
+                        entries[index++] = new RequestDrainEntry(pair.Key, pair.Value);
                     }
                     named.Clear();
                 }
+                return entries;
             }
-            return [.. entries];
         }
 
         public int CompleteAll(Exception? exception, ref List<Exception>? failures)
