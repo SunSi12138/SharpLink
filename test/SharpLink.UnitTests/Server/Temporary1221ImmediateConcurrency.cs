@@ -1,3 +1,4 @@
+using System.IO;
 using System.Reflection;
 using SharpLink.Server;
 using SharpLink.UnitTests.Runtime;
@@ -62,7 +63,8 @@ public sealed partial class AdmissionControlTests
         var bytes = GC.GetAllocatedBytesForCurrentThread() - before;
         Ensure(immediateController.ActivePermits == 0 && immediateController.QueuedCalls == 0 &&
             immediateController.QueuedBytes == 0, "allocation plateaus fully drained");
-        Console.WriteLine($"IMMEDIATE_RECEIPT raw={useRaw} calls={measured} allocated_bytes={bytes}");
+        File.WriteAllText(Environment.GetEnvironmentVariable("SHARPLINK_RECEIPT")!,
+            $"IMMEDIATE_RECEIPT raw={useRaw} calls={measured} allocated_bytes={bytes}");
     }
 
     private static void TickImmediate1221ForProbe(SharpLinkAdmissionController controller, SharpLinkAdmissionContext context)

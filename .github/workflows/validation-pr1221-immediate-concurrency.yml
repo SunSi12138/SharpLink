@@ -18,7 +18,7 @@ jobs:
       - uses: ./.github/actions/setup-dotnet
       - name: Verify the product-only diff and build both arms
         run: |
-          test "$(git rev-parse HEAD^)" = "$EXPECTED_CANDIDATE"
+          git merge-base --is-ancestor "$EXPECTED_CANDIDATE" HEAD
           test "$(git rev-parse "$EXPECTED_CANDIDATE^")" = "$EXPECTED_BASE"
           git diff --exit-code "$EXPECTED_CANDIDATE" -- src eng
           git worktree add --detach "$RUNNER_TEMP/pr1221-base" "$EXPECTED_BASE"
@@ -32,7 +32,10 @@ jobs:
           needle='/*/*/AdmissionControlTests/Temporary1221ImmediateConcurrencyReserveAllocation'
           arm() {
             local label=$1 checkout=$2 raw=$3
-            (cd "$checkout" && SHARPLINK_RESERVED="$raw" dotnet run -c Release --no-build --framework net10.0 --project test/SharpLink.UnitTests -- --treenode-filter "$needle") | tee "$RUNNER_TEMP/pr1221-$label.txt"
+            local receipt="$RUNNER_TEMP/pr1221-$label.txt"
+            (cd "$checkout" && SHARPLINK_RESERVED="$raw" SHARPLINK_RECEIPT="$receipt" dotnet run -c Release --no-build --framework net10.0 --project test/SharpLink.UnitTests -- --treenode-filter "$needle")
+            cat "$receipt"
+            echo
           }
           arm A1 "$RUNNER_TEMP/pr1221-base" 0
           arm B1 "$GITHUB_WORKSPACE" 1
