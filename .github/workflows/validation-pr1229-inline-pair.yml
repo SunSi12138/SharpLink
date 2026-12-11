@@ -1,71 +1,43 @@
-name: Temporary PR 1229 inline two admission grants
+name: Temporary PR 1229 mechanical receipt separation
 on:
   push:
     branches: [validation/pr1229-inline-pair-73fa0b89]
 permissions:
   contents: read
 jobs:
-  pair:
+  gate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 18
+    timeout-minutes: 12
     env:
       EXPECTED_BASE: 19b2ba5f82bc7acdef47bd7a81e8f865884b7219
-      EXPECTED_CANDIDATE: 35bb722a9d7fef88e131068285215133c077dcce
+      EXPECTED_CANDIDATE: 6fd42d1df849d6b7444c5a06dc3c0af9a665da9a
+      PREMOVE_REF: 35bb722a9d7fef88e131068285215133c077dcce
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
       - uses: ./.github/actions/setup-dotnet
-      - name: Compile exact product and unchanged base
+      - name: Compare exact type text before and after its move; no source drift
         shell: bash
         run: |
           set -euo pipefail
           git merge-base --is-ancestor "$EXPECTED_CANDIDATE" HEAD
           test "$(git rev-parse "$EXPECTED_CANDIDATE^")" = "$EXPECTED_BASE"
           git diff --exit-code "$EXPECTED_CANDIDATE" -- src eng
-          git worktree add --detach "$RUNNER_TEMP/pr1229-base" "$EXPECTED_BASE"
-          cp test/SharpLink.UnitTests/Server/Temporary1229InlineAdmissionPair.cs "$RUNNER_TEMP/pr1229-base/test/SharpLink.UnitTests/Server/Temporary1229InlineAdmissionPair.cs"
-          (cd "$RUNNER_TEMP/pr1229-base" && dotnet build -c Release --framework net10.0 test/SharpLink.UnitTests)
-          dotnet build -c Release --framework net10.0 test/SharpLink.UnitTests
-      - name: Obtain both real slots, reject the second slot, truly queue and verify retained debt
-        shell: bash
-        run: |
-          set -euo pipefail
-          for row in Temporary1229TwoMatchedSlotsKeepEveryPermitOrderedAndDrain QueuedRateLeaseShouldSurviveAnEarlierLimiterFailure PermitCancellationRacesShouldLeaveAllAccountingAtZero; do
-            echo "Admission witness: $row"
-            dotnet run -c Release --no-build --framework net10.0 --project test/SharpLink.UnitTests -- --treenode-filter "/*/*/AdmissionControlTests/$row"
-          done
-      - name: Direct allocation ABBA for 1, 2 and 3 matched slots
-        shell: bash
-        run: |
-          set -euo pipefail
-          arm() {
-            local label=$1 checkout=$2 candidate=$3
-            local receipt="$RUNNER_TEMP/pr1229-$label.txt"
-            (cd "$checkout" && SHARPLINK_INLINE_PAIR="$candidate" SHARPLINK_PAIR_RECEIPT="$receipt" dotnet run -c Release --no-build --framework net10.0 --project test/SharpLink.UnitTests -- --treenode-filter "/*/*/AdmissionControlTests/Temporary1229MeasuresOnlyImmediateGrantStorage")
-            cat "$receipt"
-            echo
-          }
-          arm A1 "$RUNNER_TEMP/pr1229-base" 0
-          arm B1 "$GITHUB_WORKSPACE" 1
-          arm B2 "$GITHUB_WORKSPACE" 1
-          arm A2 "$RUNNER_TEMP/pr1229-base" 0
           python3 - <<'PY'
-          import os,pathlib,re
-          rows={}
-          for name in ("A1","B1","B2","A2"):
-              p=pathlib.Path(os.environ["RUNNER_TEMP"],f"pr1229-{name}.txt")
-              result=re.fullmatch(r"PAIR_RECEIPT count=(\d+) one=(\d+) two=(\d+) three=(\d+)",p.read_text().strip())
-              if not result:
-                  raise RuntimeError(name)
-              count,a,b,c=map(int,result.groups())
-              assert count==65536
-              rows[name]=tuple(x/count for x in (a,b,c))
-          a1,b1,b2,a2=[rows[x] for x in ("A1","B1","B2","A2")]
-          da=tuple(a-b for a,b in zip(a1,b1))
-          db=tuple(a-b for a,b in zip(a2,b2))
-          print(f"PAIR_BYTES_PER_GRANT {rows}; AB={da} BA={db}")
-          assert abs(da[0])<=0.01 and abs(db[0])<=0.01
-          assert abs(da[2])<=0.01 and abs(db[2])<=0.01
-          assert da[1]>0 and db[1]>0
+          import os,pathlib,subprocess
+          p="src/SharpLink.Server/Admission/SharpLinkAdmissionController.cs"
+          old=subprocess.check_output(["git","show",os.environ["PREMOVE_REF"]+":"+p],text=True)
+          start=old.index("internal sealed class AdmissionLease : IDisposable\n")
+          end=old.index("internal sealed class AdmissionRequest(", start)
+          moved=old[start:end].rstrip()+"\n"
+          rest=(old[:start]+old[end:]).replace("using System.Runtime.ExceptionServices;\n","",1)
+          expected="using System.Runtime.ExceptionServices;\nusing System.Threading.RateLimiting;\n\nnamespace SharpLink.Server;\n\n"+moved
+          assert pathlib.Path(p).read_text() == rest
+          assert pathlib.Path(p).with_name("AdmissionLease.cs").read_text() == expected
+          print("CONTROLLER_LOC",len(rest.splitlines()),"LEASE_LOC",len(expected.splitlines()),"TYPE_MOVE_BYTE_EQUIVALENT")
           PY
+      - name: Enforce the existing repo source LOC thresholds
+        run: bash eng/check-maintainability.sh
+      - name: Confirm the product still compiles after mechanical type move
+        run: dotnet build -c Release --framework net10.0 test/SharpLink.UnitTests
