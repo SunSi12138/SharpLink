@@ -1,0 +1,109 @@
+name: Temporary PR 1225 specialized flat ownership and CPU
+on:
+  push:
+    branches: [validation/pr1225-flat-specialized-0d4cb038]
+permissions:
+  contents: read
+jobs:
+  pair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      EXPECTED_BASE: ab8d84b62209a6bae902d6b36ccaaf9b633aebb0
+      EXPECTED_CANDIDATE: 0d4cb03829f96f654eaef777953982dae464f088
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Compile both exact versions and check existing LOC cap
+        shell: bash
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$EXPECTED_CANDIDATE" HEAD
+          test "$(git rev-parse "$EXPECTED_CANDIDATE^")" = "$EXPECTED_BASE"
+          git diff --exit-code "$EXPECTED_CANDIDATE" -- src eng
+          git worktree add --detach "$RUNNER_TEMP/pr1225-base" "$EXPECTED_BASE"
+          cp test/SharpLink.UnitTests/Server/Temporary1225MixedAdmissionTests.cs "$RUNNER_TEMP/pr1225-base/test/SharpLink.UnitTests/Server/"
+          (cd "$RUNNER_TEMP/pr1225-base" && dotnet build -c Release --framework net10.0 test/SharpLink.UnitTests)
+          dotnet build -c Release --framework net10.0 test/SharpLink.UnitTests
+          bash eng/check-maintainability.sh
+      - name: Inspect native FlatSlots and MixedSlots specialization
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet_bin="test/SharpLink.UnitTests/bin/Release/net10.0/SharpLink.UnitTests.dll"
+          DOTNET_TieredCompilation=0 DOTNET_JitDisasm='*TryAcquireMultiple*' DOTNET_JitStdOutFile="$RUNNER_TEMP/pr1225-jit.txt" SHARPLINK_MIXED_RECEIPT="$RUNNER_TEMP/pr1225-jit-measures.txt" dotnet "$dotnet_bin" --treenode-filter "/*/*/AdmissionControlTests/Temporary1225MeasureBorrowedAndControlAdmissionShapes"
+          python3 - <<'PY'
+          import os,pathlib,re
+          text=pathlib.Path(os.environ["RUNNER_TEMP"],"pr1225-jit.txt").read_text()
+          sections=re.split(r"(?m)(?=^; Assembly listing for method)",text)
+          native={}
+          for section in sections:
+              if not section.startswith("; Assembly listing"):
+                  continue
+              if "TryAcquireMultiple" not in section.splitlines()[0]:
+                  continue
+              single=section.splitlines()[0]
+              key="FlatSlots" if "FlatSlots" in single else ("MixedSlots" if "MixedSlots" in single else None)
+              if key:
+                  native[key]=section
+          assert set(native)=={"FlatSlots","MixedSlots"}, [x.splitlines()[0] for x in sections if x]
+          flat=native["FlatSlots"]
+          assert "MixedSlots:Get" not in flat and "GetBorrowedSlot" not in flat
+          print("ADMISSION_JIT_NATIVE",[(key,len(v.splitlines())) for key,v in native.items()])
+          for key,code in native.items():
+              print(key, code)
+          PY
+      - name: Wait on the real partition, replace the namespace, release on every terminal route and retain rate debt
+        shell: bash
+        run: |
+          set -euo pipefail
+          run() { dotnet run -c Release --no-build --framework net10.0 --project test/SharpLink.UnitTests -- --treenode-filter "$1"; }
+          run "/*/*/Temporary1225MixedPartitionOwnershipTests/*"
+          run "/*/*/Temporary1225MixedGenerationTests/SelectorReplacementShouldKeepOldQueuedRequestOnOldNamespace"
+          run "/*/*/AdmissionControlTests/Temporary1225MixedRateDebtIsRetainedWhileWaitingOnPartition"
+      - name: Compare immediate 2 and 3 borrowed slots with partition-only, static-only and multi-static-prefix controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          arm() {
+            local label=$1 checkout=$2
+            local receipt="$RUNNER_TEMP/pr1225-$label.txt"
+            (cd "$checkout" && SHARPLINK_MIXED_LONG=1 SHARPLINK_MIXED_RECEIPT="$receipt" dotnet run -c Release --no-build --framework net10.0 --project test/SharpLink.UnitTests -- --treenode-filter "/*/*/AdmissionControlTests/Temporary1225MeasureBorrowedAndControlAdmissionShapes")
+            cat "$receipt"
+          }
+          arm A1 "$RUNNER_TEMP/pr1225-base"
+          arm B1 "$GITHUB_WORKSPACE"
+          arm B2 "$GITHUB_WORKSPACE"
+          arm A2 "$RUNNER_TEMP/pr1225-base"
+          python3 - <<'PY'
+          import os,pathlib,statistics
+          shape=("partition-control", "mixed-two", "mixed-three", "multi-static-with-partition-control", "static-only-control")
+          rows={}
+          cpu={}
+          for name in ("A1","B1","B2","A2"):
+              raw=pathlib.Path(os.environ["RUNNER_TEMP"],f"pr1225-{name}.txt").read_text().splitlines()
+              assert len(raw)==6 and raw[4].startswith("CPU ")
+              cpu[name]=[tuple(map(float,p.split(","))) for p in raw.pop(4).split()[1:]]
+              assert len(cpu[name])==3 and all(x[0]>20_000 and x[1]>0 and x[2]>0 for x in cpu[name])
+              current=[]
+              for i,line in enumerate(raw):
+                  k,*parts=line.split()
+                  assert int(k)==i and len(parts)==3
+                  current.append(tuple(statistics.median(x[j] for x in (tuple(map(float,p.split(","))) for p in parts)) for j in (0,1)))
+              rows[name]=current
+          for i,label in enumerate(shape):
+              a,b,c,d=[rows[k][i] for k in ("A1","B1","B2","A2")]
+              delta=(a[0]-b[0],d[0]-c[0])
+              print(f"MIXED_RECEIPT {label} B/grant={a[0]},{b[0]},{c[0]},{d[0]} saved={delta} observed-ns/grant={a[1]},{b[1]},{c[1]},{d[1]}")
+              if i in (1,2):
+                  assert delta[0]>0 and delta[1]>0
+              else:
+                  assert abs(delta[0])<=0.01 and abs(delta[1])<=0.01
+          for arm,data in cpu.items():
+              print("UNTOUCHED_FLATTEN_CPU",arm,data)
+          a,b,c,d=[statistics.median(x[1] for x in cpu[k]) for k in ("A1","B1","B2","A2")]
+          print("UNTOUCHED_FLATTEN_CPU_MEDIANS_NS",a,b,c,d,"AB/BA/A-anchor %",
+                100*(b/a-1),100*(c/d-1),100*(d/a-1))
+          PY
