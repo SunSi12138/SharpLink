@@ -80,6 +80,8 @@ public sealed class RpcNamedCreditMatrixService : IRpcNamedCreditMatrix
         (Interlocked.Exchange(ref _hold, null) ?? throw new InvalidOperationException("Reader hold wasn't armed."))
         .SetResult();
 
+    internal void ReleaseReadersIfHeld() => Interlocked.Exchange(ref _hold, null)?.TrySetResult();
+
     public async ValueTask<int> SendAsync(int items, IAsyncEnumerable<MatrixCreditItem> left,
         IAsyncEnumerable<MatrixCreditItem> right)
     {

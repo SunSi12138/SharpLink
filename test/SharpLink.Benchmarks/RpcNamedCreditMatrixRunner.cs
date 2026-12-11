@@ -21,6 +21,8 @@ internal static class RpcNamedCreditMatrixRunner
     private const int FixedFlows = 16;
     private const int TimingFlows = 128;
     private static readonly TimeSpan s_watchdog = TimeSpan.FromSeconds(15);
+    // Leave room to reap the peer and observe teardown before Python's outer 90s timeout.
+    private static readonly TimeSpan s_cellLimit = TimeSpan.FromSeconds(55);
     private enum Command : byte { Prepare = 1, Hold, Release, Begin, End, Stop }
 
     internal static async Task RunAsync(string[] args)
@@ -28,6 +30,18 @@ internal static class RpcNamedCreditMatrixRunner
         if (args is ["peer", var mode])
         {
             await RunServerAsync(mode == "allocation").ConfigureAwait(false);
+            return;
+        }
+        if (args is ["timeout-test-peer"])
+        {
+            using var output = Console.OpenStandardOutput();
+            SendInt(output, Environment.ProcessId);
+            await Task.Delay(Timeout.InfiniteTimeSpan).ConfigureAwait(false);
+            return;
+        }
+        if (args is ["timeout-self-test"])
+        {
+            await VerifyPeerTimeoutAsync().ConfigureAwait(false);
             return;
         }
         if (args is not [("allocation" or "performance"), var profile, var path] ||
@@ -39,11 +53,13 @@ internal static class RpcNamedCreditMatrixRunner
         var allocation = args[0] == "allocation";
         using var process = Process.Start(CreatePeerStart(args[0])) ??
             throw new InvalidOperationException("Cannot start the separate server process.");
-        using var input = process.StandardOutput.BaseStream;
-        using var output = process.StandardInput.BaseStream;
-        var diagnostics = process.StandardError.ReadToEndAsync();
-        try
+        await RunWithPeerAsync(process, s_watchdog, RunScenarioAsync).ConfigureAwait(false);
+
+        async Task RunScenarioAsync(CancellationTokenSource deadline)
         {
+            using var input = process.StandardOutput.BaseStream;
+            using var output = process.StandardInput.BaseStream;
+            var diagnostics = process.StandardError.ReadToEndAsync();
             using var self = Process.GetCurrentProcess();
             var port = checked((int)ReceiveInt(input));
             await using var client = (SharpLinkClient)SharpClientBuilder.Create()
@@ -52,15 +68,15 @@ internal static class RpcNamedCreditMatrixRunner
                 .UseRuntime(RpcNamedCreditMatrixFixture.Configure)
                 .DisableRequestTimeout()
                 .Build();
-            using var startup = new CancellationTokenSource(s_watchdog);
-            await client.ConnectAsync(startup.Token).ConfigureAwait(false);
+            RenewDeadline();
+            await client.ConnectAsync(deadline.Token).ConfigureAwait(false);
             var rpc = await BenchmarkEnvironment.PrepareServiceAsync<IRpcNamedCreditMatrix>(
-                client, startup.Token).ConfigureAwait(false);
-            startup.Dispose();
+                client, deadline.Token).ConfigureAwait(false);
             var selector = client.GetVersionConnections().Single();
             if (!selector.TryGetConnection(out var connection) || selector.ObservedSession is not { } observed)
                 throw new InvalidOperationException("The benchmark did not establish a ready client Session.");
             var flow = RpcNamedCreditMatrixFixture.ResolveFlow(connection.Session);
+            RenewDeadline();
             Send(output, Command.Prepare);
             var serverSession = ReceiveGuid(input);
             if (serverSession == Guid.Empty || serverSession != observed.PhysicalSessionId)
@@ -74,6 +90,7 @@ internal static class RpcNamedCreditMatrixRunner
                 SessionDrained(connection.Session, flow);
 
             // A separate, gated single call is the positive control: no other input can own either waiter.
+            RenewDeadline();
             Send(output, Command.Hold);
             ExpectAck(input);
             var witness = ExerciseAsync(rpc, 256, 1);
@@ -92,14 +109,18 @@ internal static class RpcNamedCreditMatrixRunner
             }
             finally
             {
-                Send(output, Command.Release);
-                ExpectAck(input);
+                if (!deadline.IsCancellationRequested)
+                {
+                    RenewDeadline();
+                    Send(output, Command.Release);
+                    ExpectAck(input);
+                }
             }
-            await witness.WaitAsync(s_watchdog).ConfigureAwait(false);
-            await ExerciseAsync(rpc, 0, 128).WaitAsync(s_watchdog).ConfigureAwait(false);
-            await ExerciseAsync(rpc, 128, 32).WaitAsync(s_watchdog).ConfigureAwait(false);
-            await ExerciseAsync(rpc, 1024, 32).WaitAsync(s_watchdog).ConfigureAwait(false);
-            await ExerciseAsync(rpc, 0, 128).WaitAsync(s_watchdog).ConfigureAwait(false);
+            await witness.WaitAsync(deadline.Token).ConfigureAwait(false);
+            await WarmAsync(0, 128).ConfigureAwait(false);
+            await WarmAsync(128, 32).ConfigureAwait(false);
+            await WarmAsync(1024, 32).ConfigureAwait(false);
+            await WarmAsync(0, 128).ConfigureAwait(false);
             WaitUntil(ClientDrained);
 
             var rows = new List<Window>();
@@ -119,10 +140,12 @@ internal static class RpcNamedCreditMatrixRunner
             }
 
             // Explicit join before writing a qualified receipt. Do not count process startup or exit.
+            RenewDeadline();
             Send(output, Command.Stop);
-            await process.WaitForExitAsync().WaitAsync(s_watchdog).ConfigureAwait(false);
+            await process.WaitForExitAsync(deadline.Token).ConfigureAwait(false);
             if (process.ExitCode != 0)
                 throw new InvalidOperationException("Named CREDIT server failed: " + await diagnostics.ConfigureAwait(false));
+            deadline.CancelAfter(Timeout.InfiniteTimeSpan);
             var report = new
             {
                 schemaVersion = 1,
@@ -152,12 +175,26 @@ internal static class RpcNamedCreditMatrixRunner
                 WriteIndented = true
             }).ConfigureAwait(false);
 
+            void RenewDeadline()
+            {
+                deadline.Token.ThrowIfCancellationRequested();
+                deadline.CancelAfter(s_watchdog);
+            }
+
+            Task WarmAsync(int items, int flows)
+            {
+                RenewDeadline();
+                return ExerciseAsync(rpc, items, flows);
+            }
+
             async Task MeasureAsync(string kind, int items, int flows)
             {
+                RenewDeadline();
                 WaitUntil(ClientDrained);
                 var latencies = allocation ? null : new long[flows];
                 Send(output, Command.Begin);
                 ExpectAck(input);
+                RenewDeadline();
                 var start = allocation ? GC.GetTotalAllocatedBytes(true) : 0L;
                 var cpu = allocation ? 0 : self.TotalProcessorTime.Ticks;
                 var tick = allocation ? 0 : Stopwatch.GetTimestamp();
@@ -167,6 +204,7 @@ internal static class RpcNamedCreditMatrixRunner
                 var drained = allocation ? GC.GetTotalAllocatedBytes(true) : 0L;
                 var elapsed = allocation ? 0 : Stopwatch.GetTimestamp() - tick;
                 var cpuTicks = allocation ? 0 : self.TotalProcessorTime.Ticks - cpu;
+                RenewDeadline();
                 Send(output, Command.End);
                 var peer = new Side(ReceiveInt(input), ReceiveInt(input), ReceiveInt(input), ReceiveInt(input), ReceiveInt(input));
                 if (peer.Completed != flows)
@@ -175,12 +213,75 @@ internal static class RpcNamedCreditMatrixRunner
                     new(start, logical, drained, cpuTicks, flows), peer, elapsed, latencies));
             }
         }
+#endif
+    }
+
+    // One reusable deadline per peer. Killing the child releases a blocked pipe read
+    // even if the client is currently in a synchronous IPC exchange. The outer wait
+    // also bounds a pending RPC, independently of its configured request timeout.
+    private static async Task RunWithPeerAsync(Process process, TimeSpan timeout, Func<CancellationTokenSource, Task> run)
+    {
+        using var deadline = new CancellationTokenSource();
+        using var terminate = deadline.Token.UnsafeRegister(static state => KillPeer((Process)state!), process);
+        using var total = new CancellationTokenSource(s_cellLimit);
+        using var expire = total.Token.UnsafeRegister(static state => ((CancellationTokenSource)state!).Cancel(), deadline);
+        Task? work = null;
+        deadline.CancelAfter(timeout);
+        try
+        {
+            work = run(deadline);
+            await work.WaitAsync(deadline.Token).ConfigureAwait(false);
+            deadline.Token.ThrowIfCancellationRequested();
+        }
+        catch (Exception failure) when (deadline.IsCancellationRequested)
+        {
+            throw new TimeoutException("Named-credit peer missed its IPC or RPC deadline.", failure);
+        }
         finally
         {
-            if (!process.HasExited)
-                process.Kill(entireProcessTree: true);
+            deadline.CancelAfter(Timeout.InfiniteTimeSpan);
+            try { KillPeer(process); }
+            finally { await process.WaitForExitAsync().WaitAsync(s_watchdog).ConfigureAwait(false); }
+            if (work is { IsCompletedSuccessfully: false })
+            {
+                // Observe teardown after closing the socket. A broken benchmark task
+                // cannot prevent reaping the actual peer.
+                try { await work.WaitAsync(s_watchdog).ConfigureAwait(false); }
+                catch (Exception) { /* The original scenario failure remains authoritative. */ }
+            }
         }
-#endif
+    }
+
+    private static void KillPeer(Process process)
+    {
+        if (process.HasExited)
+            return;
+        try { process.Kill(entireProcessTree: true); }
+        catch (InvalidOperationException) when (process.HasExited) { }
+        catch (System.ComponentModel.Win32Exception) when (process.HasExited) { }
+    }
+
+    private static async Task VerifyPeerTimeoutAsync()
+    {
+        using var process = Process.Start(CreatePeerStart("timeout-test-peer")) ??
+            throw new InvalidOperationException("Cannot start timeout-test peer.");
+        using var input = process.StandardOutput.BaseStream;
+        var announced = 0L;
+        var timedOut = false;
+        try
+        {
+            await RunWithPeerAsync(process, s_watchdog, deadline =>
+            {
+                announced = ReceiveInt(input);
+                deadline.CancelAfter(TimeSpan.FromMilliseconds(250));
+                _ = ReceiveInt(input);
+                return Task.CompletedTask;
+            }).ConfigureAwait(false);
+        }
+        catch (TimeoutException) { timedOut = true; }
+        if (!timedOut || announced != process.Id || !process.HasExited)
+            throw new InvalidOperationException("Timeout did not reap the real child that announced its PID.");
+        Console.WriteLine("RPC_NAMED_CREDIT_TIMEOUT_PEER_REAPED");
     }
 
     private static bool RuntimeFeature() => System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeCompiled;
@@ -233,45 +334,54 @@ internal static class RpcNamedCreditMatrixRunner
 
         long start = 0, cpu = 0, completed = 0;
         var inWindow = false;
-        for (int value; (value = input.ReadByte()) >= 0;)
+        try
         {
-            switch ((Command)value)
+            for (int value; (value = input.ReadByte()) >= 0;)
             {
-                case Command.Hold:
-                    service.HoldReaders();
-                    Ack(output);
-                    break;
-                case Command.Release:
-                    service.ReleaseReaders();
-                    Ack(output);
-                    break;
-                case Command.Begin when !inWindow:
-                    WaitUntil(ServerDrained);
-                    completed = service.Completed;
-                    cpu = allocation ? 0 : self.TotalProcessorTime.Ticks;
-                    start = allocation ? GC.GetTotalAllocatedBytes(true) : 0;
-                    inWindow = true;
-                    Ack(output);
-                    break;
-                case Command.End when inWindow:
-                    var logical = allocation ? GC.GetTotalAllocatedBytes(true) : 0;
-                    WaitUntil(ServerDrained);
-                    var drained = allocation ? GC.GetTotalAllocatedBytes(true) : 0;
-                    var cpuTicks = allocation ? 0 : self.TotalProcessorTime.Ticks - cpu;
-                    var finished = service.Completed - completed;
-                    inWindow = false;
-                    SendInt(output, start);
-                    SendInt(output, logical);
-                    SendInt(output, drained);
-                    SendInt(output, cpuTicks);
-                    SendInt(output, finished);
-                    break;
-                case Command.Stop when !inWindow:
-                    await server.StopAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
-                    return;
-                default:
-                    throw new InvalidOperationException("Unexpected named-credit control command.");
+                switch ((Command)value)
+                {
+                    case Command.Hold:
+                        service.HoldReaders();
+                        Ack(output);
+                        break;
+                    case Command.Release:
+                        service.ReleaseReaders();
+                        Ack(output);
+                        break;
+                    case Command.Begin when !inWindow:
+                        WaitUntil(ServerDrained);
+                        completed = service.Completed;
+                        cpu = allocation ? 0 : self.TotalProcessorTime.Ticks;
+                        start = allocation ? GC.GetTotalAllocatedBytes(true) : 0;
+                        inWindow = true;
+                        Ack(output);
+                        break;
+                    case Command.End when inWindow:
+                        var logical = allocation ? GC.GetTotalAllocatedBytes(true) : 0;
+                        WaitUntil(ServerDrained);
+                        var drained = allocation ? GC.GetTotalAllocatedBytes(true) : 0;
+                        var cpuTicks = allocation ? 0 : self.TotalProcessorTime.Ticks - cpu;
+                        var finished = service.Completed - completed;
+                        inWindow = false;
+                        SendInt(output, start);
+                        SendInt(output, logical);
+                        SendInt(output, drained);
+                        SendInt(output, cpuTicks);
+                        SendInt(output, finished);
+                        break;
+                    case Command.Stop when !inWindow:
+                        return;
+                    default:
+                        throw new InvalidOperationException("Unexpected named-credit control command.");
+                }
             }
+        }
+        finally
+        {
+            // On STOP, EOF, or a broken IPC exchange, do not leave a service blocked on
+            // the deliberate witness gate while the real server drains.
+            service.ReleaseReadersIfHeld();
+            await server.StopAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
         }
     }
 
@@ -309,8 +419,15 @@ internal static class RpcNamedCreditMatrixRunner
         if (string.Equals(Path.GetFileNameWithoutExtension(start.FileName), "dotnet", StringComparison.OrdinalIgnoreCase))
             start.ArgumentList.Add(typeof(RpcNamedCreditMatrixRunner).Assembly.Location);
         start.ArgumentList.Add("--rpc-feature-named-credit");
-        start.ArgumentList.Add("peer");
-        start.ArgumentList.Add(mode);
+        if (mode == "timeout-test-peer")
+        {
+            start.ArgumentList.Add(mode);
+        }
+        else
+        {
+            start.ArgumentList.Add("peer");
+            start.ArgumentList.Add(mode);
+        }
         return start;
     }
 
