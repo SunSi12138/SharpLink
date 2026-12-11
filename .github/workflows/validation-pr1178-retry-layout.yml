@@ -1,0 +1,55 @@
+name: validation-pr1178 captured Retry state layout only
+on:
+  push:
+    branches: [validation/pr1178-registered-attempt-layout-dc630b30]
+permissions:
+  contents: read
+env:
+  STOCK: 4b5119014af68061381eb63425d44cd40080cc0c
+  CANDIDATE: dc630b30da7ee5bc49576b398b4b934038a906bb
+jobs:
+  retry-slot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Build both exact production trees and compare actual closed shared Retry layout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "$CANDIDATE^{tree}")" = '85f1bf55ee1d5c9d2247829edec5b208eb99e692'
+          t="$RUNNER_TEMP/retry-layout"
+          mkdir -p "$t"
+          git worktree add --detach "$t/A" "$STOCK"
+          git worktree add --detach "$t/B" "$CANDIDATE"
+          for arm in A B; do
+            p="$t/$arm/test/SharpLink.Benchmarks"
+            cp eng/testing/tmp-pr1178-attempt-layout/RegisteredRetryLayoutProbe.cs "$p/"
+            python3 - "$p/Program.cs" <<'PY'
+          import sys
+          from pathlib import Path
+          program=Path(sys.argv[1]); code=program.read_text()
+          head="public static async Task Main(string[] args)\n    {"
+          assert code.count(head)==1
+          program.write_text(code.replace(head,head+"""
+                  if (args is ["--registered-retry-layout"])
+                  {
+                      RegisteredRetryLayoutProbe.Run();
+                      return;
+                  }
+          """))
+          PY
+            (cd "$t/$arm" && git diff --exit-code HEAD -- src &&
+              dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -f net10.0 -c Release)
+            dotnet "$p/bin/Release/net10.0/SharpLink.Benchmarks.dll" --registered-retry-layout | tee "$t/$arm.jsonl"
+          done
+          python3 eng/testing/tmp-pr1178-attempt-layout/compare.py "$t/A.jsonl" "$t/B.jsonl"
+      - name: Exact existing Retry policy capture, no observer and telemetry compatibility
+        run: |
+          set -euo pipefail
+          git restore --source="$CANDIDATE" --worktree src
+          test -z "$(git diff "$CANDIDATE" --name-only -- src test)"
+          dotnet run --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release -- --treenode-filter "/*/*/SharpLinkClientRetryBehaviorTests/*|/*/*/SharpLinkRuntimeTelemetryDetailPolicyTests/*"
