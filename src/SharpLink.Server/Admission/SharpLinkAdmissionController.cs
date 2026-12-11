@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Threading.RateLimiting;
 
 namespace SharpLink.Server;
@@ -654,7 +655,8 @@ internal sealed class AdmissionLease : IDisposable
     private AdmissionStateKernel? _owner;
     // The existing single-resource slot carries either a normal lease or a reserved concurrency permit.
     private object? _singleResource;
-    private RateLimitLease?[]? _leases;
+    // Either the second inline permit or the original wider set; no extra receipt field.
+    private object? _additionalLeases;
     private AdmissionPartitionRuntimeGeneration? _partition;
 
     internal AdmissionLease(
@@ -680,12 +682,28 @@ internal sealed class AdmissionLease : IDisposable
     }
 
     internal AdmissionLease(
+        RateLimitLease firstLease,
+        RateLimitLease secondLease,
+        AdmissionPartitionRuntimeGeneration? partition)
+    {
+        _singleResource = firstLease;
+        _additionalLeases = secondLease;
+        _partition = partition;
+    }
+
+    internal void PublishInlinePair(AdmissionStateKernel owner)
+    {
+        _owner = owner;
+        owner.OnLeaseCreated();
+    }
+
+    internal AdmissionLease(
         AdmissionStateKernel owner,
         RateLimitLease?[] leases,
         AdmissionPartitionRuntimeGeneration? partition)
     {
         _owner = owner;
-        _leases = leases;
+        _additionalLeases = leases;
         _partition = partition;
         owner.OnLeaseCreated();
     }
@@ -717,9 +735,14 @@ internal sealed class AdmissionLease : IDisposable
             }
             return;
         }
+        var additional = Interlocked.Exchange(ref _additionalLeases, null);
+        if (additional is RateLimitLease secondLease)
+        {
+            DisposeInlinePair(owner, (RateLimitLease)single!, secondLease);
+            return;
+        }
         ((RateLimitLease?)single)?.Dispose();
-        var leases = Interlocked.Exchange(ref _leases, null);
-        if (leases is not null)
+        if (additional is RateLimitLease?[] leases)
         {
             for (var index = leases.Length - 1; index >= 0; index--)
                 leases[index]?.Dispose();
@@ -734,6 +757,26 @@ internal sealed class AdmissionLease : IDisposable
             // keep the owner's final permit counted after it has been released.
             owner.OnLeaseDisposed();
         }
+    }
+
+    private void DisposeInlinePair(
+        AdmissionStateKernel owner,
+        RateLimitLease firstLease,
+        RateLimitLease secondLease)
+    {
+        // Release downstream first, but do not leak the upstream grant or
+        // the raw pin if a physical return wakes a failing waiter.
+        Exception? failure = null;
+        try { secondLease.Dispose(); }
+        catch (Exception exception) { failure = exception; }
+        try { firstLease.Dispose(); }
+        catch (Exception exception) { failure ??= exception; }
+        try { AdmissionPartitionRuntimeGeneration.ReleasePin(ref _partition); }
+        catch (Exception exception) { failure ??= exception; }
+        try { owner.OnLeaseDisposed(); }
+        catch (Exception exception) { failure ??= exception; }
+        if (failure is not null)
+            ExceptionDispatchInfo.Throw(failure);
     }
 }
 
@@ -784,7 +827,10 @@ internal sealed class AdmissionRequest(
                 out admissionLease,
                 out failedSlot);
 
-        RateLimitLease?[]? leases = null;
+        var useInlineLeases = slotCount == 2;
+        InlineAttemptLeases inlineLeases = default;
+        RateLimitLease?[]? leaseArray = null;
+        Span<RateLimitLease?> leases = useInlineLeases ? inlineLeases : default;
         var currentSuppliedLimiter = suppliedLimiter;
         var currentSuppliedLease = suppliedLease;
         var suppliedIndex = -1;
@@ -803,7 +849,7 @@ internal sealed class AdmissionRequest(
                     }
                     catch (OutOfMemoryException)
                     {
-                        RollbackAfterRetentionStorageFailure(null, 0, currentSuppliedLease, index);
+                        RollbackAfterRetentionStorageFailure(default, 0, currentSuppliedLease, index);
                         throw;
                     }
                 }
@@ -846,7 +892,7 @@ internal sealed class AdmissionRequest(
                 if (!lease.IsAcquired)
                 {
                     lease.Dispose();
-                    if (leases is not null)
+                    if (!leases.IsEmpty)
                         DisposeAttemptLeases(leases, index, retainedLeases);
                     if (currentSuppliedLease is not null &&
                         suppliedIndex > index &&
@@ -859,11 +905,12 @@ internal sealed class AdmissionRequest(
                     break;
                 }
 
-                if (leases is null)
+                if (leases.IsEmpty)
                 {
                     try
                     {
-                        leases = new RateLimitLease?[slotCount];
+                        leaseArray = new RateLimitLease?[slotCount];
+                        leases = leaseArray;
                     }
                     catch (OutOfMemoryException)
                     {
@@ -906,7 +953,7 @@ internal sealed class AdmissionRequest(
             if (_tracksConcurrencyTargetVersion &&
                 !owner.IsConcurrencyTargetVersionCurrent(targetVersion))
             {
-                DisposeAttemptLeases(leases!, slotCount, retainedLeases);
+                DisposeAttemptLeases(leases, slotCount, retainedLeases);
                 ResetSuppliedConcurrency(
                     ref currentSuppliedLimiter,
                     ref currentSuppliedLease,
@@ -914,10 +961,32 @@ internal sealed class AdmissionRequest(
                 continue;
             }
 
-            if (retainedLeases is not null)
-                Array.Clear(retainedLeases, 0, slotCount);
-            var ownedPartition = Interlocked.Exchange(ref _partition, null);
-            admissionLease = new AdmissionLease(owner, leases ?? Array.Empty<RateLimitLease?>(), ownedPartition);
+            if (useInlineLeases)
+            {
+                // Allocate before surrendering the request's ownership. If allocation fails,
+                // the existing cold rollback still sees the raw pin and both grants.
+                try
+                {
+                    admissionLease = new AdmissionLease(leases[0]!, leases[1]!, _partition);
+                }
+                catch (OutOfMemoryException)
+                {
+                    RollbackAfterRetentionStorageFailure(leases, slotCount, currentSuppliedLease, suppliedIndex);
+                    throw;
+                }
+
+                if (retainedLeases is not null)
+                    Array.Clear(retainedLeases, 0, slotCount);
+                Interlocked.Exchange(ref _partition, null);
+                admissionLease.PublishInlinePair(owner);
+            }
+            else
+            {
+                if (retainedLeases is not null)
+                    Array.Clear(retainedLeases, 0, slotCount);
+                var ownedPartition = Interlocked.Exchange(ref _partition, null);
+                admissionLease = new AdmissionLease(owner, leaseArray ?? Array.Empty<RateLimitLease?>(), ownedPartition);
+            }
             failedSlot = default;
             return true;
         }
@@ -956,12 +1025,12 @@ internal sealed class AdmissionRequest(
     }
 
     private void RollbackAfterRetentionStorageFailure(
-        RateLimitLease?[]? attempt, int recordedCount, RateLimitLease? suppliedLease, int suppliedIndex)
+        Span<RateLimitLease?> attempt, int recordedCount, RateLimitLease? suppliedLease, int suppliedIndex)
     {
         // The ordinary rollback is unchanged. Preserve the original storage OOM,
         // and do not let a second failure while returning one grant leak the rest.
         var retained = _retainedLeases;
-        if (attempt is not null)
+        if (!attempt.IsEmpty)
         {
             for (var index = recordedCount - 1; index >= 0; index--)
             {
@@ -989,7 +1058,7 @@ internal sealed class AdmissionRequest(
     }
 
     private static void DisposeAttemptLeases(
-        RateLimitLease?[] leases,
+        Span<RateLimitLease?> leases,
         int count,
         RateLimitLease?[]? retainedLeases)
     {
@@ -1023,6 +1092,12 @@ internal sealed class AdmissionRequest(
         var retained = _retainedLeases ??= new RateLimitLease?[slotCount];
         retained[index] = lease;
         return retained;
+    }
+
+    [InlineArray(2)]
+    private struct InlineAttemptLeases
+    {
+        private RateLimitLease? _first;
     }
 
     private static bool HasMultipleVersionedConcurrencySlots(
