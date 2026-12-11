@@ -129,7 +129,8 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                 var binding = kernel.AcquireRuleState(
                     AdmissionRuleStateKey.Contract(pair.Key),
                     pair.Value,
-                    "contract");
+                    "contract",
+                    mayComposeStaticSlots: options.Partition is null && global is not null);
                 bindings.Add(binding);
                 contractRules.Add(pair.Key, binding.Runtime);
             }
@@ -139,7 +140,8 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                 var binding = kernel.AcquireRuleState(
                     AdmissionRuleStateKey.Method(pair.Key.Item1, pair.Key.Item2),
                     pair.Value,
-                    "method");
+                    "method",
+                    mayComposeStaticSlots: options.Partition is null && (global is not null || contractRules.ContainsKey(pair.Key.Item1)));
                 bindings.Add(binding);
                 methodRules.Add(pair.Key, binding.Runtime);
             }
@@ -240,7 +242,8 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                     sourceRuntime,
                     "contract",
                     resizes,
-                    rateTransitions);
+                    rateTransitions,
+                    mayComposeStaticSlots: options.Partition is null && global is not null);
                 bindings.Add(binding);
                 contractRules.Add(pair.Key, binding.Runtime);
             }
@@ -262,7 +265,8 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                     sourceRuntime,
                     "method",
                     resizes,
-                    rateTransitions);
+                    rateTransitions,
+                    mayComposeStaticSlots: options.Partition is null && (global is not null || contractRules.ContainsKey(pair.Key.Item1)));
                 bindings.Add(binding);
                 methodRules.Add(pair.Key, binding.Runtime);
             }
@@ -518,8 +522,13 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                 contract is { SlotCount: 1 } ? contract : method!;
             return null;
         }
-        if (count == 0 && partition is null)
-            return null;
+        if (partition is null)
+        {
+            if (count == 0)
+                return null;
+            return (method ?? contract ?? _global)!.CreateUnpartitionedMultiSlotRequest(
+                count, _global, contract, method);
+        }
 
         var slots = count == 0 ? Array.Empty<AdmissionLimiterSlot>() : new AdmissionLimiterSlot[count];
         count = 0;
@@ -1039,7 +1048,7 @@ internal readonly record struct AdmissionLimiterSlot(
     bool RetainOnFailure);
 
 /// <summary>Immutable per-program rule binding over independently owned stable component state.</summary>
-internal sealed class AdmissionRuleRuntime : IDisposable
+internal partial class AdmissionRuleRuntime : IDisposable
 {
     private readonly AdmissionLimiterSlot[] _slots;
     private readonly bool _ownsStates;
@@ -1084,9 +1093,10 @@ internal sealed class AdmissionRuleRuntime : IDisposable
     internal static AdmissionRuleRuntime CreateBound(
         ResizableConcurrencyState? concurrency,
         AdmissionRateState? rate,
-        string scope)
-        => new(concurrency, rate, scope, ownsStates: false);
-
+        string scope,
+        bool mayComposeStaticSlots = false)
+        => mayComposeStaticSlots ? new CompositeProgramRule(concurrency, rate, scope) :
+            new AdmissionRuleRuntime(concurrency, rate, scope, ownsStates: false);
 
 
     internal void AppendTo(AdmissionLimiterSlot[] destination, ref int count)

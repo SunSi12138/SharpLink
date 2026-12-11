@@ -197,11 +197,26 @@ internal sealed partial class SharpLinkClient
     private async Task<bool> DelayRetryWithDeadlineAsync(
         TimeSpan delay, RpcDeadline deadline, CancellationToken cancellationToken)
     {
-        using var linkedCancellation = LinkRetryDelayCancellation(cancellationToken);
+        if (_shutdownCts.IsCancellationRequested)
+            throw CreateConnectionClosedException("Client has stopped.");
+
+        var timeProvider = _runtimeContext.TimeProvider;
+        var useOwnedSignal = deadline.HasValue && !cancellationToken.CanBeCanceled &&
+            ReferenceEquals(timeProvider, TimeProvider.System) &&
+            delay.Ticks >= TimeSpan.TicksPerMillisecond && delay <= SharpLinkTimer.MaximumDelay;
+        var shutdownToken = _shutdownCts.Token;
+        // Without independent caller cancellation, shutdown is already the complete wait lifetime.
+        // The timer still owns and retires its separate physical-delay cancellation source.
+        using var linkedCancellation = useOwnedSignal
+            ? null
+            : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, shutdownToken);
+        var waitToken = linkedCancellation?.Token ?? shutdownToken;
         try
         {
-            return await SharpLinkTimer.DelayAsync(delay, deadline, _runtimeContext.TimeProvider, linkedCancellation.Token)
-                .ConfigureAwait(false);
+            var wait = useOwnedSignal
+                ? SharpLinkTimer.DelaySingleOwnedWithDeadlineAsync(delay, deadline, timeProvider, waitToken)
+                : SharpLinkTimer.DelayAsync(delay, deadline, timeProvider, waitToken);
+            return await wait.ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (WasRetryDelayStoppedByClient(cancellationToken))
         {

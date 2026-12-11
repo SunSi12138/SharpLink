@@ -149,7 +149,8 @@ public static class SharpLinkTelemetry
     /// Attempt activities deliberately do not affect the logical call counters. This lets retry
     /// diagnostics show every network attempt while the normal call metrics remain one-per-call.
     /// </remarks>
-    internal static AttemptScope StartClientAttempt(RpcMethodDescriptor method, int attempt)
+    internal static AttemptScope StartClientAttempt(
+        RpcMethodDescriptor method, int attempt, RpcMetricIdentity? metricIdentity = null)
     {
         if (!ClientActivitySource.HasListeners())
             return default;
@@ -163,8 +164,8 @@ public static class SharpLinkTelemetry
         if (activity.IsAllDataRequested)
         {
             activity.SetTag("rpc.system", "sharplink");
-            activity.SetTag("rpc.sharplink.contract_id", method.ContractId);
-            activity.SetTag("rpc.sharplink.method_id", method.MethodId);
+            activity.SetTag("rpc.sharplink.contract_id", metricIdentity?.ContractTag ?? (object)method.ContractId);
+            activity.SetTag("rpc.sharplink.method_id", metricIdentity?.MethodTag ?? (object)method.MethodId);
             activity.SetTag("rpc.sharplink.method_kind", GetActivityMethodKindName(method.Kind));
             var attemptNumbers = AttemptNumberTags.Values;
             var attemptIndex = unchecked((uint)(attempt - 1));
@@ -593,8 +594,12 @@ public static class SharpLinkTelemetry
             return scope;
         }
 
+        internal readonly bool HasCurrentFullActivity =>
+            _activity is { IsAllDataRequested: true } activity && ReferenceEquals(Activity.Current, activity);
+
         internal readonly bool IsEnabled => _side is not null;
         internal readonly bool HasActivity => _activity is not null;
+        internal readonly bool HasAllActivityData => _activity?.IsAllDataRequested == true;
 
         internal readonly void SetTag(string key, object? value)
         {

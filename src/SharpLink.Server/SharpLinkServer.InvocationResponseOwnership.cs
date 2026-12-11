@@ -173,4 +173,52 @@ internal sealed partial class SharpLinkServer
         }
     }
 
+    // Tracking failed after invocation started, so the ordinary read-loop await
+    // keeps the binding and log scope while this cold owner joins physical work.
+    private async ValueTask CompleteFailedTrackedDispatchAsync(
+        Exception trackingError, ValueTask invocation, ServiceInvocationHandoff handoff,
+        IRpcByteBufferWriter? writer, ServerConnectionState connection, long requestId,
+        StripedLongMap<ServerCallCancellationState> requestCancellationMap, ServerDispatchPermit requestPermit,
+        RpcDeadline deadline, CancellationToken serverLoopToken, SharpLinkCallContextSnapshot? callContext,
+        SharpLinkMetadata? metadata, RpcMethodDescriptor method, CancellationToken invokeToken)
+    {
+        var scope = handoff.DeferredServiceScope;
+        if (scope.Context is { } scopeContext)
+            invocation = RestoreDeferredServiceScope(invocation, scope.Lease, scopeContext);
+        else if (handoff.DeferredMetrics.IsEnabled)
+            invocation = ObserveServerCallAsync(invocation, handoff.DeferredMetrics);
+
+        try
+        {
+            var session = connection.Session;
+            CompleteFailedRequestStreams(session, requestId, trackingError);
+            if (TryClaimCallCompletion(null, deadline, serverLoopToken))
+            {
+                var responseError = trackingError is OperationCanceledException
+                    ? MapServerCancellationException(null, deadline)
+                    : MapServiceException(
+                        trackingError, callContext ?? connection.GetCallContextSnapshot(deadline, metadata),
+                        session, method, requestId, invokeToken);
+                await session.SendRpcErrorWithBackpressureAsync(
+                    requestId, responseError, connection.ConnectionToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            try { await AwaitDispatchAsync(invocation, requestId).ConfigureAwait(false); }
+            finally
+            {
+                try
+                {
+                    if (writer is not null)
+                        _runtimeContext.Buffers.Return(writer);
+                }
+                finally
+                {
+                    ReleaseDispatchResources(null, requestId, requestCancellationMap, connection, requestPermit);
+                }
+            }
+        }
+    }
+
 }

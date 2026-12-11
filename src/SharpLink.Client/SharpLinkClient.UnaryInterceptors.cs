@@ -37,10 +37,12 @@ internal sealed partial class SharpLinkClient
         {
             ValueTask<TResponse> invocation;
             if (telemetryEnabled)
-                invocation = StartObservedUnary(method, request, requestCodec, responseCodec, interceptors, control,
-                    cancellationToken, metricIdentity, unaryLifetime)
-                    .GetAwaiter().GetResult();
-            else if (interceptors.Count != 0)
+            {
+                var launch = StartObservedUnary(method, request, requestCodec, responseCodec, interceptors, control,
+                    cancellationToken, metricIdentity, unaryLifetime).GetAwaiter().GetResult();
+                return CompleteObservedLogicalInvocation(launch);
+            }
+            if (interceptors.Count != 0)
             {
                 var poolChain = CanPoolUnaryInterceptorChain<TRequest, TResponse>(
                     control.Deadline, _runtimeContext.TimeProvider);
@@ -59,9 +61,9 @@ internal sealed partial class SharpLinkClient
             else if (control.TypedInterceptors is not null)
                 invocation = InvokeConfiguredUnaryAsync(method, request, requestCodec, responseCodec, control,
                     cancellationToken, unaryLifetime);
-            else if (GetEnabledUnaryRetryGeneration(in method, in control) is { } generation)
+            else if (HasEnabledUnaryRetryGeneration(in method, ref control))
                 return InvokeDirectUnaryRetryAndCompleteAsync(
-                    in method, in request, requestCodec, responseCodec, in control, generation, cancellationToken);
+                    in method, in request, requestCodec, responseCodec, in control, cancellationToken);
             else
                 invocation = InvokeUnaryCoreAsync(method, request, requestCodec, responseCodec, control, cancellationToken);
             return CompleteLogicalInvocation(invocation);
@@ -76,10 +78,10 @@ internal sealed partial class SharpLinkClient
     private ValueTask<TResponse> InvokeConfiguredUnaryAsync<TRequest, TResponse>(RpcMethodDescriptor method,
         TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
         ResolvedCallControl control, CancellationToken cancellationToken,
-        UnaryModuleLifetime? lifetime, bool deadlineEnforcedOutside = false)
+        UnaryModuleLifetime? lifetime, bool deadlineEnforcedOutside = false, RpcMetricIdentity? metricIdentity = null)
     {
         if (control.TypedInterceptors is not { } chain)
-            return InvokeUnaryWithOptionalRetryAsync(method, request, requestCodec, responseCodec, control, cancellationToken);
+            return InvokeUnaryWithOptionalRetryAsync(method, request, requestCodec, responseCodec, control, cancellationToken, metricIdentity);
 
         var projection = requestCodec as IRpcGeneratedUnaryClientRequest<TRequest>;
         if (projection is null && typeof(TRequest) != typeof(RpcEmptyRequest))

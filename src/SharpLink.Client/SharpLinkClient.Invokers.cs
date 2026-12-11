@@ -19,8 +19,15 @@ internal sealed partial class SharpLinkClient
         Interlocked.Increment(ref _activeLogicalInvocations);
         try
         {
+            var telemetryEnabled = SharpLinkTelemetry.ClientCallsEnabled;
+            // Only bare OneWay can retain logical accounting in the existing send frame.
+            if (!telemetryEnabled && interceptors.Count == 0 && !method.HasClientStreams &&
+                control.TypedInterceptors is null && control.InputLifetime is null)
+                return InvokeOneWayPlainCoreAsync(method, request, requestCodec, control, cancellationToken,
+                    releaseLogicalInvocation: true);
+
             ValueTask invocation;
-            if (SharpLinkTelemetry.ClientCallsEnabled)
+            if (telemetryEnabled)
                 invocation = StartObservedOneWay(method, request, requestCodec, streams, interceptors, control, cancellationToken, metricIdentity)
                     .GetAwaiter().GetResult();
             else if (interceptors.Count != 0)
@@ -362,8 +369,10 @@ internal sealed partial class SharpLinkClient
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
         ResolvedCallControl control,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool releaseLogicalInvocation = false)
     {
+        using var logical = new DirectLogicalInvocationRelease(releaseLogicalInvocation ? this : null);
         var outcome = _endpointAdmissionPolicy is null ? null : new AttemptOutcomeState(this, method);
         if (outcome is null)
             SharpLinkTelemetry.RecordClientAttempt();
