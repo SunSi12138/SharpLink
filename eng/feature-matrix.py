@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from uuid import UUID
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "eng/perf/feature-profiles.json"
@@ -53,7 +54,9 @@ def make_plan(args):
             if args.mode == "allocation":
                 entry.update(operationsPerWindow=[128, 512], repetitionsPerWindow=2)
             else:
-                entry.update(operations=4096)
+                entry.update(operations=4096,
+                             ticksPerSecond={"elapsedTicks": "raw.frequency", "latencyTicks": "raw.frequency",
+                                             "cpuTicks": 10_000_000})
         entries.append(entry)
     return {"schemaVersion": 1, "manifestSchemaVersion": manifest["schemaVersion"],
             "manifestSha256": hashlib.sha256(contents).hexdigest(),
@@ -71,6 +74,16 @@ def validate_meter(receipt, count):
 
 def validate_raw(entry, report):
     label = entry["featureProfile"]
+    version = report.get("schemaVersion")
+    expected_version = 2 if entry["mode"] == "allocation" else 1
+    require(type(version) is int and version == expected_version, f"{label}: unexpected raw schema version")
+    session = report.get("physicalSession")
+    require(isinstance(session, str), f"{label}: missing physicalSession")
+    try:
+        physical_id = UUID(session)
+    except ValueError as exc:
+        raise ValueError(f"{label}: invalid physicalSession") from exc
+    require(physical_id.int != 0 and str(physical_id) == session.lower(), f"{label}: invalid physicalSession")
     require(report["shape"] == entry["shape"] and report["transport"] == entry["transport"] and
             report["runtimeProfile"] == entry["performanceProfile"] and report["meterMode"] == entry["meter"] and
             report["concurrency"] == entry["concurrency"] and report["configuration"] == "Release" and

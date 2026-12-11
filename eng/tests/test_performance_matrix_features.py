@@ -36,6 +36,8 @@ class FeatureMatrixTests(unittest.TestCase):
             self.assertEqual([meter], one["profiles"])
             self.assertEqual(("on", "off"), (meter["meter"], plain["meter"]))
             self.assertEqual("Balanced", meter["performanceProfile"])
+            self.assertEqual({"elapsedTicks": "raw.frequency", "latencyTicks": "raw.frequency",
+                              "cpuTicks": 10_000_000}, meter["ticksPerSecond"])
             self.assertNotEqual(meter["rawReport"], plain["rawReport"])
             self.assertEqual("not-run", stream["state"])
             self.assertFalse(output.exists())
@@ -67,6 +69,18 @@ class FeatureMatrixTests(unittest.TestCase):
             summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
             self.assertEqual((0, 0, 1), (summary["passed"], summary["failed"], summary["notRun"]))
             self.assertEqual("not-run", summary["results"][0]["state"])
+
+    def test_raw_schema_and_physical_session_are_required(self):
+        for mode, version in (("allocation", 2), ("performance", 1)):
+            entry = {"mode": mode, "featureProfile": "tcp-unary-plain"}
+            for bad_version in (None, str(version), float(version), True, 3 - version):
+                with self.subTest(mode=mode, schema=bad_version):
+                    with self.assertRaisesRegex(ValueError, "schema version"):
+                        feature_matrix.validate_raw(entry, {"schemaVersion": bad_version})
+            for bad_session in (None, "", "missing", "00000000-0000-0000-0000-000000000000"):
+                with self.subTest(mode=mode, session=bad_session):
+                    with self.assertRaisesRegex(ValueError, "physicalSession"):
+                        feature_matrix.validate_raw(entry, {"schemaVersion": version, "physicalSession": bad_session})
 
     def test_witness_is_not_inferred_from_configuration(self):
         counts = {"started": 4, "completed": 4, "activeAdded": 4, "activeRemoved": 4, "duration": 4}

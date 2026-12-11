@@ -95,6 +95,6 @@ python3 eng/feature-matrix.py --mode performance --output artifacts/perf/feature
 
 两者复用同一已准备的生成 Unary、TCP loopback（双端同进程）、单连接、并发 1、无请求期限。只改变 SharpLink Meter 的订阅。正例要求成功调用在 client/server 各发出一个匹配的 `sharplink.calls.duration`：`rpc.side`、生成合约/方法 ID 和 `rpc.sharplink.status=Ok` 均校验，同时校验 started/completed/active、尝试次数和排空；plain 无启用的 SharpLink Meter/Activity。此 Meter 见证没有 exporter/轮询，其回调参与量测，不能外推到 OTel 或所有生产订阅器。
 
-分配独立调用 M01，保存进程总字节、真实完成数、逻辑及物理排空边界、夹具与注入对照；不报告伪客户端/服务端分配。性能窗口不读取分配计数，独立保存总 CPU/墙钟和每 RPC tick，供计算 QPS 与各分位；没有 A/A、AB/BA 或通过性能门的结论。每个新的 attempt 目录保存共用清单的 hash 和选中计划，为每个组合单独保存原始输出与日志；缺文件、未命中或不同配置均不得通过。选择 `tcp-named-stream-credit512` 会明确报告未运行并以非零退出，不会拿已存在的 4 B 双具名用例或单路 streaming 代替，当前没有该 512 B 的分侧 B/流、稳定 B/item 或背压性能证据。
+分配独立调用 M01，保存进程总字节、真实完成数、逻辑及物理排空边界、夹具与注入对照；不报告伪客户端/服务端分配。性能窗口不读取分配计数，独立保存总 CPU/墙钟和每 RPC tick，供计算 QPS 与各分位；`elapsedTicks` 和 `latencyTicks` 用原始报告的 `frequency` 换算，`cpuTicks` 是 TimeSpan tick（100 ns），不能用 Stopwatch 频率换算。物理排空在计时窗口之后单独验。没有 A/A、AB/BA 或通过性能门的结论。每个新的 attempt 目录保存共用清单的 hash 和选中计划，为每个组合单独保存原始输出与日志；缺文件、未命中或不同配置均不得通过。摘要中的 `checkoutCommit` 和 `benchmarkDllSha256` 只是并列的诊断记录，不证明该 DLL 由这个提交构建。选择 `tcp-named-stream-credit512` 会明确报告未运行并以非零退出，不会拿已存在的 4 B 双具名用例或单路 streaming 代替，当前没有该 512 B 的分侧 B/流、稳定 B/item 或背压性能证据。
 
 这是 [3.0 #1194](https://github.com/SunSi12138/SharpLink/issues/1194) 的窄 smoke，不是冻结候选的完整配置或发布资格。发布矩阵的组合、精确候选、平台及正式阈值仍须独立验收。
