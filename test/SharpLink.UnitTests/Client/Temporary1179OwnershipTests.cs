@@ -67,6 +67,7 @@ public sealed class Temporary1179OwnershipTests
         var sample = (int)ActivitySamplingResult.AllDataAndRecorded;
         var starts = 0;
         var stops = 0;
+        var logicalActualMask = 0;
         using var listener = new ActivityListener
         {
             ShouldListenTo = source => ReferenceEquals(source, activitySource),
@@ -74,7 +75,15 @@ public sealed class Temporary1179OwnershipTests
             SampleUsingParentId = (ref ActivityCreationOptions<string> _) => (ActivitySamplingResult)Volatile.Read(ref sample),
             ActivityStarted = activity =>
             {
-                if (activity.OperationName == "sharplink.rpc") Interlocked.Increment(ref starts);
+                if (activity.OperationName != "sharplink.rpc") return;
+                var before = activity.IsAllDataRequested;
+                var requested = (ActivitySamplingResult)Volatile.Read(ref sample);
+                // This test controls the actual logical Activity bit. The runner may
+                // compose arbitrary external listeners with our requested sample result.
+                if (requested == ActivitySamplingResult.PropagationData)
+                    activity.IsAllDataRequested = false;
+                Volatile.Write(ref logicalActualMask, (before ? 1 : 0) | (activity.IsAllDataRequested ? 2 : 0));
+                Interlocked.Increment(ref starts);
             },
             ActivityStopped = activity =>
             {
@@ -89,7 +98,7 @@ public sealed class Temporary1179OwnershipTests
             var first = await WaitForProbeRequestAsync(transport);
             Check(!invocation.IsCompleted && ReferenceEquals(predecessor, Activity.Current), "launch mutated caller context or was not truly pending");
             Check(Volatile.Read(ref preparedClient.Temporary1179SampledLaunches) == 1,
-                "the product preparation path did not distinguish the two sampling modes");
+                $"iteration={iteration} hits={preparedClient.Temporary1179SampledLaunches} requested={(ActivitySamplingResult)sample}, actualBefore={(logicalActualMask & 1) != 0}, actualAfter={(logicalActualMask & 2) != 0}");
             await InjectErrorAsync(transport, first, SharpLinkErrorCode.Unavailable);
             var second = await WaitForProbeRequestAsync(transport);
             await transport.Connection.InjectInt32ResponseAsync(unchecked((long)second.RequestId));
@@ -98,7 +107,7 @@ public sealed class Temporary1179OwnershipTests
             Check(invocation.IsCompleted && Volatile.Read(ref starts) == iteration + 1 &&
                 Volatile.Read(ref stops) == iteration + 1 && preparedClient.Temporary1179LogicalCount == 0,
                 $"iteration={iteration} completed={invocation.IsCompleted} logical starts={starts} stops={stops} owner={preparedClient.Temporary1179LogicalCount}");
-            Console.WriteLine($"PROBE1179 full={iteration == 0} hits={preparedClient.Temporary1179SampledLaunches} starts={starts} stops={stops} owners={preparedClient.Temporary1179LogicalCount}");
+            Console.WriteLine($"PROBE1179 full={iteration == 0} hits={preparedClient.Temporary1179SampledLaunches} actualBefore={(logicalActualMask & 1) != 0} actualAfter={(logicalActualMask & 2) != 0} starts={starts} stops={stops} owners={preparedClient.Temporary1179LogicalCount}");
             _ = await invocation;
             Volatile.Write(ref sample, (int)ActivitySamplingResult.PropagationData);
         }
