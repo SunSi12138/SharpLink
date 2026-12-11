@@ -1,0 +1,21 @@
+name: isolated-pr1228 ready invocation semantics
+on:
+  push:
+    branches: [validation/pr1228-sampled-ready-fixture]
+permissions:
+  contents: read
+jobs:
+  targeted:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Exact ready registration, response and physical ownership
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -z "$(git diff ee4b206d0511d2b3d2a02eef58d845e462806f50 --name-only -- src test eng)"
+          dotnet run --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release -- --treenode-filter "/*/*/SharpLinkServerInvocationTests/ReadyInvocationPreservesBehaviorAcrossCompletionAndContextSchedules|/*/*/SharpLinkServerInvocationTests/ReadyInvocationSuppressedContextKeepsOriginalFallback"
