@@ -182,9 +182,11 @@ internal sealed partial class SharpLinkServer
                             connection, requestId, requestCancellationMap, requestOwner, request.RpcDeadline,
                             serverLoopToken, callContext, request.Metadata, method, invokeToken);
                     }
-                    if ((scope.Context is not null ||
-                         (acknowledgementHandoff.HasRuntimeCallScope && !invokeTask.IsCompleted)) &&
-                        ExecutionContext.Capture() is { } readyContext)
+                    // An inline Call handler can already have started async scope disposal.
+                    var hasPendingScopedTail = scope.Context is not null ||
+                        ((acknowledgementHandoff.HasStaticCallScope || acknowledgementHandoff.HasRuntimeCallScope) &&
+                         !invokeTask.IsCompleted);
+                    if (hasPendingScopedTail && ExecutionContext.Capture() is { } readyContext)
                     {
                         if (scope.Context is { } scopeContext)
                             callState.DeferServiceScope(scope.Lease, scopeContext);
