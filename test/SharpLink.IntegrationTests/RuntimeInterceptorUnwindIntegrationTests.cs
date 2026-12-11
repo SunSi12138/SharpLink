@@ -14,7 +14,7 @@ public class RuntimeInterceptorUnwindIntegrationTests
         var a = new UnwindClientInterceptor("A", oldLog);
         var b = new UnwindClientInterceptor("B", oldLog);
         var c = new GatedUnwindClientInterceptor("C", oldLog);
-        harness.Client.ReplaceInterceptors([a, b, c]);
+        harness.Client.TryReplaceInterceptors([a, b, c]).RequirePublished();
 
         var call = harness.Service.FailAsync().AsTask();
         await c.UnwindObserved.WaitAsync(TimeSpan.FromSeconds(3));
@@ -22,10 +22,10 @@ public class RuntimeInterceptorUnwindIntegrationTests
             "client fault must remain gated inside the captured interceptor unwind");
         EnsureSequence(oldLog, "A:before", "B:before", "C:before", "C:catch");
 
-        harness.Client.ReplaceInterceptors([
+        harness.Client.TryReplaceInterceptors([
             new UnwindClientInterceptor("X", newLog),
             new UnwindClientInterceptor("Y", newLog),
-            new UnwindClientInterceptor("Z", newLog)]);
+            new UnwindClientInterceptor("Z", newLog)]).RequirePublished();
         c.Release();
 
         var failure = await CaptureExceptionAsync(call).WaitAsync(TimeSpan.FromSeconds(5));
@@ -46,7 +46,7 @@ public class RuntimeInterceptorUnwindIntegrationTests
         var a = new UnwindClientInterceptor("A", oldLog);
         var b = new UnwindClientInterceptor("B", oldLog);
         var c = new GatedUnwindClientInterceptor("C", oldLog);
-        harness.Client.ReplaceInterceptors([a, b, c]);
+        harness.Client.TryReplaceInterceptors([a, b, c]).RequirePublished();
 
         using var cancellation = new CancellationTokenSource();
         var requestEnumerationStarted = new TaskCompletionSource(
@@ -61,10 +61,10 @@ public class RuntimeInterceptorUnwindIntegrationTests
             "client cancellation must remain gated inside the captured interceptor unwind");
         EnsureSequence(oldLog, "A:before", "B:before", "C:before", "C:catch");
 
-        harness.Client.ReplaceInterceptors([
+        harness.Client.TryReplaceInterceptors([
             new UnwindClientInterceptor("X", newLog),
             new UnwindClientInterceptor("Y", newLog),
-            new UnwindClientInterceptor("Z", newLog)]);
+            new UnwindClientInterceptor("Z", newLog)]).RequirePublished();
         c.Release();
 
         var failure = await CaptureExceptionAsync(call).WaitAsync(TimeSpan.FromSeconds(5));
@@ -86,7 +86,7 @@ public class RuntimeInterceptorUnwindIntegrationTests
         var a = new UnwindServerInterceptor("A", oldLog);
         var b = new UnwindServerInterceptor("B", oldLog);
         var c = new GatedUnwindServerInterceptor("C", oldLog);
-        harness.Server.ReplaceInterceptors([a, b, c]);
+        harness.Server.TryReplaceInterceptors([a, b, c]).RequirePublished();
 
         var call = harness.Service.FailAsync().AsTask();
         await c.UnwindObserved.WaitAsync(TimeSpan.FromSeconds(3));
@@ -94,10 +94,10 @@ public class RuntimeInterceptorUnwindIntegrationTests
             "server fault must remain gated inside the captured interceptor unwind");
         EnsureSequence(oldLog, "A:before", "B:before", "C:before", "C:catch");
 
-        harness.Server.ReplaceInterceptors([
+        harness.Server.TryReplaceInterceptors([
             new UnwindServerInterceptor("X", newLog),
             new UnwindServerInterceptor("Y", newLog),
-            new UnwindServerInterceptor("Z", newLog)]);
+            new UnwindServerInterceptor("Z", newLog)]).RequirePublished();
         c.Release();
 
         var failure = await CaptureExceptionAsync(call).WaitAsync(TimeSpan.FromSeconds(5));

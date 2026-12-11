@@ -33,7 +33,7 @@ internal static class SharpLinkClientRetryBehaviorSupport
         Ensure(client.ReadyConnectionCount >= expected, $"expected {expected} ready connections");
     }
 
-    internal sealed class RecordingRetryPolicy(bool retry = true) : ISharpLinkRetryPolicy
+    internal sealed class RecordingRetryPolicy : ISharpLinkRetryPolicy
     {
         public int Count { get; private set; }
         public SharpLinkRetryContext LastContext { get; private set; }
@@ -42,7 +42,7 @@ internal static class SharpLinkClientRetryBehaviorSupport
         {
             Count++;
             LastContext = context;
-            return new SharpLinkRetryDecision(retry, TimeSpan.Zero);
+            return new SharpLinkRetryDecision(true, TimeSpan.Zero);
         }
     }
 
@@ -124,7 +124,6 @@ internal static class SharpLinkClientRetryBehaviorSupport
         public int AcquireCount { get; private set; }
         public int ReportCount { get; private set; }
         public SharpLinkEndpointOutcome LastOutcome { get; private set; }
-        public Action? AfterReport { get; set; }
 
         public SharpLinkEndpointAdmissionDecision TryAcquire(
             in SharpLinkEndpointCandidate endpoint,
@@ -141,7 +140,6 @@ internal static class SharpLinkClientRetryBehaviorSupport
             ReportCount++;
             LastOutcome = outcome;
             Ensure(token == 7, "admission token preserved");
-            AfterReport?.Invoke();
         }
     }
 
@@ -164,6 +162,28 @@ internal static class SharpLinkClientRetryBehaviorSupport
         {
             ReportCount++;
             Ensure(token == 1, "admitted retry token");
+        }
+    }
+
+    internal sealed class RejectInitialAcquisitionsPolicy(int denied) : ISharpLinkEndpointAdmissionPolicy
+    {
+        public int Acquires { get; private set; }
+        public int Reports { get; private set; }
+        public long ReportToken { get; private set; }
+        public SharpLinkEndpointOutcome Outcome { get; private set; }
+
+        public SharpLinkEndpointAdmissionDecision TryAcquire(
+            in SharpLinkEndpointCandidate endpoint, in RpcMethodDescriptor method)
+        {
+            var token = ++Acquires;
+            return new SharpLinkEndpointAdmissionDecision(token > denied, token, RetryAfter: null);
+        }
+
+        public void Report(in SharpLinkEndpointOutcome outcome, long token)
+        {
+            Reports++;
+            Outcome = outcome;
+            ReportToken = token;
         }
     }
 

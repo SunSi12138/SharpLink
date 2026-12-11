@@ -4,6 +4,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="../Shared/RuntimeControlPublicationAssertions.cs" Link="Testing/RuntimeControlPublicationAssertions.cs" />
+    <Compile Include="../Shared/UnobservedClientLifecycle.cs" Link="Testing/UnobservedClientLifecycle.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\..\src\SharpLink.Abstractions\SharpLink.Abstractions.csproj" />
     <ProjectReference Include="..\..\src\SharpLink.Client\SharpLink.Client.csproj" />
     <ProjectReference Include="..\..\src\SharpLink.Hosting\SharpLink.Hosting.csproj" />

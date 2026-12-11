@@ -24,7 +24,7 @@ public sealed class SharpLinkClientRuntimeEndpointAdmissionTests
         var firstRequest = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
         Ensure(first.AcquireCount == 1, "the initial policy must acquire the first attempt");
 
-        client.UpdateEndpointAdmissionPolicy(second);
+        client.TryUpdateEndpointAdmissionPolicy(second).RequirePublished();
         var updated = client.GetEndpointAdmissionPolicySnapshot();
         Ensure(updated.Generation == 1 && updated.Kind == SharpLinkEndpointAdmissionPolicyKind.Custom,
             "replacement must publish one custom admission generation");
@@ -59,7 +59,7 @@ public sealed class SharpLinkClientRuntimeEndpointAdmissionTests
         var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
         var oldInvocation = ClientInvokerTestHelper.InvokeUnaryAsync(client, prepared).AsTask();
         var oldRequest = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
-        client.DisableEndpointAdmissionPolicy();
+        client.TryDisableEndpointAdmissionPolicy().RequirePublished();
         var disabled = client.GetEndpointAdmissionPolicySnapshot();
         Ensure(disabled.Generation == 1 && disabled.Kind == SharpLinkEndpointAdmissionPolicyKind.Disabled,
             "disable must publish a disabled generation");
@@ -106,7 +106,7 @@ public sealed class SharpLinkClientRuntimeEndpointAdmissionTests
         await first.Reported.WaitAsync(TimeSpan.FromSeconds(2));
         Ensure(first.ReportCount == 1, "first attempt must report before replacement");
 
-        client.UpdateEndpointAdmissionPolicy(second);
+        client.TryUpdateEndpointAdmissionPolicy(second).RequirePublished();
         var secondRequest = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
         Ensure(second.AcquireCount == 1,
             "the retry attempt must capture the policy that is current at its own attempt boundary");
@@ -124,27 +124,21 @@ public sealed class SharpLinkClientRuntimeEndpointAdmissionTests
         await using var client = ClientBuilderTestHelper.BuildEndpoint(
             Endpoint("runtime-admission-stop", 5004),
             transport);
-        client.UpdateEndpointAdmissionPolicy(policy);
-        var before = client.GetEndpointAdmissionPolicySnapshot();
+        client.TryUpdateEndpointAdmissionPolicy(policy).RequirePublished();
+        var control = (ISharpLinkClientEndpointAdmissionControl)client;
+        var before = control.GetEndpointAdmissionPolicySnapshot();
+        Ensure(client.TryUpdateEndpointAdmissionPolicy(policy).Succeeded &&
+               control.GetEndpointAdmissionPolicySnapshot() == before && policy.AcquireCount == 0,
+            "typed same-policy publication is a no-op and does not execute attempt policy code");
 
         await client.StopAsync();
 
-        EnsureThrowsInvalidOperation(() => client.UpdateEndpointAdmissionPolicy(new RecordingAdmissionPolicy(52)));
-        EnsureThrowsInvalidOperation(client.DisableEndpointAdmissionPolicy);
-        Ensure(client.GetEndpointAdmissionPolicySnapshot() == before,
-            "failed publication after Stop must leave the current generation unchanged");
-    }
-
-    private static void EnsureThrowsInvalidOperation(Action action)
-    {
-        try
-        {
-            action();
-            throw new Exception("expected InvalidOperationException");
-        }
-        catch (InvalidOperationException)
-        {
-        }
+        Ensure(control.TryUpdateEndpointAdmissionPolicy(new RecordingAdmissionPolicy(53)).FailureCode ==
+               SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
+               client.TryDisableEndpointAdmissionPolicy().FailureCode ==
+               SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
+               control.GetEndpointAdmissionPolicySnapshot() == before,
+            "Stop closes both endpoint-admission writers without changing the current generation");
     }
 
     private sealed class RecordingAdmissionPolicy(long token) : ISharpLinkEndpointAdmissionPolicy

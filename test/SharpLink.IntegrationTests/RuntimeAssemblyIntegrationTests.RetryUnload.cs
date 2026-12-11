@@ -1,25 +1,14 @@
-using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
 using System.Reflection;
-using System.Runtime.ExceptionServices;
 
 namespace SharpLink.IntegrationTests;
 
 public sealed partial class RuntimeAssemblyIntegrationTests
 {
-    private const string RetryUnloadEndpointId = "collectible-retry";
-
     private static async Task VerifyCollectibleRetryUnloadAsync(string mode)
     {
-        var admission = mode == "named-admission" ? new RetryCollectibleAdmissionPolicy() : null;
-        await using var harness = await DynamicHarness.CreateAsync(configureTcp: admission is null ? null :
-            (builder, port) => builder.UseEndpoint(new SharpLinkEndpoint
-            {
-                Id = RetryUnloadEndpointId,
-                Address = new SharpLinkTcpAddress(IPAddress.Loopback.ToString(), port)
-            }, SharpLinkTransportFactories.Sockets()).UseEndpointAdmission(admission));
-        var initialConnection = admission is null ? null : harness.Client.GetVersionConnections().Single();
-        var tracked = await InvokeCollectibleRetryAndUnloadAsync(harness, mode, admission);
+        await using var harness = await DynamicHarness.CreateAsync();
+        var tracked = await InvokeCollectibleRetryAndUnloadAsync(harness, mode);
         for (var attempt = 0; attempt < 20 && tracked.AnyAlive; attempt++)
         {
             GC.Collect();
@@ -33,31 +22,23 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         Ensure(!tracked.AnyAlive,
             $"retry {mode} must release collectible RPC owners while the harness is live; alive: {tracked.AliveNames}");
         EnsureClientAndServerCountersAreZero(harness, $"retry {mode}");
-        if (initialConnection is not null)
-        {
-            var current = harness.Client.GetVersionConnections().Single();
-            Ensure(initialConnection.TryGetConnection(out var initial) && current.TryGetConnection(out var ready) &&
-                   ReferenceEquals(initial, ready), "the exact TCP connection remains ready through collectible unload");
-        }
         GC.KeepAlive(harness);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static async Task<TrackedWeakReferences> InvokeCollectibleRetryAndUnloadAsync(
-        DynamicHarness harness, string mode, RetryCollectibleAdmissionPolicy? admission)
+        DynamicHarness harness, string mode)
     {
         var client = (SharpLinkClient)harness.Client;
-        client.UpdateRetryPolicy(new SharpLinkRetryOptions
+        client.TryUpdateRetryPolicy(new SharpLinkRetryOptions
         {
             MaxAttempts = 2,
             InitialBackoff = TimeSpan.Zero,
             MaxBackoff = TimeSpan.Zero,
             JitterRatio = 0
-        });
+        }).RequirePublished();
         Ensure(client.GetRetryPolicySnapshot().Kind == SharpLinkRetryPolicyKind.BuiltIn,
             "R01 collectible fixture must enable built-in retry");
-        if (admission is not null)
-            client.UpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode.Basic);
         using var plugin = PluginBundle.Load($"retry-unload-{mode}");
         await RegisterAllAsync(harness, plugin);
         var proxy = await PrepareGeneratedServiceAsync(harness.Client, plugin.ContractType);
@@ -103,7 +84,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
         var interceptor = useInterceptor ? new RetryCollectibleClientInterceptor() : null;
         if (interceptor is not null)
-            harness.Client.ReplaceInterceptors([interceptor]);
+            harness.Client.TryReplaceInterceptors([interceptor]).RequirePublished();
 
         var tracked = CapturePluginRuntimeObjects(harness.Client, plugin.ContractAssembly);
         tracked.Add("RetryGeneratedProxy", proxy);
@@ -115,11 +96,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
         try
         {
-            // The admission variant needs the collectible receipt specifically. The
-            // other variants also exercise ordinary results and first-attempt success.
-            foreach (var methodName in admission is null
-                         ? new[] { "RetryPayloadValueAsync", "RetryPayloadEchoAsync" }
-                         : new[] { "RetryPayloadEchoAsync" })
+            // For each result shape force actual suspension, a retry after Unavailable,
+            // and a second logical invocation with first-attempt success.
+            foreach (var methodName in new[] { "RetryPayloadValueAsync", "RetryPayloadEchoAsync" })
             {
                 var method = plugin.ContractType.GetMethod(methodName)!;
                 Ensure(method.IsDefined(typeof(IdempotentAttribute), inherit: false),
@@ -128,15 +107,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 Ensure(resultType.IsCollectible == (methodName == "RetryPayloadEchoAsync"),
                     "both result-type collectibility branches must be covered");
                 plugin.InvokeServiceStatic("SharpLink.DynamicPlugin.DynamicPluginService", "FailNextRetryPayload");
-                if (admission is not null)
-                {
-                    await VerifyCollectibleWireReceiptAsync(harness, proxy, method, payload, tracked, admission);
-                }
-                else
-                {
-                    await InvokePendingCollectibleRetryAsync(harness, proxy, method, payload, tracked, failFirst: true);
-                    await InvokePendingCollectibleRetryAsync(harness, proxy, method, payload, tracked, failFirst: false);
-                }
+                await InvokePendingCollectibleRetryAsync(harness, proxy, method, payload, tracked, failFirst: true);
+                await InvokePendingCollectibleRetryAsync(harness, proxy, method, payload, tracked, failFirst: false);
             }
             if (observeMeter)
                 Ensure(Volatile.Read(ref observed) >= 4, "Meter observer must actually complete");
@@ -148,8 +120,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         finally
         {
             if (interceptor is not null)
-                harness.Client.ReplaceInterceptors([]);
-            harness.Server.ReplaceInterceptors([]);
+                harness.Client.TryReplaceInterceptors([]).RequirePublished();
+            harness.Server.TryReplaceInterceptors([]).RequirePublished();
         }
 
         EnsureUnregisterReleased(await harness.Server.UnregisterAssemblyAsync(
@@ -162,51 +134,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         return tracked;
     }
 
-    private static async Task VerifyCollectibleWireReceiptAsync(
-        DynamicHarness harness, object proxy, MethodInfo method, object payload,
-        TrackedWeakReferences tracked, RetryCollectibleAdmissionPolicy admission)
-    {
-        var throws = new HashSet<Exception>(ReferenceEqualityComparer.Instance);
-        EventHandler<FirstChanceExceptionEventArgs> observe = (_, args) =>
-        {
-            if (args.Exception is SharpLinkException { Code: SharpLinkErrorCode.Unavailable } error &&
-                error.Message == "R01 test-only first-attempt failure")
-            {
-                lock (throws) throws.Add(error);
-            }
-        };
-        AppDomain.CurrentDomain.FirstChanceException += observe;
-        try
-        {
-            await InvokePendingCollectibleRetryAsync(harness, proxy, method, payload, tracked, failFirst: true);
-        }
-        finally
-        {
-            AppDomain.CurrentDomain.FirstChanceException -= observe;
-        }
-
-        Ensure(admission.Acquires == 2 && admission.Reports.SequenceEqual([
-            (RetryUnloadEndpointId, SharpLinkEndpointOutcomeKind.RemoteError, SharpLinkErrorCode.Unavailable, true, 1L),
-            (RetryUnloadEndpointId, SharpLinkEndpointOutcomeKind.Success, (SharpLinkErrorCode?)null, true, 2L)
-        ]), "the named endpoint reports the observed failure and the successful retry once each");
-        // The server fixture threw once. An exception-based receive would throw a
-        // distinct error with the same wire message on the client before retrying.
-        int distinctErrors;
-        lock (throws)
-        {
-            distinctErrors = throws.Count;
-            throws.Clear();
-        }
-        Ensure(distinctErrors == 1,
-            $"the collectible retry must consume its wire error as a receipt; distinct errors: {distinctErrors}");
-    }
-
     private static async Task InvokePendingCollectibleRetryAsync(
         DynamicHarness harness, object proxy, MethodInfo method, object payload,
         TrackedWeakReferences tracked, bool failFirst)
     {
         var hold = new RetryCollectibleServerInterceptor(failFirst);
-        harness.Server.ReplaceInterceptors([hold]);
+        harness.Server.TryReplaceInterceptors([hold]).RequirePublished();
         // Use the actual generated ValueTask<T>. Convert once to Task after proving
         // it is pending; Result below reads the completed Task, not the pooled source.
         var valueTask = method.Invoke(proxy, [payload, CancellationToken.None])!;
@@ -220,7 +153,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         finally
         {
             // Retire the server generation while the second/only attempt is pending.
-            try { harness.Server.ReplaceInterceptors([]); }
+            try { harness.Server.TryReplaceInterceptors([]).RequirePublished(); }
             finally { hold.Pending.Release.TrySetResult(); }
         }
 
@@ -275,20 +208,5 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Interlocked.Increment(ref _calls);
             return next(context);
         }
-    }
-
-    private sealed class RetryCollectibleAdmissionPolicy : ISharpLinkEndpointAdmissionPolicy
-    {
-        private int _acquires;
-        internal int Acquires => Volatile.Read(ref _acquires);
-        internal ConcurrentQueue<(string Endpoint, SharpLinkEndpointOutcomeKind Kind, SharpLinkErrorCode? Code,
-            bool Observed, long Token)> Reports
-        { get; } = new();
-
-        public SharpLinkEndpointAdmissionDecision TryAcquire(in SharpLinkEndpointCandidate endpoint, in RpcMethodDescriptor method)
-            => new(true, Interlocked.Increment(ref _acquires), RetryAfter: null);
-
-        public void Report(in SharpLinkEndpointOutcome outcome, long token)
-            => Reports.Enqueue((outcome.Endpoint.Endpoint.Id, outcome.Kind, outcome.ErrorCode, outcome.ResponseObserved, token));
     }
 }

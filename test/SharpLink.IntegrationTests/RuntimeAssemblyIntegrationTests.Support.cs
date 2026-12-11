@@ -169,7 +169,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         }
     }
 
-    private sealed class ControlledDynamicAssemblyClient : ISharpLinkClient, IDynamicAssemblyRegistrationInspector
+    private sealed class ControlledDynamicAssemblyClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient, IDynamicAssemblyRegistrationInspector
     {
         private readonly Lock _gate = new();
         private readonly HashSet<Assembly> _registeredAssemblies = new(ReferenceEqualityComparer.Instance);
@@ -196,7 +196,6 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         private TaskCompletionSource<SharpLinkAssemblyUnregisterResult> RejectedUnregisterCompletion { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public SharpLinkConnectionState State => SharpLinkConnectionState.Ready;
 
         public SharpLinkAssemblyRegistrationResult RegisterAssembly(Assembly assembly)
         {
@@ -297,13 +296,13 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         internal int UnregisterCalls => Volatile.Read(ref _unregisterCalls);
     }
 
-    private sealed class BlockingConnectClient : ISharpLinkClient
+    private sealed class BlockingConnectClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient
     {
         private readonly bool _releaseWhenStopped;
         private readonly bool _ignoreCancellation;
         private readonly TaskCompletionSource _connectRelease =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private int _state = (int)SharpLinkConnectionState.Created;
+        private int _state = (int)SharpLinkClusterState.Inactive;
 
         internal BlockingConnectClient(bool releaseWhenStopped = true, bool ignoreCancellation = false)
         {
@@ -314,7 +313,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         internal TaskCompletionSource ConnectStarted { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public SharpLinkConnectionState State => (SharpLinkConnectionState)Volatile.Read(ref _state);
+        public override SharpLinkClusterState ClusterState => (SharpLinkClusterState)Volatile.Read(ref _state);
 
         public async ValueTask ConnectAsync(CancellationToken cancellationToken = default)
         {
@@ -323,7 +322,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 await _connectRelease.Task.ConfigureAwait(false);
             else
                 await _connectRelease.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
-            Volatile.Write(ref _state, (int)SharpLinkConnectionState.Ready);
+            Volatile.Write(ref _state, (int)SharpLinkClusterState.Ready);
         }
 
         public ValueTask StopAsync(CancellationToken cancellationToken = default)
@@ -331,7 +330,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             _ = cancellationToken;
             if (_releaseWhenStopped)
                 _connectRelease.TrySetResult();
-            Volatile.Write(ref _state, (int)SharpLinkConnectionState.Stopped);
+            Volatile.Write(ref _state, (int)SharpLinkClusterState.Stopped);
             return ValueTask.CompletedTask;
         }
 
@@ -400,7 +399,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             bool sharedMemory = false,
             TimeProvider? clientTimeProvider = null,
             TimeSpan? requestTimeout = null,
-            Action<SharpClientBuilder, int>? configureTcp = null)
+            Action<SharpClientBuilder>? configureClient = null,
+            Action<SharpLinkServerBuilder>? configureServer = null)
         {
             var serverCancellation = new CancellationTokenSource();
             var services = new ServiceCollection();
@@ -419,6 +419,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 serverBuilder.ReplaceService(control);
             if (compressionProvider is not null)
                 serverBuilder.UseRuntime(options => options.Compression.Providers.Add(compressionProvider));
+            configureServer?.Invoke(serverBuilder);
             var port = sharedMemory ? 0 : ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
             var server = serverBuilder.Build();
             var serverTask = server.RunUntilStoppedAsync(serverCancellation.Token).AsTask();
@@ -428,12 +429,11 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             if (requestTimeout is not null) clientBuilder.UseRequestTimeout(requestTimeout.Value);
             if (sharedMemory)
                 clientBuilder.UseSharedMemory(memoryName);
-            else if (configureTcp is not null)
-                configureTcp(clientBuilder, port);
             else
                 clientBuilder.UseTcp(IPAddress.Loopback.ToString(), port);
             if (compressionProvider is not null)
                 clientBuilder.UseRuntime(options => options.Compression.Providers.Add(compressionProvider));
+            configureClient?.Invoke(clientBuilder);
             var client = clientBuilder.Build();
             await client.ConnectAsync();
             return new DynamicHarness(server, client, port, serverCancellation, serverTask, serviceProvider);

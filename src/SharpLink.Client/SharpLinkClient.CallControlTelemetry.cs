@@ -8,12 +8,16 @@ internal sealed partial class SharpLinkClient
     internal ClientInterceptorGeneration CaptureInterceptorGenerationForInvocation()
         => Volatile.Read(ref _clientInterceptorGeneration);
 
+    internal RpcGeneratedUnaryInterceptors? CaptureTypedInterceptors(in RpcMethodDescriptor method)
+        => TypedInterceptors.Capture() is { } snapshot && snapshot.AppliesTo(in method) ? snapshot : null;
+
     internal ResolvedCallControl ResolveCallControlForInvocation(
         RpcMethodDescriptor method,
         SharpLinkMetadata? metadata,
         bool includeClientDefault,
         ClientInterceptorGeneration interceptors,
-        in SharpLinkCallContextValue parent = default, RpcMetricIdentity? metricIdentity = null)
+        in SharpLinkCallContextValue parent = default, RpcMetricIdentity? metricIdentity = null,
+        TypedInterceptorSelection typedSelection = default)
     {
         ArgumentNullException.ThrowIfNull(interceptors);
         var lifetimeSource = ClientCallLifetimeSource.None;
@@ -27,7 +31,10 @@ internal sealed partial class SharpLinkClient
                 ref lifetimeSource,
                 allocateSharedLogicalCall: MayObserveSharedLogicalCallAcrossParticipants(method, interceptors),
                 parent: in parent);
-            return CaptureRetryGenerationForInvocation(method, control);
+            return CaptureRetryGenerationForInvocation(method, control) with
+            {
+                TypedInterceptors = typedSelection.Captured ? typedSelection.Snapshot : CaptureTypedInterceptors(in method)
+            };
         }
         catch (SharpLinkException exception)
         {

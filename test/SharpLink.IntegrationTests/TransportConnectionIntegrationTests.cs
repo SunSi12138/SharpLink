@@ -191,7 +191,7 @@ public partial class TransportConnectionIntegrationTests
         try
         {
             await client2.ConnectAsync();
-            Ensure(client2.State == SharpLinkConnectionState.Ready, $"{kind} reconnect connect");
+            Ensure(client2.ClusterState == SharpLinkClusterState.Ready, $"{kind} reconnect connect");
             var svc2 = await PrepareServiceAsync(client2);
             Ensure(await svc2.PingAsync(30) == 31, $"{kind} reconnect ping");
         }

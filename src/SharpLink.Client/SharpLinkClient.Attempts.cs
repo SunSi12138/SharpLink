@@ -138,7 +138,7 @@ internal sealed partial class SharpLinkClient
         {
             if (completion.Reason is PendingCallCompletionReason.Response or PendingCallCompletionReason.RemoteError)
                 Volatile.Write(ref _responseObserved, 1);
-            Report(completion.Reason, completion.Exception, completion.DeferredWireUnavailable);
+            Report(completion.Reason, completion.Exception);
         }
 
         public SharpLinkRetryContext CreateRetryContext(int attempt, SharpLinkErrorCode? errorCode)
@@ -149,7 +149,15 @@ internal sealed partial class SharpLinkClient
                 Volatile.Read(ref _responseObserved) != 0,
                 _client._runtimeContext.TimeProvider.GetElapsedTime(_attemptStarted));
 
-        private void Report(PendingCallCompletionReason reason, Exception? exception, bool deferredWireUnavailable = false)
+        protected bool HasAdmissionLease => Volatile.Read(ref _hasAdmissionLease) != 0;
+
+        protected void ReportWireUnavailable()
+        {
+            Volatile.Write(ref _responseObserved, 1);
+            Report(PendingCallCompletionReason.RemoteError, exception: null, SharpLinkErrorCode.Unavailable);
+        }
+
+        private void Report(PendingCallCompletionReason reason, Exception? exception, SharpLinkErrorCode? wireCode = null)
         {
             if (Interlocked.Exchange(ref _hasAdmissionLease, 0) == 0)
                 return;
@@ -162,7 +170,7 @@ internal sealed partial class SharpLinkClient
                 _admissionEndpoint,
                 _method,
                 ToOutcomeKind(reason, exception),
-                deferredWireUnavailable ? SharpLinkErrorCode.Unavailable : exception is null ? null : GetErrorCode(exception),
+                wireCode ?? (exception is null ? null : GetErrorCode(exception)),
                 Volatile.Read(ref _responseObserved) != 0,
                 _client._runtimeContext.TimeProvider.GetElapsedTime(
                     Volatile.Read(ref _endpointStarted)));
@@ -182,6 +190,45 @@ internal sealed partial class SharpLinkClient
                     // failure must not escape into the authoritative pending-call completion.
                 }
             }
+        }
+    }
+
+    // This subtype is allocated only by an admission-observed Retry loop, not by
+    // ordinary Unary or Retry without admission. It owns no additional typed pool.
+    private sealed class WireRetryOutcomeState(SharpLinkClient client, RpcMethodDescriptor method)
+        : AttemptOutcomeState(client, method), IWireUnavailableRetryObserver
+    {
+        private string? _wireMessage;
+        private ushort _wireDetailCode;
+        private bool _acceptWireUnavailable;
+
+        public void SetWireUnavailableEligibility(bool value) => _acceptWireUnavailable = value;
+
+        bool IWireUnavailableRetryObserver.CanDeferWireUnavailable => _acceptWireUnavailable && HasAdmissionLease;
+
+        void IWireUnavailableRetryObserver.DeferWireUnavailable(in ProtocolV2Error error)
+        {
+            _wireMessage = error.Message;
+            _wireDetailCode = error.DetailCode;
+            ReportWireUnavailable();
+        }
+
+        public bool HasWireUnavailableReceipt => _wireMessage is not null;
+
+        public bool TryConsumeWireUnavailable(out ProtocolV2Error error)
+        {
+            if (_wireMessage is not { } message)
+            {
+                error = default;
+                return false;
+            }
+
+            // The operation's completion orders the receive writer against this reader.
+            // Like the old CreateRemote call, this receipt does not consume the truncation bit.
+            error = new ProtocolV2Error(SharpLinkErrorCode.Unavailable, _wireDetailCode, message, IsTruncated: false);
+            _wireMessage = null;
+            _wireDetailCode = 0;
+            return true;
         }
     }
 

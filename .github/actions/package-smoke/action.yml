@@ -26,6 +26,13 @@ runs:
         NUGET_PACKAGES: ${{ github.workspace }}/.nuget-package-smoke
       run: dotnet run -c Release --no-restore --project test/SharpLink.PackageSmoke/SharpLink.PackageSmoke.csproj
 
+    - name: Verify packaged generated sized codec and removed sizing switch
+      if: inputs.packaged-only != 'true'
+      shell: bash
+      env:
+        NUGET_PACKAGES: ${{ github.workspace }}/.nuget-package-smoke
+      run: bash eng/verify-sized-codec-package-boundary.sh
+
     - name: Run isolated packaged full/partial Trim and NativeAOT consumers
       shell: bash
       env:

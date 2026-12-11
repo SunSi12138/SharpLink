@@ -197,7 +197,7 @@ public sealed class SharpLinkClientRuntimeCircuitBreakerTests
         var rejection = await EnsureThrows<SharpLinkException>(rejected);
         Ensure(rejection.Code == SharpLinkErrorCode.Unavailable, "open breaker rejection code");
 
-        client.DisableCircuitBreaker();
+        client.TryDisableCircuitBreaker().RequirePublished();
         var disabled = client.GetCircuitBreakerPolicySnapshot();
         Ensure(!disabled.Enabled, "runtime disable must publish disabled breaker state");
 
@@ -214,7 +214,7 @@ public sealed class SharpLinkClientRuntimeCircuitBreakerTests
             BreakDuration = TimeSpan.FromMinutes(1),
             HalfOpenMaxCalls = 1
         };
-        client.UpdateCircuitBreaker(options);
+        client.TryUpdateCircuitBreaker(options).RequirePublished();
         options.MinimumThroughput = 100;
         var enabled = client.GetCircuitBreakerPolicySnapshot();
         Ensure(enabled.Enabled && enabled.MinimumThroughput == 1,
@@ -236,28 +236,71 @@ public sealed class SharpLinkClientRuntimeCircuitBreakerTests
             transport,
             builder => builder.UseEndpointAdmission(custom));
 
-        EnsureThrowsInvalidOperation(() => client.UpdateCircuitBreaker(BreakerOptions(1, 1)));
-        client.DisableEndpointAdmissionPolicy();
-        client.UpdateCircuitBreaker(BreakerOptions(1, 1));
-        var beforeStop = client.GetCircuitBreakerPolicySnapshot();
-        Ensure(beforeStop.Enabled, "breaker should be enabled after custom admission is disabled");
+        var endpointControl = (ISharpLinkClientEndpointAdmissionControl)client;
+        var breakerControl = (ISharpLinkClientCircuitBreakerControl)client;
+        var customSnapshot = endpointControl.GetEndpointAdmissionPolicySnapshot();
+        Ensure(client.TryUpdateCircuitBreaker(BreakerOptions(1, 1)).FailureCode ==
+               SharpLinkRuntimeConfigurationUpdateFailureCode.ModeConflict &&
+               breakerControl.TryDisableCircuitBreaker().FailureCode ==
+               SharpLinkRuntimeConfigurationUpdateFailureCode.ModeConflict &&
+               endpointControl.GetEndpointAdmissionPolicySnapshot() == customSnapshot,
+            "breaker operations refuse a custom mode without changing the shared generation");
+
+        Ensure(endpointControl.TryDisableEndpointAdmissionPolicy().Succeeded,
+            "a matching typed disable completes the explicit mode switch");
+        var settings = new SingleReadBreakerOptions();
+        Ensure(client.TryUpdateCircuitBreaker(settings).Succeeded && settings.AllReadOnce,
+            "the facade must validate and capture each original provider property exactly once");
+        var beforeStop = breakerControl.GetCircuitBreakerPolicySnapshot();
+        settings.MinimumThroughput = 8;
+        Ensure(beforeStop.Enabled && beforeStop.MinimumThroughput == 1 &&
+               client.GetCircuitBreakerPolicySnapshot() == beforeStop &&
+               endpointControl.GetEndpointAdmissionPolicySnapshot().Generation == beforeStop.Generation,
+            "the consumer cannot mutate the active breaker and both capabilities observe one generation");
+        breakerControl.TryUpdateCircuitBreaker(BreakerOptions(1, 1)).RequirePublished();
+        Ensure(breakerControl.GetCircuitBreakerPolicySnapshot() == beforeStop,
+            "the explicit capability shares the facade equal-config no-op");
+        Ensure(endpointControl.TryUpdateEndpointAdmissionPolicy(custom).FailureCode ==
+               SharpLinkRuntimeConfigurationUpdateFailureCode.ModeConflict &&
+               client.TryDisableEndpointAdmissionPolicy().FailureCode ==
+               SharpLinkRuntimeConfigurationUpdateFailureCode.ModeConflict,
+            "custom operations must not replace or disable an active breaker");
+        var getterFailure = new InvalidOperationException("breaker options source failed");
+        var failed = new SingleReadBreakerOptions { Failure = getterFailure };
+        Exception? observed = null;
+        try { client.TryUpdateCircuitBreaker(failed); }
+        catch (Exception error) { observed = error; }
+        Ensure(ReferenceEquals(observed, getterFailure) && client.GetCircuitBreakerPolicySnapshot() == beforeStop,
+            "application getter exceptions propagate unmodified without publishing");
 
         await client.StopAsync();
-        EnsureThrowsInvalidOperation(() => client.UpdateCircuitBreaker(BreakerOptions(2, 0.5)));
-        EnsureThrowsInvalidOperation(client.DisableCircuitBreaker);
-        Ensure(client.GetCircuitBreakerPolicySnapshot() == beforeStop,
-            "Stop-rejected breaker updates must leave the published generation unchanged");
+        Ensure(client.TryUpdateCircuitBreaker(BreakerOptions(2, 0.5)).FailureCode ==
+               SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
+               breakerControl.TryDisableCircuitBreaker().FailureCode ==
+               SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
+               client.GetCircuitBreakerPolicySnapshot() == beforeStop,
+            "valid operations rejected by Stop must leave the published generation unchanged");
     }
 
-    private static void EnsureThrowsInvalidOperation(Action action)
+    private sealed class SingleReadBreakerOptions : ISharpLinkCircuitBreakerOptions
     {
-        try
+        private readonly int[] _reads = new int[5];
+        internal int MinimumThroughput { get; set; } = 1;
+        internal Exception? Failure { get; init; }
+        internal bool AllReadOnce => _reads[0] == 1 && _reads[1] == 1 && _reads[2] == 1 && _reads[3] == 1 && _reads[4] == 1;
+        int ISharpLinkCircuitBreakerOptions.MinimumThroughput => Read(0, MinimumThroughput);
+        public double FailureRatio => Read(1, 1d);
+        public TimeSpan SamplingDuration => Read(2, TimeSpan.FromSeconds(10));
+        public TimeSpan BreakDuration => Read(3, TimeSpan.FromSeconds(5));
+        public int HalfOpenMaxCalls => Read(4, 1);
+
+        private T Read<T>(int index, T value)
         {
-            action();
-            throw new Exception("expected InvalidOperationException");
-        }
-        catch (InvalidOperationException)
-        {
+            if (Failure is { } error)
+                throw error;
+            if (++_reads[index] != 1)
+                throw new InvalidOperationException("an external breaker option was read twice");
+            return value;
         }
     }
 

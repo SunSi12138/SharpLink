@@ -10,24 +10,11 @@ internal interface IRpcOperation
     Exception? TryDeserializeResponse(ref ReadOnlySequence<byte> payload);
     void CompleteResponse(Exception? exception);
     void SetError(Exception ex);
-    bool TryPrepareUnavailableReceipt(in ProtocolV2Error error) => false;
 }
-
-// The internal codec and operation are closed over a tagged receive result.
-// Ordinary caller codecs never take this branch.
-internal interface IUnavailableReceiptCodec<T> : IRpcCodec<T>
-{
-    T CreateUnavailableReceipt(in ProtocolV2Error error);
-    Exception? ValidateDecodedReceipt(in T receipt);
-}
-
-internal interface IRetryWireReceipt { }
 
 
 internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperation
 {
-    internal static readonly bool IsRetryWireReceipt = typeof(IRetryWireReceipt).IsAssignableFrom(typeof(T));
-
     private ManualResetValueTaskSourceCore<T> _core;
     private IRpcCodec<T>? _codec;
     private T? _response;
@@ -100,10 +87,8 @@ internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperatio
             }
             // 【IO线程反序列化】
             // 此时 payload 有效，直接转为 T 对象，不拷贝 bytes
-            var codec = _codec ?? throw new InvalidOperationException("Request operation has no response codec.");
-            _response = codec.Deserialize(payload);
-            if (default(T) is not null && IsRetryWireReceipt)
-                return ((IUnavailableReceiptCodec<T>)codec).ValidateDecodedReceipt(_response!);
+            _response = (_codec ?? throw new InvalidOperationException("Request operation has no response codec."))
+                .Deserialize(payload);
             if (!_responseNullable && default(T) is null && _response is null)
             {
                 return new SharpLinkException(
@@ -116,15 +101,6 @@ internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperatio
         {
             return ex;
         }
-    }
-
-    public bool TryPrepareUnavailableReceipt(in ProtocolV2Error error)
-    {
-        if (_codec is not IUnavailableReceiptCodec<T> codec)
-            return false;
-
-        _response = codec.CreateUnavailableReceipt(error);
-        return true;
     }
 
     public void CompleteResponse(Exception? exception)
