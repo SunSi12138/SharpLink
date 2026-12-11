@@ -48,7 +48,11 @@ internal sealed partial class SharpLinkAdmissionController
         ValueTask<RateLimitLease> pending;
         try
         {
-            wait.Arm(deadline);
+            // This is reached only after queue budget has been reserved. No-token
+            // deferred calls are explicitly selected by the plain request dispatch.
+            var deferredCaller = !caller.CanBeCanceled && CanDeferPlainUnaryQueueCancellation
+                ? logicalOwner.State : null;
+            wait.Arm(deadline, deferredCaller);
             pending = wait.AcquireAsync();
         }
         catch (Exception exception)
@@ -130,7 +134,7 @@ internal sealed partial class SharpLinkAdmissionController
         internal readonly bool IsArmed => _waitCancellation is not null;
         internal bool HasBoundLogicalPermit { get; private set; }
 
-        internal void Arm(RpcDeadline deadline)
+        internal void Arm(RpcDeadline deadline, ServerCallCancellationState? deferredCaller = null)
         {
             // The queue charge belongs to this wait before the clock or timer can fault.
             _started = owner._timeProvider.GetTimestamp();
@@ -138,6 +142,8 @@ internal sealed partial class SharpLinkAdmissionController
                 owner._maxQueueDelay, _started, owner._timeProvider.TimestampFrequency);
             _deadlineLimitsWait = deadline.HasValue && deadline.WouldExpireBeforeOrAt(owner._maxQueueDelay, owner._timeProvider);
             _waitDeadline = _deadlineLimitsWait ? deadline : queueDeadline;
+            if (deferredCaller is not null)
+                caller = deferredCaller.BeginDeferredAdmissionCancellation();
             var waitDelay = _waitDeadline.GetRemaining(owner._timeProvider);
             if (waitDelay > TimeSpan.Zero && ReferenceEquals(owner._timeProvider, TimeProvider.System))
             {

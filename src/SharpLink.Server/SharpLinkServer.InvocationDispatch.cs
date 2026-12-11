@@ -122,10 +122,16 @@ internal sealed partial class SharpLinkServer
                 var descriptor = facts.Descriptor;
                 // Inline plain unary has neither an admission wait nor a consumer of
                 // the private invocation token. Still track the original terminal state.
-                bool needsInvocationToken = admissionProgram.Controller.CanQueueCalls ||
-                    descriptor.Kind != RpcMethodKind.Unary || descriptor.HasClientStreams ||
-                    isCompressed || (flags & ProtocolV2FrameFlags.Cancellable) != 0 ||
-                    moduleCancellation.CanBeCanceled;
+                bool canHandoffPlainQueue = handoff.Enabled && !isCompressed &&
+                    descriptor.Kind == RpcMethodKind.Unary && descriptor.ClientStreamCount == 0 &&
+                    !moduleCancellation.CanBeCanceled;
+                bool deferQueueCancellation = canHandoffPlainQueue && !descriptor.SupportsCancellation &&
+                    (flags & ProtocolV2FrameFlags.Cancellable) == 0 &&
+                    admissionProgram.Controller.CanDeferPlainUnaryQueueCancellation;
+                bool needsInvocationToken = !deferQueueCancellation &&
+                    (admissionProgram.Controller.CanQueueCalls || descriptor.Kind != RpcMethodKind.Unary ||
+                        descriptor.HasClientStreams || isCompressed ||
+                        (flags & ProtocolV2FrameFlags.Cancellable) != 0 || moduleCancellation.CanBeCanceled);
                 admittedCallState = CreateAdmissionWaitState(
                     connection,
                     requestId,
@@ -147,9 +153,7 @@ internal sealed partial class SharpLinkServer
                         allowQueue: true,
                         deadline: request.RpcDeadline,
                         cancellationToken: admittedCallState.InvocationToken,
-                        queuedPlainCall: handoff.Enabled && !isCompressed &&
-                            descriptor.Kind == RpcMethodKind.Unary && descriptor.ClientStreamCount == 0 &&
-                            !moduleCancellation.CanBeCanceled ? admittedCallState : null);
+                        queuedPlainCall: canHandoffPlainQueue ? admittedCallState : null);
                 }
                 catch (Exception exception)
                 {

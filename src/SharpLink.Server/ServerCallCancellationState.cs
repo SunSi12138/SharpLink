@@ -98,6 +98,23 @@ internal sealed partial class ServerCallCancellationState : IDisposable
     public CancellationToken InvocationToken
         => _invocationCancellation?.Token ?? CancellationToken.None;
 
+    // No consumer of the current token exists before queue reservation. The
+    // new source belongs to this generation only and follows normal cleanup.
+    internal CancellationToken BeginDeferredAdmissionCancellation()
+    {
+        lock (_terminalGate)
+        {
+            if (_invocationCancellation is { } existing)
+                return existing.Token;
+
+            var source = new CancellationTokenSource();
+            if (Reason != ServerCallCancellationReason.None)
+                source.Cancel(); // No waiter can have registered yet.
+            _invocationCancellation = source;
+            return source.Token;
+        }
+    }
+
     public ServerCallCancellationReason Reason
         => (ServerCallCancellationReason)Volatile.Read(ref _reason);
 

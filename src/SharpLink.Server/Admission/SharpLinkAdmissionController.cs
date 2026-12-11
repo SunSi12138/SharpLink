@@ -562,6 +562,13 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
     internal bool QueueOneWayCalls => _queueOneWayCalls;
     internal bool CanQueueCalls => _maxQueuedCalls != 0;
 
+    // With exactly one global native rate slot, every admitted queue charge uses
+    // PublishSingleRateWait when the original request loop supplies its plain owner.
+    internal bool CanDeferPlainUnaryQueueCancellation => CanQueueCalls &&
+        _partitions is null && _contracts.Count == 0 && _methods.Count == 0 &&
+        _global is { SlotCount: 1, RateState: not null } &&
+        ReferenceEquals(_timeProvider, TimeProvider.System);
+
     public ValueTask DisposeAsync()
         => _ownsKernel ? _kernel.DisposeAsync() : ValueTask.CompletedTask;
 
