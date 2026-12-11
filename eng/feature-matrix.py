@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Select explicitly listed feature profiles; collect smoke receipts, not a release verdict."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from uuid import UUID
+
+ROOT = Path(__file__).resolve().parents[1]
+MANIFEST = ROOT / "eng/perf/feature-profiles.json"
+BENCHMARK = ROOT / "test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll"
+FAMILY_IDS = {f"F{i:02}" for i in range(1, 11)}
+EXPECTED_SHAPE = "prepared-generated-unary-int32-int32-to-int32"
+EXPECTED_TRANSPORT = "tcp-loopback-same-process"
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def make_plan(args):
+    contents = MANIFEST.read_bytes()
+    manifest = json.loads(contents)
+    require(manifest["schemaVersion"] == 1, "unsupported feature manifest schema")
+    require(set(manifest["configurationFamilies"]) == FAMILY_IDS, "expected F01 through F10")
+    selected = args.feature_profile
+    require(len(set(selected)) == len(selected), "duplicate feature profile")
+    entries = []
+    for name in selected:
+        require(re.fullmatch(r"[a-z0-9][a-z0-9-]*", name) is not None, "invalid feature profile ID")
+        require(name in manifest["profiles"], f"unknown feature profile: {name}")
+        config = manifest["profiles"][name]
+        families = config["families"]
+        require(len(set(families)) == len(families) and set(families) <= FAMILY_IDS, f"invalid families: {name}")
+        entry = {"featureProfile": name, "families": families, "mode": args.mode}
+        if "adapter" not in config:
+            require(bool(config["reason"]), f"unavailable profile needs a reason: {name}")
+            entry.update(state="not-run", reason=config["reason"])
+        else:
+            require(config["adapter"] == "prepared-unary" and config["meter"] in ("on", "off"), f"unsupported adapter: {name}")
+            entry.update(state="planned", adapter=config["adapter"], meter=config["meter"],
+                         transport=EXPECTED_TRANSPORT, shape=EXPECTED_SHAPE, runtime="net10.0-jit",
+                         performanceProfile="Balanced", concurrency=1,
+                         rawReport=f"{name}/raw.json",
+                         witness={"meter": "SharpLink", "instrument": "sharplink.calls.duration",
+                                  "sides": ["client", "server"], "status": "Ok",
+                                  "expectedPerSide": "completed RPCs" if config["meter"] == "on" else "0"})
+            if args.mode == "allocation":
+                entry.update(operationsPerWindow=[128, 512], repetitionsPerWindow=2)
+            else:
+                entry.update(operations=4096,
+                             ticksPerSecond={"elapsedTicks": "raw.frequency", "latencyTicks": "raw.frequency",
+                                             "cpuTicks": 10_000_000})
+        entries.append(entry)
+    return {"schemaVersion": 1, "manifestSchemaVersion": manifest["schemaVersion"],
+            "manifestSha256": hashlib.sha256(contents).hexdigest(),
+            "configurationFamilies": manifest["configurationFamilies"],
+            "mode": args.mode, "qualification": "smoke-only", "profiles": entries}
+
+
+def validate_meter(receipt, count):
+    require(receipt["unexpected"] == 0 and receipt["attempts"] == count, "unexpected Meter events")
+    for side in ("client", "server"):
+        require(all(receipt[side][tag] == count for tag in
+                    ("started", "completed", "activeAdded", "activeRemoved", "duration")),
+                f"{side} Meter events did not match {count} calls")
+
+
+def validate_raw(entry, report):
+    label = entry["featureProfile"]
+    version = report.get("schemaVersion")
+    expected_version = 2 if entry["mode"] == "allocation" else 1
+    require(type(version) is int and version == expected_version, f"{label}: unexpected raw schema version")
+    session = report.get("physicalSession")
+    require(isinstance(session, str), f"{label}: missing physicalSession")
+    try:
+        physical_id = UUID(session)
+    except ValueError as exc:
+        raise ValueError(f"{label}: invalid physicalSession") from exc
+    require(physical_id.int != 0 and str(physical_id) == session.lower(), f"{label}: invalid physicalSession")
+    require(report["shape"] == entry["shape"] and report["transport"] == entry["transport"] and
+            report["runtimeProfile"] == entry["performanceProfile"] and report["meterMode"] == entry["meter"] and
+            report["concurrency"] == entry["concurrency"] and report["configuration"] == "Release" and
+            report["runtimePatch"].startswith("10.") and report["jit"] is True and
+            report["meterInstrumentCount"] > 0,
+            f"{label}: raw configuration or Meter inventory did not match the plan")
+    meter_on = entry["meter"] == "on"
+    if entry["mode"] == "allocation":
+        require(report["receipt"] == "PASS" and report["error"] is None and report["traceOnly"] is False and
+                report["profile"] == "sync-untimed", "M01 allocation receipt was not valid")
+        windows = report["samples"]
+        kinds = ("harness", "rpc", "injected-tail")
+        expected = [(kind, size) for _ in range(entry["repetitionsPerWindow"])
+                    for size in entry["operationsPerWindow"] for kind in kinds]
+        require([(w["kind"], w["requested"]) for w in windows] == expected, "missing, reordered or duplicate allocation windows")
+        for window in windows:
+            require(window["valid"] is True and window["meterValid"] is True and
+                    window["completed"] == window["requested"] and
+                    0 <= window["startAllocatedBytes"] <= window["logicalAllocatedBytes"] <= window["drainedAllocatedBytes"],
+                    "invalid allocation window")
+            validate_meter(window["meterReceipt"], window["completed"] if meter_on and window["kind"] == "rpc" else 0)
+    else:
+        count = entry["operations"]
+        require(report["operations"] == count and len(report["latencyTicks"]) == count and
+                all(type(n) is int and n >= 0 for n in report["latencyTicks"]) and
+                report["elapsedTicks"] > 0 and report["frequency"] > 0 and report["cpuTicks"] >= 0 and
+                report["sameSessionDrained"] is True and report["meterValid"] is True,
+                "missing or invalid performance window")
+        validate_meter(report["meterReceipt"], count if meter_on else 0)
+
+
+def write_new(path, value):
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(value, stream, indent=2, allow_nan=False)
+        stream.write("\n")
+
+
+def run(args, plan):
+    require(args.output is not None, "--output must name a new attempt directory")
+    directory = args.output.resolve()
+    directory.mkdir(parents=True, exist_ok=False)
+    write_new(directory / "plan.json", plan)
+    git = ["git", "-C", str(ROOT)]
+    source_commit = subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip()
+    source_dirty = bool(subprocess.check_output(git + ["status", "--porcelain", "--untracked-files=normal"], text=True).strip())
+    executable = any(entry["state"] == "planned" for entry in plan["profiles"])
+    binary_hash = hashlib.sha256(BENCHMARK.read_bytes()).hexdigest() if executable and BENCHMARK.is_file() else None
+    results = []
+    for entry in plan["profiles"]:
+        name = entry["featureProfile"]
+        result = {"featureProfile": name}
+        results.append(result)
+        if entry["state"] == "not-run" or binary_hash is None:
+            result.update(state="not-run", reason=entry.get("reason", f"build the Release .NET 10 benchmark first: {BENCHMARK}"))
+            continue
+        raw = directory / entry["rawReport"]
+        raw.parent.mkdir()
+        dotnet = args.dotnet
+        common = [dotnet, str(BENCHMARK)]
+        if entry["mode"] == "allocation":
+            low, _ = entry["operationsPerWindow"]
+            command = common + ["--rpc-allocation-baseline", "--profile", "sync-untimed",
+                                "--meter", entry["meter"], "--concurrency", "1",
+                                "--repeats", str(entry["repetitionsPerWindow"]), "--per-worker", str(low),
+                                "--output", str(raw)]
+        else:
+            command = common + ["--rpc-feature-performance", entry["meter"], str(entry["operations"]), str(raw)]
+        result["rawReport"] = entry["rawReport"]
+        result["command"] = command
+        try:
+            with (raw.parent / "runner.log").open("x", encoding="utf-8") as log:
+                process = subprocess.run(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, timeout=90)
+            require(process.returncode == 0, f"benchmark exit {process.returncode}")
+            raw_bytes = raw.read_bytes()
+            validate_raw(entry, json.loads(raw_bytes))
+            write_new(raw.parent / "receipt.json", {
+                "schemaVersion": 1, "configuration": entry, "state": "passed",
+                "manifestSha256": plan["manifestSha256"], "rawSha256": hashlib.sha256(raw_bytes).hexdigest()
+            })
+            result.update(state="passed", receipt=f"{name}/receipt.json")
+        except (OSError, KeyError, TypeError, ValueError, subprocess.TimeoutExpired) as exc:
+            result.update(state="failed", reason=str(exc))
+    summary = {"schemaVersion": 1, "qualification": "smoke-only", "performanceDecision": "not-assessed",
+               "mode": plan["mode"], "manifestSha256": plan["manifestSha256"], "benchmarkDllSha256": binary_hash,
+               "checkoutCommit": source_commit, "checkoutDirty": source_dirty,
+               "selected": len(results), "results": results,
+               "passed": sum(result["state"] == "passed" for result in results),
+               "failed": sum(result["state"] == "failed" for result in results),
+               "notRun": sum(result["state"] == "not-run" for result in results)}
+    write_new(directory / "summary.json", summary)
+    print(json.dumps(summary, indent=2))
+    return 0 if summary["passed"] == summary["selected"] else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=("allocation", "performance"), required=True)
+    parser.add_argument("--feature-profile", action="append", required=True)
+    parser.add_argument("--profile", type=str.lower, choices=("balanced",), default="balanced",
+                        help="performance tuning (only Balanced in this smoke; not a feature profile)")
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--dotnet", default="dotnet", help="host with the .NET 10 runtime; a build is not implicit")
+    args = parser.parse_args()
+    try:
+        plan_only = os.environ.get("SHARPLINK_MATRIX_PLAN_ONLY", "0")
+        require(plan_only in ("0", "1"), "SHARPLINK_MATRIX_PLAN_ONLY must be 0 or 1")
+        plan = make_plan(args)
+        if plan_only == "1":
+            print(json.dumps(plan, indent=2))
+            return 0
+        return run(args, plan)
+    except (OSError, KeyError, TypeError, ValueError, subprocess.CalledProcessError) as exc:
+        print(f"feature matrix: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

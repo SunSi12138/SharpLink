@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "configurationFamilies": {
+    "F01": "runtime-profile-pools",
+    "F02": "protocol-wire-credit",
+    "F03": "transport-local-queues",
+    "F04": "topology-connections",
+    "F05": "deadline-retry-resilience",
+    "F06": "server-admission",
+    "F07": "codec-compression",
+    "F08": "hosting-service-lifetime",
+    "F09": "interception-context",
+    "F10": "observability"
+  },
+  "profiles": {
+    "tcp-unary-plain": {
+      "families": [],
+      "adapter": "prepared-unary",
+      "meter": "off"
+    },
+    "tcp-unary-meter": {
+      "families": ["F10"],
+      "adapter": "prepared-unary",
+      "meter": "on"
+    },
+    "tcp-named-stream-credit512": {
+      "families": ["F02", "F03"],
+      "reason": "Planned: needs a 512-byte negotiated dual-named wait witness and separate fixed-flow and steady-item allocation windows."
+    }
+  }
+}
