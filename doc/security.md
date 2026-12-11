@@ -43,14 +43,11 @@ serverBuilder
 
 ## TLS
 
-TCP TLS 使用 .NET `SslClientAuthenticationOptions`/`SslServerAuthenticationOptions`。默认客户端证书验证保持启用。双向 TLS 由标准选项配置；SharpLink authentication payload 可在 mTLS 之上承载应用身份，但不要重复信任未经绑定的两个身份源。
+普通 TCP 重载不会自动启用 TLS；Client 也不会自动发送应用认证凭据。TCP 的 TLS 重载在 SharpLink 握手前完成 TLS；未提供自定义验证回调时，Client 使用 .NET 的信任链和目标主机名验证来验证服务端。mTLS 则需在 Server 上显式要求并验证客户端证书；启用 `ClientCertificateRequired` 后，未提供客户端证书的连接不能进入 SharpLink 握手。不要为生产连接使用放宽默认校验的回调。TLS 协商超时与 RPC 握手超时独立。
 
-TLS handshake timeout 与 RPC handshake timeout 独立。前者保护证书/加密协商，后者保护 SharpLink capability/authentication 协商。
+Server 的 `UseTcp(port)` 默认只监听 loopback。内置 TCP 监听器绑定非 loopback 地址时，`Build()` 分别检查是否强制 TLS 加密、是否调用 `RequireAuthentication()`。缺少哪项保护，就需要单独做出该项显式例外；一项例外不自动允许另一项。生产跨主机默认选择强制 TLS、`UseAuthenticator(...)` 和 `RequireAuthentication()`。仅注册 provider 不表示声明必须认证；仅使用 TLS（含 mTLS）也不启用 SharpLink 应用身份或逐调用授权。不要把证书主体自动当成应用 claim；需要两者绑定时由应用明确校验。
 
-`UseTcp(port)` 默认只绑定 loopback。需要监听其他网卡时，先显式调用
-`ListenOnAnyAddress()` 或 `ListenOn(IPAddress)`；非 loopback 的明文 TCP 会被 `Build()` 拒绝，
-必须通过 `AllowUnencrypted()` 与 `AllowUnauthenticated()` 分别 opt-in。不要把这类扩大暴露范围、降低传输保护
-的配置隐藏在默认参数中。
+同机 IPC 的 OS 权限也不代替应用认证。不同 transport 的权限、例外边界和配置示例见 [传输与部署](transports.md)。
 
 ## 原始结构体序列化边界
 
