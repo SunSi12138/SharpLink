@@ -70,7 +70,7 @@ Connection window 不得小于 stream window。窗口过小会增加 WindowUpdat
 - `pending_request_capacity`
 - `send_queue_capacity`
 
-wire error code 仍为 `ResourceExhausted`；一个单字节有界 discriminator 位于可截断文本之前，新客户端据此恢复自身 metric 与 Activity tag，同时仍兼容识别旧消息中的稳定原因。容量拒绝不会关闭健康连接，释放槽位后同一连接可以继续调用。
+RPC 容量拒绝返回 `ResourceExhausted`；可带该 Code 作用域内的 `ushort DetailCode`。Client 按已知 detail 记录 metric 与 Activity 原因，未指定（`0`）或未知值记为 `unspecified`，不猜测 `Message`。容量拒绝不会关闭健康连接，释放槽位后同一连接可以继续调用。见[错误细节](error-details.md)。
 
 ## Session 配置生命周期与运行时更新
 
@@ -127,6 +127,17 @@ State store 默认 32 stripes、每 stripe initial 8；stripe 必须是最大 10
 ## Compression
 
 默认无 provider，即完全禁用。启用后默认阈值：payload 1024 B、至少节省 64 B、至少节省 5%。最多 16 个 profile；token 为 1–64 个可见 ASCII 字节且 case-sensitive。
+
+Server 的 `SharpLinkFlowControlOptions` 还定义了四项在 Build 时固定、按整个 Server 实例计量的独立上限：
+
+| 配置 | 默认 | 约束与计量范围 |
+| --- | --- | --- |
+| `MaxConcurrentDecodesPerServer` | 32 | `1..1,048,576`；同时执行的压缩解码数 |
+| `MaxRetainedCompressedBytesPerServer` | 64 MiB | 正 `long` 字节数；离开读取循环后，为等待或执行延后解码而保留的压缩请求 |
+| `MaxDecodedBytesInFlightPerServer` | 64 MiB | 正 `long` 字节数；在途请求仍持有的已解码载荷 |
+| `MaxPreAdmissionStreamBytesPerServer` | 64 MiB | 正 `long` 字节数；等待 Server admission 时实际保留的客户端流帧，包括未压缩流帧 |
+
+这些都是本地资源预算，不参与会话协商，也不替代帧长、流量窗口、发送队列或 admission 排队上限。它们不包含其他缓冲、对象开销或内存池已保留容量，因此不是总内存（RSS）上限。
 
 ## SharedMemory
 
