@@ -30,6 +30,35 @@
         "F02"
       ],
       "adapter": "named-credit512"
+    },
+    "tcp-unary-typed": {
+      "families": [
+        "F09"
+      ],
+      "adapter": "unary-controls",
+      "case": "typed"
+    },
+    "tcp-unary-typed-deadline": {
+      "families": [
+        "F05",
+        "F09"
+      ],
+      "adapter": "unary-controls",
+      "case": "typed-deadline"
+    },
+    "tcp-unary-retry-first": {
+      "families": [
+        "F05"
+      ],
+      "adapter": "unary-controls",
+      "case": "retry-first"
+    },
+    "tcp-unary-retry-once": {
+      "families": [
+        "F05"
+      ],
+      "adapter": "unary-controls",
+      "case": "retry-once"
     }
   }
 }
