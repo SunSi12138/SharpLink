@@ -236,63 +236,6 @@ internal sealed partial class SharpLinkServer
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(terminalException).Throw();
     }
 
-    private ValueTask InvokeAcquiredServiceAsync(
-        RpcGeneratedMethodExecutor execute,
-        ServiceLease lease,
-        RpcSession session,
-        IRpcGeneratedServerBridge generatedBridge,
-        long requestId,
-        ReadOnlySequence<byte> arguments,
-        IRpcByteBufferWriter? output,
-        CancellationToken cancellationToken,
-        SharpLinkCallContextSnapshot context,
-        bool hasRequestStreams,
-        InvocationMethod method,
-        StreamManager.InputStreamDrain inputDrain)
-    {
-        if (!lease.RequiresDisposal && !hasRequestStreams && inputDrain.IsEmpty)
-        {
-            return InvokeServiceTrackedAsync(
-                execute,
-                lease.Service,
-                session,
-                generatedBridge,
-                requestId,
-                arguments,
-                output,
-                cancellationToken,
-                context,
-                method, out _);
-        }
-
-        if (!inputDrain.IsEmpty)
-        {
-            ValueTask invocation;
-            try
-            {
-                invocation = InvokeServiceTrackedAsync(execute, lease.Service, session, generatedBridge,
-                    requestId, arguments, output, cancellationToken, context, method, out _);
-            }
-            catch (Exception exception)
-            {
-                invocation = ValueTask.FromException(exception);
-            }
-            return CompleteDynamicOneWayInputAsync(invocation, lease, inputDrain);
-        }
-        return InvokeServiceWithLeaseAsync(
-            execute,
-            lease,
-            session,
-            generatedBridge,
-            requestId,
-            arguments,
-            output,
-            cancellationToken,
-            context,
-            hasRequestStreams,
-            method);
-    }
-
     private async ValueTask InvokeServiceAfterAcquisitionAsync(
         ValueTask<ServiceLease> acquisition,
         RpcGeneratedMethodExecutor execute,
