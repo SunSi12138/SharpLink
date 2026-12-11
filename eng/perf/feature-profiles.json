@@ -59,6 +59,34 @@
       ],
       "adapter": "unary-controls",
       "case": "retry-once"
+    },
+    "tcp-unary-admission-immediate": {
+      "families": [
+        "F06"
+      ],
+      "adapter": "admission-compression",
+      "case": "admission-immediate"
+    },
+    "tcp-unary-admission-queued": {
+      "families": [
+        "F06"
+      ],
+      "adapter": "admission-compression",
+      "case": "admission-queued"
+    },
+    "tcp-unary-zstd-below-threshold": {
+      "families": [
+        "F07"
+      ],
+      "adapter": "admission-compression",
+      "case": "zstd-below-threshold"
+    },
+    "tcp-unary-zstd-compressed": {
+      "families": [
+        "F07"
+      ],
+      "adapter": "admission-compression",
+      "case": "zstd-compressed"
     }
   }
 }

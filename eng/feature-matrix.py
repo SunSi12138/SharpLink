@@ -53,6 +53,27 @@ def make_plan(args):
                 (("control", 0, 0), ("fixed-flow", 0, 16), ("steady-item", 128, 16), ("steady-item", 1024, 16),
                  ("control", 0, 0), ("fixed-flow", 0, 16), ("steady-item", 1024, 16), ("steady-item", 128, 16))
                 if args.mode == "allocation" else (("timed-stream", 1024, 128),))]
+        elif config["adapter"] == "admission-compression":
+            case = config["case"]
+            require(case in ("admission-immediate", "admission-queued", "zstd-below-threshold", "zstd-compressed") and
+                    name == f"tcp-unary-{case}", f"unknown admission/compression feature: {name}")
+            admission = case.startswith("admission-")
+            queued = case == "admission-queued"
+            compressed = case == "zstd-compressed"
+            entry.update(state="planned", adapter=config["adapter"], case=case,
+                         transport=EXPECTED_TRANSPORT,
+                         shape="prepared-unary-int32-admission" if admission else "prepared-unary-bytes8192-zstd-request",
+                         runtime="net10.0-jit", performanceProfile="Balanced", concurrency=2 if queued else 1,
+                         latencyKind="queued-follower" if queued else "rpc-caller",
+                         accounting="client-server-process-total", rawReport=f"{name}/raw.json",
+                         witness={"admissionPermits": int(admission), "queuedFollowers": int(queued),
+                                  "nativeWaiters": int(queued), "zstdProvider": None if admission else "zstd-rfc8878-w23-checksum/v1",
+                                  "payloadBytes": 0 if admission else 8192,
+                                  "requestThreshold": 0 if admission else 256 if compressed else 16384,
+                                  "requestCompressed": int(compressed)})
+            sizes = (16, 64) if queued else (64, 256)
+            entry["windows"] = ([[kind, count] for _ in range(2) for count in sizes for kind in ("harness", "rpc")]
+                                if args.mode == "allocation" else [["rpc", 128 if queued else 512]])
         elif config["adapter"] == "unary-controls":
             case = config["case"]
             require(case in ("typed", "typed-deadline", "retry-first", "retry-once") and
@@ -103,6 +124,8 @@ def validate_raw(entry, report):
         return validate_named_credit(entry, report)
     if entry.get("adapter") == "unary-controls":
         return validate_unary_controls(entry, report)
+    if entry.get("adapter") == "admission-compression":
+        return validate_admission_compression(entry, report)
     label = entry["featureProfile"]
     version = report.get("schemaVersion")
     expected_version = 2 if entry["mode"] == "allocation" else 1
@@ -280,6 +303,72 @@ def validate_unary_controls(entry, report):
     return {"windows": measurements, "controlSubtraction": False}
 
 
+def validate_admission_compression(entry, report):
+    def whole(value, minimum=0):
+        return type(value) is int and value >= minimum
+
+    require(whole(report["schemaVersion"], 1) and report["schemaVersion"] == 1 and
+            report["featureProfile"] == entry["featureProfile"] and report["mode"] == entry["mode"],
+            "wrong Admission/Compression cell or mode")
+    for key in ("transport", "shape", "concurrency", "accounting", "latencyKind"):
+        require(report[key] == entry[key], f"wrong Admission/Compression configuration: {key}")
+    require(report["runtimeProfile"] == entry["performanceProfile"] and report["configuration"] == "Release" and
+            report["runtimePatch"].startswith("10.") and report["jit"] is True and whole(report["frequency"], 1),
+            "invalid Admission/Compression runtime or clock")
+    session = report["physicalSession"]
+    require(isinstance(session, str) and UUID(session).int != 0, "invalid Admission/Compression physicalSession")
+    witness, activation = entry["witness"], report["activation"]
+    for key in ("admissionPermits", "queuedFollowers", "nativeWaiters", "payloadBytes", "requestThreshold"):
+        require(whole(activation[key]) and activation[key] == witness[key], f"wrong feature witness: {key}")
+    require(activation["sameSessionDrained"] is True and activation["provider"] == witness["zstdProvider"],
+            "original Session or negotiated compression provider was not witnessed")
+    compressed = witness["requestCompressed"]
+    for key, expected in (("clientCompressAttempts", compressed), ("clientCompressProduced", compressed),
+                          ("serverDecoded", compressed), ("serverCompressAttempts", 0), ("clientDecoded", 0)):
+        require(whole(activation[key]) and activation[key] == expected, f"wrong compression direction witness: {key}")
+    rows = report["samples"]
+    require([[row["kind"], row["requestedIterations"]] for row in rows] == entry["windows"],
+            "missing, reordered or duplicate Admission/Compression windows")
+    allocation, queued = entry["mode"] == "allocation", entry["case"] == "admission-queued"
+    measurements = []
+    for row in rows:
+        requested = row["requestedIterations"]
+        completed = requested if row["kind"] == "rpc" else 0
+        logical = 2 * completed if queued else completed
+        require(all(whole(row[key]) for key in ("requestedIterations", "completedIterations", "logicalCompleted",
+                                               "queuedFollowers")) and row["completedIterations"] == completed and
+                row["logicalCompleted"] == logical and row["queuedFollowers"] == (completed if queued else 0) and
+                row["sameSessionDrained"] is True, "wrong Admission/Compression pair, logical or drain counts")
+        stamps = [row[k] for k in ("startAllocatedBytes", "logicalAllocatedBytes", "drainedAllocatedBytes")]
+        require(all(whole(v) for v in stamps) and stamps == sorted(stamps), "invalid Admission/Compression allocation boundaries")
+        if allocation:
+            require(row["elapsedTicks"] == row["cpuTicks"] == 0 and row["latencyTicks"] is None,
+                    "Admission/Compression allocation included performance timing")
+            raw = stamps[2] - stamps[0]
+            measured = {"kind": row["kind"], "requestedIterations": requested, "rawBytes": raw}
+            if completed:
+                measured.update(bytesPerLogicalRpc=raw / logical)
+                if queued:
+                    measured.update(bytesPerQueuePair=raw / completed, queuedFollowers=completed)
+            measurements.append(measured)
+        else:
+            latencies = row["latencyTicks"]
+            require(stamps == [0, 0, 0] and whole(row["elapsedTicks"], 1) and whole(row["cpuTicks"]) and
+                    isinstance(latencies, list) and len(latencies) == completed and all(whole(t) for t in latencies),
+                    "invalid independent Admission/Compression performance window")
+            latencies = sorted(latencies)
+            receipt = {"logicalRpcPerSecond": logical * report["frequency"] / row["elapsedTicks"],
+                       "totalCpuMicrosecondsPerLogicalRpc": row["cpuTicks"] / (10 * logical),
+                       "latencyKind": entry["latencyKind"],
+                       "latencyMicroseconds": {f"p{int(p * 100)}": latencies[math.ceil(completed * p) - 1] *
+                                               1_000_000 / report["frequency"] for p in (0.50, 0.90, 0.99)}}
+            if queued:
+                receipt.update(queuePairsPerSecond=completed * report["frequency"] / row["elapsedTicks"],
+                               totalCpuMicrosecondsPerQueuePair=row["cpuTicks"] / (10 * completed))
+            return receipt
+    return {"windows": measurements, "controlSubtraction": False}
+
+
 def write_new(path, value):
     with path.open("x", encoding="utf-8") as stream:
         json.dump(value, stream, indent=2, allow_nan=False)
@@ -312,6 +401,8 @@ def run(args, plan):
             command = common + ["--rpc-feature-named-credit", entry["mode"], name, str(raw)]
         elif entry["adapter"] == "unary-controls":
             command = common + ["--rpc-feature-unary-controls", entry["mode"], name, str(raw)]
+        elif entry["adapter"] == "admission-compression":
+            command = common + ["--rpc-feature-admission-compression", entry["mode"], name, str(raw)]
         elif entry["mode"] == "allocation":
             low, _ = entry["operationsPerWindow"]
             command = common + ["--rpc-allocation-baseline", "--profile", "sync-untimed",

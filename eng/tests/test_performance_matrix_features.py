@@ -186,6 +186,71 @@ class FeatureMatrixTests(unittest.TestCase):
             with self.subTest(case=case), self.assertRaises(ValueError):
                 feature_matrix.validate_raw(entry, raw)
 
+    @staticmethod
+    def admission_compression_raw(case, mode="allocation"):
+        plan = feature_matrix.make_plan(Namespace(mode=mode, feature_profile=[f"tcp-unary-{case}"]))
+        entry = plan["profiles"][0]
+        queued = case == "admission-queued"
+        witness = entry["witness"]
+        rows = []
+        for kind, count in entry["windows"]:
+            complete = count if kind == "rpc" else 0
+            logical = complete * (2 if queued else 1)
+            rows.append(dict(kind=kind, requestedIterations=count, completedIterations=complete,
+                             logicalCompleted=logical, queuedFollowers=complete if queued else 0,
+                             sameSessionDrained=True, startAllocatedBytes=0, logicalAllocatedBytes=0,
+                             drainedAllocatedBytes=logical if mode == "allocation" else 0,
+                             elapsedTicks=0 if mode == "allocation" else 1_000_000,
+                             cpuTicks=0 if mode == "allocation" else 1000,
+                             latencyTicks=None if mode == "allocation" else [10] * complete))
+        return entry, dict(schemaVersion=1, featureProfile=entry["featureProfile"], mode=mode,
+                           transport=entry["transport"], shape=entry["shape"], runtimeProfile="Balanced",
+                           concurrency=entry["concurrency"], accounting=entry["accounting"],
+                           latencyKind=entry["latencyKind"], configuration="Release", jit=True,
+                           runtimePatch="10.0.15", physicalSession="00000000-0000-0000-0000-000000000214",
+                           frequency=1_000_000, samples=rows,
+                           activation=dict(sameSessionDrained=True, admissionPermits=witness["admissionPermits"],
+                                           queuedFollowers=witness["queuedFollowers"],
+                                           nativeWaiters=witness["nativeWaiters"], provider=witness["zstdProvider"],
+                                           payloadBytes=witness["payloadBytes"], requestThreshold=witness["requestThreshold"],
+                                           clientCompressAttempts=witness["requestCompressed"],
+                                           clientCompressProduced=witness["requestCompressed"],
+                                           serverDecoded=witness["requestCompressed"], serverCompressAttempts=0,
+                                           clientDecoded=0))
+
+    def test_admission_compression_modes_have_explicit_counts_and_threshold(self):
+        for case in ("admission-immediate", "admission-queued", "zstd-below-threshold", "zstd-compressed"):
+            entry, raw = self.admission_compression_raw(case)
+            receipt = feature_matrix.validate_raw(entry, raw)["windows"][1]
+            self.assertEqual(1, receipt["bytesPerLogicalRpc"])
+            if case == "admission-queued":
+                self.assertEqual(2, receipt["bytesPerQueuePair"])
+            entry, raw = self.admission_compression_raw(case, "performance")
+            receipt = feature_matrix.validate_raw(entry, raw)
+            self.assertEqual(256 if case == "admission-queued" else 512, receipt["logicalRpcPerSecond"])
+            if case == "admission-queued":
+                self.assertEqual(128, receipt["queuePairsPerSecond"])
+                self.assertEqual("queued-follower", receipt["latencyKind"])
+
+    def test_admission_compression_rejects_fake_queue_or_compressed_frame(self):
+        for case, change in (
+            ("admission-queued", lambda r: r["activation"].update(queuedFollowers=0)),
+            ("admission-queued", lambda r: r["activation"].update(nativeWaiters=0)),
+            ("admission-queued", lambda r: r["samples"][1].update(logicalCompleted=16)),
+            ("admission-queued", lambda r: r["samples"][1].update(queuedFollowers=0)),
+            ("admission-immediate", lambda r: r["activation"].update(admissionPermits=0)),
+            ("admission-immediate", lambda r: r["samples"][1].update(sameSessionDrained=False)),
+            ("zstd-compressed", lambda r: r["activation"].update(serverDecoded=0)),
+            ("zstd-compressed", lambda r: r["activation"].update(clientDecoded=1)),
+            ("zstd-below-threshold", lambda r: r["activation"].update(provider=None)),
+            ("zstd-below-threshold", lambda r: r["activation"].update(requestThreshold=256)),
+            ("zstd-below-threshold", lambda r: r["activation"].update(clientCompressAttempts=1)),
+        ):
+            entry, raw = self.admission_compression_raw(case)
+            change(raw)
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                feature_matrix.validate_raw(entry, raw)
+
     def test_raw_schema_and_physical_session_are_required(self):
         for mode, version in (("allocation", 2), ("performance", 1)):
             entry = {"mode": mode, "featureProfile": "tcp-unary-plain"}
