@@ -14,6 +14,13 @@ public sealed class SharpLinkServerDesiredSessionReviewTests
         await using var server = CreateServer();
         var pinned = server.DesiredSession;
         var configuration = NextConfiguration(pinned);
+        var control = (ISharpLinkServerDesiredSessionControl)server;
+        await EnsureThrows<OperationCanceledException>(async () =>
+            await control.TryPublishDesiredSessionAsync(
+                configuration, SharpLinkSessionRolloutMode.RollingRefresh,
+                new CancellationToken(canceled: true)));
+        Ensure(control.DesiredSession == pinned && !server.TryCreateRollingSessionRefreshRequest(pinned, out _),
+            "cancellation before publication neither advances the desired snapshot nor creates rollout intent");
 
         var futureOnly = await ((ISharpLinkServer)server).TryPublishDesiredSessionAsync(
             configuration,
@@ -122,14 +129,17 @@ public sealed class SharpLinkServerDesiredSessionReviewTests
     public async Task StoppedServerShouldReturnStructuredLifecycleClosed()
     {
         await using var server = CreateServer();
-        var configuration = NextConfiguration(server.DesiredSession);
+        var control = (ISharpLinkServerDesiredSessionControl)server;
+        var initial = control.DesiredSession;
+        var configuration = NextConfiguration(initial);
         await server.StopAsync(TimeSpan.Zero);
 
         var result = await ((ISharpLinkServer)server).TryPublishDesiredSessionAsync(configuration);
 
         Ensure(!result.Succeeded &&
-               result.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
-            "stopped desired-session publication should be an expected structured lifecycle rejection");
+               result.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
+               control.DesiredSession == initial,
+            "stopped desired-session publication should reject without changing its snapshot");
     }
 
     [Test]

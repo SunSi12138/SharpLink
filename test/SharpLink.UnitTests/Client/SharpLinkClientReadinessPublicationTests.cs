@@ -60,7 +60,7 @@ public sealed class SharpLinkClientReadinessPublicationTests
         var publication = client.ReadinessPublicationForTesting;
 
         Ensure(publication.Snapshot == new SharpLinkClientReadinessSnapshot(
-                SharpLinkConnectionState.Created, 1, 1, 1, 1),
+                SharpLinkClusterState.Inactive, 1, 1, 1, 1),
             "a reader starting after publication must directly read the new immutable snapshot");
         Ensure(!publication.Changed.Task.IsCompleted,
             "the current generation signal must remain pending until a later public change");

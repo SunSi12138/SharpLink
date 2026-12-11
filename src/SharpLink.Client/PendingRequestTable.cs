@@ -458,7 +458,12 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
     }
 
     public bool TryGetProducerDeadline(long id, out RpcDeadline deadline)
+        => TryGetProducerDeadline(id, 0, out deadline, out _);
+
+    internal bool TryGetProducerDeadline(long id, ushort streamId,
+        out RpcDeadline deadline, out bool poolPendingSizedCredit)
     {
+        poolPendingSizedCredit = false;
         ref var slot = ref ReadSlot(id);
         var current = Volatile.Read(ref slot);
         if (current is null || current.Id != id ||
@@ -482,6 +487,9 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
             }
 
             deadline = current.Deadline;
+            poolPendingSizedCredit = streamId != 0 &&
+                current.Kind is (PendingCallKind.ClientStreaming or PendingCallKind.DuplexStreaming) &&
+                current.NStudyAdmission is { } admission && streamId <= admission.PooledSizedCreditInputCount;
             return true;
         }
     }

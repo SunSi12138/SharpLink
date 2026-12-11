@@ -12,123 +12,184 @@ public static class SharpLinkClientRuntimeConfigurationExtensions
     public static SharpLinkRuntimeConfigurationUpdateResult TryReplaceInterceptors(
         this ISharpLinkClient client,
         IEnumerable<ISharpLinkClientInterceptor> interceptors)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryReplaceInterceptorsCore(interceptors)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentNullException.ThrowIfNull(interceptors);
+        return client is ISharpLinkClientInterceptorReplacementControl runtime
+            ? runtime.TryReplaceInterceptors(interceptors)
             : Unsupported(nameof(TryReplaceInterceptors));
+    }
 
     /// <summary>Attempts to publish a custom request timeout.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateRequestTimeout(
         this ISharpLinkClient client,
         TimeSpan timeout)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryUpdateRequestTimeoutCore(timeout)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
+        return client is ISharpLinkClientRequestTimeoutControl runtime
+            ? runtime.TryUpdateRequestTimeout(timeout)
             : Unsupported(nameof(TryUpdateRequestTimeout));
+    }
 
     /// <summary>Attempts to disable the published request-timeout policy.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryDisableRequestTimeout(this ISharpLinkClient client)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryDisableRequestTimeoutCore()
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        return client is ISharpLinkClientRequestTimeoutControl runtime
+            ? runtime.TryDisableRequestTimeout()
             : Unsupported(nameof(TryDisableRequestTimeout));
+    }
 
     /// <summary>Attempts to publish the built-in retry policy.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateRetryPolicy(
         this ISharpLinkClient client,
         ISharpLinkRetryOptions options)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryUpdateRetryPolicyCore(options)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentNullException.ThrowIfNull(options);
+        return client is ISharpLinkClientRetryControl runtime
+            ? runtime.TryUpdateRetryPolicy(SharpLinkClient.ClientRetrySettings.CopyValidated(options))
             : Unsupported(nameof(TryUpdateRetryPolicy));
+    }
 
     /// <summary>Attempts to publish a custom retry policy with default limits.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateRetryPolicy(
         this ISharpLinkClient client,
         ISharpLinkRetryPolicy policy)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryUpdateRetryPolicyCore(policy)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentNullException.ThrowIfNull(policy);
+        return client is ISharpLinkClientRetryControl runtime
+            ? runtime.TryUpdateRetryPolicy(policy)
             : Unsupported(nameof(TryUpdateRetryPolicy));
+    }
 
     /// <summary>Attempts to publish a custom retry policy with explicit limits.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateRetryPolicy(
         this ISharpLinkClient client,
         ISharpLinkRetryPolicy policy,
         ISharpLinkRetryOptions limits)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryUpdateRetryPolicyCore(policy, limits)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentNullException.ThrowIfNull(policy);
+        ArgumentNullException.ThrowIfNull(limits);
+        return client is ISharpLinkClientRetryControl runtime
+            ? runtime.TryUpdateRetryPolicy(policy, SharpLinkClient.ClientRetrySettings.CopyValidated(limits))
             : Unsupported(nameof(TryUpdateRetryPolicy));
+    }
 
     /// <summary>Attempts to disable retry publication.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryDisableRetry(this ISharpLinkClient client)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryDisableRetryCore()
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        return client is ISharpLinkClientRetryControl runtime
+            ? runtime.TryDisableRetry()
             : Unsupported(nameof(TryDisableRetry));
+    }
 
     /// <summary>Attempts to publish the complete heartbeat configuration.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeat(
         this ISharpLinkClient client,
         TimeSpan interval,
         TimeSpan timeout)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryUpdateHeartbeatCore(interval, timeout)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        SharpLinkClient.ValidateHeartbeatConfiguration(interval, timeout);
+        return client is ISharpLinkClientHeartbeatControl runtime
+            ? runtime.TryUpdateHeartbeat(interval, timeout)
             : Unsupported(nameof(TryUpdateHeartbeat));
+    }
 
     /// <summary>Attempts to publish a new heartbeat interval while retaining the current timeout.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeatInterval(
         this ISharpLinkClient client,
         TimeSpan interval)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryUpdateHeartbeatIntervalCore(interval)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(interval, TimeSpan.Zero);
+        return client is ISharpLinkClientHeartbeatControl runtime
+            ? runtime.TryUpdateHeartbeatInterval(interval)
             : Unsupported(nameof(TryUpdateHeartbeatInterval));
+    }
 
     /// <summary>Attempts to publish a new heartbeat timeout while retaining the current interval.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeatTimeout(
         this ISharpLinkClient client,
         TimeSpan timeout)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryUpdateHeartbeatTimeoutCore(timeout)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
+        return client is ISharpLinkClientHeartbeatControl runtime
+            ? runtime.TryUpdateHeartbeatTimeout(timeout)
             : Unsupported(nameof(TryUpdateHeartbeatTimeout));
+    }
 
     /// <summary>Attempts to publish the reconnect policy.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateReconnectPolicy(
         this ISharpLinkClient client,
         SharpLinkReconnectPolicy policy)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryUpdateReconnectPolicyCore(policy)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentNullException.ThrowIfNull(policy);
+        return client is ISharpLinkClientReconnectControl runtime
+            ? runtime.TryUpdateReconnectPolicy(policy)
             : Unsupported(nameof(TryUpdateReconnectPolicy));
+    }
 
     /// <summary>Attempts to publish a custom endpoint-admission policy.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateEndpointAdmissionPolicy(
         this ISharpLinkClient client,
         ISharpLinkEndpointAdmissionPolicy policy)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryUpdateEndpointAdmissionPolicyCore(policy)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentNullException.ThrowIfNull(policy);
+        return client is ISharpLinkClientEndpointAdmissionControl runtime
+            ? runtime.TryUpdateEndpointAdmissionPolicy(policy)
             : Unsupported(nameof(TryUpdateEndpointAdmissionPolicy));
+    }
 
     /// <summary>Attempts to disable custom endpoint admission.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryDisableEndpointAdmissionPolicy(this ISharpLinkClient client)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryDisableEndpointAdmissionPolicyCore()
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        return client is ISharpLinkClientEndpointAdmissionControl runtime
+            ? runtime.TryDisableEndpointAdmissionPolicy()
             : Unsupported(nameof(TryDisableEndpointAdmissionPolicy));
+    }
 
-    /// <summary>Attempts to publish the built-in circuit-breaker configuration.</summary>
+    /// <summary>Attempts to publish the endpoint circuit-breaker configuration.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateCircuitBreaker(
         this ISharpLinkClient client,
         ISharpLinkCircuitBreakerOptions options)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryUpdateCircuitBreakerCore(options)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentNullException.ThrowIfNull(options);
+        return client is ISharpLinkClientCircuitBreakerControl runtime
+            ? runtime.TryUpdateCircuitBreaker(SharpLinkCircuitBreakerOptions.CaptureValidated(options))
             : Unsupported(nameof(TryUpdateCircuitBreaker));
+    }
 
-    /// <summary>Attempts to disable the built-in circuit breaker.</summary>
+    /// <summary>Attempts to disable the endpoint circuit breaker.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryDisableCircuitBreaker(this ISharpLinkClient client)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryDisableCircuitBreakerCore()
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        return client is ISharpLinkClientCircuitBreakerControl runtime
+            ? runtime.TryDisableCircuitBreaker()
             : Unsupported(nameof(TryDisableCircuitBreaker));
+    }
 
     /// <summary>Attempts to publish the request-compression send policy.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateRequestCompressionPolicy(
         this ISharpLinkClient client,
         SharpLinkCompressionSendPolicy policy)
-        => GetRuntime(client) is { } runtime
-            ? runtime.TryUpdateRequestCompressionPolicyCore(policy)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        CompressionSendPolicySnapshot.Validate(policy);
+        return client is ISharpLinkClientRequestCompressionControl runtime
+            ? runtime.TryUpdateRequestCompressionPolicy(policy)
             : Unsupported(nameof(TryUpdateRequestCompressionPolicy));
+    }
 
     /// <summary>Attempts to publish and reconcile the response-compression preference.</summary>
     public static ValueTask<SharpLinkRuntimeConfigurationUpdateResult> TrySetResponseCompressionPreferenceAsync(
@@ -136,16 +197,10 @@ public static class SharpLinkClientRuntimeConfigurationExtensions
         bool allowResponseCompression,
         CancellationToken cancellationToken = default)
     {
-        var runtime = GetRuntime(client);
-        return runtime is null
-            ? ValueTask.FromResult(Unsupported(nameof(TrySetResponseCompressionPreferenceAsync)))
-            : runtime.TrySetResponseCompressionPreferenceCoreAsync(allowResponseCompression, cancellationToken);
-    }
-
-    private static SharpLinkClient? GetRuntime(ISharpLinkClient client)
-    {
         ArgumentNullException.ThrowIfNull(client);
-        return client as SharpLinkClient;
+        return client is ISharpLinkClientResponseCompressionPreferenceControl runtime
+            ? runtime.TrySetResponseCompressionPreferenceAsync(allowResponseCompression, cancellationToken)
+            : ValueTask.FromResult(Unsupported(nameof(TrySetResponseCompressionPreferenceAsync)));
     }
 
     private static SharpLinkRuntimeConfigurationUpdateResult Unsupported(string operation)

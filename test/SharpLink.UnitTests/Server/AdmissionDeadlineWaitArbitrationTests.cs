@@ -59,6 +59,12 @@ public class AdmissionDeadlineWaitArbitrationTests
             "disposing the first admission lease must release the final permit");
 
         await VerifyTimerArmFailureDoesNotKeepTheQueueSlotAsync();
+        foreach (var policy in new[] { "fixed", "token", "sliding" })
+        {
+            await VerifyRateArmFailureDoesNotKeepTheWaiterAsync(policy, failCreate: true);
+            await VerifyRateArmFailureDoesNotKeepTheWaiterAsync(policy, failCreate: false);
+        }
+        await VerifyRateArmFailureDoesNotKeepTheWaiterAsync("fixed", failCreate: false, keepEarlierWaiter: true);
         await VerifyClockFailuresDoNotStrandAPartitionAsync();
         await VerifyQueueDurationClockFailureDoesNotLoseAGrantedLeaseAsync();
     }
@@ -107,6 +113,93 @@ public class AdmissionDeadlineWaitArbitrationTests
                 "recovery must acquire the original permit and retire the real wait timer");
         }
         Ensure(controller.ActivePermits == 0, "recovery must return the final permit");
+    }
+
+    private static async Task VerifyRateArmFailureDoesNotKeepTheWaiterAsync(
+        string policy,
+        bool failCreate,
+        bool keepEarlierWaiter = false)
+    {
+        var provider = new FailingTimerProvider(wrapRateTimers: true);
+        var window = TimeSpan.FromSeconds(4);
+        var options = new SharpLinkAdmissionControlOptions
+        {
+            MaxQueuedCalls = 2,
+            MaxQueuedBytes = 128,
+            MaxQueueDelay = TimeSpan.FromSeconds(20)
+        };
+        switch (policy)
+        {
+            case "fixed":
+                options.Global.UseFixedWindow(rate =>
+                {
+                    rate.PermitLimit = 1;
+                    rate.Window = window;
+                });
+                break;
+            case "token":
+                options.Global.UseTokenBucket(rate =>
+                {
+                    rate.TokenLimit = 1;
+                    rate.TokensPerPeriod = 1;
+                    rate.ReplenishmentPeriod = window;
+                });
+                break;
+            default:
+                options.Global.UseSlidingWindow(rate =>
+                {
+                    rate.PermitLimit = 1;
+                    rate.Window = window;
+                    rate.SegmentsPerWindow = 2;
+                });
+                break;
+        }
+
+        await using var controller = SharpLinkAdmissionController.Create(options, [], provider);
+        var limiter = controller.GlobalRateStateForTests!;
+        var context = new SharpLinkAdmissionContext(1, 2, RpcMethodKind.Unary, "connection", null, null);
+        using var first = (await controller.AcquireAsync(
+            context, 1, allowQueue: false, CancellationToken.None)).Lease;
+        Ensure(first is not null, "the first call must consume the only permit for this rate window");
+        first!.Dispose();
+
+        Task<AdmissionDecision>? earlier = null;
+        if (keepEarlierWaiter)
+        {
+            earlier = controller.AcquireAsync(context, 32, allowQueue: true, CancellationToken.None).AsTask();
+            Ensure(!earlier.IsCompleted && limiter.WaitingCount == 1,
+                "the older waiter must remain linked when its timer is rearmed");
+        }
+
+        provider.FailNextRateArm(failCreate);
+        Exception? observed = null;
+        try
+        {
+            _ = await controller.AcquireAsync(context, 64, allowQueue: true, CancellationToken.None);
+        }
+        catch (InvalidOperationException exception)
+        {
+            observed = exception;
+        }
+
+        Ensure(ReferenceEquals(observed, provider.RateArmFailure), "the original rate timer exception must be surfaced");
+        int expected = earlier is null ? 0 : 1;
+        Ensure(limiter.WaitingCount == expected && controller.QueuedCalls == expected &&
+            controller.QueuedBytes == expected * 32 && controller.ActivePermits == 0,
+            "a failed rate arm must unlink only its own waiter and release its queue charge");
+
+        var recovery = earlier ??
+            controller.AcquireAsync(context, 32, allowQueue: true, CancellationToken.None).AsTask();
+        Ensure(!recovery.IsCompleted && limiter.WaitingCount == 1 && controller.QueuedCalls == 1,
+            "a live request must still be queued until the real replenishment");
+        provider.Advance(window);
+        using (var accepted = (await recovery.WaitAsync(TimeSpan.FromSeconds(5))).Lease)
+        {
+            Ensure(accepted is not null && limiter.WaitingCount == 0 && controller.QueuedCalls == 0 &&
+                controller.QueuedBytes == 0 && controller.ActivePermits == 1,
+                "the real queued request must receive the first available grant and release its queue charge");
+        }
+        Ensure(controller.ActivePermits == 0, "the recovered grant must drain");
     }
 
     private static async Task VerifyClockFailuresDoNotStrandAPartitionAsync()
@@ -288,15 +381,18 @@ public class AdmissionDeadlineWaitArbitrationTests
         }
     }
 
-    private sealed class FailingTimerProvider : TimeProvider
+    private sealed class FailingTimerProvider(bool wrapRateTimers = false) : TimeProvider
     {
         private readonly ManualTimeProvider _clock = new();
         private int _failNextArm;
+        private int _rateArmFault;
         private int _clockFailuresRemaining;
         internal InvalidOperationException InitializationFailure { get; } = new("queue initialization clock failure");
         internal InvalidOperationException CleanupFailure { get; } = new("partition cleanup clock failure");
         internal InvalidOperationException Failure { get; } = new("queue timer factory failure");
+        internal InvalidOperationException RateArmFailure { get; } = new("limiter timer arm failure");
         internal int ActiveTimers => _clock.ActiveTimerCount;
+        internal void FailNextRateArm(bool create) => Volatile.Write(ref _rateArmFault, create ? 1 : 2);
         internal void FailNextArm() => Volatile.Write(ref _failNextArm, 1);
         internal Action? BeforeTimestampRead { get; set; }
         public override long TimestampFrequency => _clock.TimestampFrequency;
@@ -317,9 +413,29 @@ public class AdmissionDeadlineWaitArbitrationTests
         }
         public override DateTimeOffset GetUtcNow() => _clock.GetUtcNow();
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
-            => Interlocked.Exchange(ref _failNextArm, 0) != 0
-                ? throw Failure
-                : _clock.CreateTimer(callback, state, dueTime, period);
+        {
+            if (Interlocked.Exchange(ref _failNextArm, 0) != 0)
+                throw Failure;
+            if (!wrapRateTimers || dueTime != Timeout.InfiniteTimeSpan)
+                return _clock.CreateTimer(callback, state, dueTime, period);
+            if (Interlocked.CompareExchange(ref _rateArmFault, 0, 1) == 1)
+                throw RateArmFailure;
+            return new FaultingRateTimer(this, _clock.CreateTimer(callback, state, dueTime, period));
+        }
+
+        private sealed class FaultingRateTimer(FailingTimerProvider owner, ITimer timer) : ITimer
+        {
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                if (dueTime != Timeout.InfiniteTimeSpan &&
+                    Interlocked.CompareExchange(ref owner._rateArmFault, 0, 2) == 2)
+                    throw owner.RateArmFailure;
+                return timer.Change(dueTime, period);
+            }
+
+            public void Dispose() => timer.Dispose();
+            public ValueTask DisposeAsync() => timer.DisposeAsync();
+        }
     }
 
     private static void Ensure(bool condition, string message)

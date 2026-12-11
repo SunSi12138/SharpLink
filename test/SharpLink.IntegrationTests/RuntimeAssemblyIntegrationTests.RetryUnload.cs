@@ -30,13 +30,13 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         DynamicHarness harness, string mode)
     {
         var client = (SharpLinkClient)harness.Client;
-        client.UpdateRetryPolicy(new SharpLinkRetryOptions
+        client.TryUpdateRetryPolicy(new SharpLinkRetryOptions
         {
             MaxAttempts = 2,
             InitialBackoff = TimeSpan.Zero,
             MaxBackoff = TimeSpan.Zero,
             JitterRatio = 0
-        });
+        }).RequirePublished();
         Ensure(client.GetRetryPolicySnapshot().Kind == SharpLinkRetryPolicyKind.BuiltIn,
             "R01 collectible fixture must enable built-in retry");
         using var plugin = PluginBundle.Load($"retry-unload-{mode}");
@@ -84,7 +84,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
         var interceptor = useInterceptor ? new RetryCollectibleClientInterceptor() : null;
         if (interceptor is not null)
-            harness.Client.ReplaceInterceptors([interceptor]);
+            harness.Client.TryReplaceInterceptors([interceptor]).RequirePublished();
 
         var tracked = CapturePluginRuntimeObjects(harness.Client, plugin.ContractAssembly);
         tracked.Add("RetryGeneratedProxy", proxy);
@@ -120,8 +120,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         finally
         {
             if (interceptor is not null)
-                harness.Client.ReplaceInterceptors([]);
-            harness.Server.ReplaceInterceptors([]);
+                harness.Client.TryReplaceInterceptors([]).RequirePublished();
+            harness.Server.TryReplaceInterceptors([]).RequirePublished();
         }
 
         EnsureUnregisterReleased(await harness.Server.UnregisterAssemblyAsync(
@@ -139,7 +139,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         TrackedWeakReferences tracked, bool failFirst)
     {
         var hold = new RetryCollectibleServerInterceptor(failFirst);
-        harness.Server.ReplaceInterceptors([hold]);
+        harness.Server.TryReplaceInterceptors([hold]).RequirePublished();
         // Use the actual generated ValueTask<T>. Convert once to Task after proving
         // it is pending; Result below reads the completed Task, not the pooled source.
         var valueTask = method.Invoke(proxy, [payload, CancellationToken.None])!;
@@ -153,7 +153,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         finally
         {
             // Retire the server generation while the second/only attempt is pending.
-            try { harness.Server.ReplaceInterceptors([]); }
+            try { harness.Server.TryReplaceInterceptors([]).RequirePublished(); }
             finally { hold.Pending.Release.TrySetResult(); }
         }
 

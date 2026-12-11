@@ -18,12 +18,15 @@ internal sealed partial class SharpLinkClient
             long? failureEndpointKey);
         ValueTask ConnectAsync(CancellationToken cancellationToken);
         void BeginStop();
-        ClientConnection GetReadyConnection(
+        // A null result is permitted only when the Retry caller explicitly accepts a
+        // policy-only denial and no candidate acquired a lease or reserved a connection.
+        ClientConnection? GetReadyConnection(
             RpcMethodDescriptor? method,
             scoped Span<EndpointRetrySelectionState> retrySelection,
             AttemptOutcomeState? attemptOutcome,
             bool reserveCall = true,
-            NStudyPreparedSite? prepared = null);
+            NStudyPreparedSite? prepared = null,
+            bool deferAdmissionDenial = false);
         bool TryGetEndpointCandidate(ClientConnection connection, out SharpLinkEndpointCandidate candidate);
         void HandleConnectionFailure(ClientConnection connection, Exception exception);
         void MarkConnectionDraining(ClientConnection connection);
@@ -35,6 +38,9 @@ internal sealed partial class SharpLinkClient
         ValueTask StopAsync();
         ValueTask DisposeResourcesAsync();
     }
+
+    private static SharpLinkException CreateUnadmittedClusterException()
+        => new(SharpLinkErrorCode.Unavailable, "No SharpLink endpoint connection is ready.");
 
     /// <summary>Keeps the endpoint exclusion mask in the logical retry loop across attempts.</summary>
     private struct EndpointRetrySelectionState

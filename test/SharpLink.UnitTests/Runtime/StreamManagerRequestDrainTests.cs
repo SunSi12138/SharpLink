@@ -44,7 +44,7 @@ public sealed class StreamManagerRequestDrainTests
         try
         {
             await acquired.Task.WaitAsync(CoordinationTimeout);
-            manager.CompleteRequestStreams(requestId, new OperationCanceledException("admission rejected"));
+            manager.CompleteRequestStreams(requestId, SharpLinkErrorCode.ResourceExhausted, "admission rejected");
             flow.CompleteSendStream(requestId, streamId);
             Ensure(terminals == 0 && manager.ActiveStreamCount == 0,
                 "rejection closes routing now but cannot publish receive terminal ahead of the acquired frame");
@@ -55,6 +55,34 @@ public sealed class StreamManagerRequestDrainTests
         Ensure(terminals == 1 && flow.SendConnectionCredit == window &&
             flow.RetainedReceiveStreamCount == 0 && flow.RetainedSendStreamCount == 0,
             "the last lease returns the below-threshold byte and retires both flow states");
+
+        VerifyRequestLocalRejectionError();
+    }
+
+    private static void VerifyRequestLocalRejectionError()
+    {
+        const string message = "Call ended before stream admission completed.";
+        var manager = new StreamManager();
+        var first = new RecordingDispatcher();
+        var sibling = new RecordingDispatcher();
+        var other = new RecordingDispatcher();
+        manager.Register(703, 1, first);
+        manager.Register(703, 2, sibling);
+        manager.Register(704, 1, other);
+
+        manager.CompleteRequestStreams(703, SharpLinkErrorCode.ResourceExhausted, message);
+        Ensure(first.Error is SharpLinkException original &&
+            original.Code == SharpLinkErrorCode.ResourceExhausted &&
+            original.DetailCode == SharpLinkErrorDetails.Unspecified && original.Message == message &&
+            ReferenceEquals(original, sibling.Error) && other.CompleteCount == 0 &&
+            manager.ActiveStreamCount == 1, "all and only streams from this request receive the same error");
+
+        manager.CompleteRequestStreams(704, SharpLinkErrorCode.ResourceExhausted, message);
+        manager.CompleteRequestStreams(703, SharpLinkErrorCode.ResourceExhausted, message);
+        Ensure(other.Error is SharpLinkException { Code: SharpLinkErrorCode.ResourceExhausted, Message: message } &&
+               !ReferenceEquals(first.Error, other.Error) && manager.ActiveStreamCount == 0 &&
+               first.CompleteCount == 1 && sibling.CompleteCount == 1 && other.CompleteCount == 1,
+            "the next request receives its own error and a drained request cannot be completed again");
     }
 
     [Test]
@@ -123,6 +151,7 @@ public sealed class StreamManagerRequestDrainTests
     private sealed class RecordingDispatcher : IStreamDispatcher
     {
         public int CompleteCount { get; private set; }
+        public Exception? Error { get; private set; }
 
         public ValueTask DispatchAsync(ReadOnlySequence<byte> payload)
         {
@@ -135,7 +164,7 @@ public sealed class StreamManagerRequestDrainTests
 
         public void Complete(Exception? exception)
         {
-            _ = exception;
+            Error = exception;
             CompleteCount++;
         }
     }

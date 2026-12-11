@@ -92,22 +92,13 @@
       "reason": "Emit the same exact v4 identity as the runtime; do not accept generated assemblies from the reserved drafts."
     },
     {
-      "name": "Diagnostic snapshot",
+      "name": "Diagnostic snapshot and support export",
       "path": "src/SharpLink.Client/SharpLinkClientSupportSnapshot.cs",
       "pattern": "CurrentSchemaVersion = (\\d+);",
       "published": 1,
-      "current": 1,
-      "policy": "unchanged",
-      "reason": "Unchanged from the published 2.0.3 release."
-    },
-    {
-      "name": "Support export",
-      "path": "src/SharpLink.Client/SharpLinkClient.SupportSnapshot.cs",
-      "pattern": "SupportSnapshotSchemaVersion = (\\d+);",
-      "published": 1,
-      "current": 1,
-      "policy": "unchanged",
-      "reason": "Unchanged from the published 2.0.3 release."
+      "current": 2,
+      "policy": "increment",
+      "reason": "3.0 removes top-level connectionState and uses readiness.clusterState in place of readiness.state; the released 2.0.3 schema 1 cannot describe this new JSON shape."
     },
     {
       "name": "Formal performance report",

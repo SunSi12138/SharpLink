@@ -46,6 +46,28 @@ internal static class ServerRequestEnvelopeReader
         int maxMetadataBytes,
         TimeProvider timeProvider,
         RpcDeadline resolvedDeadline = default)
+        => ReadCore(session, payload, flags, maxMetadataBytes, timeProvider, resolvedDeadline, retainedMetadata: null);
+
+    // The admission buffer is an exact copy of a frame this reader already
+    // validated. Only share the immutable snapshot; read all slices from the copy.
+    internal static ServerRequestEnvelope ReadRetainedAdmissionCopy(
+        RpcSession session,
+        ReadOnlySequence<byte> payload,
+        ProtocolV2FrameFlags flags,
+        int maxMetadataBytes,
+        TimeProvider timeProvider,
+        RpcDeadline resolvedDeadline,
+        SharpLinkMetadata? retainedMetadata)
+        => ReadCore(session, payload, flags, maxMetadataBytes, timeProvider, resolvedDeadline, retainedMetadata);
+
+    private static ServerRequestEnvelope ReadCore(
+        RpcSession session,
+        ReadOnlySequence<byte> payload,
+        ProtocolV2FrameFlags flags,
+        int maxMetadataBytes,
+        TimeProvider timeProvider,
+        RpcDeadline resolvedDeadline,
+        SharpLinkMetadata? retainedMetadata)
     {
         ArgumentNullException.ThrowIfNull(timeProvider);
         var reader = new SequenceReader<byte>(payload);
@@ -93,7 +115,7 @@ internal static class ServerRequestEnvelopeReader
                     ProtocolViolationReason.MalformedFrame,
                     "Request metadata length is invalid.");
             }
-            metadata = ProtocolV2PayloadCodec.ReadMetadata(
+            metadata = retainedMetadata ?? ProtocolV2PayloadCodec.ReadMetadata(
                 reader.Sequence.Slice(reader.Position, metadataLength));
             reader.Advance(metadataLength);
         }

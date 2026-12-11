@@ -131,7 +131,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
             // Exercise ordinary application error mapping without interceptor
             // context. The original streaming call supplies its own method facts.
-            server.ReplaceInterceptors([]);
+            server.TryReplaceInterceptors([]).RequirePublished();
             Ensure(await a.MeasureAsync([17, 18], ct) == 19 && count.Invocations(methodId) == 2 &&
                    count.PreparedCount == cold && recorder.Visits(methodId) == 1,
                 "direct and intercepted calls reach the same prepared method without a legacy ID dispatch");
