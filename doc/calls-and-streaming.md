@@ -17,10 +17,14 @@ Runtime 将选中的 `Timeout` 解析为进程本地、基于 monotonic clock �
 - **只读取本次请求的信息**：使用 `SharpLinkCallContextValue context = default`。例如
   `ValueTask<int> Lookup(int id, SharpLinkCallContextValue context = default)`，调用方仍写
   `service.Lookup(id)`。服务端从值中读取 `SessionId`、`Authentication` 和 `Metadata`，也可以把它显式交给下层代码，不要求下层读取 `Current`。
-- **确实依赖 ambient 上下文**：使用 `SharpLinkCallContextSnapshot? context = null`。它显式要求框架在服务执行时提供可保留快照，并安装调用作用域，使下层能通过 `SharpLinkCallContext.Current` 读取。同一调用里不同时声明两种注入参数。
+- **确实依赖 ambient 上下文**：使用 `SharpLinkCallContextSnapshot? context = null`。它显式要求框架在服务执行时提供快照，并安装调用作用域，使下层能通过 `SharpLinkCallContext.Current` 读取。同一调用里不同时声明两种注入参数。
 - **兼容现有 ambient 读取方**：`SharpLinkCallContext.Current` 是只读、可为空的当前执行上下文入口，不是所有服务方法都有的全局状态。没有 ambient 需求的调用可能不安装它；配置、调用路径或既有 middleware 也可能使它存在。显式值不保证 `Current` 一定为空，因此只读取字段的代码应使用收到的值，不要回退到 `Current`。
 
-两种注入参数都只在服务端绑定，不是 wire payload；Client 只能省略参数或传默认占位值，不能伪造服务端身份或 metadata。值与快照都可跨 `await` 并在返回后保留，不借用活动连接或可复用调用槽。无期限且无 metadata 的调用可能复用同一连接的快照，不要以对象引用当作 RPC 标识。作用域退出会恢复调用者原来的 `Current`；若应用显式保留快照或让后台工作捕获了 `ExecutionContext`，作用域退出不会撤销已捕获的引用。独立后台工作不应假设捕获的上下文仍代表活动 RPC。
+两种注入参数都只在服务端绑定，不是 wire payload；Client 只能省略参数或传默认占位值，不能伪造服务端身份或 metadata。显式值和普通快照可以跨 `await`、在调用返回后保留；它们不借用活动连接或可复用调用槽。无期限且无 metadata 的调用可能复用同一连接的普通快照，不要以对象引用当作 RPC 标识。
+
+**旧 Server 拦截器例外。** 使用旧 `ISharpLinkServerInterceptor` 时，`Current` 和注入的 `SharpLinkCallContextSnapshot` 可能指向同一个 `SharpLinkServerInvocationContext`。这是调用期间借用的拦截器上下文，不要在对应调用返回后保留，也不要通过转换成基类来延长它的使用期。需要留存信息时，请复制会话标识、鉴权信息和 metadata，或使用显式值。仅启用新的泛型拦截器不会改用这种旧上下文。
+
+作用域退出会恢复此前的 `Current`。若后台工作捕获了 `ExecutionContext`，退出不会撤销已捕获的引用，独立后台工作不应把它当成仍在执行的 RPC。普通快照与显式值不直接持有动态服务、生成的派发对象或模块租约；应用捕获的对象、自定义时钟以及旧调用上下文保留的拦截器链或异常仍可能保留模块引用。保留上下文不保证可回收模块已卸载。
 
 需要从显式值发起子 Unary 时，预先准备目标 `IRpcContractChannel`，并预先绑定目标方法描述和 codecs。
 每次调用时传入本次父值，不重新 Prepare：
