@@ -8,6 +8,8 @@ public readonly record struct RpcGeneratedPreparedMethod(
     public bool CanOmitCallContext { get; init; }
     /// <summary>The generated body reads immutable invocation facts by value.</summary>
     public bool UsesCallContextValue { get; init; }
+    /// <summary>The generated body can run the instance-wide typed chain for this RPC shape.</summary>
+    public bool SupportsUnaryInterception { get; init; }
 }
 
 /// <summary>Runs an already-selected generated body using the registration's bound Codecs.</summary>
@@ -19,11 +21,53 @@ public delegate ValueTask RpcGeneratedMethodExecutor(object service, IRpcGenerat
 public readonly struct RpcGeneratedEntryDeadline
 {
     private readonly SharpLinkCallContextValue _value;
+    internal RpcGeneratedUnaryInterceptors? TypedInterceptors { get; }
 
     internal RpcGeneratedEntryDeadline(RpcDeadline deadline, TimeProvider clock)
         : this(new SharpLinkCallContextValue(null, null, null, deadline, clock)) { }
 
-    internal RpcGeneratedEntryDeadline(in SharpLinkCallContextValue value) => _value = value;
+    internal RpcGeneratedEntryDeadline(in SharpLinkCallContextValue value, RpcGeneratedUnaryInterceptors? interceptors = null)
+        => (_value, TypedInterceptors) = (value, interceptors);
+
+    internal RpcGeneratedEntryDeadline WithTypedInterceptors(RpcGeneratedUnaryInterceptors? interceptors)
+        => new(in _value, interceptors);
+
+    /// <summary>Whether this invocation captured an instance-wide typed interceptor chain.</summary>
+    public bool HasTypedInterceptors => TypedInterceptors is not null;
+
+    /// <summary>Whether a whole-call interceptor may run for this RPC shape.</summary>
+    public bool HasTypedCallInterceptors(in RpcMethodDescriptor method)
+        => TypedInterceptors is { } chain && chain.HasCallInterceptors(in method);
+
+    /// <summary>Whether a stage in the captured generation matches the projected request and result types.</summary>
+    public bool HasTypedCallInterceptors<TRequest, TResponse>(in RpcMethodDescriptor method)
+        => TypedInterceptors is { } chain && chain.HasCallInterceptors<TRequest, TResponse>(in method);
+
+    /// <summary>Applies the captured request-item configuration at the generated handler boundary.</summary>
+    public IAsyncEnumerable<T> InterceptRequestMessages<T>(IAsyncEnumerable<T> source, in RpcMethodDescriptor method,
+        CancellationToken cancellationToken, bool payloadNullable)
+        => TypedInterceptors is { HasRequestMessages: true } chain
+            ? chain.InterceptRequestMessages(source,
+                new SharpLinkUnaryCallContext(method, GetCallContextValue(), cancellationToken), payloadNullable)
+            : source;
+
+    /// <summary>Applies the captured response-item configuration before the original send pump.</summary>
+    public IAsyncEnumerable<T> InterceptResponseMessages<T>(IAsyncEnumerable<T> source, in RpcMethodDescriptor method,
+        CancellationToken cancellationToken)
+        => TypedInterceptors is { HasResponseMessages: true } chain
+            ? chain.InterceptResponseMessages(source, new SharpLinkUnaryCallContext(method, GetCallContextValue(), cancellationToken))
+            : source;
+
+    /// <summary>Pumps the intercepted result using the original generated writer and stream owner.</summary>
+    public async ValueTask PumpInterceptedOutputAsync<T>(ValueTask<IAsyncEnumerable<T>> pending,
+        IRpcGeneratedServerBridge bridge, long requestId, IRpcCodec<T> codec, RpcMethodDescriptor method,
+        CancellationToken cancellationToken)
+    {
+        var source = await pending.ConfigureAwait(false) ??
+            throw new SharpLinkException(SharpLinkErrorCode.Internal, "An intercepted RPC output stream was null.");
+        var stream = InterceptResponseMessages(source, in method, cancellationToken);
+        await bridge.PumpOutboundStreamAsync(requestId, 0, stream, codec, method, cancellationToken).ConfigureAwait(false);
+    }
 
     internal SharpLinkAuthenticationContext? Authentication => _value.Authentication;
 

@@ -295,7 +295,7 @@ public sealed partial class DynamicEndpointIntegrationTests
             Ensure(readinessFailure.Code == SharpLinkErrorCode.ConnectionClosed,
                 "dynamic readiness must map the joined Connect shutdown result to ConnectionClosed");
             await stop.WaitAsync(TimeSpan.FromSeconds(2));
-            Ensure(((SharpLinkClient)client).State == SharpLinkConnectionState.Stopped,
+            Ensure(client.ClusterState == SharpLinkClusterState.Stopped,
                 "dynamic cluster must stop after the initial connect worker exits");
         }
         finally
@@ -558,7 +558,7 @@ public sealed partial class DynamicEndpointIntegrationTests
 
     private static void EnsureReadiness(
         SharpLinkClientReadinessSnapshot actual,
-        SharpLinkConnectionState state,
+        SharpLinkClusterState state,
         int activeEndpoints,
         int readyEndpoints,
         int readyConnections,

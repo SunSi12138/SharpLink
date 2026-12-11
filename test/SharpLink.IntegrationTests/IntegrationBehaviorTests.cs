@@ -170,7 +170,7 @@ public partial class IntegrationBehaviorTests
             }
             server = ServerLifecycleResourceInspector.Capture(harness.Server);
         }
-        Ensure(harness.Client.State == SharpLinkConnectionState.Stopped,
+        Ensure(harness.Client.ClusterState == SharpLinkClusterState.Stopped,
             $"{scenario}: client stopped within the bound");
         Ensure(harness.Server.HealthStatus == SharpLinkHealthStatus.Unhealthy,
             $"{scenario}: server stopped within the bound");
