@@ -1,0 +1,36 @@
+name: isolated-pr1178 immutable attempt tag ids across actual Retry
+on:
+  push:
+    branches: [validation/pr1178-immutable-retry-id-witness]
+permissions:
+  contents: read
+jobs:
+  immutable-ids:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Exact current registered retry twice; mutate only the logical span's tags between attempts
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -z "$(git diff dc630b30da7ee5bc49576b398b4b934038a906bb --name-only -- src)"
+          cp eng/testing/tmp-pr1178-immutable-retry/ImmutableRetryTagWitness.cs test/SharpLink.Benchmarks/
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("test/SharpLink.Benchmarks/Program.cs")
+          code=p.read_text()
+          head="public static async Task Main(string[] args)\n    {"
+          assert code.count(head)==1
+          p.write_text(code.replace(head,head+"""
+                  if (args is ["--immutable-retry-tags"])
+                  {
+                      await ImmutableRetryTagWitness.Run();
+                      return;
+                  }
+          """))
+          PY
+          dotnet run --project test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -f net10.0 -c Release -- --immutable-retry-tags
