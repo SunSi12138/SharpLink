@@ -9,7 +9,9 @@ public class RpcMethodDescriptorTests
     public async Task GeneratedMethodDescriptorShouldUseInvocationAsTheOnlySourceOfMethodFacts()
     {
         var invocation = new RpcMethodDescriptor(11, 22, RpcMethodKind.Unary, true, false, true, TimeSpan.FromTicks(-17))
-            { SupportsCancellation = true };
+        {
+            SupportsCancellation = true
+        };
         var original = new SharpLinkGeneratedMethodDescriptor("Call", "request", "response", "fingerprint", invocation);
         var adjusted = original with
         {
