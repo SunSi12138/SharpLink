@@ -531,6 +531,14 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                 count, _global, contract, method);
         }
 
+        // Only one already-owned nonempty static slice can be borrowed with the raw pin.
+        var prefix = method is { SlotCount: > 0 } ? method :
+            contract is { SlotCount: > 0 } ? contract : _global;
+        var partitionSlotCount = partition.Runtime.SlotCount;
+        if (partitionSlotCount > 0 && prefix is { SlotCount: > 0 } &&
+            prefix.SlotCount == count - partitionSlotCount)
+            return prefix.CreateMixedPartitionRequest(partition);
+
         var slots = count == 0 ? Array.Empty<AdmissionLimiterSlot>() : new AdmissionLimiterSlot[count];
         count = 0;
         _global?.AppendTo(slots, ref count);
@@ -658,7 +666,7 @@ internal sealed class AdmissionRequest(
     private AdmissionPartitionRuntimeGeneration? _partition = partition;
     private RateLimitLease?[]? _retainedLeases;
     private readonly bool _tracksConcurrencyTargetVersion =
-        slotCount > 1 && HasMultipleVersionedConcurrencySlots(slots, slotCount);
+        slotCount > 1 && HasMultipleVersionedConcurrencySlots(slots, slotCount, partition);
 
     internal bool HasSingleSlot => slotCount == 1;
 
@@ -710,10 +718,11 @@ internal sealed class AdmissionRequest(
         {
             for (var index = 0; index < slotCount; index++)
             {
-                if (!ReferenceEquals(slots[index].Limiter, currentSuppliedLimiter))
+                ref readonly var descriptor = ref GetSlot(slots, _partition, index);
+                if (!ReferenceEquals(descriptor.Limiter, currentSuppliedLimiter))
                     continue;
                 suppliedIndex = index;
-                if (slots[index].RetainOnFailure)
+                if (descriptor.RetainOnFailure)
                 {
                     try
                     {
@@ -756,10 +765,11 @@ internal sealed class AdmissionRequest(
             failedSlot = default;
             for (var index = 0; index < slotCount; index++)
             {
+                ref readonly var descriptor = ref GetSlot(slots, _partition, index);
                 var lease = retainedLeases?[index] ??
                     (index == suppliedIndex && currentSuppliedLease is not null
                         ? currentSuppliedLease
-                        : slots[index].Limiter.AttemptAcquire(1));
+                        : descriptor.Limiter.AttemptAcquire(1));
 
                 if (!lease.IsAcquired)
                 {
@@ -773,7 +783,7 @@ internal sealed class AdmissionRequest(
                         currentSuppliedLease.Dispose();
                     }
                     failedIndex = index;
-                    failedSlot = slots[index];
+                    failedSlot = descriptor;
                     break;
                 }
 
@@ -792,7 +802,7 @@ internal sealed class AdmissionRequest(
                 }
                 leases[index] = lease;
                 // Keep a rate receipt only if another slot or a target change could roll back this attempt.
-                if (slots[index].RetainOnFailure && (index + 1 < slotCount || _tracksConcurrencyTargetVersion))
+                if (descriptor.RetainOnFailure && (index + 1 < slotCount || _tracksConcurrencyTargetVersion))
                 {
                     try
                     {
@@ -972,14 +982,25 @@ internal sealed class AdmissionRequest(
         private RateLimitLease? _first;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ref readonly AdmissionLimiterSlot GetSlot(
+        AdmissionLimiterSlot[] slots, AdmissionPartitionRuntimeGeneration? partition, int index)
+    {
+        if ((uint)index < (uint)slots.Length)
+            return ref slots[index];
+
+        // Only a mixed borrowed request extends beyond the prefix, and it owns
+        // the physical pin until the last use of its descriptors.
+        return ref partition!.Runtime.GetBorrowedSlot(index - slots.Length);
+    }
+
     private static bool HasMultipleVersionedConcurrencySlots(
-        AdmissionLimiterSlot[] slots,
-        int slotCount)
+        AdmissionLimiterSlot[] slots, int slotCount, AdmissionPartitionRuntimeGeneration? partition)
     {
         var count = 0;
         for (var index = 0; index < slotCount; index++)
         {
-            if (slots[index].Limiter is not ResizableConcurrencyState { TracksTargetVersion: true })
+            if (GetSlot(slots, partition, index).Limiter is not ResizableConcurrencyState { TracksTargetVersion: true })
                 continue;
             if (++count > 1)
                 return true;
@@ -1028,6 +1049,12 @@ internal partial class AdmissionRuleRuntime : IDisposable
     // The captured generation owns the descriptors; the request still owns its leases.
     internal AdmissionRequest CreatePartitionRequest(AdmissionPartitionRuntimeGeneration partition)
         => new(_slots, _slots.Length, partition);
+
+    internal AdmissionRequest CreateMixedPartitionRequest(AdmissionPartitionRuntimeGeneration partition)
+        => new(_slots, _slots.Length + partition.Runtime.SlotCount, partition);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal ref readonly AdmissionLimiterSlot GetBorrowedSlot(int index) => ref _slots[index];
 
     internal ResizableConcurrencyState? ConcurrencyState { get; }
 
