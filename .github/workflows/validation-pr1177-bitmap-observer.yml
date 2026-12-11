@@ -1,0 +1,70 @@
+name: Temporary PR 1177 bitmap observer ownership and c64
+on:
+  push:
+    branches: [validation/pr1177-bitmap-owner-e4cf5c21]
+permissions:
+  contents: read
+jobs:
+  same-machine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      STOCK: 8d6f4c7746db337c931378b8f25c4a0fa2c0b004
+      CANDIDATE: e4cf5c214f732131c1d87c12cb5a8995f66dcd26
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Prove physical observer reuse before public await and preserve total Retry ownership
+        run: |
+          set -euo pipefail
+          git diff --exit-code "$CANDIDATE" -- src
+          dotnet build test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -f net10.0 -c Release
+          dotnet run -c Release -f net10.0 --no-build --project test/SharpLink.UnitTests -- --treenode-filter "/*/*/SharpLinkClientRuntimeEndpointAdmissionTests/*"
+          dotnet run -c Release -f net10.0 --no-build --project test/SharpLink.UnitTests -- --treenode-filter "/*/*/SharpLinkClientRuntimeRetryPolicyTests/*"
+          bash eng/check-maintainability.sh
+      - name: Build exact stock and candidate with the same temporary fixture
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/endpoint-observer-evidence"
+          mkdir -p "$out"
+          { echo "$STOCK $CANDIDATE"; uname -a; lscpu; dotnet --list-runtimes; } > "$out/host.txt"
+          git worktree add --detach "$RUNNER_TEMP/product-A" "$STOCK"
+          git worktree add --detach "$RUNNER_TEMP/product-B" "$CANDIDATE"
+          for arm in A B; do
+            tree="$RUNNER_TEMP/product-$arm"
+            proj="$tree/test/SharpLink.Benchmarks"
+            cp eng/perf/tmp-pr1177-observer/EndpointObserverPaired.cs "$proj/"
+            python3 - "$proj/Program.cs" <<'PY'
+          import sys
+          import pathlib
+          p = pathlib.Path(sys.argv[1])
+          s = p.read_text()
+          old = "public static async Task Main(string[] args)\n    {"
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, old + """
+                  if (args is ["--validate-endpoint-observer", ..])
+                  {
+                      await EndpointObserverPaired.RunAsync(args[1..]);
+                      return;
+                  }
+          """))
+          PY
+            (cd "$tree" && dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -f net10.0 -c Release)
+          done
+      - name: Same runner c64, beyond existing 32 retained observers
+        run: |
+          set -euo pipefail
+          python3 eng/perf/tmp-pr1177-observer/run_paired.py \
+            --stock "$RUNNER_TEMP/product-A/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" \
+            --candidate "$RUNNER_TEMP/product-B/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" \
+            --output "$RUNNER_TEMP/endpoint-observer-evidence"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: pr1177-bitmap-c64-same-runner
+          path: ${{ runner.temp }}/endpoint-observer-evidence
+          retention-days: 14

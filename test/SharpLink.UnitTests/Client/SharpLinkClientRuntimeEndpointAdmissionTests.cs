@@ -141,6 +141,88 @@ public sealed class SharpLinkClientRuntimeEndpointAdmissionTests
             "Stop closes both endpoint-admission writers without changing the current generation");
     }
 
+    [Test]
+    public async Task Temporary1177PhysicalReturnDoesNotWaitForPublicConsumption()
+    {
+        const int count = 40; // Exhausts the bitmap and exercises the unpooled fallback.
+        var transport = new TestClientTransportFactory();
+        var oldPolicy = new RecordingAdmissionPolicy(71);
+        var nextPolicy = new RecordingAdmissionPolicy(72);
+        await using var client = ClientBuilderTestHelper.BuildEndpoint(
+            Endpoint("runtime-admission-bitmap", 5051),
+            transport,
+            builder => builder.UseEndpointAdmission(oldPolicy));
+        await client.ConnectAsync();
+        var site = await ClientInvokerTestHelper.PrepareAsync(client, transport);
+
+        using var cancel = new CancellationTokenSource();
+        var firstValues = new ValueTask<int>[count];
+        var firstIds = new long[count];
+        for (var i = 0; i < count; i++)
+        {
+            firstValues[i] = ClientInvokerTestHelper.InvokeUnaryAsync(client, site,
+                cancellationToken: i == 0 ? cancel.Token : CancellationToken.None);
+            var frame = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
+            firstIds[i] = unchecked((long)frame.RequestId);
+        }
+
+        const System.Reflection.BindingFlags nonPublicInstance =
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var field = typeof(SharpLinkClient).GetField("_retryAttemptOutcomes", nonPublicInstance)!;
+        var pool = field.GetValue(client)!;
+        var free = pool.GetType().GetField("_free", nonPublicInstance)!;
+        Ensure((int)free.GetValue(pool)! == 0 && oldPolicy.AcquireCount == count,
+            "32 physical holds exhaust the pool, and all 40 calls still acquire");
+        Ensure(oldPolicy.ReportCount == 0, "nothing has completed before the transport reply");
+
+        client.TryUpdateEndpointAdmissionPolicy(nextPolicy).RequirePublished();
+        cancel.Cancel();
+        for (var i = 1; i < count; i++)
+            await transport.Connection.InjectInt32ResponseAsync(firstIds[i], 100 + i);
+        await WaitForReturnsAsync(oldPolicy, pool, free);
+        Ensure(nextPolicy.ReportCount == 0 && oldPolicy.LastReportedToken == 71,
+            "all earlier outcomes report to their original generation before return");
+
+        // No first ValueTask has been consumed. Fill all slots again before reading even one.
+        var laterValues = new ValueTask<int>[count];
+        var laterIds = new long[count];
+        for (var i = 0; i < count; i++)
+        {
+            laterValues[i] = ClientInvokerTestHelper.InvokeUnaryAsync(client, site);
+            var frame = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
+            laterIds[i] = unchecked((long)frame.RequestId);
+        }
+        Ensure((int)free.GetValue(pool)! == 0 && nextPolicy.AcquireCount == count,
+            "the original retained slots must all be reusable while old handles stay unread");
+        Ensure(await firstValues[3] == 103, "a late read must still see its own physical result");
+        try
+        {
+            _ = await firstValues[0];
+            throw new InvalidOperationException("cancelled physical request was successful");
+        }
+        catch (OperationCanceledException exception)
+        {
+            Ensure(exception.CancellationToken == cancel.Token,
+                "the old public result must preserve the original caller token after slot reuse");
+        }
+
+        for (var i = 0; i < count; i++)
+            await transport.Connection.InjectInt32ResponseAsync(laterIds[i], 1_000 + i);
+        await WaitForReturnsAsync(nextPolicy, pool, free);
+        Ensure(await laterValues[7] == 1_007, "the replacement result stays separate");
+        Ensure(oldPolicy.ReportCount == count && nextPolicy.ReportCount == count &&
+               nextPolicy.LastReportedToken == 72, "each physical generation reported once");
+        // Deliberately leave the remaining public ValueTasks unread.
+
+        async Task WaitForReturnsAsync(RecordingAdmissionPolicy policy,
+            object owner, System.Reflection.FieldInfo freeSlots)
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (policy.ReportCount != count || (int)freeSlots.GetValue(owner)! != -1)
+                await Task.Delay(1, timeout.Token);
+        }
+    }
+
     private sealed class RecordingAdmissionPolicy(long token) : ISharpLinkEndpointAdmissionPolicy
     {
         private readonly TaskCompletionSource _reported =
