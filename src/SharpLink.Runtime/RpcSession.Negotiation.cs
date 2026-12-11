@@ -171,9 +171,7 @@ internal sealed partial class RpcSession
                 SharpLinkErrorCode.Unavailable,
                 "The connection is draining and cannot start a new request.");
         }
-        throw new SharpLinkException(
-            SharpLinkErrorCode.ProtocolViolation,
-            $"Frame {frameType} is not allowed while the session is {phase}.");
+        throw new OutboundFramePhaseException(phase, frameType);
     }
 
     private void TransitionProtocolPhase(
@@ -228,4 +226,13 @@ internal sealed partial class RpcSession
             }
         }
     }
+}
+
+internal sealed class OutboundFramePhaseException(
+    RpcSessionProtocolPhase phase, ProtocolV2FrameType frameType)
+    : SharpLinkException(SharpLinkErrorCode.ProtocolViolation,
+        $"Frame {frameType} is not allowed while the session is {phase}.")
+{
+    internal RpcSessionProtocolPhase Phase { get; } = phase;
+    internal ProtocolV2FrameType FrameType { get; } = frameType;
 }

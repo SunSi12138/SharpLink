@@ -84,7 +84,7 @@ public class TlsTransportIntegrationTests
         await using var secondServer = await StartServerAsync(port, CreateServerOptions(certificate));
         await WaitUntilAsync(() =>
             concreteClient.ReadyConnectionCount != 0 &&
-            concreteClient.State == SharpLinkConnectionState.Ready);
+            concreteClient.ClusterState == SharpLinkClusterState.Ready);
         try
         {
             _ = await proxy.Service.AddAsync(20, 22);

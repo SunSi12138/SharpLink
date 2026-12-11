@@ -167,9 +167,19 @@ public static class SharpLinkTelemetry
             activity.SetTag("rpc.sharplink.contract_id", metricIdentity?.ContractTag ?? (object)method.ContractId);
             activity.SetTag("rpc.sharplink.method_id", metricIdentity?.MethodTag ?? (object)method.MethodId);
             activity.SetTag("rpc.sharplink.method_kind", GetActivityMethodKindName(method.Kind));
-            activity.SetTag("rpc.sharplink.attempt", attempt);
+            var attemptNumbers = AttemptNumberTags.Values;
+            var attemptIndex = unchecked((uint)(attempt - 1));
+            activity.SetTag("rpc.sharplink.attempt",
+                attemptIndex < (uint)attemptNumbers.Length ? attemptNumbers[attemptIndex] : attempt);
         }
         return new AttemptScope(activity);
+    }
+
+    private static class AttemptNumberTags
+    {
+        // Retry policy validation caps attempts at ten. Keep the fallback for
+        // direct callers, without paying for these boxes until full sampling.
+        internal static readonly object[] Values = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
     }
 
     internal static CallScope StartServerCall(RpcMethodDescriptor method, long requestId, RpcMetricIdentity? metricIdentity = null)
@@ -584,8 +594,12 @@ public static class SharpLinkTelemetry
             return scope;
         }
 
+        internal readonly bool HasCurrentFullActivity =>
+            _activity is { IsAllDataRequested: true } activity && ReferenceEquals(Activity.Current, activity);
+
         internal readonly bool IsEnabled => _side is not null;
         internal readonly bool HasActivity => _activity is not null;
+        internal readonly bool HasAllActivityData => _activity?.IsAllDataRequested == true;
 
         internal readonly void SetTag(string key, object? value)
         {
@@ -676,6 +690,8 @@ public static class SharpLinkTelemetry
         {
             _activity = activity;
         }
+
+        internal readonly bool HasActivity => _activity is not null;
 
         internal void Complete(Exception? exception = null)
         {

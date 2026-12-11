@@ -57,23 +57,22 @@ internal sealed partial class StreamManager
     {
         internal InputStreamDrain CaptureInputStreamDrain(int count)
         {
-            lock (_gate)
+            lock (NamedRouteGate)
             {
-                if (_byStreamId is null)
+                if (_namedRoutes is null)
                     return default;
-                var first = _byStreamId.TryGetValue(1, out var entry)
-                    ? entry.Dispatcher as PreAdmissionStreamDispatcher : null;
+                var first = GetNamedUnderGate(FirstInputStreamId)?.Dispatcher as PreAdmissionStreamDispatcher;
                 first?.RequirePhysicalChildJoin();
                 PreAdmissionStreamDispatcher?[]? remaining = null;
                 if (count > 1)
                 {
                     remaining = new PreAdmissionStreamDispatcher?[count - 1];
                     for (var id = 2; id <= count; id++)
-                        if (_byStreamId.TryGetValue((ushort)id, out entry))
-                        {
-                            remaining[id - 2] = entry.Dispatcher as PreAdmissionStreamDispatcher;
-                            remaining[id - 2]?.RequirePhysicalChildJoin();
-                        }
+                    {
+                        var child = GetNamedUnderGate((ushort)id)?.Dispatcher as PreAdmissionStreamDispatcher;
+                        remaining[id - 2] = child;
+                        child?.RequirePhysicalChildJoin();
+                    }
                 }
                 return new InputStreamDrain(first, remaining);
             }

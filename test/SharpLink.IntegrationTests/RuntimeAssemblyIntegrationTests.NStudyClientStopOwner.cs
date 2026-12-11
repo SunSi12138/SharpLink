@@ -63,7 +63,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                    flow.ActiveSendStreamCount == 0 && flow.RetainedSendStreamCount == 0,
                 $"closed peer must return route and credit state: bindings={closedBindings}, " +
                 $"flow={flow.ActiveSendStreamCount}/{flow.RetainedSendStreamCount}, stop-completed={stopping.IsCompleted}");
-            Ensure(!stopping.IsCompleted && client.State == SharpLinkConnectionState.Draining &&
+            Ensure(!stopping.IsCompleted && client.ClusterState == SharpLinkClusterState.Draining &&
                    connection.PendingCalls.NStudyProducerCount == 1 && aModule.RemainingStreams > 0 &&
                    !producerHandle.IsClosed && input.ExitCount == 0 &&
                    staying.Session.CaptureNStudyBinding(staying.B.Contract) == staying.B.BindingId &&
@@ -73,7 +73,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
             input.ReleaseDisposal();
             await stopping.WaitAsync(ct);
-            Ensure(client.State == SharpLinkConnectionState.Stopped && input.Enumerators == 1 && input.ExitCount == 1 &&
+            Ensure(client.ClusterState == SharpLinkClusterState.Stopped && input.Enumerators == 1 && input.ExitCount == 1 &&
                    producerHandle.IsClosed && aModule.State == SharpLinkDynamicModuleState.Released &&
                    aModule.RemainingStreams == 0 && connection.ActiveCallCount == 0 &&
                    session.StreamManager.ActiveStreamCount == 0 && peer.NStudyBindings.Snapshot() == (0, 0, 0) &&

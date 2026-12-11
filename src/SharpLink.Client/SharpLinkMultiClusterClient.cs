@@ -3,7 +3,9 @@ using System.Runtime.ExceptionServices;
 
 namespace SharpLink.Client;
 
-internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClusterClient, ISharpLinkMultiClusterLifecycleControl
+internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClusterClient,
+    ISharpLinkMultiClusterLifecycleControl, ISharpLinkPreparedProxyFactory, ISharpLinkClusterRemoteContractReadiness,
+    ISharpLinkClusterRemoteContractReplacementReadiness
 {
     private readonly SharpLinkMultiClusterOptions _options;
     private readonly Lock _gate = new();
@@ -24,7 +26,7 @@ internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClust
     private int _activeAssemblyReplacements;
     private bool _slotMutationInProgress;
     private int _transitionConnectionBudget;
-    private int _state = (int)SharpLinkMultiClusterState.Created;
+    private int _state = (int)CoordinatorConnectionPhase.Created;
 
     internal SharpLinkMultiClusterClient(
         SharpLinkMultiClusterOptions options,
@@ -53,36 +55,15 @@ internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClust
             LogMultiClusterFrameworkTaskFailure(_logger, operation, exception));
     }
 
-    public SharpLinkMultiClusterState State
-    {
-        get
-        {
-            var state = (SharpLinkMultiClusterState)Volatile.Read(ref _state);
-            if (state is not SharpLinkMultiClusterState.Ready and not SharpLinkMultiClusterState.Degraded)
-                return state;
-
-            var slots = Volatile.Read(ref _snapshot).Slots;
-            if (slots.Length == 0)
-                return state;
-            var ready = 0;
-            for (var index = 0; index < slots.Length; index++)
-            {
-                if (slots[index].Client.State == SharpLinkConnectionState.Ready)
-                    ready++;
-            }
-            return ready == slots.Length ? SharpLinkMultiClusterState.Ready : SharpLinkMultiClusterState.Degraded;
-        }
-    }
-
     public ValueTask ConnectAsync(CancellationToken cancellationToken = default)
     {
         Task operation;
         lock (_gate)
         {
-            var state = (SharpLinkMultiClusterState)_state;
-            if (state == SharpLinkMultiClusterState.Ready)
+            var state = (CoordinatorConnectionPhase)_state;
+            if (state == CoordinatorConnectionPhase.Ready)
                 return ValueTask.CompletedTask;
-            if (state is SharpLinkMultiClusterState.Draining or SharpLinkMultiClusterState.Stopped or SharpLinkMultiClusterState.Faulted)
+            if (state is CoordinatorConnectionPhase.Draining or CoordinatorConnectionPhase.Stopped or CoordinatorConnectionPhase.Faulted)
                 return ValueTask.FromException(new InvalidOperationException($"Multi-cluster client state '{state}' cannot connect."));
             if (_slotMutationInProgress)
                 return ValueTask.FromException(new InvalidOperationException("A cluster slot lifecycle mutation is in progress."));
@@ -123,8 +104,8 @@ internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClust
 
     private ISharpLinkClient GetProxyChild<TContract>() where TContract : IService
     {
-        var state = (SharpLinkMultiClusterState)Volatile.Read(ref _state);
-        if (state is SharpLinkMultiClusterState.Draining or SharpLinkMultiClusterState.Stopped or SharpLinkMultiClusterState.Faulted)
+        var state = (CoordinatorConnectionPhase)Volatile.Read(ref _state);
+        if (state is CoordinatorConnectionPhase.Draining or CoordinatorConnectionPhase.Stopped or CoordinatorConnectionPhase.Faulted)
             throw new InvalidOperationException($"Multi-cluster client state '{state}' does not create proxies.");
 
         if (Volatile.Read(ref _snapshot).Routes.TryGetValue(typeof(TContract), out var route))
@@ -132,9 +113,6 @@ internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClust
 
         throw new InvalidOperationException($"Proxy for service interface {typeof(TContract).FullName} is not routed to a cluster.");
     }
-
-    public SharpLinkConnectionState GetClusterState(SharpLinkClusterKey cluster)
-        => GetSlot(cluster).Client.State;
 
     public ValueTask<SharpLinkHealthCheckResult> CheckHealthAsync(
         SharpLinkClusterKey cluster,
@@ -149,8 +127,8 @@ internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClust
         SharpLinkClusterSlot slot;
         lock (_gate)
         {
-            var state = (SharpLinkMultiClusterState)_state;
-            if (state is SharpLinkMultiClusterState.Draining or SharpLinkMultiClusterState.Stopped or SharpLinkMultiClusterState.Faulted)
+            var state = (CoordinatorConnectionPhase)_state;
+            if (state is CoordinatorConnectionPhase.Draining or CoordinatorConnectionPhase.Stopped or CoordinatorConnectionPhase.Faulted)
             {
                 return Failure(SharpLinkAssemblyRegistrationErrorCode.InvalidObjectState,
                     $"Multi-cluster client state '{state}' does not accept runtime assembly registration.", assembly);
@@ -168,8 +146,8 @@ internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClust
 
         lock (_gate)
         {
-            var state = (SharpLinkMultiClusterState)_state;
-            if (state is SharpLinkMultiClusterState.Draining or SharpLinkMultiClusterState.Stopped or SharpLinkMultiClusterState.Faulted)
+            var state = (CoordinatorConnectionPhase)_state;
+            if (state is CoordinatorConnectionPhase.Draining or CoordinatorConnectionPhase.Stopped or CoordinatorConnectionPhase.Faulted)
             {
                 return Failure(SharpLinkAssemblyRegistrationErrorCode.InvalidObjectState,
                     $"Multi-cluster client state '{state}' does not accept runtime assembly registration.", assembly);
@@ -252,8 +230,8 @@ internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClust
         DynamicAssemblyRegistration? registration;
         lock (_gate)
         {
-            var state = (SharpLinkMultiClusterState)_state;
-            if (state is SharpLinkMultiClusterState.Draining or SharpLinkMultiClusterState.Stopped or SharpLinkMultiClusterState.Faulted)
+            var state = (CoordinatorConnectionPhase)_state;
+            if (state is CoordinatorConnectionPhase.Draining or CoordinatorConnectionPhase.Stopped or CoordinatorConnectionPhase.Faulted)
                 return ValueTask.FromResult(new SharpLinkAssemblyUnregisterResult { ReferencesReleased = false });
 
             slot = GetSlot(cluster);
@@ -305,8 +283,8 @@ internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClust
         SharpLinkClusterSlot slot;
         lock (_gate)
         {
-            var state = (SharpLinkMultiClusterState)_state;
-            if (state is SharpLinkMultiClusterState.Draining or SharpLinkMultiClusterState.Stopped or SharpLinkMultiClusterState.Faulted)
+            var state = (CoordinatorConnectionPhase)_state;
+            if (state is CoordinatorConnectionPhase.Draining or CoordinatorConnectionPhase.Stopped or CoordinatorConnectionPhase.Faulted)
             {
                 return ValueTask.FromResult(SharpLinkAssemblyReplacementResult.Failure(Error(
                     SharpLinkAssemblyRegistrationErrorCode.InvalidObjectState,
@@ -329,8 +307,8 @@ internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClust
         DynamicAssemblyRegistration? registration;
         lock (_gate)
         {
-            var state = (SharpLinkMultiClusterState)_state;
-            if (state is SharpLinkMultiClusterState.Draining or SharpLinkMultiClusterState.Stopped or SharpLinkMultiClusterState.Faulted)
+            var state = (CoordinatorConnectionPhase)_state;
+            if (state is CoordinatorConnectionPhase.Draining or CoordinatorConnectionPhase.Stopped or CoordinatorConnectionPhase.Faulted)
             {
                 return ValueTask.FromResult(SharpLinkAssemblyReplacementResult.Failure(Error(
                     SharpLinkAssemblyRegistrationErrorCode.InvalidObjectState,
@@ -374,7 +352,7 @@ internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClust
 
     private async Task ConnectCoreAsync()
     {
-        Volatile.Write(ref _state, (int)SharpLinkMultiClusterState.Connecting);
+        Volatile.Write(ref _state, (int)CoordinatorConnectionPhase.Connecting);
         var capturedSlots = Volatile.Read(ref _snapshot).Clusters.Values.ToArray();
         using var attempts = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token);
         try
@@ -391,8 +369,8 @@ internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClust
                 }).ConfigureAwait(false);
             _ = Interlocked.CompareExchange(
                 ref _state,
-                (int)SharpLinkMultiClusterState.Ready,
-                (int)SharpLinkMultiClusterState.Connecting);
+                (int)CoordinatorConnectionPhase.Ready,
+                (int)CoordinatorConnectionPhase.Connecting);
         }
         catch (Exception connectException)
         {
@@ -403,7 +381,7 @@ internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClust
 
     private async Task StopCoreAsync()
     {
-        Volatile.Write(ref _state, (int)SharpLinkMultiClusterState.Draining);
+        Volatile.Write(ref _state, (int)CoordinatorConnectionPhase.Draining);
         _frameworkTasks.Seal();
         var failures = new List<Exception>();
         try { await _shutdown.CancelAsync().ConfigureAwait(false); }
@@ -429,7 +407,7 @@ internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClust
             _mutationGate.Release();
         }
         _shutdown.Dispose();
-        Volatile.Write(ref _state, (int)SharpLinkMultiClusterState.Stopped);
+        Volatile.Write(ref _state, (int)CoordinatorConnectionPhase.Stopped);
         if (failures.Count == 1)
             ExceptionDispatchInfo.Capture(failures[0]).Throw();
         if (failures.Count > 1)
@@ -514,8 +492,8 @@ internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClust
 
         lock (_gate)
         {
-            var state = (SharpLinkMultiClusterState)_state;
-            if (state is SharpLinkMultiClusterState.Draining or SharpLinkMultiClusterState.Stopped ||
+            var state = (CoordinatorConnectionPhase)_state;
+            if (state is CoordinatorConnectionPhase.Draining or CoordinatorConnectionPhase.Stopped ||
                 !_dynamicRegistrations.Contains(registration))
             {
                 return;
@@ -549,7 +527,7 @@ internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClust
         SharpLinkClusterSlot slot,
         DynamicAssemblyRegistration registration)
     {
-        while ((SharpLinkMultiClusterState)Volatile.Read(ref _state) is not SharpLinkMultiClusterState.Stopped)
+        while ((CoordinatorConnectionPhase)Volatile.Read(ref _state) is not CoordinatorConnectionPhase.Stopped)
         {
             await Task.Delay(
                 TimeSpan.FromMilliseconds(100),
@@ -662,8 +640,8 @@ internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClust
         {
             // A successful child replacement may race coordinator shutdown. StopAsync owns the
             // child cleanup in that case; do not republish routes or retain the new assembly.
-            var state = (SharpLinkMultiClusterState)_state;
-            if (state is SharpLinkMultiClusterState.Draining or SharpLinkMultiClusterState.Stopped)
+            var state = (CoordinatorConnectionPhase)_state;
+            if (state is CoordinatorConnectionPhase.Draining or CoordinatorConnectionPhase.Stopped)
                 return;
 
             if (!_dynamicRegistrations.Remove(registration))
