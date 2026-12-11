@@ -1,0 +1,61 @@
+name: Temporary PR 1179 paired client sampled Retry
+on:
+  push:
+    branches: [validation/pr1179-sampled-retry-perf-85eaaaaa]
+permissions:
+  contents: read
+env:
+  STOCK: 21c0637e8657401d6c988dde58aef5e7773499af
+  CANDIDATE: 85eaaaaa67a0cc5196999cb58b814d94cf52092b
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+jobs:
+  same-runner:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Build the same fixture atop exact stock and candidate trees
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "$CANDIDATE^{tree}")" = 'fa91bb00bbf3d89b7f2f90d97476736a4625b058'
+          r="$RUNNER_TEMP/sampled-retry-receipts"
+          mkdir -p "$r"
+          { echo "$STOCK $CANDIDATE"; lscpu -e; dotnet --list-runtimes; } > "$r/host.txt"
+          git worktree add --detach "$RUNNER_TEMP/product-A" "$STOCK"
+          git worktree add --detach "$RUNNER_TEMP/product-B" "$CANDIDATE"
+          for arm in A B; do
+            tree="$RUNNER_TEMP/product-$arm"
+            proj="$tree/test/SharpLink.Benchmarks"
+            cp eng/testing/tmp-pr1179-sampled-retry/SampledRetryObserverBench.cs "$proj/"
+            python3 - "$proj/Program.cs" <<'PY'
+          import sys
+          from pathlib import Path
+          prog = Path(sys.argv[1])
+          source = prog.read_text()
+          head = "public static async Task Main(string[] args)\n    {"
+          assert source.count(head) == 1
+          prog.write_text(source.replace(head, head + """
+                  if (args is ["--sampled-retry-observer", ..])
+                  {
+                      await SampledRetryObserverBench.RunAsync(args[1..]);
+                      return;
+                  }
+          """))
+          PY
+            (cd "$tree" && git diff --exit-code HEAD -- src &&
+              dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -f net10.0 -c Release)
+          done
+      - name: Measure one prepared direct fully sampled TCP shape, stock anchors and both orders
+        run: |
+          set -euo pipefail
+          r="$RUNNER_TEMP/sampled-retry-receipts"
+          python3 eng/testing/tmp-pr1179-sampled-retry/paired.py --stock "$RUNNER_TEMP/product-A/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" --candidate "$RUNNER_TEMP/product-B/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" --output "$r"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: pr1179-sampled-retry-single-shape
+          path: ${{ runner.temp }}/sampled-retry-receipts
+          retention-days: 14
