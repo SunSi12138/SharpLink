@@ -109,6 +109,12 @@ Server 也使用生命周期边界：Stop 封口前成功提交完整代次，�
 
 发布和版本仍用原来的锁与完整限额更新。固定池下增加最小值仍由既有重连机制补齐，不发起新的后台所有者；缩容使用原有收敛流程，剩余活动调用不会被临时截断。这项能力不改变 endpoint selector 或 Request 选择。
 
+### Live client endpoint selection
+
+`SharpLink.Client.ISharpLinkClientEndpointSelectionControl` 提供 `TryGetEndpointSelectionPolicySnapshot`、`TryUpdateLoadBalancing` 与 `TryUpdateEndpointSelector`。没有相应能力或当前为固定端点时，读取方式返回 `false`；旧 Get 转发且继续抛 `NotSupportedException`。合法写请求在缺能力、当前拓扑不适用、生命周期已封口时分别得到 `UnsupportedByImplementation`、`ModeConflict`、`LifecycleClosed`，非法枚举或空 selector 抛参数异常。
+
+2.0.3 的 throwing 写扩展暂留为唯一 writer 的转发：拓扑不适用/没有能力映射为不支持，已封口映射为 `InvalidOperationException`；同时发生时 canonical 先判断封口。只影响后续新物理 attempt 所捕获的选择策略；不会执行用户 selector 来验证发布，也不会重建拓扑或重拨健康连接。现有选择算法、代次/游标、重试边界和连接池不变。
+
 ### Live client reconnect timing
 
 可选的 `SharpLink.Abstractions.ISharpLinkClientReconnectControl` 提供只读策略与 `TryUpdateReconnectPolicy(policy)`。扩展方法先检查 client/policy 非空，再分派到能力；未支持返回 `UnsupportedByImplementation`。策略是构造时已验证的不可变值；同值成功但不替换、不唤醒等待。内建 Client 封口后返回 `LifecycleClosed`，仍能读取最后一次策略。2.0.3 的旧 `UpdateReconnectPolicy` 暂留，仅转发到同一写入核心；若 Client 仍 Running，重连期间暂态连接 Faulted 不再让旧入口单独拒绝。

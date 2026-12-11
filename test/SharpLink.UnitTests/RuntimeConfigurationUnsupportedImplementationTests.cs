@@ -12,6 +12,14 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
     {
         ISharpLinkClient client = new CustomClient();
 
+        Ensure(!client.TryGetEndpointSelectionPolicySnapshot(out var selection) && selection == default &&
+               client.TryUpdateLoadBalancing(SharpLinkLoadBalancingStrategy.RoundRobin).FailureCode ==
+                   SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
+               CaptureException(() => client.TryUpdateLoadBalancing((SharpLinkLoadBalancingStrategy)int.MaxValue))
+                   is ArgumentOutOfRangeException &&
+               CaptureException(() => client.TryUpdateEndpointSelector(null!)) is ArgumentNullException,
+            "endpoint selection discovery and validation do not require the built-in client");
+
         var fixedPool = client.TryUpdateFixedConnectionPoolSizing(1, 2);
         var clusterPool = client.TryUpdateClusterConnectionPoolSizing(3, 2);
         var invalidFixed = CaptureException(() => client.TryUpdateFixedConnectionPoolSizing(2, 1));

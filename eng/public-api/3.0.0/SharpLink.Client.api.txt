@@ -14,6 +14,12 @@ namespace SharpLink.Client
         SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateClusterConnectionPoolSizing(int maxConnections, int maxConnectionsPerEndpoint);
         SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateFixedConnectionPoolSizing(int minConnections, int maxConnections);
     }
+    public interface ISharpLinkClientEndpointSelectionControl
+    {
+        bool TryGetEndpointSelectionPolicySnapshot(out SharpLink.Client.SharpLinkEndpointSelectionPolicySnapshot snapshot);
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateEndpointSelector(SharpLink.Abstractions.ISharpLinkEndpointSelector selector);
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateLoadBalancing(SharpLink.Client.SharpLinkLoadBalancingStrategy strategy);
+    }
     public sealed class SharpClientBuilder
     {
         public SharpClientBuilder() { }
@@ -283,6 +289,7 @@ namespace SharpLink.Client
     public static class SharpLinkEndpointSelectionRuntimeExtensions
     {
         public static SharpLink.Client.SharpLinkEndpointSelectionPolicySnapshot GetEndpointSelectionPolicySnapshot(this SharpLink.Abstractions.ISharpLinkClient client) { }
+        public static bool TryGetEndpointSelectionPolicySnapshot(this SharpLink.Abstractions.ISharpLinkClient client, out SharpLink.Client.SharpLinkEndpointSelectionPolicySnapshot snapshot) { }
         public static void UpdateEndpointSelector(this SharpLink.Abstractions.ISharpLinkClient client, SharpLink.Abstractions.ISharpLinkEndpointSelector selector) { }
         public static void UpdateLoadBalancing(this SharpLink.Abstractions.ISharpLinkClient client, SharpLink.Client.SharpLinkLoadBalancingStrategy strategy) { }
     }
