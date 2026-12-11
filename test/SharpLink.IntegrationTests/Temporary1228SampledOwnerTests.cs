@@ -51,8 +51,8 @@ public sealed partial class GeneratedUnaryResultOwnerTests
                 connection.CallCancellations.TryGetValue(connection.LastAcceptedRequestId, out state) &&
                 ReadOwnerField(state, "_detachedServer") is not null, TimeSpan.FromSeconds(5)),
                 "actual response owner is pending");
-            var transferred = (SharpLinkTelemetry.CallScope)ReadOwnerField(state!, "_deferredMetrics")!;
-            handoff = transferred.HasActivity;
+            var transferred = ReadOwnerField(state!, "_deferredMetrics")!;
+            handoff = ReadOwnerField(transferred, "_activity") is Activity;
             Require(!invocation.IsCompleted && impl.Source.Consumptions == 0 &&
                 Volatile.Read(ref matchingStops) == 0, "activity and actual method remain pending");
             var candidate = Environment.GetEnvironmentVariable("SHARPLINK_PROBE_EXACT_CANDIDATE") == "1";
