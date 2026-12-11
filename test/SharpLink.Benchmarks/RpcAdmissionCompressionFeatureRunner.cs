@@ -171,6 +171,10 @@ internal static class RpcAdmissionCompressionFeatureRunner
         var kernel = admission
             ? server.AdmissionStateKernelForTests ?? throw new InvalidOperationException("No product admission kernel.")
             : null;
+        var concurrencyState = admission
+            ? server.CurrentAdmissionProgramForTests?.Controller.GlobalConcurrencyStateForTests
+                ?? throw new InvalidOperationException("No native global concurrency limiter.")
+            : null;
 
         var next = 0;
         if (mode == "timeout-self-test")
@@ -201,7 +205,8 @@ internal static class RpcAdmissionCompressionFeatureRunner
             try
             {
                 await hold.Entered.Task.WaitAsync(s_deadline).ConfigureAwait(false);
-                if (kernel!.ActivePermits != 1 || kernel.QueuedCalls != 0 || active.IsCompleted)
+                if (kernel!.ActivePermits != 1 || kernel.QueuedCalls != 0 ||
+                    concurrencyState!.WaitingCount != 0 || active.IsCompleted)
                     throw new InvalidOperationException("Immediate admission canary did not acquire the actual kernel permit.");
             }
             finally { service.Release(hold); }
@@ -219,7 +224,8 @@ internal static class RpcAdmissionCompressionFeatureRunner
                 throw new InvalidOperationException("Requested Zstd branch was not confirmed by the actual provider and peer decode.");
         }
         WaitUntilDrained();
-        var activation = new Activation(true, admission ? 1 : 0, queueProof, admission ? null : SharpLinkZstdCompressionProvider.Profile,
+        var activation = new Activation(true, admission ? 1 : 0, queueProof, queueProof,
+            admission ? null : SharpLinkZstdCompressionProvider.Profile,
             admission ? 0 : ZstdBytes, admission ? 0 : compressed ? CompressThreshold : RawThreshold,
             clientProvider?.Attempts ?? 0, clientProvider?.CompletedCompress ?? 0, serverProvider?.Decoded ?? 0,
             serverProvider?.Attempts ?? 0, clientProvider?.Decoded ?? 0);
@@ -298,6 +304,8 @@ internal static class RpcAdmissionCompressionFeatureRunner
             var hold = service!.Arm();
             Task<int>? holder = null;
             Task<int>? follower = null;
+            var limiter = concurrencyState!;
+            var admissionKernel = kernel!;
             try
             {
                 holder = admissionRpc!.RunAsync(-key).AsTask();
@@ -306,15 +314,16 @@ internal static class RpcAdmissionCompressionFeatureRunner
                 var timing = time ? Stopwatch.GetTimestamp() : 0;
                 follower = admissionRpc.RunAsync(key).AsTask();
                 var start = Stopwatch.GetTimestamp();
-                while ((kernel!.QueuedCalls != 1 || kernel.QueuedBytes <= 0) && !follower.IsCompleted)
+                // A budget reservation precedes native acquisition and may otherwise complete inline.
+                while ((!HasQueueCharge() || limiter.WaitingCount != 1) && !follower.IsCompleted)
                 {
                     if (Stopwatch.GetElapsedTime(start) > s_deadline)
-                        throw new TimeoutException("The follower did not reach the product admission queue.");
+                        throw new TimeoutException("The follower did not reach the native concurrency wait queue.");
                     await Task.Delay(1).ConfigureAwait(false);
                 }
                 if (!SameSession() || holder.IsCompleted || follower.IsCompleted || service.OrdinaryEntries != before ||
-                    kernel.QueuedCalls != 1 || kernel.QueuedBytes <= 0 || kernel.ActivePermits != 1)
-                    throw new InvalidOperationException("The original follower did not really wait in the admission kernel.");
+                    !HasQueueCharge() || limiter.WaitingCount != 1 || admissionKernel.ActivePermits != 1)
+                    throw new InvalidOperationException("The original follower did not enter the native concurrency wait queue.");
                 if (forceTimeoutTest)
                 {
                     try { _ = await follower.WaitAsync(TimeSpan.FromMilliseconds(50)).ConfigureAwait(false); }
@@ -338,6 +347,8 @@ internal static class RpcAdmissionCompressionFeatureRunner
                 throw;
             }
             finally { service.Release(hold); }
+
+            bool HasQueueCharge() => admissionKernel.QueuedCalls == 1 && admissionKernel.QueuedBytes > 0;
         }
 
         static void WaitForUnusedPermit(AdmissionStateKernel admissionKernel)
@@ -402,7 +413,8 @@ internal static class RpcAdmissionCompressionFeatureRunner
                     originalServer.ActiveCalls == 0 && originalServer.CallCancellations.Count == 0 &&
                     originalServer.PreparedBindings.Snapshot().Users == 0 &&
                     originalServer.Session.QueuedSendBytes == 0 && originalServer.Session.HasPendingSendPumpIdleWait &&
-                    (kernel is null || kernel.ActivePermits == 0 && kernel.QueuedCalls == 0 && kernel.QueuedBytes == 0))
+                    (kernel is null || kernel.ActivePermits == 0 && kernel.QueuedCalls == 0 && kernel.QueuedBytes == 0 &&
+                        concurrencyState!.WaitingCount == 0))
                     return;
                 if (Stopwatch.GetElapsedTime(start) >= s_deadline)
                     throw new TimeoutException("The original feature Session did not drain its work and owners.");
@@ -457,7 +469,7 @@ internal static class RpcAdmissionCompressionFeatureRunner
         : TimeoutException("Confirmed held admission follower timeout.", cause);
 
     private enum Scenario { AdmissionImmediate, AdmissionQueued, ZstdBelow, ZstdCompressed }
-    private sealed record Activation(bool SameSessionDrained, int AdmissionPermits, int QueuedFollowers,
+    private sealed record Activation(bool SameSessionDrained, int AdmissionPermits, int QueuedFollowers, int NativeWaiters,
         string? Provider, int PayloadBytes, int RequestThreshold, int ClientCompressAttempts,
         int ClientCompressProduced, int ServerDecoded, int ServerCompressAttempts, int ClientDecoded);
     private sealed record Sample(string Kind, int RequestedIterations, int CompletedIterations, int LogicalCompleted,

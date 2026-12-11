@@ -210,7 +210,8 @@ class FeatureMatrixTests(unittest.TestCase):
                            runtimePatch="10.0.15", physicalSession="00000000-0000-0000-0000-000000000214",
                            frequency=1_000_000, samples=rows,
                            activation=dict(sameSessionDrained=True, admissionPermits=witness["admissionPermits"],
-                                           queuedFollowers=witness["queuedFollowers"], provider=witness["zstdProvider"],
+                                           queuedFollowers=witness["queuedFollowers"],
+                                           nativeWaiters=witness["nativeWaiters"], provider=witness["zstdProvider"],
                                            payloadBytes=witness["payloadBytes"], requestThreshold=witness["requestThreshold"],
                                            clientCompressAttempts=witness["requestCompressed"],
                                            clientCompressProduced=witness["requestCompressed"],
@@ -234,6 +235,7 @@ class FeatureMatrixTests(unittest.TestCase):
     def test_admission_compression_rejects_fake_queue_or_compressed_frame(self):
         for case, change in (
             ("admission-queued", lambda r: r["activation"].update(queuedFollowers=0)),
+            ("admission-queued", lambda r: r["activation"].update(nativeWaiters=0)),
             ("admission-queued", lambda r: r["samples"][1].update(logicalCompleted=16)),
             ("admission-queued", lambda r: r["samples"][1].update(queuedFollowers=0)),
             ("admission-immediate", lambda r: r["activation"].update(admissionPermits=0)),

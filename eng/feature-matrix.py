@@ -67,7 +67,7 @@ def make_plan(args):
                          latencyKind="queued-follower" if queued else "rpc-caller",
                          accounting="client-server-process-total", rawReport=f"{name}/raw.json",
                          witness={"admissionPermits": int(admission), "queuedFollowers": int(queued),
-                                  "zstdProvider": None if admission else "zstd-rfc8878-w23-checksum/v1",
+                                  "nativeWaiters": int(queued), "zstdProvider": None if admission else "zstd-rfc8878-w23-checksum/v1",
                                   "payloadBytes": 0 if admission else 8192,
                                   "requestThreshold": 0 if admission else 256 if compressed else 16384,
                                   "requestCompressed": int(compressed)})
@@ -318,7 +318,7 @@ def validate_admission_compression(entry, report):
     session = report["physicalSession"]
     require(isinstance(session, str) and UUID(session).int != 0, "invalid Admission/Compression physicalSession")
     witness, activation = entry["witness"], report["activation"]
-    for key in ("admissionPermits", "queuedFollowers", "payloadBytes", "requestThreshold"):
+    for key in ("admissionPermits", "queuedFollowers", "nativeWaiters", "payloadBytes", "requestThreshold"):
         require(whole(activation[key]) and activation[key] == witness[key], f"wrong feature witness: {key}")
     require(activation["sameSessionDrained"] is True and activation["provider"] == witness["zstdProvider"],
             "original Session or negotiated compression provider was not witnessed")
