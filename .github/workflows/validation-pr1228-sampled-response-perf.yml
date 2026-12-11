@@ -1,0 +1,61 @@
+name: Temporary PR 1228 paired fully sampled server response owner
+on:
+  push:
+    branches: [validation/pr1228-sampled-response-perf-8d35e1fd]
+permissions:
+  contents: read
+env:
+  STOCK: 21c0637e8657401d6c988dde58aef5e7773499af
+  CANDIDATE: 8d35e1fde33c6b0d7a5fe1677bc97aef510bba1f
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+jobs:
+  same-runner:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Build the same fixture atop exact stock and candidate trees
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "$CANDIDATE^{tree}")" = '5a74771c79e41767987ce0817a14434716df0a64'
+          r="$RUNNER_TEMP/sampled-response-owner"
+          mkdir -p "$r"
+          { echo "$STOCK $CANDIDATE"; lscpu -e; dotnet --list-runtimes; } > "$r/host.txt"
+          git worktree add --detach "$RUNNER_TEMP/product-A" "$STOCK"
+          git worktree add --detach "$RUNNER_TEMP/product-B" "$CANDIDATE"
+          for arm in A B; do
+            tree="$RUNNER_TEMP/product-$arm"
+            proj="$tree/test/SharpLink.Benchmarks"
+            cp eng/testing/tmp-pr1228-sampled-response-perf/SampledResponseOwnerBench.cs "$proj/"
+            python3 - "$proj/Program.cs" <<'PY'
+          import sys
+          from pathlib import Path
+          prog = Path(sys.argv[1])
+          source = prog.read_text()
+          head = "public static async Task Main(string[] args)\n    {"
+          assert source.count(head) == 1
+          prog.write_text(source.replace(head, head + """
+                  if (args is ["--sampled-response-owner", ..])
+                  {
+                      await SampledResponseOwnerBench.RunAsync(args[1..]);
+                      return;
+                  }
+          """))
+          PY
+            (cd "$tree" && git diff --exit-code HEAD -- src &&
+              dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -f net10.0 -c Release)
+          done
+      - name: Measure one truly pending fully sampled TCP shape, stock anchors and both orders
+        run: |
+          set -euo pipefail
+          r="$RUNNER_TEMP/sampled-response-owner"
+          python3 eng/testing/tmp-pr1228-sampled-response-perf/paired.py --stock "$RUNNER_TEMP/product-A/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" --candidate "$RUNNER_TEMP/product-B/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" --output "$r"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: pr1228-sampled-response-single-shape
+          path: ${{ runner.temp }}/sampled-response-owner
+          retention-days: 14
