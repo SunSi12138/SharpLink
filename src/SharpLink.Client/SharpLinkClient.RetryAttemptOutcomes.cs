@@ -32,9 +32,18 @@ internal sealed partial class SharpLinkClient
 
             var index = BitOperations.TrailingZeroCount(unchecked((uint)available));
             var flag = 1 << index;
-            // Full or contended: use the existing unpooled observer instead of spinning.
-            if (Interlocked.CompareExchange(ref _free, available & ~flag, available) != available)
-                return new AttemptOutcomeState(client, method);
+            var observed = Interlocked.CompareExchange(ref _free, available & ~flag, available);
+            if (observed != available)
+            {
+                if (observed == 0)
+                    return new AttemptOutcomeState(client, method);
+
+                // Use the open mask returned by the failed CAS once. A second failure falls back.
+                index = BitOperations.TrailingZeroCount(unchecked((uint)observed));
+                flag = 1 << index;
+                if (Interlocked.CompareExchange(ref _free, observed & ~flag, observed) != observed)
+                    return new AttemptOutcomeState(client, method);
+            }
 
             try
             {
