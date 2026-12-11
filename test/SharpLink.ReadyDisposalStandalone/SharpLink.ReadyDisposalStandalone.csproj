@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <AssemblyName>SharpLink.ReadyDisposalStandalone</AssemblyName>
+    <IntegrationBuild>$(MSBuildThisFileDirectory)../SharpLink.IntegrationTests/bin/Release/net10.0/</IntegrationBuild>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="SharpLink.IntegrationTests">
+      <HintPath>$(IntegrationBuild)SharpLink.IntegrationTests.dll</HintPath>
+    </Reference>
+    <Reference Include="SharpLink.Abstractions">
+      <HintPath>$(IntegrationBuild)SharpLink.Abstractions.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+</Project>
