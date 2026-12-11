@@ -54,6 +54,13 @@ internal interface IPendingCallCompletionObserver
     void OnPendingCallCompleted(in PendingCallCompletion completion);
 }
 
+/// <summary>Projects a remotely reported built-in Retry attempt without faulting its operation.</summary>
+internal interface IBuiltinWireRetryObserver
+{
+    bool WireRetryIsArmed { get; }
+    void MarkReportedWireRetry();
+}
+
 /// <summary>Optionally keeps an observer alive until its pending entry releases it.</summary>
 internal interface IPendingCallObserverLifetime
 {
@@ -361,6 +368,52 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
 
     public bool DispatchError(long id, Exception exception)
         => TryComplete(id, PendingCallCompletionReason.RemoteError, exception);
+
+    internal bool DispatchWireUnavailable(long id, SharpLinkException remoteException)
+    {
+        if (!TryTakeMatchingCall(id, out var claimed, out var deadlineExpired))
+            return false;
+
+        var call = claimed!;
+        if (!deadlineExpired && call.Kind == PendingCallKind.Unary && call.Operation is { } operation &&
+            call.CompletionObserver is IBuiltinWireRetryObserver { WireRetryIsArmed: true } retry)
+        {
+            CompleteReportedBuiltinWireRetry(call, operation, retry, remoteException);
+            return true;
+        }
+
+        var emptyPayload = ReadOnlySequence<byte>.Empty;
+        CompleteTakenCall(call,
+            deadlineExpired ? PendingCallCompletionReason.DeadlineExceeded : PendingCallCompletionReason.RemoteError,
+            deadlineExpired ? null : remoteException,
+            ref emptyPayload);
+        return true;
+    }
+
+    private void CompleteReportedBuiltinWireRetry(
+        PendingCall call, IRpcOperation operation, IBuiltinWireRetryObserver retry, SharpLinkException remoteException)
+    {
+        try
+        {
+            // Unary has no input producer. The exact wire exception still belongs
+            // to the synchronous admission report, not to the awaiting Retry loop.
+            call.DisposeCancellationRegistration();
+            var completion = new PendingCallCompletion(call.Id, call.Kind, PendingCallCompletionReason.RemoteError,
+                call.Dispatcher, remoteException, call.RequestPublished);
+            call.CompletionObserver!.OnPendingCallCompleted(in completion);
+            retry.MarkReportedWireRetry();
+            operation.CompleteResponse(exception: null);
+            _owner.OnPendingCallCompleted(in completion);
+            call.ReturnCompleted();
+        }
+        catch
+        {
+            call.ReleaseObserverAfterFailedCompletion();
+            ReleaseSlot();
+            throw;
+        }
+        ReleaseSlot();
+    }
 
     void IRequestEmissionFailureObserver.OnRequestEmissionFailure(long requestId, Exception exception)
     {

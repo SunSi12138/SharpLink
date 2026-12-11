@@ -714,7 +714,10 @@ internal sealed partial class SharpLinkClient
                 error.Code,
                 error.DetailCode,
                 error.Message);
-            if (connection.PendingCalls.DispatchError(requestId, remoteException))
+            var dispatched = error.Code == SharpLinkErrorCode.Unavailable
+                ? connection.PendingCalls.DispatchWireUnavailable(requestId, remoteException)
+                : connection.PendingCalls.DispatchError(requestId, remoteException);
+            if (dispatched)
                 return;
         }
         else
