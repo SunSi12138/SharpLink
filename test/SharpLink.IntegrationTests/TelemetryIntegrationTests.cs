@@ -88,6 +88,13 @@ public class TelemetryIntegrationTests
         Ensure(load.Succeeded, "generated telemetry contract manifest");
         var contract = manifest!.Contracts.Single(item => item.ContractType == typeof(IInterceptorTestService));
         var unary = contract.Methods.Single(item => item.Name == nameof(IInterceptorTestService.DescribeNumberAsync));
+        // TUnit's HTML reporter subscribes to every source. It requests full data for
+        // children of its test trace, so give this fixture an independent, unregistered trace.
+        // Both the client call and the server's Task.Run inherit this context.
+        using var samplingTrace = new Activity("SharpLink.SamplingContract")
+            .SetIdFormat(ActivityIdFormat.W3C)
+            .SetParentId(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(), ActivityTraceFlags.None)
+            .Start();
         await using var harness = await TelemetryHarness.CreateAsync();
         var service = await harness.Client.PrepareTestServiceAsync<IInterceptorTestService>();
         await VerifyPreparedIdentityAsync(service, contract.ContractId, unary.MethodId);
@@ -181,10 +188,11 @@ public class TelemetryIntegrationTests
                      ActivitySamplingResult.AllDataAndRecorded
                  })
         {
-            var none = mode == ActivitySamplingResult.None;
+            var declines = mode == ActivitySamplingResult.None;
             var full = mode == ActivitySamplingResult.AllDataAndRecorded;
             var settled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var sampled = new ConcurrentQueue<ActivitySource>();
+            var competingSamples = new ConcurrentQueue<ActivitySource>();
             var started = new ConcurrentQueue<Activity>();
             var activities = new ConcurrentQueue<(ActivitySource Source, bool AllData, bool Recorded, object? Contract, object? Method)>();
             var durations = new ConcurrentQueue<(string? Side, string? Status, object? Contract, object? Method, double Value)>();
@@ -192,8 +200,8 @@ public class TelemetryIntegrationTests
             void ObserveTerminal()
             {
                 if (durations.Any(item => item.Side == "client") && durations.Any(item => item.Side == "server") &&
-                    (none || (activities.Any(item => ReferenceEquals(item.Source, SharpLinkTelemetry.ClientActivitySource)) &&
-                              activities.Any(item => ReferenceEquals(item.Source, SharpLinkTelemetry.ServerActivitySource)))))
+                    activities.Any(item => ReferenceEquals(item.Source, SharpLinkTelemetry.ClientActivitySource)) &&
+                    activities.Any(item => ReferenceEquals(item.Source, SharpLinkTelemetry.ServerActivitySource)))
                     settled.TrySetResult();
             }
 
@@ -226,6 +234,23 @@ public class TelemetryIntegrationTests
                 }
             };
             ActivitySource.AddActivityListener(activityListener);
+
+            ActivitySamplingResult SampleCompeting(ActivitySource source, string name)
+            {
+                if (name == "sharplink.rpc")
+                    competingSamples.Enqueue(source);
+                return ActivitySamplingResult.PropagationData;
+            }
+
+            // None is this listener's decision, not a veto of another listener.
+            using var competingListener = new ActivityListener
+            {
+                ShouldListenTo = activityListener.ShouldListenTo,
+                Sample = (ref ActivityCreationOptions<ActivityContext> options) => SampleCompeting(options.Source, options.Name),
+                SampleUsingParentId = (ref ActivityCreationOptions<string> options) => SampleCompeting(options.Source, options.Name)
+            };
+            if (declines)
+                ActivitySource.AddActivityListener(competingListener);
 
             using var meterListener = new MeterListener();
             meterListener.InstrumentPublished = static (instrument, listener) =>
@@ -275,7 +300,6 @@ public class TelemetryIntegrationTests
                     $"server durations/stops={serverDurations}/{serverStops})", exception);
             }
 
-            var expectedActivities = none ? 0 : 1;
             foreach (var (source, side) in new[]
                      {
                          (SharpLinkTelemetry.ClientActivitySource, "client"),
@@ -287,8 +311,13 @@ public class TelemetryIntegrationTests
                 var activityStops = activities.Where(item => ReferenceEquals(item.Source, source)).ToArray();
                 var sideDurations = durations.Where(item => item.Side == side).ToArray();
                 Ensure(samplerCalls > 0, $"{mode}/{side}: the SharpLink source did not consult the sampler");
-                Ensure(activityStarts == expectedActivities && activityStops.Length == expectedActivities,
-                    $"{mode}/{side}: starts={activityStarts}, stops={activityStops.Length}, expected={expectedActivities}; " +
+                if (declines)
+                {
+                    Ensure(competingSamples.Any(item => ReferenceEquals(item, source)),
+                        $"{mode}/{side}: the independent listener must request propagation data");
+                }
+                Ensure(activityStarts == 1 && activityStops.Length == 1,
+                    $"{mode}/{side}: starts={activityStarts}, stops={activityStops.Length}, expected=1; " +
                     $"sampler callbacks={samplerCalls}");
                 Ensure(sideDurations.Length == 1,
                     $"{mode}/{side}: duration measurements={sideDurations.Length}, expected=1");
@@ -297,9 +326,6 @@ public class TelemetryIntegrationTests
                        duration.Method is long measuredMethod && measuredMethod == methodId &&
                        double.IsFinite(duration.Value) && duration.Value >= 0,
                     $"{mode}/{side}: Meter records one successful business duration independently of sampling");
-                if (none)
-                    continue;
-
                 var activity = activityStops[0];
                 Ensure(activity.AllData == full && (!full || activity.Recorded),
                     $"{mode}/{side}: full data and recording must follow the full sampling decision");
