@@ -11,6 +11,9 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
     public void CustomClientShouldReceiveStructuredUnsupportedResult()
     {
         ISharpLinkClient client = new CustomClient();
+        Ensure(!client.TryGetTypedInterceptors(out var registry) && registry is null &&
+               CaptureException(() => { _ = client.TypedInterceptors; }) is NotSupportedException,
+            "opt-out discovers no registry while the old explicit client getter keeps its exception");
 
         Ensure(!client.TryGetEndpointSelectionPolicySnapshot(out var selection) && selection == default &&
                client.TryUpdateLoadBalancing(SharpLinkLoadBalancingStrategy.RoundRobin).FailureCode ==
@@ -112,6 +115,9 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
     public void CustomServerShouldReceiveStructuredUnsupportedResult()
     {
         ISharpLinkServer server = new CustomServer();
+        Ensure(!server.TryGetTypedInterceptors(out var registry) && registry is null &&
+               CaptureException(() => { _ = server.TypedInterceptors; }) is NotSupportedException,
+            "opt-out discovers no registry while the old explicit server getter keeps its exception");
 
         var replacement = server.TryReplaceInterceptors(UnobservedInterceptors<ISharpLinkServerInterceptor>());
         var nullReplacement = CaptureException(() => server.TryReplaceInterceptors(null!));

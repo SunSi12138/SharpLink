@@ -428,6 +428,10 @@ namespace SharpLink.Abstractions
         SharpLink.Abstractions.SharpLinkTelemetryDetailPolicySnapshot GetTelemetryDetailPolicySnapshot();
         SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateTelemetryDetailPolicy(SharpLink.Abstractions.SharpLinkTelemetryDetailMode mode);
     }
+    public interface ISharpLinkTypedInterceptorRegistryProvider
+    {
+        SharpLink.Abstractions.SharpLinkInterceptorRegistry TypedInterceptors { get; }
+    }
     public interface ISharpLinkUnaryInterceptor
     {
         System.Threading.Tasks.ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(TRequest request, SharpLink.Abstractions.SharpLinkUnaryCallContext context, SharpLink.Abstractions.SharpLinkUnaryNext<TRequest, TResponse> next);
@@ -1432,6 +1436,11 @@ namespace SharpLink.Abstractions
     public abstract class SharpLinkTransportAddress : System.IEquatable<SharpLink.Abstractions.SharpLinkTransportAddress>
     {
         protected SharpLinkTransportAddress() { }
+    }
+    public static class SharpLinkTypedInterceptorRegistryExtensions
+    {
+        public static bool TryGetTypedInterceptors(this SharpLink.Abstractions.ISharpLinkClient client, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out SharpLink.Abstractions.SharpLinkInterceptorRegistry? registry) { }
+        public static bool TryGetTypedInterceptors(this SharpLink.Abstractions.ISharpLinkServer server, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out SharpLink.Abstractions.SharpLinkInterceptorRegistry? registry) { }
     }
     public readonly struct SharpLinkUnaryCallContext
     {

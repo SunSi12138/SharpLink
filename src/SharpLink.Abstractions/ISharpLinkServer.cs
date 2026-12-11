@@ -4,7 +4,11 @@ namespace SharpLink.Abstractions;
 public interface ISharpLinkServer : ISharpLinkAssemblyRegistry, IAsyncDisposable
 {
     /// <summary>Gets the typed interceptor registry for this Server instance.</summary>
-    SharpLinkInterceptorRegistry TypedInterceptors => throw new NotSupportedException("This Server does not expose a typed interceptor registry.");
+    /// <remarks>Use <c>TryGetTypedInterceptors</c> to discover capability before reading the registry.</remarks>
+    SharpLinkInterceptorRegistry TypedInterceptors
+        => this.TryGetTypedInterceptors(out var registry)
+            ? registry
+            : throw new NotSupportedException("This Server does not expose a typed interceptor registry.");
 
     /// <summary>Gets the lifecycle state of the local server runtime.</summary>
     SharpLinkServerLifecycleState LifecycleState { get; }

@@ -1,6 +1,8 @@
 namespace SharpLink.Client;
 
-internal sealed partial class SharpLinkClient : ISharpLinkClientInterceptorReplacementControl
+internal sealed partial class SharpLinkClient :
+    ISharpLinkClientInterceptorReplacementControl,
+    ISharpLinkTypedInterceptorRegistryProvider
 {
     // Test-only handshake used to order lifecycle races without relying on lock waiter fairness.
     private Action? _replacementStateGateEnteredForTesting = null;
