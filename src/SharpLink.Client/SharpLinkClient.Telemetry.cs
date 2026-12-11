@@ -36,8 +36,11 @@ internal sealed partial class SharpLinkClient
             }
             else
             {
+                var attemptMetricIdentity = scope.HasActivity && detailMode == SharpLinkTelemetryDetailMode.Detailed &&
+                    control.TypedInterceptors is null && unaryLifetime is null ? metricIdentity : null;
                 invocation = InvokeConfiguredUnaryAsync(
-                    method, request, requestCodec, responseCodec, control, cancellationToken, unaryLifetime);
+                    method, request, requestCodec, responseCodec, control, cancellationToken, unaryLifetime,
+                    metricIdentity: attemptMetricIdentity);
                 // Only the result type closes the pooled state machine. A collectible result
                 // must not enter the builder's thread-static cache (dotnet/runtime#134983).
                 // Reuse the existing observer for an enabled retry with no actual Activity.
