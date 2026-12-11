@@ -14,9 +14,10 @@ internal static class SingleNoneVerification
         Require(!clientSource.HasListeners() && !serverSource.HasListeners(),
             "the single-None witness requires an uninstrumented process");
 
-        var loaded = SharpLinkAssemblyManifestLoader.TryLoad(typeof(IObservedService).Assembly, out var manifest);
-        Require(loaded.Succeeded, "the generated demo manifest must load");
-        var contract = manifest!.Contracts.Single(item => item.ContractType == typeof(IObservedService));
+        var owner = typeof(IObservedService).Assembly;
+        var manifest = SharpLinkGeneratedAssemblyCatalog.CreateSnapshot()
+            .Single(item => ReferenceEquals(item.OwnerAssembly, owner));
+        var contract = manifest.Contracts.Single(item => item.ContractType == typeof(IObservedService));
         var method = contract.Methods.Single(item => item.Name == nameof(IObservedService.AddAsync));
         var sampled = new ConcurrentQueue<ActivitySource>();
         var started = 0;
