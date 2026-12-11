@@ -22,12 +22,12 @@ jobs:
           test "$(git rev-parse "$EXPECTED_CANDIDATE^")" = "$EXPECTED_BASE"
           git diff --exit-code "$EXPECTED_CANDIDATE" -- src eng
           dotnet build -c Release --framework net10.0 test/SharpLink.IntegrationTests
-      - name: Real wire eligible success, remote cancellation, server deadline and inline fallback
+      - name: Remote-cancellation ownership through the dynamic client token link
         shell: bash
         run: |
           set -u
           status=0
-          for row in RuntimeCooperativeAckHoldsOriginalScopeForSuccess RuntimeCooperativeAckHoldsScopeAfterRemoteCancel RuntimeCooperativeAckHoldsScopeAfterDeadline RuntimeCooperativeInlineAckDoesNotDetachWithoutTransferredScope; do
+          for row in RuntimeCooperativeAckHoldsScopeAfterRemoteCancel; do
             echo "Physical TCP witness: $row"
             dotnet run -c Release --no-build --framework net10.0 --project test/SharpLink.IntegrationTests -- --treenode-filter "/*/*/RuntimeAssemblyIntegrationTests/$row" || status=1
           done

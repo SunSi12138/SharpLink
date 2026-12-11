@@ -61,7 +61,13 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                     await call.WaitAsync(guard.Token);
                     Ensure(false, "explicit remote cancellation does not become success");
                 }
-                catch (OperationCanceledException exception) when (exception.CancellationToken == caller.Token) { }
+                catch (OperationCanceledException exception) when (caller.IsCancellationRequested &&
+                    !guard.IsCancellationRequested && exception.CancellationToken.CanBeCanceled &&
+                    exception.CancellationToken.IsCancellationRequested && exception.CancellationToken != guard.Token)
+                {
+                    Ensure(exception.CancellationToken != caller.Token,
+                        "the original dynamic client path used its linked caller/module token");
+                }
                 await WaitUntilAsync(() => connection.CallCancellations.TryGetValue(requestId, out var pending) &&
                     pending.Reason == ServerCallCancellationReason.RemoteCancel && handlerToken.IsCancellationRequested);
             }
