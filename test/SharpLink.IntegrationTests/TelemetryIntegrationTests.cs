@@ -88,14 +88,41 @@ public class TelemetryIntegrationTests
         Ensure(load.Succeeded, "generated telemetry contract manifest");
         var contract = manifest!.Contracts.Single(item => item.ContractType == typeof(IInterceptorTestService));
         var unary = contract.Methods.Single(item => item.Name == nameof(IInterceptorTestService.DescribeNumberAsync));
+        // TUnit's HTML reporter subscribes to every source. It requests full data for
+        // children of its test trace, so give this fixture an independent, unregistered trace.
+        // Both the client call and the server's Task.Run inherit this context.
+        using var samplingTrace = new Activity("SharpLink.SamplingContract")
+            .SetIdFormat(ActivityIdFormat.W3C)
+            .SetParentId(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(), ActivityTraceFlags.None)
+            .Start();
         await using var harness = await TelemetryHarness.CreateAsync();
         var service = await harness.Client.PrepareTestServiceAsync<IInterceptorTestService>();
-        // Attach after Prepare: registered identity must also support late subscription.
+        await VerifyPreparedIdentityAsync(service, contract.ContractId, unary.MethodId);
+        await VerifySamplingModesAsync(service, contract.ContractId, unary.MethodId);
+    }
+
+    private static async Task VerifyPreparedIdentityAsync(IInterceptorTestService service, long expectedContractId, long expectedMethodId)
+    {
+        // ActivitySource delivers Stop to listeners registered at Stop, not at Start.
+        // Finish the full-sample observations before swapping source listeners.
+        var completedActivities = new ConcurrentQueue<ActivitySource>();
+        var activitiesFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var activityListener = new ActivityListener
         {
             ShouldListenTo = static source => source.Name is "SharpLink.Client" or "SharpLink.Server",
             Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
-            SampleUsingParentId = static (ref ActivityCreationOptions<string> _) => ActivitySamplingResult.AllDataAndRecorded
+            SampleUsingParentId = static (ref ActivityCreationOptions<string> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activity =>
+            {
+                if (activity.OperationName == "sharplink.rpc" &&
+                    activity.GetTagItem("rpc.sharplink.contract_id") is long contractId && contractId == expectedContractId &&
+                    activity.GetTagItem("rpc.sharplink.method_id") is long methodId && methodId == expectedMethodId)
+                {
+                    completedActivities.Enqueue(activity.Source);
+                    if (completedActivities.Count >= 4)
+                        activitiesFinished.TrySetResult();
+                }
+            }
         };
         ActivitySource.AddActivityListener(activityListener);
         var observations = new ConcurrentQueue<(string Side, object Contract, object Method, bool ActivityMatches)>();
@@ -120,8 +147,8 @@ public class TelemetryIntegrationTests
                 else if (tag.Key == "rpc.sharplink.method_id")
                     methodTag = tag.Value;
             }
-            if (side is not null && contractTag is long contractId && contractId == contract.ContractId &&
-                methodTag is long methodId && methodId == unary.MethodId)
+            if (side is not null && contractTag is long contractId && contractId == expectedContractId &&
+                methodTag is long methodId && methodId == expectedMethodId)
             {
                 var activity = Activity.Current;
                 observations.Enqueue((side, contractTag, methodTag,
@@ -133,6 +160,11 @@ public class TelemetryIntegrationTests
 
         Ensure(await service.DescribeNumberAsync(4) == 5, "first unary result");
         Ensure(await service.DescribeNumberAsync(5) == 6, "second unary result");
+        await activitiesFinished.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var clientStops = completedActivities.Count(source => ReferenceEquals(source, SharpLinkTelemetry.ClientActivitySource));
+        var serverStops = completedActivities.Count(source => ReferenceEquals(source, SharpLinkTelemetry.ServerActivitySource));
+        Ensure(clientStops == 2 && serverStops == 2,
+            $"original Activity terminals before switching listeners: client={clientStops}, server={serverStops}");
         foreach (var side in new[] { "client", "server" })
         {
             var calls = observations.Where(item => item.Side == side).ToArray();
@@ -142,6 +174,168 @@ public class TelemetryIntegrationTests
                 $"{side}: separate calls must reuse their registered numeric tag objects");
             Ensure(calls.All(item => item.ActivityMatches),
                 $"{side}: the sampled RPC Activities must use that registration's numeric tags");
+        }
+    }
+
+    private static async Task VerifySamplingModesAsync(IInterceptorTestService service, long contractId, long methodId)
+    {
+        const string contractTag = "rpc.sharplink.contract_id";
+        const string methodTag = "rpc.sharplink.method_id";
+        foreach (var mode in new[]
+                 {
+                     ActivitySamplingResult.None,
+                     ActivitySamplingResult.PropagationData,
+                     ActivitySamplingResult.AllDataAndRecorded
+                 })
+        {
+            var declines = mode == ActivitySamplingResult.None;
+            var full = mode == ActivitySamplingResult.AllDataAndRecorded;
+            var settled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var sampled = new ConcurrentQueue<ActivitySource>();
+            var competingSamples = new ConcurrentQueue<ActivitySource>();
+            var started = new ConcurrentQueue<Activity>();
+            var activities = new ConcurrentQueue<(ActivitySource Source, bool AllData, bool Recorded, object? Contract, object? Method)>();
+            var durations = new ConcurrentQueue<(string? Side, string? Status, object? Contract, object? Method, double Value)>();
+
+            void ObserveTerminal()
+            {
+                if (durations.Any(item => item.Side == "client") && durations.Any(item => item.Side == "server") &&
+                    activities.Any(item => ReferenceEquals(item.Source, SharpLinkTelemetry.ClientActivitySource)) &&
+                    activities.Any(item => ReferenceEquals(item.Source, SharpLinkTelemetry.ServerActivitySource)))
+                    settled.TrySetResult();
+            }
+
+            ActivitySamplingResult Sample(ActivitySource source, string name)
+            {
+                if (name == "sharplink.rpc")
+                    sampled.Enqueue(source);
+                return mode;
+            }
+
+            using var activityListener = new ActivityListener
+            {
+                ShouldListenTo = static source => ReferenceEquals(source, SharpLinkTelemetry.ClientActivitySource) ||
+                    ReferenceEquals(source, SharpLinkTelemetry.ServerActivitySource),
+                Sample = (ref ActivityCreationOptions<ActivityContext> options) => Sample(options.Source, options.Name),
+                SampleUsingParentId = (ref ActivityCreationOptions<string> options) => Sample(options.Source, options.Name),
+                ActivityStarted = activity =>
+                {
+                    if (activity.OperationName == "sharplink.rpc")
+                        started.Enqueue(activity);
+                },
+                ActivityStopped = activity =>
+                {
+                    if (started.Any(item => ReferenceEquals(item, activity)))
+                    {
+                        activities.Enqueue((activity.Source, activity.IsAllDataRequested, activity.Recorded,
+                            activity.GetTagItem(contractTag), activity.GetTagItem(methodTag)));
+                        ObserveTerminal();
+                    }
+                }
+            };
+            ActivitySource.AddActivityListener(activityListener);
+
+            ActivitySamplingResult SampleCompeting(ActivitySource source, string name)
+            {
+                if (name == "sharplink.rpc")
+                    competingSamples.Enqueue(source);
+                return ActivitySamplingResult.PropagationData;
+            }
+
+            // None is this listener's decision, not a veto of another listener.
+            using var competingListener = new ActivityListener
+            {
+                ShouldListenTo = activityListener.ShouldListenTo,
+                Sample = (ref ActivityCreationOptions<ActivityContext> options) => SampleCompeting(options.Source, options.Name),
+                SampleUsingParentId = (ref ActivityCreationOptions<string> options) => SampleCompeting(options.Source, options.Name)
+            };
+            if (declines)
+                ActivitySource.AddActivityListener(competingListener);
+
+            using var meterListener = new MeterListener();
+            meterListener.InstrumentPublished = static (instrument, listener) =>
+            {
+                if (ReferenceEquals(instrument.Meter, SharpLinkTelemetry.Meter) &&
+                    instrument.Name == "sharplink.calls.duration")
+                    listener.EnableMeasurementEvents(instrument);
+            };
+            meterListener.SetMeasurementEventCallback<double>((_, value, tags, _) =>
+            {
+                string? side = null;
+                string? status = null;
+                object? contract = null;
+                object? method = null;
+                foreach (var tag in tags)
+                {
+                    switch (tag.Key)
+                    {
+                        case "rpc.side": side = tag.Value as string; break;
+                        case "rpc.sharplink.status": status = tag.Value as string; break;
+                        case contractTag: contract = tag.Value; break;
+                        case methodTag: method = tag.Value; break;
+                    }
+                }
+                if (contract is long observedContract && observedContract == contractId &&
+                    method is long observedMethod && observedMethod == methodId)
+                {
+                    durations.Enqueue((side, status, contract, method, value));
+                    ObserveTerminal();
+                }
+            });
+            meterListener.Start();
+
+            Ensure(await service.DescribeNumberAsync(6) == 7, $"{mode}: sampled unary result");
+            try
+            {
+                await settled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            catch (TimeoutException exception)
+            {
+                var clientDurations = durations.Count(item => item.Side == "client");
+                var serverDurations = durations.Count(item => item.Side == "server");
+                var clientStops = activities.Count(item => ReferenceEquals(item.Source, SharpLinkTelemetry.ClientActivitySource));
+                var serverStops = activities.Count(item => ReferenceEquals(item.Source, SharpLinkTelemetry.ServerActivitySource));
+                throw new InvalidOperationException(
+                    $"{mode}: telemetry did not settle (client durations/stops={clientDurations}/{clientStops}, " +
+                    $"server durations/stops={serverDurations}/{serverStops})", exception);
+            }
+
+            foreach (var (source, side) in new[]
+                     {
+                         (SharpLinkTelemetry.ClientActivitySource, "client"),
+                         (SharpLinkTelemetry.ServerActivitySource, "server")
+                     })
+            {
+                var samplerCalls = sampled.Count(item => ReferenceEquals(item, source));
+                var activityStarts = started.Count(item => ReferenceEquals(item.Source, source));
+                var activityStops = activities.Where(item => ReferenceEquals(item.Source, source)).ToArray();
+                var sideDurations = durations.Where(item => item.Side == side).ToArray();
+                Ensure(samplerCalls > 0, $"{mode}/{side}: the SharpLink source did not consult the sampler");
+                if (declines)
+                {
+                    Ensure(competingSamples.Any(item => ReferenceEquals(item, source)),
+                        $"{mode}/{side}: the independent listener must request propagation data");
+                }
+                Ensure(activityStarts == 1 && activityStops.Length == 1,
+                    $"{mode}/{side}: starts={activityStarts}, stops={activityStops.Length}, expected=1; " +
+                    $"sampler callbacks={samplerCalls}");
+                Ensure(sideDurations.Length == 1,
+                    $"{mode}/{side}: duration measurements={sideDurations.Length}, expected=1");
+                var duration = sideDurations[0];
+                Ensure(duration.Status == "Ok" && duration.Contract is long measuredContract && measuredContract == contractId &&
+                       duration.Method is long measuredMethod && measuredMethod == methodId &&
+                       double.IsFinite(duration.Value) && duration.Value >= 0,
+                    $"{mode}/{side}: Meter records one successful business duration independently of sampling");
+                var activity = activityStops[0];
+                Ensure(activity.AllData == full && (!full || activity.Recorded),
+                    $"{mode}/{side}: full data and recording must follow the full sampling decision");
+                Ensure(full
+                        ? activity.Contract is long emittedContract && emittedContract == contractId &&
+                          activity.Method is long emittedMethod && emittedMethod == methodId
+                        : activity.Contract is null && activity.Method is null,
+                    $"{mode}/{side}: generated identity tags are present only for full data");
+            }
+            Ensure(durations.Count == 2, $"{mode}: unexpected side among {durations.Count} matching duration measurements");
         }
     }
 
