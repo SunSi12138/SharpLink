@@ -1,0 +1,31 @@
+name: isolated-pr1178 native merge-tree only
+on:
+  push:
+    branches: [validation/pr1178-native-merge-tree-a2ebc30d]
+permissions:
+  contents: read
+jobs:
+  native-tree:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - name: Native merge-tree and exact product blob parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          dev='a2ebc30df45426ed9c9e2d727b174b29bfc4ae01'
+          cand='dc630b30da7ee5bc49576b398b4b934038a906bb'
+          expected='755e1e0550ff75e3aa07fe653418c69c346cf37a'
+          result="$(git merge-tree --write-tree "$dev" "$cand")"
+          test "$result" = "$expected"
+          echo "native merge result: $result"
+          for path in src/SharpLink.Abstractions/SharpLinkTelemetry.cs src/SharpLink.Client/SharpLinkClient.Retry.cs src/SharpLink.Client/SharpLinkClient.Telemetry.cs src/SharpLink.Client/SharpLinkClient.UnaryInterceptors.cs; do
+            test "$(git rev-parse "$result:$path")" = "$(git rev-parse "$cand:$path")"
+          done
+          for path in src/SharpLink.Server/SharpLinkServer.CallTracking.cs src/SharpLink.Server/SharpLinkServer.InvocationContinuation.cs src/SharpLink.Server/SharpLinkServer.InvocationResponseOwnership.cs; do
+            test "$(git rev-parse "$result:$path")" = "$(git rev-parse "$dev:$path")"
+          done
+          echo "exact seven product blobs preserved"
