@@ -420,7 +420,7 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                 partition.Runtime is { SlotCount: 1, ConcurrencyState: not null } partitionRule)
             {
                 var slot = partitionRule.SingleSlot;
-                if (AdmissionSingleSlot.TryAcquirePinnedPartition(_kernel, partitionRule.ConcurrencyState!, ref partition, out var accepted))
+                if (AdmissionSingleSlot.TryAcquireReservedConcurrency(_kernel, partitionRule.ConcurrencyState!, ref partition, out var accepted))
                     return ValueTask.FromResult(AdmissionDecision.Accept(accepted!));
 
                 if (!allowQueue || !CanQueueCalls)
@@ -652,7 +652,7 @@ internal readonly record struct AdmissionDecision(
 internal sealed class AdmissionLease : IDisposable
 {
     private AdmissionStateKernel? _owner;
-    // The existing single-resource slot carries either a normal lease or a reserved partition permit.
+    // The existing single-resource slot carries either a normal lease or a reserved concurrency permit.
     private object? _singleResource;
     private RateLimitLease?[]? _leases;
     private AdmissionPartitionRuntimeGeneration? _partition;
@@ -670,11 +670,11 @@ internal sealed class AdmissionLease : IDisposable
 
     internal AdmissionLease(
         AdmissionStateKernel owner,
-        ResizableConcurrencyState reservedPartitionPermit,
+        ResizableConcurrencyState reservedConcurrencyPermit,
         AdmissionPartitionRuntimeGeneration? partition)
     {
         _owner = owner;
-        _singleResource = reservedPartitionPermit;
+        _singleResource = reservedConcurrencyPermit;
         _partition = partition;
         owner.OnLeaseCreated();
     }
@@ -696,13 +696,13 @@ internal sealed class AdmissionLease : IDisposable
         if (owner is null)
             return;
         var single = Interlocked.Exchange(ref _singleResource, null);
-        if (single is ResizableConcurrencyState reservedPartitionPermit)
+        if (single is ResizableConcurrencyState reservedConcurrencyPermit)
         {
             try
             {
                 try
                 {
-                    reservedPartitionPermit.ReleasePinnedPartitionPermit();
+                    reservedConcurrencyPermit.ReleaseReservedPermit();
                 }
                 catch
                 {
