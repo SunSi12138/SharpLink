@@ -17,15 +17,19 @@ public sealed class SharpLinkMultiClusterMutationControlTests : SharpLinkMultiCl
         Action<SharpLinkMultiClusterSlotOptions> configureSlot = _ => callbacks++;
 
         Ensure((await client.AddClusterAsync("orders", configure, configureSlot)) is
-            { Succeeded: false, FailureCode: SharpLinkClusterMutationFailureCode.UnsupportedByImplementation },
+        { Succeeded: false, FailureCode: SharpLinkClusterMutationFailureCode.UnsupportedByImplementation },
             "an external root-only client receives an add-specific rejection");
         Ensure((await client.ReplaceClusterAsync("orders", configure, TimeSpan.Zero)) is
-            { Succeeded: false, Published: false, ReferencesReleased: false, ForcedStop: false,
-              FailureCode: SharpLinkClusterMutationFailureCode.UnsupportedByImplementation },
+        {
+            Succeeded: false, Published: false, ReferencesReleased: false, ForcedStop: false,
+            FailureCode: SharpLinkClusterMutationFailureCode.UnsupportedByImplementation
+        },
             "an unsupported replacement never claims publication or release");
         Ensure((await client.RemoveClusterAsync("orders", TimeSpan.Zero)) is
-            { Succeeded: false, ReferencesReleased: false, ForcedStop: false,
-              FailureCode: SharpLinkClusterMutationFailureCode.UnsupportedByImplementation },
+        {
+            Succeeded: false, ReferencesReleased: false, ForcedStop: false,
+            FailureCode: SharpLinkClusterMutationFailureCode.UnsupportedByImplementation
+        },
             "an unsupported removal never claims successful unpublication or release");
         await EnsureThrows<ArgumentException>(async () =>
             await client.AddClusterAsync(default, configure, configureSlot, preCancelled.Token));
