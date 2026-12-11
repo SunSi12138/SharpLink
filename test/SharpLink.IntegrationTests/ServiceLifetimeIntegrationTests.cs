@@ -5,7 +5,7 @@ using SharpLink.UnitTests.Runtime;
 
 namespace SharpLink.IntegrationTests;
 
-public sealed class ServiceLifetimeIntegrationTests
+public sealed partial class ServiceLifetimeIntegrationTests
 {
     [Test]
     [NotInParallel]
@@ -601,6 +601,10 @@ public interface ICallLifetimeProbe : IService
     [NonCancellable]
     ValueTask<int> GetGatedInstanceIdAsync();
 
+    ValueTask<int> GetCooperativeGatedInstanceIdAsync(CancellationToken token);
+
+    ValueTask AcknowledgeAsync(CancellationToken token = default);
+
     [NonCancellable]
     IAsyncEnumerable<int> StreamInstanceIdAsync();
 }
@@ -645,17 +649,25 @@ public sealed class CallLifetimeProbe : ICallLifetimeProbe, IAsyncDisposable
 
     public ValueTask<int> GetInstanceIdAsync() => ValueTask.FromResult(_id);
 
-    public async ValueTask<int> GetGatedInstanceIdAsync()
+    public ValueTask<int> GetGatedInstanceIdAsync() => RunGatedAsync(default);
+
+    public ValueTask<int> GetCooperativeGatedInstanceIdAsync(CancellationToken token) => RunGatedAsync(token);
+
+    public async ValueTask AcknowledgeAsync(CancellationToken token = default)
+        => _ = await RunGatedAsync(token, failInHandler: false).ConfigureAwait(false);
+
+    private async ValueTask<int> RunGatedAsync(CancellationToken token, bool failInHandler = true)
     {
         var tail = _tail = Interlocked.Exchange(ref _armedTail, null)
             ?? throw new InvalidOperationException("No gated call was requested.");
         var context = SharpLinkCallContext.Current ?? throw new InvalidOperationException("No ambient call context.");
+        tail.HandlerToken = token;
         tail.HandlerEntered.TrySetResult(context);
         if (!tail.SynchronousHandler)
             await tail.ReleaseHandler.Task.ConfigureAwait(false);
         if (!ReferenceEquals(context, SharpLinkCallContext.Current))
             throw new InvalidOperationException("The handler lost its call context.");
-        if (tail.Fault)
+        if (failInHandler && tail.Fault)
             throw new InvalidOperationException("gated handler failed");
         return _id;
     }
@@ -691,6 +703,7 @@ public sealed class CallLifetimeProbe : ICallLifetimeProbe, IAsyncDisposable
     {
         internal bool Fault { get; } = fault;
         internal bool SynchronousHandler { get; } = synchronousHandler;
+        internal CancellationToken HandlerToken { get; set; }
         internal TaskCompletionSource<SharpLinkCallContextSnapshot> HandlerEntered { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource<SharpLinkCallContextSnapshot> DisposalEntered { get; } =

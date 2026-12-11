@@ -11,7 +11,7 @@ internal sealed partial class SharpLinkClient
             Volatile.Read(ref _replacementStateGateEnteredForTesting)?.Invoke();
             lock (_readinessGate)
             {
-                var state = State;
+                var state = DialPhase;
                 if (IsRuntimeConfigurationPublicationClosed(state))
                     return LifecycleClosed($"Client state '{state}' does not accept runtime interceptor replacement.");
 
@@ -32,7 +32,7 @@ internal sealed partial class SharpLinkClient
     {
         lock (_stateGate)
         {
-            var state = State;
+            var state = DialPhase;
             if (IsRuntimeConfigurationPublicationClosed(state))
                 return LifecycleClosed($"Request-timeout policy cannot be updated while the client is {state}.");
 
@@ -83,7 +83,7 @@ internal sealed partial class SharpLinkClient
     {
         lock (_stateGate)
         {
-            var state = State;
+            var state = DialPhase;
             if (IsRuntimeConfigurationPublicationClosed(state))
                 return LifecycleClosed($"Retry policy cannot be updated while the client is {state}.");
 
@@ -108,7 +108,7 @@ internal sealed partial class SharpLinkClient
         HeartbeatConfigurationGeneration? previous;
         lock (_stateGate)
         {
-            var state = State;
+            var state = DialPhase;
             if (IsRuntimeConfigurationPublicationClosed(state))
                 return LifecycleClosed($"Client state '{state}' does not accept heartbeat configuration updates.");
             previous = PublishHeartbeatConfigurationLocked(interval, timeout);
@@ -123,7 +123,7 @@ internal sealed partial class SharpLinkClient
         HeartbeatConfigurationGeneration? previous;
         lock (_stateGate)
         {
-            var state = State;
+            var state = DialPhase;
             if (IsRuntimeConfigurationPublicationClosed(state))
                 return LifecycleClosed($"Client state '{state}' does not accept heartbeat configuration updates.");
             var current = CaptureHeartbeatConfiguration();
@@ -140,7 +140,7 @@ internal sealed partial class SharpLinkClient
         HeartbeatConfigurationGeneration? previous;
         lock (_stateGate)
         {
-            var state = State;
+            var state = DialPhase;
             if (IsRuntimeConfigurationPublicationClosed(state))
                 return LifecycleClosed($"Client state '{state}' does not accept heartbeat configuration updates.");
             var current = CaptureHeartbeatConfiguration();
@@ -157,7 +157,7 @@ internal sealed partial class SharpLinkClient
         ReconnectPolicyGeneration? previous;
         lock (_stateGate)
         {
-            var state = State;
+            var state = DialPhase;
             if (IsRuntimeConfigurationPublicationClosed(state))
                 return LifecycleClosed($"Client state '{state}' does not accept reconnect policy updates.");
             var current = CaptureReconnectPolicy();
@@ -188,7 +188,7 @@ internal sealed partial class SharpLinkClient
 
         lock (_stateGate)
         {
-            var state = State;
+            var state = DialPhase;
             if (IsRuntimeConfigurationPublicationClosed(state))
                 return LifecycleClosed($"Client state '{state}' does not accept endpoint admission policy updates.");
             var current = _endpointAdmissionPolicy;
@@ -212,7 +212,7 @@ internal sealed partial class SharpLinkClient
     {
         lock (_stateGate)
         {
-            var state = State;
+            var state = DialPhase;
             if (IsRuntimeConfigurationPublicationClosed(state))
                 return LifecycleClosed($"Client state '{state}' does not accept endpoint admission policy updates.");
             var current = _endpointAdmissionPolicy;
@@ -238,7 +238,7 @@ internal sealed partial class SharpLinkClient
         var candidate = SharpLinkCircuitBreakerOptions.CopyValidated(options);
         lock (_stateGate)
         {
-            var state = State;
+            var state = DialPhase;
             if (IsRuntimeConfigurationPublicationClosed(state))
                 return LifecycleClosed($"Client state '{state}' does not accept endpoint admission policy updates.");
             var current = _endpointAdmissionPolicy;
@@ -270,7 +270,7 @@ internal sealed partial class SharpLinkClient
     {
         lock (_stateGate)
         {
-            var state = State;
+            var state = DialPhase;
             if (IsRuntimeConfigurationPublicationClosed(state))
                 return LifecycleClosed($"Client state '{state}' does not accept endpoint admission policy updates.");
             var current = _endpointAdmissionPolicy;
@@ -294,7 +294,7 @@ internal sealed partial class SharpLinkClient
     {
         lock (_stateGate)
         {
-            var state = State;
+            var state = DialPhase;
             if (IsRuntimeConfigurationPublicationClosed(state))
                 return LifecycleClosed($"Client state '{state}' does not accept request compression policy updates.");
             _requestCompressionPolicy.Update(policy);
@@ -309,7 +309,7 @@ internal sealed partial class SharpLinkClient
         ResponseCompressionPreferenceSnapshot desired;
         lock (_stateGate)
         {
-            var state = State;
+            var state = DialPhase;
             if (IsRuntimeConfigurationPublicationClosed(state))
                 return LifecycleClosed($"Client state '{state}' does not accept response compression preference updates.");
 
@@ -332,7 +332,7 @@ internal sealed partial class SharpLinkClient
         return SharpLinkRuntimeConfigurationUpdateResult.Success();
     }
 
-    private bool IsRuntimeConfigurationPublicationClosed(SharpLinkConnectionState _)
+    private bool IsRuntimeConfigurationPublicationClosed(ClientDialPhase _)
     {
         if (Volatile.Read(ref _stopStarted) != 0)
             return true;

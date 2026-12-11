@@ -322,7 +322,7 @@ public class StaticEndpointBuilderTests
 
         await EnsureThrows<InvalidOperationException>(() => client.StopAsync().AsTask());
 
-        Ensure(((SharpLinkClient)client).State == SharpLinkConnectionState.Stopped,
+        Ensure(client.ClusterState == SharpLinkClusterState.Stopped,
             "outer client cleanup must reach Stopped after cluster cleanup fails");
         Ensure(remaining.DisposeCount == 1, "cluster cleanup must still dispose later factories");
     }
