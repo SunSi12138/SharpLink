@@ -17,6 +17,8 @@
 
 `AddClusterAsync`、`ReplaceClusterAsync` 和 `RemoveClusterAsync` 使用 operation-specific structured result 表达预期拒绝和 publication/cleanup outcome。调用方应根据 `Succeeded`、failure code 以及 publication/cleanup 字段分支，而不是捕获 `InvalidOperationException` 再解析消息。
 
+外部多集群实现通过 `SharpLink.Client.ISharpLinkMultiClusterMutationControl` 独立选择这组能力。扩展方法依次校验公共参数、检查预取消、再判断支持情况；不支持时各操作返回 `UnsupportedByImplementation`，不创建或配置候选 builder。内建与外部能力分别用同一调用口径：先准备子运行时默认，再各调用一次用户 child/slot configure。配置失败、类型化拒绝或 provider 失败后，扩展方法负责释放尚未构建的资源；能力实现只在操作完成前借用 builder，构建后自行负责尚未发布的子运行时，发布后由协调器持有。Replacement 的 `Published=true` 与 `ReferencesReleased=false` 可同时成立；发布后的 caller cancellation 只取消当前等待，不撤销发布也不提前释放旧 owner。
+
 Mutation result 只描述该 control-plane operation 的结果，不承诺远端 cluster 已 Ready。需要远端可用性时仍应显式使用 readiness API。
 
 ## Cluster status query

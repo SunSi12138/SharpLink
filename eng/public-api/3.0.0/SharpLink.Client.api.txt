@@ -20,6 +20,13 @@ namespace SharpLink.Client
         SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateEndpointSelector(SharpLink.Abstractions.ISharpLinkEndpointSelector selector);
         SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateLoadBalancing(SharpLink.Client.SharpLinkLoadBalancingStrategy strategy);
     }
+    public interface ISharpLinkMultiClusterMutationControl
+    {
+        System.Threading.Tasks.ValueTask<SharpLink.Client.SharpLinkClusterAddResult> AddClusterAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, SharpLink.Client.SharpClientBuilder builder, bool allowDynamicContracts, System.Threading.CancellationToken cancellationToken);
+        void ConfigureChildBuilder(SharpLink.Client.SharpClientBuilder builder);
+        System.Threading.Tasks.ValueTask<SharpLink.Client.SharpLinkClusterRemovalResult> RemoveClusterAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, System.TimeSpan gracefulTimeout, System.Threading.CancellationToken cancellationToken);
+        System.Threading.Tasks.ValueTask<SharpLink.Client.SharpLinkClusterReplacementResult> ReplaceClusterAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, SharpLink.Client.SharpClientBuilder builder, System.TimeSpan gracefulTimeout, System.Threading.CancellationToken cancellationToken);
+    }
     public sealed class SharpClientBuilder
     {
         public SharpClientBuilder() { }
@@ -168,6 +175,7 @@ namespace SharpLink.Client
         RouteConflict = 5,
         CapacityExceeded = 6,
         CandidateUnavailable = 7,
+        UnsupportedByImplementation = 8,
     }
     public sealed class SharpLinkClusterOptions
     {
