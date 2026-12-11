@@ -141,9 +141,13 @@ ReplaceClusterAsync -> ValueTask<SharpLinkClusterReplacementResult>
 RemoveClusterAsync  -> ValueTask<SharpLinkClusterRemovalResult>
 ```
 
-旧代码若只是 `await client.AddClusterAsync(...);` / `await client.ReplaceClusterAsync(...);` 并忽略返回值，可以继续按语句形式调用；需要处理正常 control-plane rejection 的代码应改为检查 `Succeeded` 与 `FailureCode`，不要再依赖 `InvalidOperationException` / `ArgumentException` message。稳定分支包括 `AlreadyExists`、`NotFound`、`Busy`、`LifecycleClosed`、`RouteConflict`、`CapacityExceeded` 和 replacement 的 `CandidateUnavailable`。诊断 `Message` 不是机器分支 contract。
+旧代码若只是 `await client.AddClusterAsync(...);` / `await client.ReplaceClusterAsync(...);` 并忽略返回值，可以继续按语句形式调用；需要处理正常 control-plane rejection 的代码应改为检查 `Succeeded` 与 `FailureCode`，不要再依赖 `InvalidOperationException` / `ArgumentException` message。稳定分支包括 `AlreadyExists`、`NotFound`、`Busy`、`LifecycleClosed`、`RouteConflict`、`CapacityExceeded`、replacement 的 `CandidateUnavailable`，以及外部实现未 opt-in 时的 `UnsupportedByImplementation`。诊断 `Message` 不是机器分支 contract。
 
 Add 的 `Succeeded = true` 只表示本地 slot/routes publication 已提交，不代表远端 Ready；需要立即发起 RPC 时继续显式 `WaitForReadyAsync(cluster)`。Replace 保持 ready-before-swap：`Published = false` 的 expected failure 保留旧 generation；swap 已提交时 `Succeeded = true` / `Published = true`，旧资源的 bounded retirement 另由 `ReferencesReleased` / `ForcedStop` 报告。Remove 保留相同 cleanup 字段，并把 valid-but-missing / Busy / lifecycle closed 收敛为 structured rejection。
+
+自定义多集群运行时可用 `ISharpLinkMultiClusterMutationControl` 支持整组 slot mutation。
+扩展先校验参数和预取消；不支持时不运行任何 configure，不接管候选。外部 provider 只在操作中借用
+已配置 builder，若构建 child，则负责其发布前的处置；发布后由协调器负责，调用方取消不撤销发布。
 
 明显非法参数、configure/builder/manifest 错误、caller cancellation、内部 invariant、unexpected cleanup/runtime failure 仍然抛异常。不要用 catch-all 把这些异常转成普通 result；也不要引入旧 throwing overload 或 generic `Result<T>` compatibility shim。
 
@@ -240,11 +244,54 @@ SDK 中的 type forwards 也参与审计。下表补充上述专题，覆盖签�
 
 ## Runtime 配置更新与 Session 刷新
 
-需要处理配置拒绝的调用方使用 operation-specific `TryUpdate*` result 与稳定 failure code，
-不要依赖异常消息；现有 throwing API 仍用于错误属于编程错误的入口，详见
-[control-plane-results](control-plane-results.md)。连接的 desired session 配置与当前连接实际
-协商结果分别报告；配置发布成功不等于已有 Session 已应用。需要主动换代时使用
-[session-refresh](session-refresh.md) 的有界刷新流程，检查 Ready/retirement 结果。
+从正式发布的 2.0.3 迁移运行时写入时，使用下表中的结构化入口并检查 `Succeeded` 与
+`FailureCode`，不要靠异常或 `Message` 判断正常拒绝。非法参数、配置、调用方取消、
+provider 故障与非预期内部错误仍抛异常。其中 reconnect、request timeout、heartbeat、retry、endpoint admission、circuit breaker 及两端旧 interceptor 链替换的根接口写入改用 Try。根读取、两个本地压缩旧写及两个异步写保留；应用启动时的 Builder 设置不改名。
+
+| 2.0.3 运行时入口 | 3.0 结构化替代 |
+| --- | --- |
+| Client `UpdateReconnectPolicy(policy)` | `TryUpdateReconnectPolicy(policy)` |
+| Client `UpdateHeartbeat(interval, timeout)` | `TryUpdateHeartbeat(interval, timeout)` |
+| Client `UpdateHeartbeatInterval(interval)` / `UpdateHeartbeatTimeout(timeout)` | `TryUpdateHeartbeatInterval(interval)` / `TryUpdateHeartbeatTimeout(timeout)`；勿用先读再写两字段模拟单字段。 |
+| Client `UpdateRequestTimeout(timeout)` / `DisableRequestTimeout()` | `TryUpdateRequestTimeout(timeout)` / `TryDisableRequestTimeout()` |
+| Client `UpdateRetryPolicy(options)` / `UpdateRetryPolicy(policy)` / `UpdateRetryPolicy(policy, limits)` / `DisableRetry()` | 对应的三个 `TryUpdateRetryPolicy(...)` 重载或 `TryDisableRetry()`。 |
+| Client `UpdateEndpointAdmissionPolicy(policy)` / `DisableEndpointAdmissionPolicy()` | `TryUpdateEndpointAdmissionPolicy(policy)` / `TryDisableEndpointAdmissionPolicy()` |
+| Client `UpdateCircuitBreaker(options)` / `DisableCircuitBreaker()` | `TryUpdateCircuitBreaker(options)` / `TryDisableCircuitBreaker()` |
+| Client `UpdateRequestCompressionPolicy(policy)` | `TryUpdateRequestCompressionPolicy(policy)`；改本机请求发送策略。 |
+| Client `SetResponseCompressionPreferenceAsync(allow, token)` | `await TrySetResponseCompressionPreferenceAsync(allow, token)`；改对端回包偏好，取消只结束当前等待。 |
+| Client / Server `ReplaceInterceptors(interceptors)` | 各自 `TryReplaceInterceptors(interceptors)`；替换旧拦截链，不改 typed 注册表。 |
+| Server `PublishDesiredSessionAsync(configuration, mode, token)` | `await TryPublishDesiredSessionAsync(configuration, mode, token)`；用专用 result，发布与实际 rollout 分开。 |
+| Server `UpdateResponseCompressionPolicy(policy)` | `TryUpdateResponseCompressionPolicy(policy)` |
+| Client / Server `UpdateRpcSessionFlushPolicy(size, latency)` / `UpdateTelemetryDetailPolicy(mode)` | 各端的 `TryUpdateRpcSessionFlushPolicy(size, latency)` / `TryUpdateTelemetryDetailPolicy(mode)` |
+| Server `UpdateCallCapacity(perConnection, perServer)` / `UpdateConnectionAdmission(configure)` | `TryUpdateCallCapacity(perConnection, perServer)` / `TryUpdateConnectionAdmission(configure)`；分别控制活跃调用和连接/握手。 |
+| Server `EnableAdmissionControl(configure)` / `UpdateAdmissionControl(configure)` / `DisableAdmissionControl()` | `TryEnableAdmissionControl(configure)` / `TryUpdateAdmissionControl(configure)` / `TryDisableAdmissionControl()` |
+| Client `UpdateFixedConnectionPoolSizing(...)` / `UpdateClusterConnectionPoolSizing(...)` | `TryUpdateFixedConnectionPoolSizing(...)` / `TryUpdateClusterConnectionPoolSizing(...)` |
+| Client `UpdateLoadBalancing(...)` / `UpdateEndpointSelector(...)` | `TryUpdateLoadBalancing(...)` / `TryUpdateEndpointSelector(...)`；可用 `TryGetEndpointSelectionPolicySnapshot` 探测并读取。 |
+
+需要读取旧 Client 的 `GetReconnectPolicy`、`GetHeartbeatConfigurationSnapshot`、
+`GetRequestTimeoutPolicySnapshot`、`GetRetryPolicySnapshot`、`GetEndpointAdmissionPolicySnapshot`
+或 `GetCircuitBreakerPolicySnapshot`，可分别检测 `ISharpLinkClientReconnectControl`、
+`ISharpLinkClientHeartbeatControl`、`ISharpLinkClientRequestTimeoutControl`、`ISharpLinkClientRetryControl`、
+`ISharpLinkClientEndpointAdmissionControl`、`ISharpLinkClientCircuitBreakerControl` 后调用同名读取。
+Server 的 `DesiredSession` 在 `ISharpLinkServerDesiredSessionControl` 上可读。
+
+```csharp
+// 引用 SharpLink.Client；client 可是内建或显式支持心跳控制的外部实现。
+var update = client.TryUpdateHeartbeat(TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(12));
+if (!update.Succeeded)
+    Console.WriteLine(update.FailureCode);
+```
+
+未提供可选能力时，写入返回 `UnsupportedByImplementation`，不试探旧 throwing 成员。
+3.0 的 typed 拦截器注册表用 `TryGetTypedInterceptors(out var registry)` 发现已有实例，
+装饰器可转发而不构造新 registry。版本库存和版本协调不同：两端的
+`VersionInventoryExtensions` / `VersionCoordinationExtensions` 要求真实内建端点。
+本地库存、连接与 peer 列表只读取本地状态；远端库存查询绑定确切物理会话，跨端协商还需
+对应参与 token 与 wire 交互。包装器应该使用真实内层端点，而不是伪造 token 或推断会话。
+
+连接的 desired session 配置与实际协商分别报告；发布成功不等于已有 Session 已应用。
+主动换代使用 [session-refresh](session-refresh.md) 的有界流程，检查 Ready/retirement。
+完整结果语义见 [control-plane-results](control-plane-results.md)。
 
 ## RuntimeContext、Catalog 与释放所有权
 

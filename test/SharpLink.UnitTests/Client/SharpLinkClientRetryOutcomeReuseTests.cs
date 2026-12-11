@@ -82,14 +82,14 @@ public sealed class SharpLinkClientRetryOutcomeReuseTests
         var observer = CaptureObserver(connection.PendingCalls);
         Ensure(ReferenceEquals(unregistered, observer),
             "returning a logical call before registration must release the reserved pending reference");
-        client.UpdateEndpointAdmissionPolicy(admission);
+        client.TryUpdateEndpointAdmissionPolicy(admission).RequirePublished();
         await InjectErrorAsync(transport, first, SharpLinkErrorCode.Unavailable);
 
         var retried = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request)
             .WaitAsync(TimeSpan.FromSeconds(5));
         Ensure(ReferenceEquals(observer, CaptureObserver(connection.PendingCalls)),
             "the retry must keep the same logical outcome when admission is installed");
-        client.DisableEndpointAdmissionPolicy();
+        client.TryDisableEndpointAdmissionPolicy().RequirePublished();
         await transport.Connection.InjectInt32ResponseAsync(unchecked((long)retried.RequestId));
         Ensure(await invocation.WaitAsync(TimeSpan.FromSeconds(5)) == 0, "retry result");
         Ensure(admission.AcquireCount == 1 && admission.ReportCount == 1,

@@ -15,67 +15,32 @@ public static class SharpLinkCallContext
         return new Scope(previous);
     }
 
-    // Only the connection's already-live parent context may seed this cache.
-    // A request with an additional ambient scope takes the ordinary Push.
-    internal static DirectUnaryScope PushSessionDefault(
-        SharpLinkCallContextSnapshot snapshot,
-        ExecutionContext parent,
-        ref SessionDefaultScope? cache)
+    // A real request-log scope can leave other AsyncLocal values in the map.
+    // Reinstalling its unchanged parent avoids a second copy of that map.
+    internal static DirectUnaryScope PushDirectUnary(
+        SharpLinkCallContextSnapshot snapshot, bool restoreRequestLogParent)
     {
-        if (!ReferenceEquals(ExecutionContext.Capture(), parent))
-            return new DirectUnaryScope(Push(snapshot));
-
-        var cached = Volatile.Read(ref cache);
-        if (cached is not null)
-        {
-            ExecutionContext.Restore(cached.Installed);
-            return new DirectUnaryScope(cached);
-        }
-
-        var previous = SCurrent.Value;
-        SCurrent.Value = snapshot;
-        // Exact parent match above excludes suppressed flow. SCurrent has no change callback.
-        cached = new SessionDefaultScope(parent, ExecutionContext.Capture()!, previous);
-        Interlocked.CompareExchange(ref cache, cached, null);
-        return new DirectUnaryScope(cached);
+        var parent = restoreRequestLogParent ? ExecutionContext.Capture() : null;
+        var ordinary = Push(snapshot);
+        return new DirectUnaryScope(ordinary, parent, parent is null ? null : ExecutionContext.Capture());
     }
 
-    internal sealed class SessionDefaultScope(
-        ExecutionContext parent, ExecutionContext installed, SharpLinkCallContextSnapshot? previous)
+    internal ref struct DirectUnaryScope(Scope ordinary, ExecutionContext? parent, ExecutionContext? installed)
     {
-        internal ExecutionContext Installed { get; } = installed;
-
-        internal void Restore()
-        {
-            // Only restore the entire context when no user code changed it.
-            // Otherwise pop our AsyncLocal alone, as an ordinary request does.
-            if (ReferenceEquals(ExecutionContext.Capture(), Installed))
-                ExecutionContext.Restore(parent);
-            else
-                SCurrent.Value = previous;
-        }
-    }
-
-    // Only direct two-way Unary dispatch uses this token. External and
-    // streaming call scopes keep their original type and restoration path.
-    internal ref struct DirectUnaryScope
-    {
-        private Scope _ordinary;
-        private SessionDefaultScope? _cached;
-
-        internal DirectUnaryScope(Scope ordinary) => _ordinary = ordinary;
-        internal DirectUnaryScope(SessionDefaultScope cached) => _cached = cached;
-
         public void Dispose()
         {
-            if (_cached is not { } cached)
+            var original = parent;
+            parent = null;
+            if (original is not null && ReferenceEquals(ExecutionContext.Capture(), installed))
             {
-                _ordinary.Dispose();
-                return;
+                ordinary = default;
+                ExecutionContext.Restore(original);
             }
-
-            _cached = null;
-            cached.Restore();
+            else
+            {
+                // Keep any unrelated AsyncLocal changes and the caller's flow suppression.
+                ordinary.Dispose();
+            }
         }
     }
 

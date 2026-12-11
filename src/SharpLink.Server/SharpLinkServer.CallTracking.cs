@@ -75,9 +75,24 @@ internal sealed partial class SharpLinkServer
             _forceStopCts.Token,
             moduleDrainingToken,
             supportsCooperativeCancellation: false);
-        requestCancellationMap.Set(requestId, callState);
-        connection.DeadlineScheduler.Register(callState);
-        return callState;
+        try
+        {
+            requestCancellationMap.Set(requestId, callState);
+            connection.DeadlineScheduler.Register(callState);
+            return callState;
+        }
+        catch
+        {
+            // Set may already have published this owner. Remove only this lease
+            // and keep the original tracking failure even if cleanup fails.
+            try
+            {
+                try { requestCancellationMap.TryRemove(requestId, callState); }
+                finally { callState.Dispose(); }
+            }
+            catch (Exception) { }
+            throw;
+        }
     }
 
     private bool TryClaimCallCompletion(ServerCallCancellationState callState)

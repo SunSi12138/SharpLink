@@ -85,7 +85,7 @@ public sealed class SharpLinkMultiClusterAddRaceTests : SharpLinkMultiClusterCli
             "the started but unpublished candidate must be stopped and disposed exactly once");
         await EnsureThrows<ArgumentException>(() =>
         {
-            _ = client.GetClusterState("candidate");
+            _ = client.GetClusterRuntimeState("candidate");
             return Task.CompletedTask;
         });
 

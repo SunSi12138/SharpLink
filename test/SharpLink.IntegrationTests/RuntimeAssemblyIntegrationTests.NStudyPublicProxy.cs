@@ -39,7 +39,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var requestCodec = new NStudyManualIntRequestCodec();
         var responseCodec = RpcGeneratedCodecResolver.GetProvider(manual.RuntimeContext,
             typeof(INStudyUnarySiteProbe).Assembly).GetCodec<int>();
-        Ensure(client.State == SharpLinkConnectionState.Created && built.ReadyConnectionCount == 0 &&
+        Ensure(client.ClusterState == SharpLinkClusterState.Inactive && built.ReadyConnectionCount == 0 &&
                built.PendingCallCount == 0 && observer.Calls.IsEmpty && ReferenceEquals(client.RuntimeContext, manual.RuntimeContext),
             "both factories are local and the handwritten caller keeps the original runtime context");
         trace.Record("PublicFactoriesAreLocalAndShareTheRuntimeContext");
