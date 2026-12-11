@@ -13,27 +13,35 @@ public class DynamicInterceptorIntegrationTests
         var b = new RecordingClientInterceptor("B", log);
         ISharpLinkClientInterceptor[] source = [a];
 
-        harness.Client.ReplaceInterceptors(source);
+        Ensure(harness.Client.TryReplaceInterceptors(source).Succeeded,
+            "client optional control must publish a complete copied candidate");
         source[0] = b;
         Ensure(await harness.Service.DescribeNumberAsync(1) == 2, "client enabled result");
         EnsureSequence(log, "A:before", "A:after");
 
         Clear(log);
-        harness.Client.ReplaceInterceptors([]);
+        harness.Client.TryReplaceInterceptors([]).RequirePublished();
         Ensure(await harness.Service.DescribeNumberAsync(2) == 3, "client disabled result");
         Ensure(log.IsEmpty, "client disabled pipeline must bypass interceptors");
 
-        harness.Client.ReplaceInterceptors([b]);
+        harness.Client.TryReplaceInterceptors([b]).RequirePublished();
         ISharpLinkClientInterceptor[] invalid = [a, null!];
-        Ensure(Capture(() => harness.Client.ReplaceInterceptors(invalid)) is ArgumentException,
+        Ensure(Capture(() => harness.Client.TryReplaceInterceptors(invalid)) is ArgumentException,
             "client null candidate rejection");
+        var enumerationFailure = new InvalidOperationException("injected client interceptor enumeration failure");
+        Ensure(ReferenceEquals(Capture(() => harness.Client.TryReplaceInterceptors(
+                   ThrowAfterOne(a, enumerationFailure))), enumerationFailure),
+            "a user enumerator exception must escape unchanged without a partial client publication");
         Clear(log);
         Ensure(await harness.Service.DescribeNumberAsync(3) == 4, "client old snapshot after invalid update");
         EnsureSequence(log, "B:before", "B:after");
 
         await harness.Client.StopAsync();
-        Ensure(Capture(() => harness.Client.ReplaceInterceptors([a])) is InvalidOperationException,
-            "client replacement after stop");
+        Ensure(((ISharpLinkClientInterceptorReplacementControl)harness.Client).TryReplaceInterceptors([a]).FailureCode ==
+                   SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
+               harness.Client.TryReplaceInterceptors([a]).FailureCode ==
+                   SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
+            "client explicit and facade replacement reject after stop");
     }
 
     [Test]
@@ -45,27 +53,35 @@ public class DynamicInterceptorIntegrationTests
         var b = new RecordingServerInterceptor("B", log);
         ISharpLinkServerInterceptor[] source = [a];
 
-        harness.Server.ReplaceInterceptors(source);
+        Ensure(harness.Server.TryReplaceInterceptors(source).Succeeded,
+            "server optional control must publish a complete copied candidate");
         source[0] = b;
         Ensure(await harness.Service.DescribeNumberAsync(1) == 2, "server enabled result");
         EnsureSequence(log, "A:before", "A:after");
 
         Clear(log);
-        harness.Server.ReplaceInterceptors([]);
+        harness.Server.TryReplaceInterceptors([]).RequirePublished();
         Ensure(await harness.Service.DescribeNumberAsync(2) == 3, "server disabled result");
         Ensure(log.IsEmpty, "server disabled pipeline must bypass interceptors");
 
-        harness.Server.ReplaceInterceptors([b]);
+        harness.Server.TryReplaceInterceptors([b]).RequirePublished();
         ISharpLinkServerInterceptor[] invalid = [a, null!];
-        Ensure(Capture(() => harness.Server.ReplaceInterceptors(invalid)) is ArgumentException,
+        Ensure(Capture(() => harness.Server.TryReplaceInterceptors(invalid)) is ArgumentException,
             "server null candidate rejection");
+        var enumerationFailure = new InvalidOperationException("injected server interceptor enumeration failure");
+        Ensure(ReferenceEquals(Capture(() => harness.Server.TryReplaceInterceptors(
+                   ThrowAfterOne(a, enumerationFailure))), enumerationFailure),
+            "a user enumerator exception must escape unchanged without a partial server publication");
         Clear(log);
         Ensure(await harness.Service.DescribeNumberAsync(3) == 4, "server old snapshot after invalid update");
         EnsureSequence(log, "B:before", "B:after");
 
         await harness.Server.StopAsync(TimeSpan.Zero);
-        Ensure(Capture(() => harness.Server.ReplaceInterceptors([a])) is InvalidOperationException,
-            "server replacement after stop");
+        Ensure(((ISharpLinkServerInterceptorReplacementControl)harness.Server).TryReplaceInterceptors([a]).FailureCode ==
+                   SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
+               harness.Server.TryReplaceInterceptors([a]).FailureCode ==
+                   SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
+            "server explicit and facade replacement reject after stop");
     }
 
     [Test]
@@ -82,11 +98,11 @@ public class DynamicInterceptorIntegrationTests
         var b = new RecordingClientInterceptor("B", log);
         var x = new RecordingClientInterceptor("X", log);
         var y = new RecordingClientInterceptor("Y", log);
-        harness.Client.ReplaceInterceptors([a, b]);
+        harness.Client.TryReplaceInterceptors([a, b]).RequirePublished();
 
         var first = InvokeShapeAsync(harness.Service, shape);
         await a.Entered.WaitAsync(TimeSpan.FromSeconds(3));
-        harness.Client.ReplaceInterceptors([x, y]);
+        harness.Client.TryReplaceInterceptors([x, y]).RequirePublished();
         a.Release();
         await first.WaitAsync(TimeSpan.FromSeconds(5));
         EnsureSequence(log, "A:before", "B:before", "B:after", "A:after");
@@ -110,12 +126,12 @@ public class DynamicInterceptorIntegrationTests
         var b = new RecordingServerInterceptor("B", log);
         var x = new RecordingServerInterceptor("X", log);
         var y = new RecordingServerInterceptor("Y", log);
-        harness.Server.ReplaceInterceptors([a, b]);
+        harness.Server.TryReplaceInterceptors([a, b]).RequirePublished();
 
         var firstInput = CreateInputRelease(shape);
         var first = InvokeShapeAsync(harness.Service, shape, firstInput.Task);
         await a.Entered.WaitAsync(TimeSpan.FromSeconds(3));
-        harness.Server.ReplaceInterceptors([x, y]);
+        harness.Server.TryReplaceInterceptors([x, y]).RequirePublished();
         a.Release();
         await b.NextStarted.WaitAsync(TimeSpan.FromSeconds(3));
         firstInput.TrySetResult();
@@ -140,7 +156,7 @@ public class DynamicInterceptorIntegrationTests
         var log = new ConcurrentQueue<string>();
         var oldInterceptor = new RecordingClientInterceptor("old", log);
         var newInterceptor = new RecordingClientInterceptor("new", log);
-        harness.Client.ReplaceInterceptors([oldInterceptor]);
+        harness.Client.TryReplaceInterceptors([oldInterceptor]).RequirePublished();
         var switched = 0;
 
         using var listener = new ActivityListener
@@ -149,7 +165,7 @@ public class DynamicInterceptorIntegrationTests
             Sample = (ref ActivityCreationOptions<ActivityContext> _) =>
             {
                 if (Interlocked.Exchange(ref switched, 1) == 0)
-                    harness.Client.ReplaceInterceptors([newInterceptor]);
+                    harness.Client.TryReplaceInterceptors([newInterceptor]).RequirePublished();
                 return ActivitySamplingResult.AllDataAndRecorded;
             }
         };
@@ -169,11 +185,11 @@ public class DynamicInterceptorIntegrationTests
         await using var harness = await InterceptorHarness.CreateAsync();
         var client = new DisposableClientInterceptor();
         var server = new DisposableServerInterceptor();
-        harness.Client.ReplaceInterceptors([client]);
-        harness.Server.ReplaceInterceptors([server]);
+        harness.Client.TryReplaceInterceptors([client]).RequirePublished();
+        harness.Server.TryReplaceInterceptors([server]).RequirePublished();
 
-        harness.Client.ReplaceInterceptors([]);
-        harness.Server.ReplaceInterceptors([]);
+        harness.Client.TryReplaceInterceptors([]).RequirePublished();
+        harness.Server.TryReplaceInterceptors([]).RequirePublished();
 
         Ensure(client.DisposeCount == 0, "client interceptor ownership remains caller-owned");
         Ensure(server.DisposeCount == 0, "server interceptor ownership remains caller-owned");
@@ -197,13 +213,13 @@ public class DynamicInterceptorIntegrationTests
             {
                 for (var index = 0; index < 500; index++)
                 {
-                    harness.Client.ReplaceInterceptors((index % 4) switch
+                    harness.Client.TryReplaceInterceptors((index % 4) switch
                     {
                         0 => [],
                         1 => [clientA],
                         2 => [clientA, clientB],
                         _ => [clientB]
-                    });
+                    }).RequirePublished();
                 }
             }
             catch (Exception exception)
@@ -218,13 +234,13 @@ public class DynamicInterceptorIntegrationTests
             {
                 for (var index = 0; index < 500; index++)
                 {
-                    harness.Server.ReplaceInterceptors((index % 4) switch
+                    harness.Server.TryReplaceInterceptors((index % 4) switch
                     {
                         0 => [],
                         1 => [serverA],
                         2 => [serverA, serverB],
                         _ => [serverB]
-                    });
+                    }).RequirePublished();
                 }
             }
             catch (Exception exception)
@@ -251,6 +267,12 @@ public class DynamicInterceptorIntegrationTests
         Ensure(failures.IsEmpty, failures.TryPeek(out var failure)
             ? $"concurrent replacement failure: {failure}"
             : "concurrent replacement failure");
+    }
+
+    private static IEnumerable<T> ThrowAfterOne<T>(T value, Exception failure)
+    {
+        yield return value;
+        throw failure;
     }
 
     private static async Task InvokeShapeAsync(

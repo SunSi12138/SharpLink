@@ -405,7 +405,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var peerFlow = ReadInputFlow(peer.Session);
         var credit = flow.SendConnectionCredit;
         var decodes = FeedCount(serverCodec, "Deserialized");
-        server.ReplaceInterceptors([gate]);
+        server.TryReplaceInterceptors([gate]).RequirePublished();
         PreAdmissionStreamDispatcher.BufferedItemObserverForTests = (_, _, _) => buffered.TrySetResult();
         try
         {
@@ -432,10 +432,13 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         finally
         {
             PreAdmissionStreamDispatcher.BufferedItemObserverForTests = null;
-            server.ReplaceInterceptors([]);
-            gate.Release.TrySetResult();
-            source.ReleaseItems();
-            source.ReleaseDisposal();
+            try { server.TryReplaceInterceptors([]).RequirePublished(); }
+            finally
+            {
+                gate.Release.TrySetResult();
+                source.ReleaseItems();
+                source.ReleaseDisposal();
+            }
         }
         Ensure(await sibling.TouchAsync(6, ct) == 106, "the same Session continues after interceptor rejection");
     }
@@ -450,7 +453,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var flow = ReadInputFlow(connection.Session);
         var peerFlow = ReadInputFlow(peer.Session);
         var credit = flow.SendConnectionCredit;
-        server.ReplaceInterceptors([gate]);
+        server.TryReplaceInterceptors([gate]).RequirePublished();
         PreAdmissionStreamDispatcher.BufferedItemObserverForTests = (_, _, _) => buffered.TrySetResult();
         try
         {
@@ -482,10 +485,13 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         finally
         {
             PreAdmissionStreamDispatcher.BufferedItemObserverForTests = null;
-            server.ReplaceInterceptors([]);
-            gate.Release.TrySetResult();
-            source.ReleaseItems();
-            source.ReleaseDisposal();
+            try { server.TryReplaceInterceptors([]).RequirePublished(); }
+            finally
+            {
+                gate.Release.TrySetResult();
+                source.ReleaseItems();
+                source.ReleaseDisposal();
+            }
         }
     }
 

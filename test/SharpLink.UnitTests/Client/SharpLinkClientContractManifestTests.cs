@@ -56,17 +56,17 @@ public sealed class SharpLinkClientContractManifestTests : SharpLinkMultiCluster
         var proxy = client.CreateProxy<IOrdersContract>();
         var service = proxy.Service;
         Ensure(service is OrdersProxy && transport.ConnectCount == 0 &&
-               client.State == SharpLinkConnectionState.Created,
+               client.ClusterState == SharpLinkClusterState.Inactive,
             "creating a typed proxy before ConnectAsync is strictly local");
 
         await client.ConnectAsync();
-        Ensure(client.State == SharpLinkConnectionState.Ready && transport.ConnectCount == 1 &&
+        Ensure(client.ClusterState == SharpLinkClusterState.Ready && transport.ConnectCount == 1 &&
                ReferenceEquals(proxy.Service, service),
             "a local proxy does not make a mismatched contract a transport handshake requirement");
         var failure = await CaptureExceptionAsync(proxy.PrepareAsync(TimeSpan.FromSeconds(2)).AsTask());
         Ensure(failure is SharpLinkException { Code: SharpLinkErrorCode.FailedPrecondition },
             "the initial remote manifest must reject preparation of the mismatched contract");
-        Ensure(client.State == SharpLinkConnectionState.Ready && transport.ConnectCount == 1,
+        Ensure(client.ClusterState == SharpLinkClusterState.Ready && transport.ConnectCount == 1,
             "contract preparation failure must not retire the otherwise Ready connection");
         await EnsureNoBindOrRequestAsync(transport.Connection);
     }
@@ -89,7 +89,7 @@ public sealed class SharpLinkClientContractManifestTests : SharpLinkMultiCluster
         Ensure(failure is not null &&
                failure.Message.Contains("negotiated maximum of 2048 bytes", StringComparison.Ordinal),
             "the handshake failure must identify the negotiated frame boundary");
-        Ensure(client.State != SharpLinkConnectionState.Ready,
+        Ensure(client.ClusterState != SharpLinkClusterState.Ready,
             "an oversized handshake ContractManifest must not publish a Ready client");
     }
 

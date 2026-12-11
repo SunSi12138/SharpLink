@@ -223,7 +223,7 @@ public sealed partial class ServiceLifetimeIntegrationTests
                 "each invocation disposes exactly once and the same session recovers");
         }
 
-        Ensure(await log.ScopeExited(requestId).WaitAsync(guard.Token) is { Ambient: null },
+        Ensure(await log.ScopeExited(requestId).WaitAsync(guard.Token) is null,
             "the outer request log scope is released outside the response call context");
         await WaitUntilAsync(() => server.ActiveCallCountForDiagnostics == 0 && connection.ActiveCalls == 0 &&
             connection.NStudyBindings.Snapshot().Users == 0 && !connection.CallCancellations.TryGetValue(requestId, out _));
@@ -305,26 +305,25 @@ public sealed partial class ServiceLifetimeIntegrationTests
         await IgnoreStopAsync(serverTask);
     }
 
-    private sealed class LeaseTailExceptionMapper(Func<int>? readMarker = null) : IRpcExceptionMapper
+    private sealed class LeaseTailExceptionMapper : IRpcExceptionMapper
     {
-        internal TaskCompletionSource<(Exception Error, SharpLinkCallContextSnapshot? Ambient, int Marker)> Observed { get; } =
+        internal TaskCompletionSource<(Exception Error, SharpLinkCallContextSnapshot? Ambient)> Observed { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public SharpLinkException Map(Exception error, SharpLinkServerInvocationContext context)
         {
-            Observed.TrySetResult((error, SharpLinkCallContext.Current, readMarker?.Invoke() ?? 0));
+            Observed.TrySetResult((error, SharpLinkCallContext.Current));
             return new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "lease tail failed");
         }
     }
 
-    private sealed class LeaseTailScopeLogger(Func<int>? readMarker = null) : ILoggerFactory, ILogger
+    private sealed class LeaseTailScopeLogger : ILoggerFactory, ILogger
     {
-        private readonly ConcurrentDictionary<long, TaskCompletionSource<(SharpLinkCallContextSnapshot? Ambient, int Marker)>>
-            _scopes = new();
+        private readonly ConcurrentDictionary<long, TaskCompletionSource<SharpLinkCallContextSnapshot?>> _scopes = new();
 
-        internal Task<(SharpLinkCallContextSnapshot? Ambient, int Marker)> ScopeExited(long requestId) => Signal(requestId).Task;
+        internal Task<SharpLinkCallContextSnapshot?> ScopeExited(long requestId) => Signal(requestId).Task;
 
-        private TaskCompletionSource<(SharpLinkCallContextSnapshot? Ambient, int Marker)> Signal(long requestId)
+        private TaskCompletionSource<SharpLinkCallContextSnapshot?> Signal(long requestId)
             => _scopes.GetOrAdd(requestId, static _ => new(TaskCreationOptions.RunContinuationsAsynchronously));
 
         public ILogger CreateLogger(string categoryName) => this;
@@ -341,15 +340,14 @@ public sealed partial class ServiceLifetimeIntegrationTests
             {
                 foreach (var value in values)
                     if (value is { Key: "RequestId", Value: long requestId })
-                        return new RequestScope(Signal(requestId), readMarker);
+                        return new RequestScope(Signal(requestId));
             }
             return null;
         }
 
-        private sealed class RequestScope(
-            TaskCompletionSource<(SharpLinkCallContextSnapshot? Ambient, int Marker)> signal, Func<int>? readMarker) : IDisposable
+        private sealed class RequestScope(TaskCompletionSource<SharpLinkCallContextSnapshot?> signal) : IDisposable
         {
-            public void Dispose() => signal.SetResult((SharpLinkCallContext.Current, readMarker?.Invoke() ?? 0));
+            public void Dispose() => signal.SetResult(SharpLinkCallContext.Current);
         }
     }
 
@@ -603,6 +601,10 @@ public interface ICallLifetimeProbe : IService
     [NonCancellable]
     ValueTask<int> GetGatedInstanceIdAsync();
 
+    ValueTask<int> GetCooperativeGatedInstanceIdAsync(CancellationToken token);
+
+    ValueTask AcknowledgeAsync(CancellationToken token = default);
+
     [NonCancellable]
     IAsyncEnumerable<int> StreamInstanceIdAsync();
 }
@@ -647,17 +649,25 @@ public sealed class CallLifetimeProbe : ICallLifetimeProbe, IAsyncDisposable
 
     public ValueTask<int> GetInstanceIdAsync() => ValueTask.FromResult(_id);
 
-    public async ValueTask<int> GetGatedInstanceIdAsync()
+    public ValueTask<int> GetGatedInstanceIdAsync() => RunGatedAsync(default);
+
+    public ValueTask<int> GetCooperativeGatedInstanceIdAsync(CancellationToken token) => RunGatedAsync(token);
+
+    public async ValueTask AcknowledgeAsync(CancellationToken token = default)
+        => _ = await RunGatedAsync(token, failInHandler: false).ConfigureAwait(false);
+
+    private async ValueTask<int> RunGatedAsync(CancellationToken token, bool failInHandler = true)
     {
         var tail = _tail = Interlocked.Exchange(ref _armedTail, null)
             ?? throw new InvalidOperationException("No gated call was requested.");
         var context = SharpLinkCallContext.Current ?? throw new InvalidOperationException("No ambient call context.");
+        tail.HandlerToken = token;
         tail.HandlerEntered.TrySetResult(context);
         if (!tail.SynchronousHandler)
             await tail.ReleaseHandler.Task.ConfigureAwait(false);
         if (!ReferenceEquals(context, SharpLinkCallContext.Current))
             throw new InvalidOperationException("The handler lost its call context.");
-        if (tail.Fault)
+        if (failInHandler && tail.Fault)
             throw new InvalidOperationException("gated handler failed");
         return _id;
     }
@@ -693,6 +703,7 @@ public sealed class CallLifetimeProbe : ICallLifetimeProbe, IAsyncDisposable
     {
         internal bool Fault { get; } = fault;
         internal bool SynchronousHandler { get; } = synchronousHandler;
+        internal CancellationToken HandlerToken { get; set; }
         internal TaskCompletionSource<SharpLinkCallContextSnapshot> HandlerEntered { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource<SharpLinkCallContextSnapshot> DisposalEntered { get; } =

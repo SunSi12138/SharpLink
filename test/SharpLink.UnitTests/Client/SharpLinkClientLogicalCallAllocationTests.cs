@@ -63,7 +63,7 @@ public sealed class SharpLinkClientLogicalCallAllocationTests
         // an intercepted pipeline while the control carries no shared deadline state.
         var capturedBeforeReplacement = CaptureInterceptorGeneration(client);
         Ensure(capturedBeforeReplacement.Count == 0, "the client starts without interceptors");
-        client.ReplaceInterceptors([new NoOpInterceptor()]);
+        client.TryReplaceInterceptors([new NoOpInterceptor()]).RequirePublished();
 
         var staleControl = Resolve(
             client, RpcMethodKind.Unary, hasClientStreams: false, capturedBeforeReplacement);

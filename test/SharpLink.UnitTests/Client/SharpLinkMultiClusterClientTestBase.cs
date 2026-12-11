@@ -394,7 +394,7 @@ public abstract class SharpLinkMultiClusterClientTestBase
     }
 
     protected sealed class BlockingRetiredClient :
-        ISharpLinkClient,
+        SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient,
         ISharpLinkClientDrainInspector,
         ISharpLinkClientTimeProvider
     {
@@ -414,7 +414,7 @@ public abstract class SharpLinkMultiClusterClientTestBase
         internal int RegisterAssemblyCallCount => Volatile.Read(ref _registerAssemblyCallCount);
         internal int StopCount => Volatile.Read(ref _stopCount);
 
-        public SharpLinkConnectionState State { get; private set; } = SharpLinkConnectionState.Ready;
+        public SharpLinkClusterState SimulatedConnectivity { get; private set; } = SharpLinkClusterState.Ready;
         public TimeProvider TimeProvider { get; }
         int ISharpLinkClientDrainInspector.ActiveCallCount => Volatile.Read(ref _activeCalls);
         int ISharpLinkClientDrainInspector.ActiveStreamCount => 0;
@@ -425,7 +425,7 @@ public abstract class SharpLinkMultiClusterClientTestBase
         public ValueTask StopAsync(CancellationToken cancellationToken = default)
         {
             Interlocked.Increment(ref _stopCount);
-            State = SharpLinkConnectionState.Draining;
+            SimulatedConnectivity = SharpLinkClusterState.Draining;
             StopStarted.TrySetResult();
             return cancellationToken.CanBeCanceled
                 ? new ValueTask(_stop.Task.WaitAsync(cancellationToken))
@@ -465,14 +465,14 @@ public abstract class SharpLinkMultiClusterClientTestBase
 
         internal void ReleaseStop()
         {
-            State = SharpLinkConnectionState.Stopped;
+            SimulatedConnectivity = SharpLinkClusterState.Stopped;
             _stop.TrySetResult();
         }
 
         internal void ReleaseCalls() => Volatile.Write(ref _activeCalls, 0);
     }
 
-    protected sealed class FaultingRetiredClient : ISharpLinkClient, ISharpLinkClientDrainInspector
+    protected sealed class FaultingRetiredClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient, ISharpLinkClientDrainInspector
     {
         private readonly TaskCompletionSource _stopRelease =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -482,7 +482,7 @@ public abstract class SharpLinkMultiClusterClientTestBase
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal Task StopOperation => _stopOperation ?? throw new InvalidOperationException("Stop has not started.");
 
-        public SharpLinkConnectionState State { get; private set; } = SharpLinkConnectionState.Ready;
+        public SharpLinkClusterState SimulatedConnectivity { get; private set; } = SharpLinkClusterState.Ready;
         int ISharpLinkClientDrainInspector.ActiveCallCount => 0;
         int ISharpLinkClientDrainInspector.ActiveStreamCount => 0;
 
@@ -529,26 +529,26 @@ public abstract class SharpLinkMultiClusterClientTestBase
 
         private async Task StopCoreAsync()
         {
-            State = SharpLinkConnectionState.Draining;
+            SimulatedConnectivity = SharpLinkClusterState.Draining;
             StopStarted.TrySetResult();
             await _stopRelease.Task;
-            State = SharpLinkConnectionState.Faulted;
+            SimulatedConnectivity = SharpLinkClusterState.Unavailable;
             throw new InvalidOperationException("retired cleanup failed");
         }
     }
 
-    protected sealed class CoordinatedUnregisterClient : ISharpLinkClient, IDynamicAssemblyRegistrationInspector
+    protected sealed class CoordinatedUnregisterClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient, IDynamicAssemblyRegistrationInspector
     {
         private readonly TaskCompletionSource<SharpLinkAssemblyUnregisterResult> _unregister =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _unregisterCallCount;
 
         internal CoordinatedUnregisterClient(
-            SharpLinkConnectionState state = SharpLinkConnectionState.Created)
-            => State = state;
+            SharpLinkClusterState state = SharpLinkClusterState.Inactive)
+            => SimulatedConnectivity = state;
 
         internal int UnregisterCallCount => Volatile.Read(ref _unregisterCallCount);
-        public SharpLinkConnectionState State { get; private set; }
+        public SharpLinkClusterState SimulatedConnectivity { get; private set; }
 
         public SharpLinkAssemblyRegistrationResult RegisterAssembly(Assembly assembly)
             => SharpLinkAssemblyRegistrationResult.Success();
@@ -577,7 +577,7 @@ public abstract class SharpLinkMultiClusterClientTestBase
 
         public ValueTask StopAsync(CancellationToken cancellationToken = default)
         {
-            State = SharpLinkConnectionState.Stopped;
+            SimulatedConnectivity = SharpLinkClusterState.Stopped;
             return ValueTask.CompletedTask;
         }
 

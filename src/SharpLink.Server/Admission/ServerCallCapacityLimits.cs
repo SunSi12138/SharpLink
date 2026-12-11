@@ -22,6 +22,14 @@ internal sealed class ServerCallCapacityLimits
         int maxConcurrentCallsPerConnection,
         int maxConcurrentCallsPerServer)
     {
+        Validate(maxConcurrentCallsPerConnection, maxConcurrentCallsPerServer);
+        return new ServerCallCapacityLimits(maxConcurrentCallsPerConnection, maxConcurrentCallsPerServer);
+    }
+
+    internal static void Validate(
+        int maxConcurrentCallsPerConnection,
+        int maxConcurrentCallsPerServer)
+    {
         if (maxConcurrentCallsPerConnection is < 1 or >
             SharpLinkFlowControlOptions.MaximumConcurrentCallsPerConnection)
         {
@@ -39,9 +47,5 @@ internal sealed class ServerCallCapacityLimits
                 maxConcurrentCallsPerServer,
                 $"Call capacity must be between 1 and {SharpLinkFlowControlOptions.MaximumConcurrentCallsPerServer}.");
         }
-
-        return new ServerCallCapacityLimits(
-            maxConcurrentCallsPerConnection,
-            maxConcurrentCallsPerServer);
     }
 }

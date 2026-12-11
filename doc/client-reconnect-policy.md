@@ -22,7 +22,7 @@ Resolver observation/retry is a separate resolver lifecycle. Reconnect policy do
 - `JitterMinimumFactor` / `JitterMaximumFactor`
 - `StableResetWindow`
 
-`SharpClientBuilder.UseReconnectPolicy(...)` configures the initial complete policy. `ISharpLinkClient.GetReconnectPolicy()` returns the currently published policy and `UpdateReconnectPolicy(...)` atomically replaces it for the running Client.
+`SharpClientBuilder.UseReconnectPolicy(...)` configures the initial complete policy. `ISharpLinkClient.GetReconnectPolicy()` returns the published policy. Use `TryUpdateReconnectPolicy(...)` and check `Succeeded` / `FailureCode` to update the running Client.
 
 If no explicit policy is supplied, the matrix above is materialized so existing topology behavior remains compatible. Once an explicit policy is supplied, the same field semantics apply to every built-in reconnect topology.
 

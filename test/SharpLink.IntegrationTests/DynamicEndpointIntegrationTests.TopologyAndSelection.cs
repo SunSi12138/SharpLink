@@ -116,7 +116,7 @@ public sealed partial class DynamicEndpointIntegrationTests
         var initial = await client.WaitForReadinessAsync(2).AsTask().WaitAsync(TimeSpan.FromSeconds(3));
         EnsureReadiness(
             initial,
-            SharpLinkConnectionState.Ready,
+            SharpLinkClusterState.Ready,
             activeEndpoints: 2,
             readyEndpoints: 2,
             readyConnections: 2,
@@ -135,7 +135,7 @@ public sealed partial class DynamicEndpointIntegrationTests
         Ensure(!survivingWait.IsCompleted, "canceling one readiness waiter must not cancel another waiter");
         EnsureReadiness(
             client.GetReadinessSnapshot(),
-            SharpLinkConnectionState.Ready,
+            SharpLinkClusterState.Ready,
             activeEndpoints: 2,
             readyEndpoints: 2,
             readyConnections: 2,
@@ -152,7 +152,7 @@ public sealed partial class DynamicEndpointIntegrationTests
         var added = await survivingWait.WaitAsync(TimeSpan.FromSeconds(3));
         EnsureReadiness(
             added,
-            SharpLinkConnectionState.Ready,
+            SharpLinkClusterState.Ready,
             activeEndpoints: 3,
             readyEndpoints: 3,
             readyConnections: 3,
@@ -166,7 +166,7 @@ public sealed partial class DynamicEndpointIntegrationTests
         var removed = await client.WaitForReadinessAsync(1).AsTask().WaitAsync(TimeSpan.FromSeconds(3));
         EnsureReadiness(
             removed,
-            SharpLinkConnectionState.Ready,
+            SharpLinkClusterState.Ready,
             activeEndpoints: 1,
             readyEndpoints: 1,
             readyConnections: 1,
@@ -182,7 +182,7 @@ public sealed partial class DynamicEndpointIntegrationTests
         var beforeReplacement = await client.WaitForReadinessAsync(2).AsTask().WaitAsync(TimeSpan.FromSeconds(3));
         EnsureReadiness(
             beforeReplacement,
-            SharpLinkConnectionState.Ready,
+            SharpLinkClusterState.Ready,
             activeEndpoints: 2,
             readyEndpoints: 2,
             readyConnections: 2,
@@ -200,7 +200,7 @@ public sealed partial class DynamicEndpointIntegrationTests
         var replacement = await client.WaitForReadinessAsync(2).AsTask().WaitAsync(TimeSpan.FromSeconds(3));
         EnsureReadiness(
             replacement,
-            SharpLinkConnectionState.Ready,
+            SharpLinkClusterState.Ready,
             activeEndpoints: 2,
             readyEndpoints: 2,
             readyConnections: 2,
@@ -257,7 +257,7 @@ public sealed partial class DynamicEndpointIntegrationTests
         await client.ConnectAsync();
         EnsureReadiness(
             client.GetReadinessSnapshot(),
-            SharpLinkConnectionState.Reconnecting,
+            SharpLinkClusterState.Reconnecting,
             activeEndpoints: 0,
             readyEndpoints: 0,
             readyConnections: 0,
@@ -279,7 +279,7 @@ public sealed partial class DynamicEndpointIntegrationTests
         var recovered = await readiness.WaitAsync(TimeSpan.FromSeconds(3));
         EnsureReadiness(
             recovered,
-            SharpLinkConnectionState.Ready,
+            SharpLinkClusterState.Ready,
             activeEndpoints: 2,
             readyEndpoints: 2,
             readyConnections: 2,
@@ -319,7 +319,7 @@ public sealed partial class DynamicEndpointIntegrationTests
         var initial = await client.WaitForReadinessAsync(2).AsTask().WaitAsync(TimeSpan.FromSeconds(3));
         EnsureReadiness(
             initial,
-            SharpLinkConnectionState.Ready,
+            SharpLinkClusterState.Ready,
             activeEndpoints: 2,
             readyEndpoints: 2,
             readyConnections: 2,
@@ -339,7 +339,7 @@ public sealed partial class DynamicEndpointIntegrationTests
             "the removed endpoint generation must still be draining its accepted stream");
         EnsureReadiness(
             retired,
-            SharpLinkConnectionState.Ready,
+            SharpLinkClusterState.Ready,
             activeEndpoints: 1,
             readyEndpoints: 1,
             readyConnections: 1,

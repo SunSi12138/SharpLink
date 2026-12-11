@@ -64,8 +64,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var proxy = CreatePreparedGeneratedProxy(harness.Client, contract);
             await proxy.PrepareAsync(ct);
             if (forwarder is not null)
-                harness.Client.ReplaceInterceptors([forwarder]);
-            harness.Server.ReplaceInterceptors([hold]);
+                harness.Client.TryReplaceInterceptors([forwarder]).RequirePublished();
+            harness.Server.TryReplaceInterceptors([hold]).RequirePublished();
             var read = (Task<int>)typeof(RuntimeAssemblyIntegrationTests)
                 .GetMethod(nameof(ReadCollectibleUnaryResultAsync), BindingFlags.Static | BindingFlags.NonPublic)!
                 .MakeGenericMethod(payload).Invoke(null, [proxy.Service, contract, Activator.CreateInstance(payload, 37)!, ct])!;
@@ -82,9 +82,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         finally
         {
             hold.Release.TrySetResult();
-            harness.Server.ReplaceInterceptors([]);
+            harness.Server.TryReplaceInterceptors([]).RequirePublished();
             if (forwarder is not null)
-                harness.Client.ReplaceInterceptors([]);
+                harness.Client.TryReplaceInterceptors([]).RequirePublished();
             loader.Unload();
         }
     }

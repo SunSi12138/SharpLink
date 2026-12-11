@@ -1,6 +1,8 @@
 namespace SharpLink.Client;
 
-internal sealed partial class SharpLinkClient
+internal sealed partial class SharpLinkClient :
+    ISharpLinkClientRequestCompressionControl,
+    ISharpLinkClientResponseCompressionPreferenceControl
 {
     private readonly CompressionSendPolicyState _requestCompressionPolicy;
     private ResponseCompressionPreferenceSnapshot _responseCompressionPreference =
@@ -9,29 +11,41 @@ internal sealed partial class SharpLinkClient
 
     public void UpdateRequestCompressionPolicy(SharpLinkCompressionSendPolicy policy)
     {
-        lock (_stateGate)
-        {
-            var state = State;
-            if (Volatile.Read(ref _stopStarted) != 0 ||
-                state is SharpLinkConnectionState.Draining or
-                    SharpLinkConnectionState.Stopped or
-                    SharpLinkConnectionState.Faulted)
-            {
-                throw new InvalidOperationException(
-                    $"Client state '{state}' does not accept request compression policy updates.");
-            }
-            _requestCompressionPolicy.Update(policy);
-        }
+        var result = TryUpdateRequestCompressionPolicyCore(policy);
+        if (!result.Succeeded)
+            throw new InvalidOperationException(result.Message ?? "Request compression policy publication was rejected.");
     }
+
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientRequestCompressionControl.TryUpdateRequestCompressionPolicy(
+        SharpLinkCompressionSendPolicy policy)
+        => TryUpdateRequestCompressionPolicyCore(policy);
 
     public ValueTask SetResponseCompressionPreferenceAsync(
         bool allowResponseCompression,
         CancellationToken cancellationToken = default)
     {
-        var desired = PublishResponseCompressionPreference(allowResponseCompression);
-        var cohort = CaptureResponseCompressionPreferenceCohort();
-        return ApplyResponseCompressionPreferenceToCohortAsync(cohort, desired, cancellationToken);
+        var result = TryPublishResponseCompressionPreference(allowResponseCompression, out var desired);
+        if (!result.Succeeded)
+            throw new InvalidOperationException(result.Message ?? "Response compression preference publication was rejected.");
+        return ReconcilePublishedResponseCompressionPreferenceAsync(desired, cancellationToken);
     }
+
+    async ValueTask<SharpLinkRuntimeConfigurationUpdateResult>
+        ISharpLinkClientResponseCompressionPreferenceControl.TrySetResponseCompressionPreferenceAsync(
+            bool allowResponseCompression,
+            CancellationToken cancellationToken)
+    {
+        var result = TryPublishResponseCompressionPreference(allowResponseCompression, out var desired);
+        if (result.Succeeded)
+            await ReconcilePublishedResponseCompressionPreferenceAsync(desired, cancellationToken).ConfigureAwait(false);
+        return result;
+    }
+
+    private ValueTask ReconcilePublishedResponseCompressionPreferenceAsync(
+        ResponseCompressionPreferenceSnapshot desired,
+        CancellationToken cancellationToken)
+        => ApplyResponseCompressionPreferenceToCohortAsync(
+            CaptureResponseCompressionPreferenceCohort(), desired, cancellationToken);
 
     internal static async ValueTask ApplyResponseCompressionPreferenceToCohortAsync(
         RpcSession[] cohort,
@@ -115,28 +129,26 @@ internal sealed partial class SharpLinkClient
         throw new AggregateException("One or more response-compression preference sessions failed to converge.", failures);
     }
 
-    private ResponseCompressionPreferenceSnapshot PublishResponseCompressionPreference(bool allowed)
+    private SharpLinkRuntimeConfigurationUpdateResult TryPublishResponseCompressionPreference(
+        bool allowed,
+        out ResponseCompressionPreferenceSnapshot desired)
     {
         lock (_stateGate)
         {
-            var state = State;
-            if (Volatile.Read(ref _stopStarted) != 0 ||
-                state is SharpLinkConnectionState.Draining or
-                    SharpLinkConnectionState.Stopped or
-                    SharpLinkConnectionState.Faulted)
+            var state = DialPhase;
+            desired = Volatile.Read(ref _responseCompressionPreference);
+            if (IsRuntimeConfigurationPublicationClosed(state))
+                return LifecycleClosed($"Client state '{state}' does not accept response compression preference updates.");
+
+            if (desired.Allowed != allowed)
             {
-                throw new InvalidOperationException(
-                    $"Client state '{state}' does not accept response compression preference updates.");
+                if (desired.Generation == ulong.MaxValue)
+                    throw new InvalidOperationException("The response compression preference generation is exhausted.");
+                desired = new ResponseCompressionPreferenceSnapshot(desired.Generation + 1, allowed);
+                Volatile.Write(ref _responseCompressionPreference, desired);
             }
 
-            var current = Volatile.Read(ref _responseCompressionPreference);
-            if (current.Allowed == allowed)
-                return current;
-            if (current.Generation == ulong.MaxValue)
-                throw new InvalidOperationException("The response compression preference generation is exhausted.");
-            var candidate = new ResponseCompressionPreferenceSnapshot(current.Generation + 1, allowed);
-            Volatile.Write(ref _responseCompressionPreference, candidate);
-            return candidate;
+            return SharpLinkRuntimeConfigurationUpdateResult.Success();
         }
     }
 

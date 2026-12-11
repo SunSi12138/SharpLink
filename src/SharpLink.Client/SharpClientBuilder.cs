@@ -9,6 +9,7 @@ public sealed partial class SharpClientBuilder
     private readonly object _configurationGate = new();
     private readonly SharpLinkRuntimeContextBuilder _runtimeContextBuilder = new();
     private readonly List<ISharpLinkClientInterceptor> _interceptors = [];
+    private readonly List<UnaryInterceptorStage> _unaryInterceptors = [];
     private readonly SharpLinkConnectionPoolOptions _connectionPool = new();
     private readonly SharpLinkClusterOptions _cluster = new();
     private readonly SharpLinkRetryOptions _retry = new();
@@ -73,7 +74,7 @@ public sealed partial class SharpClientBuilder
         return this;
     }
 
-    /// <summary>Adds an interceptor to the initial client pipeline in registration order. After Build, use <see cref="ISharpLinkClient.ReplaceInterceptors"/> for runtime replacement.</summary>
+    /// <summary>Adds an interceptor to the initial client pipeline in registration order. After Build, use <c>TryReplaceInterceptors</c> and inspect the result for runtime replacement.</summary>
     public SharpClientBuilder AddInterceptor(ISharpLinkClientInterceptor interceptor)
     {
         Configure(() =>
@@ -81,6 +82,46 @@ public sealed partial class SharpClientBuilder
             ArgumentNullException.ThrowIfNull(interceptor);
             _interceptors.Add(interceptor);
         });
+        return this;
+    }
+
+    /// <summary>Adds a typed interceptor to all generated Unary calls on the built Client.</summary>
+    public SharpClientBuilder AddUnaryInterceptor(ISharpLinkUnaryInterceptor interceptor)
+    {
+        ArgumentNullException.ThrowIfNull(interceptor);
+        Configure(() => _unaryInterceptors.Add(new(interceptor)));
+        return this;
+    }
+
+    /// <summary>Adds an around interceptor to generated calls on the built Client.</summary>
+    public SharpClientBuilder AddTypedInterceptor(ISharpLinkInterceptor interceptor)
+    {
+        ArgumentNullException.ThrowIfNull(interceptor);
+        Configure(() => _unaryInterceptors.Add(new(interceptor)));
+        return this;
+    }
+
+    /// <summary>Adds a global or exact-type typed interceptor in registration order.</summary>
+    public SharpClientBuilder AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration registration)
+    {
+        ArgumentNullException.ThrowIfNull(registration);
+        Configure(() => _unaryInterceptors.Add(registration.Stage));
+        return this;
+    }
+
+    /// <summary>Adds a whole-call request transform to generated calls on the built Client.</summary>
+    public SharpClientBuilder AddRequestInterceptor(ISharpLinkRequestInterceptor interceptor)
+    {
+        ArgumentNullException.ThrowIfNull(interceptor);
+        Configure(() => _unaryInterceptors.Add(new(interceptor)));
+        return this;
+    }
+
+    /// <summary>Adds a whole-call transform to successful generated results on the built Client.</summary>
+    public SharpClientBuilder AddResponseInterceptor(ISharpLinkResponseInterceptor interceptor)
+    {
+        ArgumentNullException.ThrowIfNull(interceptor);
+        Configure(() => _unaryInterceptors.Add(new(interceptor)));
         return this;
     }
 
@@ -556,7 +597,8 @@ public sealed partial class SharpClientBuilder
             _loggerFactory ?? NullLoggerFactory.Instance,
             [.. _interceptors],
             reconnectPolicy,
-            _reconnectJitter);
+            _reconnectJitter)
+        { UnaryInterceptors = [.. _unaryInterceptors] };
     }
 
     private static SharpLinkReconnectPolicy CreateLegacyReconnectPolicy(ClientTopologyPlan topology)

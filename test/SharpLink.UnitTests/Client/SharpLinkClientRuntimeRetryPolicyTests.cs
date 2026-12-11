@@ -21,7 +21,7 @@ public sealed class SharpLinkClientRuntimeRetryPolicyTests
         var oldGenerationCall = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared).AsTask();
         var oldFirst = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
 
-        client.UpdateRetryPolicy(RetryOptions(1, TimeSpan.Zero));
+        client.TryUpdateRetryPolicy(RetryOptions(1, TimeSpan.Zero)).RequirePublished();
         await InjectErrorAsync(transport, oldFirst, SharpLinkErrorCode.Unavailable);
         var oldSecond = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
         await transport.Connection.InjectInt32ResponseAsync(unchecked((long)oldSecond.RequestId));
@@ -42,10 +42,10 @@ public sealed class SharpLinkClientRuntimeRetryPolicyTests
         // Exercise direct disabled -> enabled -> disabled publication without
         // changing discovery census. The already-started disabled call must
         // not pick up the newly enabled generation or enter the pooled loop.
-        client.DisableRetry();
+        client.TryDisableRetry().RequirePublished();
         var disabled = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared).AsTask();
         var disabledFirst = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
-        client.UpdateRetryPolicy(RetryOptions(2, TimeSpan.Zero));
+        client.TryUpdateRetryPolicy(RetryOptions(2, TimeSpan.Zero)).RequirePublished();
         await InjectErrorAsync(transport, disabledFirst, SharpLinkErrorCode.Unavailable);
         var disabledError = await EnsureThrows<SharpLinkException>(disabled);
         Ensure(disabledError.Code == SharpLinkErrorCode.Unavailable, "captured disabled call fails once");
@@ -55,7 +55,7 @@ public sealed class SharpLinkClientRuntimeRetryPolicyTests
 
         var enabled = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared).AsTask();
         var enabledFirst = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
-        client.DisableRetry();
+        client.TryDisableRetry().RequirePublished();
         await InjectErrorAsync(transport, enabledFirst, SharpLinkErrorCode.Unavailable);
         var enabledSecond = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
         await transport.Connection.InjectInt32ResponseAsync(unchecked((long)enabledSecond.RequestId));
@@ -80,7 +80,7 @@ public sealed class SharpLinkClientRuntimeRetryPolicyTests
                   client.ActiveClientCallCount == 0, TimeSpan.FromSeconds(5)),
             "disabled completion releases both owners before public consumption");
 
-        client.UpdateRetryPolicy(RetryOptions(2, TimeSpan.Zero));
+        client.TryUpdateRetryPolicy(RetryOptions(2, TimeSpan.Zero)).RequirePublished();
         var following = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared).AsTask();
         var followingRequest = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
         await transport.Connection.InjectInt32ResponseAsync(unchecked((long)followingRequest.RequestId), 23);
@@ -88,7 +88,7 @@ public sealed class SharpLinkClientRuntimeRetryPolicyTests
         Ensure(await lateDisabled == 17, "deferred disabled public result remains valid");
         await VerifyCallOwnersReleasedAsync("following enabled call");
 
-        client.DisableRetry();
+        client.TryDisableRetry().RequirePublished();
         using var cancellation = new CancellationTokenSource();
         var canceledDisabled = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(
             client, prepared, cancellationToken: cancellation.Token).AsTask();
@@ -126,7 +126,8 @@ public sealed class SharpLinkClientRuntimeRetryPolicyTests
         var invocation = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared).AsTask();
         await interceptor.Entered.WaitAsync(TimeSpan.FromSeconds(2));
 
-        client.DisableRetry();
+        Ensure(client.TryDisableRetry().Succeeded,
+            "typed disable should publish for future logical calls");
         interceptor.Release();
 
         var first = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
@@ -157,7 +158,9 @@ public sealed class SharpLinkClientRuntimeRetryPolicyTests
             builder.UseTimeProvider(timeProvider);
             builder.DisableRequestTimeout();
         });
-        client.UpdateRetryPolicy(policy, RetryOptions(2, TimeSpan.Zero));
+        var control = (ISharpLinkClientRetryControl)client;
+        Ensure(control.TryUpdateRetryPolicy(policy, RetryOptions(2, TimeSpan.Zero)).Succeeded,
+            "direct typed capability must publish the custom policy and its explicit bounds");
         await client.ConnectAsync();
 
         var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
@@ -168,7 +171,7 @@ public sealed class SharpLinkClientRuntimeRetryPolicyTests
         // that early can leave the real retry due one manual second in the future.
         await timeProvider.RetryTimerRegistered.WaitAsync(TimeSpan.FromSeconds(2));
 
-        client.DisableRetry();
+        client.TryDisableRetry().RequirePublished();
         timeProvider.Advance(TimeSpan.FromSeconds(1));
 
         var second = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
@@ -206,7 +209,7 @@ public sealed class SharpLinkClientRuntimeRetryPolicyTests
             builder.UseTimeProvider(timeProvider);
             builder.DisableRequestTimeout();
         });
-        client.UpdateRetryPolicy(policy, RetryOptions(2, TimeSpan.Zero));
+        client.TryUpdateRetryPolicy(policy, RetryOptions(2, TimeSpan.Zero)).RequirePublished();
         await client.ConnectAsync();
 
         var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
@@ -256,8 +259,9 @@ public sealed class SharpLinkClientRuntimeRetryPolicyTests
                initial.Kind == SharpLinkRetryPolicyKind.Disabled,
             "builder default should expose disabled generation zero");
 
-        var options = RetryOptions(4, TimeSpan.FromMilliseconds(10));
-        client.UpdateRetryPolicy(options);
+        var options = new SingleReadRetryOptions();
+        Ensure(client.TryUpdateRetryPolicy(options).Succeeded && options.AllReadOnce,
+            "the typed facade must capture each original provider property exactly once");
         var builtIn = client.GetRetryPolicySnapshot();
         Ensure(builtIn.Generation == 1 && builtIn.Kind == SharpLinkRetryPolicyKind.BuiltIn &&
                builtIn.MaxAttempts == 4 && builtIn.InitialBackoff == TimeSpan.FromMilliseconds(10),
@@ -268,7 +272,7 @@ public sealed class SharpLinkClientRuntimeRetryPolicyTests
             "mutating the caller options object after publication must not alter the generation");
 
         var policy = new AlwaysRetryPolicy();
-        client.UpdateRetryPolicy(policy, RetryOptions(2, TimeSpan.Zero));
+        client.TryUpdateRetryPolicy(policy, RetryOptions(2, TimeSpan.Zero)).RequirePublished();
         var custom = client.GetRetryPolicySnapshot();
         Ensure(custom.Generation == 2 && custom.Kind == SharpLinkRetryPolicyKind.Custom &&
                custom.MaxAttempts == 2,
@@ -281,17 +285,23 @@ public sealed class SharpLinkClientRuntimeRetryPolicyTests
             MaxBackoff = TimeSpan.Zero,
             JitterRatio = 0
         };
-        Ensure(CaptureException(() => client.UpdateRetryPolicy(invalid)) is ArgumentOutOfRangeException,
+        Ensure(CaptureException(() => client.TryUpdateRetryPolicy(invalid)) is ArgumentOutOfRangeException,
             "invalid built-in candidate should be rejected before publication");
         Ensure(client.GetRetryPolicySnapshot() == custom,
             "invalid candidate must leave the current custom generation unchanged");
 
-        client.DisableRetry();
+        var getterFailure = new InvalidOperationException("retry options source failed");
+        var failing = new SingleReadRetryOptions { GetterFailure = getterFailure };
+        Ensure(ReferenceEquals(CaptureException(() => client.TryUpdateRetryPolicy(policy, failing)), getterFailure) &&
+               client.GetRetryPolicySnapshot() == custom,
+            "a user options getter exception must propagate unchanged, without publication");
+
+        client.TryDisableRetry().RequirePublished();
         var disabled = client.GetRetryPolicySnapshot();
         Ensure(disabled.Generation == 3 && disabled.Kind == SharpLinkRetryPolicyKind.Disabled &&
                !disabled.Enabled,
             "disable should publish one complete disabled generation");
-        client.DisableRetry();
+        client.TryDisableRetry().RequirePublished();
         Ensure(client.GetRetryPolicySnapshot() == disabled,
             "idempotent disable should not manufacture another generation");
     }
@@ -301,7 +311,7 @@ public sealed class SharpLinkClientRuntimeRetryPolicyTests
     {
         var transport = new TestClientTransportFactory();
         await using var client = ClientBuilderTestHelper.Build(transport);
-        client.UpdateRetryPolicy(new ThrowingRetryPolicy(), RetryOptions(2, TimeSpan.Zero));
+        client.TryUpdateRetryPolicy(new ThrowingRetryPolicy(), RetryOptions(2, TimeSpan.Zero)).RequirePublished();
         await client.ConnectAsync();
 
         var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
@@ -331,13 +341,14 @@ public sealed class SharpLinkClientRuntimeRetryPolicyTests
                 switch (index % 3)
                 {
                     case 0:
-                        client.UpdateRetryPolicy(RetryOptions(2 + index % 4, TimeSpan.Zero));
+                        Ensure(client.TryUpdateRetryPolicy(RetryOptions(2 + index % 4, TimeSpan.Zero)).Succeeded,
+                            "typed writer should publish while the lifecycle is open");
                         break;
                     case 1:
-                        client.UpdateRetryPolicy(custom, RetryOptions(2, TimeSpan.Zero));
+                        client.TryUpdateRetryPolicy(custom, RetryOptions(2, TimeSpan.Zero)).RequirePublished();
                         break;
                     default:
-                        client.DisableRetry();
+                        client.TryDisableRetry().RequirePublished();
                         break;
                 }
 
@@ -353,17 +364,42 @@ public sealed class SharpLinkClientRuntimeRetryPolicyTests
             });
 
             await client.StopAsync();
-            Ensure(CaptureException(() => client.UpdateRetryPolicy(RetryOptions(2, TimeSpan.Zero)))
-                   is InvalidOperationException,
-                "built-in update must be rejected after stop begins");
-            Ensure(CaptureException(() => client.UpdateRetryPolicy(custom)) is InvalidOperationException,
-                "custom update must be rejected after stop begins");
-            Ensure(CaptureException(client.DisableRetry) is InvalidOperationException,
-                "disable must be rejected after stop begins");
+            var sealedSnapshot = client.GetRetryPolicySnapshot();
+            Ensure(client.TryUpdateRetryPolicy(RetryOptions(2, TimeSpan.Zero)).FailureCode ==
+                   SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
+                   client.TryUpdateRetryPolicy(custom).FailureCode ==
+                   SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
+                   client.TryUpdateRetryPolicy(custom, RetryOptions(2, TimeSpan.Zero)).FailureCode ==
+                   SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
+                   client.TryDisableRetry().FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
+                   client.GetRetryPolicySnapshot() == sealedSnapshot,
+                "all valid typed operations must reject after Stop without publishing");
         }
         finally
         {
             await client.DisposeAsync();
+        }
+    }
+
+    private sealed class SingleReadRetryOptions : ISharpLinkRetryOptions
+    {
+        private readonly int[] _reads = new int[4];
+        internal int MaxAttempts { get; set; } = 4;
+        internal Exception? GetterFailure { get; init; }
+        internal bool AllReadOnce => _reads[0] == 1 && _reads[1] == 1 && _reads[2] == 1 && _reads[3] == 1;
+
+        int ISharpLinkRetryOptions.MaxAttempts => Read(0, MaxAttempts);
+        public TimeSpan InitialBackoff => Read(1, TimeSpan.FromMilliseconds(10));
+        public TimeSpan MaxBackoff => Read(2, TimeSpan.FromMilliseconds(20));
+        public double JitterRatio => Read(3, 0.25);
+
+        private T Read<T>(int index, T value)
+        {
+            if (GetterFailure is { } error)
+                throw error;
+            if (++_reads[index] != 1)
+                throw new InvalidOperationException("a mutable source property was consumed twice");
+            return value;
         }
     }
 
