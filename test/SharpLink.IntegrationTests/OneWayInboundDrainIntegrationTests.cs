@@ -15,7 +15,7 @@ public class OneWayInboundDrainIntegrationTests
             options.FlowControl.ConnectionReceiveWindowBytes = 128;
         });
         var interceptor = new ShortCircuitOneWayServerInterceptor();
-        harness.Server.ReplaceInterceptors([interceptor]);
+        harness.Server.TryReplaceInterceptors([interceptor]).RequirePublished();
         var service = await harness.Client.PrepareTestServiceAsync<ICompressionService>();
         var drain = new OneWayDrainObservation(harness.Client, harness.Server);
         try

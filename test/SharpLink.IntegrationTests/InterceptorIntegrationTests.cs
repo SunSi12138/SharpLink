@@ -33,7 +33,7 @@ public class InterceptorIntegrationTests
         {
             var service = client.CreateProxy<IInterceptorTestService>().Service;
             Ensure(await service.DescribeNumberAsync(1) == 777, "short-circuit response");
-            Ensure(client.State == SharpLinkConnectionState.Created, "short circuit should not connect");
+            Ensure(client.ClusterState == SharpLinkClusterState.Inactive, "short circuit should not connect");
         }
         finally
         {
@@ -225,7 +225,7 @@ public class InterceptorIntegrationTests
             Ensure(values is [42], "valid streaming short circuit");
             Ensure(validStream.Context?.Status == SharpLinkInvocationStatus.Succeeded,
                 "valid streaming short-circuit context status");
-            Ensure(client.State == SharpLinkConnectionState.Created,
+            Ensure(client.ClusterState == SharpLinkClusterState.Inactive,
                 "valid streaming short circuit should not connect");
         }
 
@@ -235,7 +235,7 @@ public class InterceptorIntegrationTests
             await client.CreateProxy<IInterceptorTestService>().Service.NotifyAsync(1);
             Ensure(validOneWay.Context?.Status == SharpLinkInvocationStatus.Succeeded,
                 "valid OneWay short-circuit context status");
-            Ensure(client.State == SharpLinkConnectionState.Created,
+            Ensure(client.ClusterState == SharpLinkClusterState.Inactive,
                 "valid OneWay short circuit should not connect");
         }
     }
@@ -250,7 +250,7 @@ public class InterceptorIntegrationTests
             var service = client.CreateProxy<IInterceptorTestService>().Service;
             Ensure(await service.SumStreamAsync(input, CancellationToken.None) == 42,
                 "local client-stream short circuit");
-            Ensure(!input.MoveNextStarted.IsCompleted && client.State == SharpLinkConnectionState.Created,
+            Ensure(!input.MoveNextStarted.IsCompleted && client.ClusterState == SharpLinkClusterState.Inactive,
                 "a local client-stream result does not connect or start the producer");
         }
 
@@ -263,7 +263,7 @@ public class InterceptorIntegrationTests
             await foreach (var value in service.FailDuplexAsync(input, CancellationToken.None))
                 result.Add(value);
             Ensure(result is [42], "local duplex short circuit");
-            Ensure(!input.MoveNextStarted.IsCompleted && client.State == SharpLinkConnectionState.Created,
+            Ensure(!input.MoveNextStarted.IsCompleted && client.ClusterState == SharpLinkClusterState.Inactive,
                 "a local duplex result does not connect or start the producer");
         }
     }

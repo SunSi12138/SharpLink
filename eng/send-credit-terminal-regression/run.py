@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Run fixed-old versus the checked-out product's send-credit terminal accounting regression.
 
-The current arm is built from the actual checkout commit. Instrumentation adds
-only the same regression fixture to both arms; it cannot fix either product.
-There are no production hooks or algorithm transformations. All runs, including an unexpected failure, remain in artifacts.
+The current arm is built from the actual checkout commit. Both arms use the
+same regression fixture. Only the historical arm gets the audited dependency
+patch needed for restore; its production source is unchanged. All runs,
+including an unexpected failure, remain in artifacts.
 """
 
 import argparse
@@ -24,7 +25,14 @@ TEST = "test/SharpLink.UnitTests/Runtime/SendCreditTerminalAccountingTests.cs"
 BIN = "test/SharpLink.UnitTests/bin/Release/net10.0"
 FOCUSED_FILTER = "/*/*/SendCreditTerminalAccountingTests/*"
 FOCUSED_COUNT = 1
-FULL_COUNT = 2426  # Linux candidate suite; focused controls unchanged.
+FULL_COUNT = 2469  # Linux candidate suite; focused controls unchanged.
+HISTORICAL_RESTORE_PATCH = {
+    "path": "Directory.Packages.props",
+    "package": "System.Text.Json",
+    "from": "10.0.12",
+    "to": "10.0.16",
+    "advisory": "GHSA-jhxf-6qff-p2jg",
+}
 
 
 def digest(path):
@@ -36,6 +44,17 @@ def binary_hashes(work):
     return {str(path.relative_to(root)): digest(path) for path in sorted(root.rglob("*"))
             if path.is_file() and path.suffix in (".dll", ".pdb", ".json")
             and "TestResults" not in path.relative_to(root).parts}
+
+
+def patch_historical_restore(work):
+    patch = HISTORICAL_RESTORE_PATCH
+    path = work / patch["path"]
+    original = path.read_bytes()
+    old = f'<PackageVersion Include="{patch["package"]}" Version="{patch["from"]}" />'.encode()
+    new = f'<PackageVersion Include="{patch["package"]}" Version="{patch["to"]}" />'.encode()
+    if original.count(old) != 1:
+        raise RuntimeError("Historical dependency no longer matches the audited declaration")
+    path.write_bytes(original.replace(old, new))
 
 
 def inspect_test_log(text, focused, old):
@@ -142,6 +161,13 @@ def main():
             source_before = digest(source)
             if arm == "old" and source_before != "7694add9ffc1d858c80f0aa8f1f8815717068b8ff7181b86998672e68bfe60e2":
                 raise RuntimeError("Old product does not match the audited source")
+            restore_patch = None
+            if arm == "old":
+                patch_historical_restore(work)
+                restore_diff = "old-restore-dependencies.patch"
+                (out / restore_diff).write_bytes(subprocess.check_output(
+                    ["git", "diff", "--binary", "HEAD", "--", HISTORICAL_RESTORE_PATCH["path"]], cwd=work))
+                restore_patch = {**HISTORICAL_RESTORE_PATCH, "receipt": restore_diff}
             target = work / TEST
             if target.exists() and target.read_bytes() != (repo / TEST).read_bytes():
                 raise RuntimeError("Current checkout regression test differs from the supplied fixture")
@@ -150,9 +176,10 @@ def main():
             if digest(source) != source_before:
                 raise RuntimeError("Installing the fixture mutated production code")
             overlay = {"subjectSha": revision, "sourceSha256": source_before,
-                       "testSha256": digest(target), "productionCodeChangedByTool": False}
+                       "testSha256": digest(target), "productionCodeChangedByTool": False,
+                       "restoreDependencyOverlay": restore_patch}
             (out / (arm + "-overlay.json")).write_text(json.dumps(overlay, indent=2) + "\n")
-            patch = subprocess.check_output(["git", "diff", "--binary", "HEAD"], cwd=work)
+            patch = subprocess.check_output(["git", "diff", "--binary", "HEAD", "--", TEST], cwd=work)
             if arm == "old":
                 added = subprocess.run(["git", "diff", "--no-index", "--binary", "/dev/null", TEST],
                                        cwd=work, capture_output=True)
@@ -169,6 +196,7 @@ def main():
                     raise RuntimeError("Missing compiled subject binary: " + required)
             (out / (arm + "-binaries.sha256.json")).write_text(json.dumps(hashes, indent=2) + "\n")
             provenance["arms"][arm] = {"subjectSha": revision, "binaryFileCount": len(hashes),
+                "restoreDependencyOverlay": restore_patch,
                 "testAssemblySha256": hashes["SharpLink.UnitTests.dll"],
                 "runtimeAssemblySha256": hashes["SharpLink.Runtime.dll"],
                 "instrumentationPatchSha256": digest(out / (arm + "-instrumentation.patch"))}

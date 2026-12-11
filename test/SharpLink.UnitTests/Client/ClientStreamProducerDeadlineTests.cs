@@ -313,7 +313,7 @@ public class ClientStreamProducerDeadlineTests
             PublishDisposalFixtureRequest(session, table, requestId, deadline, clock);
             Ensure(admission.RequestPublished && table.TryStartNStudyProducer(requestId, admission),
                 "producer must own an actually published Request");
-            send = connection.SendClientStreamAsync(requestId, streamId, producer, codec, admission.Token);
+            send = connection.SendClientStreamAsync(requestId, streamId, producer, codec, admission.ProducerToken);
             await producer.DisposalEntered.Task.WaitAsync(timeout);
             Ensure(!send.IsCompleted && producer.DisposeCalls == 1,
                 "published producer must suspend in disposal");
@@ -350,7 +350,7 @@ public class ClientStreamProducerDeadlineTests
                     terminal is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded },
                 _ => ReferenceEquals(terminal, closed)
             }, "the public operation must preserve the selected terminal");
-            Ensure(!table.Contains(requestId) && admission.Token.IsCancellationRequested &&
+            Ensure(!table.Contains(requestId) && admission.ProducerToken.IsCancellationRequested &&
                 table.NStudyProducerCount == 1 && !send.IsCompleted,
                 "logical terminal must cancel but not prematurely release the physical producer");
             var terminalFrames = await FlushAndReadDisposalFramesAsync(session, output);

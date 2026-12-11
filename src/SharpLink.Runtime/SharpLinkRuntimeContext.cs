@@ -15,10 +15,10 @@ public sealed class SharpLinkRuntimeContext : IRpcRuntimeContext, IRpcContractCo
     // Completed unrelated manifest cleanup alone does not.
     private long _publicationRevision;
     private int _disposed;
-    private NStudyApprovalScheduler? _nStudyApprovals;
-    private readonly Lock _nStudyObservationGate = new();
-    private NStudyVersionObservationQueue? _nStudyObservations;
-    private bool _nStudyObservationsSealed;
+    private VersionApprovalScheduler? _versionApprovals;
+    private readonly Lock _versionObservationGate = new();
+    private VersionObservationQueue? _versionObservations;
+    private bool _versionObservationsSealed;
 
     internal SharpLinkRuntimeContext(
         SharpLinkRuntimeOptions options,
@@ -106,34 +106,34 @@ public sealed class SharpLinkRuntimeContext : IRpcRuntimeContext, IRpcContractCo
     internal RuntimeConcurrencyOptions Concurrency { get; }
 
     // An endpoint owns application work even when a physical Session is replaced.
-    internal NStudyApprovalScheduler NStudyApprovals
-        => LazyInitializer.EnsureInitialized(ref _nStudyApprovals, static () => new());
+    internal VersionApprovalScheduler VersionApprovals
+        => LazyInitializer.EnsureInitialized(ref _versionApprovals, static () => new());
 
-    internal NStudyVersionObservationQueue ConfigureNStudyVersionObserver(
-        Func<NStudyVersionNotice, CancellationToken, ValueTask> callback, ILogger logger)
+    internal VersionObservationQueue ConfigureVersionObserverCore(
+        Func<VersionNotice, CancellationToken, ValueTask> callback, ILogger logger)
     {
         ArgumentNullException.ThrowIfNull(callback);
-        lock (_nStudyObservationGate)
+        lock (_versionObservationGate)
         {
-            ObjectDisposedException.ThrowIf(_nStudyObservationsSealed, this);
-            if (_nStudyObservations is not null)
+            ObjectDisposedException.ThrowIf(_versionObservationsSealed, this);
+            if (_versionObservations is not null)
                 throw new InvalidOperationException("The endpoint already owns a version observer.");
-            var queue = new NStudyVersionObservationQueue(callback, TimeProvider, logger);
-            Volatile.Write(ref _nStudyObservations, queue);
+            var queue = new VersionObservationQueue(callback, TimeProvider, logger);
+            Volatile.Write(ref _versionObservations, queue);
             return queue;
         }
     }
 
-    internal void PublishNStudyVersionNotice(NStudyVersionNotice notice)
-        => Volatile.Read(ref _nStudyObservations)?.TryPublish(notice);
+    internal void PublishVersionNotice(VersionNotice notice)
+        => Volatile.Read(ref _versionObservations)?.TryPublish(notice);
 
-    internal void SealNStudyVersionObservations()
+    internal void SealVersionObservations()
     {
-        lock (_nStudyObservationGate)
+        lock (_versionObservationGate)
         {
-            _nStudyObservationsSealed = true;
-            var queue = _nStudyObservations;
-            Volatile.Write(ref _nStudyObservations, null);
+            _versionObservationsSealed = true;
+            var queue = _versionObservations;
+            Volatile.Write(ref _versionObservations, null);
             queue?.Seal();
         }
     }
@@ -367,7 +367,7 @@ public sealed class SharpLinkRuntimeContext : IRpcRuntimeContext, IRpcContractCo
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
-        SealNStudyVersionObservations();
+        SealVersionObservations();
         RpcGeneratedManifestRegistration[] registrations;
         lock (_registrationGate)
         {

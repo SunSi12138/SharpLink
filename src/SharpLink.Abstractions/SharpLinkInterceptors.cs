@@ -112,6 +112,7 @@ public sealed class SharpLinkServerInvocationContext : SharpLinkCallContextSnaps
     internal object? InterceptorGeneration { get; }
     internal bool InterceptorTerminalReached { get; set; }
     internal RpcGeneratedMethodExecutor? InterceptorExecutor { get; set; }
+    internal RpcGeneratedUnaryInterceptors? InterceptorTypedInterceptors { get; set; }
     internal object? InterceptorService { get; set; }
     internal object? InterceptorGeneratedBridge { get; set; }
     internal ReadOnlySequence<byte> InterceptorArguments { get; set; }

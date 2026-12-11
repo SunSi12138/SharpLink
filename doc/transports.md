@@ -4,29 +4,37 @@ SharpLink 的协议、错误、心跳和生命周期位于 transport 之上。�
 
 ## TCP 与 TLS
 
+仅本机开发：
+
 ```csharp
-// 默认仅监听 loopback，且保持明文，适合本机开发和单机进程间调用。
 serverBuilder.UseTcp(19090);
 clientBuilder.UseTcp("127.0.0.1", 19090);
-
-// 需要向其他网卡暴露时，显式扩大监听范围。
-serverBuilder
-    .UseTcp(19090)
-    .ListenOnAnyAddress()
-    .UseTls(serverTlsOptions)
-    .AllowUnauthenticated();
-
-// 仅在可信网络、反向代理后等受控场景显式允许明文 TCP。
-serverBuilder
-    .UseTcp(19090)
-    .ListenOnAnyAddress()
-    .AllowUnencrypted()
-    .AllowUnauthenticated();
 ```
 
-`UseTcp(port)` 现在默认绑定 `IPAddress.Loopback`。`ListenOnAnyAddress()`、`ListenOn(IPAddress)` 和
-`UseTls(...)` 彼此独立；非 loopback 且无 TLS 的 TCP 配置会在 `Build()` 时被拒绝，直到调用
-`AllowUnencrypted()` 与 `AllowUnauthenticated()` 分别显式 opt-in。3.0 移除了 Server 两个旧的字符串地址重载：`UseTcp(port, stringIp, backlog)` 与
+跨主机部署应选择明确的监听地址、受信证书和应用认证器。使用默认强制 TLS 加密选项：
+
+```csharp
+var serverTlsOptions = new SslServerAuthenticationOptions
+{
+    ServerCertificate = serverCertificate
+};
+var clientTlsOptions = new SslClientAuthenticationOptions
+{
+    TargetHost = certificateHostname
+};
+
+serverBuilder
+    .UseTcp(19090, serverTlsOptions, listenAddress)
+    .UseAuthenticator(serverAuthenticator)
+    .RequireAuthentication();
+clientBuilder
+    .UseTcp(serverIp, 19090, clientTlsOptions)
+    .UseAuthenticator(clientAuthenticator);
+```
+
+`UseTcp(port)` 默认绑定 `IPAddress.Loopback`。显式指定地址（或使用 `ListenOn(IPAddress)`）与启用 TLS/应用认证是不同的决定。非 loopback 内置 TCP 的两个 Build 门禁相互独立：缺少强制 TLS 加密时才需要 `AllowUnencrypted()`；缺少必需应用认证时才需要 `AllowUnauthenticated()`。生产部署不要默认选择这些例外。
+
+3.0 移除了 Server 两个旧的字符串地址重载：`UseTcp(port, stringIp, backlog)` 与
 `UseTcp(port, tlsOptions, stringIp, backlog, tlsHandshakeTimeout)`。需显式解析字符串，
 改用 `UseTcp(port, IPAddress.Parse(ip), backlog)` 或
 `UseTcp(port, tlsOptions, IPAddress.Parse(ip), backlog, tlsHandshakeTimeout)`；
@@ -34,7 +42,7 @@ serverBuilder
 时直接传值，避免无意义的 `ToString()` / `Parse()` 往返。Client 端
 `UseTcp(string ip, int port)` 及其 TLS 重载**保持不变**（当前要求 IP 字符串）。
 
-TLS 在 SharpLink 握手前完成，拥有独立的 TLS handshake timeout。Client 默认保留系统证书验证；不要在生产中用总是返回 true 的回调。多 endpoint TLS factory 会复制认证选项，并优先使用 endpoint `Authority` 作为 SNI/TargetHost。
+TLS 先于 SharpLink 握手完成，拥有独立超时（默认 10 秒）。Client 默认使用 .NET 证书校验。直接 TCP TLS 的选项需要指定 `TargetHost`；多 endpoint TLS factory 保留显式 `TargetHost`，未指定时才取 endpoint `Authority`，TCP 再回退到地址 `Host`。
 
 ## Unix-domain socket
 

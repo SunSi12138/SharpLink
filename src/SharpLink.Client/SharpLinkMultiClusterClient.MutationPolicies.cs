@@ -8,9 +8,9 @@ internal sealed partial class SharpLinkMultiClusterClient
         out MutationRejection rejection)
     {
         snapshot = Volatile.Read(ref _snapshot);
-        var state = (SharpLinkMultiClusterState)_state;
+        var state = (CoordinatorConnectionPhase)_state;
         var lifecycle = LifecycleState;
-        if (state == SharpLinkMultiClusterState.Connecting &&
+        if (state == CoordinatorConnectionPhase.Connecting &&
             !(allowRunningConnectivityTransition && lifecycle == SharpLinkClientLifecycleState.Running))
         {
             rejection = Reject(
@@ -18,7 +18,7 @@ internal sealed partial class SharpLinkMultiClusterClient
                 "Cluster slot lifecycle operations are unavailable while the coordinator is connecting.");
             return false;
         }
-        if (state is SharpLinkMultiClusterState.Draining or SharpLinkMultiClusterState.Stopped or SharpLinkMultiClusterState.Faulted ||
+        if (state is CoordinatorConnectionPhase.Draining or CoordinatorConnectionPhase.Stopped or CoordinatorConnectionPhase.Faulted ||
             lifecycle is SharpLinkClientLifecycleState.Draining or SharpLinkClientLifecycleState.Stopped or SharpLinkClientLifecycleState.Faulted)
         {
             rejection = Reject(
@@ -41,10 +41,10 @@ internal sealed partial class SharpLinkMultiClusterClient
                 "A cluster or dynamic assembly lifecycle operation is already in progress.");
             return false;
         }
-        if (state is not SharpLinkMultiClusterState.Created and
-            not SharpLinkMultiClusterState.Connecting and
-            not SharpLinkMultiClusterState.Ready and
-            not SharpLinkMultiClusterState.Degraded)
+        if (state is not CoordinatorConnectionPhase.Created and
+            not CoordinatorConnectionPhase.Connecting and
+            not CoordinatorConnectionPhase.Ready and
+            not CoordinatorConnectionPhase.Degraded)
         {
             throw new InvalidOperationException($"Unexpected multi-cluster mutation state '{state}'.");
         }
@@ -60,9 +60,9 @@ internal sealed partial class SharpLinkMultiClusterClient
         out MutationRejection rejection)
     {
         snapshot = Volatile.Read(ref _snapshot);
-        var state = (SharpLinkMultiClusterState)_state;
+        var state = (CoordinatorConnectionPhase)_state;
         var lifecycle = LifecycleState;
-        if (state is SharpLinkMultiClusterState.Draining or SharpLinkMultiClusterState.Stopped or SharpLinkMultiClusterState.Faulted ||
+        if (state is CoordinatorConnectionPhase.Draining or CoordinatorConnectionPhase.Stopped or CoordinatorConnectionPhase.Faulted ||
             lifecycle is SharpLinkClientLifecycleState.Draining or SharpLinkClientLifecycleState.Stopped or SharpLinkClientLifecycleState.Faulted)
         {
             rejection = Reject(
@@ -77,7 +77,7 @@ internal sealed partial class SharpLinkMultiClusterClient
                 "The coordinator is still starting and cannot publish a cluster slot mutation.");
             return false;
         }
-        if (state == SharpLinkMultiClusterState.Connecting)
+        if (state == CoordinatorConnectionPhase.Connecting)
         {
             if (allowRunningConnectivityTransition && lifecycle == SharpLinkClientLifecycleState.Running)
             {
@@ -89,7 +89,7 @@ internal sealed partial class SharpLinkMultiClusterClient
                 "The coordinator is connecting and cannot publish this cluster slot mutation.");
             return false;
         }
-        if (state is SharpLinkMultiClusterState.Created or SharpLinkMultiClusterState.Ready or SharpLinkMultiClusterState.Degraded)
+        if (state is CoordinatorConnectionPhase.Created or CoordinatorConnectionPhase.Ready or CoordinatorConnectionPhase.Degraded)
         {
             rejection = default;
             return true;
@@ -144,14 +144,14 @@ internal sealed partial class SharpLinkMultiClusterClient
         CancellationToken cancellationToken)
     {
         BindClusterDialLimiter(candidate);
-        SharpLinkMultiClusterState state;
+        CoordinatorConnectionPhase state;
         SharpLinkClientLifecycleState lifecycle;
         lock (_gate)
         {
-            state = (SharpLinkMultiClusterState)_state;
+            state = (CoordinatorConnectionPhase)_state;
             lifecycle = LifecycleState;
         }
-        if (state is SharpLinkMultiClusterState.Draining or SharpLinkMultiClusterState.Stopped or SharpLinkMultiClusterState.Faulted ||
+        if (state is CoordinatorConnectionPhase.Draining or CoordinatorConnectionPhase.Stopped or CoordinatorConnectionPhase.Faulted ||
             lifecycle is SharpLinkClientLifecycleState.Draining or SharpLinkClientLifecycleState.Stopped or SharpLinkClientLifecycleState.Faulted)
         {
             return new CandidateActivationOutcome(
@@ -159,16 +159,16 @@ internal sealed partial class SharpLinkMultiClusterClient
                 Reject(SharpLinkClusterMutationFailureCode.LifecycleClosed,
                     $"Multi-cluster client lifecycle state '{lifecycle}' cannot publish a replacement candidate."));
         }
-        if (state == SharpLinkMultiClusterState.Connecting || lifecycle == SharpLinkClientLifecycleState.Starting)
+        if (state == CoordinatorConnectionPhase.Connecting || lifecycle == SharpLinkClientLifecycleState.Starting)
         {
             return new CandidateActivationOutcome(
                 false,
                 Reject(SharpLinkClusterMutationFailureCode.Busy,
                     "The coordinator is starting or connecting and cannot publish a replacement candidate."));
         }
-        if (state == SharpLinkMultiClusterState.Created)
+        if (state == CoordinatorConnectionPhase.Created)
             return new CandidateActivationOutcome(false, null);
-        if (state is not SharpLinkMultiClusterState.Ready and not SharpLinkMultiClusterState.Degraded)
+        if (state is not CoordinatorConnectionPhase.Ready and not CoordinatorConnectionPhase.Degraded)
             throw new InvalidOperationException($"Unexpected multi-cluster replacement state '{state}'.");
 
         using var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(

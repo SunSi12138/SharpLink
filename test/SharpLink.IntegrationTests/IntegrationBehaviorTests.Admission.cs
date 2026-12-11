@@ -65,10 +65,19 @@ public partial class IntegrationBehaviorTests
             {
                 if (contenders[index].IsCompleted)
                 {
-                    await EnsureThrowsSharpLinkFast(
-                        contenders[index],
-                        "admission queue count",
-                        SharpLinkErrorCode.ResourceExhausted);
+                    try
+                    {
+                        _ = await contenders[index].WaitAsync(TimeSpan.FromSeconds(3));
+                        throw new InvalidOperationException("Expected the admission queue to reject the call.");
+                    }
+                    catch (SharpLinkException exception)
+                    {
+                        Ensure(exception.Code == SharpLinkErrorCode.ResourceExhausted &&
+                            exception.DetailCode == SharpLinkErrorDetails.ResourceExhausted.AdmissionQueue &&
+                            exception.Message ==
+                                "Server admission rejected the call (admission_queue; queue/queue_count).",
+                            $"admission queue wire error was {exception.Code}/{exception.DetailCode}: {exception.Message}");
+                    }
                 }
                 else
                 {
@@ -537,20 +546,31 @@ public partial class IntegrationBehaviorTests
     [NotInParallel]
     public async Task RejectedAndQueuedOneWayCallsShouldFollowConfiguredPolicy()
     {
+        const string oneWayDropped = "sharplink.admission.oneway.dropped";
+        using var metrics = new LifecycleMetricProbe(oneWayDropped, LifecycleMetricProbe.AdmissionQueuedCalls);
         TestService.ResetNotify();
+        TestService.ResetBlockingAdd();
         await using (var rejectHarness = await TestHarness.CreateAsync(serverConfigure: builder =>
             builder.UseAdmissionControl(options => options.Global.UseConcurrency(1))))
         {
             var service = await rejectHarness.PrepareServiceAsync<ITestService>();
-            var active = service.SlowAddWithoutTimeoutAsync(1, 1).AsTask();
-            await Task.Delay(75);
-            await service.NotifyAsync("drop");
-            await Task.Delay(75);
-            Ensure(TestService.NotifyCount == 0, "rejected OneWay service must not execute");
-            Ensure(await active == 2, "OneWay rejection permit owner");
+            var active = service.BlockingAddAsync(1, 1).AsTask();
+            try
+            {
+                await TestService.WaitForBlockingAddStartedAsync().WaitAsync(TimeSpan.FromSeconds(2));
+                await service.NotifyAsync("drop");
+                await metrics.WaitForValueAsync(oneWayDropped, 1, "OneWay drops while permit is occupied");
+                Ensure(!active.IsCompleted && TestService.NotifyCount == 0, "rejected OneWay service must not execute");
+            }
+            finally
+            {
+                TestService.ReleaseBlockingAdd();
+            }
+            Ensure(await active.WaitAsync(TimeSpan.FromSeconds(2)) == 2, "OneWay rejection permit owner");
         }
 
         TestService.ResetNotify();
+        TestService.ResetBlockingAdd();
         await using var queueHarness = await TestHarness.CreateAsync(serverConfigure: builder =>
             builder.UseAdmissionControl(options =>
             {
@@ -561,10 +581,19 @@ public partial class IntegrationBehaviorTests
                 options.QueueOneWayCalls = true;
             }));
         var queuedService = await queueHarness.PrepareServiceAsync<ITestService>();
-        var queuedActive = queuedService.SlowAddWithoutTimeoutAsync(2, 2).AsTask();
-        await Task.Delay(75);
-        await queuedService.NotifyAsync("queue");
-        Ensure(await queuedActive == 4, "queued OneWay permit owner");
+        var queuedActive = queuedService.BlockingAddAsync(2, 2).AsTask();
+        try
+        {
+            await TestService.WaitForBlockingAddStartedAsync().WaitAsync(TimeSpan.FromSeconds(2));
+            await queuedService.NotifyAsync("queue");
+            await metrics.WaitForValueAsync(LifecycleMetricProbe.AdmissionQueuedCalls, 1, "OneWay waits while permit is occupied");
+            Ensure(!queuedActive.IsCompleted && TestService.NotifyCount == 0, "queued OneWay must not execute before admission");
+        }
+        finally
+        {
+            TestService.ReleaseBlockingAdd();
+        }
+        Ensure(await queuedActive.WaitAsync(TimeSpan.FromSeconds(2)) == 4, "queued OneWay permit owner");
         await TestService.WaitForNotifyAsync().WaitAsync(TimeSpan.FromSeconds(2));
         Ensure(TestService.NotifyCount == 1, "explicitly queued OneWay executes once");
     }

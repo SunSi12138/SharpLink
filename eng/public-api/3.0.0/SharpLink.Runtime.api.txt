@@ -47,6 +47,11 @@ namespace SharpLink.Runtime
         void Decompress(System.Buffers.ReadOnlySequence<byte> input, System.Buffers.IBufferWriter<byte> output, int maxOutputBytes, System.Threading.CancellationToken cancellationToken = default);
         bool TryCompress(System.Buffers.ReadOnlySequence<byte> input, System.Buffers.IBufferWriter<byte> output, int maxOutputBytes, System.Threading.CancellationToken cancellationToken = default);
     }
+    public interface ISharpLinkRpcSessionFlushControl
+    {
+        SharpLink.Runtime.SharpLinkRpcSessionFlushPolicySnapshot GetRpcSessionFlushPolicySnapshot();
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryUpdateRpcSessionFlushPolicy(int flushSizeThreshold, System.TimeSpan maxLatency);
+    }
     public sealed class NamedPipeClientTransportFactory : SharpLink.Abstractions.IClientTransportFactory, System.IAsyncDisposable
     {
         public NamedPipeClientTransportFactory(string pipeName, string serverName = ".", System.IO.Pipes.PipeOptions pipeOptions = 1610612736) { }

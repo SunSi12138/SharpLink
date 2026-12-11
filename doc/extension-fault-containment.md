@@ -60,7 +60,7 @@ The permanent workflow runs `ExtensionFaultContainmentLifecycleRaceTests` separa
 - fault vs deadline: the same dual fault after deadline wins, plus the fake-time `ClientStreamProducerDeadlineTests` re-entry barrier;
 - fault vs disconnect/stop: suspended producer while `Server.StopAsync(TimeSpan.Zero)` closes the session, followed by late MoveNext/Dispose faults;
 - fault vs Dispose: the three race rows deliberately make producer `DisposeAsync` fault after cancellation/deadline/stop has already claimed the lifecycle;
-- targeted reentrancy/deadlock: a client interceptor performs one guarded nested RPC; a client completion Meter callback synchronously calls `ReplaceInterceptors`; the existing server deadline re-entry test calls `next` after the deadline has already won.
+- targeted reentrancy/deadlock: a client interceptor performs one guarded nested RPC; a client completion Meter callback synchronously calls `TryReplaceInterceptors` and checks publication; the existing server deadline re-entry test calls `next` after the deadline has already won.
 
 Each new race has a three-second supervision bound. Cancel/deadline rows additionally prove client pending/call/stream plus server call/admission counts return to zero and then immediately reuse the same physical session. The stop row proves both sides return to baseline and shutdown leaves the server non-Ready.
 

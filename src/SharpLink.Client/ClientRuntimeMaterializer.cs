@@ -205,7 +205,8 @@ internal static class ClientRuntimeMaterializer
             plan.ReconnectPolicy,
             plan.ReconnectJitter,
             logger,
-            SharpLinkClient.CreateFrameworkTaskSupervisor(logger));
+            SharpLinkClient.CreateFrameworkTaskSupervisor(logger))
+        { UnaryInterceptors = plan.UnaryInterceptors };
         return new SharpLinkClient(composition);
     }
 

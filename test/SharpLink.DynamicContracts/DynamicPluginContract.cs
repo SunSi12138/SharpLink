@@ -42,6 +42,9 @@ public interface IDynamicPluginService : IService
         int count,
         CancellationToken cancellationToken);
 
+    [Timeout(1)]
+    IAsyncEnumerable<int> TimedServerStreamAsync(int count, CancellationToken cancellationToken);
+
     IAsyncEnumerable<int> ThrowingServerStreamAsync(
         CancellationToken cancellationToken);
 

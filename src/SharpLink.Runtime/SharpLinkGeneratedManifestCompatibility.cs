@@ -190,10 +190,7 @@ internal static class SharpLinkGeneratedManifestCompatibility
                     method.RequestSchema is null || method.ResponseSchema is null ||
                     !IsFingerprint(method.Fingerprint) ||
                     method.Kind is < RpcMethodKind.Unary or > RpcMethodKind.DuplexStreaming ||
-                    method.Invocation.ContractId != contract.ContractId ||
-                    method.Invocation.MethodId != method.MethodId ||
-                    method.Invocation.Kind != method.Kind ||
-                    method.Invocation.SupportsCancellation != method.SupportsCancellation)
+                    method.Invocation.ContractId != contract.ContractId)
                 {
                     return Error(
                         SharpLinkAssemblyRegistrationErrorCode.InvalidManifest,

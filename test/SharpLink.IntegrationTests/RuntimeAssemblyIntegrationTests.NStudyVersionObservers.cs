@@ -21,10 +21,10 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var (client, session, peer, a1, b1, receiver, b) = first;
         var entered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var delivered = new ConcurrentQueue<NStudyVersionNotice>();
-        var independent = new ConcurrentQueue<NStudyVersionNotice>();
+        var delivered = new ConcurrentQueue<VersionNotice>();
+        var independent = new ConcurrentQueue<VersionNotice>();
         var priorBind = session.NStudyBindOperationForDiagnostics;
-        async ValueTask SlowObserver(NStudyVersionNotice notice, CancellationToken token)
+        async ValueTask SlowObserver(VersionNotice notice, CancellationToken token)
         {
             delivered.Enqueue(notice);
             if (entered.TrySetResult(token))
@@ -36,16 +36,16 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Ensure(await b.TouchAsync(10, token) == 110, "an observer callback can await an unrelated real call");
         }
 
-        ValueTask IndependentObserver(NStudyVersionNotice notice, CancellationToken _)
+        ValueTask IndependentObserver(VersionNotice notice, CancellationToken _)
         {
             independent.Enqueue(notice);
             return ValueTask.CompletedTask;
         }
 
-        var slow = slowClient ? client.ConfigureNStudyVersionObserver(SlowObserver) :
-            server.ConfigureNStudyVersionObserver(SlowObserver);
-        var fast = slowClient ? server.ConfigureNStudyVersionObserver(IndependentObserver) :
-            client.ConfigureNStudyVersionObserver(IndependentObserver);
+        var slow = slowClient ? client.ConfigureVersionObserverCore(SlowObserver) :
+            server.ConfigureVersionObserverCore(SlowObserver);
+        var fast = slowClient ? server.ConfigureVersionObserverCore(IndependentObserver) :
+            client.ConfigureVersionObserverCore(IndependentObserver);
 
         Task<NStudyClientActivation?> ClientAttempt(bool approve) =>
             client.NegotiateNStudyReplacementAsync(NStudyInitiator.Server, (_, _) => ValueTask.FromResult(approve), ct);
@@ -72,14 +72,14 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 "an actual R1 instance must exist before measuring whether it is disposed once");
             await RefuseAsync();
             var callbackToken = await entered.Task.WaitAsync(ct);
-            Ensure(delivered.TryPeek(out var firstNotice) && firstNotice.Kind == NStudyVersionNoticeKind.Proposed &&
+            Ensure(delivered.TryPeek(out var firstNotice) && firstNotice.Kind == VersionNoticeKind.Proposed &&
                    firstNotice.Change.Authority == a1.Authority && !firstNotice.LocalPublicationOccurred,
                 "the actual endpoint observes its exact proposal before publication");
-            for (var index = 0; index < NStudyVersionObservationQueue.Capacity / 2; index++)
+            for (var index = 0; index < VersionObservationQueue.Capacity / 2; index++)
                 await RefuseAsync();
 
             var full = slow.Snapshot();
-            Ensure(full.Active && full.Pending == NStudyVersionObservationQueue.Capacity &&
+            Ensure(full.Active && full.Pending == VersionObservationQueue.Capacity &&
                    full.Dropped == 1 && delivered.Count == 1 && full.Faults == 0 &&
                    await b.TouchAsync(1, ct) == 101,
                 "normal refused attempts fill the real queue; extra observation is dropped and business continues");
@@ -92,7 +92,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             EnsureReplacementReleased(replaced.Replacement, "actual committed R2 with old-code retirement");
             var committed = slow.Snapshot();
             var skippedOnCommit = slowClient ? 2 : 3;
-            Ensure(committed.Active && committed.Pending == NStudyVersionObservationQueue.Capacity &&
+            Ensure(committed.Active && committed.Pending == VersionObservationQueue.Capacity &&
                    committed.Dropped == full.Dropped + skippedOnCommit && delivered.Count == 1 &&
                    activation.Binding.Target == server.ReadNStudyTarget(newAssembly, a1.Contract) &&
                    session.NStudyBindOperationForDiagnostics == priorBind + 1 &&
@@ -102,7 +102,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             trace.Record("ActualRegistryPublishesR2AndBWorksWhileObservationQueueIsFull", a1, activation.Binding);
 
             await WaitForNStudyAsync(() => callbackToken.IsCancellationRequested && slow.Snapshot().TimedOut == 1 &&
-                independent.Any(notice => notice.Kind == NStudyVersionNoticeKind.Completed &&
+                independent.Any(notice => notice.Kind == VersionNoticeKind.Completed &&
                     notice.Change == activation.Change && notice.LocalPublicationOccurred), ct);
             Ensure(slow.Snapshot().Active && delivered.Count == 1,
                 "observer timeout signals cancellation but does not spawn another physical callback");
@@ -111,12 +111,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
             var observed = delivered.ToArray();
             var recovered = await client.QueryNStudyRemoteInventoryAsync(ct);
-            Ensure(observed.Length == NStudyVersionObservationQueue.Capacity + 1 &&
+            Ensure(observed.Length == VersionObservationQueue.Capacity + 1 &&
                    observed.All(notice => notice.Change != activation.Change) &&
                    observed.Select(notice => notice.Change.Id).SequenceEqual(
                        observed.Select(notice => notice.Change.Id).Order()),
                 "after the observer exception, retained events run in original order; none of the dropped R2 events were delivered");
-            Ensure(independent.Any(notice => notice.Kind == NStudyVersionNoticeKind.Declined &&
+            Ensure(independent.Any(notice => notice.Kind == VersionNoticeKind.Declined &&
                        notice.DeclineReason == NStudyDeclineReason.Policy && !notice.LocalPublicationOccurred),
                 "the independent observer distinguishes refused changes from committed R2");
             Ensure(recovered.Select(a1.Contract).Target == activation.Binding.Target &&
@@ -151,7 +151,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var startStop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var stopReturned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var physicalExit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        async ValueTask Observe(NStudyVersionNotice _, CancellationToken token)
+        async ValueTask Observe(VersionNotice _, CancellationToken token)
         {
             entered.SetResult(token);
             await startStop.Task;
@@ -169,8 +169,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             }
             await physicalExit.Task;
         }
-        var queue = stopClient ? client.ConfigureNStudyVersionObserver(Observe) :
-            server.ConfigureNStudyVersionObserver(Observe);
+        var queue = stopClient ? client.ConfigureVersionObserverCore(Observe) :
+            server.ConfigureVersionObserverCore(Observe);
 
         try
         {

@@ -1,6 +1,6 @@
 namespace SharpLink.Server;
 
-internal sealed partial class SharpLinkServer : ISharpLinkAdmissionRuntimeControl
+internal sealed partial class SharpLinkServer : ISharpLinkServerAdmissionControl
 {
     private static Action<SharpLinkServer, long, AdmissionProgram>? s_afterAdmissionPublicationReadForTests;
     private static Action<SharpLinkServer, long, AdmissionProgram?>? s_afterAdmissionCaptureForTests;
@@ -64,21 +64,30 @@ internal sealed partial class SharpLinkServer : ISharpLinkAdmissionRuntimeContro
         Action<SharpLinkAdmissionControlOptions> configure)
     {
         ArgumentNullException.ThrowIfNull(configure);
-        return CreateAdmissionProgram(configure);
+        var kernel = GetAdmissionKernel();
+        return kernel.CreateProgram(ConfigureAdmissionOptions(configure), _staticManifests);
     }
 
     internal AdmissionProgram? PublishAdmissionProgramForTests(AdmissionProgram? program)
-        => PublishAdmissionProgram(program, AdmissionPublicationIntent.TestReplacement);
+    {
+        var result = TryPublishAdmissionProgram(program, AdmissionPublicationIntent.TestReplacement, out var previous);
+        if (!result.Succeeded)
+            throw new InvalidOperationException(result.Message);
+        return previous;
+    }
 
-    void ISharpLinkAdmissionRuntimeControl.EnableAdmissionControl(
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkServerAdmissionControl.TryEnableAdmissionControl(
         Action<SharpLinkAdmissionControlOptions> configure)
     {
         ArgumentNullException.ThrowIfNull(configure);
-        var candidate = CreateAdmissionProgram(configure);
+        var kernel = GetAdmissionKernel();
+        if (!kernel.TryCreateProgram(ConfigureAdmissionOptions(configure), _staticManifests, out var candidate))
+            return AdmissionPublicationClosed();
+
         try
         {
             Volatile.Read(ref s_afterAdmissionCandidateBuiltForTests)?.Invoke(this, candidate);
-            PublishAdmissionProgram(candidate, AdmissionPublicationIntent.Enable);
+            return TryPublishAdmissionProgram(candidate, AdmissionPublicationIntent.Enable, out _);
         }
         catch
         {
@@ -87,20 +96,43 @@ internal sealed partial class SharpLinkServer : ISharpLinkAdmissionRuntimeContro
         }
     }
 
-    void ISharpLinkAdmissionRuntimeControl.UpdateAdmissionControl(
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkServerAdmissionControl.TryUpdateAdmissionControl(
         Action<SharpLinkAdmissionControlOptions> configure)
     {
         ArgumentNullException.ThrowIfNull(configure);
-        var source = AcquireAdmissionUpdateSource();
+        AdmissionProgram source;
+        lock (_registryGate)
+        {
+            if (IsRuntimeConfigurationPublicationClosed(CurrentState))
+                return AdmissionPublicationClosed();
+
+            source = ReadAdmissionPublication();
+            if (!source.IsEnabled)
+                return ModeConflict("Admission control must be enabled before it can be updated.");
+            if (!source.TryAcquireUse())
+            {
+                if (_admissionController?.Kernel.IsDraining == true)
+                    return AdmissionPublicationClosed();
+                throw new InvalidOperationException("The current admission publication could not be acquired.");
+            }
+        }
+
         AdmissionProgram? candidate = null;
         try
         {
-            candidate = CreateAdmissionUpdateProgram(source, configure, out var updatePlan);
+            var kernel = GetAdmissionKernel();
+            if (!kernel.TryCreateUpdateProgram(
+                source, ConfigureAdmissionOptions(configure), _staticManifests, out candidate, out var updatePlan))
+            {
+                return AdmissionPublicationClosed();
+            }
+
             Volatile.Read(ref s_afterAdmissionCandidateBuiltForTests)?.Invoke(this, candidate);
-            PublishAdmissionProgram(
+            return TryPublishAdmissionProgram(
                 candidate,
                 AdmissionPublicationIntent.Update,
-                expectedSource: source,
+                out _,
+                source,
                 updatePlan);
         }
         catch
@@ -114,65 +146,33 @@ internal sealed partial class SharpLinkServer : ISharpLinkAdmissionRuntimeContro
         }
     }
 
-    void ISharpLinkAdmissionRuntimeControl.DisableAdmissionControl()
-        => PublishAdmissionProgram(null, AdmissionPublicationIntent.Disable);
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkServerAdmissionControl.TryDisableAdmissionControl()
+        => TryPublishAdmissionProgram(null, AdmissionPublicationIntent.Disable, out _);
 
-    private AdmissionProgram CreateAdmissionProgram(
+    private AdmissionStateKernel GetAdmissionKernel()
+        => _admissionController?.Kernel ??
+            throw new InvalidOperationException("Server admission lifecycle owner is unavailable.");
+
+    private static SharpLinkAdmissionControlOptions ConfigureAdmissionOptions(
         Action<SharpLinkAdmissionControlOptions> configure)
     {
-        var controller = _admissionController ??
-            throw new InvalidOperationException("Server admission lifecycle owner is unavailable.");
         var options = new SharpLinkAdmissionControlOptions();
         configure(options);
         options.Validate();
-        return controller.Kernel.CreateProgram(options, _staticManifests);
+        return options;
     }
 
-    private AdmissionProgram CreateAdmissionUpdateProgram(
-        AdmissionProgram source,
-        Action<SharpLinkAdmissionControlOptions> configure,
-        out AdmissionUpdatePlan updatePlan)
-    {
-        var controller = _admissionController ??
-            throw new InvalidOperationException("Server admission lifecycle owner is unavailable.");
-        var options = new SharpLinkAdmissionControlOptions();
-        configure(options);
-        options.Validate();
-        return controller.Kernel.CreateUpdateProgram(
-            source,
-            options,
-            _staticManifests,
-            out updatePlan);
-    }
+    private static SharpLinkRuntimeConfigurationUpdateResult AdmissionPublicationClosed()
+        => LifecycleClosed("Admission publication is sealed because the server is stopping.");
 
-    private AdmissionProgram AcquireAdmissionUpdateSource()
-    {
-        while (true)
-        {
-            var source = ReadAdmissionPublication();
-            if (!source.IsEnabled)
-            {
-                throw new InvalidOperationException(
-                    "Admission control must be enabled before it can be updated.");
-            }
-
-            if (source.TryAcquireUse())
-                return source;
-
-            if (_admissionController?.Kernel.IsDraining == true)
-            {
-                throw new InvalidOperationException(
-                    "Admission publication is sealed because the server is stopping.");
-            }
-        }
-    }
-
-    private AdmissionProgram? PublishAdmissionProgram(
+    private SharpLinkRuntimeConfigurationUpdateResult TryPublishAdmissionProgram(
         AdmissionProgram? program,
         AdmissionPublicationIntent intent,
+        out AdmissionProgram? previousProgram,
         AdmissionProgram? expectedSource = null,
         AdmissionUpdatePlan? updatePlan = null)
     {
+        previousProgram = null;
         var lifecycle = _admissionController ??
             throw new InvalidOperationException("Server admission lifecycle owner is unavailable.");
         if (program is not null && !ReferenceEquals(program.Kernel, lifecycle.Kernel))
@@ -180,20 +180,41 @@ internal sealed partial class SharpLinkServer : ISharpLinkAdmissionRuntimeContro
 
         Volatile.Read(ref s_beforeAdmissionPublicationLockForTests)?.Invoke(this, program);
 
-        AdmissionProgram previous;
         lock (_registryGate)
         {
-            if (CurrentState is ServerState.Draining or ServerState.Stopped or ServerState.Faulted)
+            if (IsRuntimeConfigurationPublicationClosed(CurrentState))
             {
                 program?.Retire();
-                throw new InvalidOperationException("Admission publication is sealed because the server is stopping.");
+                return AdmissionPublicationClosed();
             }
             if (program is { IsRetired: true })
                 throw new InvalidOperationException("A retired admission program cannot be published again.");
 
             var replacement = program ?? AdmissionProgram.Disabled;
-            previous = ReadAdmissionPublication();
+            var previous = ReadAdmissionPublication();
 
+            if (intent == AdmissionPublicationIntent.Enable && previous.IsEnabled)
+            {
+                program!.Retire();
+                return PublicationConflict("Admission control is already enabled.");
+            }
+            if (intent == AdmissionPublicationIntent.Disable && !previous.IsEnabled)
+                return SharpLinkRuntimeConfigurationUpdateResult.Success();
+            if (intent == AdmissionPublicationIntent.Update)
+            {
+                if (program is null || expectedSource is null || updatePlan is null)
+                    throw new InvalidOperationException("Admission update publication is incomplete.");
+                if (!previous.IsEnabled)
+                {
+                    program.Retire();
+                    return ModeConflict("Admission control was disabled while the update candidate was being prepared.");
+                }
+                if (!ReferenceEquals(previous, expectedSource))
+                {
+                    program.Retire();
+                    return PublicationConflict("Admission control changed while the update candidate was being prepared.");
+                }
+            }
             // Refresh lineage only from the actual current publication. Candidate construction and
             // losing writers never become compatibility sources for later re-enable operations.
             if (previous.IsEnabled)
@@ -203,26 +224,9 @@ internal sealed partial class SharpLinkServer : ISharpLinkAdmissionRuntimeContro
                 lifecycle.Kernel.RecordPublishedPartitionLineage(previous.Controller);
             }
 
-            if (intent == AdmissionPublicationIntent.Enable && previous.IsEnabled)
-            {
-                program!.Retire();
-                throw new InvalidOperationException("Admission control is already enabled.");
-            }
-            if (intent == AdmissionPublicationIntent.Disable && !previous.IsEnabled)
-                return null;
-            if (intent == AdmissionPublicationIntent.Update)
-            {
-                if (program is null || expectedSource is null || updatePlan is null)
-                    throw new InvalidOperationException("Admission update publication is incomplete.");
-                if (!previous.IsEnabled || !ReferenceEquals(previous, expectedSource))
-                {
-                    program.Retire();
-                    throw new InvalidOperationException(
-                        "Admission control changed while the update candidate was being prepared.");
-                }
-            }
+            previousProgram = previous.IsEnabled ? previous : null;
             if (ReferenceEquals(previous, replacement))
-                return previous.IsEnabled ? previous : null;
+                return SharpLinkRuntimeConfigurationUpdateResult.Success();
 
             if (intent == AdmissionPublicationIntent.Update && updatePlan!.RequiresTargetCommit)
             {
@@ -265,7 +269,7 @@ internal sealed partial class SharpLinkServer : ISharpLinkAdmissionRuntimeContro
             if (previous.IsEnabled)
                 previous.Retire();
         }
-        return previous.IsEnabled ? previous : null;
+        return SharpLinkRuntimeConfigurationUpdateResult.Success();
     }
 
     private AdmissionProgram? CaptureAdmissionProgram(long requestId)
