@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Linq;
 using System.Net;
+using System.Reflection;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -86,20 +87,29 @@ internal static class SampledRetryObserverBench
         await client.ConnectAsync(setup.Token);
         var service = await BenchmarkEnvironment.PrepareServiceAsync<ISampledRetryObserverBench>(client, setup.Token);
         var activitySource = SharpLinkTelemetry.ClientActivitySource;
+        var probeMode = Environment.GetEnvironmentVariable("SHARPLINK_1179_PROBE_MODE");
+        var expectFull = probeMode != "propagation";
+        var sampling = expectFull ? ActivitySamplingResult.AllDataAndRecorded : ActivitySamplingResult.PropagationData;
+        var hadListeners = activitySource.HasListeners();
+        if (hadListeners && probeMode is not null)
+            throw new InvalidOperationException("standalone client already had an extra diagnostic listener");
+        var hitCounter = probeMode is null ? null : typeof(SharpLinkClient).GetField("Temporary1179BenchHits",
+            BindingFlags.Static | BindingFlags.NonPublic) ?? throw new InvalidOperationException("missing isolated route counter");
+        int ReadHits() => (int?)hitCounter?.GetValue(null) ?? 0;
         var logical = 0;
         var attempt = 0;
         var invalid = 0;
         using var listener = new ActivityListener
         {
             ShouldListenTo = source => ReferenceEquals(source, activitySource),
-            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
-            SampleUsingParentId = static (ref ActivityCreationOptions<string> _) => ActivitySamplingResult.AllDataAndRecorded,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => sampling,
+            SampleUsingParentId = (ref ActivityCreationOptions<string> _) => sampling,
             ActivityStopped = activity =>
             {
-                if (!activity.IsAllDataRequested) Interlocked.Increment(ref invalid);
+                if (activity.IsAllDataRequested != expectFull) Interlocked.Increment(ref invalid);
                 else if (activity.OperationName == "sharplink.rpc") Interlocked.Increment(ref logical);
                 else if (activity.OperationName == "sharplink.rpc.attempt" &&
-                         activity.GetTagItem("rpc.sharplink.attempt") is int ordinal && ordinal == 1)
+                         (!expectFull || (activity.GetTagItem("rpc.sharplink.attempt") is int ordinal && ordinal == 1)))
                     Interlocked.Increment(ref attempt);
                 else Interlocked.Increment(ref invalid);
             },
@@ -112,6 +122,7 @@ internal static class SampledRetryObserverBench
         using var process = Process.GetCurrentProcess();
         var alloc = GC.GetTotalAllocatedBytes(true);
         var cpu = process.TotalProcessorTime;
+        var hitsBefore = ReadHits();
         var logicalBefore = Volatile.Read(ref logical);
         var attemptBefore = Volatile.Read(ref attempt);
         var invalidBefore = Volatile.Read(ref invalid);
@@ -138,7 +149,8 @@ internal static class SampledRetryObserverBench
         }
         Console.WriteLine("BENCH_RESULT " + JsonSerializer.Serialize(new
         {
-            Count = done, Logical = Volatile.Read(ref logical) - logicalBefore,
+            Count = done, PreexistingListener = hadListeners, RequestedSampling = sampling.ToString(),
+            ProbeHits = ReadHits() - hitsBefore, Logical = Volatile.Read(ref logical) - logicalBefore,
             Attempt = Volatile.Read(ref attempt) - attemptBefore, Invalid = Volatile.Read(ref invalid) - invalidBefore,
             WallMs = elapsed.TotalMilliseconds, CpuMs = (endCpu - cpu).TotalMilliseconds,
             Allocated = endAlloc - alloc, P50 = Percentile(.5), P90 = Percentile(.9),

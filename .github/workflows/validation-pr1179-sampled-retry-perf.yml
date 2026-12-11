@@ -48,6 +48,33 @@ jobs:
             (cd "$tree" && git diff --exit-code HEAD -- src &&
               dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -f net10.0 -c Release)
           done
+      - name: Verify actual full and propagation-only modes without other listeners, then restore exact product
+        run: |
+          set -euo pipefail
+          r="$RUNNER_TEMP/sampled-retry-receipts"
+          tree="$RUNNER_TEMP/product-B"
+          f="$tree/src/SharpLink.Client/SharpLinkClient.Telemetry.cs"
+          cp "$f" "$RUNNER_TEMP/exact-client-telemetry.cs"
+          python3 - "$f" <<'PY'
+          import sys
+          from pathlib import Path
+          target = Path(sys.argv[1])
+          text = target.read_text()
+          head = "internal sealed partial class SharpLinkClient\n{"
+          ret = "                    return new(ObservePooledUnaryAsync(invocation, scope), ConsumeObserverBeforeHandoff: true);"
+          assert text.count(head) == 1 and text.count(ret) == 1
+          text = text.replace(head, head + "\n    internal static int Temporary1179BenchHits;")
+          text = text.replace(ret, "                    Interlocked.Increment(ref Temporary1179BenchHits);\n" + ret)
+          target.write_text(text)
+          PY
+          (cd "$tree" && dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -f net10.0 -c Release)
+          for mode in full propagation; do
+            python3 eng/testing/tmp-pr1179-sampled-retry/paired.py --probe-mode "$mode" --stock "$RUNNER_TEMP/product-A/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" --candidate "$tree/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll" --output "$r"
+          done
+          cp "$RUNNER_TEMP/exact-client-telemetry.cs" "$f"
+          touch "$f"
+          (cd "$tree" && git diff --exit-code HEAD -- src &&
+            dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -f net10.0 -c Release)
       - name: Measure one prepared direct fully sampled TCP shape, stock anchors and both orders
         run: |
           set -euo pipefail
