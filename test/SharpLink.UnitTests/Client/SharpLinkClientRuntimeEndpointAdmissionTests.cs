@@ -223,6 +223,54 @@ public sealed class SharpLinkClientRuntimeEndpointAdmissionTests
         }
     }
 
+    [Test]
+    public async Task Temporary1177CustomRetryAndNewEndpointAdmissionShareOriginalPool()
+    {
+        var transport = new TestClientTransportFactory();
+        await using var client = ClientBuilderTestHelper.BuildEndpoint(
+            Endpoint("runtime-admission-mixed-bitmap", 5052), transport);
+        ((ISharpLinkClientRetryControl)client).TryUpdateRetryPolicy(
+            new BitmapNoRetryPolicy(), new SharpLinkRetryOptions
+            {
+                MaxAttempts = 2, InitialBackoff = TimeSpan.Zero, MaxBackoff = TimeSpan.Zero, JitterRatio = 0
+            }).RequirePublished();
+        await client.ConnectAsync();
+        var site = await ClientInvokerTestHelper.PrepareAsync(client, transport);
+
+        var first = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, site);
+        var a = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
+        const System.Reflection.BindingFlags privateInstance =
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var poolField = typeof(SharpLinkClient).GetField("_retryAttemptOutcomes", privateInstance)!;
+        var pool = poolField.GetValue(client)!;
+        var free = pool.GetType().GetField("_free", privateInstance)!;
+        Ensure(System.Numerics.BitOperations.PopCount(unchecked((uint)(int)free.GetValue(pool)!)) == 31,
+            "custom Retry without endpoint admission must own one original slot");
+
+        var endpoint = new RecordingAdmissionPolicy(91);
+        client.TryUpdateEndpointAdmissionPolicy(endpoint).RequirePublished();
+        var next = ClientInvokerTestHelper.InvokeUnaryAsync(client, site);
+        var b = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
+        Ensure(a.RequestId != b.RequestId && ReferenceEquals(pool, poolField.GetValue(client)) &&
+               System.Numerics.BitOperations.PopCount(unchecked((uint)(int)free.GetValue(pool)!)) == 30,
+            "new single-attempt endpoint admission must borrow a different slot of the same pool");
+        await transport.Connection.InjectInt32ResponseAsync(unchecked((long)b.RequestId), 22);
+        Ensure(await next == 22 && endpoint.ReportCount == 1 && endpoint.LastReportedToken == 91,
+            "new policy has exactly one report while earlier custom Retry is still held");
+        await transport.Connection.InjectInt32ResponseAsync(unchecked((long)a.RequestId), 11);
+        Ensure(await first == 11, "custom Retry's original result is unchanged");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while ((int)free.GetValue(pool)! != -1)
+            await Task.Delay(1, timeout.Token);
+        Ensure(endpoint.AcquireCount == 1 && endpoint.ReportCount == 1,
+            "the earlier custom Retry did not acquire/report to the later endpoint policy");
+    }
+
+    private sealed class BitmapNoRetryPolicy : ISharpLinkRetryPolicy
+    {
+        public SharpLinkRetryDecision Evaluate(in SharpLinkRetryContext context) => new(false, TimeSpan.Zero);
+    }
+
     private sealed class RecordingAdmissionPolicy(long token) : ISharpLinkEndpointAdmissionPolicy
     {
         private readonly TaskCompletionSource _reported =

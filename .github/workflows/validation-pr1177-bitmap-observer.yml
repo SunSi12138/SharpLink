@@ -1,4 +1,4 @@
-name: Temporary PR 1177 bitmap observer ownership and c64
+name: Temporary PR 1177 bitmap c64 persistent warmup and latency
 on:
   push:
     branches: [validation/pr1177-bitmap-owner-e4cf5c21]
@@ -18,13 +18,12 @@ jobs:
         with:
           fetch-depth: 0
       - uses: ./.github/actions/setup-dotnet
-      - name: Prove physical observer reuse before public await and preserve total Retry ownership
+      - name: Prove old custom Retry and new endpoint observer borrow the same physical pool
         run: |
           set -euo pipefail
           git diff --exit-code "$CANDIDATE" -- src
           dotnet build test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -f net10.0 -c Release
-          dotnet run -c Release -f net10.0 --no-build --project test/SharpLink.UnitTests -- --treenode-filter "/*/*/SharpLinkClientRuntimeEndpointAdmissionTests/*"
-          dotnet run -c Release -f net10.0 --no-build --project test/SharpLink.UnitTests -- --treenode-filter "/*/*/SharpLinkClientRuntimeRetryPolicyTests/*"
+          dotnet run -c Release -f net10.0 --no-build --project test/SharpLink.UnitTests -- --treenode-filter "/*/*/SharpLinkClientRuntimeEndpointAdmissionTests/Temporary1177CustomRetryAndNewEndpointAdmissionShareOriginalPool"
           bash eng/check-maintainability.sh
       - name: Build exact stock and candidate with the same temporary fixture
         run: |
@@ -55,7 +54,7 @@ jobs:
           PY
             (cd "$tree" && dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -f net10.0 -c Release)
           done
-      - name: Same runner c64, beyond existing 32 retained observers
+      - name: Persistent c64 pairs with warmed CPU occupancy and sampled percentiles
         run: |
           set -euo pipefail
           python3 eng/perf/tmp-pr1177-observer/run_paired.py \
@@ -65,6 +64,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: pr1177-bitmap-c64-same-runner
+          name: pr1177-bitmap-c64-persistent-latency
           path: ${{ runner.temp }}/endpoint-observer-evidence
           retention-days: 14
