@@ -122,8 +122,10 @@ internal sealed partial class ServerCallCancellationState
         => invocation.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(
             _readyInvocationContinuation ??= ResumeReadyUnderContext);
 
+    // A new pooled receipt must not introduce lazy observer construction after disposal starts.
     private void ConsumeServiceScope()
-        => _detachedResponse = SharpLinkServer.ConsumeDeferredServiceScope(_detachedResponse, TakeServiceScope());
+        => _detachedResponse = SharpLinkServer.ConsumeDeferredServiceScope(
+            _detachedResponse, TakeServiceScope(), canPoolDisposal: _readyInvocationContinuation is not null);
 
     private void ResumeReadyUnderContext()
     {

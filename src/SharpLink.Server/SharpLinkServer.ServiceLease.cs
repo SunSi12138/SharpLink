@@ -72,11 +72,12 @@ internal sealed partial class SharpLinkServer
     }
 #pragma warning restore CS1998
 
-    internal static ValueTask ConsumeDeferredServiceScope(ValueTask invocation, ServiceLease lease)
+    internal static ValueTask ConsumeDeferredServiceScope(
+        ValueTask invocation, ServiceLease lease, bool canPoolDisposal = false)
     {
         try { invocation.GetAwaiter().GetResult(); }
         catch (Exception exception) { return FinishCallWithLeaseAsync(default, lease, exception); }
-        return lease.DisposeAsync();
+        return canPoolDisposal ? lease.DisposeForAwaitingCallAsync() : lease.DisposeAsync();
     }
 
     internal static ValueTask RestoreDeferredServiceScope(ValueTask invocation, ServiceLease lease, ExecutionContext context)
