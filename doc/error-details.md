@@ -6,7 +6,9 @@ SharpLink errors have two machine-readable identifiers and one diagnostic messag
 - `SharpLinkException.DetailCode` is a stable `ushort` whose namespace is scoped by `Code`.
 - `SharpLinkException.Message` is human-readable diagnostic text only. It can be truncated or reworded and must not be parsed to make program decisions.
 
-`DetailCode == 0` means that no finer-grained classification was supplied. Unknown non-zero detail values are preserved by the protocol and exposed to callers. Code that does not recognize a detail value should treat it as an unknown detail within the corresponding top-level `Code`; it must not reinterpret it from `Message`.
+`DetailCode == 0` means that no finer-grained classification was supplied. The binary decoder preserves a non-zero value present on the wire, and normal RPC error responses expose it to callers. Treat an unrecognized value as an unknown detail within its top-level `Code`; do not reinterpret it from `Message`.
+
+A stream producer can fail after the normal RPC response boundary. The built-in client and server `StreamComplete` error writers currently send the code and message with an unspecified detail (0); on the server, received input-stream failures are exposed with code and message. Do not rely on a producer's non-zero detail surviving a stream terminal.
 
 For example:
 
