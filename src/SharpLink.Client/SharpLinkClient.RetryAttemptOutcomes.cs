@@ -1,63 +1,78 @@
+using System.Numerics;
+
 namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkClient
 {
     private const int MaxRetainedRetryAttemptOutcomes = 32;
-    private RetryAttemptOutcomeState?[]? _retryAttemptOutcomes;
+    private AttemptOutcomePool? _retryAttemptOutcomes;
 
     private AttemptOutcomeState RentRetryAttemptOutcome(RpcMethodDescriptor method)
     {
         var pool = Volatile.Read(ref _retryAttemptOutcomes);
         if (pool is null)
         {
-            var created = new RetryAttemptOutcomeState?[MaxRetainedRetryAttemptOutcomes];
+            var created = new AttemptOutcomePool();
             pool = Interlocked.CompareExchange(ref _retryAttemptOutcomes, created, null) ?? created;
         }
 
-        for (var index = 0; index < pool.Length; index++)
-        {
-            var outcome = Volatile.Read(ref pool[index]);
-            if (outcome is null)
-            {
-                var created = new RetryAttemptOutcomeState(this, pool, index);
-                outcome = Interlocked.CompareExchange(ref pool[index], created, null) ?? created;
-            }
+        return pool.Rent(this, method);
+    }
 
-            if (outcome.TryBegin(method))
-                return outcome;
+    private sealed class AttemptOutcomePool
+    {
+        private readonly RetryAttemptOutcomeState?[] _slots = new RetryAttemptOutcomeState?[MaxRetainedRetryAttemptOutcomes];
+        private int _free = -1; // One bit per retained slot; no separate slot scan.
+
+        internal AttemptOutcomeState Rent(SharpLinkClient client, RpcMethodDescriptor method)
+        {
+            var available = Volatile.Read(ref _free);
+            if (available == 0)
+                return new AttemptOutcomeState(client, method);
+
+            var index = BitOperations.TrailingZeroCount(unchecked((uint)available));
+            var flag = 1 << index;
+            // Full or contended: use the existing unpooled observer instead of spinning.
+            if (Interlocked.CompareExchange(ref _free, available & ~flag, available) != available)
+                return new AttemptOutcomeState(client, method);
+
+            try
+            {
+                var state = _slots[index] ??= new RetryAttemptOutcomeState(client, this, index);
+                state.Begin(method);
+                return state;
+            }
+            catch
+            {
+                Return(index, reusable: false);
+                throw;
+            }
         }
 
-        return new AttemptOutcomeState(this, method);
+        internal void Return(int index, bool reusable)
+        {
+            if (!reusable)
+                _slots[index] = null;
+            // Publish the slot only after its prior owner has cleared or retired it.
+            Interlocked.Or(ref _free, 1 << index);
+        }
     }
 
     private sealed class RetryAttemptOutcomeState(
         SharpLinkClient client,
-        RetryAttemptOutcomeState?[] pool,
+        AttemptOutcomePool pool,
         int index) : AttemptOutcomeState(client), IPendingCallObserverLifetime
     {
-        private int _inUse;
         private int _references;
         private bool _firstPendingReferenceReserved;
 
-        public bool TryBegin(RpcMethodDescriptor method)
+        public void Begin(RpcMethodDescriptor method)
         {
-            if (Volatile.Read(ref _inUse) != 0 || Interlocked.CompareExchange(ref _inUse, 1, 0) != 0)
-                return false;
-
             // The logical call owns one reference and reserves one for its first pending entry.
             // Registration transfers the reservation before publishing the entry.
             _references = 2;
             _firstPendingReferenceReserved = true;
-            try
-            {
-                Initialize(method);
-                return true;
-            }
-            catch
-            {
-                Volatile.Write(ref pool[index], null);
-                throw;
-            }
+            Initialize(method);
         }
 
         void IPendingCallObserverLifetime.RetainPendingCall()
@@ -94,10 +109,7 @@ internal sealed partial class SharpLinkClient
 
         private void Return()
         {
-            if (TryClearForReuse())
-                Volatile.Write(ref _inUse, 0);
-            else
-                Volatile.Write(ref pool[index], null);
+            pool.Return(index, TryClearForReuse());
         }
     }
 }

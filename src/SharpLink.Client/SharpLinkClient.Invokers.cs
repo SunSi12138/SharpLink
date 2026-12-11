@@ -226,9 +226,17 @@ internal sealed partial class SharpLinkClient
         bool completeLogicalWithResult = false)
     {
         var logicalTransferred = false;
+        AttemptOutcomeState? outcome = null;
         try
         {
-            var outcome = _endpointAdmissionPolicy is null ? null : new AttemptOutcomeState(this, method);
+            if (_endpointAdmissionPolicy is not null)
+            {
+                // If admission was enabled after selecting the bare logical-owner path,
+                // keep the original observer behavior for that call.
+                outcome = completeLogicalWithResult
+                    ? new AttemptOutcomeState(this, method)
+                    : RentRetryAttemptOutcome(method);
+            }
             if (outcome is null)
                 SharpLinkTelemetry.RecordClientAttempt();
             ClientConnection? connection = null;
@@ -275,6 +283,8 @@ internal sealed partial class SharpLinkClient
         {
             if (completeLogicalWithResult && !logicalTransferred)
                 ReleaseDirectLogicalInvocation();
+            else if (outcome is RetryAttemptOutcomeState pooled)
+                pooled.Release();
         }
     }
 
