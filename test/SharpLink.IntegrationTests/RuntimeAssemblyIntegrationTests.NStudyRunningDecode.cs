@@ -45,7 +45,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var method = manifest!.Contracts.Single(item => item.ContractId == original.Contract).Methods
             .Single(item => item.Name == "UsePayloadAsync").Invocation;
         var recorder = new NStudyFactsInterceptor();
-        server.ReplaceInterceptors([recorder]);
+        server.TryReplaceInterceptors([recorder]).RequirePublished();
         var beforeBind = session.NStudyBindOperationForDiagnostics;
         var seq = 0;
         NStudyAck? next = null;

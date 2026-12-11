@@ -15,7 +15,7 @@ public class RuntimeInterceptorContinuationIntegrationTests
         var x = new AwaitingClientInterceptor("X", log);
         var y = new AwaitingClientInterceptor("Y", log);
         var z = new AwaitingClientInterceptor("Z", log);
-        harness.Client.ReplaceInterceptors([a, b, c]);
+        harness.Client.TryReplaceInterceptors([a, b, c]).RequirePublished();
 
         var first = InvokeClientStreamingAsync(harness.Service, Task.CompletedTask);
         await b.Entered;
@@ -23,7 +23,7 @@ public class RuntimeInterceptorContinuationIntegrationTests
             "client-streaming invocation must remain pending before the delayed interceptor advances to next");
         EnsureSequence(log, "A:before", "B:before");
 
-        harness.Client.ReplaceInterceptors([x, y, z]);
+        harness.Client.TryReplaceInterceptors([x, y, z]).RequirePublished();
         b.Release();
         await first;
         await Task.WhenAll(a.Completed, b.Completed, c.Completed);
@@ -46,7 +46,7 @@ public class RuntimeInterceptorContinuationIntegrationTests
         var x = new AwaitingServerInterceptor("X", log);
         var y = new AwaitingServerInterceptor("Y", log);
         var z = new AwaitingServerInterceptor("Z", log);
-        harness.Server.ReplaceInterceptors([a, b, c]);
+        harness.Server.TryReplaceInterceptors([a, b, c]).RequirePublished();
 
         var first = InvokeUnaryAsync(harness.Service);
         await b.Entered;
@@ -54,7 +54,7 @@ public class RuntimeInterceptorContinuationIntegrationTests
             "server unary invocation must remain pending before the delayed interceptor advances to next");
         EnsureSequence(log, "A:before", "B:before");
 
-        harness.Server.ReplaceInterceptors([x, y, z]);
+        harness.Server.TryReplaceInterceptors([x, y, z]).RequirePublished();
         b.Release();
         await first;
         await Task.WhenAll(a.Completed, b.Completed, c.Completed);
@@ -82,8 +82,8 @@ public class RuntimeInterceptorContinuationIntegrationTests
 
         Clear(clientLog);
         Clear(serverLog);
-        harness.Client.ReplaceInterceptors([]);
-        harness.Server.ReplaceInterceptors([]);
+        harness.Client.TryReplaceInterceptors([]).RequirePublished();
+        harness.Server.TryReplaceInterceptors([]).RequirePublished();
 
         Ensure(await harness.Service.DescribeNumberAsync(2) == 3, "disabled build generation result");
         Ensure(clientLog.IsEmpty, "empty runtime client snapshot must disable the Build interceptor generation");

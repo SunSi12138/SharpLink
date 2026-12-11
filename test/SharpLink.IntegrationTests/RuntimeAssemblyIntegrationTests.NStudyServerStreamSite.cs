@@ -99,7 +99,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var oldModule = GetDynamicModule(client, oldAssembly);
             var generationOne = new NStudyPreparedOutputClientObserver(aCid);
             var generationTwo = new NStudyPreparedOutputClientObserver(aCid);
-            client.ReplaceInterceptors([generationOne]);
+            client.TryReplaceInterceptors([generationOne]).RequirePublished();
             var original = BuildNStudyPreparedFeed(client, oldAssembly, "generated-output");
             var a1 = await original.Prepare(TimeSpan.FromSeconds(5), ct);
             var connection = NStudyClientConnection(client);
@@ -113,7 +113,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
             var deferred = original.Generated(true, ct);
             reader = deferred.GetAsyncEnumerator(ct);
-            client.ReplaceInterceptors([generationTwo]);
+            client.TryReplaceInterceptors([generationTwo]).RequirePublished();
             clock.Advance(TimeSpan.FromSeconds(2));
             Ensure(await b.TouchAsync(1, ct) == 101 && generationOne.Calls == 0 && generationTwo.Calls == 0 &&
                    oldModule.RemainingStreams == 0 && observer.Calls.IsEmpty && connection.PendingCalls.ActiveCount == 0,

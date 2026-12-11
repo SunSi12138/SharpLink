@@ -99,13 +99,33 @@ public sealed class SharpLinkMultiClusterClientAccessorTests
 
     private class FakeMultiClusterClient : ISharpLinkMultiClusterClient
     {
-        public SharpLinkMultiClusterState State => SharpLinkMultiClusterState.Ready;
+        private readonly TaskCompletionSource _stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public SharpLinkClientLifecycleState LifecycleState => _stopped.Task.IsCompleted
+            ? SharpLinkClientLifecycleState.Stopped : SharpLinkClientLifecycleState.Running;
+        public SharpLinkReadinessState Readiness => _stopped.Task.IsCompleted
+            ? SharpLinkReadinessState.NotReady : SharpLinkReadinessState.Ready;
+        public ValueTask StartAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
+        public ValueTask WaitForReadyAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
+        public Task WaitForShutdownAsync(CancellationToken cancellationToken = default)
+            => _stopped.Task.WaitAsync(cancellationToken);
 
         public ValueTask ConnectAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
 
-        public ValueTask StopAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
+        public ValueTask StopAsync(CancellationToken cancellationToken = default)
+        {
+            _stopped.TrySetResult();
+            return ValueTask.CompletedTask;
+        }
 
-        public SharpLinkConnectionState GetClusterState(SharpLinkClusterKey cluster) => SharpLinkConnectionState.Ready;
+        public SharpLinkClusterState GetClusterRuntimeState(SharpLinkClusterKey cluster) => SharpLinkClusterState.Ready;
+        public SharpLinkReadinessState GetClusterReadiness(SharpLinkClusterKey cluster) => SharpLinkReadinessState.Ready;
+        public ValueTask WaitForReadyAsync(SharpLinkClusterKey cluster, CancellationToken cancellationToken = default)
+            => ValueTask.CompletedTask;
+        public bool TryGetClusterStatus(SharpLinkClusterKey cluster, out SharpLinkClusterStatusSnapshot status)
+        {
+            status = new(cluster, GetClusterRuntimeState(cluster), GetClusterReadiness(cluster));
+            return true;
+        }
 
         public ValueTask<SharpLinkHealthCheckResult> CheckHealthAsync(
             SharpLinkClusterKey cluster,
@@ -156,7 +176,15 @@ public sealed class SharpLinkMultiClusterClientAccessorTests
         internal TaskCompletionSource StopStarted { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public SharpLinkMultiClusterState State => SharpLinkMultiClusterState.Draining;
+        public SharpLinkClientLifecycleState LifecycleState => _release.Task.IsCompleted
+            ? SharpLinkClientLifecycleState.Stopped : SharpLinkClientLifecycleState.Draining;
+        public SharpLinkReadinessState Readiness => SharpLinkReadinessState.NotReady;
+        public ValueTask StartAsync(CancellationToken cancellationToken = default)
+            => ValueTask.FromException(new InvalidOperationException("Coordinator is stopping."));
+        public ValueTask WaitForReadyAsync(CancellationToken cancellationToken = default)
+            => ValueTask.FromException(new InvalidOperationException("Coordinator is stopping."));
+        public Task WaitForShutdownAsync(CancellationToken cancellationToken = default)
+            => _release.Task.WaitAsync(cancellationToken);
         public ValueTask ConnectAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
 
         public ValueTask StopAsync(CancellationToken cancellationToken = default)
@@ -165,7 +193,15 @@ public sealed class SharpLinkMultiClusterClientAccessorTests
             return new ValueTask(_release.Task);
         }
 
-        public SharpLinkConnectionState GetClusterState(SharpLinkClusterKey cluster) => SharpLinkConnectionState.Stopped;
+        public SharpLinkClusterState GetClusterRuntimeState(SharpLinkClusterKey cluster) => SharpLinkClusterState.Stopped;
+        public SharpLinkReadinessState GetClusterReadiness(SharpLinkClusterKey cluster) => SharpLinkReadinessState.NotReady;
+        public ValueTask WaitForReadyAsync(SharpLinkClusterKey cluster, CancellationToken cancellationToken = default)
+            => ValueTask.FromException(new InvalidOperationException());
+        public bool TryGetClusterStatus(SharpLinkClusterKey cluster, out SharpLinkClusterStatusSnapshot status)
+        {
+            status = new(cluster, GetClusterRuntimeState(cluster), GetClusterReadiness(cluster));
+            return true;
+        }
         public ValueTask<SharpLinkHealthCheckResult> CheckHealthAsync(
             SharpLinkClusterKey cluster,
             CancellationToken cancellationToken = default)

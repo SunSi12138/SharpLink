@@ -134,10 +134,10 @@ public sealed class SharpLinkMultiClusterDiscoveryTests : SharpLinkMultiClusterC
             "creating a routed proxy must not connect either child");
         await client.ConnectAsync();
 
-        Ensure(client.State == SharpLinkMultiClusterState.Ready, "all slots should be ready after shared connect");
+        Ensure(client.GetClusterRuntimeState("payments") == SharpLinkClusterState.Ready, "shared connect must establish the payments child too");
         Ensure(ordersTransport.ConnectCount == 1, "orders child should connect once");
         Ensure(paymentsTransport.ConnectCount == 1, "payments child should connect once");
-        Ensure(client.GetClusterState("orders") == SharpLinkConnectionState.Ready, "orders slot state");
+        Ensure(client.GetClusterRuntimeState("orders") == SharpLinkClusterState.Ready, "orders slot state");
     }
 
     [Test]

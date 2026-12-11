@@ -21,7 +21,7 @@ internal sealed partial class SharpLinkMultiClusterClient
             loggerFactory)
         => _requestTimeoutPolicy = requestTimeoutPolicy;
 
-    void ISharpLinkMultiClusterLifecycleControl.ConfigureChildBuilder(SharpClientBuilder builder)
+    void ISharpLinkMultiClusterMutationControl.ConfigureChildBuilder(SharpClientBuilder builder)
     {
         ArgumentNullException.ThrowIfNull(builder);
         builder.ApplyRequestTimeoutPolicyIfUnspecified(_requestTimeoutPolicy);

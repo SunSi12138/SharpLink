@@ -68,7 +68,7 @@ public sealed class SharpLinkMultiClusterValidationTests : SharpLinkMultiCluster
                 slot => slot.AllowDynamicContracts = true)
             .Build();
 
-        Ensure(client.GetClusterState("orders") == SharpLinkConnectionState.Created,
+        Ensure(client.GetClusterRuntimeState("orders") == SharpLinkClusterState.Inactive,
             "single-endpoint slots fit their configured fixed-client budget");
     }
 
@@ -86,7 +86,7 @@ public sealed class SharpLinkMultiClusterValidationTests : SharpLinkMultiCluster
                 slot => slot.AllowDynamicContracts = true)
             .Build();
 
-        Ensure(client.GetClusterState("orders") == SharpLinkConnectionState.Created,
+        Ensure(client.GetClusterRuntimeState("orders") == SharpLinkClusterState.Inactive,
             "one-endpoint collections must use their fixed-client budget without a second enumeration");
     }
 
@@ -106,7 +106,7 @@ public sealed class SharpLinkMultiClusterValidationTests : SharpLinkMultiCluster
                 }))
             .Build();
 
-        Ensure(client.GetClusterState("orders") == SharpLinkConnectionState.Created,
+        Ensure(client.GetClusterRuntimeState("orders") == SharpLinkClusterState.Inactive,
             "a static cluster must count its endpoint-capped connection capacity during coordinator preflight");
     }
 }

@@ -174,14 +174,14 @@ internal sealed class FeatureBenchmarkCase : IAsyncDisposable
         if (dynamicRegistration)
             RegisterDynamicServices(server);
         if (scenario == ServerFeatureScenario.ServerInterceptorDynamicDisabled)
-            server.ReplaceInterceptors([]);
+            server.TryReplaceInterceptors([]).RequirePublished();
         if (scenario == ServerFeatureScenario.ServerInterceptorDynamicEnabled)
-            server.ReplaceInterceptors([PassThroughServerInterceptor.Instance]);
+            server.TryReplaceInterceptors([PassThroughServerInterceptor.Instance]).RequirePublished();
         if (scenario == ServerFeatureScenario.ServerInterceptorAfterManyReplacements)
         {
             for (var index = 0; index < 10_000; index++)
-                server.ReplaceInterceptors((index & 1) == 0 ? [] : [PassThroughServerInterceptor.Instance]);
-            server.ReplaceInterceptors([PassThroughServerInterceptor.Instance]);
+                server.TryReplaceInterceptors((index & 1) == 0 ? [] : [PassThroughServerInterceptor.Instance]).RequirePublished();
+            server.TryReplaceInterceptors([PassThroughServerInterceptor.Instance]).RequirePublished();
         }
     }
 
@@ -197,7 +197,7 @@ internal sealed class FeatureBenchmarkCase : IAsyncDisposable
         ClientFeatureScenario scenario)
     {
         if (scenario == ClientFeatureScenario.ClientAndServerInterceptorDynamicEnabled)
-            server.ReplaceInterceptors([PassThroughServerInterceptor.Instance]);
+            server.TryReplaceInterceptors([PassThroughServerInterceptor.Instance]).RequirePublished();
     }
 
     private static void ConfigureBuiltClient(
@@ -205,17 +205,17 @@ internal sealed class FeatureBenchmarkCase : IAsyncDisposable
         ClientFeatureScenario scenario)
     {
         if (scenario == ClientFeatureScenario.ClientInterceptorDynamicDisabled)
-            client.ReplaceInterceptors([]);
+            client.TryReplaceInterceptors([]).RequirePublished();
         if (scenario is ClientFeatureScenario.ClientInterceptorDynamicEnabled or
             ClientFeatureScenario.ClientAndServerInterceptorDynamicEnabled)
         {
-            client.ReplaceInterceptors([PassThroughClientInterceptor.Instance]);
+            client.TryReplaceInterceptors([PassThroughClientInterceptor.Instance]).RequirePublished();
         }
         if (scenario == ClientFeatureScenario.ClientInterceptorAfterManyReplacements)
         {
             for (var index = 0; index < 10_000; index++)
-                client.ReplaceInterceptors((index & 1) == 0 ? [] : [PassThroughClientInterceptor.Instance]);
-            client.ReplaceInterceptors([PassThroughClientInterceptor.Instance]);
+                client.TryReplaceInterceptors((index & 1) == 0 ? [] : [PassThroughClientInterceptor.Instance]).RequirePublished();
+            client.TryReplaceInterceptors([PassThroughClientInterceptor.Instance]).RequirePublished();
         }
     }
 

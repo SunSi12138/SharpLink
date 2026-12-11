@@ -130,7 +130,7 @@ public partial class TransportConnectionIntegrationTests
                 .UseAuthenticator(CreateClientAuthenticator(authToken))
                 .Build();
             await client.ConnectAsync(timeout.Token);
-            Ensure(client.State == SharpLinkConnectionState.Ready && Volatile.Read(ref authCalls) == 1,
+            Ensure(client.ClusterState == SharpLinkClusterState.Ready && Volatile.Read(ref authCalls) == 1,
                 "a generated current-version client must connect with the same authentication token");
 
             var proxy = client.CreateProxy<IPreparedTcpDispatchProbe>();
