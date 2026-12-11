@@ -57,7 +57,9 @@ Connection window 不得小于 stream window。窗口过小会增加 WindowUpdat
 
 发送占用归零时，可接纳一个超过额度的协议进度帧；配置低于 32 KiB、不再划出协议预留时，普通帧也有这一单帧例外。帧仍受协议大小上限约束。
 
-`MaxConcurrentCallsPerConnection` 与 `MaxConcurrentCallsPerServer` 是相互独立的硬边界：调用必须同时取得连接槽位和服务器槽位。两者合法范围均为 `1..1,048,576`，在 `Build()` 时验证并复制；已构建的 Client/Server 不受随后修改原 option 的影响。服务器级默认值固定为 65,536，不再根据逻辑 CPU 数量变化，因此异步等待型调用可以按容量证据显式调高，同时仍保留有界保护。
+`MaxConcurrentCallsPerConnection` 与 `MaxConcurrentCallsPerServer` 是相互独立的硬边界：调用必须同时取得连接槽位和服务器槽位。两者合法范围均为 `1..1,048,576`，初始值在 `Build()` 时验证并复制；已构建的 Client/Server 不受随后修改原 option 的影响。服务器级默认值固定为 65,536，不再根据逻辑 CPU 数量变化，因此异步等待型调用可以按容量证据显式调高，同时仍保留有界保护。
+
+运行中可通过 [`TryUpdateCallCapacity(perConnection, perServer)`](control-plane-results.md#live-active-rpc-capacity) [成对发布新的 Server 活跃 RPC 上限](https://github.com/SunSi12138/SharpLink/blob/495535fe2404d0f9811923f5fc4c44eacb7d19cc/src/SharpLink.Server/SharpLinkServer.RuntimeCallCapacity.cs#L5-L21)。同一条已建立连接上的后续调用也按新上限取得槽位，不需要重连。缩容不会中断已获准的调用；任一适用上限已达到或超过时拒绝新调用，随着旧调用完成，两项用量都低于各自上限后，同一连接可继续接纳。见[同一连接 1→3→1 的定向用例](https://github.com/SunSi12138/SharpLink/blob/495535fe2404d0f9811923f5fc4c44eacb7d19cc/test/SharpLink.UnitTests/Server/ServerCallCapacityRuntimeUpdateTests.cs#L61-L98)。
 
 提高调用上限会同时放大调用状态、请求 payload、Service scope、拦截器状态、pending request 与 send queue 的最坏内存占用。生产调优应逐级验证 `MaxPendingRequestsPerConnection`、每连接调用上限、服务器调用上限、admission 和 send queue，而不是一次性全部调到硬上限。
 
@@ -74,7 +76,7 @@ RPC 容量拒绝返回 `ResourceExhausted`；可带该 Code 作用域内的 `ush
 
 ## Session 配置生命周期与运行时更新
 
-**Dynamic configuration 不等于 active-session renegotiation。** 当前 Session/wire-sensitive 配置在构建或 handshake 时进入一个稳定 owner；已经建立的 Session 不会因为控制面更新而逐字段切换协议、容量或身份状态。
+**Dynamic configuration 不等于 active-session renegotiation。** 当前 Session/wire-sensitive 配置在构建或 handshake 时进入一个稳定 owner；已经建立的 Session 不会因为控制面更新而逐字段切换协议、协商容量或身份状态。
 
 | 配置 | owner / capture 点 | effective lifetime | runtime update | 对现有连接 / Session | 对未来连接 / Session |
 |---|---|---|---|---|---|
@@ -87,6 +89,7 @@ RPC 容量拒绝返回 `ResourceExhausted`；可带该 Code 作用域内的 `ush
 | Authentication / handshake-sensitive identity | authenticator at handshake；成功 identity 存入 connection state | Connection / Session | desired frame 发布不修改认证配置 | 不替换 established identity/security context | 由新 handshake 决定新连接的 identity/context |
 | `MaxConcurrentConnections` | `ServerConnectionAdmission` stable counter/lease domain + immutable target pair | Server admission lifetime | `TryUpdateConnectionAdmission(...)` | shrink 不 force-close 已 admitted connection | 后续 Accept acquisition 立即按新 target 判定 |
 | `MaxConcurrentHandshakes` | 同一个 `ServerConnectionAdmission` handshake counter/lease domain | Server admission lifetime | `TryUpdateConnectionAdmission(...)` | shrink 不 cancel 已运行 handshake | 后续 handshake acquisition 立即按新 target 判定 |
+| `MaxConcurrentCallsPerConnection` / `MaxConcurrentCallsPerServer` | Server 活跃 RPC 准入；后续调用取得槽位时读取当前目标 | Server 调用准入 | `TryUpdateCallCapacity(...)` | 同一连接立即按新目标判定后续调用；不取消已获准调用或重协商 | 后续新连接的调用也按当前目标获取槽位 |
 
 当前 Server 的 desired-session 配置**只包含 `MaxFramePayloadBytes`**，不是通用 Session 热更新。已 Accept 但尚未完成握手的连接也使用原先捕获的配置。见[滚动刷新](session-refresh.md)中 FutureOnly、替代连接和旧工作排空的边界。
 
