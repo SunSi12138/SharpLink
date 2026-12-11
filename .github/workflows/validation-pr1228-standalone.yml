@@ -1,0 +1,42 @@
+name: standalone-pr1228 actual propagation listener qualification
+on:
+  push:
+    branches: [validation/pr1228-standalone-propagation-8d35e1fd]
+permissions:
+  contents: read
+jobs:
+  standalone:
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Confirm standalone real TCP full-sampling and propagation-only routing
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp eng/testing/tmp-pr1228-standalone-propagation/Standalone1228.cs test/SharpLink.Benchmarks/
+          python3 - <<'PY'
+          from pathlib import Path
+          host = Path("test/SharpLink.Benchmarks/Program.cs")
+          h = host.read_text()
+          method = "public static async Task Main(string[] args)\n    {"
+          assert h.count(method) == 1
+          host.write_text(h.replace(method, method + """
+                  if (args is ["--standalone-pr1228", ..])
+                  {
+                      await Standalone1228.RunAsync(args[1..]);
+                      return;
+                  }
+          """))
+          target = Path("src/SharpLink.Server/SharpLinkServer.Interceptors.cs")
+          code = target.read_text()
+          split = "internal sealed partial class SharpLinkServer\n{"
+          action = "                deferredMetrics = telemetry;\n                return invocation;"
+          assert code.count(split) == 1 and code.count(action) == 1
+          code = code.replace(split, split + "\n    internal static int Temporary1228StandaloneHits;")
+          code = code.replace(action, "                if (telemetry.HasActivity) Interlocked.Increment(ref Temporary1228StandaloneHits);\n" + action)
+          target.write_text(code)
+          PY
+          dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -f net10.0 -c Release
+          python3 eng/testing/tmp-pr1228-standalone-propagation/witness.py test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll
