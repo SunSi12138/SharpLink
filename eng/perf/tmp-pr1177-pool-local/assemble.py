@@ -11,6 +11,13 @@ args=p.parse_args()
 benchmark=args.tree/"test/SharpLink.Benchmarks/Program.cs"
 client=args.tree/"src/SharpLink.Client"
 pool=client/"SharpLinkClient.RetryAttemptOutcomes.cs"
+# The pool remains private in production. Grant only the temporary benchmark assembly
+# access to the isolated partial probe; no app/project file is committed.
+project=client/"SharpLink.Client.csproj"
+prj=project.read_text()
+marker='<InternalsVisibleTo Include="SharpLink.UnitTests" />'
+assert prj.count(marker)==1
+project.write_text(prj.replace(marker,marker+'\n      <InternalsVisibleTo Include="SharpLink.Benchmarks" />'))
 control=Path("src/SharpLink.Client/SharpLinkClient.RetryAttemptOutcomes.cs")
 if args.shape=="scan":
     common_attempts=(client/"SharpLinkClient.Attempts.cs").read_bytes()
@@ -58,7 +65,7 @@ assert original.count(start)==1
 benchmark.write_text(original.replace(start,start+"""
         if (args is ["--observer-pool-local", var scenario, var iterations])
         {
-            await SharpLink.Client.SharpLinkClient.RunObserverPoolLocalProbe(scenario, int.Parse(iterations));
+            await global::SharpLink.Client.SharpLinkClient.RunObserverPoolLocalProbe(scenario, int.Parse(iterations));
             return;
         }
 """))
