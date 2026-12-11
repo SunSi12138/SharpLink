@@ -127,6 +127,8 @@ Profile 为相关资源提供默认值；显式配置优先。`MaxPreCreditSeria
 
 State store 默认 32 stripes、每 stripe initial 8；stripe 必须是最大 1024 的 2 次幂，总 initial entry 不超过 1,048,576。提高 stripe 只在真实争用证据下进行。
 
+关于连接建表、codec/类型池、共享数组及发布驻留验证，见[容量、驻留与内存归属](resource-capacity-and-retention.md#30-容量裁决与发布验收)。
+
 ## Compression
 
 默认无 provider，即完全禁用。启用后默认阈值：payload 1024 B、至少节省 64 B、至少节省 5%。最多 16 个 profile；token 为 1–64 个可见 ASCII 字节且 case-sensitive。
