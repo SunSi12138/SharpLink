@@ -29,10 +29,25 @@
 
 内部操作、dispatcher、取消状态、deadline、SHM staging/spill 和 BCL 泛型状态机仍按 [#1103 的对应项](https://github.com/SunSi12138/SharpLink/issues/1103)记录。按具体 owner、封闭泛型类型及运行时区分；不把源码槽数当成实测对象数，不把共享池的 bytes 重复归给 SharpLink owner。
 
+## 3.0 容量裁决与发布验收
+
+以下是 [#1213](https://github.com/SunSi12138/SharpLink/issues/1213) 的当前裁决；[#1103](https://github.com/SunSi12138/SharpLink/issues/1103) 保留逐项源码、测量与后续问题。现有公开配置及默认值不变，不按槽位数量增设同义配置。
+
+| 原条目 | 3.0 裁决与证据 |
+| --- | --- |
+| M01：生成 DTO 快照池 | **有条件保留现实现。** [每 codec 实例的 `ConcurrentBag`](https://github.com/SunSi12138/SharpLink/blob/b8eb765fc4fbf5c4a448fc9f1bb36c76be1d2553/src/SharpLink.Generator/RpcGenerator.DtoCodecEmitter.cs#L19-L34) 在清理快照后仍无显式条目或字节上限。已有[真实 TCP 峰值、空闲与退场证据](https://github.com/SunSi12138/SharpLink/issues/1103#issuecomment-7631206722)：排空后仍保留清空的快照壳及引用数组，随测试 owner 退出可回收；这不是驻留总字节或泄漏结论。[8 槽试验](https://github.com/SunSi12138/SharpLink/issues/1103#issuecomment-7631418726) 界住了候选的空闲条目，但整链 CPU 对照未能放行，未采用。不能把 8 视为现有上限或计划默认值。 |
+| M02：客户端 PendingRequests | **保留现逻辑并发和存储策略。** 默认 65,536 槽的逻辑上限可配置；[真实 TCP 对照](https://github.com/SunSi12138/SharpLink/issues/1103#issuecomment-7631206722) 中只有实际发生重叠的物理连接建表，排空不缩，释放 owner 后可回收。不按每条连接都物化估算实际驻留；若以后有代表性的晋升比例和长空闲证据，再评估不降低并发的存储结构。 |
+| M03–M08：结果／状态机／准入／计时 owner | **保留当前边界与退化路径。** M03 随生成 Stub/闭合结果类型放大，M04 随 BCL 的闭合状态机、运行时和实际使用扩张；已核对的生成结果池及 collectible-aware 状态机 builder 都会绕过相应的可收集类型。M05 按物理 Server 连接内联，M06 按 Client 懒建，M07 的共享 race 池和调度器分别有界、M08 是一个整体有界的分片池，不把总上限再乘分片数。源容量不是多类型、跨运行时或 owner 退出后的实测。 |
+| M09–M13：传输、流、操作及缓冲 | **保留当前边界。** M09 分开算 SHM staging/spill 空壳和共享数组；M10 分开算每闭合类型的 dispatcher 与每条连接的双向流控池；M11 分开算每闭合结果类型操作池与共享 PendingCall 池；M12 已有每 RuntimeContext 的 writer backing 配置；M13 [压缩和解压](https://github.com/SunSi12138/SharpLink/blob/b8eb765fc4fbf5c4a448fc9f1bb36c76be1d2553/src/SharpLink.Compression.Zstd/SharpLinkZstdCompressionProvider.cs#L70-L162) 都在该次调用释放原生 context，不新增常驻原生池。工作集、静态池及运行时/原生分配器的保留仍分开记录。 |
+
+[#1194 的最终候选](https://github.com/SunSi12138/SharpLink/issues/1194) 须对 M01 补齐可复验的保留边界：分别固定 RuntimeContext、codec（父/子分计）、活跃快照峰值和 workload；用相同输入与存活 owner 重复突发、物理排空和空闲采样，并对照固定工作线程与跨线程归还。报告实际触及的工作线程数、空闲壳数、引用数组容量、空闲后仍存活的 managed 对象；分别核对不再保留业务 payload，以及 owner 退出（动态场景含可收集 ALC）后的回收。不要把 BCL 共享缓冲或进程 RSS 当作 M01 数值。M02 则记录发生晋升的连接比例、晋升后全空的时长与关连接后释放，不用串行/单连接场景替代实际连接 mix。
+
+可随活跃峰值或 owner 数变化的高水位，不等于固定工作负载下的持续增长。预热后，在支持范围内固定上述边界且每轮已物理排空的条件下，若空闲保留仍持续增长而不能收敛，或退出后仍有异常的强引用，则 **阻断 3.0 发版并回到 M01 整改**。若在所测平台与负载范围内确认驻留趋于稳定，保留原始收据和适用范围再裁定；此处不凭旧局部数据指定数值预算。其余适用 owner 的整合驻留、平台/.NET 10/11、JIT/AOT、TCP/SHM 与分配/性能验收仍按 #1194 执行，不能用此裁决替代。
+
 ## 何时改容量或回收策略
 
 1. 先记录测试树、运行时、传输、物理连接/类型数、触发路径和配置。分开记逻辑限额、引用/字节容量、活跃占用、回池后保留及共享缓冲。
 2. 同条件取**冷启动、持续负载、突发结束后的空闲点、owner Dispose 或 collectible ALC 退出后**的值；有等待、取消、异常时核对直到物理读取/写入/归还完成，不只看 caller 已完成。分别报告 managed 活对象与分配率、native/共享映射及 RSS；即使 GC 可回收，也不保证 RSS 同步回落。
 3. 只有在代表性 workload 证实了高水位或长期空闲成本后，才选按需表示、预算或空闲回落。候选应有明确的 owner、耗尽行为和安全归还点，不下调原逻辑并发、不消耗额外热路径复杂度去节省未证实的驻留。采用前按受影响路径验吞吐、CPU、尾延迟、分配和容量公平性。
 
-本文只记录现有合同与测量条件，不代表全量池审计已完成，也不新增默认上限。
+本文记录当前合同、容量裁决和验收条件，不代表已完成全部驻留验证，也不新增默认上限。
