@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.IO.Pipelines;
 using System.Net;
 using Microsoft.Extensions.DependencyInjection;
@@ -21,8 +22,13 @@ internal static class PackagedHostingExtensionSmoke
         var clientTransport = new ConsumerClientTransport(new SocketClientTransportFactory(endpoint));
 
         var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
-        builder.Services.AddSharpLinkServer(server => server.UseTransport(serverTransport));
-        builder.Services.AddSharpLinkClient(client => client.DisableRequestTimeout().UseTransport(clientTransport));
+        var trace = new ConcurrentQueue<string>();
+        var serverHooks = new ConsumerHooks("server", trace);
+        var clientHooks = new ConsumerHooks("client", trace);
+        builder.Services.AddSharpLinkServer(server => server.UseTransport(serverTransport)
+            .AddRequestInterceptor(serverHooks).AddTypedInterceptor(serverHooks).AddResponseInterceptor(serverHooks));
+        builder.Services.AddSharpLinkClient(client => client.DisableRequestTimeout().UseTransport(clientTransport)
+            .AddRequestInterceptor(clientHooks).AddTypedInterceptor(clientHooks).AddResponseInterceptor(clientHooks));
         using var host = builder.Build();
         try
         {
@@ -51,7 +57,15 @@ internal static class PackagedHostingExtensionSmoke
                 Values = [3, 5, 8],
             };
             var response = await proxy.EchoAsync(request).AsTask().WaitAsync(cancellationToken);
-            if (response.Name != request.Name || response.Address.City != request.Address.City ||
+            if (!trace.SequenceEqual(["client.request", "client.in", "server.request", "server.in",
+                    "server.response", "server.out", "client.response", "client.out"]) ||
+                request.Name != "hosted external codec" ||
+                response.Name != request.Name + "/client.request/server.request/server.response/client.response")
+            {
+                throw new InvalidOperationException("Incorrect packaged typed interceptor chain: " + string.Join(", ", trace));
+            }
+
+            if (response.Address.City != request.Address.City ||
                 response.Address.PostalCode != request.Address.PostalCode ||
                 !response.Values.SequenceEqual(request.Values) ||
                 codecs.PayloadCodec.Serialized != 1 || codecs.PayloadCodec.Deserialized != 1 ||
@@ -73,6 +87,40 @@ internal static class PackagedHostingExtensionSmoke
         }
 
         Console.WriteLine("PACKAGE_HOSTING_EXTENSION_SMOKE_PASS");
+        Console.WriteLine("PACKAGE_TYPED_INTERCEPTORS_PASS hooks=both stages=8");
+    }
+
+    private sealed class ConsumerHooks(string side, ConcurrentQueue<string> trace) :
+        ISharpLinkRequestInterceptor, ISharpLinkInterceptor, ISharpLinkResponseInterceptor
+    {
+        public TRequest OnRequest<TRequest>(TRequest request, SharpLinkUnaryCallContext context)
+            => Transform(request, "request");
+
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+        {
+            trace.Enqueue(side + ".in");
+            var response = await next.InvokeAsync(request).ConfigureAwait(false);
+            trace.Enqueue(side + ".out");
+            return response;
+        }
+
+        public TResponse OnResponse<TResponse>(TResponse response, SharpLinkUnaryCallContext context)
+            => Transform(response, "response");
+
+        private T Transform<T>(T value, string stage)
+        {
+            if (typeof(T) != typeof(PackageSmokeEnvelope) || value is not PackageSmokeEnvelope envelope)
+                throw new InvalidOperationException("The single DTO must reach the typed hook without a wrapper.");
+            var step = side + "." + stage;
+            trace.Enqueue(step);
+            return (T)(object)new PackageSmokeEnvelope
+            {
+                Name = envelope.Name + "/" + step,
+                Address = envelope.Address,
+                Values = envelope.Values,
+            };
+        }
     }
 
     private sealed class ConsumerClientTransport(SocketClientTransportFactory inner) : IClientTransportFactory
