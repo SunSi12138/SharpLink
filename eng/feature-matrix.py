@@ -45,14 +45,16 @@ def make_plan(args):
             entry.update(state="not-run", reason=config["reason"])
         elif config["adapter"] == "oneway":
             require(name == "tcp-oneway-plain", "wrong OneWay profile")
-            if args.mode != "allocation":
-                entry.update(state="not-run", reason="OneWay has an allocation probe only, not a timed adapter.")
-            else:
-                entry.update(state="planned", adapter="oneway", transport="tcp-loopback-two-process",
-                             shape="generated-oneway-int32-int32", runtime="net10.0-jit",
-                             performanceProfile="Balanced", clientIssuers=1, rawReport=f"{name}/raw.json",
-                             windows=[["warmup", 512], ["control", 0], ["rpc", 128], ["rpc", 512],
+            entry.update(state="planned", adapter="oneway", transport="tcp-loopback-two-process",
+                         shape="generated-oneway-int32-int32", runtime="net10.0-jit",
+                         performanceProfile="Balanced", clientIssuers=1, rawReport=f"{name}/raw.json")
+            if args.mode == "allocation":
+                entry.update(windows=[["warmup", 512], ["control", 0], ["rpc", 128], ["rpc", 512],
                                       ["control", 0], ["rpc", 512], ["rpc", 128]])
+            else:
+                entry.update(windows=[["warmup", 4096], ["rpc", 32768]],
+                             cpuTicksPerSecond=10_000_000, cpuBoundary="through-local-drain",
+                             rateBoundary={"client": "local-acceptance", "server": "last-business-completion"})
         elif config["adapter"] == "named-credit512":
             entry.update(state="planned", adapter=config["adapter"], transport="tcp-loopback-two-process",
                          shape="generated-dual-named-input-fixed4", runtime="net10.0-jit",
@@ -186,7 +188,7 @@ def validate_oneway(entry, report):
 
     require(whole(report["schemaVersion"]) and report["schemaVersion"] == 1 and
             report["featureProfile"] == entry["featureProfile"] == "tcp-oneway-plain" and
-            report["mode"] == entry["mode"] == "allocation" and report["transport"] == entry["transport"] and
+            report["mode"] == entry["mode"] and report["transport"] == entry["transport"] and
             report["shape"] == entry["shape"] and report["runtimeProfile"] == entry["performanceProfile"] and
             whole(report["clientIssuers"]) and report["clientIssuers"] == entry["clientIssuers"] and
             report["configuration"] == "Release" and isinstance(report["runtimePatch"], str) and
@@ -207,6 +209,16 @@ def validate_oneway(entry, report):
             require(whole(row[key]) and row[key] == count, f"OneWay {key} does not match the planned count")
         sample = dict(id=index, kind=kind, calls=count)
         for role in ("client", "server"):
+            if entry["mode"] == "performance":
+                side = row[role]
+                require(set(side) == {"elapsedTicks", "frequency", "cpuTicks"} and
+                        whole(side["elapsedTicks"], 1) and whole(side["frequency"], 1) and whole(side["cpuTicks"]),
+                        f"{role}: invalid OneWay timing")
+                rate = "localAcceptedPerSecond" if role == "client" else "remoteCompletedPerSecond"
+                sample[role] = {rate: count * side["frequency"] / side["elapsedTicks"],
+                                "cpuMicrosecondsPerRpc": side["cpuTicks"] / 10 / count,
+                                "cpuTicksObserved": side["cpuTicks"] != 0}
+                continue
             start, logical, drained = (row[role][k] for k in
                                        ("startAllocatedBytes", "logicalAllocatedBytes", "drainedAllocatedBytes"))
             require(all(whole(x) for x in (start, logical, drained)) and last[role] <= start <= logical <= drained,
@@ -218,6 +230,9 @@ def validate_oneway(entry, report):
                                     drainedBytesPerRpc=(drained - start) / count)
         if kind != "warmup":
             measured.append(sample)
+    if entry["mode"] == "performance":
+        return {"windows": measured, "accounting": "process-total-per-side",
+                "clock": "independent-monotonic", "latency": "not-measured"}
     return {"windows": measured, "accounting": "process-total-per-side", "controlSubtracted": False}
 
 
@@ -451,7 +466,7 @@ def run(args, plan):
         dotnet = args.dotnet
         common = [dotnet, str(BENCHMARK)]
         if entry["adapter"] == "oneway":
-            command = common + ["--rpc-feature-oneway-allocation", name, str(raw)]
+            command = common + ["--rpc-feature-oneway-" + entry["mode"], name, str(raw)]
         elif entry["adapter"] == "named-credit512":
             command = common + ["--rpc-feature-named-credit", entry["mode"], name, str(raw)]
         elif entry["adapter"] == "unary-controls":

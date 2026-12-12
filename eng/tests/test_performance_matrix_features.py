@@ -53,7 +53,7 @@ class FeatureMatrixTests(unittest.TestCase):
         self.assertEqual(profiles, [unary["featureProfile"], entry["featureProfile"]])
         self.assertNotEqual(unary["rawReport"], entry["rawReport"])
         timed = feature_matrix.make_plan(Namespace(mode="performance", feature_profile=profiles))["profiles"]
-        self.assertEqual(["planned", "not-run"], [item["state"] for item in timed])
+        self.assertEqual(["planned", "planned"], [item["state"] for item in timed])
         session = "00000000-0000-0000-0000-000000000119"
         report = dict(schemaVersion=1, featureProfile=profiles[1], mode="allocation",
                       transport="tcp-loopback-two-process", shape="generated-oneway-int32-int32",
@@ -86,6 +86,37 @@ class FeatureMatrixTests(unittest.TestCase):
             target[key] = value
             with self.subTest(key=key), self.assertRaises(ValueError):
                 feature_matrix.validate_raw(entry, bad)
+
+    def test_oneway_timing_has_independent_rates_and_clocks(self):
+        profiles = ["tcp-unary-plain", "tcp-oneway-plain"]
+        unary, cell = feature_matrix.make_plan(Namespace(mode="performance", feature_profile=profiles))["profiles"]
+        self.assertNotEqual(unary["rawReport"], cell["rawReport"])
+        self.assertEqual([["warmup", 4096], ["rpc", 32768]], cell["windows"])
+        session = "00000000-0000-0000-0000-000000000119"
+        report = dict(schemaVersion=1, featureProfile=profiles[1], mode="performance",
+                      transport=cell["transport"], shape=cell["shape"], runtimeProfile="Balanced",
+                      clientIssuers=1, configuration="Release", runtimePatch="10.0.15", jit=True,
+                      clientPid=1, serverPid=2, physicalSession=session, serverPhysicalSession=session, windows=[])
+        for i, (kind, n) in enumerate(cell["windows"]):
+            report["windows"].append(dict(id=i, kind=kind, localAccepted=n, remoteReceived=n, remoteCompleted=n,
+                                          sameSessionDrained=True,
+                                          client=dict(elapsedTicks=100, frequency=200, cpuTicks=n * 20),
+                                          server=dict(elapsedTicks=500, frequency=100, cpuTicks=0)))
+        result = feature_matrix.validate_raw(cell, report)
+        self.assertEqual("not-measured", result["latency"])
+        row, = result["windows"]
+        self.assertEqual(65536, row["client"]["localAcceptedPerSecond"])
+        self.assertEqual(32768 / 5, row["server"]["remoteCompletedPerSecond"])
+        self.assertEqual(2, row["client"]["cpuMicrosecondsPerRpc"])
+        self.assertFalse(row["server"]["cpuTicksObserved"])
+        for role, key, value in (("client", "frequency", 0), ("server", "elapsedTicks", False),
+                                 ("client", "cpuTicks", -1), ("server", "logicalAllocatedBytes", 0),
+                                 (None, "remoteCompleted", 32767), (None, "sameSessionDrained", False)):
+            bad = deepcopy(report)
+            timed = bad["windows"][1]
+            (timed[role] if role else timed)[key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                feature_matrix.validate_raw(cell, bad)
 
     def test_bad_selections_and_existing_attempt_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

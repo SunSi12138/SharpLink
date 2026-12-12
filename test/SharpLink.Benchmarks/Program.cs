@@ -15,9 +15,9 @@ public static class Program
             return;
         }
 #endif
-        if (args.Length > 0 && string.Equals(args[0], "--rpc-feature-oneway-allocation", StringComparison.Ordinal))
+        if (args is ["--rpc-feature-oneway-allocation" or "--rpc-feature-oneway-performance", ..])
         {
-            await RpcOneWayAllocationRunner.RunAsync(args[1..]);
+            await RpcOneWayMatrixRunner.RunAsync(args[1..], timed: args[0] == "--rpc-feature-oneway-performance");
             return;
         }
         if (args.Length > 0 && string.Equals(args[0], "--rpc-feature-oneway", StringComparison.Ordinal))
