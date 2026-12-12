@@ -310,6 +310,20 @@
         "F05"
       ],
       "adapter": "named-credit512"
+    },
+    "tcp-unary-admission-retry-deadline-first": {
+      "families": [
+        "F05",
+        "F06"
+      ],
+      "adapter": "admission-retry"
+    },
+    "tcp-unary-admission-retry-deadline-recovered": {
+      "families": [
+        "F05",
+        "F06"
+      ],
+      "adapter": "admission-retry"
     }
   }
 }

@@ -35,6 +35,11 @@ public static class Program
             await RpcAdmissionCompressionFeatureRunner.RunAsync(args[1..]);
             return;
         }
+        if (args is ["--rpc-feature-admission-retry", ..])
+        {
+            await RpcAdmissionRetryFeatureRunner.RunAsync(args[1..]);
+            return;
+        }
         if (args is ["--rpc-feature-call-lifetime", ..])
         {
             await RpcCallLifetimeFeatureRunner.RunAsync(args[1..]);

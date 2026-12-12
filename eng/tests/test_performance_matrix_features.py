@@ -616,6 +616,46 @@ class FeatureMatrixTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     feature_matrix.validate_raw(entry, raw)
 
+    def test_admission_retry_needs_real_queue_retirement_recovery_and_handler_counts(self):
+        for mode in ("allocation", "performance"):
+            for outcome in ("first", "recovered"):
+                name = "tcp-unary-admission-retry-deadline-" + outcome
+                entry = feature_matrix.make_plan(Namespace(mode=mode, feature_profile=[name]))["profiles"][0]
+                _, raw = self.admission_compression_raw("admission-queued", mode)
+                raw.update(featureProfile=name, shape="prepared-unary-int32-admission-retry-deadline")
+                held = dict(queuedBytes=28, nativeWaiters=1, pendingWhileHeld=2, permitsAfterFollowerTerminal=1,
+                            holderEntries=1, followerEntries=0, unavailable=0, positiveDeadlines=1, latencyTicks=0)
+                recovery = dict(held, terminal="Succeeded", permitsAfterFollowerTerminal=None, followerEntries=2,
+                                unavailable=1, positiveDeadlines=3)
+                raw["activation"] = dict(timeout=dict(held, terminal="DeadlineExceeded"),
+                                         cancellation=dict(held, terminal="CallerCanceled"), recovery=recovery,
+                                         budgetTicks=150_000_000, shortBudgetTicks=10_000_000, sameSessionDrained=True)
+                for row in raw["samples"]:
+                    n = row.pop("queuedFollowers")
+                    u = n if outcome == "recovered" else 0
+                    row.update(nativeWaits=n, holderEntries=n, followerEntries=n + u, unavailable=u,
+                               handlerEntries=2 * n + u, positiveDeadlines=2 * n + u)
+                measurement = feature_matrix.validate_raw(entry, raw)
+                if mode == "allocation":
+                    self.assertEqual(2, measurement["windows"][1]["bytesPerQueuePair"])
+                    self.assertEqual(1, measurement["windows"][1]["bytesPerLogicalRpc"])
+                else:
+                    self.assertEqual(128, measurement["queuePairsPerSecond"])
+                    self.assertEqual(256, measurement["logicalRpcPerSecond"])
+                for group in ("timeout", "cancellation", "recovery"):
+                    for field in raw["activation"][group]:
+                        bad = deepcopy(raw)
+                        bad["activation"][group][field] = False
+                        with self.subTest(group=group, key=field), self.assertRaises(ValueError):
+                            feature_matrix.validate_raw(entry, bad)
+                for row in raw["samples"]:
+                    for key in ("nativeWaits", "holderEntries", "followerEntries", "unavailable", "logicalCompleted",
+                                "handlerEntries", "positiveDeadlines"):
+                        row[key] += 1
+                        with self.subTest(mode=mode, name=name, key=key), self.assertRaises(ValueError):
+                            feature_matrix.validate_raw(entry, raw)
+                        row[key] -= 1
+
     def test_full_queue_only_charges_real_rejections_on_the_held_pair(self):
         entry, raw = self.admission_compression_raw("admission-queue-full")
         timing = feature_matrix.make_plan(Namespace(mode="performance", feature_profile=[entry["featureProfile"]]))

@@ -133,6 +133,24 @@ For Unary controls, select `tcp-unary-typed`, `tcp-unary-typed-deadline`, `tcp-u
 
 Add `tcp-unary-admission-immediate` or `tcp-unary-admission-queued` to select the single global concurrency permit and bounded queue fixture. The immediate canary holds the actual permit with no queue. The queued canary and **every sampled pair** hold the permit with one RPC, observe both a charged follower and exactly one waiter in the original server's native global concurrency queue before the follower handler enters, then release and consume both replies. A queue pair is **two logical RPCs**; caller latency in this cell is the **follower** only. Coordination, polling, gate allocation and the holder remain included in the pair-window CPU/allocation/throughput. Do not treat the queued profile as a pure admission-overhead ratio against the c1 immediate profile.
 
+For Admission + Retry, select `tcp-unary-admission-retry-deadline-first` and/or
+`tcp-unary-admission-retry-deadline-recovered`. Each pair is one holder and a
+queued idempotent follower (two logical RPCs). Observe one native waiter and
+a positive byte charge before releasing the holder. The recovered case requires
+one Unavailable followed by success on the same key. Each handler entry must
+have a positive deadline: two entries per first-success pair or three per
+recovered pair, **not** a count of transport writes or Retry decisions.
+
+Outside the sampled windows, actually expire a queued follower by selecting
+a 1-second client budget after its holder has captured 15 seconds; restore
+the policy, cancel a different follower with its own token and recover with
+a retried call. Each terminal follower must leave the queue without entering
+the handler, with its holder still active. Require physical drain and reuse on
+the original Session. Same-process totals include the holder, coordination and
+the full retry path. Latency covers the follower only. The no-RPC controls are
+reported without subtraction. Use either allocation or performance mode;
+these are independent diagnostics, not a release verdict.
+
 Choose `tcp-unary-zstd-below-threshold` or `tcp-unary-zstd-compressed` for the same 8,192-byte compressible echo on a single TCP Session with real Zstd negotiated. Only the request threshold changes (16,384 or 256 bytes) and responses remain raw. An untimed canary witnesses actual client compression and server decompression in the compressed cell and no provider calls below threshold; both must echo the exact bytes. This is an intentional below-threshold control, **not** a claim about fallback after attempting incompressible input. The canary counters are off in the measured windows; the forwarding provider wrapper and generated echo remain. These cells report same-process combined client/server allocations and CPU only, and do not qualify other codecs, providers or payloads.
 
 The benchmark executable can also run `--rpc-feature-admission-compression timeout-self-test` to time out the fixture caller wait while the follower is genuinely queued (not the server queue deadline), release the held permit, and verify that both calls drain and the same Session serves the next RPC. This deliberately slow control is not a matrix sample.

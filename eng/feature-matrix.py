@@ -148,6 +148,18 @@ def make_plan(args):
                 (("control", 0, 0), ("fixed-flow", 0, 16), ("steady-item", 128, 16), ("steady-item", 1024, 16),
                  ("control", 0, 0), ("fixed-flow", 0, 16), ("steady-item", 1024, 16), ("steady-item", 128, 16))
                 if args.mode == "allocation" else (("timed-stream", 1024, 128),))]
+        elif config["adapter"] == "admission-retry":
+            prefix = "tcp-unary-admission-retry-deadline-"
+            require(name in (prefix + "first", prefix + "recovered") and families == ["F05", "F06"],
+                    "wrong admission and retry profile")
+            entry.update(state="planned", adapter=config["adapter"], transport=EXPECTED_TRANSPORT,
+                         shape="prepared-unary-int32-admission-retry-deadline", runtime="net10.0-jit",
+                         performanceProfile="Balanced", concurrency=2, accounting="client-server-process-total",
+                         rawReport=f"{name}/raw.json", latencyKind="queued-follower",
+                         witness=dict(budgetTicks=150_000_000, shortBudgetTicks=10_000_000,
+                                      recovered=name.endswith("-recovered"), maxAttempts=2),
+                         windows=([[kind, n] for n in (16, 64, 16, 64) for kind in ("harness", "rpc")]
+                                  if args.mode == "allocation" else [["rpc", 128]]))
         elif config["adapter"] == "call-lifetime":
             require(name == "tcp-unary-call-di-async-dispose" and families == ["F08"], "wrong Call DI profile")
             if args.mode == "performance":
@@ -330,7 +342,7 @@ def validate_raw(entry, report):
         return validate_unary_controls(entry, report)
     if entry.get("adapter") == "call-lifetime":
         return validate_call_lifetime(entry, report)
-    if entry.get("adapter") == "admission-compression":
+    if entry.get("adapter") in ("admission-compression", "admission-retry"):
         return validate_admission_compression(entry, report)
     label = entry["featureProfile"]
     version = report.get("schemaVersion")
@@ -786,6 +798,24 @@ def validate_metadata(row, calls, absent, compressed):
             "metadata delivery or per-window Zstd provider evidence mismatch")
 
 
+def validate_queued_terminals(activation, witness):
+    require(activation.get("sameSessionDrained") is True and
+            all(type(activation.get(k)) is int and activation[k] == witness[k] for k in ("budgetTicks", "shortBudgetTicks")),
+            "missing queued-call drain or wrong timeout generation")
+    for key, terminal in (("timeout", "DeadlineExceeded"), ("cancellation", "CallerCanceled"), ("recovery", "Succeeded")):
+        proof = activation.get(key)
+        recovered = key == "recovery"
+        require(isinstance(proof, dict) and proof.get("terminal") == terminal and
+                type(proof.get("queuedBytes")) is int and proof["queuedBytes"] > 0,
+                f"missing true admission queue or wrong terminal: {key}")
+        expected = dict(nativeWaiters=1, pendingWhileHeld=2, permitsAfterFollowerTerminal=None if recovered else 1,
+                        holderEntries=1, followerEntries=2 if recovered else 0, unavailable=int(recovered),
+                        positiveDeadlines=3 if recovered else 1, latencyTicks=0)
+        for field, value in expected.items():
+            require(field in proof and type(proof[field]) is type(value) and proof[field] == value,
+                    f"wrong {key} queue witness: {field}")
+
+
 def validate_admission_compression(entry, report):
     def whole(value, minimum=0):
         return type(value) is int and value >= minimum
@@ -801,6 +831,9 @@ def validate_admission_compression(entry, report):
     session = report["physicalSession"]
     require(isinstance(session, str) and UUID(session).int != 0, "invalid Admission/Compression physicalSession")
     witness, activation = entry["witness"], report["activation"]
+    if entry["adapter"] == "admission-retry":
+        validate_queued_terminals(activation, witness)
+        return validate_admission_windows(entry, report, queued=True, retry=True)
     for key in ("admissionPermits", "queuedFollowers", "nativeWaiters", "payloadBytes", "requestThreshold"):
         require(whole(activation[key]) and activation[key] == witness[key], f"wrong feature witness: {key}")
     require(activation["sameSessionDrained"] is True and activation["provider"] == witness["zstdProvider"],
@@ -812,13 +845,22 @@ def validate_admission_compression(entry, report):
     for key, expected in (("clientCompressAttempts", compressed), ("clientCompressProduced", compressed),
                           ("serverDecoded", compressed), ("serverCompressAttempts", 0), ("clientDecoded", 0)):
         require(whole(activation[key]) and activation[key] == expected, f"wrong compression direction witness: {key}")
+    return validate_admission_windows(entry, report, queued=entry["case"] == "admission-queued", metadata=metadata)
+
+
+def validate_admission_windows(entry, report, *, queued, metadata=False, retry=False):
+    def whole(value, minimum=0):
+        return type(value) is int and value >= minimum
+
+    witness = entry["witness"]
     rows = report["samples"]
     require([[row["kind"], row["requestedIterations"]] for row in rows] == entry["windows"],
             "missing, reordered or duplicate Admission/Compression windows")
-    if entry["case"] == "admission-queue-full":
+    if entry.get("case") == "admission-queue-full":
         require(entry["mode"] == "allocation", "queue-full cannot qualify a timed workload")
         return validate_queue_full(entry, rows)
-    allocation, queued = entry["mode"] == "allocation", entry["case"] == "admission-queued"
+    allocation = entry["mode"] == "allocation"
+    queue_counter = "nativeWaits" if retry else "queuedFollowers"
     measurements = []
     for row in rows:
         requested = row["requestedIterations"]
@@ -827,9 +869,15 @@ def validate_admission_compression(entry, report):
         if metadata:
             validate_metadata(row, completed, 0, witness["requestCompressed"])
         require(all(whole(row[key]) for key in ("requestedIterations", "completedIterations", "logicalCompleted",
-                                               "queuedFollowers")) and row["completedIterations"] == completed and
-                row["logicalCompleted"] == logical and row["queuedFollowers"] == (completed if queued else 0) and
+                                               queue_counter)) and row["completedIterations"] == completed and
+                row["logicalCompleted"] == logical and row[queue_counter] == (completed if queued else 0) and
                 row["sameSessionDrained"] is True, "wrong Admission/Compression pair, logical or drain counts")
+        if retry:
+            failures = completed if witness["recovered"] else 0
+            expected = dict(holderEntries=completed, followerEntries=completed + failures, unavailable=failures,
+                            handlerEntries=logical + failures, positiveDeadlines=logical + failures)
+            for key, count in expected.items():
+                require(whole(row.get(key)) and row[key] == count, f"wrong queued retry counts: {key}")
         stamps = [row[k] for k in ("startAllocatedBytes", "logicalAllocatedBytes", "drainedAllocatedBytes")]
         require(all(whole(v) for v in stamps) and stamps == sorted(stamps), "invalid Admission/Compression allocation boundaries")
         if allocation:
@@ -896,6 +944,8 @@ def run(args, plan):
             command = common + ["--rpc-feature-named-credit", entry["mode"], name, str(raw)]
         elif entry["adapter"] == "unary-controls":
             command = common + ["--rpc-feature-unary-controls", entry["mode"], name, str(raw)]
+        elif entry["adapter"] == "admission-retry":
+            command = common + ["--rpc-feature-admission-retry", entry["mode"], name, str(raw)]
         elif entry["adapter"] == "call-lifetime":
             command = common + ["--rpc-feature-call-lifetime", entry["mode"], name, str(raw)]
         elif entry["adapter"] == "admission-compression":
