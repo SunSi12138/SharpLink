@@ -532,7 +532,12 @@ public sealed class SharpLinkClientRetryBehaviorTests
         };
         await using var client = ClientBuilderTestHelper.BuildStatic(endpoints, builder =>
         {
-            builder.UseCluster(_ => { });
+            // Each test factory owns a single pipe. Exercise endpoint selection, not pool expansion.
+            builder.UseCluster(options =>
+            {
+                options.MaxConnections = 2;
+                options.MaxConnectionsPerEndpoint = 1;
+            });
             builder.UseEndpointSelector(new FirstAvailableSelector());
             ConfigureRetry(builder, RetryOptions(3, TimeSpan.Zero));
         });
@@ -554,6 +559,9 @@ public sealed class SharpLinkClientRetryBehaviorTests
         var nextFirstAttempt = await WaitForBoundRequestAsync(first, slot: 0);
         await first.Connection.InjectInt32ResponseAsync(unchecked((long)nextFirstAttempt.RequestId));
         Ensure(await nextInvocation == 0, "a new logical call starts with an empty exclusion mask");
+
+        Ensure(first.ConnectCount == 1 && second.ConnectCount == 1,
+            "both logical calls must reuse the two prepared endpoint connections");
 
         await VerifyDynamicTopologyChangeBetweenAttemptsAsync();
     }
