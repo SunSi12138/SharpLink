@@ -40,12 +40,15 @@ internal static class RpcNamedCreditMatrixRunner
             return;
         }
         if (args is not [("allocation" or "performance"), var profile, var path] ||
-            profile != "tcp-named-stream-credit512" || Environment.Version.Major != 10)
+            (profile != "tcp-named-stream-credit512" && (profile != "tcp-input-stream-credit512" ||
+                args[0] != "allocation")) || Environment.Version.Major != 10)
             throw new ArgumentException("Expected named-credit mode, profile, and report on .NET 10.");
 #if !SHARPLINK_RELEASE_BUILD
         throw new InvalidOperationException("Build Release before running the feature matrix.");
 #else
         var allocation = args[0] == "allocation";
+        var single = profile == "tcp-input-stream-credit512";
+        var directions = single ? 1 : 2;
         using var process = Process.Start(CreatePeerStart("--rpc-feature-named-credit", args[0])) ??
             throw new InvalidOperationException("Cannot start the separate server process.");
         await RunWithPeerAsync(process, PeerWatchdog, RunScenarioAsync).ConfigureAwait(false);
@@ -88,19 +91,19 @@ internal static class RpcNamedCreditMatrixRunner
             RenewDeadline();
             Send(output, Command.Hold);
             ExpectAck(input);
-            var witness = ExerciseAsync(rpc, 256, 1);
+            var witness = ExerciseAsync(rpc, single, 256, 1);
             int creditWaiters;
             try
             {
-                WaitUntil(() => flow.PendingSendCreditWaiterCount == 2 || witness.IsCompleted);
+                WaitUntil(() => flow.PendingSendCreditWaiterCount == directions || witness.IsCompleted);
                 creditWaiters = flow.PendingSendCreditWaiterCount;
-                if (creditWaiters != 2 || witness.IsCompleted ||
+                if (creditWaiters != directions || witness.IsCompleted ||
                     flow.SendConnectionCredit != RpcNamedCreditMatrixFixture.ConnectionCredit -
-                        2 * RpcNamedCreditMatrixFixture.Credit ||
+                        directions * RpcNamedCreditMatrixFixture.Credit ||
                     connection.Session.PreCreditSerializedBytes != 0 ||
                     connection.Session.PreCreditSerializedWaiterCount != 0)
-                    throw new InvalidOperationException("The held input readers did not cause two real sender credit waits.");
-                RpcNamedCreditMatrixFixture.RequireBothDirectionsWaiting(flow);
+                    throw new InvalidOperationException("The held input readers did not cause the expected sender credit waits.");
+                RpcNamedCreditMatrixFixture.RequireInputsWaiting(flow, single);
             }
             finally
             {
@@ -149,7 +152,7 @@ internal static class RpcNamedCreditMatrixRunner
                 runtimePatch = Environment.Version.ToString(),
                 jit = RuntimeFeature(),
                 configuration = "Release",
-                shape = "generated-dual-named-input-fixed4",
+                shape = single ? "generated-single-input-fixed4" : "generated-dual-named-input-fixed4",
                 transport = "tcp-loopback-two-process",
                 runtimeProfile = "Balanced",
                 concurrency = 1,
@@ -158,8 +161,8 @@ internal static class RpcNamedCreditMatrixRunner
                 clientPid = Environment.ProcessId,
                 serverPid = process.Id,
                 creditWitness = new { creditBytes = RpcNamedCreditMatrixFixture.Credit, clientWaiters = creditWaiters,
-                    completedItemsPerDirection = 256, directions = new[] { 1, 2 },
-                    directionCount = 2, sameSession = true, separateWindow = true },
+                    completedItemsPerDirection = 256, directions = single ? new[] { 1 } : new[] { 1, 2 },
+                    directionCount = directions, sameSession = true, separateWindow = true },
                 frequency = Stopwatch.Frequency,
                 windows = rows
             };
@@ -179,7 +182,7 @@ internal static class RpcNamedCreditMatrixRunner
             Task WarmAsync(int items, int flows)
             {
                 RenewDeadline();
-                return ExerciseAsync(rpc, items, flows);
+                return ExerciseAsync(rpc, single, items, flows);
             }
 
             async Task MeasureAsync(string kind, int items, int flows)
@@ -193,7 +196,7 @@ internal static class RpcNamedCreditMatrixRunner
                 var start = allocation ? GC.GetTotalAllocatedBytes(true) : 0L;
                 var cpu = allocation ? 0 : self.TotalProcessorTime.Ticks;
                 var tick = allocation ? 0 : Stopwatch.GetTimestamp();
-                await ExerciseAsync(rpc, items, flows, latencies).ConfigureAwait(false);
+                await ExerciseAsync(rpc, single, items, flows, latencies).ConfigureAwait(false);
                 var logical = allocation ? GC.GetTotalAllocatedBytes(true) : 0L;
                 WaitUntil(ClientDrained);
                 var drained = allocation ? GC.GetTotalAllocatedBytes(true) : 0L;
@@ -204,7 +207,7 @@ internal static class RpcNamedCreditMatrixRunner
                 var peer = new Side(ReceiveInt(input), ReceiveInt(input), ReceiveInt(input), ReceiveInt(input), ReceiveInt(input));
                 if (peer.Completed != flows)
                     throw new InvalidOperationException("Server completed a different number of flows.");
-                rows.Add(new(kind, items, flows, 2L * items * flows, true,
+                rows.Add(new(kind, items, flows, (long)directions * items * flows, true,
                     new(start, logical, drained, cpuTicks, flows), peer, elapsed, latencies));
             }
         }
@@ -236,11 +239,18 @@ internal static class RpcNamedCreditMatrixRunner
 
     private static bool RuntimeFeature() => System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeCompiled;
 
-    private static async Task ExerciseAsync(IRpcNamedCreditMatrix rpc, int count, int flows, long[]? latencies = null)
+    private static async Task ExerciseAsync(IRpcNamedCreditMatrix rpc, bool single, int count, int flows, long[]? latencies = null)
     {
         if (flows == 0)
             return;
         var left = new RpcNamedCreditMatrixFixture.Source(count, 0);
+        if (single)
+        {
+            for (var i = 0; i < flows; i++)
+                if (await rpc.UploadAsync(count, left).ConfigureAwait(false) != count)
+                    throw new InvalidOperationException("Single input result count did not match.");
+            return;
+        }
         var right = new RpcNamedCreditMatrixFixture.Source(count, RpcNamedCreditMatrixFixture.RightOffset);
         for (var i = 0; i < flows; i++)
         {

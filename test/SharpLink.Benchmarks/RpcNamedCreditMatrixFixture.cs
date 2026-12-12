@@ -17,6 +17,9 @@ namespace SharpLink.Benchmarks;
 public interface IRpcNamedCreditMatrix : IService
 {
     [NonCancellable]
+    ValueTask<int> UploadAsync(int items, IAsyncEnumerable<MatrixCreditItem> input);
+
+    [NonCancellable]
     ValueTask<int> SendAsync(int items, IAsyncEnumerable<MatrixCreditItem> left,
         IAsyncEnumerable<MatrixCreditItem> right);
 }
@@ -82,6 +85,13 @@ public sealed class RpcNamedCreditMatrixService : IRpcNamedCreditMatrix
 
     internal void ReleaseReadersIfHeld() => Interlocked.Exchange(ref _hold, null)?.TrySetResult();
 
+    public async ValueTask<int> UploadAsync(int items, IAsyncEnumerable<MatrixCreditItem> input)
+    {
+        await ReadAsync(input, items, 0, Volatile.Read(ref _hold)?.Task).ConfigureAwait(false);
+        Interlocked.Increment(ref _completed);
+        return items;
+    }
+
     public async ValueTask<int> SendAsync(int items, IAsyncEnumerable<MatrixCreditItem> left,
         IAsyncEnumerable<MatrixCreditItem> right)
     {
@@ -134,7 +144,7 @@ internal static class RpcNamedCreditMatrixFixture
     }
 
     // Mirrors the existing DirectionalCreditIntegrationTests witness, outside both measurement modes.
-    internal static void RequireBothDirectionsWaiting(StreamFlowController flow)
+    internal static void RequireInputsWaiting(StreamFlowController flow, bool single)
     {
         const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
         var gate = (Lock)typeof(StreamFlowController).GetField("_gate", fields)!.GetValue(flow)!;
@@ -158,8 +168,8 @@ internal static class RpcNamedCreditMatrixFixture
             directions |= 1 << direction;
             owner = ownerType.GetField("Next")!.GetValue(owner);
         }
-        if (directions != 0b110)
-            throw new InvalidOperationException("Two different named directions did not wait together.");
+        if (directions != (single ? 0b010 : 0b110))
+            throw new InvalidOperationException("Unexpected input credit waiter directions.");
     }
 
     internal sealed class Source(int count, int offset) : IAsyncEnumerable<MatrixCreditItem>

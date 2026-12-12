@@ -42,13 +42,17 @@ def make_plan(args):
         families = config["families"]
         require(len(set(families)) == len(families) and set(families) <= FAMILY_IDS, f"invalid families: {name}")
         entry = {"featureProfile": name, "families": families, "mode": args.mode}
-        if "adapter" not in config:
+        if name in ("tcp-ack-plain", "tcp-input-stream-credit512") and args.mode != "allocation":
+            entry.update(state="not-run", reason="ACK and single input are allocation-only.")
+        elif "adapter" not in config:
             require(bool(config["reason"]), f"unavailable profile needs a reason: {name}")
             entry.update(state="not-run", reason=config["reason"])
         elif config["adapter"] == "oneway":
-            require(name == "tcp-oneway-plain", "wrong OneWay profile")
+            require(name in ("tcp-oneway-plain", "tcp-ack-plain"), "wrong delivery profile")
+            ack = name == "tcp-ack-plain"
             entry.update(state="planned", adapter="oneway", transport="tcp-loopback-two-process",
-                         shape="generated-oneway-int32-int32", runtime="net10.0-jit",
+                         shape="generated-ack-int32-int32" if ack else "generated-oneway-int32-int32",
+                         runtime="net10.0-jit",
                          performanceProfile="Balanced", clientIssuers=1, rawReport=f"{name}/raw.json")
             if args.mode == "allocation":
                 entry.update(windows=[["warmup", 512], ["control", 0], ["rpc", 128], ["rpc", 512],
@@ -58,11 +62,15 @@ def make_plan(args):
                              cpuTicksPerSecond=10_000_000, cpuBoundary="through-local-drain",
                              rateBoundary={"client": "local-acceptance", "server": "last-business-completion"})
         elif config["adapter"] == "named-credit512":
+            require(name in ("tcp-named-stream-credit512", "tcp-input-stream-credit512"), "wrong input profile")
+            single = name == "tcp-input-stream-credit512"
             entry.update(state="planned", adapter=config["adapter"], transport="tcp-loopback-two-process",
-                         shape="generated-dual-named-input-fixed4", runtime="net10.0-jit",
+                         shape="generated-single-input-fixed4" if single else "generated-dual-named-input-fixed4",
+                         runtime="net10.0-jit",
                          performanceProfile="Balanced", concurrency=1, rawReport=f"{name}/raw.json",
-                         witness={"creditBytes": 512, "itemBytes": 4, "directionCount": 2,
-                                  "kind": "held-readers-two-client-credit-waiters", "separateWindow": True})
+                         witness={"creditBytes": 512, "itemBytes": 4, "directionCount": 1 if single else 2,
+                                  "kind": "held-reader-one-client-credit-waiter" if single else
+                                          "held-readers-two-client-credit-waiters", "separateWindow": True})
             entry["windows"] = [list(row) for row in (
                 (("control", 0, 0), ("fixed-flow", 0, 16), ("steady-item", 128, 16), ("steady-item", 1024, 16),
                  ("control", 0, 0), ("fixed-flow", 0, 16), ("steady-item", 1024, 16), ("steady-item", 128, 16))
@@ -200,8 +208,15 @@ def validate_oneway(entry, report):
     def whole(value, lower=0):
         return type(value) is int and value >= lower
 
+    ack = entry["featureProfile"] == "tcp-ack-plain"
+    if ack:
+        require(entry["mode"] == "allocation" and report.get("ackWitness") == "pending-until-handler-release",
+                "the ACK was not held until business completion")
+    else:
+        require(entry["featureProfile"] == "tcp-oneway-plain" and report.get("ackWitness") is None,
+                "unexpected ACK witness for OneWay")
     require(whole(report["schemaVersion"]) and report["schemaVersion"] == 1 and
-            report["featureProfile"] == entry["featureProfile"] == "tcp-oneway-plain" and
+            report["featureProfile"] == entry["featureProfile"] and
             report["mode"] == entry["mode"] and report["transport"] == entry["transport"] and
             report["shape"] == entry["shape"] and report["runtimeProfile"] == entry["performanceProfile"] and
             whole(report["clientIssuers"]) and report["clientIssuers"] == entry["clientIssuers"] and
@@ -219,8 +234,9 @@ def validate_oneway(entry, report):
     for index, ((kind, count), row) in enumerate(zip(entry["windows"], rows)):
         require(whole(row["id"]) and row["id"] == index and row["kind"] == kind and
                 row["sameSessionDrained"] is True, "wrong OneWay window or drain")
-        for key in ("localAccepted", "remoteReceived", "remoteCompleted"):
-            require(whole(row[key]) and row[key] == count, f"OneWay {key} does not match the planned count")
+        require(("localAccepted" if ack else "clientAcknowledged") not in row, "wrong completion boundary")
+        for key in ("clientAcknowledged" if ack else "localAccepted", "remoteReceived", "remoteCompleted"):
+            require(whole(row.get(key)) and row[key] == count, f"{key} does not match the planned count")
         sample = dict(id=index, kind=kind, calls=count)
         for role in ("client", "server"):
             if entry["mode"] == "performance":
@@ -267,10 +283,16 @@ def validate_named_credit(entry, report):
     session = report["physicalSession"]
     require(isinstance(session, str) and UUID(session).int != 0 and
             session == report["serverPhysicalSession"], "named-credit peers did not observe the same physicalSession")
-    require(report["creditWitness"] ==
-            {"creditBytes": 512, "clientWaiters": 2, "completedItemsPerDirection": 256,
-             "directionCount": 2, "directions": [1, 2], "sameSession": True, "separateWindow": True},
-            "two real pending client credit waits and completion were not witnessed")
+    single = label == "tcp-input-stream-credit512"
+    directions = 1 if single else 2
+    witness = report["creditWitness"]
+    require(whole(witness["clientWaiters"]) and whole(witness["directionCount"]) and
+            all(whole(d) for d in witness["directions"]) and witness["sameSession"] is True and
+            witness["separateWindow"] is True and witness ==
+            {"creditBytes": 512, "clientWaiters": directions, "completedItemsPerDirection": 256,
+             "directionCount": directions, "directions": [1] if single else [1, 2],
+             "sameSession": True, "separateWindow": True},
+            "real pending client credit waits and completion were not witnessed")
     require(whole(report["frequency"], 1), "invalid timing frequency")
     rows = report["windows"]
     require([[row["kind"], row["itemsPerDirection"], row["flows"]] for row in rows] == entry["windows"],
@@ -279,7 +301,7 @@ def validate_named_credit(entry, report):
     for row in rows:
         count, items = row["flows"], row["itemsPerDirection"]
         require(whole(count) and whole(items) and whole(row["totalInputItems"]) and
-                row["totalInputItems"] == 2 * count * items and row["sameSessionDrained"] is True,
+                row["totalInputItems"] == directions * count * items and row["sameSessionDrained"] is True,
                 "invalid item denominator or same-Session drain")
         sample = {}
         for role in ("client", "server"):
@@ -308,16 +330,19 @@ def validate_named_credit(entry, report):
                 "latencyMicroseconds": {f"p{int(p * 100)}": latencies[math.ceil(len(latencies) * p) - 1] *
                                         1_000_000 / report["frequency"] for p in (0.50, 0.90, 0.99)}}
     rounds = []
+    metric = "steadyBytesPerInputItem" if single else "steadyBytesPerCombinedInputItem"
     for at in (0, 4):
         low, high = (at + 2, at + 3) if at == 0 else (at + 3, at + 2)
         delta = rows[high]["totalInputItems"] - rows[low]["totalInputItems"]
         require(delta > 0, "no distinct item counts")
         rounds.append({role: {"controlBytes": samples[at][role],
                               "fixedBytesPerFlow": samples[at + 1][role] / rows[at + 1]["flows"],
-                              "steadyBytesPerCombinedInputItem": (samples[high][role] - samples[low][role]) / delta}
+                              metric: (samples[high][role] - samples[low][role]) / delta}
                        for role in ("client", "server")})
-    return {"rounds": rounds, "itemDenominator": "combined-left-and-right-items; no per-direction estimate",
-            "fixedDenominator": "zero-item named flows; no control subtraction"}
+    return {"rounds": rounds,
+            "itemDenominator": "single-input-items" if single else "combined-left-and-right-items; no per-direction estimate",
+            "fixedDenominator": "zero-item single input flows; no control subtraction" if single else
+                                "zero-item named flows; no control subtraction"}
 
 
 def validate_unary_controls(entry, report):

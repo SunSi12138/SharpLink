@@ -112,6 +112,16 @@
       ],
       "adapter": "unary-controls",
       "case": "idempotent-retry-deadline-typed-meter"
+    },
+    "tcp-ack-plain": {
+      "families": [],
+      "adapter": "oneway"
+    },
+    "tcp-input-stream-credit512": {
+      "families": [
+        "F02"
+      ],
+      "adapter": "named-credit512"
     }
   }
 }
