@@ -1,0 +1,58 @@
+name: "3.0 release matrix: isolated coverage shard"
+on:
+  workflow_call:
+    inputs:
+      platform:
+        type: string
+        required: true
+      shard:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  capture:
+    runs-on: ${{ inputs.platform == 'macos' && 'macos-15' || inputs.platform == 'windows' && 'windows-2022' || 'ubuntu-24.04' }}
+    timeout-minutes: 240
+    env:
+      # Preserve LF for Bash on Windows without changing the runner's global git settings.
+      GIT_CONFIG_COUNT: '2'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+      GIT_CONFIG_KEY_1: core.eol
+      GIT_CONFIG_VALUE_1: lf
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUTF8: '1'
+      PLATFORM_ID: ${{ inputs.platform }}
+      SHARD_ID: ${{ inputs.shard }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/plan
+      - name: Verify the clean checkout and job identity before SDK setup
+        shell: bash
+        run: |
+          python3 eng/performance-matrix-scheduler.py prepare-job --root . --campaign "$RUNNER_TEMP/plan" \
+            --tool-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --output "$RUNNER_TEMP/raw" --platform "$PLATFORM_ID" --shard "$SHARD_ID"
+      - uses: ./.github/actions/setup-dotnet
+      - name: Exercise all five passes and verify the shard
+        shell: bash
+        run: |
+          python3 eng/performance-matrix-scheduler.py run-job --root . --campaign "$RUNNER_TEMP/plan" \
+            --tool-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --output "$RUNNER_TEMP/raw" --platform "$PLATFORM_ID" --shard "$SHARD_ID"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: raw-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.platform }}-${{ inputs.shard }}
+          path: ${{ runner.temp }}/raw
+          retention-days: 30
+          if-no-files-found: error
