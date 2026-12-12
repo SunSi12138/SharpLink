@@ -65,10 +65,15 @@ internal sealed class RpcAllocationMeterWitness : IDisposable
 
     internal int InstrumentCount => _instruments.Count;
 
-    internal bool IsValidMode()
+    internal bool IsValidMode() => IsValidMode(null);
+
+    internal bool IsValidMode(RpcRetryActivityWitness? activity)
     {
-        if (SharpLinkTelemetry.ClientActivitySource.HasListeners() || SharpLinkTelemetry.ServerActivitySource.HasListeners() ||
-            SharpLinkTelemetry.ClientCallsEnabled != _enabled || SharpLinkTelemetry.ServerCallsEnabled != _enabled)
+        if (activity is null
+                ? SharpLinkTelemetry.ClientActivitySource.HasListeners() || SharpLinkTelemetry.ServerActivitySource.HasListeners()
+                : !_enabled || !_retryOutcomes || !activity.IsAttached)
+            return false;
+        if (SharpLinkTelemetry.ClientCallsEnabled != _enabled || SharpLinkTelemetry.ServerCallsEnabled != _enabled)
             return false;
         foreach (var instrument in _instruments)
             if (instrument.Enabled != _enabled)

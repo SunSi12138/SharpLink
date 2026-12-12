@@ -241,8 +241,15 @@ def make_plan(args):
         elif config["adapter"] == "unary-controls":
             case = config["case"]
             matched = case in MATCHED_UNARY
+            expected = f"tcp-unary-{case}"
+            if "activity" in config:
+                decision = config["activity"]
+                require(case == COMBINED + "-recovered" and decision in ("none", "propagation", "all-data"),
+                        "unsupported Activity policy")
+                entry["activity"] = decision
+                expected += f"-activity-{decision}"
             require((matched or case in ("typed", "typed-deadline", "retry-first", "retry-once")) and
-                    name == f"tcp-unary-{case}", f"unknown Unary feature case: {name}")
+                    name == expected, f"unknown Unary feature case: {name}")
             if matched:
                 require(families == MATCHED_UNARY[case], "wrong matched Unary families")
                 if case == COMBINED + "-exhausted" and args.mode != "allocation":
@@ -785,6 +792,20 @@ def validate_unary_split(entry, report):
     return split_unary_metrics(report["client"], report["server"], count, attempts, report["latencyTicks"])
 
 
+def validate_retry_activity(receipt, mode, n):
+    # ActivitySamplingResult.None still receives sampling callbacks. The link
+    # checked here is local (logical client -> attempts), not wire propagation.
+    expected = {"mode": mode, "invalid": 0}
+    for role, samples in (("client", n), ("attempt", n * 2), ("server", n * 2)):
+        active = samples if mode != "none" else 0
+        expected[role] = dict(sampled=samples, started=active, stopped=active,
+                              errors=n if active and role != "client" else 0,
+                              identityTags=samples if mode == "all-data" else 0,
+                              linkedAttempts=active if role == "attempt" else 0)
+    require(json.dumps(receipt, sort_keys=True) == json.dumps(expected, sort_keys=True),
+            "wrong Activity sampling, spans, outcome, identity tags or attempt links")
+
+
 def validate_unary_controls(entry, report):
     def whole(value, minimum=0):
         return type(value) is int and value >= minimum
@@ -837,6 +858,10 @@ def validate_unary_controls(entry, report):
                 "wrong Unary feature logical/physical counts or original Session drain")
         stamps = [row[k] for k in ("startAllocatedBytes", "logicalAllocatedBytes", "drainedAllocatedBytes")]
         require(all(whole(v) for v in stamps) and stamps == sorted(stamps), "invalid Unary allocation boundaries")
+        if "activity" in entry:
+            validate_retry_activity(row.get("activityReceipt"), entry["activity"], logical)
+        else:
+            require("activityReceipt" not in row, "unexpected Activity result in a non-Activity profile")
         if case in RETRY_OUTCOMES:
             validate_retry_outcome(row, logical, completed, retried)
         elif matched:

@@ -233,6 +233,23 @@ Retain the two rounds of 128 and 512 calls and their no-RPC controls separately.
 These are unadjusted client **plus** server process bytes, not per-side numbers
 or an attribution of the combined delta to any single switch.
 
+### Recovered Retry with Activity sampling
+
+To keep the same generated method and Meter listener, use the existing
+`tcp-unary-idempotent-retry-deadline-typed-meter-recovered` as the no-Activity
+control. Append `-activity-none`, `-activity-propagation` or `-activity-all-data`
+to select a real listener returning None, PropagationData or AllDataAndRecorded.
+These IDs support both allocation and performance. Counts stay in one process;
+the observer cost is included and there is no exporter.
+
+Every logical success has one failed physical attempt and one success. Verify
+N logical client, 2N attempt and 2N server sampling callbacks even with None,
+which must start no spans. For the two active decisions, starts and stops match
+sampling, both attempt and server errors total N each, and the attempts link
+to the local logical caller. Identity tags are required only on full-data spans.
+Empty harness windows must not emit events. This does not attest cross-wire
+parentage, OTLP export, or release performance.
+
 ### Controlled success timing (smoke only)
 
 ~~~sh

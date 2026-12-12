@@ -112,6 +112,8 @@ internal static class RpcUnaryFeatureRunner
             "tcp-unary-idempotent-deadline" => Scenario.Deadline,
             "tcp-unary-idempotent-retry-deadline-typed-meter" => Scenario.Combined,
             "tcp-unary-idempotent-retry-deadline-typed-meter-recovered" => Scenario.Recovered,
+            RpcRetryActivityWitness.Prefix + "none" or RpcRetryActivityWitness.Prefix + "propagation" or
+                RpcRetryActivityWitness.Prefix + "all-data" => Scenario.Recovered,
             "tcp-unary-idempotent-retry-deadline-typed-meter-exhausted" => Scenario.Exhausted,
             "tcp-unary-typed" => Scenario.Typed,
             "tcp-unary-typed-deadline" => Scenario.TypedDeadline,
@@ -203,6 +205,7 @@ internal static class RpcUnaryFeatureRunner
         // Do not attribute canary failures or the forced timeout to successful calls.
         using var meter = matched ? new RpcAllocationMeterWitness(meterEnabled,
             typeof(IRpcUnaryFeatureProbe), nameof(IRpcUnaryFeatureProbe.RetryAsync), retryOutcomes: secondAttempt) : null;
+        using var activity = RpcRetryActivityWitness.Create(profile);
         var nextKey = 0;
         for (var i = 0; i < 512; i++)
         {
@@ -217,6 +220,7 @@ internal static class RpcUnaryFeatureRunner
         }
         WaitUntilDrained();
 
+        activity?.VerifyWindow(default, 512);
         using var process = Process.GetCurrentProcess();
         var samples = new List<Sample>();
         if (allocation)
@@ -235,6 +239,7 @@ internal static class RpcUnaryFeatureRunner
             await MeasureAsync("rpc", TimedCalls).ConfigureAwait(false);
         }
 
+        activity?.DetachAndVerify();
         using var report = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
         await JsonSerializer.SerializeAsync(report, new
         {
@@ -326,6 +331,7 @@ internal static class RpcUnaryFeatureRunner
         {
             WaitUntilDrained();
             var beforeMeter = meter?.Capture() ?? default;
+            var beforeActivity = activity?.Capture() ?? default;
             var beforeAttempts = service.Attempts;
             var beforeUnavailable = service.Unavailable;
             var beforeKeys = service.VerifiedKeys;
@@ -377,7 +383,8 @@ internal static class RpcUnaryFeatureRunner
                 service.Attempts < beforeAttempts)
                 throw new InvalidOperationException("Unary feature physical handler counts failed for the sampled window.");
             var receipt = meter?.Capture().Since(beforeMeter);
-            if (meter is not null && (!meter.IsValidMode() || !(secondAttempt
+            var activityReceipt = activity?.VerifyWindow(beforeActivity, logical);
+            if (meter is not null && (!meter.IsValidMode(activity) || !(secondAttempt
                 ? receipt!.Value.MatchesRetry(logical, completed)
                 : receipt!.Value.Matches(meterEnabled ? completed : 0))))
                 throw new InvalidOperationException("Unary Meter mode or exact event counts did not match: " + receipt);
@@ -392,7 +399,7 @@ internal static class RpcUnaryFeatureRunner
                 outcome = new(logical, failed, keys, clientHits, serverHits);
             }
             samples.Add(new(kind, count, completed, attempts, unavailable, true,
-                allocStart, allocLogical, allocDrained, elapsedTicks, cpuTicks, latencies, receipt, outcome));
+                allocStart, allocLogical, allocDrained, elapsedTicks, cpuTicks, latencies, receipt, outcome, activityReceipt));
         }
     }
 
@@ -430,5 +437,6 @@ internal static class RpcUnaryFeatureRunner
         bool SameSessionDrained, long StartAllocatedBytes, long LogicalAllocatedBytes, long DrainedAllocatedBytes,
         long ElapsedTicks, long CpuTicks, long[]? LatencyTicks,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] RpcMeterReceipt? MeterReceipt,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] RetryOutcome? RetryOutcome);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] RetryOutcome? RetryOutcome,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] RpcRetryActivityReceipt? ActivityReceipt);
 }

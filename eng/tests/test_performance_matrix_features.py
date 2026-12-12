@@ -434,6 +434,53 @@ class FeatureMatrixTests(unittest.TestCase):
                 with self.subTest(case=plan["case"]), self.assertRaises(ValueError):
                     feature_matrix.validate_raw(entry, bad)
 
+    def test_recovered_activity_controls_require_sampling_span_outcomes_and_local_links(self):
+        case = feature_matrix.COMBINED + "-recovered"
+        for decision in ("none", "propagation", "all-data"):
+            name = f"tcp-unary-{case}-activity-{decision}"
+            for mode in ("allocation", "performance"):
+                old, report = self.unary_feature_raw(case, mode)
+                entry, = feature_matrix.make_plan(Namespace(mode=mode, feature_profile=[name]))["profiles"]
+                self.assertEqual(entry["windows"], old["windows"])
+                report.update(featureProfile=name, invocation="idempotent-int32")
+                report["activation"].update(attempts=2, unavailable=1, clientCanaryDeadlineTicks=49000000,
+                                            serverCanaryDeadlineTicks=48000000)
+                for row in report["samples"]:
+                    n = row["logicalCompleted"]
+                    meter = dict(attempts=2 * n, retries=n, unexpected=0)
+                    for side, failed in (("client", 0), ("server", n)):
+                        meter[side] = dict(started=n + failed, activeAdded=n + failed, activeRemoved=n + failed,
+                                           completed=n, duration=n, failedUnavailable=failed, unavailableDuration=failed)
+                    activity = dict(mode=decision, invalid=0)
+                    for role in ("client", "attempt", "server"):
+                        sampled = n if role == "client" else 2 * n
+                        active = 0 if decision == "none" else sampled
+                        activity[role] = dict(sampled=sampled, started=active, stopped=active,
+                                              errors=active // 2 if role != "client" else 0,
+                                              identityTags=active if decision == "all-data" else 0,
+                                              linkedAttempts=active if role == "attempt" else 0)
+                    row.update(attempts=2 * n, unavailable=n, meterReceipt=meter, activityReceipt=activity,
+                               retryOutcome=dict(logicalTerminals=n, verifiedKeys=n, failedUnavailable=0,
+                                                 clientTypedHits=n, serverTypedHits=n))
+                feature_matrix.validate_raw(entry, report)
+                for corrupt in (lambda r: r.pop("activityReceipt"),
+                                lambda r: r["activityReceipt"].update(invalid=False),
+                                lambda r: r["activityReceipt"].update(mode="wrong"),
+                                lambda r: r["activityReceipt"]["server"].update(started=1),
+                                lambda r: r["activityReceipt"]["client"].update(sampled=0),
+                                lambda r: r["activityReceipt"]["server"].update(identityTags=1),
+                                lambda r: r["activityReceipt"]["attempt"].update(linkedAttempts=1),
+                                lambda r: r["activityReceipt"]["attempt"].update(errors=1),
+                                lambda r: r["activityReceipt"]["server"].update(stopped=1),
+                                lambda r: r["meterReceipt"].update(attempts=0)):
+                    bad = deepcopy(report)
+                    corrupt(bad["samples"][-1])
+                    with self.subTest(mode=mode, decision=decision), self.assertRaises(ValueError):
+                        feature_matrix.validate_raw(entry, bad)
+                report["featureProfile"] = old["featureProfile"]
+                with self.assertRaises(ValueError):
+                    feature_matrix.validate_raw(old, report)
+
     def test_matched_timing_requires_window_attempts_and_transforms(self):
         for case in ("idempotent-off", "idempotent-deadline", *feature_matrix.RETRY_OUTCOMES[:2]):
             entry, raw = self.unary_feature_raw(case, "performance")

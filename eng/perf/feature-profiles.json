@@ -129,6 +129,36 @@
       "adapter": "unary-controls",
       "case": "idempotent-retry-deadline-typed-meter-recovered"
     },
+    "tcp-unary-idempotent-retry-deadline-typed-meter-recovered-activity-none": {
+      "families": [
+        "F05",
+        "F09",
+        "F10"
+      ],
+      "adapter": "unary-controls",
+      "case": "idempotent-retry-deadline-typed-meter-recovered",
+      "activity": "none"
+    },
+    "tcp-unary-idempotent-retry-deadline-typed-meter-recovered-activity-propagation": {
+      "families": [
+        "F05",
+        "F09",
+        "F10"
+      ],
+      "adapter": "unary-controls",
+      "case": "idempotent-retry-deadline-typed-meter-recovered",
+      "activity": "propagation"
+    },
+    "tcp-unary-idempotent-retry-deadline-typed-meter-recovered-activity-all-data": {
+      "families": [
+        "F05",
+        "F09",
+        "F10"
+      ],
+      "adapter": "unary-controls",
+      "case": "idempotent-retry-deadline-typed-meter-recovered",
+      "activity": "all-data"
+    },
     "tcp-unary-idempotent-retry-deadline-typed-meter-exhausted": {
       "families": [
         "F05",
