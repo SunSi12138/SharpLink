@@ -297,6 +297,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
     {
         await VerifySharedSchedulerOverflowAsync(1);
         await VerifySharedSchedulerOverflowAsync(2);
+        await VerifyMixedDeadlineOwnersAsync();
     }
 
     private static async Task VerifySharedSchedulerOverflowAsync(int shardCount)
@@ -307,7 +308,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
         // Every registration below starts on the same thread. Two shards
         // must fill both the home and its donor before any private fallback.
         var count = shardCount * UnaryInterceptorDeadlineScheduler.ShardCapacity + 1;
-        var owners = new UnaryInterceptorDeadlineRace[count];
+        var owners = new UnaryInterceptorDeadlineRace.Receipt<SharpLinkClientInvocationResult>[count];
         var sources = new PendingShortCircuitInterceptor[count];
         var ready = new Task[count];
         for (var i = 0; i < count; i++)
@@ -341,6 +342,81 @@ public partial class SharpLinkClientInterceptorDeadlineTests
         Ensure(clock.ActiveTimerCount == shardCount, "the overflow timer is disposed and all shared timers remain");
         scheduler.Dispose();
         Ensure(clock.ActiveTimerCount == 0, "the drained shared timer is released");
+    }
+
+    private static async Task VerifyMixedDeadlineOwnersAsync()
+    {
+        const int shards = UnaryInterceptorDeadlineScheduler.DefaultShardCount;
+        const int count = shards * UnaryInterceptorDeadlineScheduler.ShardCapacity;
+        var clock = new ManualTimeProvider();
+        using var scheduler = new UnaryInterceptorDeadlineScheduler(clock);
+        var pool = new UnaryInterceptorDeadlineRace.RetainedPool(clock, scheduler);
+        var owners = new UnaryInterceptorDeadlineRace.Receipt<int>[count];
+        var sources = new TaskCompletionSource<int>[count];
+        var waits = new Task[count];
+        var deadline = RpcDeadline.Create(TimeSpan.FromSeconds(10), clock);
+        for (var i = 0; i < count; i++)
+        {
+            sources[i] = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            owners[i] = pool.RentTyped(new ValueTask<int>(sources[i].Task), deadline);
+            waits[i] = owners[i].WaitForReadyAsync().AsTask();
+            Ensure(!waits[i].IsCompleted, "every typed lease is pending");
+        }
+
+        var legacy = new PendingShortCircuitInterceptor(sourceBacked: true);
+        var early = RpcDeadline.Create(TimeSpan.FromSeconds(1), clock);
+        var overflow = pool.Rent(legacy.CreateInvocation(), early);
+        var oldWait = overflow.WaitForReadyAsync().AsTask();
+        var extra = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var typedOverflow = pool.RentTyped(new ValueTask<int>(extra.Task), deadline);
+        var extraWait = typedOverflow.WaitForReadyAsync().AsTask();
+        Ensure(!oldWait.IsCompleted && !extraWait.IsCompleted && clock.CreatedTimerCount == shards + 2,
+            "the shared stock is full and each shape has an independent fallback timer");
+
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await oldWait.WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(!overflow.TryClaim(out _) && legacy.Consumptions == 0 && !extraWait.IsCompleted,
+            "legacy timeout cannot retire a typed lease or consume its own physical source");
+        overflow.Dispose();
+        extra.SetResult(37);
+        await extraWait.WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(typedOverflow.TryClaim(out var result) && result == 37, "the typed fallback succeeds");
+        typedOverflow.Dispose();
+
+        var fresh = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var next = pool.RentTyped(new ValueTask<int>(fresh.Task), deadline);
+        Ensure(ReferenceEquals(next, typedOverflow), "only the successfully consumed owner is reusable");
+        var nextWait = next.WaitForReadyAsync().AsTask();
+        legacy.Publish(1, new InvalidOperationException("late legacy fault"), default);
+        await legacy.Consumed.WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(!nextWait.IsCompleted && legacy.Consumptions == 1, "the old fault stays with its own generation");
+        fresh.SetResult(41);
+        await nextWait.WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(next.TryClaim(out var current) && current == 41, "renewed typed lease claims its own result");
+        next.Dispose();
+
+        for (var i = count - 1; i >= 0; --i)
+            sources[i].SetResult(i);
+        await Task.WhenAll(waits).WaitAsync(TimeSpan.FromSeconds(5));
+        for (var i = 0; i < count; i++)
+        {
+            Ensure(owners[i].TryClaim(out var value) && value == i, "typed slots cannot exchange values");
+            owners[i].Dispose();
+        }
+
+        // A full cache of scalars must neither miscast nor permanently exclude legacy calls.
+        var first = pool.Rent(new(new SharpLinkClientInvocationResult(23)), deadline);
+        await first.WaitForReadyAsync();
+        Ensure(first.TryClaim(out var reply) && reply.GetValue<int>() == 23, "legacy owner survives mixed saturation");
+        first.Dispose();
+        var second = pool.Rent(new(new SharpLinkClientInvocationResult(29)), deadline);
+        Ensure(ReferenceEquals(first, second), "a new shape can reclaim an idle slot in a full pool");
+        await second.WaitForReadyAsync();
+        Ensure(second.TryClaim(out reply) && reply.GetValue<int>() == 29, "the legacy lease is independent");
+        second.Dispose();
+        Ensure(clock.ActiveTimerCount == shards, "all private timers have drained");
+        scheduler.Dispose();
+        Ensure(clock.ActiveTimerCount == 0, "shared timers drain after mixed traffic");
     }
 
     private sealed class SchedulerTestProvider : TimeProvider

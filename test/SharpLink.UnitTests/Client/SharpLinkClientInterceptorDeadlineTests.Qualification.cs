@@ -28,7 +28,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
         {
             var expires = wave == 3;
             var sources = new PendingShortCircuitInterceptor[count];
-            var races = new UnaryInterceptorDeadlineRace[count];
+            var races = new UnaryInterceptorDeadlineRace.Receipt<SharpLinkClientInvocationResult>[count];
             var waits = new Task[count];
             var budget = TimeSpan.FromSeconds(expires ? 2 : 30);
             var deadline = RpcDeadline.Create(budget, clock);

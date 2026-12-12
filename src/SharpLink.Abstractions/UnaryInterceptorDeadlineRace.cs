@@ -10,7 +10,7 @@ namespace SharpLink.Abstractions;
 // a consumed source and detached deadline registration may reuse this owner.
 // Overflow uses the R3 per-call timer and requires synchronous timer drain.
 // Expiry, source faults and incomplete timer disposal are one-shot fallbacks.
-internal sealed class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSource
+internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSource
 {
     private static readonly RetainedPool SharedPool = new(TimeProvider.System,
         new UnaryInterceptorDeadlineScheduler(TimeProvider.System));
@@ -22,29 +22,16 @@ internal sealed class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSour
     private readonly Lock _gate = new();
     private UnaryInterceptorDeadlineScheduler.Registration _registration;
     private ulong _leaseVersion;
-    private Action? _sourceContinuation;
-    private ConfiguredValueTaskAwaitable<SharpLinkClientInvocationResult>.ConfiguredValueTaskAwaiter _source;
     private ManualResetValueTaskSourceCore<bool> _readiness = new()
     {
         RunContinuationsAsynchronously = true,
     };
     private ITimer? _timer;
-    private SharpLinkClientInvocationResult _result;
     private Exception? _failure;
     private bool _sourceCompleted;
     private bool _ready;
     private bool _closed;
     private bool _successfulClaim;
-
-    // The one-shot constructor remains available for controlled provider tests.
-    internal UnaryInterceptorDeadlineRace(
-        ValueTask<SharpLinkClientInvocationResult> invocation,
-        RpcDeadline deadline,
-        TimeProvider timeProvider)
-        : this(timeProvider, null)
-    {
-        Initialize(invocation, deadline);
-    }
 
     private UnaryInterceptorDeadlineRace(TimeProvider timeProvider, RetainedPool? pool)
     {
@@ -53,39 +40,109 @@ internal sealed class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSour
         _scheduler = pool?.Scheduler;
     }
 
-    internal static UnaryInterceptorDeadlineRace Rent(
-        ValueTask<SharpLinkClientInvocationResult> invocation, RpcDeadline deadline)
-        => SharedPool.Rent(invocation, deadline);
+    internal static Receipt<T> Rent<T>(ValueTask<T> invocation, RpcDeadline deadline)
+        => SharedPool.RentTyped(invocation, deadline);
 
-    private void Initialize(ValueTask<SharpLinkClientInvocationResult> invocation, RpcDeadline deadline)
+    // The timer and the bounded pool know only the non-generic owner. Physical
+    // consumption never needs a Task bridge or a boxed response. Only the
+    // matching closed receipt can be rented again, and only after its source
+    // and timer have both released the previous lease.
+    internal sealed class Receipt<T> : UnaryInterceptorDeadlineRace
     {
-        // A popped shared registration may still deliver an old notification.
-        // Advance its version and open the new lease under the same gate
-        // used by NotifySharedDeadline. Source and fallback timer callbacks
-        // still obey the R3 physical-quiescence rule.
-        lock (_gate)
+        private Action? _sourceContinuation;
+        private ConfiguredValueTaskAwaitable<T>.ConfiguredValueTaskAwaiter _source;
+        private T _result = default!;
+
+        internal Receipt(TimeProvider timeProvider, RetainedPool? pool)
+            : base(timeProvider, pool) { }
+
+        internal Receipt(ValueTask<T> invocation, RpcDeadline deadline, TimeProvider timeProvider)
+            : base(timeProvider, null) => Initialize(invocation, deadline);
+
+        internal void Initialize(ValueTask<T> invocation, RpcDeadline deadline)
         {
-            _leaseVersion = unchecked(_leaseVersion + 1);
-            _source = invocation.ConfigureAwait(false).GetAwaiter();
-            _deadline = deadline;
-            _sourceCompleted = false;
-            _ready = false;
-            _closed = false;
-            _successfulClaim = false;
+            // A popped shared registration may still deliver an old notification.
+            // Advance its version and open the new lease under the same gate
+            // used by NotifySharedDeadline. Source and fallback timer callbacks
+            // still obey the R3 physical-quiescence rule.
+            lock (_gate)
+            {
+                _leaseVersion = unchecked(_leaseVersion + 1);
+                _source = invocation.ConfigureAwait(false).GetAwaiter();
+                _deadline = deadline;
+                _sourceCompleted = false;
+                _ready = false;
+                _closed = false;
+                _successfulClaim = false;
+            }
         }
+
+        internal ValueTask WaitForReadyAsync()
+        {
+            // Register the sole source observer before arming the timer, just as the
+            // previous AsTask bridge did. A source may complete during registration.
+            // Do not hold the gate while invoking its potentially user-defined code.
+            var source = _source;
+            if (source.IsCompleted)
+                OnSourceCompleted();
+            else
+                source.UnsafeOnCompleted(_sourceContinuation ??= OnSourceCompleted);
+            return ArmAndWait();
+        }
+
+        private void OnSourceCompleted()
+        {
+            // Only this callback may consume/clear the original awaiter. In
+            // particular Dispose after a timeout must leave it intact.
+            var source = _source;
+            _source = default;
+            T result = default!;
+            Exception? failure = null;
+            try { result = source.GetResult(); }
+            catch (Exception exception) { failure = exception; }
+
+            lock (_gate)
+            {
+                // Still consume a late success, fault or cancellation. Nothing
+                // from an abandoned source can revive the logical invocation.
+                if (_closed)
+                    return;
+                _result = result;
+                _failure = failure;
+                _sourceCompleted = true;
+                PublishReadinessUnderGate();
+            }
+            // This gate is the source callback's last owner access. A successful
+            // consumer may dispose and rent the owner immediately after it exits.
+        }
+
+        internal bool TryClaim(out T result)
+        {
+            Exception? failure;
+            lock (_gate)
+            {
+                if (!_sourceCompleted || _deadline.IsExpired(_timeProvider))
+                {
+                    result = default!;
+                    return false;
+                }
+
+                result = _result;
+                failure = _failure;
+                _successfulClaim = failure is null;
+            }
+            if (failure is not null)
+                ExceptionDispatchInfo.Throw(failure);
+            return true;
+        }
+
+        protected override void ClearResult() => _result = default!;
     }
 
-    internal ValueTask WaitForReadyAsync()
-    {
-        // Register the sole source observer before arming the timer, just as the
-        // previous AsTask bridge did. A source may complete during registration.
-        // Do not hold the gate while invoking its potentially user-defined code.
-        var source = _source;
-        if (source.IsCompleted)
-            OnSourceCompleted();
-        else
-            source.UnsafeOnCompleted(_sourceContinuation ??= OnSourceCompleted);
+    protected abstract void ClearResult();
 
+    private ValueTask ArmAndWait()
+    {
         lock (_gate)
         {
             if (!_ready)
@@ -109,32 +166,6 @@ internal sealed class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSour
             }
         }
         return new ValueTask(this, _readiness.Version);
-    }
-
-    private void OnSourceCompleted()
-    {
-        // Only this callback may consume/clear the original awaiter. In
-        // particular Dispose after a timeout must leave it intact.
-        var source = _source;
-        _source = default;
-        SharpLinkClientInvocationResult result = default;
-        Exception? failure = null;
-        try { result = source.GetResult(); }
-        catch (Exception exception) { failure = exception; }
-
-        lock (_gate)
-        {
-            // Still consume a late success, fault or cancellation. Nothing
-            // from an abandoned source can revive the logical invocation.
-            if (_closed)
-                return;
-            _result = result;
-            _failure = failure;
-            _sourceCompleted = true;
-            PublishReadinessUnderGate();
-        }
-        // This gate is the source callback's last owner access. A successful
-        // consumer may dispose and rent the owner immediately after it exits.
     }
 
     internal void NotifySharedDeadline(ulong lease)
@@ -184,26 +215,6 @@ internal sealed class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSour
         _readiness.SetResult(true);
     }
 
-    internal bool TryClaim(out SharpLinkClientInvocationResult result)
-    {
-        Exception? failure;
-        lock (_gate)
-        {
-            if (!_sourceCompleted || _deadline.IsExpired(_timeProvider))
-            {
-                result = default;
-                return false;
-            }
-
-            result = _result;
-            failure = _failure;
-            _successfulClaim = failure is null;
-        }
-        if (failure is not null)
-            ExceptionDispatchInfo.Throw(failure);
-        return true;
-    }
-
     public void Dispose()
     {
         ITimer? timer;
@@ -222,7 +233,7 @@ internal sealed class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSour
             _timer = null;
             registration = _registration;
             _registration = default;
-            _result = default;
+            ClearResult();
             _failure = null;
             _deadline = default;
             // Dispose follows readiness consumption (or a failed start before
@@ -279,24 +290,25 @@ internal sealed class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSour
         internal UnaryInterceptorDeadlineScheduler? Scheduler { get; } = scheduler;
         private readonly UnaryInterceptorDeadlineRace?[] _items = new UnaryInterceptorDeadlineRace?[Capacity];
 
-        internal UnaryInterceptorDeadlineRace Rent(
+        internal Receipt<SharpLinkClientInvocationResult> Rent(
             ValueTask<SharpLinkClientInvocationResult> invocation, RpcDeadline deadline)
+            => RentTyped(invocation, deadline);
+
+        internal Receipt<T> RentTyped<T>(ValueTask<T> invocation, RpcDeadline deadline)
         {
             var home = Environment.CurrentManagedThreadId & (Capacity - 1);
             for (var offset = 0; offset < Capacity; offset++)
             {
                 ref var slot = ref _items[(home + offset) & (Capacity - 1)];
-                if (Volatile.Read(ref slot) is null)
-                    continue;
-                var race = Interlocked.Exchange(ref slot, null);
-                if (race is not null)
+                if (Volatile.Read(ref slot) is Receipt<T> race &&
+                    ReferenceEquals(Interlocked.CompareExchange(ref slot, null, race), race))
                 {
                     race.Initialize(invocation, deadline);
                     return race;
                 }
             }
 
-            var created = new UnaryInterceptorDeadlineRace(timeProvider, this);
+            var created = new Receipt<T>(timeProvider, this);
             created.Initialize(invocation, deadline);
             return created;
         }
@@ -311,7 +323,12 @@ internal sealed class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSour
                     Interlocked.CompareExchange(ref slot, race, null) is null)
                     return;
             }
-            // Full: allow the extra owner to be collected.
+            // A full stock of other result shapes must not permanently starve a
+            // new one. Replace only an idle home slot, never an active lease.
+            ref var target = ref _items[home];
+            var previous = Volatile.Read(ref target);
+            if (previous?.GetType() != race.GetType())
+                Interlocked.CompareExchange(ref target, race, previous);
         }
     }
 
