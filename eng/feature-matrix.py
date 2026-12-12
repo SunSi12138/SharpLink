@@ -136,22 +136,35 @@ def make_plan(args):
                 if args.mode == "allocation" else (("timed-stream", 1024, 128),))]
         elif config["adapter"] == "admission-compression":
             case = config["case"]
-            require(case in ("admission-immediate", "admission-queued", "zstd-below-threshold", "zstd-compressed") and
+            full = case == "admission-queue-full"
+            require((full or case in ("admission-immediate", "admission-queued", "zstd-below-threshold", "zstd-compressed")) and
                     name == f"tcp-unary-{case}", f"unknown admission/compression feature: {name}")
             admission = case.startswith("admission-")
-            queued = case == "admission-queued"
+            queued = full or case == "admission-queued"
+            if full:
+                require(families == ["F06"], "wrong full admission queue family")
+                if args.mode != "allocation":
+                    entry.update(state="not-run", reason="Admission queue-full evidence is allocation-only.")
+                    entries.append(entry)
+                    continue
             compressed = case == "zstd-compressed"
             entry.update(state="planned", adapter=config["adapter"], case=case,
                          transport=EXPECTED_TRANSPORT,
                          shape="prepared-unary-int32-admission" if admission else "prepared-unary-bytes8192-zstd-request",
-                         runtime="net10.0-jit", performanceProfile="Balanced", concurrency=2 if queued else 1,
-                         latencyKind="queued-follower" if queued else "rpc-caller",
+                         runtime="net10.0-jit", performanceProfile="Balanced", concurrency=3 if full else 2 if queued else 1,
+                         latencyKind="not-timed" if full else "queued-follower" if queued else "rpc-caller",
                          accounting="client-server-process-total", rawReport=f"{name}/raw.json",
                          witness={"admissionPermits": int(admission), "queuedFollowers": int(queued),
                                   "nativeWaiters": int(queued), "zstdProvider": None if admission else "zstd-rfc8878-w23-checksum/v1",
                                   "payloadBytes": 0 if admission else 8192,
                                   "requestThreshold": 0 if admission else 256 if compressed else 16384,
                                   "requestCompressed": int(compressed)})
+            if full:
+                entry["witness"].update(pendingCalls=2, wireCode=9, wireDetail=4, wireMessage=(
+                    "Server admission rejected the call (admission_queue; queue/queue_count)."))
+                entry["windows"] = [[kind, count] for count in (16, 64, 64, 16) for kind in ("harness", "rpc")]
+                entries.append(entry)
+                continue
             sizes = (16, 64) if queued else (64, 256)
             entry["windows"] = ([[kind, count] for _ in range(2) for count in sizes for kind in ("harness", "rpc")]
                                 if args.mode == "allocation" else [["rpc", 128 if queued else 512]])
@@ -653,6 +666,49 @@ def validate_unary_controls(entry, report):
     return {"windows": measurements, "controlSubtraction": False}
 
 
+def validate_queue_full(entry, rows):
+    def integer(row, key):
+        value = row.get(key)
+        require(type(value) is int and value >= 0, f"invalid full queue {key}")
+        return value
+
+    witness = entry["witness"]
+    last = 0
+    end = 0
+    measured = []
+    for row in rows:
+        requested = integer(row, "requestedIterations")
+        rejected = requested if row["kind"] == "rpc" else 0
+        require(integer(row, "rejected") == rejected and integer(row, "businessEntries") == 0 and
+                integer(row, "followerEntries") == integer(row, "recoveryEntries") == 1 and
+                row["sameSessionDrained"] is True, "wrong queue rejection, business entry or Session recovery count")
+        first, final = integer(row, "firstKey"), integer(row, "lastKey")
+        if rejected:
+            require(first > last and final - first + 1 == rejected, "reused or missing queue rejection keys")
+            last = final
+        else:
+            require(first == final == 0, "control issued rejection keys")
+        for key in ("wireCode", "wireDetail"):
+            require(integer(row, key) == (witness[key] if rejected else 0), "wrong admission wire code/detail")
+        require(row["wireMessage"] == (witness["wireMessage"] if rejected else None), "wrong admission queue reason")
+        for point in (row["before"], row["after"]):
+            require(integer(point, "activePermits") == integer(point, "queuedCalls") ==
+                    integer(point, "nativeWaiters") == 1 and integer(point, "queuedBytes") > 0 and
+                    integer(point, "pendingCalls") == witness["pendingCalls"], "missing held queue pair")
+        require(row["before"] == row["after"], "queue charge changed during rejections")
+        stamps = [integer(row, k) for k in ("setupStart", "rejectionStart", "logicalEnd", "heldEnd",
+                                           "pairDrained", "recoveryDrained")]
+        require(stamps == sorted(stamps) and stamps[0] >= end, "invalid queue rejection boundaries")
+        setup, start, logical, held, drain, end = stamps
+        item = dict(kind=row["kind"], requestedIterations=requested, rejected=rejected,
+                    rawBytes=held - start, setupBytes=start - setup, rejectionTailBytes=held - logical,
+                    pairReleaseAndDrainBytes=drain - held, recoveryAndDrainBytes=end - drain)
+        if rejected:
+            item["bytesPerRejection"] = item["rawBytes"] / rejected
+        measured.append(item)
+    return {"windows": measured, "controlSubtraction": False}
+
+
 def validate_admission_compression(entry, report):
     def whole(value, minimum=0):
         return type(value) is int and value >= minimum
@@ -679,6 +735,9 @@ def validate_admission_compression(entry, report):
     rows = report["samples"]
     require([[row["kind"], row["requestedIterations"]] for row in rows] == entry["windows"],
             "missing, reordered or duplicate Admission/Compression windows")
+    if entry["case"] == "admission-queue-full":
+        require(entry["mode"] == "allocation", "queue-full cannot qualify a timed workload")
+        return validate_queue_full(entry, rows)
     allocation, queued = entry["mode"] == "allocation", entry["case"] == "admission-queued"
     measurements = []
     for row in rows:
