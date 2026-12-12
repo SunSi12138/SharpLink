@@ -15,6 +15,8 @@ INTEGRATION = "test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj
 FIXTURE = "test/SharpLink.UnitTests/Client/ClientStreamProducerDeadlineTests.cs"
 FILTER = "/*/*/ClientStreamProducerDeadlineTests/ClientStreamTerminalShouldWaitForEnumeratorDisposal"
 FAILURE = "no clean or error stream terminal may be published while disposal is pending"
+FULL_COUNT = 2471
+INTEGRATION_COUNT = 829
 HISTORICAL_RESTORE_PATCH = {
     "path": "Directory.Packages.props",
     "package": "System.Text.Json",
@@ -126,9 +128,10 @@ def main():
         if args.arm == "current":
             run(["dotnet", "test", "--project", UNIT, "-c", "Release", "--no-build",
                  "--results-directory", str(out / "unit-reports")],
-                "full-unit", expected_count=dict(total=2469, failed=0, succeeded=2469, skipped=0))
+                "full-unit", expected_count=dict(total=FULL_COUNT, failed=0, succeeded=FULL_COUNT, skipped=0))
             run(["dotnet", "run", "--project", INTEGRATION, "-c", "Release"],
-                "full-integration", expected_count=dict(total=825, failed=0, succeeded=825, skipped=0))
+                "full-integration", expected_count=dict(
+                    total=INTEGRATION_COUNT, failed=0, succeeded=INTEGRATION_COUNT, skipped=0))
         receipt["status"] = "EXPECTED_OLD_RED" if failed else "CURRENT_GREEN"
         save()
         return 0
