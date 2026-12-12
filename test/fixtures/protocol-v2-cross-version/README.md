@@ -41,6 +41,11 @@ Both sets of nupkg files require `dotnet nuget verify --all` by default. For
 unpublished unsigned builds, add `--unsigned-candidate` for **precheck only**;
 this never skips baseline signature verification, hashes or identity checks.
 Restore uses local sources only; signature revocation checks follow host policy.
+Before publication use the frozen build's own files and inventory. Signing the
+candidate is not a prerequisite for an RC. NuGet repository signing changes
+the nupkg bytes: for post-publication verification use the signed downloads,
+matching symbols and a separate inventory. Never overwrite the precheck hashes.
+PR Fast covers the input and restore checks, not the real-package execution.
 
 Each same-version pair must complete all five operations. Both mixed pairs must
 fail during Connect with Unimplemented and zero business dispatches. The 3.0
