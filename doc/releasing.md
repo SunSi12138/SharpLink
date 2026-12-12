@@ -13,6 +13,18 @@
 - 另用 [实包边界验收](../test/fixtures/protocol-v2-cross-version/README.md) 的 `eng/verify-package-pairs.py` 逐批校验两套独立本地包：两组同版成功、两组混版在连接阶段拒绝、旧生成物被新运行时拒绝。发布前对冻结批次原始包及其清单预检，不新增 RC 签名前置要求；NuGet 仓库签名会改变包字节，发布后用独立清单复核，不能复用发布前哈希。
 - Release Gate 的 `pack` 任务还使用同批 NuGet 包，在 Linux JIT 的两个独立进程之间执行一次真实热换代。新旧服务实现分开构建；同一物理连接上，原代理恢复后调用新实现，已开始的请求由旧实现完成。应用释放 R1 后，检查其程序集及可收集加载上下文已经回收，新实现和无关 RPC 仍可调用。运行证据在 `packaged-coordination` 工件中；此项是功能门禁，不计入换代延迟或 NativeAOT 动态加载验收。
 
+## 复核同批构建出处
+
+先核对 Release Gate 的运行编号、尝试次数、冻结提交和工件摘要。下载同次成功的 `nuget-packages` 与 `packed-assembly-origin-<SHA>`，分别解出包目录和 `pack-origin.zip`，再将后者解压到空目录。内含编译时的 17 份原始 DLL（保留 `src/.../bin/Release` 路径）、16 个包文件的 `packages.sha256` 及 `provenance.json`。不要把包内 DLL 解到构建目录，也不要重新编译产品替代原件。
+
+在同一提交只构建核对工具后执行以下命令，输出目录须为新路径。实包 ALC 检查也用同一包目录，不另打包。
+
+```bash
+dotnet build eng/SharpLink.PublicApi/SharpLink.PublicApi.csproj -c Release
+python3 eng/verify-public-api.py "$packages" --audit-hashes "$origin/packages.sha256" \
+  --commit "$sha" --build-root "$origin" --output "$audit"
+```
+
 ## 本地冻结门禁
 
 在干净工作区记录分支、完整提交 SHA、SDK/runtime、OS、架构和 CPU，然后依次完成：
