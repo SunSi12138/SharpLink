@@ -87,6 +87,36 @@ class FeatureMatrixTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 feature_matrix.validate_raw(entry, bad)
 
+    def test_ack_requires_response_instead_of_local_acceptance(self):
+        profiles = ["tcp-ack-plain", "tcp-input-stream-credit512"]
+        plan = feature_matrix.make_plan(Namespace(mode="allocation", feature_profile=profiles))
+        entry, stream = plan["profiles"]
+        self.assertNotEqual(entry["rawReport"], stream["rawReport"])
+        timed = feature_matrix.make_plan(Namespace(mode="performance", feature_profile=profiles))
+        self.assertEqual(["not-run", "not-run"], [p["state"] for p in timed["profiles"]])
+        session = "00000000-0000-0000-0000-000000000119"
+        report = dict(schemaVersion=1, featureProfile=profiles[0], mode="allocation",
+                      ackWitness="pending-until-handler-release",
+                      transport="tcp-loopback-two-process", shape="generated-ack-int32-int32",
+                      runtimeProfile="Balanced", clientIssuers=1, configuration="Release",
+                      runtimePatch="10.0.15", jit=True, clientPid=1, serverPid=2,
+                      physicalSession=session, serverPhysicalSession=session, windows=[])
+        for i, (kind, n) in enumerate(entry["windows"]):
+            side = dict(startAllocatedBytes=i * 1000, logicalAllocatedBytes=i * 1000 + n,
+                        drainedAllocatedBytes=i * 1000 + n)
+            report["windows"].append(dict(id=i, kind=kind, clientAcknowledged=n, remoteReceived=n,
+                                          remoteCompleted=n, sameSessionDrained=True, client=side, server=side))
+        self.assertEqual(6, len(feature_matrix.validate_raw(entry, report)["windows"]))
+        for change in (lambda r: r.update(ackWitness=None),
+                       lambda r: r["windows"][2].update(clientAcknowledged=127),
+                       lambda r: r["windows"][2].update(localAccepted=128),
+                       lambda r: r["windows"][2].update(remoteCompleted=127),
+                       lambda r: r["windows"][2].update(sameSessionDrained=False)):
+            bad = deepcopy(report)
+            change(bad)
+            with self.assertRaises(ValueError):
+                feature_matrix.validate_raw(entry, bad)
+
     def test_oneway_timing_has_independent_rates_and_clocks(self):
         profiles = ["tcp-unary-plain", "tcp-oneway-plain"]
         unary, cell = feature_matrix.make_plan(Namespace(mode="performance", feature_profile=profiles))["profiles"]
@@ -168,6 +198,31 @@ class FeatureMatrixTests(unittest.TestCase):
                       creditWitness=dict(creditBytes=512, clientWaiters=2, completedItemsPerDirection=256,
                                          directionCount=2, directions=[1, 2], sameSession=True, separateWindow=True))
         return entry, report
+
+    def test_single_input_has_one_waiter_and_one_item_denominator(self):
+        name = "tcp-input-stream-credit512"
+        entry, = feature_matrix.make_plan(Namespace(mode="allocation", feature_profile=[name]))["profiles"]
+        _, report = self.named_allocation_raw()
+        report.update(featureProfile=name, shape="generated-single-input-fixed4")
+        report["creditWitness"].update(clientWaiters=1, directionCount=1, directions=[1])
+        for row in report["windows"]:
+            row["totalInputItems"] //= 2
+        result = feature_matrix.validate_raw(entry, report)
+        self.assertEqual("single-input-items", result["itemDenominator"])
+        for item in result["rounds"]:
+            self.assertEqual((16, 16), tuple(item[side]["fixedBytesPerFlow"] for side in ("client", "server")))
+            self.assertEqual((6, 14), tuple(item[side]["steadyBytesPerInputItem"] for side in ("client", "server")))
+        for change in (lambda r: r["creditWitness"].update(directions=[2]),
+                       lambda r: r["creditWitness"].update(clientWaiters=True),
+                       lambda r: r["creditWitness"].update(clientWaiters=0),
+                       lambda r: r["creditWitness"].update(creditBytes=1024),
+                       lambda r: r["windows"][2].update(totalInputItems=16 * 128 * 2),
+                       lambda r: r["windows"][2].update(sameSessionDrained=False),
+                       lambda r: r["windows"][6]["server"].update(completed=15)):
+            bad = deepcopy(report)
+            change(bad)
+            with self.assertRaises(ValueError):
+                feature_matrix.validate_raw(entry, bad)
 
     def test_named_receipt_separates_fixed_cost_and_combined_directions(self):
         entry, report = self.named_allocation_raw()

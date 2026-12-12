@@ -20,6 +20,9 @@ public interface IRpcOneWayFeatureProbe : IService
 {
     [Oneway, NonCancellable]
     ValueTask NotifyAsync(int window, int sequence);
+
+    [NonCancellable]
+    ValueTask AcknowledgeAsync(int window, int sequence);
 }
 
 [RpcService]
@@ -33,6 +36,8 @@ public sealed class RpcOneWayFeatureProbe : IRpcOneWayFeatureProbe
 
     internal void StartMeasuredWindow()
         => Volatile.Write(ref _window, new OneWayWindow(1, 4, holdLast: true));
+
+    public ValueTask AcknowledgeAsync(int window, int sequence) => NotifyAsync(window, sequence);
 
     public ValueTask NotifyAsync(int window, int sequence)
     {

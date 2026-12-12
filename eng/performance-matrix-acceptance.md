@@ -144,3 +144,23 @@ Retain the two rounds of 128 and 512 calls and their no-RPC controls separately.
 These are unadjusted client **plus** server process bytes, not per-side numbers
 or an attribution of the combined delta to any single switch. No timing or
 performance verdict; selecting these profiles for performance reports not-run.
+
+### TCP ACK and single input (allocation only)
+
+~~~sh
+python eng/feature-matrix.py --mode allocation --feature-profile tcp-ack-plain \
+  --feature-profile tcp-input-stream-credit512 --output out/ack-input
+~~~
+
+Both cells use a separate local server process and the original physical Session.
+For ACK, the generated no-payload call remains pending with a request-table entry
+while a separate remote handler is held. Only after release does the caller await
+the TCP response and drain. The sampled windows count successfully awaited ACKs,
+not local OneWay acceptance, and reconcile against unique received and completed IDs.
+
+For one input, an isolated held reader proves one actual 512-byte credit waiter on
+input 1 with four-byte items. After releasing it, verify 256 items in order. Each
+round reports the empty-flow cost over 16 flows, then compares 128 and 1024 items
+per flow (opposite order in round two). Divide the byte difference by
+16 x (1024 - 128) items, not twice that. Keep client and server separate and
+show empty controls without subtracting them. Neither cell is a timed verdict.

@@ -21,6 +21,7 @@ internal static class RpcOneWayMatrixRunner
     private static readonly int[] s_timed = [4096, 32768];
     private static readonly int[] s_counts = [512, 0, 128, 512, 0, 512, 128];
     private const string Profile = "tcp-oneway-plain";
+    private const string AckProfile = "tcp-ack-plain";
 
     internal static async Task RunAsync(string[] args, bool timed)
     {
@@ -31,11 +32,13 @@ internal static class RpcOneWayMatrixRunner
             await RunServerAsync(counts, timed).ConfigureAwait(false);
             return;
         }
-        if (args is not [Profile, var path] || Environment.Version.Major != 10 || !RuntimeFeature.IsDynamicCodeCompiled)
-            throw new ArgumentException("Expected tcp-oneway-plain and an output path on .NET 10 JIT.");
+        if (args is not [Profile or AckProfile, var path] || (timed && args[0] == AckProfile) ||
+            Environment.Version.Major != 10 || !RuntimeFeature.IsDynamicCodeCompiled)
+            throw new ArgumentException("Expected OneWay or allocation-only ACK and an output path on .NET 10 JIT.");
 #if !SHARPLINK_RELEASE_BUILD
         throw new InvalidOperationException("Build Release before sampling OneWay.");
 #else
+        var acknowledged = args[0] == AckProfile;
         using var cpu = timed ? Process.GetCurrentProcess() : null;
         using var process = Process.Start(CreatePeerStart("--rpc-feature-oneway-" + mode, mode))
             ?? throw new InvalidOperationException("Cannot start OneWay server process.");
@@ -69,7 +72,29 @@ internal static class RpcOneWayMatrixRunner
                 connection.CallAdmissionReservationCount == 0 && connection.PendingCalls.ActiveCount == 0 &&
                 connection.Session.QueuedSendBytes == 0 && connection.Session.HasPendingSendPumpIdleWait;
 
-            var windows = new List<Sample>(counts.Length);
+            // The response-bearing ValueTask must remain pending while the remote handler is held.
+            // The pipe only coordinates the gate; successful completion must come over TCP.
+            if (acknowledged)
+            {
+                Send(output, Command.Hold);
+                ExpectAck(input);
+                var call = rpc.AcknowledgeAsync(-1, 0);
+                try
+                {
+                    ExpectAck(input);
+                    if (call.IsCompleted || connection.PendingCalls.ActiveCount != 1)
+                        throw new InvalidOperationException("ACK completed before the remote handler returned.");
+                }
+                finally
+                {
+                    if (!deadline.IsCancellationRequested)
+                        Send(output, Command.Release);
+                }
+                await call.ConfigureAwait(false);
+                WaitUntil(drained);
+            }
+
+            var windows = new List<object>(counts.Length);
             for (var id = 0; id < counts.Length; id++)
             {
                 deadline.Token.ThrowIfCancellationRequested();
@@ -84,8 +109,16 @@ internal static class RpcOneWayMatrixRunner
                 var accepted = 0;
                 var cpuStart = cpu?.TotalProcessorTime.Ticks ?? 0;
                 var start = timed ? Stopwatch.GetTimestamp() : GC.GetTotalAllocatedBytes(true);
-                for (; accepted < count; accepted++)
-                    await rpc.NotifyAsync(id, accepted).ConfigureAwait(false);
+                if (acknowledged)
+                {
+                    for (; accepted < count; accepted++)
+                        await rpc.AcknowledgeAsync(id, accepted).ConfigureAwait(false);
+                }
+                else
+                {
+                    for (; accepted < count; accepted++)
+                        await rpc.NotifyAsync(id, accepted).ConfigureAwait(false);
+                }
                 var logical = timed ? Stopwatch.GetTimestamp() : GC.GetTotalAllocatedBytes(true);
                 WaitUntil(drained);
                 var end = timed ? cpu!.TotalProcessorTime.Ticks - cpuStart : GC.GetTotalAllocatedBytes(true);
@@ -102,8 +135,10 @@ internal static class RpcOneWayMatrixRunner
                 object peer = timed
                     ? new Timing(ReceiveInt(input), ReceiveInt(input), ReceiveInt(input))
                     : new Side(ReceiveInt(input), ReceiveInt(input), ReceiveInt(input));
-                windows.Add(new(id, id == 0 ? "warmup" : count == 0 ? "control" : "rpc",
-                    accepted, received, completed, true, local, peer));
+                var kind = id == 0 ? "warmup" : count == 0 ? "control" : "rpc";
+                windows.Add(acknowledged
+                    ? new AckSample(id, kind, accepted, received, completed, true, local, peer)
+                    : new Sample(id, kind, accepted, received, completed, true, local, peer));
             }
 
             Send(output, Command.Stop);
@@ -115,13 +150,14 @@ internal static class RpcOneWayMatrixRunner
             await JsonSerializer.SerializeAsync(file, new
             {
                 schemaVersion = 1,
-                featureProfile = Profile,
+                featureProfile = args[0],
+                ackWitness = acknowledged ? "pending-until-handler-release" : null,
                 mode,
                 runtimePatch = Environment.Version.ToString(),
                 jit = RuntimeFeature.IsDynamicCodeCompiled,
                 configuration = "Release",
                 transport = "tcp-loopback-two-process",
-                shape = "generated-oneway-int32-int32",
+                shape = acknowledged ? "generated-ack-int32-int32" : "generated-oneway-int32-int32",
                 runtimeProfile = "Balanced",
                 clientIssuers = 1,
                 clientPid = Environment.ProcessId,
@@ -163,7 +199,21 @@ internal static class RpcOneWayMatrixRunner
 
         for (var id = 0; id < counts.Length; id++)
         {
-            if (input.ReadByte() != (int)Command.Begin || ReceiveInt(input) != id)
+            var command = input.ReadByte();
+            if (id == 0 && !timed && command == (int)Command.Hold)
+            {
+                Ack(output);
+                try
+                {
+                    WaitUntil(() => service.Held);
+                    Ack(output);
+                    if (input.ReadByte() != (int)Command.Release)
+                        throw new InvalidOperationException("ACK witness was not released.");
+                }
+                finally { service.Release(); }
+                command = input.ReadByte();
+            }
+            if (command != (int)Command.Begin || ReceiveInt(input) != id)
                 throw new InvalidOperationException("Out-of-order OneWay Begin.");
             WaitUntil(drained);
             var window = service.Open(id, counts[id], timed);
@@ -214,6 +264,20 @@ internal static class RpcOneWayMatrixRunner
         private Window? _current;
         private int _invalid;
 
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _held;
+        internal bool Held => Volatile.Read(ref _held) != 0;
+        internal void Release() => _release.TrySetResult();
+
+        public ValueTask AcknowledgeAsync(int window, int sequence)
+        {
+            if (window != -1 || sequence != 0)
+                return NotifyAsync(window, sequence);
+            if (Interlocked.Exchange(ref _held, 1) != 0)
+                throw new InvalidOperationException("Duplicate ACK witness.");
+            return new ValueTask(_release.Task);
+        }
+
         internal Window Open(int id, int count, bool timed)
         {
             Check();
@@ -255,6 +319,8 @@ internal static class RpcOneWayMatrixRunner
 
     private sealed record Side(long StartAllocatedBytes, long LogicalAllocatedBytes, long DrainedAllocatedBytes);
     private sealed record Timing(long ElapsedTicks, long Frequency, long CpuTicks);
+    private sealed record AckSample(int Id, string Kind, int ClientAcknowledged, long RemoteReceived,
+        long RemoteCompleted, bool SameSessionDrained, object Client, object Server);
     private sealed record Sample(int Id, string Kind, int LocalAccepted, long RemoteReceived,
         long RemoteCompleted, bool SameSessionDrained, object Client, object Server);
 }
