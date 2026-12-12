@@ -122,8 +122,12 @@ internal static class RpcOneWayFeatureRunner
         await using var report = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
         await JsonSerializer.SerializeAsync(report, new
         {
-            profile = "tcp-oneway-plain", mode = "functional", performanceDecision = "not-assessed",
-            session = observed.PhysicalSessionId, warmup, sample
+            profile = "tcp-oneway-plain",
+            mode = "functional",
+            performanceDecision = "not-assessed",
+            session = observed.PhysicalSessionId,
+            warmup,
+            sample
         }).ConfigureAwait(false);
 
         async Task<object> ExerciseAsync(OneWayWindow window, bool hold)
@@ -135,7 +139,9 @@ internal static class RpcOneWayFeatureRunner
                 for (var sequence = 0; sequence < window.Count; sequence++)
                 {
                     // Without a deadline this observes local queue acceptance, not transport flush or a peer ACK.
-                    await rpc.NotifyAsync(window.Id, sequence).ConfigureAwait(false);
+                    // Bound the fixture wait only: an erroneous wait for peer completion must still reach finally.
+                    await rpc.NotifyAsync(window.Id, sequence).AsTask()
+                        .WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
                     accepted++;
                 }
 
@@ -156,8 +162,15 @@ internal static class RpcOneWayFeatureRunner
 
             await UntilAsync(() => window.Complete, "Missing OneWay business completion.").ConfigureAwait(false);
             await UntilAsync(Drained, "OneWay original Session did not drain.").ConfigureAwait(false);
-            return new { window.Id, localAccepted = accepted, remoteReceived = window.Received,
-                remoteCompleted = window.Completed, completedBeforeRelease, sameSessionDrained = true };
+            return new
+            {
+                window.Id,
+                localAccepted = accepted,
+                remoteReceived = window.Received,
+                remoteCompleted = window.Completed,
+                completedBeforeRelease,
+                sameSessionDrained = true
+            };
         }
 
         bool Drained() => ((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0 &&
