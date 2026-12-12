@@ -15,25 +15,29 @@ using static SharpLink.Benchmarks.RpcFeaturePeer;
 
 namespace SharpLink.Benchmarks;
 
-internal static class RpcOneWayAllocationRunner
+internal static class RpcOneWayMatrixRunner
 {
     // One client issuer. The transport and the server may have many calls in flight.
+    private static readonly int[] s_timed = [4096, 32768];
     private static readonly int[] s_counts = [512, 0, 128, 512, 0, 512, 128];
     private const string Profile = "tcp-oneway-plain";
 
-    internal static async Task RunAsync(string[] args)
+    internal static async Task RunAsync(string[] args, bool timed)
     {
-        if (args is ["peer", "allocation"])
+        var mode = timed ? "performance" : "allocation";
+        var counts = timed ? s_timed : s_counts;
+        if (args is ["peer", var requested] && requested == mode)
         {
-            await RunServerAsync().ConfigureAwait(false);
+            await RunServerAsync(counts, timed).ConfigureAwait(false);
             return;
         }
         if (args is not [Profile, var path] || Environment.Version.Major != 10 || !RuntimeFeature.IsDynamicCodeCompiled)
             throw new ArgumentException("Expected tcp-oneway-plain and an output path on .NET 10 JIT.");
 #if !SHARPLINK_RELEASE_BUILD
-        throw new InvalidOperationException("Build Release before sampling allocations.");
+        throw new InvalidOperationException("Build Release before sampling OneWay.");
 #else
-        using var process = Process.Start(CreatePeerStart("--rpc-feature-oneway-allocation", "allocation"))
+        using var cpu = timed ? Process.GetCurrentProcess() : null;
+        using var process = Process.Start(CreatePeerStart("--rpc-feature-oneway-" + mode, mode))
             ?? throw new InvalidOperationException("Cannot start OneWay server process.");
         await RunWithPeerAsync(process, PeerWatchdog, RunClientAsync).ConfigureAwait(false);
 
@@ -65,12 +69,12 @@ internal static class RpcOneWayAllocationRunner
                 connection.CallAdmissionReservationCount == 0 && connection.PendingCalls.ActiveCount == 0 &&
                 connection.Session.QueuedSendBytes == 0 && connection.Session.HasPendingSendPumpIdleWait;
 
-            var windows = new List<Sample>(s_counts.Length);
-            for (var id = 0; id < s_counts.Length; id++)
+            var windows = new List<Sample>(counts.Length);
+            for (var id = 0; id < counts.Length; id++)
             {
                 deadline.Token.ThrowIfCancellationRequested();
                 deadline.CancelAfter(PeerWatchdog);
-                var count = s_counts[id];
+                var count = counts[id];
                 WaitUntil(drained);
                 Send(output, Command.Begin);
                 SendInt(output, id);
@@ -78,12 +82,13 @@ internal static class RpcOneWayAllocationRunner
 
                 // No delayed handler, per-call timer, task conversion or per-RPC peer handshake.
                 var accepted = 0;
-                var start = GC.GetTotalAllocatedBytes(true);
+                var cpuStart = cpu?.TotalProcessorTime.Ticks ?? 0;
+                var start = timed ? Stopwatch.GetTimestamp() : GC.GetTotalAllocatedBytes(true);
                 for (; accepted < count; accepted++)
                     await rpc.NotifyAsync(id, accepted).ConfigureAwait(false);
-                var logical = GC.GetTotalAllocatedBytes(true);
+                var logical = timed ? Stopwatch.GetTimestamp() : GC.GetTotalAllocatedBytes(true);
                 WaitUntil(drained);
-                var end = GC.GetTotalAllocatedBytes(true);
+                var end = timed ? cpu!.TotalProcessorTime.Ticks - cpuStart : GC.GetTotalAllocatedBytes(true);
 
                 Send(output, Command.End);
                 if (ReceiveInt(input) != id)
@@ -92,9 +97,13 @@ internal static class RpcOneWayAllocationRunner
                 var completed = ReceiveInt(input);
                 if (received != accepted || completed != accepted)
                     throw new InvalidOperationException("OneWay peer counts differ from accepted calls.");
-                var peer = new Side(ReceiveInt(input), ReceiveInt(input), ReceiveInt(input));
+                // Each side sends only its own elapsed time and ticks per second, never a clock origin.
+                object local = timed ? new Timing(logical - start, Stopwatch.Frequency, end) : new Side(start, logical, end);
+                object peer = timed
+                    ? new Timing(ReceiveInt(input), ReceiveInt(input), ReceiveInt(input))
+                    : new Side(ReceiveInt(input), ReceiveInt(input), ReceiveInt(input));
                 windows.Add(new(id, id == 0 ? "warmup" : count == 0 ? "control" : "rpc",
-                    accepted, received, completed, true, new(start, logical, end), peer));
+                    accepted, received, completed, true, local, peer));
             }
 
             Send(output, Command.Stop);
@@ -107,7 +116,7 @@ internal static class RpcOneWayAllocationRunner
             {
                 schemaVersion = 1,
                 featureProfile = Profile,
-                mode = "allocation",
+                mode,
                 runtimePatch = Environment.Version.ToString(),
                 jit = RuntimeFeature.IsDynamicCodeCompiled,
                 configuration = "Release",
@@ -125,8 +134,9 @@ internal static class RpcOneWayAllocationRunner
 #endif
     }
 
-    private static async Task RunServerAsync()
+    private static async Task RunServerAsync(int[] counts, bool timed)
     {
+        using var cpu = timed ? Process.GetCurrentProcess() : null;
         using var input = Console.OpenStandardInput();
         using var output = Console.OpenStandardOutput();
         var service = new Counter();
@@ -151,24 +161,27 @@ internal static class RpcOneWayAllocationRunner
             connection.PreparedBindings.Snapshot().Users == 0 && session.QueuedSendBytes == 0 &&
             session.HasPendingSendPumpIdleWait;
 
-        for (var id = 0; id < s_counts.Length; id++)
+        for (var id = 0; id < counts.Length; id++)
         {
             if (input.ReadByte() != (int)Command.Begin || ReceiveInt(input) != id)
                 throw new InvalidOperationException("Out-of-order OneWay Begin.");
             WaitUntil(drained);
-            var window = service.Open(id, s_counts[id]);
+            var window = service.Open(id, counts[id], timed);
             Func<bool> allCompleted = () =>
             {
                 service.Check();
-                return Volatile.Read(ref window.Completed) == window.Seen.Length;
+                return timed ? Volatile.Read(ref window.CompletedAt) != 0 :
+                    Volatile.Read(ref window.Completed) == window.Seen.Length;
             };
-            var start = GC.GetTotalAllocatedBytes(true);
+            var cpuStart = cpu?.TotalProcessorTime.Ticks ?? 0;
+            var start = timed ? Stopwatch.GetTimestamp() : GC.GetTotalAllocatedBytes(true);
             Ack(output);
             // An empty queue alone can precede receipt. Require business completion before physical drain.
             WaitUntil(allCompleted);
-            var logical = GC.GetTotalAllocatedBytes(true);
+            // Stop on the final handler, not on polling wake-up or on the client's End command.
+            var logical = timed ? Volatile.Read(ref window.CompletedAt) : GC.GetTotalAllocatedBytes(true);
             WaitUntil(drained);
-            var end = GC.GetTotalAllocatedBytes(true);
+            var end = timed ? cpu!.TotalProcessorTime.Ticks - cpuStart : GC.GetTotalAllocatedBytes(true);
 
             if (input.ReadByte() != (int)Command.End)
                 throw new InvalidOperationException("Missing OneWay End.");
@@ -176,8 +189,8 @@ internal static class RpcOneWayAllocationRunner
             SendInt(output, id);
             SendInt(output, window.Received);
             SendInt(output, window.Completed);
-            SendInt(output, start);
-            SendInt(output, logical);
+            SendInt(output, timed ? logical - start : start);
+            SendInt(output, timed ? Stopwatch.Frequency : logical);
             SendInt(output, end);
         }
         if (input.ReadByte() != (int)Command.Stop)
@@ -186,12 +199,14 @@ internal static class RpcOneWayAllocationRunner
         service.Check();
     }
 
-    private sealed class Window(int id, int count)
+    private sealed class Window(int id, int count, bool timed)
     {
         internal readonly int Id = id;
         internal readonly int[] Seen = new int[count];
         internal int Received;
         internal int Completed;
+        internal readonly bool Timed = timed;
+        internal long CompletedAt;
     }
 
     private sealed class Counter : IRpcOneWayFeatureProbe
@@ -199,10 +214,10 @@ internal static class RpcOneWayAllocationRunner
         private Window? _current;
         private int _invalid;
 
-        internal Window Open(int id, int count)
+        internal Window Open(int id, int count, bool timed)
         {
             Check();
-            var window = new Window(id, count);
+            var window = new Window(id, count, timed);
             Volatile.Write(ref _current, window);
             return window;
         }
@@ -217,7 +232,8 @@ internal static class RpcOneWayAllocationRunner
                 return ValueTask.CompletedTask;
             }
             Interlocked.Increment(ref current.Received);
-            Interlocked.Increment(ref current.Completed);
+            if (Interlocked.Increment(ref current.Completed) == current.Seen.Length && current.Timed)
+                Volatile.Write(ref current.CompletedAt, Stopwatch.GetTimestamp());
             return ValueTask.CompletedTask;
         }
 
@@ -238,6 +254,7 @@ internal static class RpcOneWayAllocationRunner
     }
 
     private sealed record Side(long StartAllocatedBytes, long LogicalAllocatedBytes, long DrainedAllocatedBytes);
+    private sealed record Timing(long ElapsedTicks, long Frequency, long CpuTicks);
     private sealed record Sample(int Id, string Kind, int LocalAccepted, long RemoteReceived,
-        long RemoteCompleted, bool SameSessionDrained, Side Client, Side Server);
+        long RemoteCompleted, bool SameSessionDrained, object Client, object Server);
 }
