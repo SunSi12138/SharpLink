@@ -120,6 +120,36 @@ Choose `tcp-unary-zstd-below-threshold` or `tcp-unary-zstd-compressed` for the s
 
 The benchmark executable can also run `--rpc-feature-admission-compression timeout-self-test` to time out the fixture caller wait while the follower is genuinely queued (not the server queue deadline), release the held permit, and verify that both calls drain and the same Session serves the next RPC. This deliberately slow control is not a matrix sample.
 
+### Call lifetime and metadata with request compression
+
+Select these independent cases in one invocation (sequential execution, separate reports):
+
+```sh
+python eng/feature-matrix.py --mode performance --output out/call-meta \
+  --feature-profile tcp-unary-call-di-async-dispose \
+  --feature-profile tcp-unary-metadata-zstd-below-threshold \
+  --feature-profile tcp-unary-metadata-zstd-compressed
+```
+
+The **Call DI** cell is timing-only. One prepared connection runs 64 warm-ups and 512
+successful calls. A separate held call proves asynchronous service and scoped dependency
+disposal in order. In the sampled window every handler suspends, each call owns distinct
+instances, and both disposal paths must register and complete once per call. Latency and
+combined in-process CPU stop at logical completion; physical drain and a successful
+post-window RPC on the original Session are separate requirements. For a non-timed
+functional check use the benchmark executable with
+`--rpc-feature-call-lifetime witness tcp-unary-call-di-async-dispose <new-report.json>`.
+Its four operations and null timing fields cannot qualify as a timed receipt.
+
+The **Metadata + Zstd** pair also supports `--mode allocation`. The original 8,192-byte
+echo and request thresholds are unchanged. Three prepared proxies send empty, single (A)
+and multiple (B) metadata on the same Session. The separate activation sequence is empty,
+A, A, B, B, empty. Each RPC window repeats A, A, B, B; the receiver must see exactly half
+single and half multiple. Every compressed request must hit the real encoder and decoder;
+neither responses nor below-threshold requests may use them. Harness windows must have no
+activity. Unlike the original Zstd pair, per-window counters stay enabled; the same-process
+samples include those counters and are not an isolated metadata delta or a release gate.
+
 ### Matched idempotent Unary controls
 
 ~~~sh

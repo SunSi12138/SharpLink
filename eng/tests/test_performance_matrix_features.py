@@ -532,6 +532,66 @@ class FeatureMatrixTests(unittest.TestCase):
                                            serverDecoded=witness["requestCompressed"], serverCompressAttempts=0,
                                            clientDecoded=0))
 
+    def test_call_di_requires_real_owners_disposal_and_original_session(self):
+        name = "tcp-unary-call-di-async-dispose"
+        skipped = feature_matrix.make_plan(Namespace(mode="allocation", feature_profile=[name]))
+        self.assertEqual("not-run", skipped["profiles"][0]["state"])
+        entry = feature_matrix.make_plan(Namespace(mode="performance", feature_profile=[name]))["profiles"][0]
+        counts = ("handlerEntered", "handlerPending", "handlerPublished", "handlerConsumed", "serviceCreated",
+                  "serviceDisposePending", "serviceDisposed", "scopeCreated", "scopeDisposePending", "scopeDisposed",
+                  "completed", "distinctOwners")
+        raw = dict(schemaVersion=1, featureProfile=name, mode="performance", configuration="Release",
+                   runtimePatch="10.0.15", jit=True, runtimeProfile="Balanced", concurrency=1,
+                   shape="prepared-generated-unary-int32-int32-to-int32", transport="tcp-loopback-same-process",
+                   accounting="client-server-process-total", physicalSession="00000000-0000-0000-0000-000000000217",
+                   operations=512, warmupOperations=64, frequency=1000000, elapsedTicks=1000000,
+                   cpuTicks=5120, latencyTicks=[12] * 512, sameSessionDrained=True, sameSessionReused=True,
+                   activation=dict(serviceHeld=True, scopeHeld=True), lifecycleWitness=dict.fromkeys(counts, 512))
+        receipt = feature_matrix.validate_raw(entry, raw)
+        self.assertEqual(512, receipt["logicalRpcPerSecond"])
+        self.assertEqual(1, receipt["totalCpuMicrosecondsPerLogicalRpc"])
+        self.assertEqual(12, receipt["latencyMicroseconds"]["p99"])
+        for group in ("lifecycleWitness", "activation"):
+            for key in raw[group]:
+                bad = deepcopy(raw)
+                bad[group][key] = 511 if group == "lifecycleWitness" else False
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    feature_matrix.validate_raw(entry, bad)
+        for key, value in (("mode", "witness"), ("warmupOperations", 2), ("operations", 4),
+                           ("physicalSession", "00000000-0000-0000-0000-000000000000"),
+                           ("sameSessionDrained", False), ("sameSessionReused", False),
+                           ("frequency", 0), ("elapsedTicks", 0), ("cpuTicks", -1), ("latencyTicks", [12] * 511)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                feature_matrix.validate_raw(entry, {**raw, key: value})
+
+    def test_metadata_zstd_requires_delivery_and_per_window_codec_counts(self):
+        for case in ("metadata-zstd-below-threshold", "metadata-zstd-compressed"):
+            for mode in ("allocation", "performance"):
+                entry, raw = self.admission_compression_raw(case, mode)
+                self.assertEqual(["F07", "F09"], entry["families"])
+                self.assertEqual("prepared-unary-bytes8192-metadata-zstd-request", entry["shape"])
+                for i, row in enumerate([raw["activation"]] + raw["samples"]):
+                    calls = row["completedIterations"] if i else 6
+                    absent = 0 if i else 2
+                    encoded = calls if case.endswith("-compressed") else 0
+                    providers = dict(clientCompressAttempts=encoded, clientCompressProduced=encoded,
+                                     serverDecoded=encoded, serverCompressAttempts=0, clientDecoded=0)
+                    if not i:
+                        row.update(providers)
+                    row["metadataReceipt"] = dict(absent=absent, single=(calls - absent) // 2,
+                                                  multiple=(calls - absent) // 2, **providers)
+                feature_matrix.validate_raw(entry, raw)
+                for i, row in enumerate([raw["activation"]] + raw["samples"]):
+                    evidence = row["metadataReceipt"]
+                    for key in evidence:
+                        evidence[key] += 1
+                        with self.subTest(case=case, mode=mode, row=i, key=key), self.assertRaises(ValueError):
+                            feature_matrix.validate_raw(entry, raw)
+                        evidence[key] -= 1
+                raw["activation"]["clientCompressAttempts"] += 1
+                with self.assertRaises(ValueError):
+                    feature_matrix.validate_raw(entry, raw)
+
     def test_full_queue_only_charges_real_rejections_on_the_held_pair(self):
         entry, raw = self.admission_compression_raw("admission-queue-full")
         timing = feature_matrix.make_plan(Namespace(mode="performance", feature_profile=[entry["featureProfile"]]))
