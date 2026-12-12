@@ -175,8 +175,8 @@ def make_plan(args):
                     name == f"tcp-unary-{case}", f"unknown Unary feature case: {name}")
             if matched:
                 require(families == MATCHED_UNARY[case], "wrong matched Unary families")
-                if args.mode != "allocation":
-                    entry.update(state="not-run", reason="Matched idempotent cells are allocation-only.")
+                if case == COMBINED + "-exhausted" and args.mode != "allocation":
+                    entry.update(state="not-run", reason="Exhaustion has no successful latency samples.")
                     entries.append(entry)
                     continue
             combined = case in RETRY_OUTCOMES
@@ -602,7 +602,7 @@ def validate_unary_controls(entry, report):
     require(report["invocation"] == expected, "wrong generated Unary invocation")
     activation = report["activation"]
     if matched:
-        require(entry["mode"] == "allocation" and activation.get("heldHandlerResult") == witness["heldHandlerResult"],
+        require(activation.get("heldHandlerResult") == witness["heldHandlerResult"],
                 "wrong held-handler deadline result")
     require(whole(activation["attempts"]) and activation["attempts"] == witness["canaryAttempts"] and
             whole(activation["unavailable"]) and activation["unavailable"] == witness["canaryUnavailable"] and
@@ -632,18 +632,18 @@ def validate_unary_controls(entry, report):
                 "wrong Unary feature logical/physical counts or original Session drain")
         stamps = [row[k] for k in ("startAllocatedBytes", "logicalAllocatedBytes", "drainedAllocatedBytes")]
         require(all(whole(v) for v in stamps) and stamps == sorted(stamps), "invalid Unary allocation boundaries")
+        if case in RETRY_OUTCOMES:
+            validate_retry_outcome(row, logical, completed, retried)
+        elif matched:
+            meter = row["meterReceipt"]
+            require(whole(meter["attempts"]) and whole(meter["unexpected"]) and
+                    all(whole(meter[side][key]) for side in ("client", "server") for key in
+                        ("started", "completed", "activeAdded", "activeRemoved", "duration")),
+                    "invalid matched Meter counts")
+            validate_meter(meter, completed if witness["meter"] else 0)
         if allocation:
             require(row["elapsedTicks"] == row["cpuTicks"] == 0 and row["latencyTicks"] is None,
                     "Unary allocation included performance timing")
-            if case in RETRY_OUTCOMES:
-                validate_retry_outcome(row, logical, completed, retried)
-            elif matched:
-                meter = row["meterReceipt"]
-                require(whole(meter["attempts"]) and whole(meter["unexpected"]) and
-                        all(whole(meter[side][key]) for side in ("client", "server") for key in
-                            ("started", "completed", "activeAdded", "activeRemoved", "duration")),
-                        "invalid matched Meter counts")
-                validate_meter(meter, completed if witness["meter"] else 0)
             measured = {"kind": row["kind"], "requested": requested, "rawBytes": stamps[2] - stamps[0]}
             if logical and case in RETRY_OUTCOMES:
                 measured.update(logicalTerminals=logical, successful=completed, failedUnavailable=logical - completed,
