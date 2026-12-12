@@ -1,7 +1,10 @@
+import hashlib
+import json
 from pathlib import Path
 import runpy
 import tempfile
 import unittest
+from unittest.mock import patch
 import warnings
 from zipfile import ZipFile
 
@@ -85,6 +88,73 @@ class PackedApiGateTests(unittest.TestCase):
                        {"Grants": []}, {"Grants": ["Other", "SharpLink.UnitTests"]}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 check(row | change)
+
+
+class BuildArchiveTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.packages = self.root / "feed"
+        self.packages.mkdir()
+        self.output = self.root / "pack-origin.zip"
+        self.commit = "a" * 40
+        self.files = {}
+        for package in PACKAGES:
+            spec = (f"<package><metadata><id>{package}</id><version>3.0.0</version>"
+                    f'<repository commit="{self.commit}"/></metadata></package>')
+            for suffix in ("nupkg", "snupkg"):
+                with ZipFile(self.packages / f"{package}.3.0.0.{suffix}", "w") as archive:
+                    archive.writestr(f"{package}.nuspec", spec)
+                    if suffix == "nupkg":
+                        for name, tfm, asset in TOOLS["shipped_assets"](package):
+                            path = TOOLS["build_path"](name, tfm)
+                            binary = self.root / path
+                            binary.parent.mkdir(parents=True)
+                            self.files[path.as_posix()] = payload = asset.encode()
+                            binary.write_bytes(payload)
+                            archive.writestr(asset, payload)
+                            (binary.parent / "unrelated.dll").write_bytes(b"must not upload")
+
+    def capture(self, commit=None):
+        with patch("subprocess.check_output", return_value=self.commit + "\n"):
+            TOOLS["archive_build"](self.root, self.packages, "3.0.0", commit or self.commit, self.output)
+
+    def test_original_binary_allowlist_and_replay_pins(self):
+        self.capture()
+        with ZipFile(self.output) as evidence:
+            self.assertCountEqual(evidence.namelist(), [*self.files, "provenance.json", "packages.sha256"])
+            report = json.loads(evidence.read("provenance.json"))
+            self.assertEqual(report["commit"], self.commit)
+            self.assertEqual(len(report["assemblies"]), 17)
+            self.assertEqual(len(report["packages"]), 16)
+            for row in report["assemblies"]:
+                data = evidence.read(row["path"])
+                self.assertEqual(data, self.files[row["path"]])
+                self.assertEqual(hashlib.sha256(data).hexdigest(), row["sha256"])
+            pins = self.root / "pins"
+            pins.write_bytes(evidence.read("packages.sha256"))
+            pairs = runpy.run_path(str(Path(__file__).resolve().parents[1] / "verify-package-pairs.py"))
+            pairs["check_pins"](pins, report["packages"])
+        with self.assertRaises(FileExistsError):
+            self.capture()
+
+    def test_reject_missing_original_generator_and_changed_library(self):
+        (self.root / "src/SharpLink.Generator/bin/Release/netstandard2.0/SharpLink.Generator.dll").unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.capture()
+        (self.root / "src/SharpLink.Abstractions/bin/Release/net11.0/SharpLink.Abstractions.dll").write_bytes(b"other")
+        with self.assertRaisesRegex(ValueError, "differs"):
+            self.capture()
+        self.assertFalse(self.output.exists())
+
+    def test_reject_wrong_checkout_or_missing_symbols(self):
+        with self.assertRaisesRegex(ValueError, "checkout"):
+            self.capture("b" * 40)
+        (self.packages / "SharpLink.Sdk.3.0.0.snupkg").unlink()
+        with self.assertRaisesRegex(ValueError, "closure mismatch"):
+            self.capture()
+        self.assertFalse(self.output.exists())
 
 
 if __name__ == "__main__":

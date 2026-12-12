@@ -42,15 +42,61 @@ FRIENDS = {
 GENERATOR = "analyzers/dotnet/cs/SharpLink.Generator.dll"
 
 
+def shipped_assets(package):
+    for tfm in FRAMEWORKS:
+        yield package, tfm, f"lib/{tfm}/{package}.dll"
+    if package == "SharpLink.Sdk":
+        yield "SharpLink.Generator", "netstandard2.0", GENERATOR
+
+
+def build_path(name, tfm):
+    return Path("src") / name / "bin/Release" / tfm / f"{name}.dll"
+
+
 def validate_layout(package, names):
     assets = [n for n in names if n.lower().endswith(".dll") and
               (n.lower().startswith(("lib/", "ref/", "runtimes/"))
                or n.rsplit("/", 1)[-1].lower() == "sharplink.generator.dll")]
-    expected = [f"lib/{tfm}/{package}.dll" for tfm in FRAMEWORKS]
-    if package == "SharpLink.Sdk":
-        expected.append(GENERATOR)
+    expected = [asset for _, _, asset in shipped_assets(package)]
     if sorted(assets) != sorted(expected):
         raise ValueError(f"{package}: unexpected package assembly layout {assets}")
+
+
+def archive_build(root, packages, version, commit, output):
+    # The Release Gate pack job owns both the original bin files and this feed.
+    if not re.fullmatch("[0-9a-f]{40}", commit or "") or commit != subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=root, text=True).strip():
+        raise ValueError("Archive commit must match the actual checkout")
+    smoke = runpy.run_path(str(Path(__file__).with_name("run-packaged-trim-smoke.py")))
+    manifest = smoke["package_manifest"](packages, version, commit)
+    binaries, rows = {}, []
+    for package in PACKAGES:
+        filename = f"{package}.{version}.nupkg"
+        with zipfile.ZipFile(packages / filename) as archive:
+            validate_layout(package, archive.namelist())
+            for name, tfm, asset in shipped_assets(package):
+                relative = build_path(name, tfm)
+                binary = root.resolve() / relative
+                if binary.resolve(strict=True) != binary or not binary.is_file():
+                    raise ValueError(f"Expected a regular build output at {relative}")
+                data = binary.read_bytes()
+                if not data or data != archive.read(asset):
+                    raise ValueError(f"Build output differs from {filename}:{asset}")
+                binaries[relative.as_posix()] = data
+                rows.append(dict(path=relative.as_posix(), package=filename, asset=asset,
+                                 sha256=hashlib.sha256(data).hexdigest()))
+    if len(binaries) != 17 or len(rows) != 17 or len(manifest) != 16:
+        raise ValueError("Expected 17 shipping assemblies and eight package/symbol pairs")
+    if smoke["package_manifest"](packages, version, commit) != manifest:
+        raise ValueError("The package batch changed during capture")
+    provenance = dict(commit=commit, version=version, packages=manifest, assemblies=rows)
+    pins = "".join(f"{record['sha256']}  {name}\n" for name, record in sorted(manifest.items()))
+    # Write only the allowlist, never build directories or package-cache contents.
+    with zipfile.ZipFile(output, "x") as evidence:
+        for path, data in binaries.items():
+            evidence.writestr(path, data)
+        evidence.writestr("packages.sha256", pins)
+        evidence.writestr("provenance.json", json.dumps(provenance, indent=2) + "\n")
 
 
 def validate_metadata(row, assembly, tfm, version, commit, build_hash, inventory=None):
@@ -73,17 +119,17 @@ def audit_packages(options, emitter, temporary, pairs, manifest):
         path = options.packages / f"{package}.{options.version}.nupkg"
         with zipfile.ZipFile(path) as archive:
             validate_layout(package, archive.namelist())
-            for tfm in FRAMEWORKS:
-                entries.append((package, tfm, f"lib/{tfm}/{package}.dll", temporary / tfm / f"{package}.dll"))
-            if package == "SharpLink.Sdk":
-                generator = temporary / "SharpLink.Generator.dll"
-                generator.write_bytes(archive.read(GENERATOR))
-                entries.append(("SharpLink.Generator", "netstandard2.0", GENERATOR, generator))
+            for name, tfm, asset in shipped_assets(package):
+                path = temporary / tfm / f"{name}.dll"
+                if asset == GENERATOR:
+                    path = temporary / "SharpLink.Generator.dll"
+                    path.write_bytes(archive.read(asset))
+                entries.append((name, tfm, asset, path))
 
     rows = json.loads(subprocess.check_output(["dotnet", str(emitter), "--metadata",
                                                *(path for _, _, _, path in entries)]))
     for row, (name, tfm, asset, path) in zip(rows, entries, strict=True):
-        binary = options.build_root / "src" / name / "bin/Release" / tfm / path.name
+        binary = options.build_root / build_path(name, tfm)
         build_hash = hashlib.sha256(binary.read_bytes()).hexdigest()
         inventory = None
         if tfm in FRAMEWORKS:
@@ -158,14 +204,23 @@ def main():
     root = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("packages", type=Path)
-    parser.add_argument("--version", default="3.0.0")
+    parser.add_argument("--version")
     parser.add_argument("--baseline", type=Path, default=root / "eng/public-api/3.0.0")
     parser.add_argument("--output", type=Path, default=root / "artifacts/public-api/current")
     parser.add_argument("--update", action="store_true", help="Write a shared candidate baseline if both targets agree")
     parser.add_argument("--audit-hashes", type=Path, help="Trusted package/symbol SHA256SUMS; pass --commit and fresh --output")
     parser.add_argument("--commit", help="Full source SHA of this batch")
     parser.add_argument("--build-root", type=Path, default=root, help="Checkout with the same Release build outputs")
+    parser.add_argument("--archive-build", type=Path, help="Capture same-build DLLs before further builds; requires --commit")
     options = parser.parse_args()
+    if options.archive_build:
+        if options.update or options.audit_hashes or options.build_root != root:
+            parser.error("Capture must use the current checkout and cannot update or audit")
+        version = options.version or json.loads((root / "eng/release-versions.json").read_text(encoding="utf-8"))["release"]
+        archive_build(root, options.packages, version, options.commit, options.archive_build)
+        return
+    if options.version is None:
+        options.version = "3.0.0"
     if options.audit_hashes or options.commit is not None or options.build_root != root:
         if options.update or not options.audit_hashes or not re.fullmatch("[0-9a-f]{40}", options.commit or ""):
             parser.error("Audit requires --audit-hashes, --commit, fresh --output and no --update")
