@@ -314,11 +314,18 @@ def validate_meter(receipt, count):
                 f"{side} Meter events did not match {count} calls")
 
 
-def validate_typed(entry, report):
+def validate_typed(entry, report, *, fresh=False):
     def natural(value):
         return type(value) is int and value >= 0
 
-    require(report["schemaVersion"] == 1 and report["mode"] == entry["mode"] == "allocation" and
+    version = report["schemaVersion"]
+    caller_profile = entry["featureProfile"] in (
+        "tcp-typed-cancellable-success", "tcp-typed-cancel", "tcp-typed-timeout")
+    observes_source = version == 2 and caller_profile
+    if fresh and caller_profile:
+        require(observes_source, "new typed run missing caller CTS evidence; rebuild the benchmark")
+    require(type(version) is int and (version == 1 or observes_source) and
+            report["mode"] == entry["mode"] == "allocation" and
             report["configuration"] == "Release" and report["runtimePatch"].startswith("10.") and
             report["runtimeProfile"] == "Balanced" and report["jit"] is True and
             all(type(report[k]) is type(entry[k]) and report[k] == entry[k] for k in
@@ -348,6 +355,15 @@ def validate_typed(entry, report):
                 (row["serverHits"] <= count if terminal else
                  row["serverHits"] == (count if entry["serverTyped"] else 0)), "wrong typed response hits")
         reading = {"kind": kind, "calls": count}
+        # Legacy receipts have no construction evidence. Keep their exact shape on replay.
+        if observes_source:
+            source = row.get("callerSource")
+            require(type(source) is dict and set(source) == {"count", "allocatedBytes"} and
+                    all(natural(n) for n in source.values()) and source["count"] == int(entry["callerToken"]) and
+                    (source["allocatedBytes"] > 0) == entry["callerToken"], "invalid caller CTS construction")
+            reading["callerSource"] = source
+        else:
+            require("callerSource" not in row, "unexpected caller CTS construction in v1")
         for side in sides:
             start, logical, drained = [row[side][k + "AllocatedBytes"] for k in ("start", "logical", "drained")]
             require(all(natural(n) for n in (start, logical, drained)) and start <= logical <= drained and
@@ -365,9 +381,9 @@ def validate_typed(entry, report):
                 combinedBytesPerOperation=sum(totals.values()) / calls)
 
 
-def validate_raw(entry, report):
+def validate_raw(entry, report, *, fresh=False):
     if entry.get("adapter") == "typed-allocation":
-        return validate_typed(entry, report)
+        return validate_typed(entry, report, fresh=fresh)
     if entry.get("adapter") == "oneway":
         return validate_oneway(entry, report)
     if entry.get("adapter") == "named-credit512":
@@ -1176,7 +1192,7 @@ def run(args, plan):
                 process = subprocess.run(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, timeout=90)
             require(process.returncode == 0, f"benchmark exit {process.returncode}")
             raw_bytes = raw.read_bytes()
-            measurement = validate_raw(entry, json.loads(raw_bytes))
+            measurement = validate_raw(entry, json.loads(raw_bytes), fresh=True)
             receipt = {"schemaVersion": 1, "configuration": entry, "state": "passed",
                        "manifestSha256": plan["manifestSha256"], "rawSha256": hashlib.sha256(raw_bytes).hexdigest()}
             if measurement is not None:

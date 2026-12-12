@@ -7,6 +7,7 @@ using System.Net;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Threading.Tasks.Sources;
@@ -106,8 +107,10 @@ internal static class RpcTypedAllocationRunner
     }
 
     private sealed record Side(long StartAllocatedBytes, long LogicalAllocatedBytes, long DrainedAllocatedBytes);
+    private readonly record struct CallerSourceCost(int Count, long AllocatedBytes);
     private sealed record Sample(int Id, string Kind, int Calls, int Pending, long Attempts,
-        int ClientHits, long ServerHits, bool HeldThroughTerminal, long PhysicalConsumptions, Side Client, Side Server);
+        int ClientHits, long ServerHits, bool HeldThroughTerminal, long PhysicalConsumptions, Side Client, Side Server,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CallerSourceCost? CallerSource);
 
     internal static async Task RunAsync(string[] args)
     {
@@ -179,6 +182,7 @@ internal static class RpcTypedAllocationRunner
             throw new InvalidOperationException("Typed peer Session mismatch.");
         var counts = cell.Counts;
         var windows = new List<Sample>(counts.Length);
+        var observeSource = cell.Token || cell.Terminal;
         var key = 0;
         for (var id = 0; id < counts.Length; id++)
         {
@@ -186,8 +190,13 @@ internal static class RpcTypedAllocationRunner
             guard.CancelAfter(PeerWatchdog);
             var count = Math.Max(counts[id], 0);
             var held = cell.Terminal && count != 0;
-            // Fresh caller source per window. Include registrations / Cancel but not source construction.
+            // Synchronous, thread-local construction only. Token access, registration,
+            // cancellation and disposal are not part of this separate observation.
+            var before = observeSource ? GC.GetAllocatedBytesForCurrentThread() : 0;
             using var caller = cell.Token ? new CancellationTokenSource() : null;
+            CallerSourceCost? source = observeSource
+                ? new(caller is null ? 0 : 1, GC.GetAllocatedBytesForCurrentThread() - before)
+                : null;
             var token = caller?.Token ?? default;
             WaitUntil(drained);
             Send(output, Command.Begin);
@@ -245,7 +254,7 @@ internal static class RpcTypedAllocationRunner
                 throw new InvalidOperationException("Typed calls, pending operations or hook totals differ.");
             var kind = id == 0 ? "warmup" : counts[id] < 0 ? "injected-tail" : count == 0 ? "control" : cell.Outcome;
             windows.Add(new Sample(id, kind, count, pending, attempts, hook.Hits - hits, serverHits, serverHeld, consumed,
-                new Side(start, logical, end), remote));
+                new Side(start, logical, end), remote, source));
         }
 
         // With both hooks off, no response interceptor can attest the configured deadline.
@@ -284,7 +293,7 @@ internal static class RpcTypedAllocationRunner
         await using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
         await JsonSerializer.SerializeAsync(file, new
         {
-            schemaVersion = 1,
+            schemaVersion = observeSource ? 2 : 1,
             featureProfile = profile,
             mode = "allocation",
             configuration = "Release",
