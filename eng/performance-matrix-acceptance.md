@@ -408,10 +408,16 @@ python3 eng/verify-feature-batches.py --expected "$out/performance-plan.json" --
   --batch "$out/timed" "$timed_dll_sha256" --describe-latency
 ```
 
-`latencyDescriptions` reports caller-side nearest-rank P50/P95/P99/P99.9 (`p999`) in microseconds
-for `tcp-named-stream-credit512`. With 128 or 512 samples P99.9 is the maximum, not stable tail
-evidence. The client window includes local drain; separate drain duration is unknown. OneWay
-rates do not supply latency (`not-measured`); other profiles are `unsupported` by this projection.
+`latencyDescriptions` projects verified v1 performance samples into nearest-rank P50/P95/P99/P99.9
+(`p999`) in microseconds. Plain/Meter, Unary controls (including Retry and Activity), Call DI,
+immediate admission, Zstd/metadata and split Unary use one sample per logical RPC, not per attempt.
+Split Unary uses the client clock only. Queued admission with or without Retry measures one follower
+per pair, not the holder. These windows end at logical completion, before drain.
+
+Dual named credit profiles time each successful flow, not each item or the separate cancellation
+or deadline witness. Only their client window includes local drain. Drain duration is never inferred.
+OneWay rates do not supply latency (`not-measured`). With 128 or 512 samples P99.9 is the maximum,
+not stable tail evidence; unrecognized adapters are `unsupported`.
 No files are rewritten and the result remains smoke-only.
 
 ### Static TCP runtime eligibility (separate smoke)
