@@ -23,14 +23,17 @@ internal sealed class RpcAllocationMeterWitness : IDisposable
     private bool _otherObserver;
 
     internal RpcAllocationMeterWitness(bool enabled)
+        : this(enabled, typeof(IRpcAllocationBaseline), nameof(IRpcAllocationBaseline.AddAsync)) { }
+
+    internal RpcAllocationMeterWitness(bool enabled, Type contractType, string methodName)
     {
         _enabled = enabled;
-        var load = SharpLinkAssemblyManifestLoader.TryLoad(typeof(IRpcAllocationBaseline).Assembly, out var manifest);
+        var load = SharpLinkAssemblyManifestLoader.TryLoad(contractType.Assembly, out var manifest);
         if (!load.Succeeded)
             throw new InvalidOperationException("Cannot resolve the prepared RPC metric identity.");
-        var contract = manifest!.Contracts.Single(c => c.ContractType == typeof(IRpcAllocationBaseline));
+        var contract = manifest!.Contracts.Single(c => c.ContractType == contractType);
         _contractId = contract.ContractId;
-        _methodId = contract.Methods.Single(m => m.Name == nameof(IRpcAllocationBaseline.AddAsync)).MethodId;
+        _methodId = contract.Methods.Single(m => m.Name == methodName).MethodId;
         var meter = SharpLinkTelemetry.Meter;
         _listener.InstrumentPublished = (instrument, owner) =>
         {

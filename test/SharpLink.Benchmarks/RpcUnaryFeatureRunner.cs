@@ -7,6 +7,7 @@ using System.Net;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using SharpLink.Abstractions;
@@ -31,6 +32,9 @@ public interface IRpcUnaryFeatureProbe : IService
 public sealed class RpcUnaryFeatureProbe : IRpcUnaryFeatureProbe
 {
     internal const int Canary = -1000;
+    internal const int DeadlineCanary = -1001;
+    internal volatile TaskCompletionSource<int>? DeadlineGate;
+    internal volatile bool HeldHandlerEntered;
     private readonly bool _failFirst;
     private int _lastRetryKey = int.MinValue;
     private int _attempts;
@@ -53,6 +57,11 @@ public sealed class RpcUnaryFeatureProbe : IRpcUnaryFeatureProbe
     public ValueTask<int> RetryAsync(int value)
     {
         Interlocked.Increment(ref _attempts);
+        if (value == DeadlineCanary && DeadlineGate is { } gate)
+        {
+            HeldHandlerEntered = true;
+            return new(gate.Task);
+        }
         // A fresh key can fail only once. No test transport or synthetic retry decision.
         if ((_failFirst || value == Canary) &&
             Interlocked.Exchange(ref _lastRetryKey, value) != value)
@@ -87,18 +96,26 @@ internal static class RpcUnaryFeatureRunner
     {
         var scenario = profile switch
         {
+            "tcp-unary-idempotent-off" => Scenario.Off,
+            "tcp-unary-idempotent-deadline" => Scenario.Deadline,
+            "tcp-unary-idempotent-retry-deadline-typed-meter" => Scenario.Combined,
             "tcp-unary-typed" => Scenario.Typed,
             "tcp-unary-typed-deadline" => Scenario.TypedDeadline,
             "tcp-unary-retry-first" => Scenario.RetryFirst,
             "tcp-unary-retry-once" => Scenario.RetryOnce,
             _ => throw new ArgumentException("Invalid Unary feature profile.")
         };
-        var retry = scenario is Scenario.RetryFirst or Scenario.RetryOnce;
-        var timed = scenario == Scenario.TypedDeadline;
+        var matched = scenario is Scenario.Off or Scenario.Deadline or Scenario.Combined;
+        var retry = scenario is Scenario.RetryFirst or Scenario.RetryOnce or Scenario.Combined;
+        var typed = scenario is Scenario.Typed or Scenario.TypedDeadline or Scenario.Combined;
+        var deadline = scenario is Scenario.TypedDeadline or Scenario.Deadline or Scenario.Combined;
+        var meterEnabled = scenario == Scenario.Combined;
         var allocation = mode == "allocation";
+        if (matched && !allocation)
+            throw new ArgumentException("The three matched idempotent profiles are allocation-only.");
         var service = new RpcUnaryFeatureProbe(scenario == Scenario.RetryOnce);
-        var serverHook = retry ? null : new TypedResponse(serverSide: true);
-        var clientHook = retry ? null : new TypedResponse(serverSide: false);
+        var serverHook = !typed ? null : new TypedResponse(serverSide: true);
+        var clientHook = !typed ? null : new TypedResponse(serverSide: false);
         var sb = SharpLinkServerBuilder.Create()
             .UseTcp(0, IPAddress.Loopback)
             .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20));
@@ -107,7 +124,7 @@ internal static class RpcUnaryFeatureRunner
 
         var cb = SharpClientBuilder.Create().UseTcp(IPAddress.Loopback.ToString(), port)
             .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20));
-        if (timed)
+        if (deadline)
             cb.UseRequestTimeout(TimeSpan.FromSeconds(5));
         else
             cb.DisableRequestTimeout();
@@ -145,16 +162,26 @@ internal static class RpcUnaryFeatureRunner
 
         // Each activation probe is outside both windows. Retry-first must still prove that
         // Retry is enabled even though its measured calls all succeed on their first attempt.
-        CheckResult(RpcUnaryFeatureProbe.Canary, await InvokeAsync(RpcUnaryFeatureProbe.Canary).ConfigureAwait(false));
+        // The reserved retry key fails its first attempt even when failFirst is false.
+        var canary = matched && !retry ? -1002 : RpcUnaryFeatureProbe.Canary;
+        CheckResult(canary, await InvokeAsync(canary).ConfigureAwait(false));
         WaitUntilDrained();
-        var activation = new Activation(service.Attempts, service.Unavailable,
+        var attempts = service.Attempts;
+        var unavailable = service.Unavailable;
+        if (scenario == Scenario.Deadline)
+            await VerifyDeadlineAsync().ConfigureAwait(false);
+        var activation = new Activation(attempts, unavailable,
             clientHook?.CanaryHits ?? 0, serverHook?.CanaryHits ?? 0,
-            clientHook?.CanaryDeadlineTicks, serverHook?.CanaryDeadlineTicks, true);
+            clientHook?.CanaryDeadlineTicks, serverHook?.CanaryDeadlineTicks, true,
+            scenario == Scenario.Deadline ? SharpLinkErrorCode.DeadlineExceeded.ToString() : null);
         if (activation.Attempts != (retry ? 2 : 1) || activation.Unavailable != (retry ? 1 : 0) ||
-            activation.ClientTypedHits != (retry ? 0 : 1) || activation.ServerTypedHits != (retry ? 0 : 1) ||
+            activation.ClientTypedHits != (typed ? 1 : 0) || activation.ServerTypedHits != (typed ? 1 : 0) ||
             !DeadlineMatches(activation.ClientCanaryDeadlineTicks) || !DeadlineMatches(activation.ServerCanaryDeadlineTicks))
             throw new InvalidOperationException("Unary feature activation proof did not match the selected profile: " + activation);
 
+        // Do not attribute canary failures or the forced timeout to successful calls.
+        using var meter = matched ? new RpcAllocationMeterWitness(meterEnabled,
+            typeof(IRpcUnaryFeatureProbe), nameof(IRpcUnaryFeatureProbe.RetryAsync)) : null;
         var nextKey = 0;
         for (var i = 0; i < 512; i++)
         {
@@ -196,7 +223,7 @@ internal static class RpcUnaryFeatureRunner
             concurrency = 1,
             physicalSession = observed.PhysicalSessionId,
             accounting = "client-server-process-total",
-            invocation = retry ? "idempotent-retry" : "typed-response",
+            invocation = matched ? "idempotent-int32" : retry ? "idempotent-retry" : "typed-response",
             frequency = Stopwatch.Frequency,
             activation,
             samples
@@ -206,14 +233,40 @@ internal static class RpcUnaryFeatureRunner
             WriteIndented = true
         }).ConfigureAwait(false);
 
-        ValueTask<int> InvokeAsync(int key) => retry ? rpc.RetryAsync(key) : rpc.TypedAsync(key);
+        ValueTask<int> InvokeAsync(int key) => retry || matched ? rpc.RetryAsync(key) : rpc.TypedAsync(key);
+
+        // Real configured timeout, no typed hook or ambient Current dependency.
+        // The service does not finish until the caller has observed DeadlineExceeded.
+        async Task VerifyDeadlineAsync()
+        {
+            var gate = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            service.DeadlineGate = gate;
+            try
+            {
+                await rpc.RetryAsync(RpcUnaryFeatureProbe.DeadlineCanary).AsTask()
+                    .WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+                throw new InvalidOperationException("A held deadline canary returned successfully.");
+            }
+            catch (SharpLinkException ex) when (ex.Code == SharpLinkErrorCode.DeadlineExceeded)
+            {
+                if (!service.HeldHandlerEntered || service.Attempts != attempts + 1 ||
+                    service.Unavailable != unavailable || gate.Task.IsCompleted)
+                    throw new InvalidOperationException("Deadline canary did not hold a single live handler.");
+            }
+            finally
+            {
+                gate.TrySetResult(RpcUnaryFeatureProbe.DeadlineCanary);
+            }
+            WaitUntilDrained();
+            service.DeadlineGate = null;
+        }
 
         bool DeadlineMatches(long? remaining) =>
-            timed ? remaining is > 0 && remaining <= TimeSpan.FromSeconds(5).Ticks : remaining is null;
+            typed && deadline ? remaining is > 0 && remaining <= TimeSpan.FromSeconds(5).Ticks : remaining is null;
 
         void CheckResult(int key, int result)
         {
-            if (result != (retry ? key : (key + ServerOffset) * ClientMultiplier))
+            if (result != (typed ? (key + ServerOffset) * ClientMultiplier : key))
                 throw new InvalidOperationException("Unexpected prepared Unary response or middleware transformation.");
         }
 
@@ -245,6 +298,7 @@ internal static class RpcUnaryFeatureRunner
         async Task MeasureAsync(string kind, int count)
         {
             WaitUntilDrained();
+            var beforeMeter = meter?.Capture() ?? default;
             var beforeAttempts = service.Attempts;
             var beforeUnavailable = service.Unavailable;
             var latencies = allocation ? null : new long[count];
@@ -280,8 +334,11 @@ internal static class RpcUnaryFeatureRunner
             if (attempts != completed + expectedFailures || unavailable != expectedFailures ||
                 service.Attempts < beforeAttempts)
                 throw new InvalidOperationException("Unary feature physical handler counts failed for the sampled window.");
+            var receipt = meter?.Capture().Since(beforeMeter);
+            if (meter is not null && (!meter.IsValidMode() || !receipt!.Value.Matches(meterEnabled ? completed : 0)))
+                throw new InvalidOperationException("Unary Meter mode or exact event counts did not match: " + receipt);
             samples.Add(new(kind, count, completed, attempts, unavailable, true,
-                allocStart, allocLogical, allocDrained, elapsedTicks, cpuTicks, latencies));
+                allocStart, allocLogical, allocDrained, elapsedTicks, cpuTicks, latencies, receipt));
         }
     }
 
@@ -305,10 +362,12 @@ internal static class RpcUnaryFeatureRunner
         }
     }
 
-    private enum Scenario { Typed, TypedDeadline, RetryFirst, RetryOnce }
+    private enum Scenario { Typed, TypedDeadline, RetryFirst, RetryOnce, Off, Deadline, Combined }
     private sealed record Activation(int Attempts, int Unavailable, int ClientTypedHits, int ServerTypedHits,
-        long? ClientCanaryDeadlineTicks, long? ServerCanaryDeadlineTicks, bool SameSessionDrained);
+        long? ClientCanaryDeadlineTicks, long? ServerCanaryDeadlineTicks, bool SameSessionDrained,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? HeldHandlerResult);
     private sealed record Sample(string Kind, int Requested, int LogicalCompleted, int Attempts, int Unavailable,
         bool SameSessionDrained, long StartAllocatedBytes, long LogicalAllocatedBytes, long DrainedAllocatedBytes,
-        long ElapsedTicks, long CpuTicks, long[]? LatencyTicks);
+        long ElapsedTicks, long CpuTicks, long[]? LatencyTicks,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] RpcMeterReceipt? MeterReceipt);
 }

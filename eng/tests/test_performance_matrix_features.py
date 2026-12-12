@@ -231,6 +231,47 @@ class FeatureMatrixTests(unittest.TestCase):
                            physicalSession="00000000-0000-0000-0000-000000000214",
                            frequency=1_000_000, activation=activation, samples=measured)
 
+    def test_matched_unary_allocation_only_and_rejects_unwitnessed_features(self):
+        cases = ("idempotent-off", "idempotent-deadline", "idempotent-retry-deadline-typed-meter")
+        names = [f"tcp-unary-{case}" for case in cases]
+        entries = feature_matrix.make_plan(Namespace(mode="allocation", feature_profile=names))["profiles"]
+        self.assertEqual(names, [e["featureProfile"] for e in entries])
+        self.assertEqual([[], ["F05"], ["F05", "F09", "F10"]], [e["families"] for e in entries])
+        self.assertEqual(3, len({e["rawReport"] for e in entries}))
+        timed = feature_matrix.make_plan(Namespace(mode="performance", feature_profile=names))
+        self.assertTrue(all(e["state"] == "not-run" for e in timed["profiles"]))
+        for i, entry in enumerate(entries):
+            single, raw = self.unary_feature_raw(cases[i])
+            self.assertEqual(entry, single)
+            raw["invocation"] = "idempotent-int32"
+            raw["activation"].update(clientTypedHits=int(i == 2), serverTypedHits=int(i == 2))
+            if i == 1:
+                raw["activation"]["heldHandlerResult"] = "DeadlineExceeded"
+            if i == 2:
+                raw["activation"].update(attempts=2, unavailable=1, clientCanaryDeadlineTicks=45000000,
+                                         serverCanaryDeadlineTicks=44000000)
+            for row in raw["samples"]:
+                n = row["logicalCompleted"] if i == 2 else 0
+                side = dict(started=n, completed=n, activeAdded=n, activeRemoved=n, duration=n)
+                row["meterReceipt"] = dict(client=side.copy(), server=side.copy(), attempts=n, unexpected=0)
+            self.assertEqual(8, len(feature_matrix.validate_raw(entry, raw)["windows"]))
+            for invalidate in (
+                lambda r: r.update(invocation="typed-response"),
+                lambda r: r["activation"].update(heldHandlerResult=None if i == 1 else "DeadlineExceeded"),
+                lambda r: r["activation"].update(clientTypedHits=int(i != 2)),
+                lambda r: r["activation"].update(serverCanaryDeadlineTicks=None if i == 2 else 1000),
+                lambda r: r["activation"].update(attempts=1 if i == 2 else 2),
+                lambda r: r["samples"][1]["meterReceipt"]["server"].update(duration=1),
+                lambda r: r["samples"][0]["meterReceipt"]["client"].update(started=1),
+                lambda r: r["samples"][1].update(unavailable=1, attempts=129),
+                lambda r: r["samples"][1].update(sameSessionDrained=False),
+                lambda r: r["samples"][1].update(cpuTicks=1),
+            ):
+                bad = deepcopy(raw)
+                invalidate(bad)
+                with self.subTest(case=cases[i]), self.assertRaises(ValueError):
+                    feature_matrix.validate_raw(entry, bad)
+
     def test_verifies_four_unary_profiles_in_both_independent_modes(self):
         for case in ("typed", "typed-deadline", "retry-first", "retry-once"):
             entry, raw = self.unary_feature_raw(case)

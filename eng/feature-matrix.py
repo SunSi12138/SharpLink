@@ -18,6 +18,8 @@ BENCHMARK = ROOT / "test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benc
 FAMILY_IDS = {f"F{i:02}" for i in range(1, 11)}
 EXPECTED_SHAPE = "prepared-generated-unary-int32-int32-to-int32"
 EXPECTED_TRANSPORT = "tcp-loopback-same-process"
+MATCHED_UNARY = {"idempotent-off": [], "idempotent-deadline": ["F05"],
+                 "idempotent-retry-deadline-typed-meter": ["F05", "F09", "F10"]}
 
 
 def require(condition, message):
@@ -88,17 +90,29 @@ def make_plan(args):
                                 if args.mode == "allocation" else [["rpc", 128 if queued else 512]])
         elif config["adapter"] == "unary-controls":
             case = config["case"]
-            require(case in ("typed", "typed-deadline", "retry-first", "retry-once") and
+            matched = case in MATCHED_UNARY
+            require((matched or case in ("typed", "typed-deadline", "retry-first", "retry-once")) and
                     name == f"tcp-unary-{case}", f"unknown Unary feature case: {name}")
-            retry = case.startswith("retry-")
+            if matched:
+                require(families == MATCHED_UNARY[case], "wrong matched Unary families")
+                if args.mode != "allocation":
+                    entry.update(state="not-run", reason="Matched idempotent cells are allocation-only.")
+                    entries.append(entry)
+                    continue
+            combined = case == "idempotent-retry-deadline-typed-meter"
+            retry = combined or case.startswith("retry-")
+            typed = combined or case in ("typed", "typed-deadline")
             entry.update(state="planned", adapter=config["adapter"], case=case,
                          transport=EXPECTED_TRANSPORT, shape="prepared-generated-unary-int32-to-int32",
                          runtime="net10.0-jit", performanceProfile="Balanced", concurrency=1,
                          accounting="client-server-process-total", rawReport=f"{name}/raw.json",
-                         witness={"typedSides": [] if retry else ["client", "server"],
-                                  "positiveDeadline": case == "typed-deadline",
+                         witness={"typedSides": ["client", "server"] if typed else [],
+                                  "positiveDeadline": combined or case in ("typed-deadline", "idempotent-deadline"),
                                   "canaryAttempts": 2 if retry else 1,
                                   "canaryUnavailable": 1 if retry else 0})
+            if matched:
+                entry["witness"].update(method="RetryAsync(int)", meter=combined,
+                                        heldHandlerResult="DeadlineExceeded" if case == "idempotent-deadline" else None)
             entry["windows"] = ([[kind, count] for _ in range(2) for count in (128, 512)
                                  for kind in ("harness", "rpc")] if args.mode == "allocation" else [["rpc", 1024]])
         else:
@@ -321,10 +335,15 @@ def validate_unary_controls(entry, report):
     session = report["physicalSession"]
     require(isinstance(session, str) and UUID(session).int != 0, "invalid Unary feature physicalSession")
     witness = entry["witness"]
-    retry = witness["canaryAttempts"] == 2
-    require(report["invocation"] == ("idempotent-retry" if retry else "typed-response"),
-            "wrong generated Unary invocation")
+    matched = entry["case"] in MATCHED_UNARY
+    expected = "idempotent-retry" if entry["case"].startswith("retry-") else "typed-response"
+    if matched:
+        expected = "idempotent-int32"
+    require(report["invocation"] == expected, "wrong generated Unary invocation")
     activation = report["activation"]
+    if matched:
+        require(entry["mode"] == "allocation" and activation.get("heldHandlerResult") == witness["heldHandlerResult"],
+                "wrong held-handler deadline result")
     require(whole(activation["attempts"]) and activation["attempts"] == witness["canaryAttempts"] and
             whole(activation["unavailable"]) and activation["unavailable"] == witness["canaryUnavailable"] and
             activation["sameSessionDrained"] is True, "Unary feature canary did not hit the expected attempts")
@@ -333,7 +352,7 @@ def validate_unary_controls(entry, report):
         remaining = activation[f"{role}CanaryDeadlineTicks"]
         require(whole(hits) and hits == int(role in witness["typedSides"]),
                 f"{role} typed middleware was not witnessed")
-        require((whole(remaining, 1) and remaining <= 50_000_000) if witness["positiveDeadline"]
+        require((whole(remaining, 1) and remaining <= 50_000_000) if witness["positiveDeadline"] and role in witness["typedSides"]
                 else remaining is None, f"{role} did not witness the expected deadline")
     rows = report["samples"]
     require([[row["kind"], row["requested"]] for row in rows] == entry["windows"],
@@ -353,6 +372,13 @@ def validate_unary_controls(entry, report):
         if allocation:
             require(row["elapsedTicks"] == row["cpuTicks"] == 0 and row["latencyTicks"] is None,
                     "Unary allocation included performance timing")
+            if matched:
+                meter = row["meterReceipt"]
+                require(whole(meter["attempts"]) and whole(meter["unexpected"]) and
+                        all(whole(meter[side][key]) for side in ("client", "server") for key in
+                            ("started", "completed", "activeAdded", "activeRemoved", "duration")),
+                        "invalid matched Meter counts")
+                validate_meter(meter, completed if witness["meter"] else 0)
             measured = {"kind": row["kind"], "requested": requested, "rawBytes": stamps[2] - stamps[0]}
             if completed:
                 measured.update(bytesPerLogicalRpc=measured["rawBytes"] / completed, physicalAttempts=row["attempts"])
