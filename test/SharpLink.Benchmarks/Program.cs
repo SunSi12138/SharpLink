@@ -15,6 +15,11 @@ public static class Program
             return;
         }
 #endif
+        if (args is ["--rpc-feature-typed-allocation", ..])
+        {
+            await RpcTypedAllocationRunner.RunAsync(args[1..]);
+            return;
+        }
         if (args is ["--rpc-feature-oneway-allocation" or "--rpc-feature-oneway-performance", ..])
         {
             await RpcOneWayMatrixRunner.RunAsync(args[1..], timed: args[0] == "--rpc-feature-oneway-performance");
