@@ -31,7 +31,7 @@ internal static class RpcCallLifetimeFeatureRunner
         await Task.CompletedTask;
         throw new InvalidOperationException("Build Release before running the Call DI profile.");
 #else
-        if (args is not [("performance" or "witness"), Profile, var path] ||
+        if (args is not [("performance" or "witness" or "allocation"), Profile, var path] ||
             Environment.Version.Major != 10 || !RuntimeFeature.IsDynamicCodeCompiled)
             throw new ArgumentException("Expected Call DI mode, profile and report on .NET 10 JIT.");
 
@@ -104,6 +104,9 @@ internal static class RpcCallLifetimeFeatureRunner
         if (await canary.WaitAsync(Watchdog).ConfigureAwait(false) != 1)
             throw new InvalidOperationException("Wrong Call DI canary result.");
         Drain(1);
+        if (mode == "allocation")
+            return await MeasureAllocationAsync(server, remote, rpc, state, peer.PhysicalSessionId, Drain)
+                .ConfigureAwait(false);
         for (var i = 2; i <= warmupOperations + 1; i++)
             Verify(await rpc.AddAsync(0, i).ConfigureAwait(false), i);
         var before = warmupOperations + 1;
@@ -127,22 +130,7 @@ internal static class RpcCallLifetimeFeatureRunner
         long? elapsedTicks = timed ? Stopwatch.GetTimestamp() - start : null;
         var cpuTicks = process?.TotalProcessorTime.Ticks - cpu;
         Drain(before + operations);
-        var handler = state.Handler.GetCounts().Since(new HandlerCounts(before, before, before, before));
-        var lifecycleWitness = new
-        {
-            handlerEntered = handler.Calls,
-            handlerPending = handler.Registered,
-            handlerPublished = handler.Published,
-            handlerConsumed = handler.Consumed,
-            serviceCreated = state.Services.Created - before,
-            serviceDisposePending = state.Services.Registered - before,
-            serviceDisposed = state.Services.Consumed - before,
-            scopeCreated = state.Scopes.Created - before,
-            scopeDisposePending = state.Scopes.Registered - before,
-            scopeDisposed = state.Scopes.Consumed - before,
-            completed,
-            distinctOwners = state.DistinctOwners - before
-        };
+        var lifecycleWitness = Capture(state, before, completed);
 
         // Reuse is a real RPC after the measured window, not a connected flag.
         var recovery = before + operations + 1;
@@ -201,6 +189,122 @@ internal static class RpcCallLifetimeFeatureRunner
             }
             throw new InvalidOperationException("The original Call DI Session changed.");
         }
+    }
+
+    private static object Capture(Lifetime state, int before, int completed)
+    {
+        var handler = state.Handler.GetCounts().Since(new HandlerCounts(before, before, before, before));
+        return new
+        {
+            handlerEntered = handler.Calls,
+            handlerPending = handler.Registered,
+            handlerPublished = handler.Published,
+            handlerConsumed = handler.Consumed,
+            serviceCreated = state.Services.Created - before,
+            serviceDisposePending = state.Services.Registered - before,
+            serviceDisposed = state.Services.Consumed - before,
+            scopeCreated = state.Scopes.Created - before,
+            scopeDisposePending = state.Scopes.Registered - before,
+            scopeDisposed = state.Scopes.Consumed - before,
+            completed,
+            distinctOwners = state.DistinctOwners - before
+        };
+    }
+
+    private static async Task<object> MeasureAllocationAsync(SharpLinkServer server, ServerConnectionState remote,
+        IRpcAllocationBaseline rpc, Lifetime state, Guid physicalSession, Action<int> drain)
+    {
+        // Resolve the real, static Call registration once. The local arm skips transport
+        // and dispatch, not Call activation, the handler, or either DisposeAsync path.
+        // This private owner always awaits the disposal receipt once. The TCP arm
+        // retains its own normal fast/fallback choice, including completion races.
+        var registry = typeof(SharpLinkServer).GetField("_serviceModuleRegistry", BindingFlags.Instance | BindingFlags.NonPublic)
+            ?.GetValue(server) as ServerServiceModuleRegistry ?? throw new InvalidOperationException("No service registry.");
+        var registration = registry.ServicesStorage.Values.Single(r => r.ContractType == typeof(IRpcAllocationBaseline));
+        if (registration.Lifetime != SharpLinkServiceLifetime.Call)
+            throw new InvalidOperationException("Expected the original Call registration.");
+
+        const int warmupPerArm = 64;
+        var sequence = 1; // The held real RPC has consumed both disposal receipts.
+        for (var i = 0; i < warmupPerArm; i++)
+        {
+            Verify(await rpc.AddAsync(0, ++sequence).ConfigureAwait(false), sequence);
+            drain(sequence);
+            var lease = await registration.AcquireAsync(remote, isStream: false).ConfigureAwait(false);
+            try
+            {
+                Verify(await ((IRpcAllocationBaseline)lease.Service).AddAsync(0, ++sequence).ConfigureAwait(false), sequence);
+            }
+            finally { await lease.DisposeForAwaitingCallAsync().ConfigureAwait(false); }
+        }
+        drain(sequence);
+
+        (string Kind, int Count)[] windows =
+        [
+            ("empty", 0), ("host", 64), ("tcp", 64), ("host", 256), ("tcp", 256),
+            ("empty", 0), ("tcp", 256), ("host", 256), ("tcp", 64), ("host", 64)
+        ];
+        var samples = new object[windows.Length];
+        for (var row = 0; row < windows.Length; row++)
+        {
+            var (kind, count) = windows[row];
+            var before = sequence;
+            var local = kind == "host";
+            drain(before);
+            var start = GC.GetTotalAllocatedBytes(precise: true);
+            for (var i = 0; i < count; i++)
+            {
+                sequence++;
+                if (local)
+                {
+                    var lease = await registration.AcquireAsync(remote, isStream: false).ConfigureAwait(false);
+                    try
+                    {
+                        var service = (IRpcAllocationBaseline)lease.Service;
+                        Verify(await service.AddAsync(0, sequence).ConfigureAwait(false), sequence);
+                    }
+                    finally { await lease.DisposeForAwaitingCallAsync().ConfigureAwait(false); }
+                }
+                else
+                    Verify(await rpc.AddAsync(0, sequence).ConfigureAwait(false), sequence);
+            }
+            var logical = GC.GetTotalAllocatedBytes(precise: true);
+            drain(sequence);
+            var drained = GC.GetTotalAllocatedBytes(precise: true);
+            samples[row] = new
+            {
+                kind,
+                count,
+                start,
+                logical,
+                drained,
+                sameSessionDrained = true,
+                lifecycleWitness = Capture(state, before, sequence - before)
+            };
+        }
+        Verify(await rpc.AddAsync(0, ++sequence).ConfigureAwait(false), sequence);
+        drain(sequence);
+        return new
+        {
+            schemaVersion = 1,
+            featureProfile = Profile,
+            mode = "allocation",
+            configuration = "Release",
+            runtimePatch = Environment.Version.ToString(),
+            jit = true,
+            runtimeProfile = "Balanced",
+            shape = "prepared-generated-unary-int32-int32-to-int32",
+            transport = "tcp-loopback-same-process",
+            concurrency = 1,
+            accounting = "client-server-process-total",
+            physicalSession,
+            warmupPerArm,
+            hostBoundary = "registered-call-awaiting-lease-without-transport-or-dispatch",
+            activation = new { serviceHeld = true, scopeHeld = true },
+            sameSessionDrained = true,
+            sameSessionReused = true,
+            samples
+        };
     }
 
     private static void Verify(int actual, int expected)

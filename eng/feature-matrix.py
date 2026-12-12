@@ -169,7 +169,13 @@ def make_plan(args):
                              rawReport=f"{name}/raw.json", latencyKind="rpc-caller", cpuBoundary="logical-completion",
                              witness={"serviceHeld": True, "scopeHeld": True})
             else:
-                entry.update(state="not-run", reason="Call DI async disposal is timing-only.")
+                entry.update(state="planned", adapter=config["adapter"], shape=EXPECTED_SHAPE,
+                             transport=EXPECTED_TRANSPORT, runtime="net10.0-jit", performanceProfile="Balanced",
+                             concurrency=1, accounting="client-server-process-total", warmupPerArm=64,
+                             rawReport=f"{name}/raw.json", hostBoundary="registered-call-awaiting-lease-without-transport-or-dispatch",
+                             witness={"serviceHeld": True, "scopeHeld": True},
+                             windows=[["empty", 0], ["host", 64], ["tcp", 64], ["host", 256], ["tcp", 256],
+                                      ["empty", 0], ["tcp", 256], ["host", 256], ["tcp", 64], ["host", 64]])
         elif config["adapter"] == "admission-compression":
             case = config["case"]
             full = case == "admission-queue-full"
@@ -762,21 +768,47 @@ def validate_call_lifetime(entry, report):
     def whole(value, minimum=0):
         return type(value) is int and value >= minimum
 
-    require(entry["mode"] == report["mode"] == "performance" and whole(report["schemaVersion"]) and
+    require(entry["mode"] == report["mode"] and whole(report["schemaVersion"]) and
             report["schemaVersion"] == 1 and report["configuration"] == "Release" and report["jit"] is True and
             report["runtimePatch"].startswith("10.") and report["runtimeProfile"] == entry["performanceProfile"],
-            "wrong Call DI timing mode or runtime")
-    for key in ("featureProfile", "shape", "transport", "accounting", "concurrency", "operations", "warmupOperations"):
+            "wrong Call DI mode or runtime")
+    allocation = entry["mode"] == "allocation"
+    specifics = ("hostBoundary", "warmupPerArm") if allocation else ("operations", "warmupOperations")
+    for key in ("featureProfile", "shape", "transport", "accounting", "concurrency", *specifics):
         require(type(report[key]) is type(entry[key]) and report[key] == entry[key], f"wrong Call DI configuration: {key}")
     require(UUID(report["physicalSession"]).int != 0 and report["sameSessionDrained"] is True and
             report["sameSessionReused"] is True and all(report["activation"].get(k) is True for k in entry["witness"]),
             "missing Call DI disposal gates or same-Session recovery")
+    def check_counts(evidence, n):
+        for key in ("handlerEntered", "handlerPending", "handlerPublished", "handlerConsumed", "serviceCreated",
+                    "serviceDisposePending", "serviceDisposed", "scopeCreated", "scopeDisposePending", "scopeDisposed",
+                    "completed", "distinctOwners"):
+            require(whole(evidence.get(key)) and evidence[key] == n, f"wrong Call DI lifecycle count: {key}")
+
+    if allocation:
+        require(not {"frequency", "cpuTicks", "elapsedTicks", "latencyTicks"} & report.keys(),
+                "Call DI allocation report contains timing")
+        rows = report["samples"]
+        require([[r["kind"], r["count"]] for r in rows] == entry["windows"],
+                "missing or reordered Call DI windows")
+        windows = []
+        for row in rows:
+            count = row["count"]
+            require(whole(count) and row["sameSessionDrained"] is True, "Call DI window did not drain")
+            check_counts(row["lifecycleWitness"], count)
+            counters = [row[k] for k in ("start", "logical", "drained")]
+            require(all(whole(n) for n in counters) and sorted(counters) == counters,
+                    "invalid Call DI allocation boundaries")
+            start, logical, drained = counters
+            item = dict(kind=row["kind"], count=count, logicalBytes=logical - start, drainedBytes=drained - start)
+            if count:
+                unit = "bytesPerHostCall" if row["kind"] == "host" else "bytesPerLogicalRpc"
+                item[unit] = (drained - start) / count
+            windows.append(item)
+        return dict(windows=windows, hostBoundary=entry["hostBoundary"], controlSubtraction=False)
+
     n = entry["operations"]
-    evidence = report["lifecycleWitness"]
-    for key in ("handlerEntered", "handlerPending", "handlerPublished", "handlerConsumed", "serviceCreated",
-                "serviceDisposePending", "serviceDisposed", "scopeCreated", "scopeDisposePending", "scopeDisposed",
-                "completed", "distinctOwners"):
-        require(whole(evidence.get(key)) and evidence[key] == n, f"wrong Call DI lifecycle count: {key}")
+    check_counts(report["lifecycleWitness"], n)
     ticks = report["latencyTicks"]
     require(whole(report["frequency"], 1) and whole(report["elapsedTicks"], 1) and whole(report["cpuTicks"]) and
             isinstance(ticks, list) and len(ticks) == n and all(whole(t) for t in ticks), "invalid Call DI timing")

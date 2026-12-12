@@ -166,7 +166,7 @@ python eng/feature-matrix.py --mode performance --output out/call-meta \
   --feature-profile tcp-unary-metadata-zstd-compressed
 ```
 
-The **Call DI** cell is timing-only. One prepared connection runs 64 warm-ups and 512
+In performance mode, the **Call DI** cell runs 64 warm-ups and 512
 successful calls. A separate held call proves asynchronous service and scoped dependency
 disposal in order. In the sampled window every handler suspends, each call owns distinct
 instances, and both disposal paths must register and complete once per call. Latency and
@@ -175,6 +175,20 @@ post-window RPC on the original Session are separate requirements. For a non-tim
 functional check use the benchmark executable with
 `--rpc-feature-call-lifetime witness tcp-unary-call-di-async-dispose <new-report.json>`.
 Its four operations and null timing fields cannot qualify as a timed receipt.
+
+In allocation mode the same Call DI ID uses a gate before sampling, 64 warm-ups
+per arm and two opposite-order groups with empty controls and 64/256 calls per arm.
+The **host** arm uses the server's own Call registration, scope factory, suspended
+business handler and the single-consumer disposal helper
+`DisposeForAwaitingCallAsync`. It bypasses transport and dispatch;
+its logical boundary includes lease disposal. The **TCP** arm measures both sides in
+one process through receipt of the reply, followed by full drain. It retains the
+real dispatcher's choice of disposal path; a completion race may choose a different
+path than the explicitly awaited local lease. Both arms include
+their actual per-call service, scoped dependency, asynchronous disposal receipts,
+coordination and counters. A final RPC proves original Session reuse.
+Report raw Start/Logical/Drained counts and separate B/host-call and B/RPC.
+Never subtract either control or label the result as framework-only overhead.
 
 The **Metadata + Zstd** pair also supports `--mode allocation`. The original 8,192-byte
 echo and request thresholds are unchanged. Three prepared proxies send empty, single (A)
