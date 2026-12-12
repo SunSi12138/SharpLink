@@ -20,6 +20,25 @@ Generated ABI 与网络协议是独立版本轴：3.0 使用 **Protocol v2 / min
 
 发布要求验证当前 3.0 包的 Client/Server 互操作及拒绝路径的正确性。历史命名的 `eng/verify-protocol-v2-cross-version.sh` 实际从同一批当前包构建 Client/Server，覆盖双进程 Unary、Client/Server/Duplex Streaming 和 OneWay；它不是 2.0.3 ↔ 3.0 矩阵，不提供跨 major 成功互操作证据。该说明定义验证范围，不宣称任一候选已经通过。
 
+### 迁移拦截器
+
+已有的 `AddInterceptor` 仍在外层执行。需要读写强类型业务值时，Client 和 Server 的 Builder 使用相同的接口，按用途选择：
+
+| 目的 | 接口与注册入口 | 调用约定 |
+| --- | --- | --- |
+| 改写请求 | `ISharpLinkRequestInterceptor` → `AddRequestInterceptor` | 同步返回原值或同类型替换值，框架继续调用。 |
+| 改写成功响应 | `ISharpLinkResponseInterceptor` → `AddResponseInterceptor` | 同步返回结果，不接收异常、取消或 ACK、OneWay 完成信号。 |
+| 等待下游或短路 | `ISharpLinkInterceptor` → `AddTypedInterceptor` | 这三类中只有它接收 `next`。实现者最多调用一次，直接返回或等待其结果，不得留到调用结束后使用。 |
+
+全局注册不必逐方法改契约。单个非流业务参数保留原类型；多个非流业务参数由声明契约的程序集生成两端共用的只读结构体。
+例如 `AddAsync(int x, int y, CancellationToken ct)` 的请求包含 `X`、`Y`，不包含取消令牌。
+需要让多个方法共用一种请求类型时，在这些方法上显式标注 `[RpcRequest(typeof(Operands))]`，生成器会校验映射。
+只匹配某种请求或响应类型时，用 `AddTypedInterceptorRegistration`；运行时通过 `TryGetTypedInterceptors` 增删、启停或调整顺序，已受理的调用保留原快照。
+
+生成式 Unary、ACK、OneWay 和三种流式 RPC 都可拦截。流的整次调用与逐条消息分开：
+要转换流元素，分别注册 `RequestMessages` 或 `ResponseMessages`。OneWay 的本地完成不表示远端已执行。
+用同一版 3.0 SDK 重新生成契约、代理和服务端 Stub，不能只替换运行时包。参见[完整注册与请求类型示例](observability.md#全局强类型拦截器)。
+
 ### 自定义客户端与测试替身：把业务契约注入应用
 
 2.x 的测试客户端可以用 `Get<T>()` 直接返回业务替身。3.0 的 `ISharpLinkClient` 和 `ISharpLinkMultiClusterClient` 默认在 `CreateProxy<T>()` 抛出 `NotSupportedException`。`RpcProxy<T>` 没有公开构造器，本地契约句柄也由框架签发；不能把已有的 `T` 包装成已准备的代理。

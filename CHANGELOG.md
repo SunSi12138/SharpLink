@@ -14,6 +14,8 @@
 
 ### Added
 
+- Client and Server now share [typed interceptors](doc/observability.md#全局强类型拦截器) for generated Unary, ACK, OneWay and streaming RPCs. Register hooks globally or by exact type. Regenerate contracts, proxies and stubs together for shared request types and stream message hooks. See the [migration guide](doc/migration.md#迁移拦截器).
+
 - Added native 3.0 contract inventory and coordinated assembly replacement. Eligible calls already executing stay on the old registration through physical completion; activated peers can use the replacement on the same connection. See [coordinating a service replacement](doc/coordinated-version-change.md).
 
 - Removed the legacy SDK type forwarders. The contract types and their `SharpLink.Sdk` namespace remain unchanged in `SharpLink.Abstractions`; rebuild against 3.0 and update any stored type names or reflection lookups that refer to the old SDK assembly identity.
@@ -25,7 +27,9 @@
 
 - Client-streaming and duplex calls start producing input after publishing the request, without waiting for a per-call acknowledgement. Input remains flow-controlled and the server still must admit the call before delivering input to the service.
 
-## [2.0.4] - 2026-10-11
+## 2.0.4 开发记录 - 2026-10-11
+
+此处保留开发时的版本号和记录日期，不代表正式发布。3.0 的迁移基线是 [2.0.3 正式版](https://github.com/SunSi12138/SharpLink/releases/tag/v2.0.3)，无需先升级到 2.0.4。
 
 ### Changed
 
