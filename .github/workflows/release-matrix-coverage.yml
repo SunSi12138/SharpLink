@@ -1,0 +1,185 @@
+name: "3.0 release matrix: candidate coverage only"
+
+on:
+  workflow_dispatch:
+    inputs:
+      frozen_sha:
+        description: Exact 40-character commit at the selected branch tip
+        type: string
+        required: true
+      execute:
+        description: Schedule the entire 3.0 coverage run (no performance verdict)
+        type: boolean
+        default: false
+      confirm_resources:
+        description: Confirm dedicated capacity and evidence storage for 378 shards
+        type: boolean
+        default: false
+      parallel_per_os:
+        description: Concurrent shard jobs on each OS
+        type: choice
+        options: ['1', '2', '3', '4']
+        default: '1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ inputs.execute && 'release-matrix-coverage' || format('matrix-plan-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+  PYTHONUTF8: '1'
+
+jobs:
+  manifest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      linux: ${{ steps.plan.outputs.linux }}
+      macos: ${{ steps.plan.outputs.macos }}
+      windows: ${{ steps.plan.outputs.windows }}
+    steps:
+      - name: Bind the reviewed 3.0 branch, candidate and tool to a single commit
+        shell: bash
+        env:
+          EXPECTED: ${{ inputs.frozen_sha }}
+          TOOL: ${{ github.workflow_sha }}
+          RUN_LOAD: ${{ inputs.execute }}
+          CAPACITY: ${{ inputs.confirm_resources }}
+        run: |
+          set -eu
+          test "$GITHUB_REF_TYPE" = branch
+          test "$GITHUB_SHA" = "$EXPECTED"
+          test "$GITHUB_SHA" = "$TOOL"
+          test "$RUN_LOAD" = "$CAPACITY"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: plan
+        shell: bash
+        env:
+          LOAD: ${{ inputs.execute }}
+          LIMIT: ${{ inputs.parallel_per_os }}
+        run: |
+          set -eu
+          mode=(--mode plan-only)
+          if [[ "$LOAD" == true ]]; then mode=(--mode full-structural --resources-confirmed); fi
+          python3 eng/performance-matrix-scheduler.py plan --root . --campaign "$RUNNER_TEMP/plan" \
+            --tool-sha "$GITHUB_SHA" --candidate-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" --max-parallel "$LIMIT" --github-output "$GITHUB_OUTPUT" "${mode[@]}"
+          python3 - "$RUNNER_TEMP/plan/campaign.json" "$LOAD" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf8"))
+          actual = {k: (v["shards"], v["reports"], v["cells"]) for k, v in data["platformTotals"].items()}
+          unix = (135, 2835, 19170)
+          if actual != dict(linux=unix, macos=unix, windows=(108, 2205, 14910)):
+              sys.exit("3.0 matrix changed; review coverage before running")
+          if len(set(data["selected"])) != (378 if sys.argv[2] == "true" else 0):
+              sys.exit("selection does not match the invocation")
+          PY
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/plan
+          if-no-files-found: error
+          retention-days: 30
+
+  linux:
+    needs: manifest
+    if: inputs.execute && inputs.confirm_resources
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.parallel_per_os) }}
+      matrix: ${{ fromJSON(needs.manifest.outputs.linux) }}
+    uses: ./.github/workflows/release-coverage-cell.yml
+    with:
+      platform: linux
+      shard: ${{ matrix.shard }}
+
+  macos:
+    needs: manifest
+    if: inputs.execute && inputs.confirm_resources
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.parallel_per_os) }}
+      matrix: ${{ fromJSON(needs.manifest.outputs.macos) }}
+    uses: ./.github/workflows/release-coverage-cell.yml
+    with:
+      platform: macos
+      shard: ${{ matrix.shard }}
+
+  windows:
+    needs: manifest
+    if: inputs.execute && inputs.confirm_resources
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.parallel_per_os) }}
+      matrix: ${{ fromJSON(needs.manifest.outputs.windows) }}
+    uses: ./.github/workflows/release-coverage-cell.yml
+    with:
+      platform: windows
+      shard: ${{ matrix.shard }}
+
+  coverage:
+    needs: [manifest, linux, macos, windows]
+    if: always() && inputs.execute && needs.manifest.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/plan
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: raw-${{ github.run_id }}-${{ github.run_attempt }}-*
+          merge-multiple: false
+          path: ${{ runner.temp }}/incoming
+      - name: Assemble one namespace per verified shard without overwrite
+        shell: bash
+        run: |
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          plan = json.loads((root / "plan/campaign.json").read_text())
+          prefix = f"raw-{plan['runId']}-{plan['runAttempt']}-"
+          expected = {prefix + k.replace(":", "-"): k.split(":") for k in plan["selected"]}
+          incoming, raw = root / "incoming", root / "raw"
+          actual = {p.name for p in incoming.iterdir()}
+          if actual != expected.keys() or len(expected) != 378:
+              sys.exit(f"missing or unexpected shard archives: {sorted(actual ^ expected.keys())}")
+          raw.mkdir()
+          for name, (os_id, shard) in expected.items():
+              archive = incoming / name
+              for part in (f"jobs/{os_id}/{shard}.start.json", f"jobs/{os_id}/{shard}.finish.json",
+                           f"checks/{os_id}/{shard}.json", f"evidence/{os_id}/{shard}"):
+                  dest = raw / part
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  if dest.exists():
+                      sys.exit(f"duplicate evidence: {part}")
+                  (archive / part).rename(dest)
+              if any(not p.is_dir() for p in archive.rglob("*")):
+                  sys.exit(f"unexpected evidence in {name}")
+          PY
+      - name: Reject missing cells, incorrect binary provenance or mixed attempts
+        if: always()
+        shell: bash
+        run: |
+          python3 eng/performance-matrix-scheduler.py aggregate --root . --campaign "$RUNNER_TEMP/plan" \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" --tool-sha "$GITHUB_SHA" \
+            --output "$RUNNER_TEMP/raw" --summary "$RUNNER_TEMP/coverage.json"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-only-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/coverage.json
+          retention-days: 30
+          if-no-files-found: error

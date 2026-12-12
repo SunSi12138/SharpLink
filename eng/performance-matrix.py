@@ -213,7 +213,7 @@ def capture(args):
     for path in paths:
         copy = destination / path.name
         shutil.copyfile(path, copy)
-        artifacts.append({"path": str(copy.relative_to(output.parent)), "sha256": hashlib.sha256(copy.read_bytes()).hexdigest(),
+        artifacts.append({"path": copy.relative_to(output.parent).as_posix(), "sha256": hashlib.sha256(copy.read_bytes()).hexdigest(),
                           "entryPoint": path == binary, "originalPath": str(path)})
     cpu = platform.processor()
     if platform.system() == "Darwin":
@@ -306,13 +306,21 @@ def validate_provenance(provenance, shard, plan, directory):
     expected = {(r["runtime"], r["project"]) for r in shard["reports"]}
     binaries = provenance["binaries"]
     require(collections.Counter((b["runtime"], b["project"]) for b in binaries) == collections.Counter(expected), "binary runtime/project identity mismatch")
+    seen_paths = set()
     for binary in binaries:
         artifacts = binary["artifacts"]
         require(artifacts and sum(a["entryPoint"] is True for a in artifacts) == 1, "missing/duplicate entry binary")
-        require(len({a["path"] for a in artifacts}) == len(artifacts), "duplicate binary artifact")
         for artifact in artifacts:
-            path = (directory / artifact["path"]).resolve()
-            require(path.is_relative_to((directory / "binaries").resolve()) and path.is_file(), "missing/outside binary artifact")
+            # Use the same portable artifact name on the capturing and aggregating hosts.
+            relative = artifact["path"]
+            require(isinstance(relative, str) and relative.startswith("binaries/") and
+                    "\\" not in relative and ":" not in relative and
+                    all(part not in ("", ".", "..") for part in relative.split("/")), "invalid binary artifact path")
+            path = (directory / relative).resolve()
+            require(path.is_relative_to(directory.resolve() / "binaries") and path.is_file(), "missing/outside binary artifact")
+            key = path.as_posix().casefold() if plan["platform"] == "windows" else path.as_posix()
+            require(key not in seen_paths, "duplicate binary artifact")
+            seen_paths.add(key)
             require(re.fullmatch(r"[0-9a-f]{64}", artifact["sha256"]) is not None and
                     hashlib.sha256(path.read_bytes()).hexdigest() == artifact["sha256"], "binary integrity mismatch")
             require(bool(artifact["originalPath"]), "missing actual binary input path")

@@ -287,6 +287,7 @@ class FullMatrixPlanTests(unittest.TestCase):
             artifacts = captured["binaries"][0]["artifacts"]
             self.assertEqual(2, len(artifacts))
             entry = next(a for a in artifacts if a["entryPoint"])
+            self.assertEqual("binaries/jit-SharpLink.LoadTest/SharpLink.LoadTest.dll", entry["path"])
             archived = Path(args.output).parent / entry["path"]
             self.assertEqual(binary.read_bytes(), archived.read_bytes())
             self.assertEqual(hashlib.sha256(binary.read_bytes()).hexdigest(), entry["sha256"])
@@ -295,6 +296,24 @@ class FullMatrixPlanTests(unittest.TestCase):
             with patch.object(matrix, "git", side_effect=lambda root, *args: SHA if args[0] == "rev-parse" else " M changed"):
                 with self.assertRaisesRegex(ValueError, "clean source"):
                     matrix.capture(args)
+
+    def test_binary_artifact_inventory_uses_only_unique_portable_relative_paths(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = self.evidence(Path(temp))
+            prov = matrix.read_json(directory / "provenance.json")
+            matrix.validate_provenance(prov, self.shard, self.plan, directory)
+            artifacts = prov["binaries"][0]["artifacts"]
+            original = artifacts[0]["path"]
+            for bad in (str((directory / original).resolve()), "C:/" + original, "/" + original,
+                        original.replace("/", "\\"), "binaries/../" + original,
+                        "binaries/./SharpLink.LoadTest.dll", "binaries//SharpLink.LoadTest.dll"):
+                with self.subTest(path=bad), self.assertRaisesRegex(ValueError, "invalid binary artifact path"):
+                    artifacts[0]["path"] = bad
+                    matrix.validate_provenance(prov, self.shard, self.plan, directory)
+            artifacts[0]["path"] = original
+            artifacts.append(dict(artifacts[0], entryPoint=False))
+            with self.assertRaisesRegex(ValueError, "duplicate binary artifact"):
+                matrix.validate_provenance(prov, self.shard, self.plan, directory)
 
     def test_duplicate_json_keys_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
