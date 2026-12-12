@@ -4,9 +4,11 @@ using SharpLink.Client;
 using SharpLink.Sdk;
 using SharpLink.Server;
 
-if (args is ["process-coordination", ("server" or "client"), var processPlugins, var processHandoff])
+if (args is ["process-coordination", ("server" or "client"), var processPlugins, var processHandoff, .. var options] &&
+    options is [] or [("tcp" or "shared-memory"), ("client" or "server")])
 {
-    await CoordinationSmoke.RunProcessAsync(args[1], Path.GetFullPath(processPlugins), Path.GetFullPath(processHandoff));
+    await CoordinationSmoke.RunProcessAsync(args[1], Path.GetFullPath(processPlugins), Path.GetFullPath(processHandoff),
+        options is ["shared-memory", _], options.Length == 0 ? null : options[1]);
     return;
 }
 if (args is ["independent-endpoints", ("tcp" or "shared-memory"), ("static" or "resolver"), var endpointPlugins])
@@ -25,7 +27,7 @@ if (args is ["coordinate", ("tcp" or "shared-memory"), ("manual" or "automatic" 
     return;
 }
 if (args is not [("tcp" or "shared-memory")])
-    throw new ArgumentException("Use <transport>, coordinate <transport> <mode> <plugin-directory>, multi-ready <transport> <approve|defer|relocal> <plugin-directory>, independent-endpoints <transport> <static|resolver> <plugin-directory>, or process-coordination <server|client> <plugin-directory> <handoff-directory>.");
+    throw new ArgumentException("Use <transport>, coordinate <transport> <mode> <plugin-directory>, multi-ready <transport> <approve|defer|relocal> <plugin-directory>, independent-endpoints <transport> <static|resolver> <plugin-directory>, or process-coordination <server|client> <plugin-directory> <handoff-directory> [<transport> <client|server>].");
 
 var transport = args[0];
 using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(25));
