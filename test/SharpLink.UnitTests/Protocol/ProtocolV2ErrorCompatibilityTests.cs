@@ -3,13 +3,13 @@ namespace SharpLink.UnitTests.Protocol;
 public class ProtocolV2ErrorCompatibilityTests
 {
     [Test]
+    [Arguments((ushort)2)]
     [Arguments((ushort)3)]
     [Arguments((ushort)4)]
-    [Arguments((ushort)5)]
     public async Task PreparedProfileShouldRejectEarlierWireMinors(ushort legacyMinor)
     {
-        // Development minor 5 required an input receipt and cannot interoperate.
-        const ushort preparedProfileMinor = 6;
+        // 2.0.3 used minor 4; prepared bindings require a new grammar.
+        const ushort preparedProfileMinor = 5;
         Ensure(ProtocolV2Constants.MinorVersion == preparedProfileMinor,
             "this test must run on the exact prepared wire generation under rehearsal");
         Ensure(

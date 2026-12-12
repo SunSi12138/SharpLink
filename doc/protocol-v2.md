@@ -2,7 +2,7 @@
 
 Protocol v2 是当前 SharpLink 的唯一线协议，不提供 Protocol v1 兼容或恢复扫描。任何 magic、长度、类型、标志或载荷结构错误都作为连接级 `ProtocolViolation` 处理并关闭连接。
 
-3.0 的 protocol minor 与最低可接受 minor 均为 6。旧 minor 在握手阶段以 `Unimplemented` 拒绝。当前版本使用 Session-local BindingId 作为 RPC 路由键，输入流不需要逐请求确认，保留 minor 4 引入的相对 TimeBudget。未启用压缩、只有单方启用或 wire profile 无交集时使用未压缩连接。
+3.0 的 protocol minor 与最低可接受 minor 均为 5。旧 minor 在握手阶段以 `Unimplemented` 拒绝。当前版本使用 Session-local BindingId 作为 RPC 路由键，输入流不需要逐请求确认，保留 minor 4 引入的相对 TimeBudget。未启用压缩、只有单方启用或 wire profile 无交集时使用未压缩连接。
 
 3.0 的进程内 Generated ABI 为 API 5，与此处 wire minor 是独立版本轴；不因 API 号变化而自动改变 wire grammar。当前包双进程门禁不是 2.0.3 ↔ 3.0 兼容矩阵，跨 major 成功互操作不属于 3.0 的发布承诺；不兼容输入仍必须在握手或契约绑定边界拒绝，不能误解释后执行业务。
 
@@ -71,7 +71,7 @@ Transport（TCP 使用 TLS 时先完成 TLS）建立后，Client 首先发送 `H
 - bit 5: contract manifest
 - bit 6: session refresh
 
-当前 wire generation 使用 `minor 6`（`MinimumCompatibleMinorVersion == MinorVersion == 6`）。开发期 minor 5 仍要求逐请求输入确认，不能与当前版本混用。minor 只在握手/发布边界承担 grammar compatibility 校验，不参与握手后的 feature gating。协议边界“能够识别的 capability bit”与端点“实际实现并主动 advertise 的 capability”是两份独立事实：扩展 codec/rules 使其认识新 bit，不会自动让 Client/Server 宣告支持。握手成功后，普通 runtime feature code 只读取冻结的 negotiated capability set；需要具体 wire identity 的能力（例如 compression）再附带 capability-scoped profile/binding。
+当前 wire generation 使用 `minor 5`（`MinimumCompatibleMinorVersion == MinorVersion == 5`）。正式基线 2.0.3 的 minor 4 不支持当前的绑定语法。minor 只在握手/发布边界承担 grammar compatibility 校验，不参与握手后的 feature gating。协议边界“能够识别的 capability bit”与端点“实际实现并主动 advertise 的 capability”是两份独立事实：扩展 codec/rules 使其认识新 bit，不会自动让 Client/Server 宣告支持。握手成功后，普通 runtime feature code 只读取冻结的 negotiated capability set；需要具体 wire identity 的能力（例如 compression）再附带 capability-scoped profile/binding。
 
 3.0 的 `HandshakeRequest` 在三个固定限制字段后编码：
 

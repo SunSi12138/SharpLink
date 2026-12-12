@@ -14,9 +14,9 @@ SharpLink 3.0 是破坏性 major 升级，不承诺与 2.0.3 的源代码、进�
 
 3.0 移除了 `SharpLink.Sdk.dll` 中 20 条旧类型转发。契约类型仍在 `SharpLink.Abstractions.dll`，C# 命名空间（包括 `SharpLink.Sdk`）不变；纯契约项目仍只需引用 `SharpLink.Sdk` 包，它会传递引入 Abstractions。若反射、配置或持久化数据使用了旧的程序集限定名，例如 `SharpLink.Sdk.IService, SharpLink.Sdk`，请改为 `SharpLink.Sdk.IService, SharpLink.Abstractions`。不能重编译且依赖旧程序集身份的插件需继续使用匹配的 2.x 环境。
 
-当前 Generated ABI 是 **API 5**，要求精确 identity `sharplink-3.0-api5-prepared-contract-v5`。契约清单的 JSON 格式仍为 **Manifest 2**，不会随 ABI 升为 5。API 3、API 4，以及使用其他开发期 API 5 identity 的程序集会在 Manifest 构造或发布前被拒绝；不能只比较整数 API 号。手写 locator 应使用当前 `SharpLinkGeneratedManifestVersions` 常量。自行实现生成接口的项目见[手写 Manifest 或 Stub 迁移到 API 5](rpc-channel-3.0-migration.md#手写-manifest-或-stub-迁移到-api-5)。
+当前 Generated ABI 是 **API 5**，要求精确 identity `sharplink-3.0-api5-prepared-contract-v1`。契约清单的 JSON 格式仍为 **Manifest 2**，不会随 ABI 升为 5。API 3、API 4 和精确 identity 不匹配的程序集会在 Manifest 构造或发布前被拒绝；不能只比较整数 API 号。手写 locator 应使用当前 `SharpLinkGeneratedManifestVersions` 常量。自行实现生成接口的项目见[手写 Manifest 或 Stub 迁移到 API 5](rpc-channel-3.0-migration.md#手写-manifest-或-stub-迁移到-api-5)。
 
-Generated ABI 与网络协议是独立版本轴：3.0 使用 **Protocol v2 / minor 6**，兼容下限为 6。旧 minor 在握手阶段拒绝，不把旧 ContractId 当作 3.0 的 Session BindingId。握手仍校验 required capabilities、compression profile 与 frame/window 限制；契约绑定按精确 `RpcAssemblyHash` 校验。不支持的 wire generation 或不匹配的契约不得被当作可执行业务的输入。
+Generated ABI 与网络协议是独立版本轴：3.0 使用 **Protocol v2 / minor 5**，兼容下限为 5。旧 minor 在握手阶段拒绝，不把旧 ContractId 当作 3.0 的 Session BindingId。握手仍校验 required capabilities、compression profile 与 frame/window 限制；契约绑定按精确 `RpcAssemblyHash` 校验。不支持的 wire generation 或不匹配的契约不得被当作可执行业务的输入。
 
 发布要求验证当前 3.0 包的 Client/Server 互操作及拒绝路径的正确性。历史命名的 `eng/verify-protocol-v2-cross-version.sh` 实际从同一批当前包构建 Client/Server，覆盖双进程 Unary、Client/Server/Duplex Streaming 和 OneWay；它不是 2.0.3 ↔ 3.0 矩阵，不提供跨 major 成功互操作证据。该说明定义验证范围，不宣称任一候选已经通过。
 
@@ -48,7 +48,7 @@ Generated ABI 与网络协议是独立版本轴：3.0 使用 **Protocol v2 / min
 没有声明上下文的静态 Unary 方法，在 singleton 已完成构造、无服务端 interceptor、使用默认异常映射器、无认证身份、
 无 metadata 且当前没有外层 ambient 时，跳过快照和 AsyncLocal 安装。其入站 deadline 和取消检查仍然有效。
 OneWay、流式、动态模块、其他服务生命周期、首次工厂激活和缺少该生成标记的手写 stub 保留完整上下文。
-生成执行器在解码后检查接收时冻结的 deadline；开发期 `prepared-contract-v2` 和 `v3` 的生成程序集必须和运行时一起重编为 v4。
+生成执行器在解码后检查接收时冻结的 deadline；契约、服务和插件须用同一套 3.0 SDK 重新生成。
 
 只需要不可变信息时，改用最后一个参数 `SharpLinkCallContextValue context = default`。
 它同样不参与 wire identity。已激活的静态 Unary singleton 在没有 interceptor、自定义异常映射器或外层调用作用域时，
@@ -60,8 +60,8 @@ OneWay、流式、动态模块、其他服务生命周期、首次工厂激活�
 ## 手写 Generated Method Descriptor
 
 普通业务契约无需改声明，但须重新生成契约、服务和插件。2.0.3 的正式生成产物是 API 4；
-早期未发布的 3.0 草案虽同为 API 5，但使用旧精确 identity。新版在实例化 Manifest 之前拒绝它们，
-不要只替换 Runtime DLL，也不要继续部署旧生成源码；线上协议版本、方法标识和 schema 指纹不因这项变更而改变。
+3.0 在实例化 Manifest 前校验 API 版本和精确 identity。未发布的开发产物不是兼容基线，
+即使版本号相同也不要混用。清理旧构建和生成物，重新生成并整体部署，不要只替换 Runtime DLL。
 
 手写 Manifest 或测试夹具现在通过五参数构造：
 
@@ -360,4 +360,4 @@ Catalog 保留弱引用不代表应用引用已经释放。详见 [边界 ADR](a
 9. 若使用动态模块，验证替换期间旧调用排空与 ALC 最终回收。
 10. 对实际发布入口执行包含五种调用形态的 NativeAOT smoke（若适用）、PackageSmoke 和固定负载基线。
 
-Protocol v2 的当前 wire 定义见 [protocol-v2.md](protocol-v2.md)。当前 Generated ABI（API 5）与 Protocol v2 minor 6 是独立版本轴；3.0 发布门禁验证当前包互操作与正确拒绝，不增加 2.0.3 跨 major 兼容承诺。
+Protocol v2 的当前 wire 定义见 [protocol-v2.md](protocol-v2.md)。当前 Generated ABI（API 5）与 Protocol v2 minor 5 是独立版本轴；3.0 发布门禁验证当前包互操作与正确拒绝，不增加 2.0.3 跨 major 兼容承诺。

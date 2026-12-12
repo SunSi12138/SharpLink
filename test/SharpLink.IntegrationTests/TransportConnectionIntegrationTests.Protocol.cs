@@ -95,9 +95,9 @@ public partial class TransportConnectionIntegrationTests
 
     [Test]
     [NotInParallel]
+    [Arguments((ushort)2)]
     [Arguments((ushort)3)]
     [Arguments((ushort)4)]
-    [Arguments((ushort)5)]
     public async Task TcpShouldRejectOlderMinorAndDispatchOnlyAfterPrepare(ushort legacyMinor)
     {
         const string authToken = "prepared-test-client";
