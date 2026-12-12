@@ -1,11 +1,25 @@
 # PendingRequestTable performance and recovery matrix
 
-This document defines the reproducible evidence matrix for issue #571. The matrix is deliberately implemented in `test/SharpLink.Benchmarks`; it does not add benchmark-only branches or counters to the production pending-request hot path.
+The workload matrix in `test/SharpLink.Benchmarks` measures pending requests under pressure. Use the separate lifecycle checks below to verify correctness under races and diagnostic failures.
+
+## Lifecycle checks
+
+From the repository root on Linux, run the isolated checks before changing pending-call reuse, deadline scanning or completion diagnostics:
+
+```sh
+dotnet build test/SharpLink.UnitTests -c Release
+python3 eng/validate-pending-lifecycle.py --mode regression
+```
+
+The default selection runs all nine scenarios in separate processes. To isolate a failure, repeat `--scenario` for each case you need. See `artifacts/validation/pending/summary.json` and the per-scenario logs.
+
+- A deadline scan must recheck the slot, request ID and current deadline before removing a request. An old scan must not expire a later call that rented the same object after a response, cancellation or disconnect.
+- A pending metric listener that throws must not interrupt registration or capacity return. If an admission policy's report fails and its diagnostic logger also throws, the original completion must still run and the slot must remain reusable. These checks do not exempt other completion observers from their contracts.
 
 ## Commands
 
 ```bash
-# Fast deterministic CI coverage. This is what pending-validation.yml runs on pull requests.
+# Short correctness and recovery tier.
 bash eng/run-pending-request-matrix.sh ci artifacts/perf/pending-request-matrix-ci
 
 # P0 formal matrix.
@@ -17,7 +31,7 @@ bash eng/run-pending-request-matrix.sh p0 artifacts/perf/pending-request-matrix-
 bash eng/run-pending-request-matrix.sh p1 artifacts/perf/pending-request-matrix-p1
 ```
 
-Each command records a single JSON report plus the console log. The report includes the exact GitHub SHA when running in Actions, runtime/OS/architecture, processor count, GC mode, and `Stopwatch.Frequency`. GitHub Actions additionally uploads `dotnet --info`, `uname -a`, and `lscpu` with the report.
+Each command records `report.json` and `run.log` in the selected directory. The wrapper supplies the checked-out Git SHA. Retain the runtime, OS, architecture, processor count, GC mode and `Stopwatch.Frequency` with the report.
 
 Timing values from shared hosted runners are evidence only; they are not CI thresholds. Compare performance only on controlled hardware, preferably by alternating `dev` and the candidate revision on the same machine and retaining raw reports from every run.
 
@@ -60,7 +74,7 @@ Each recovery cycle is operation-count/barrier driven:
 4. release exactly enough capacity, require every waiter to make progress, then simulate disconnect cleanup;
 5. prove pending/waiter counts return to zero, refill the entire table to prove all capacity is reusable, drain it again, and run a post-recovery baseline probe.
 
-CI runs three cycles, P0 seven, and P1 twenty. Full-GC heap samples are retained per cycle; the `RecordingOwner` drops its entire exactly-once request-ID history whenever pending ownership reaches a quiescent zero boundary, so full-GC samples do not retain a monotonically growing harness-only `HashSet`. The deterministic gate rejects gross retained-state growth (more than 64 MiB above the minimum observed full-GC heap) while leaving normal performance comparison to formal evidence runs.
+The `ci` tier runs three cycles, P0 seven, and P1 twenty. Full-GC heap samples are retained per cycle; the `RecordingOwner` drops its entire exactly-once request-ID history whenever pending ownership reaches a quiescent zero boundary, so full-GC samples do not retain a monotonically growing harness-only `HashSet`. The deterministic gate rejects gross retained-state growth (more than 64 MiB above the minimum observed full-GC heap) while leaving normal performance comparison to formal evidence runs.
 
 ## Correctness gates
 
@@ -79,4 +93,4 @@ Any violation throws and fails the matrix before the report is marked complete. 
 - ordinary production-profile RPCs return correct results with zero failures and zero pending requests after the measurement window;
 - feature-heavy saturation reaches at least 90% actual pending occupancy under the real production feature stack, preserves the expected cancellation/deadline terminals, releases every held call, returns pending state to zero, and proves same-session recovery by comparing the server-side session identity before pressure with the identity after recovery.
 
-The permanent pull-request gate is the `issue-571-pending-request-matrix` job in `.github/workflows/pending-validation.yml`. It runs the `ci` tier and uploads the exact evidence used for the gate. Formal P1 review additionally runs the feature-heavy saturation/cancellation/deadline cell.
+The `ci` argument selects a local workload tier; it does not schedule a pull-request check. Use `p1` for the feature-heavy saturation, cancellation and deadline workload.

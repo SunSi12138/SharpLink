@@ -33,6 +33,23 @@ DTO 演进规则：
 - required、nullable、wire type 或嵌套 schema 变化可能不兼容。
 - 当前 Phase 1 identity 模型由最终 Codec graph 上的 fixed-width `CodecHash`、方法/契约 hash 与 `RpcAssemblyHash` 组成；dispatch route ID 只负责路由，不承担 wire compatibility identity。远端 assembly hash 发布与 bind-time exact equality 仍属于 #396 后续阶段。
 
+### 跨时区传递日期和时间
+
+内置 `DateTime` 编解码保留 `Ticks` 和 `Kind`，标量、可空值与集合元素遵循相同规则。
+例如，东京发送的 `09:00 Local` 在 UTC 主机上读出仍是 `09:00 Local`，而不是 `00:00 UTC`。
+`Unspecified` 不指定时区。要让两端表示同一时刻，请在发送前转换为 UTC；若还要保留偏移量，请使用 `DateTimeOffset`。
+
+修改时间编解码时，在装有 UTC 和东京时区数据的 Linux 主机上从仓库根目录运行：
+
+```sh
+dotnet build test/SharpLink.UnitTests -c Release
+python3 eng/validate-codec-semantics.py --mode regression
+```
+
+该命令在独立进程中检查跨时区往返，包括接近 `DateTime.MaxValue` 的本地时间。
+同时记录的 `DateTimeOffset` 分段解码耗时不作为性能门槛。需要单独比较集合解码实现时，可在同一次构建后运行
+`python3 eng/validate-datetimeoffset-performance.py`。
+
 ## 自定义 Codec
 
 Generated RPC 的 Codec 由 Contract assembly 在编译期拥有并冻结。对非 Framework wire primitive 的闭合 CLR 类型，手写 `IRpcCodec<T>` 只通过 `RpcCodec` 精确绑定。Opaque custom Codec 必须用 `[RpcCodecSemanticIdentity(high, low)]` 声明其 wire semantic identity；最终 `CodecHash` 将这份显式 identity 纳入方法、契约与 `RpcAssemblyHash`。只要编码含义或兼容性发生变化，就必须 bump semantic identity：
