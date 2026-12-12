@@ -164,3 +164,36 @@ round reports the empty-flow cost over 16 flows, then compares 128 and 1024 item
 per flow (opposite order in round two). Divide the byte difference by
 16 x (1024 - 128) items, not twice that. Keep client and server separate and
 show empty controls without subtracting them. Neither cell is a timed verdict.
+
+### Directional TCP stream allocations
+
+~~~sh
+python eng/feature-matrix.py --mode allocation --feature-profile tcp-output-stream-credit512 \
+  --feature-profile tcp-duplex-stream-credit512 --feature-profile tcp-oneway-stream-credit512 \
+  --output out/directional
+~~~
+
+Each profile uses the same isolated client/server process pair per cell, original
+physical Session, 512-byte stream credit, ordered four-byte values and one serial
+caller. A separate positive control verifies that the intended sender stalls on
+wire credit, then completes 256 items per active direction. The gate is **not** in
+sampled windows and cannot establish a per-window stall rate.
+
+* Output: hold the consumer after the first value, check a real direction-0
+  sized waiter on the server, then validate every remaining value and EOF.
+* Duplex: the server is also holding its input reader. Match the pending upload
+  on direction 1 with the blocked download on direction 0 by request ID before
+  releasing either side; recheck the download before releasing the input gate.
+  This is not a pair of named uploads.
+* Input OneWay: record the actual direction-1 waiter type. The business handler
+  confirms ordered input EOF, but cannot finish until the caller has returned.
+  Client completed means **local** stream acceptance only; more than one remote
+  handler can still be live. Each window verifies distinct sequence IDs, consumed
+  inputs, business completions and physical drain, with no per-call IPC.
+
+Each side reports raw control bytes and empty-flow bytes divided by 16 real calls.
+The per-item slope uses the difference between 16 calls at 128 and at 1024 items
+in one direction. In duplex keep the other at 128; report both slopes on each
+side. Reverse the sample order in the second round. The process totals include
+fixture costs, are not control-subtracted, and small negative slopes are noise.
+These cells have no performance mode or release verdict.

@@ -122,6 +122,24 @@
         "F02"
       ],
       "adapter": "named-credit512"
+    },
+    "tcp-output-stream-credit512": {
+      "families": [
+        "F02"
+      ],
+      "adapter": "named-credit512"
+    },
+    "tcp-duplex-stream-credit512": {
+      "families": [
+        "F02"
+      ],
+      "adapter": "named-credit512"
+    },
+    "tcp-oneway-stream-credit512": {
+      "families": [
+        "F02"
+      ],
+      "adapter": "named-credit512"
     }
   }
 }

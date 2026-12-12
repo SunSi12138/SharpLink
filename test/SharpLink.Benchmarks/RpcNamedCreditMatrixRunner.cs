@@ -16,15 +16,18 @@ using static SharpLink.Benchmarks.RpcFeaturePeer;
 
 namespace SharpLink.Benchmarks;
 
-internal static class RpcNamedCreditMatrixRunner
+internal static partial class RpcNamedCreditMatrixRunner
 {
+    private const string Output = "tcp-output-stream-credit512";
+    private const string Duplex = "tcp-duplex-stream-credit512";
+    private const string Post = "tcp-oneway-stream-credit512";
     private const int FixedFlows = 16;
     private const int TimingFlows = 128;
     internal static async Task RunAsync(string[] args)
     {
         if (args is ["peer", var mode])
         {
-            await RunServerAsync(mode == "allocation").ConfigureAwait(false);
+            await RunServerAsync(mode != "performance", mode).ConfigureAwait(false);
             return;
         }
         if (args is ["timeout-test-peer"])
@@ -40,7 +43,7 @@ internal static class RpcNamedCreditMatrixRunner
             return;
         }
         if (args is not [("allocation" or "performance"), var profile, var path] ||
-            (profile != "tcp-named-stream-credit512" && (profile != "tcp-input-stream-credit512" ||
+            (profile != "tcp-named-stream-credit512" && (profile is not ("tcp-input-stream-credit512" or Output or Duplex or Post) ||
                 args[0] != "allocation")) || Environment.Version.Major != 10)
             throw new ArgumentException("Expected named-credit mode, profile, and report on .NET 10.");
 #if !SHARPLINK_RELEASE_BUILD
@@ -49,7 +52,8 @@ internal static class RpcNamedCreditMatrixRunner
         var allocation = args[0] == "allocation";
         var single = profile == "tcp-input-stream-credit512";
         var directions = single ? 1 : 2;
-        using var process = Process.Start(CreatePeerStart("--rpc-feature-named-credit", args[0])) ??
+        var directional = profile is Output or Duplex or Post;
+        using var process = Process.Start(CreatePeerStart("--rpc-feature-named-credit", directional ? profile : args[0])) ??
             throw new InvalidOperationException("Cannot start the separate server process.");
         await RunWithPeerAsync(process, PeerWatchdog, RunScenarioAsync).ConfigureAwait(false);
 
@@ -87,54 +91,74 @@ internal static class RpcNamedCreditMatrixRunner
                 connection.PendingCalls.ActiveCount == 0 && connection.PendingCalls.ActiveInputProducerCount == 0 &&
                 SessionDrained(connection.Session, flow);
 
-            // A separate, gated single call is the positive control: no other input can own either waiter.
-            RenewDeadline();
-            Send(output, Command.Hold);
-            ExpectAck(input);
-            var witness = ExerciseAsync(rpc, single, 256, 1);
-            int creditWaiters;
-            try
+            var rows = new List<object>();
+            object credit;
+            if (directional)
             {
-                WaitUntil(() => flow.PendingSendCreditWaiterCount == directions || witness.IsCompleted);
-                creditWaiters = flow.PendingSendCreditWaiterCount;
-                if (creditWaiters != directions || witness.IsCompleted ||
-                    flow.SendConnectionCredit != RpcNamedCreditMatrixFixture.ConnectionCredit -
-                        directions * RpcNamedCreditMatrixFixture.Credit ||
-                    connection.Session.PreCreditSerializedBytes != 0 ||
-                    connection.Session.PreCreditSerializedWaiterCount != 0)
-                    throw new InvalidOperationException("The held input readers did not cause the expected sender credit waits.");
-                RpcNamedCreditMatrixFixture.RequireInputsWaiting(flow, single);
-            }
-            finally
-            {
-                if (!deadline.IsCancellationRequested)
-                {
-                    RenewDeadline();
-                    Send(output, Command.Release);
-                    ExpectAck(input);
-                }
-            }
-            await witness.WaitAsync(deadline.Token).ConfigureAwait(false);
-            await WarmAsync(0, 128).ConfigureAwait(false);
-            await WarmAsync(128, 32).ConfigureAwait(false);
-            await WarmAsync(1024, 32).ConfigureAwait(false);
-            await WarmAsync(0, 128).ConfigureAwait(false);
-            WaitUntil(ClientDrained);
-
-            var rows = new List<Window>();
-            if (allocation)
-            {
-                for (var round = 0; round < 2; round++)
-                {
-                    await MeasureAsync("control", 0, 0).ConfigureAwait(false);
-                    await MeasureAsync("fixed-flow", 0, FixedFlows).ConfigureAwait(false);
-                    await MeasureAsync("steady-item", round == 0 ? 128 : 1024, FixedFlows).ConfigureAwait(false);
-                    await MeasureAsync("steady-item", round == 0 ? 1024 : 128, FixedFlows).ConfigureAwait(false);
-                }
+                credit = await MeasureDirectionsAsync(rpc, profile, input, output, connection.Session, flow,
+                    ClientDrained, deadline, rows).ConfigureAwait(false);
             }
             else
             {
-                await MeasureAsync("timed-stream", 1024, TimingFlows).ConfigureAwait(false);
+                // A separate, gated single call is the positive control: no other input can own either waiter.
+                RenewDeadline();
+                Send(output, Command.Hold);
+                ExpectAck(input);
+                var witness = ExerciseAsync(rpc, single, 256, 1);
+                int creditWaiters;
+                try
+                {
+                    WaitUntil(() => flow.PendingSendCreditWaiterCount == directions || witness.IsCompleted);
+                    creditWaiters = flow.PendingSendCreditWaiterCount;
+                    if (creditWaiters != directions || witness.IsCompleted ||
+                        flow.SendConnectionCredit != RpcNamedCreditMatrixFixture.ConnectionCredit -
+                            directions * RpcNamedCreditMatrixFixture.Credit ||
+                        connection.Session.PreCreditSerializedBytes != 0 ||
+                        connection.Session.PreCreditSerializedWaiterCount != 0)
+                        throw new InvalidOperationException("The held input readers did not cause the expected sender credit waits.");
+                    RpcNamedCreditMatrixFixture.RequireWaiting(flow, single ? 0b010 : 0b110);
+                }
+                finally
+                {
+                    if (!deadline.IsCancellationRequested)
+                    {
+                        RenewDeadline();
+                        Send(output, Command.Release);
+                        ExpectAck(input);
+                    }
+                }
+                await witness.WaitAsync(deadline.Token).ConfigureAwait(false);
+                await WarmAsync(0, 128).ConfigureAwait(false);
+                await WarmAsync(128, 32).ConfigureAwait(false);
+                await WarmAsync(1024, 32).ConfigureAwait(false);
+                await WarmAsync(0, 128).ConfigureAwait(false);
+                WaitUntil(ClientDrained);
+
+                if (allocation)
+                {
+                    for (var round = 0; round < 2; round++)
+                    {
+                        await MeasureAsync("control", 0, 0).ConfigureAwait(false);
+                        await MeasureAsync("fixed-flow", 0, FixedFlows).ConfigureAwait(false);
+                        await MeasureAsync("steady-item", round == 0 ? 128 : 1024, FixedFlows).ConfigureAwait(false);
+                        await MeasureAsync("steady-item", round == 0 ? 1024 : 128, FixedFlows).ConfigureAwait(false);
+                    }
+                }
+                else
+                {
+                    await MeasureAsync("timed-stream", 1024, TimingFlows).ConfigureAwait(false);
+                }
+
+                credit = new
+                {
+                    creditBytes = RpcNamedCreditMatrixFixture.Credit,
+                    clientWaiters = creditWaiters,
+                    completedItemsPerDirection = 256,
+                    directions = single ? new[] { 1 } : new[] { 1, 2 },
+                    directionCount = directions,
+                    sameSession = true,
+                    separateWindow = true
+                };
             }
 
             // Explicit join before writing a qualified receipt. Do not count process startup or exit.
@@ -152,7 +176,13 @@ internal static class RpcNamedCreditMatrixRunner
                 runtimePatch = Environment.Version.ToString(),
                 jit = RuntimeFeature(),
                 configuration = "Release",
-                shape = single ? "generated-single-input-fixed4" : "generated-dual-named-input-fixed4",
+                shape = profile switch
+                {
+                    Output => "generated-output-fixed4",
+                    Duplex => "generated-duplex-fixed4",
+                    Post => "generated-oneway-input-fixed4",
+                    _ => single ? "generated-single-input-fixed4" : "generated-dual-named-input-fixed4"
+                },
                 transport = "tcp-loopback-two-process",
                 runtimeProfile = "Balanced",
                 concurrency = 1,
@@ -160,9 +190,7 @@ internal static class RpcNamedCreditMatrixRunner
                 serverPhysicalSession = serverSession,
                 clientPid = Environment.ProcessId,
                 serverPid = process.Id,
-                creditWitness = new { creditBytes = RpcNamedCreditMatrixFixture.Credit, clientWaiters = creditWaiters,
-                    completedItemsPerDirection = 256, directions = single ? new[] { 1 } : new[] { 1, 2 },
-                    directionCount = directions, sameSession = true, separateWindow = true },
+                creditWitness = credit,
                 frequency = Stopwatch.Frequency,
                 windows = rows
             };
@@ -207,7 +235,7 @@ internal static class RpcNamedCreditMatrixRunner
                 var peer = new Side(ReceiveInt(input), ReceiveInt(input), ReceiveInt(input), ReceiveInt(input), ReceiveInt(input));
                 if (peer.Completed != flows)
                     throw new InvalidOperationException("Server completed a different number of flows.");
-                rows.Add(new(kind, items, flows, (long)directions * items * flows, true,
+                rows.Add(new Window(kind, items, flows, (long)directions * items * flows, true,
                     new(start, logical, drained, cpuTicks, flows), peer, elapsed, latencies));
             }
         }
@@ -262,7 +290,7 @@ internal static class RpcNamedCreditMatrixRunner
         }
     }
 
-    private static async Task RunServerAsync(bool allocation)
+    private static async Task RunServerAsync(bool allocation, string mode)
     {
         using var input = Console.OpenStandardInput();
         using var output = Console.OpenStandardOutput();
@@ -292,7 +320,7 @@ internal static class RpcNamedCreditMatrixRunner
             connection.ActiveCalls == 0 && connection.CallCancellations.Count == 0 &&
             connection.PreparedBindings.Snapshot().Users == 0 && SessionDrained(session, flow);
 
-        long start = 0, cpu = 0, completed = 0;
+        long start = 0, cpu = 0, completed = 0, outputRequest = 0;
         var inWindow = false;
         try
         {
@@ -301,15 +329,38 @@ internal static class RpcNamedCreditMatrixRunner
                 switch ((Command)value)
                 {
                     case Command.Hold:
+                        if (mode == Post)
+                            service.OpenPosts(-1, 1, 256);
                         service.HoldReaders();
                         Ack(output);
+                        if (mode is Output or Duplex)
+                        {
+                            WaitUntil(() => flow.PendingSendCreditWaiterCount == 1);
+                            if (session.PreCreditSerializedBytes != 0 || session.PreCreditSerializedWaiterCount != 0)
+                                throw new InvalidOperationException("Output waited on serialization rather than wire credit.");
+                            outputRequest = RpcNamedCreditMatrixFixture.RequireWaiting(flow, 0b001);
+                            SendInt(output, outputRequest);
+                        }
                         break;
                     case Command.Release:
+                        if (mode is Output or Duplex && RpcNamedCreditMatrixFixture.RequireWaiting(flow, 0b001) != outputRequest)
+                            throw new InvalidOperationException("Output did not remain credit-blocked on the same request.");
                         service.ReleaseReaders();
+                        if (mode == Post)
+                            WaitUntil(() => service.PostsDrained(held: true));
+                        Ack(output);
+                        break;
+                    case Command.Finish when mode == Post && !inWindow:
+                        service.ReleasePost();
+                        WaitUntil(() => service.PostsDrained());
+                        WaitUntil(ServerDrained);
                         Ack(output);
                         break;
                     case Command.Begin when !inWindow:
                         WaitUntil(ServerDrained);
+                        if (mode == Post)
+                            service.OpenPosts(checked((int)ReceiveInt(input)), checked((int)ReceiveInt(input)),
+                                checked((int)ReceiveInt(input)));
                         completed = service.Completed;
                         cpu = allocation ? 0 : self.TotalProcessorTime.Ticks;
                         start = allocation ? GC.GetTotalAllocatedBytes(true) : 0;
@@ -317,6 +368,8 @@ internal static class RpcNamedCreditMatrixRunner
                         Ack(output);
                         break;
                     case Command.End when inWindow:
+                        if (mode == Post)
+                            WaitUntil(() => service.PostsDrained());
                         var logical = allocation ? GC.GetTotalAllocatedBytes(true) : 0;
                         WaitUntil(ServerDrained);
                         var drained = allocation ? GC.GetTotalAllocatedBytes(true) : 0;
@@ -328,6 +381,8 @@ internal static class RpcNamedCreditMatrixRunner
                         SendInt(output, drained);
                         SendInt(output, cpuTicks);
                         SendInt(output, finished);
+                        if (mode == Post)
+                            SendInt(output, service.PostsRead);
                         break;
                     case Command.Stop when !inWindow:
                         return;
@@ -341,6 +396,7 @@ internal static class RpcNamedCreditMatrixRunner
             // On STOP, EOF, or a broken IPC exchange, do not leave a service blocked on
             // the deliberate witness gate while the real server drains.
             service.ReleaseReadersIfHeld();
+            service.ReleasePost();
             await server.StopAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
         }
     }
