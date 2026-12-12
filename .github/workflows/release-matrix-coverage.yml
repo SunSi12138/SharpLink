@@ -24,6 +24,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ inputs.execute && 'release-matrix-coverage' || format('matrix-plan-{0}', github.run_id) }}
+  cancel-in-progress: false
+
 env:
   PYTHONDONTWRITEBYTECODE: '1'
   PYTHONUTF8: '1'

@@ -18,6 +18,8 @@ jobs:
     timeout-minutes: 240
     env:
       # Preserve LF for Bash on Windows without changing the runner's global git settings.
+      # Git Bash otherwise rewrites /p:PublishAot=true on native Windows invocations.
+      MSYS2_ARG_CONV_EXCL: '/p:PublishAot='
       GIT_CONFIG_COUNT: '2'
       GIT_CONFIG_KEY_0: core.autocrlf
       GIT_CONFIG_VALUE_0: 'false'
@@ -53,6 +55,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: raw-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.platform }}-${{ inputs.shard }}
-          path: ${{ runner.temp }}/raw
+          # The captured artifacts under binaries/ are authoritative; don't duplicate publish staging.
+          path: |
+            ${{ runner.temp }}/raw
+            !${{ runner.temp }}/raw/evidence/${{ inputs.platform }}/${{ inputs.shard }}/aot/**
           retention-days: 30
           if-no-files-found: error
