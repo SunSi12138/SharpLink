@@ -104,7 +104,7 @@ baseline:  7f742cebb21b58fdf92164b160f57d02927c7e23f6e25aaddc1a555a9cc0b22e
 candidate: 1defec6efe7e039b27a34e82b05092bfd709f2cbdc23127e8ea48c6cb6fd1fdf
 ```
 
-The [standalone probe](../eng/perf/1001-low-risk-followups/segment-pool/README.md)
+The [standalone probe](https://github.com/SunSi12138/SharpLink/blob/f40629597dc739406870dfa1e3dc161645d5217b/eng/perf/1001-low-risk-followups/segment-pool/README.md)
 calls the actual private RentSegment/ReturnSegment methods, including
 `ArrayPool<byte>` rent/return. Each sample starts and warms its workers before
 measuring **2,000,000 total pairs**, with **100,000 warmups per worker**, **256-byte
