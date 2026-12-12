@@ -70,7 +70,7 @@ def check_evidence(root, plan, commit, dll, *, describe=None):
             expected["measurement"] = measurement
         require(canonical(receipt) == canonical(expected), f"{name}: receipt does not reproduce")
         if describe is not None:
-            describe(name, report)
+            describe(entry, report)
         hashes[name] = digest
     return hashes
 
@@ -92,11 +92,8 @@ def verify(expected, plans, batches, commit, *, describe_latency=False):
         latency = importlib.util.module_from_spec(latency_spec)
         latency_spec.loader.exec_module(latency)
 
-        def describe(name, report):
-            if name in ("tcp-named-stream-credit512", "tcp-oneway-plain"):
-                descriptions[name] = latency.describe_feature_latency(report)
-            else:
-                descriptions[name] = {"featureProfile": name, "latency": "unsupported"}
+        def describe(entry, report):
+            descriptions[entry["featureProfile"]] = latency.describe_feature_latency(entry, report)
 
     if batches:
         require(commit and re.fullmatch("[0-9a-f]{40}", commit), "expected a full checkout commit")

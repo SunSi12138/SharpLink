@@ -14,6 +14,20 @@ latency = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(latency)
 
 
+script = Path(__file__).resolve().parents[1] / "verify-feature-batches.py"
+module = importlib.util.spec_from_file_location("batches", script)
+batches = importlib.util.module_from_spec(module)
+module.loader.exec_module(batches)
+
+
+def entry_for(profile):
+    return batches.matrix.make_plan(Namespace(mode="performance", feature_profile=[profile]))["profiles"][0]
+
+
+def project_named(raw):
+    return latency.describe_feature_latency(entry_for("tcp-named-stream-credit512"), raw)
+
+
 def named():
     return dict(schemaVersion=1, mode="performance", featureProfile="tcp-named-stream-credit512",
                 frequency=2_000_000, windows=[dict(kind="timed-stream", flows=128,
@@ -23,7 +37,7 @@ def named():
 class FeatureLatencyTests(unittest.TestCase):
     def test_named_credit_separates_caller_and_window_without_inventing_drain_time(self):
         raw = named()
-        result = latency.describe_feature_latency(raw)
+        result = project_named(raw)
         self.assertEqual(named(), raw)
         calls = result["logical"]
         self.assertEqual(128, calls["sampleCount"])
@@ -60,28 +74,76 @@ class FeatureLatencyTests(unittest.TestCase):
         for key, value in (("schemaVersion", True), ("mode", "allocation"), ("featureProfile", "unknown"),
                            ("windows", []), ("windows", named()["windows"] * 2)):
             with self.assertRaises(ValueError):
-                latency.describe_feature_latency({**named(), key: value})
+                project_named({**named(), key: value})
         for key, value in (("kind", "control"), ("sameSessionDrained", False), ("sameSessionDrained", 1),
                            ("elapsedTicks", 8255), ("elapsedTicks", None), ("latencyTicks", None)):
             raw = named()
             raw["windows"][0][key] = value
             with self.assertRaises(ValueError):
-                latency.describe_feature_latency(raw)
+                project_named(raw)
+
+    def test_timed_controls_only_describe_successful_flows(self):
+        for policy in ("deadline", "cancel"):
+            raw = named()
+            raw["featureProfile"] += "-" + policy
+            entry = entry_for(raw["featureProfile"])
+            raw["controlWitness"] = entry["controlWitness"]
+            points = latency.describe_feature_latency(entry, raw)
+            self.assertEqual("caller-send-controlled-async-return-per-successful-flow", points["logical"]["boundary"])
+            self.assertEqual(128, points["logical"]["sampleCount"])
+            self.assertNotIn("throughLogicalCompletion", points)
+            self.assertEqual(9500, points["clientThroughLocalDrain"]["windowTicks"])
+
+    def test_single_process_clocks_and_correct_denominators(self):
+        for profile, count in (("typed", 1024), ("idempotent-retry-deadline-typed-meter-recovered-activity-none", 1024),
+                               ("metadata-zstd-compressed", 512), ("admission-queued", 128),
+                               ("admission-retry-deadline-first", 128), ("admission-retry-deadline-recovered", 128),
+                               ("call-di-async-dispose", 512), ("meter", 4096)):
+            plan = entry_for("tcp-unary-" + profile)
+            queued = "admission-" in profile
+            row = dict(elapsedTicks=10 * count, latencyTicks=[2] * count, sameSessionDrained=True)
+            raw = dict(schemaVersion=1, frequency=2_000_000, mode="performance", featureProfile=plan["featureProfile"])
+            if profile in ("meter", "call-di-async-dispose"):
+                raw.update(row, operations=count)
+                row = raw
+            else:
+                row.update(kind="rpc", logicalCompleted=count * (2 if queued else 1), attempts=count * 3)
+                if plan["adapter"] != "unary-controls":
+                    row["completedIterations"] = count
+                raw["samples"] = [row]
+            points = latency.describe_feature_latency(plan, raw)
+            self.assertEqual("queued-follower" if queued else "rpc-caller", points["logical"]["boundary"])
+            self.assertEqual(count, points["logical"]["sampleCount"])
+            self.assertEqual(1, points["logical"]["latencyMicroseconds"]["p999"])
+            self.assertEqual(count < 1000, points["logical"]["p999UsesMaximumRank"])
+            self.assertNotIn("clientThroughLocalDrain", points)
+            self.assertIsNone(points["physical"]["drainOnlyMicroseconds"])
+            row["latencyTicks"] *= 2
+            with self.assertRaises(ValueError):
+                latency.describe_feature_latency(plan, raw)
+
+    def test_split_uses_only_client_clock(self):
+        plan = entry_for("tcp-unary-idempotent-off-split")
+        raw = dict(schemaVersion=1, mode="performance", featureProfile=plan["featureProfile"],
+                   logicalCompleted=1024, latencyTicks=[2] * 1024, clientDrained=True, serverDrained=True,
+                   client=dict(frequency=2_000_000, elapsedTicks=4096), server=dict(frequency=10, elapsedTicks=20))
+        points = latency.describe_feature_latency(plan, raw)
+        self.assertEqual(1, points["logical"]["latencyMicroseconds"]["p95"])
+        self.assertEqual(4096, points["throughLogicalCompletion"]["windowTicks"])
+        raw["serverDrained"] = False
+        with self.assertRaises(ValueError):
+            latency.describe_feature_latency(plan, raw)
 
     def test_oneway_independent_clocks_do_not_supply_latency(self):
         raw = dict(schemaVersion=1, mode="performance", featureProfile="tcp-oneway-plain",
                    windows=[dict(client=dict(elapsedTicks=100, frequency=10),
                                  server=dict(elapsedTicks=800, frequency=80))])
         self.assertEqual(dict(featureProfile="tcp-oneway-plain", latency="not-measured"),
-                         latency.describe_feature_latency(raw))
+                         latency.describe_feature_latency(entry_for("tcp-oneway-plain"), raw))
 
 
 class LatencyReplayTests(unittest.TestCase):
     def test_replay_only_after_validation_and_never_rewrite_receipts(self):
-        script = Path(__file__).resolve().parents[1] / "verify-feature-batches.py"
-        module = importlib.util.spec_from_file_location("batches", script)
-        batches = importlib.util.module_from_spec(module)
-        module.loader.exec_module(batches)
         matrix = batches.matrix
         profiles = ["tcp-named-stream-credit512", "tcp-oneway-plain", "tcp-unary-plain"]
         plan = matrix.make_plan(Namespace(mode="performance", feature_profile=profiles))
@@ -112,6 +174,8 @@ class LatencyReplayTests(unittest.TestCase):
             else:
                 side = dict(started=0, completed=0, activeAdded=0, activeRemoved=0, duration=0)
                 n = entry["operations"]
+                # Actual prepared Add reports predate the profile and mode fields.
+                del report["featureProfile"], report["mode"]
                 report.update(operations=n, meterMode="off", meterInstrumentCount=1, meterValid=True,
                               meterReceipt=dict(client=side, server=side, unexpected=0, attempts=0),
                               frequency=1000, elapsedTicks=n, cpuTicks=100, latencyTicks=[1] * n,
@@ -147,7 +211,10 @@ class LatencyReplayTests(unittest.TestCase):
             self.assertEqual("not-assessed", output["performanceDecision"])
             self.assertEqual(64, points[profiles[0]]["logical"]["latencyMicroseconds"]["p999"])
             self.assertEqual("not-measured", points[profiles[1]]["latency"])
-            self.assertEqual("unsupported", points[profiles[2]]["latency"])
+            self.assertEqual(4096, points[profiles[2]]["logical"]["sampleCount"])
+            self.assertEqual(1000, points[profiles[2]]["logical"]["latencyMicroseconds"]["p95"])
+            self.assertEqual(dict(windowTicks=4096, frequencyHz=1000),
+                             points[profiles[2]]["throughLogicalCompletion"])
             self.assertEqual(before, {p: p.read_bytes() for p in root.rglob("*.json")})
             self.assertNotEqual(0, run("--plan", str(expected), "--describe-latency").returncode)
             wrong_mode = matrix.make_plan(Namespace(mode="allocation", feature_profile=profiles))
