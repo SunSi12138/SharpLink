@@ -296,6 +296,20 @@
         "F08"
       ],
       "adapter": "call-lifetime"
+    },
+    "tcp-named-stream-credit512-deadline": {
+      "families": [
+        "F02",
+        "F05"
+      ],
+      "adapter": "named-credit512"
+    },
+    "tcp-named-stream-credit512-cancel": {
+      "families": [
+        "F02",
+        "F05"
+      ],
+      "adapter": "named-credit512"
     }
   }
 }

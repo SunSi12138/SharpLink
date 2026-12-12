@@ -27,7 +27,7 @@ internal static partial class RpcNamedCreditMatrixRunner
     {
         if (args is ["peer", var mode])
         {
-            await RunServerAsync(mode != "performance", mode).ConfigureAwait(false);
+            await RunServerAsync(mode != "performance" && !RpcNamedControlFeatureRunner.Matches(mode), mode).ConfigureAwait(false);
             return;
         }
         if (args is ["timeout-test-peer"])
@@ -42,9 +42,11 @@ internal static partial class RpcNamedCreditMatrixRunner
             await VerifyPeerTimeoutAsync().ConfigureAwait(false);
             return;
         }
-        if (args is not [("allocation" or "performance"), var profile, var path] ||
-            (profile != "tcp-named-stream-credit512" && (profile is not ("tcp-input-stream-credit512" or Output or Duplex or Post) ||
-                args[0] != "allocation")) || Environment.Version.Major != 10)
+        if (args is not [("allocation" or "performance" or "witness"), var profile, var path] ||
+            !(profile == "tcp-named-stream-credit512" && args[0] != "witness" ||
+              ((args[0] is "performance" or "witness") && RpcNamedControlFeatureRunner.Matches(profile)) ||
+              (args[0] == "allocation" && profile is ("tcp-input-stream-credit512" or Output or Duplex or Post))) ||
+            Environment.Version.Major != 10)
             throw new ArgumentException("Expected named-credit mode, profile, and report on .NET 10.");
 #if !SHARPLINK_RELEASE_BUILD
         throw new InvalidOperationException("Build Release before running the feature matrix.");
@@ -53,7 +55,11 @@ internal static partial class RpcNamedCreditMatrixRunner
         var single = profile == "tcp-input-stream-credit512";
         var directions = single ? 1 : 2;
         var directional = profile is Output or Duplex or Post;
-        using var process = Process.Start(CreatePeerStart("--rpc-feature-named-credit", directional ? profile : args[0])) ??
+        var controlled = RpcNamedControlFeatureRunner.Matches(profile);
+        var startInfo = CreatePeerStart("--rpc-feature-named-credit", directional || controlled ? profile : args[0]);
+        if (args[0] == "witness")
+            startInfo.RedirectStandardError = false;
+        using var process = Process.Start(startInfo) ??
             throw new InvalidOperationException("Cannot start the separate server process.");
         await RunWithPeerAsync(process, PeerWatchdog, RunScenarioAsync).ConfigureAwait(false);
 
@@ -61,15 +67,21 @@ internal static partial class RpcNamedCreditMatrixRunner
         {
             using var input = process.StandardOutput.BaseStream;
             using var output = process.StandardInput.BaseStream;
-            var diagnostics = process.StandardError.ReadToEndAsync();
+            var diagnostics = startInfo.RedirectStandardError
+                ? process.StandardError.ReadToEndAsync() : Task.FromResult(string.Empty);
             using var self = Process.GetCurrentProcess();
             var port = checked((int)ReceiveInt(input));
-            await using var client = (SharpLinkClient)SharpClientBuilder.Create()
+            using var caller = profile == RpcNamedControlFeatureRunner.Cancel ? new CancellationTokenSource() : null;
+            CancellationToken? controlToken = controlled ? caller?.Token ?? CancellationToken.None : null;
+            var builder = SharpClientBuilder.Create()
                 .UseTcp(IPAddress.Loopback.ToString(), port)
                 .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20))
-                .UseRuntime(RpcNamedCreditMatrixFixture.Configure)
-                .DisableRequestTimeout()
-                .Build();
+                .UseRuntime(RpcNamedCreditMatrixFixture.Configure);
+            if (profile == RpcNamedControlFeatureRunner.Deadline)
+                builder.UseRequestTimeout(TimeSpan.FromMilliseconds(RpcNamedControlFeatureRunner.DeadlineMs));
+            else
+                builder.DisableRequestTimeout();
+            await using var client = (SharpLinkClient)builder.Build();
             RenewDeadline();
             await client.ConnectAsync(deadline.Token).ConfigureAwait(false);
             var rpc = await BenchmarkEnvironment.PrepareServiceAsync<IRpcNamedCreditMatrix>(
@@ -93,6 +105,7 @@ internal static partial class RpcNamedCreditMatrixRunner
 
             var rows = new List<object>();
             object credit;
+            long controlledEntries = 0;
             if (directional)
             {
                 credit = await MeasureDirectionsAsync(rpc, profile, input, output, connection.Session, flow,
@@ -100,11 +113,26 @@ internal static partial class RpcNamedCreditMatrixRunner
             }
             else
             {
+                if (controlled)
+                {
+                    RenewDeadline();
+                    try
+                    {
+                        await RpcNamedControlFeatureRunner.VerifyTerminalAsync(profile, rpc, input, output,
+                            connection.Session, flow, ClientDrained).ConfigureAwait(false);
+                    }
+                    catch (Exception failure)
+                    {
+                        Console.Error.WriteLine($"terminal-client failure: {failure}");
+                        throw;
+                    }
+                }
+
                 // A separate, gated single call is the positive control: no other input can own either waiter.
                 RenewDeadline();
                 Send(output, Command.Hold);
                 ExpectAck(input);
-                var witness = ExerciseAsync(rpc, single, 256, 1);
+                var witness = ExerciseAsync(rpc, single, 256, 1, controlToken: controlToken);
                 int creditWaiters;
                 try
                 {
@@ -128,25 +156,32 @@ internal static partial class RpcNamedCreditMatrixRunner
                     }
                 }
                 await witness.WaitAsync(deadline.Token).ConfigureAwait(false);
-                await WarmAsync(0, 128).ConfigureAwait(false);
-                await WarmAsync(128, 32).ConfigureAwait(false);
-                await WarmAsync(1024, 32).ConfigureAwait(false);
-                await WarmAsync(0, 128).ConfigureAwait(false);
-                WaitUntil(ClientDrained);
-
-                if (allocation)
+                if (args[0] == "witness")
                 {
-                    for (var round = 0; round < 2; round++)
-                    {
-                        await MeasureAsync("control", 0, 0).ConfigureAwait(false);
-                        await MeasureAsync("fixed-flow", 0, FixedFlows).ConfigureAwait(false);
-                        await MeasureAsync("steady-item", round == 0 ? 128 : 1024, FixedFlows).ConfigureAwait(false);
-                        await MeasureAsync("steady-item", round == 0 ? 1024 : 128, FixedFlows).ConfigureAwait(false);
-                    }
+                    WaitUntil(ClientDrained);
                 }
                 else
                 {
-                    await MeasureAsync("timed-stream", 1024, TimingFlows).ConfigureAwait(false);
+                    await WarmAsync(0, 128).ConfigureAwait(false);
+                    await WarmAsync(128, 32).ConfigureAwait(false);
+                    await WarmAsync(1024, 32).ConfigureAwait(false);
+                    await WarmAsync(0, 128).ConfigureAwait(false);
+                    WaitUntil(ClientDrained);
+
+                    if (allocation)
+                    {
+                        for (var round = 0; round < 2; round++)
+                        {
+                            await MeasureAsync("control", 0, 0).ConfigureAwait(false);
+                            await MeasureAsync("fixed-flow", 0, FixedFlows).ConfigureAwait(false);
+                            await MeasureAsync("steady-item", round == 0 ? 128 : 1024, FixedFlows).ConfigureAwait(false);
+                            await MeasureAsync("steady-item", round == 0 ? 1024 : 128, FixedFlows).ConfigureAwait(false);
+                        }
+                    }
+                    else
+                    {
+                        await MeasureAsync("timed-stream", 1024, TimingFlows).ConfigureAwait(false);
+                    }
                 }
 
                 credit = new
@@ -191,6 +226,7 @@ internal static partial class RpcNamedCreditMatrixRunner
                 clientPid = Environment.ProcessId,
                 serverPid = process.Id,
                 creditWitness = credit,
+                controlWitness = controlled ? RpcNamedControlFeatureRunner.Witness(profile, controlledEntries) : null,
                 frequency = Stopwatch.Frequency,
                 windows = rows
             };
@@ -210,7 +246,7 @@ internal static partial class RpcNamedCreditMatrixRunner
             Task WarmAsync(int items, int flows)
             {
                 RenewDeadline();
-                return ExerciseAsync(rpc, single, items, flows);
+                return ExerciseAsync(rpc, single, items, flows, controlToken: controlToken);
             }
 
             async Task MeasureAsync(string kind, int items, int flows)
@@ -224,7 +260,7 @@ internal static partial class RpcNamedCreditMatrixRunner
                 var start = allocation ? GC.GetTotalAllocatedBytes(true) : 0L;
                 var cpu = allocation ? 0 : self.TotalProcessorTime.Ticks;
                 var tick = allocation ? 0 : Stopwatch.GetTimestamp();
-                await ExerciseAsync(rpc, single, items, flows, latencies).ConfigureAwait(false);
+                await ExerciseAsync(rpc, single, items, flows, latencies, controlToken).ConfigureAwait(false);
                 var logical = allocation ? GC.GetTotalAllocatedBytes(true) : 0L;
                 WaitUntil(ClientDrained);
                 var drained = allocation ? GC.GetTotalAllocatedBytes(true) : 0L;
@@ -233,6 +269,8 @@ internal static partial class RpcNamedCreditMatrixRunner
                 RenewDeadline();
                 Send(output, Command.End);
                 var peer = new Side(ReceiveInt(input), ReceiveInt(input), ReceiveInt(input), ReceiveInt(input), ReceiveInt(input));
+                if (controlled && (controlledEntries = ReceiveInt(input)) != flows)
+                    throw new InvalidOperationException("A measured flow did not enter with the required control.");
                 if (peer.Completed != flows)
                     throw new InvalidOperationException("Server completed a different number of flows.");
                 rows.Add(new Window(kind, items, flows, (long)directions * items * flows, true,
@@ -267,7 +305,8 @@ internal static partial class RpcNamedCreditMatrixRunner
 
     private static bool RuntimeFeature() => System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeCompiled;
 
-    private static async Task ExerciseAsync(IRpcNamedCreditMatrix rpc, bool single, int count, int flows, long[]? latencies = null)
+    private static async Task ExerciseAsync(IRpcNamedCreditMatrix rpc, bool single, int count, int flows,
+        long[]? latencies = null, CancellationToken? controlToken = null)
     {
         if (flows == 0)
             return;
@@ -283,7 +322,10 @@ internal static partial class RpcNamedCreditMatrixRunner
         for (var i = 0; i < flows; i++)
         {
             var start = latencies is null ? 0 : Stopwatch.GetTimestamp();
-            if (await rpc.SendAsync(count, left, right).ConfigureAwait(false) != 2 * count)
+            var send = controlToken is { } token
+                ? rpc.SendControlledAsync(count, left, right, token)
+                : rpc.SendAsync(count, left, right);
+            if (await send.ConfigureAwait(false) != 2 * count)
                 throw new InvalidOperationException("Named stream result count did not match.");
             if (latencies is not null)
                 latencies[i] = Stopwatch.GetTimestamp() - start;
@@ -295,7 +337,8 @@ internal static partial class RpcNamedCreditMatrixRunner
         using var input = Console.OpenStandardInput();
         using var output = Console.OpenStandardOutput();
         using var self = Process.GetCurrentProcess();
-        var service = new RpcNamedCreditMatrixService();
+        var control = RpcNamedControlFeatureRunner.Matches(mode) ? new RpcNamedControlFeatureRunner(mode) : null;
+        var service = new RpcNamedCreditMatrixService { Control = control };
         var builder = SharpLinkServerBuilder.Create()
             .UseTcp(0, IPAddress.Loopback)
             .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20))
@@ -320,7 +363,7 @@ internal static partial class RpcNamedCreditMatrixRunner
             connection.ActiveCalls == 0 && connection.CallCancellations.Count == 0 &&
             connection.PreparedBindings.Snapshot().Users == 0 && SessionDrained(session, flow);
 
-        long start = 0, cpu = 0, completed = 0, outputRequest = 0;
+        long start = 0, cpu = 0, completed = 0, outputRequest = 0, admitted = 0;
         var inWindow = false;
         try
         {
@@ -350,6 +393,17 @@ internal static partial class RpcNamedCreditMatrixRunner
                             WaitUntil(() => service.PostsDrained(held: true));
                         Ack(output);
                         break;
+                    case Command.Finish when control is not null && !inWindow:
+                        try
+                        {
+                            control.VerifySignal(input, output, connection, ServerDrained);
+                        }
+                        catch (Exception failure)
+                        {
+                            Console.Error.WriteLine($"terminal-server failure: {failure}");
+                            throw;
+                        }
+                        break;
                     case Command.Finish when mode == Post && !inWindow:
                         service.ReleasePost();
                         WaitUntil(() => service.PostsDrained());
@@ -362,6 +416,7 @@ internal static partial class RpcNamedCreditMatrixRunner
                             service.OpenPosts(checked((int)ReceiveInt(input)), checked((int)ReceiveInt(input)),
                                 checked((int)ReceiveInt(input)));
                         completed = service.Completed;
+                        admitted = control?.Admitted ?? 0;
                         cpu = allocation ? 0 : self.TotalProcessorTime.Ticks;
                         start = allocation ? GC.GetTotalAllocatedBytes(true) : 0;
                         inWindow = true;
@@ -381,10 +436,14 @@ internal static partial class RpcNamedCreditMatrixRunner
                         SendInt(output, drained);
                         SendInt(output, cpuTicks);
                         SendInt(output, finished);
+                        if (control is not null)
+                            SendInt(output, control.Admitted - admitted);
                         if (mode == Post)
                             SendInt(output, service.PostsRead);
                         break;
                     case Command.Stop when !inWindow:
+                        if (control is not null)
+                            WaitUntil(ServerDrained);
                         return;
                     default:
                         throw new InvalidOperationException("Unexpected named-credit control command.");

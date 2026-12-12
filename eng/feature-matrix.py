@@ -21,6 +21,7 @@ EXPECTED_TRANSPORT = "tcp-loopback-same-process"
 DIRECTIONAL = {"tcp-output-stream-credit512": ("generated-output-fixed4", [0]),
                "tcp-duplex-stream-credit512": ("generated-duplex-fixed4", [1, 0]),
                "tcp-oneway-stream-credit512": ("generated-oneway-input-fixed4", [1])}
+NAMED_CONTROLS = {"tcp-named-stream-credit512-deadline", "tcp-named-stream-credit512-cancel"}
 COMBINED = "idempotent-retry-deadline-typed-meter"
 RETRY_OUTCOMES = (COMBINED, COMBINED + "-recovered", COMBINED + "-exhausted")
 MATCHED_UNARY = {"idempotent-off": [], "idempotent-deadline": ["F05"],
@@ -121,7 +122,20 @@ def make_plan(args):
                              cpuTicksPerSecond=10_000_000, cpuBoundary="through-local-drain",
                              rateBoundary={"client": "local-acceptance", "server": "last-business-completion"})
         elif config["adapter"] == "named-credit512":
-            require(name in ("tcp-named-stream-credit512", "tcp-input-stream-credit512"), "wrong input profile")
+            controlled = name in NAMED_CONTROLS
+            require(controlled or name in ("tcp-named-stream-credit512", "tcp-input-stream-credit512"), "wrong input profile")
+            if controlled:
+                require(families == ["F02", "F05"], "wrong named control families")
+                if args.mode != "performance":
+                    entry.update(state="not-run", reason="Controlled named stream cells are timing-only.")
+                    entries.append(entry)
+                    continue
+                cancel = name.endswith("-cancel")
+                entry["controlWitness"] = dict(outcome="caller-cancelled" if cancel else "DeadlineExceeded",
+                                               entered=True, pendingClientWaiters=2, deadlineMs=0 if cancel else 2000,
+                                               callerToken=cancel, callerTokenMatched=cancel, physicalDrained=True,
+                                               sameSessionReused=True, serverCancellation=True, separateWindow=True,
+                                               measuredCallsWithControl=128)
             single = name == "tcp-input-stream-credit512"
             entry.update(state="planned", adapter=config["adapter"], transport="tcp-loopback-two-process",
                          shape="generated-single-input-fixed4" if single else "generated-dual-named-input-fixed4",
@@ -458,6 +472,10 @@ def validate_named_credit(entry, report):
             session == report["serverPhysicalSession"], "named-credit peers did not observe the same physicalSession")
     if label in DIRECTIONAL:
         return validate_directions(entry, report)
+    if label in NAMED_CONTROLS:
+        require(entry["mode"] == "performance" and
+                json.dumps(report.get("controlWitness"), sort_keys=True) == json.dumps(entry["controlWitness"], sort_keys=True),
+                "missing named stream control, terminal or same-Session recovery")
     single = label == "tcp-input-stream-credit512"
     directions = 1 if single else 2
     witness = report["creditWitness"]

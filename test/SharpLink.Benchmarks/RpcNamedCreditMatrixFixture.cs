@@ -32,6 +32,12 @@ public interface IRpcNamedCreditMatrix : IService
     [NonCancellable]
     ValueTask<int> SendAsync(int items, IAsyncEnumerable<MatrixCreditItem> left,
         IAsyncEnumerable<MatrixCreditItem> right);
+
+    // Client-streaming requests need explicit opt-in to the configured timeout fallback.
+    [SharpLink.Sdk.TimeoutAttribute]
+    ValueTask<int> SendControlledAsync(int items, IAsyncEnumerable<MatrixCreditItem> left,
+        IAsyncEnumerable<MatrixCreditItem> right, CancellationToken cancellationToken = default,
+        SharpLinkCallContextValue context = default);
 }
 
 public readonly record struct MatrixCreditItem(int Number);
@@ -172,6 +178,14 @@ public sealed class RpcNamedCreditMatrixService : IRpcNamedCreditMatrix
         Interlocked.Increment(ref _completed);
         return items;
     }
+
+    internal RpcNamedControlFeatureRunner? Control { get; init; }
+
+    public ValueTask<int> SendControlledAsync(int items, IAsyncEnumerable<MatrixCreditItem> left,
+        IAsyncEnumerable<MatrixCreditItem> right, CancellationToken cancellationToken = default,
+        SharpLinkCallContextValue context = default) =>
+        (Control ?? throw new InvalidOperationException("Missing stream control profile."))
+            .Invoke(this, items, left, right, cancellationToken, context);
 
     public async ValueTask<int> SendAsync(int items, IAsyncEnumerable<MatrixCreditItem> left,
         IAsyncEnumerable<MatrixCreditItem> right)

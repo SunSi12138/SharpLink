@@ -105,6 +105,23 @@ The two Unary cells retain the original in-process accounting. The named cell us
 - **Allocation:** each endpoint uses whole-process managed allocation counters and records the unadjusted Start/Logical/Drained window counts. The server's logical sampling follows notification that the client consumed all replies; it is not a server-side per-RPC timestamp. No-op control bytes are reported, never subtracted. Empty named streams estimate fixed B/flow. Equal numbers of flows with 128 and 1,024 items **per input** estimate the steady-item slope separately per endpoint, over the increase in **combined left and right items**. It does not identify a particular direction or treat a negative slope as zero.
 - **Performance:** a separate run measures flows/s and items/s through client-local drain, side and combined CPU/flow, and caller-observed latency for the selected narrow workload. Server drain is verified independently, after the client wall timer stops; this is not a shared through-both wall interval. The short window is not performance qualification, AA/AB evidence, or support for other stream shapes, credit settings, runtimes, or transports.
 
+The optional **tcp-named-stream-credit512-deadline** and
+**tcp-named-stream-credit512-cancel** timing cells use a generated client-streaming
+method with two named inputs and one integer reply (not duplex). The method opts in
+to the configured timeout via a parameterless `[Timeout]`. The first cell selects 2 s;
+the second disables the fallback and passes a real caller token instead. Successful
+timed calls must enter with the selected control; the 128 successes do not include
+the following untimed terminal probe.
+
+Before timing, a separate call holds both input readers until two 512-byte credit
+waits for that same request are visible. Require DeadlineExceeded on both ends or
+caller-token cancellation with RemoteCancel on the server, verify physical drain,
+then complete a second held call with 256 items per direction on the original
+Session. To run just those two functional calls, invoke the benchmark executable
+with `--rpc-feature-named-credit witness <one-of-the-two-IDs> <new-report.json>`.
+An empty window list is expected in witness mode, not evidence for any timed cell.
+These two selections do not add allocation measurements.
+
 Named-credit IPC and RPC stages are bounded. Timeout or error kills and joins the peer; EOF releases the deliberate hold before server shutdown. Run the benchmark executable with `--rpc-feature-named-credit timeout-self-test` for the real child timeout-and-reap control.
 
 
