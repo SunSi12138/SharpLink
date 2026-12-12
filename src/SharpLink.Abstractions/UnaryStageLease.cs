@@ -2,6 +2,18 @@ using System.Runtime.CompilerServices;
 
 namespace SharpLink.Abstractions;
 
+// Share one compiler bridge per response type rather than closing its
+// state machine over each projected request and terminal type.
+internal static class UnaryTerminalObservation
+{
+    // The transport still dispatches asynchronously. Register the compiler's work item
+    // instead of an Action that the transport must wrap on every completion. Only this
+    // chain consumes the bridge result, including when the caller discards its result.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal static async ValueTask<TResponse> AwaitPooledTerminalAsync<TResponse>(ValueTask<TResponse> pending)
+        => await pending.ConfigureAwait(false);
+}
+
 internal abstract class UnaryStageOwner<TRequest, TResponse>
 {
     internal abstract bool CanPoolLogicalObservations { get; }
@@ -184,7 +196,7 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
         {
             // Forwarding provenance comes only from wrapping the actual terminal,
             // never from inference about call constraints or an arbitrary source.
-            pending = AwaitPooledTerminalAsync(pending);
+            pending = UnaryTerminalObservation.AwaitPooledTerminalAsync(pending);
             completed = pending.IsCompleted;
             if (completed)
                 result = pending.GetAwaiter().GetResult();
@@ -200,13 +212,6 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
         return StageReceipt.RentDetached().Attach(this, stage, pending, detached: true,
             forwardablePooledTerminal: !_needsProgressCheck && _context.Method.Kind == RpcMethodKind.Unary);
     }
-
-    // The transport still dispatches asynchronously. Register the compiler's work item
-    // instead of an Action that the transport must wrap on every completion. Only this
-    // chain consumes the bridge result, including when the caller discards its result.
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private static async ValueTask<TResponse> AwaitPooledTerminalAsync(ValueTask<TResponse> pending)
-        => await pending.ConfigureAwait(false);
 
     private TResponse TransformResponse(int stage, TResponse result)
     {
