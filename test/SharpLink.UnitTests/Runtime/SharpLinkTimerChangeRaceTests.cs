@@ -107,7 +107,7 @@ public class SharpLinkTimerChangeRaceTests
         var directSource = new TaskCompletionSource<SharpLinkClientInvocationResult>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         var directDeadline = RpcDeadline.Create(TimeSpan.FromSeconds(5), directProvider);
-        using var race = new UnaryInterceptorDeadlineRace(new(directSource.Task), directDeadline, directProvider);
+        using var race = new UnaryInterceptorDeadlineRace.Receipt<SharpLinkClientInvocationResult>(new(directSource.Task), directDeadline, directProvider);
         await race.WaitForReadyAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
         Ensure(!race.TryClaim(out _), "the direct race must let absolute expiry win during timer Change");
         race.Dispose();
@@ -164,7 +164,7 @@ public class SharpLinkTimerChangeRaceTests
         var directSource = new TaskCompletionSource<SharpLinkClientInvocationResult>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         var directDeadline = RpcDeadline.Create(TimeSpan.FromSeconds(5), directProvider);
-        using var race = new UnaryInterceptorDeadlineRace(new(directSource.Task), directDeadline, directProvider);
+        using var race = new UnaryInterceptorDeadlineRace.Receipt<SharpLinkClientInvocationResult>(new(directSource.Task), directDeadline, directProvider);
         var ready = race.WaitForReadyAsync().AsTask();
         directSource.SetResult(new SharpLinkClientInvocationResult(73));
         await ready.WaitAsync(TimeSpan.FromSeconds(2));

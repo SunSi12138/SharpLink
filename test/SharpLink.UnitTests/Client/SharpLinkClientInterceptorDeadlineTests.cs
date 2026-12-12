@@ -286,7 +286,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
                 var clock = new ManualTimeProvider();
                 var interceptor = new PendingShortCircuitInterceptor(sourceBacked);
                 using var cancellation = new CancellationTokenSource();
-                using var race = new UnaryInterceptorDeadlineRace(
+                using var race = new UnaryInterceptorDeadlineRace.Receipt<SharpLinkClientInvocationResult>(
                     interceptor.CreateInvocation(), RpcDeadline.Create(TimeSpan.FromSeconds(5), clock), clock);
                 var ready = race.WaitForReadyAsync().AsTask();
                 Ensure(!ready.IsCompleted, "the direct owner is waiting for the source or timer");

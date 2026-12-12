@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkClient
@@ -59,8 +61,16 @@ internal sealed partial class SharpLinkClient
                         : AwaitPooledLogicalInvocationAsync(invocation);
             }
             else if (control.TypedInterceptors is not null)
+            {
                 invocation = InvokeConfiguredUnaryAsync(method, request, requestCodec, responseCodec, control,
                     cancellationToken, unaryLifetime);
+                // Consume the private timed frame even if its source won during launch.
+                if (CanUseTypedDeadline<TRequest, TResponse>(control.Deadline,
+                    _runtimeContext.TimeProvider, cancellationToken, unaryLifetime))
+                    return invocation.IsCompleted
+                        ? AwaitLogicalInvocationAsync(invocation)
+                        : AwaitPooledLogicalInvocationAsync(invocation);
+            }
             else if (HasEnabledUnaryRetryGeneration(in method, ref control))
                 return InvokeDirectUnaryRetryAndCompleteAsync(
                     in method, in request, requestCodec, responseCodec, in control, cancellationToken);
@@ -115,6 +125,9 @@ internal sealed partial class SharpLinkClient
         var deadline = deadlineEnforcedOutside ? default : control.Deadline;
         if (!deadline.HasValue && !cancellationToken.CanBeCanceled)
             return physical;
+        if (CanUseTypedDeadline<TRequest, TResponse>(deadline, clock, cancellationToken, lifetime) &&
+            !physical.IsCompleted)
+            return WaitForDirectTypedUnaryAsync(physical, deadline, control.LogicalCall);
         // AsTask consumes the private receipt once. Its physical completion and any module
         // lease are independent of the caller's logical cancellation or timeout.
         return WaitForConfiguredUnaryAsync(physical.AsTask(), deadline, clock, control.LogicalCall, cancellationToken);
@@ -137,6 +150,26 @@ internal sealed partial class SharpLinkClient
     {
         try { return await physical.ConfigureAwait(false); }
         finally { lifetime.Release(); }
+    }
+
+    // Keep the shared stock independent of collectible closures, large payloads
+    // and dynamic module leases. All other shapes retain the existing Task path.
+    private static bool CanUseTypedDeadline<TRequest, TResponse>(RpcDeadline deadline,
+        TimeProvider clock, CancellationToken cancellationToken, UnaryModuleLifetime? lifetime)
+        => !cancellationToken.CanBeCanceled && lifetime is null &&
+            CanPoolUnaryInterceptorChain<TRequest, TResponse>(deadline, clock) &&
+            !RuntimeHelpers.IsReferenceOrContainsReferences<TResponse>() && Unsafe.SizeOf<TResponse>() <= 16;
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private static async ValueTask<TResponse> WaitForDirectTypedUnaryAsync<TResponse>(
+        ValueTask<TResponse> physical, RpcDeadline deadline, ClientLogicalCallState? logical)
+    {
+        using var race = UnaryInterceptorDeadlineRace.Rent(physical, deadline);
+        await race.WaitForReadyAsync().ConfigureAwait(false);
+        if (race.TryClaim(out var response))
+            return response;
+        logical?.TryClaimDeadline();
+        throw new SharpLinkException(SharpLinkErrorCode.DeadlineExceeded, "Request deadline exceeded.");
     }
 
     private static async ValueTask<TResponse> WaitForConfiguredUnaryAsync<TResponse>(Task<TResponse> physical,
