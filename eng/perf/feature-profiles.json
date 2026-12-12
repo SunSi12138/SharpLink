@@ -91,6 +91,27 @@
       ],
       "adapter": "admission-compression",
       "case": "zstd-compressed"
+    },
+    "tcp-unary-idempotent-off": {
+      "families": [],
+      "adapter": "unary-controls",
+      "case": "idempotent-off"
+    },
+    "tcp-unary-idempotent-deadline": {
+      "families": [
+        "F05"
+      ],
+      "adapter": "unary-controls",
+      "case": "idempotent-deadline"
+    },
+    "tcp-unary-idempotent-retry-deadline-typed-meter": {
+      "families": [
+        "F05",
+        "F09",
+        "F10"
+      ],
+      "adapter": "unary-controls",
+      "case": "idempotent-retry-deadline-typed-meter"
     }
   }
 }
