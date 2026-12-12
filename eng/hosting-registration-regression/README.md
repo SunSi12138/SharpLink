@@ -5,23 +5,12 @@ current checkout. The historical arms must reproduce their original three and
 four failures. The current arm must pass the focused checks and every case in the
 complete unit suite, with zero failures or skips and unchanged binary hashes.
 
-The expected ordinary complete-suite inventory is **2,212**: the prior 2,194
-cases plus 18 deterministic ColdStop absolute-budget cases. Prior local native
-discovery reported 2,217 tests, retaining all prior 2,199 UIDs and adding exactly those 18, with
-the same five explicit probes excluded from ordinary execution. The lease-race
-runner additionally injects its unchanged eight controls, giving an expected 2,220.
-The raw local discovery artifacts were lost during workspace replacement; see
-[the recovery and validation status](../../doc/cold-stop-absolute-budget-validation.md).
-These are source/prior-discovery-attributed guard values, not claims that either
-full suite has run or that fresh validation has completed. The focused eleven-case Hosting fixture and historical controls are
-unchanged. Real-TCP integration cases do not enter this unit census. This candidate
-does not include the independent six-case send-pump cleanup fix; a later combined
-candidate must account for that addition separately. The previous 2,123-case count
-predated subsequent unit additions: [run 39962583418](https://github.com/SunSi12138/SharpLink/actions/runs/39962583418)
-executed 2,169 cases with zero failures/skips, then correctly rejected the stale
-inventory expectation. This count correction preserves the eleven-case fixture,
-both historical negative controls, exact count equality, parallelism, timeouts,
-failure/skip requirements and binary-identity checks. It changes no product code.
+The live full-suite count is `FULL_COUNT` in [run.py](run.py). The shutdown
+tests cover the [absolute stop deadline](../../doc/server-lifecycle-invariants.md#absolute-stop-deadline).
+Historical discovery totals and [earlier validation results](https://github.com/SunSi12138/SharpLink/blob/99cc82c8f797c556029bdaf5e35ad50b1a81b97d/doc/cold-stop-absolute-budget-validation.md)
+are not the current acceptance count. Real TCP integration cases are separate.
+A [prior run](https://github.com/SunSi12138/SharpLink/actions/runs/39962583418)
+correctly rejected a stale count despite the executed cases passing.
 
 Keep the count tied to the actual complete suite when tests are added or removed;
 do not replace exact equality with a lower bound or infer the expected count from

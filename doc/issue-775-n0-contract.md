@@ -409,5 +409,5 @@ P的ModuleCancellation目前是ForcedCancellation，TryBeginDraining并不发que
 ## 来源索引
 
 - [#775 实时主目标/原始问题/已合窄修](https://github.com/SunSi12138/SharpLink/issues/775)、[#805 保留能力与最终实包签审](https://github.com/SunSi12138/SharpLink/issues/805)、[2026-11-01物理义务移交](https://github.com/SunSi12138/SharpLink/issues/775#issuecomment-6551137275)。
-- P直接合同：[公开RPC语义](public-rpc-semantics.md)、[发送/流](calls-and-streaming.md)、[动态模块](dynamic-modules-and-multicluster.md)、[接入控制](admission-control.md)、[错误details](error-details.md)、[#984输入](dynamic-oneway-input-drain-validation.md)、[#988输出](output-stream-physical-lifetime.md)、[#805保留台账](3.0-api-surface-audit-decisions.md)。这些仍描述P；本页不让新签名冒充已实现产品。
+- P直接合同：[公开RPC语义](public-rpc-semantics.md)、[发送/流](calls-and-streaming.md)、[动态模块](dynamic-modules-and-multicluster.md)、[接入控制](admission-control.md)、[错误details](error-details.md)、[#984输入](call-stream-ownership.md#dynamic-oneway-input-drain)、[#988输出](output-stream-physical-lifetime.md)、[#805保留台账](3.0-api-surface-audit-decisions.md)。这些仍描述P；本页不让新签名冒充已实现产品。
 - S7/C/D均以本页第1节固定commit读取；历史profile魔数/限额、C API6/minor5与D布局不授予当前采用资格。N0取代的具体选择是C grandfathering、C精确ABI字符串/minor5，以及实验总quota直接当生产默认的做法；其原始正负证据不撤回。
