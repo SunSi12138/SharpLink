@@ -10,6 +10,7 @@ Explicit logger configuration and Hosting registration remain public, while each
 Host-only logger fallback must be inaccessible to the external consumer.
 Opt in to both shipping TFMs with --packages DIR --commit SHA --audit-hashes FILE --dependencies DIR
 for the actual candidate feed and an offline dependency feed. No source fallback.
+The package lane also checks explicit context and rejects ambient access and implicit authorization.
 No runtime socket or benchmark workload runs.
 """
 
@@ -71,6 +72,41 @@ POSITIVE = """
         _ = services.AddSharpLinkClient(builder => builder.UseLoggerFactory(NullLoggerFactory.Instance));
         _ = services.AddSharpLinkServer(builder => builder.UseLoggerFactory(NullLoggerFactory.Instance));
         _ = services.AddSharpLinkMultiClusterClient(builder => builder.UseLoggerFactory(NullLoggerFactory.Instance));
+"""
+# Compile-only consumers of the 3.0 channel, authorization and generated bridge contracts.
+EXPLICIT_CONTEXT = """
+namespace ExplicitContextProbe
+{
+    using SharpLink.Abstractions;
+
+    internal static class Consumer
+    {
+        public static void Check<TStreams>(SharpLinkCallContextSnapshot snapshot,
+            IRpcContractChannel channel, IRpcGeneratedServerBridge bridge,
+            RpcMethodDescriptor method, IRpcCodec<int> codec, TStreams streams)
+            where TStreams : struct, IRpcClientStreamWriter
+        {
+            SharpLinkCallContextValue call = snapshot.Call;
+            SharpLinkParentDeadline deadline = call.ParentDeadline;
+            _ = SharpLinkAuthorization.GetRequiredAuthentication(in call);
+            _ = SharpLinkAuthorization.RequireActiveToken(in call);
+            _ = SharpLinkAuthorization.RequireScope(in call, "read");
+            _ = SharpLinkAuthorization.RequireTenant(in call, "tenant");
+
+            int request = 1;
+            _ = channel.InvokeChildUnaryAsync(method, in request, codec, codec, in call);
+            _ = channel.InvokeUnaryAsync(method, in request, codec, codec, null, parentDeadline: deadline);
+            _ = channel.InvokeOneWayAsync(method, in request, codec, in streams, null, parentDeadline: deadline);
+            _ = channel.InvokeServerStreamingAsync(method, in request, codec, codec, null, parentDeadline: deadline);
+            _ = channel.InvokeClientStreamingAsync(method, in request, codec, codec, in streams, null, parentDeadline: deadline);
+            _ = channel.InvokeDuplexStreamingAsync(method, in request, codec, codec, in streams, null, parentDeadline: deadline);
+
+            bridge.EnsureUserCodeEntry(1, callContext: snapshot);
+            var input = bridge.CreateInboundStream(1, 1, codec, false, default, callContext: snapshot);
+            _ = bridge.PumpOutboundStreamAsync(1, 0, input, codec, method, default, callContext: snapshot);
+        }
+    }
+}
 """
 NEGATIVE_PLAIN = '        _ = SharpLinkServerBuilder.Create().UseTcp(0, "127.0.0.1");'
 NEGATIVE_TLS = """
@@ -212,6 +248,22 @@ def verify_host_only_logger_fallbacks(folder: Path) -> None:
         print(f"PASS: external {builder}.UseLoggerFactoryIfUnset access rejected")
 
 
+def verify_no_ambient_context(folder: Path) -> None:
+    for expression, diagnostic, symbol in (
+        ("SharpLink.Abstractions.SharpLinkCallContext.Current", "CS0234", "SharpLinkCallContext"),
+        ("SharpLink.Abstractions.SharpLinkAuthorization.GetRequiredAuthentication()", "CS7036", "GetRequiredAuthentication"),
+    ):
+        rejected = compile_project(f"        _ = {expression};", folder)
+        details = rejected.stdout + rejected.stderr
+        errors = re.findall(r"(?m)^.*\berror\s+[A-Z]+\d+.*$", details)
+        if rejected.returncode == 0 or not errors or any(
+            not re.search(rf"Probe\.cs\(\d+,\d+\): error {diagnostic}:", error) or symbol not in error
+            for error in errors
+        ):
+            raise RuntimeError(f"Expected only {diagnostic} for {expression}:\n" + details)
+        print(f"PASS: {expression} rejected with {diagnostic}")
+
+
 def run_consumer(tfm: str, options, manifest=None) -> None:
     with tempfile.TemporaryDirectory(prefix="sharplink-external-tcp-") as location:
         folder = Path(location).resolve()
@@ -268,7 +320,7 @@ def run_consumer(tfm: str, options, manifest=None) -> None:
                 if list(target["compile"]) != [f"lib/{tfm}/{name}.dll"]:
                     raise ValueError(f"Unexpected compile asset for {name} on {tfm}")
 
-        passed = compile_project(POSITIVE, folder)
+        passed = compile_project(POSITIVE, folder, declarations=EXPLICIT_CONTEXT if manifest else "")
         if passed.returncode:
             raise RuntimeError("Typed Server, Client and standalone Context API compile failed:\n"
                                + passed.stdout + passed.stderr)
@@ -290,6 +342,9 @@ def run_consumer(tfm: str, options, manifest=None) -> None:
             print(f"PASS: Server {name} string IP rejected by C# compiler")
         verify_sealed_builders(folder)
         verify_host_only_logger_fallbacks(folder)
+        if manifest is not None:
+            print("PASS: explicit context, authorization, parent deadlines and server bridge")
+            verify_no_ambient_context(folder)
 
 
 def main() -> None:
