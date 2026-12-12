@@ -312,10 +312,10 @@ public sealed class DirectionalCreditIntegrationTests
         }
     }
 
-    private static StreamFlowController FlowOf(RpcSession session)
+    internal static StreamFlowController FlowOf(RpcSession session, int window = ItemWindow)
     {
         Require(session.IsPlainTcp && session.CompressionProfile is null &&
-            session.NegotiatedOptions?.StreamReceiveWindowBytes == ItemWindow &&
+            session.NegotiatedOptions?.StreamReceiveWindowBytes == window &&
             session.NegotiatedOptions?.ConnectionReceiveWindowBytes == ConnectionWindow, "Unexpected TCP credit configuration.");
         return ((RpcSessionProtocolState)typeof(RpcSession).GetField("_protocolState", PrivateInstance)!
             .GetValue(session)!).FlowController!;
@@ -351,7 +351,7 @@ public sealed class DirectionalCreditIntegrationTests
     private static bool NoBudgetWait(RpcSession session)
         => session.PreCreditSerializedWaiterCount == 0 && session.PreCreditSerializedBytes == 0;
 
-    private static bool WholeCredit(RpcSession session, StreamFlowController flow)
+    internal static bool WholeCredit(RpcSession session, StreamFlowController flow)
         => session.HasPendingSendPumpIdleWait && session.QueuedSendBytes == 0 && session.StreamManager.ActiveStreamCount == 0 &&
             flow.RetainedSendStreamCount == 0 && flow.RetainedReceiveStreamCount == 0 &&
             flow.PendingSendCreditWaiterCount == 0 && flow.SendConnectionCredit == ConnectionWindow &&
@@ -360,7 +360,7 @@ public sealed class DirectionalCreditIntegrationTests
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_receiveConnectionCredit")]
     private static extern ref long ReceiveCredit(StreamFlowController flow);
 
-    private static async Task UntilAsync(Func<bool> ready, CancellationToken ct)
+    internal static async Task UntilAsync(Func<bool> ready, CancellationToken ct)
     {
         while (!ready())
             await Task.Delay(1, ct);
