@@ -14,7 +14,7 @@ internal sealed partial class SharpLinkClient
         private readonly DynamicClusterTopologyState _current;
         private readonly DynamicClusterConnectionState _connections;
         private readonly Func<bool> _isStopping;
-        private readonly Func<DynamicEndpointState, CancellationToken, Task> _connectOneAsync;
+        private readonly Func<DynamicEndpointState, CancellationToken, CredentialAttempt?, Task> _connectOneAsync;
         private readonly Action<Task, string> _trackTask;
         private int _reconnectCursor;
 
@@ -25,7 +25,7 @@ internal sealed partial class SharpLinkClient
             DynamicClusterTopologyState current,
             DynamicClusterConnectionState connections,
             Func<bool> isStopping,
-            Func<DynamicEndpointState, CancellationToken, Task> connectOneAsync,
+            Func<DynamicEndpointState, CancellationToken, CredentialAttempt?, Task> connectOneAsync,
             Action<Task, string> trackTask)
         {
             _client = client ?? throw new ArgumentNullException(nameof(client));
@@ -113,6 +113,7 @@ internal sealed partial class SharpLinkClient
                         baseDelay = ResolveReconnectDelay(endpoint.ReconnectDelayTicks, generation.Policy);
                     }
 
+                    var origin = _client.BeginCredentialAttempt();
                     try
                     {
                         if (!await _client.WaitForReconnectDelayAsync(
@@ -128,7 +129,7 @@ internal sealed partial class SharpLinkClient
                             break;
 
                         SharpLinkTelemetry.ReconnectAttempt();
-                        await _connectOneAsync(endpoint, _client._shutdownCts.Token).ConfigureAwait(false);
+                        await _connectOneAsync(endpoint, _client._shutdownCts.Token, origin).ConfigureAwait(false);
                         var completionPolicy = generation.Policy;
                         lock (_gate)
                         {
@@ -148,7 +149,7 @@ internal sealed partial class SharpLinkClient
                     }
                     catch (Exception exception)
                     {
-                        LogClientConnectionAttemptFailed(_client._logger, nameof(ReconnectAsync), exception);
+                        LogDialFailure(_client._logger, nameof(ReconnectAsync), exception, origin);
                         var completionPolicy = generation.Policy;
                         lock (_gate)
                         {

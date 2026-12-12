@@ -2,10 +2,16 @@ namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkClient
 {
+    private CredentialAttempt? _initialCredential;
+
     public ValueTask ConnectAsync(CancellationToken cancellationToken = default)
+        => ConnectCoreAsync(cancellationToken, out _);
+
+    private ValueTask ConnectCoreAsync(CancellationToken cancellationToken, out CredentialAttempt? credential)
     {
+        credential = null;
         if (_cluster is not null)
-            return _cluster.ConnectAsync(cancellationToken);
+            return _cluster.ConnectAsync(cancellationToken, out credential);
 
         Task connectTask;
         lock (_stateGate)
@@ -27,13 +33,15 @@ internal sealed partial class SharpLinkClient
                 TransitionTo(ClientDialPhase.Connecting);
                 // The initialization attempt belongs to the client. A caller may cancel only its
                 // WaitAsync below; shutdown remains the operation's lifetime boundary.
-                _connectTask = ConnectInitialAsync(CancellationToken.None);
+                var origin = BeginCredentialAttempt();
+                var initial = ConnectInitialAsync(CancellationToken.None, origin);
+                (_connectTask, _initialCredential) = (initial, origin);
                 TrackFrameworkTask(
                     _connectTask,
                     "InitialConnect",
                     TaskObservationMode.ExternallyObserved);
             }
-            connectTask = _connectTask;
+            (connectTask, credential) = (_connectTask, _initialCredential);
         }
 
         return cancellationToken.CanBeCanceled
@@ -41,13 +49,13 @@ internal sealed partial class SharpLinkClient
             : new ValueTask(connectTask);
     }
 
-    private async Task ConnectInitialAsync(CancellationToken cancellationToken)
+    private async Task ConnectInitialAsync(CancellationToken cancellationToken, CredentialAttempt? credential)
     {
         var connected = new List<ClientConnection>(_connectionPoolOptions.MinConnections);
         try
         {
             for (var index = 0; index < _connectionPoolOptions.MinConnections; index++)
-                connected.Add(await ConnectOneAsync(cancellationToken).ConfigureAwait(false));
+                connected.Add(await ConnectOneAsync(cancellationToken, credential).ConfigureAwait(false));
             PublishReadyState();
         }
         catch (Exception connectException)
@@ -76,7 +84,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private async Task<ClientConnection> ConnectOneAsync(CancellationToken cancellationToken)
+    private async Task<ClientConnection> ConnectOneAsync(CancellationToken cancellationToken, CredentialAttempt? credential)
     {
         using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(
             cancellationToken,
@@ -97,7 +105,7 @@ internal sealed partial class SharpLinkClient
                     _requestCompressionPolicy));
             connection = null;
 
-            await CompleteHandshakeAsync(session, attemptCts.Token, cancellationToken).ConfigureAwait(false);
+            await CompleteHandshakeAsync(session, attemptCts.Token, cancellationToken, credential).ConfigureAwait(false);
             if (_beforeReadyPublicationTestHook is not null)
                 await _beforeReadyPublicationTestHook(attemptCts.Token).ConfigureAwait(false);
 
@@ -198,7 +206,8 @@ internal sealed partial class SharpLinkClient
     private async Task CompleteHandshakeAsync(
         RpcSession session,
         CancellationToken operationCancellation,
-        CancellationToken propagatedCancellation)
+        CancellationToken propagatedCancellation,
+        CredentialAttempt? credential)
     {
         using var handshakeTimeout = new CancellationTokenSource(
             _protocolOptions.HandshakeTimeout,
@@ -209,7 +218,7 @@ internal sealed partial class SharpLinkClient
         Exception? handshakeException;
         try
         {
-            handshakeException = await ProcessHandshakeAsync(session, handshakeCancellation.Token)
+            handshakeException = await ProcessHandshakeAsync(session, handshakeCancellation.Token, credential)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (handshakeCancellation.IsCancellationRequested)
@@ -329,11 +338,18 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private async Task<Exception?> ProcessHandshakeAsync(RpcSession session, CancellationToken ct)
+    private async Task<Exception?> ProcessHandshakeAsync(RpcSession session, CancellationToken ct, CredentialAttempt? credential)
     {
-        var authPayload = _authenticator is null
-            ? ReadOnlyMemory<byte>.Empty
-            : await _authenticator.CreatePayloadAsync(ct).ConfigureAwait(false);
+        var authPayload = ReadOnlyMemory<byte>.Empty;
+        if (_authenticator is not null)
+        {
+            try { authPayload = await _authenticator.CreatePayloadAsync(ct).ConfigureAwait(false); }
+            catch (Exception error)
+            {
+                credential?.Record(error);
+                throw;
+            }
+        }
         if (authPayload.Length > _protocolOptions.MaxMetadataBytes)
         {
             throw new SharpLinkException(

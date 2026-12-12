@@ -231,10 +231,11 @@ internal sealed partial class SharpLinkClient
                     continue;
                 }
 
+                var origin = BeginCredentialAttempt();
                 try
                 {
                     await Task.Delay(Random.Shared.Next(10, 76), _shutdownCts.Token).ConfigureAwait(false);
-                    var completed = await ReplaceFixedSessionAsync(source, processedRequest, _shutdownCts.Token).ConfigureAwait(false);
+                    var completed = await ReplaceFixedSessionAsync(source, processedRequest, _shutdownCts.Token, origin).ConfigureAwait(false);
                     if (completed)
                     {
                         lock (_poolGate)
@@ -252,7 +253,7 @@ internal sealed partial class SharpLinkClient
                 catch (Exception exception)
                 {
                     using var scope = BeginSessionLogScope(_logger, source.Session.Id);
-                    LogClientConnectionAttemptFailed(_logger, nameof(RunFixedSessionRefreshRolloutAsync), exception);
+                    LogDialFailure(_logger, nameof(RunFixedSessionRefreshRolloutAsync), exception, origin);
                 }
 
                 await DelaySessionRefreshRetryAsync().ConfigureAwait(false);
@@ -310,7 +311,7 @@ internal sealed partial class SharpLinkClient
     private async Task<bool> ReplaceFixedSessionAsync(
         ClientConnection source,
         ProtocolV2SessionRefreshRequested processedRequest,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, CredentialAttempt? credential)
     {
         lock (_poolGate)
         {
@@ -341,7 +342,7 @@ internal sealed partial class SharpLinkClient
                     _requestCompressionPolicy));
             transport = null;
 
-            await CompleteHandshakeAsync(session, attemptCts.Token, cancellationToken).ConfigureAwait(false);
+            await CompleteHandshakeAsync(session, attemptCts.Token, cancellationToken, credential).ConfigureAwait(false);
             if (_beforeReadyPublicationTestHook is not null)
                 await _beforeReadyPublicationTestHook(attemptCts.Token).ConfigureAwait(false);
 

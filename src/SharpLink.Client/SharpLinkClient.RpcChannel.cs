@@ -157,12 +157,13 @@ internal sealed partial class SharpLinkClient
             {
                 var generation = CaptureReconnectPolicy();
                 var baseDelay = ResolveReconnectDelay(Volatile.Read(ref _reconnectDelayTicks), generation.Policy);
+                var origin = BeginCredentialAttempt();
                 try
                 {
                     if (!await WaitForReconnectDelayAsync(baseDelay, generation, _shutdownCts.Token).ConfigureAwait(false))
                         continue;
                     SharpLinkTelemetry.ReconnectAttempt();
-                    await ConnectOneAsync(_shutdownCts.Token).ConfigureAwait(false);
+                    await ConnectOneAsync(_shutdownCts.Token, origin).ConfigureAwait(false);
                     PublishReadyState();
                     var completionPolicy = generation.Policy;
                     if (IsCurrentReconnectPolicyGeneration(generation))
@@ -179,7 +180,7 @@ internal sealed partial class SharpLinkClient
                 catch (Exception ex)
                 {
                     using var scope = BeginSessionLogScope(_logger, "reconnect");
-                    LogClientConnectionAttemptFailed(_logger, nameof(ReconnectLoopAsync), ex);
+                    LogDialFailure(_logger, nameof(ReconnectLoopAsync), ex, origin);
                     var completionPolicy = generation.Policy;
                     if (IsCurrentReconnectPolicyGeneration(generation))
                     {
@@ -445,11 +446,12 @@ internal sealed partial class SharpLinkClient
 
     private async Task ExpandOneAsync()
     {
+        var origin = BeginCredentialAttempt();
         try
         {
             if (ReadyConnectionCount >= _connectionPoolOptions.MaxConnections)
                 return;
-            await ConnectOneAsync(_shutdownCts.Token).ConfigureAwait(false);
+            await ConnectOneAsync(_shutdownCts.Token, origin).ConfigureAwait(false);
             PublishReadyState();
         }
         catch (OperationCanceledException) when (_shutdownCts.IsCancellationRequested)
@@ -458,7 +460,7 @@ internal sealed partial class SharpLinkClient
         catch (Exception ex)
         {
             using var scope = BeginSessionLogScope(_logger, "pool-expand");
-            LogClientConnectionAttemptFailed(_logger, nameof(ExpandOneAsync), ex);
+            LogDialFailure(_logger, nameof(ExpandOneAsync), ex, origin);
             if (!_shutdownCts.IsCancellationRequested &&
                 ReadyConnectionCount < _connectionPoolOptions.MinConnections)
             {
