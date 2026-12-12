@@ -57,11 +57,7 @@ public class SharpLinkClientLifetimeTelemetryTests
             {
                 var provider = TimeProvider.System;
                 var deadline = RpcDeadline.Create(TimeSpan.FromSeconds(5), provider);
-                return SharpLinkCallContext.Push(new SharpLinkCallContextSnapshot(
-                    "parent",
-                    null,
-                    deadline,
-                    provider));
+                return new SharpLinkParentDeadline(deadline, provider);
             });
 
         Ensure(source == "inherited_time_budget", "inherited time budget lifetime source");
@@ -100,11 +96,7 @@ public class SharpLinkClientLifetimeTelemetryTests
         var provider = new ManualTimeProvider();
         var deadline = RpcDeadline.Create(TimeSpan.FromSeconds(1), provider);
         provider.AdvanceWithoutRunningTimers(TimeSpan.FromSeconds(2));
-        using var parent = SharpLinkCallContext.Push(new SharpLinkCallContextSnapshot(
-            "parent",
-            null,
-            deadline,
-            provider));
+        var parent = new SharpLinkParentDeadline(deadline, provider);
 
         var channel = (SharpLinkClient)client;
         var request = default(RpcEmptyRequest);
@@ -118,7 +110,7 @@ public class SharpLinkClientLifetimeTelemetryTests
                 channel.RuntimeContext.Codecs.GetCodec<int>(),
                 metadata: null,
                 cancellationToken: default,
-                SharpLinkClient.PreparedBindingSite.Unprepared);
+                SharpLinkClient.PreparedBindingSite.Unprepared, in parent);
         }
         catch (SharpLinkException exception)
         {
@@ -148,7 +140,7 @@ public class SharpLinkClientLifetimeTelemetryTests
         };
         ActivitySource.AddActivityListener(listener);
 
-        using var parent = new Activity("ambient-parent").Start();
+        var parent = new Activity("ambient-parent").Start();
         var transport = new TestClientTransportFactory();
         await using var client = ClientBuilderTestHelper.Build(
             transport,
@@ -376,7 +368,7 @@ public class SharpLinkClientLifetimeTelemetryTests
     private static async Task<string?> CaptureLifetimeSourceAsync(
         Action<SharpClientBuilder> configure,
         RpcMethodDescriptor method,
-        Func<IDisposable>? pushParent = null)
+        Func<SharpLinkParentDeadline>? createParent = null)
     {
         string? lifetimeSource = null;
         using var listener = new ActivityListener
@@ -401,16 +393,16 @@ public class SharpLinkClientLifetimeTelemetryTests
         var transport = new TestClientTransportFactory();
         await using var client = ClientBuilderTestHelper.Build(transport, configure);
         await client.ConnectAsync();
-        using var parent = pushParent?.Invoke();
+        var parent = createParent?.Invoke() ?? default;
 
-        await InvokeUnaryAsync(client, transport, method);
+        await InvokeUnaryAsync(client, transport, method, parent);
         return lifetimeSource;
     }
 
     private static async Task InvokeUnaryAsync(
         SharpLinkClient client,
         TestClientTransportFactory transport,
-        RpcMethodDescriptor method)
+        RpcMethodDescriptor method, SharpLinkParentDeadline parent = default)
     {
         var channel = (SharpLinkClient)client;
         var request = default(RpcEmptyRequest);
@@ -422,7 +414,7 @@ public class SharpLinkClientLifetimeTelemetryTests
             channel.RuntimeContext.Codecs.GetCodec<int>(),
             metadata: null,
             cancellationToken: default,
-            prepared).AsTask();
+            prepared, in parent).AsTask();
         var sent = await transport.Connection.WaitForSentFrame(ProtocolV2FrameType.Request);
         await transport.Connection.InjectInt32ResponseAsync(unchecked((long)sent.Header.RequestId));
         Ensure(await invocation == 0, "telemetry test response");

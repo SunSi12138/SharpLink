@@ -98,13 +98,12 @@ public sealed partial class ServiceLifetimeIntegrationTests
                 Ensure(exception.Code == SharpLinkErrorCode.FailedPrecondition,
                     "the cleanup fault replaces the ACK");
                 var mapped = await mapper.Observed.Task.WaitAsync(guard.Token);
-                Ensure(ReferenceEquals(mapped.Ambient, handler) &&
+                Ensure(mapped.Context.RequestId == requestId && mapped.Context.Call.Equals(handler.Call) &&
                     mapped.Error is InvalidOperationException { Message: "gated disposal failed" },
                     "cleanup failure is mapped in the original response context");
             }
         }
-        Ensure(await log.ScopeExited(requestId).WaitAsync(guard.Token) is null,
-            "the log scope is disposed outside the response context");
+        await log.ScopeExited(requestId).WaitAsync(guard.Token);
         await WaitUntilAsync(() => connection.ActiveCalls == 0 && server.ActiveCallCountForDiagnostics == 0 &&
             connection.PreparedBindings.Snapshot().Users == 0 &&
             !connection.CallCancellations.TryGetValue(requestId, out _));

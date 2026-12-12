@@ -16,7 +16,7 @@ internal sealed partial class SharpLinkClient
         SharpLinkMetadata? metadata,
         bool includeClientDefault,
         ClientInterceptorGeneration interceptors,
-        in SharpLinkCallContextValue parent = default, RpcMetricIdentity? metricIdentity = null,
+        in SharpLinkParentDeadline parent = default, RpcMetricIdentity? metricIdentity = null,
         TypedInterceptorSelection typedSelection = default)
     {
         ArgumentNullException.ThrowIfNull(interceptors);

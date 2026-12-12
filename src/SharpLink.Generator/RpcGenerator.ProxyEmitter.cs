@@ -156,12 +156,14 @@ public partial class RpcGenerator
             : $"new {streamsType}({string.Join(", ", streamParameters.Select((parameter, index) => $"{EscapeIdentifier(parameter.Name)}, {GetProxyFieldReference(model, method, $"__streamCodec_{suffix}_{index}")}"))})";
         var cancellationParameter = method.Parameters.FirstOrDefault(static parameter => parameter.IsCancellationToken);
         var cancellationToken = cancellationParameter is null ? "default" : EscapeIdentifier(cancellationParameter.Name);
+        var parentArgument = method.Parameters.FirstOrDefault(static p => p.IsParentDeadline) is { } parent
+            ? ", " + EscapeIdentifier(parent.Name) : "";
         var requestLocal = GetUniqueGeneratedLocalName(method, "__request");
         var streamsLocal = GetUniqueGeneratedLocalName(method, "__streams");
 
         sb.AppendLine($"    public {method.DisplayReturnType} {EscapeIdentifier(method.Name)}({parameterList})");
         sb.AppendLine("    {");
-        if (method.Parameters.FirstOrDefault(static p => p.IsCallContext) is { } injected)
+        if (method.Parameters.FirstOrDefault(static p => p.IsCallContext && !p.IsParentDeadline) is { } injected)
         {
             var name = EscapeIdentifier(injected.Name);
             var supplied = injected.IsCallContextValue ? $"{name}.SessionId" : name;
@@ -175,23 +177,23 @@ public partial class RpcGenerator
         if (method.IsStreamReturn)
         {
             invocation = streamParameters.Length == 0
-                ? $"{GetProxyFieldReference(model, method, "_channel")}.InvokeServerStreamingAsync({GetProxyFieldReference(model, method, $"__method_{suffix}", isStatic: true)}, in {requestLocal}, {requestCodec}, {GetProxyFieldReference(model, method, $"__responseCodec_{suffix}")}, default, {cancellationToken})"
-                : $"{GetProxyFieldReference(model, method, "_channel")}.InvokeDuplexStreamingAsync({GetProxyFieldReference(model, method, $"__method_{suffix}", isStatic: true)}, in {requestLocal}, {requestCodec}, {GetProxyFieldReference(model, method, $"__responseCodec_{suffix}")}, in {streamsLocal}, default, {cancellationToken})";
+                ? $"{GetProxyFieldReference(model, method, "_channel")}.InvokeServerStreamingAsync({GetProxyFieldReference(model, method, $"__method_{suffix}", isStatic: true)}, in {requestLocal}, {requestCodec}, {GetProxyFieldReference(model, method, $"__responseCodec_{suffix}")}, default, {cancellationToken}{parentArgument})"
+                : $"{GetProxyFieldReference(model, method, "_channel")}.InvokeDuplexStreamingAsync({GetProxyFieldReference(model, method, $"__method_{suffix}", isStatic: true)}, in {requestLocal}, {requestCodec}, {GetProxyFieldReference(model, method, $"__responseCodec_{suffix}")}, in {streamsLocal}, default, {cancellationToken}{parentArgument})";
             sb.AppendLine($"        return {invocation};");
         }
         else if (method.IsOneWay)
         {
-            invocation = $"{GetProxyFieldReference(model, method, "_channel")}.InvokeOneWayAsync({GetProxyFieldReference(model, method, $"__method_{suffix}", isStatic: true)}, in {requestLocal}, {requestCodec}, in {streamsLocal}, default, {cancellationToken})";
+            invocation = $"{GetProxyFieldReference(model, method, "_channel")}.InvokeOneWayAsync({GetProxyFieldReference(model, method, $"__method_{suffix}", isStatic: true)}, in {requestLocal}, {requestCodec}, in {streamsLocal}, default, {cancellationToken}{parentArgument})";
             AppendTaskLikeReturn(sb, method, invocation, hasResult: false);
         }
         else if (streamParameters.Length != 0)
         {
-            invocation = $"{GetProxyFieldReference(model, method, "_channel")}.InvokeClientStreamingAsync({GetProxyFieldReference(model, method, $"__method_{suffix}", isStatic: true)}, in {requestLocal}, {requestCodec}, {GetProxyFieldReference(model, method, $"__responseCodec_{suffix}")}, in {streamsLocal}, default, {cancellationToken})";
+            invocation = $"{GetProxyFieldReference(model, method, "_channel")}.InvokeClientStreamingAsync({GetProxyFieldReference(model, method, $"__method_{suffix}", isStatic: true)}, in {requestLocal}, {requestCodec}, {GetProxyFieldReference(model, method, $"__responseCodec_{suffix}")}, in {streamsLocal}, default, {cancellationToken}{parentArgument})";
             AppendTaskLikeReturn(sb, method, invocation, hasResult: !method.IsVoid);
         }
         else
         {
-            invocation = $"{GetProxyFieldReference(model, method, "_channel")}.InvokeUnaryAsync({GetProxyFieldReference(model, method, $"__method_{suffix}", isStatic: true)}, in {requestLocal}, {requestCodec}, {GetProxyFieldReference(model, method, $"__responseCodec_{suffix}")}, default, {cancellationToken})";
+            invocation = $"{GetProxyFieldReference(model, method, "_channel")}.InvokeUnaryAsync({GetProxyFieldReference(model, method, $"__method_{suffix}", isStatic: true)}, in {requestLocal}, {requestCodec}, {GetProxyFieldReference(model, method, $"__responseCodec_{suffix}")}, default, {cancellationToken}{parentArgument})";
             if (IsPooledUnaryAcknowledgement(method))
                 sb.AppendLine($"        return global::SharpLink.Generated.{manifestTypeName}.__AwaitUnaryAcknowledgement({invocation});");
             else

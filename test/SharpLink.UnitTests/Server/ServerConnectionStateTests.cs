@@ -42,8 +42,8 @@ public class ServerConnectionStateTests
         Ensure(deadlineContext.LocalRpcDeadline.HasValue &&
                deadlineContext.LocalRpcDeadline.Timestamp == deadline.Timestamp,
             "deadline call context");
-        VerifyLoggedUnaryAmbientScope(callContext, deadlineContext);
-        VerifyRequestLogAmbientSelection();
+        VerifyExplicitCallIsolation(callContext, deadlineContext);
+        VerifyRequestLogScope();
 
         var metadata = new SharpLinkMetadata();
         var metadataContext = state.GetCallContextSnapshot(default, metadata);
@@ -69,22 +69,19 @@ public class ServerConnectionStateTests
         Ensure(disconnectCount == 1, "session should disconnect exactly once");
     }
 
-    private static void VerifyRequestLogAmbientSelection()
+    private static void VerifyRequestLogScope()
     {
         const long requestId = 71;
         var disabled = SharpLinkServerBuilder.ResolveServerLogger(NullLoggerFactory.Instance);
         Ensure(ReferenceEquals(disabled, NullLogger<SharpLinkServer>.Instance),
             "the default factory must resolve to the no-capture logger sentinel");
-        using (var scope = SharpLinkServer.BeginDispatchRequestLogScope(disabled, requestId, probeAmbient: true,
-                   out var changed))
-            Ensure(scope is not null && !changed, "the default non-null no-op scope must not enable ambient restoration");
+        using (var scope = SharpLinkServer.BeginRequestLogScope(disabled, requestId))
+            Ensure(scope is not null, "the default logger still supplies its non-null no-op scope");
 
         foreach (var captureScopes in new[] { false, true })
         {
             var logger = new LoggerScopeProbe(captureScopes);
-            using var scope = SharpLinkServer.BeginDispatchRequestLogScope(
-                logger, requestId, probeAmbient: true, out var changed);
-            Ensure(changed == captureScopes, "only a real change to the request ambient enables restoration");
+            using var scope = SharpLinkServer.BeginRequestLogScope(logger, requestId);
 
             Ensure(CountRequestLogScope(logger.Scopes, requestId) == (captureScopes ? 1 : 0),
                 "the configured logger must keep exactly the intended request ID");
@@ -94,9 +91,8 @@ public class ServerConnectionStateTests
         var resolved = SharpLinkServerBuilder.ResolveServerLogger(factory);
         Ensure(factory.CreateLoggerCalls == 1,
             "the configured NullLoggerFactory subtype must receive the ILoggerFactory.CreateLogger call");
-        using var derivedScope = SharpLinkServer.BeginDispatchRequestLogScope(
-            resolved, requestId, probeAmbient: true, out var derivedChanged);
-        Ensure(derivedScope is not null && derivedChanged && CountRequestLogScope(factory.Logger.Scopes, requestId) == 1,
+        using var derivedScope = SharpLinkServer.BeginRequestLogScope(resolved, requestId);
+        Ensure(derivedScope is not null && CountRequestLogScope(factory.Logger.Scopes, requestId) == 1,
             "the configured NullLoggerFactory subtype must expose the original request scope");
     }
 
@@ -138,7 +134,7 @@ public class ServerConnectionStateTests
         { }
     }
 
-    private static void VerifyLoggedUnaryAmbientScope(
+    private static void VerifyExplicitCallIsolation(
         SharpLinkCallContextSnapshot outer, SharpLinkCallContextSnapshot inner)
     {
         var initial = ExecutionContext.Capture()!;
@@ -151,36 +147,17 @@ public class ServerConnectionStateTests
 
         try
         {
-            using var outerScope = SharpLinkCallContext.Push(outer);
             marker.Value = "request";
             var parent = ExecutionContext.Capture();
-            ExecutionContext installed;
-            using (SharpLinkCallContext.PushDirectUnary(inner, restoreRequestLogParent: true))
-            {
-                Ensure(ReferenceEquals(SharpLinkCallContext.Current, inner) && marker.Value == "request",
-                    "the user sees both the call snapshot and the outer marker");
-                installed = ExecutionContext.Capture()!;
-            }
-
-            Ensure(ReferenceEquals(ExecutionContext.Capture(), parent) &&
-                    ReferenceEquals(SharpLinkCallContext.Current, outer), "an unchanged scope restores the exact parent");
-            ExecutionContext.Run(installed, static expected =>
-                Ensure(ReferenceEquals(SharpLinkCallContext.Current, expected),
-                    "a continuation that captured the call still sees its original snapshot"), inner);
-
-            using (SharpLinkCallContext.PushDirectUnary(inner, restoreRequestLogParent: true))
-                marker.Value = "handler";
-            Ensure(marker.Value == "handler" && ReferenceEquals(SharpLinkCallContext.Current, outer) && transitions == 0,
-                "popping the call does not erase or signal unrelated AsyncLocal values");
-
+            var value = inner.Call;
+            Ensure(value.SessionId == inner.SessionId && value.Deadline.HasValue &&
+                   !outer.Call.Deadline.HasValue && outer.Call.SessionId == outer.SessionId,
+                "explicit calls must retain their distinct deadlines without installing a scope");
+            Ensure(ReferenceEquals(ExecutionContext.Capture(), parent) && marker.Value == "request" && transitions == 0,
+                "obtaining call facts cannot alter logging scope or execution context");
             using (ExecutionContext.SuppressFlow())
-            {
-                using (SharpLinkCallContext.PushDirectUnary(inner, restoreRequestLogParent: true))
-                    Ensure(ExecutionContext.IsFlowSuppressed() && ReferenceEquals(SharpLinkCallContext.Current, inner),
-                        "a suppressed scope still exposes the call without enabling flow");
-                Ensure(ExecutionContext.IsFlowSuppressed() && ReferenceEquals(SharpLinkCallContext.Current, outer),
-                    "popping a suppressed scope does not enable flow");
-            }
+                Ensure(ExecutionContext.IsFlowSuppressed() && inner.Call.SessionId == inner.SessionId,
+                    "explicit access never requires execution context flow");
         }
         finally
         {

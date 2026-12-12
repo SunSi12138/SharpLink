@@ -147,7 +147,7 @@
 | 在线能力接口 | `ISharpLinkClientInterceptorReplacementControl`、`ISharpLinkServerInterceptorReplacementControl` |
 
 - 保留旧链的替换能力和 typed registry 的独立注册／排序操作；不把 Builder `Add*` 与 online replace 或 flow/item hook 混为一项。既有调用不在 await 后切换链，互操作与迁移以 [#1254](https://github.com/SunSi12138/SharpLink/pull/1254)、[生命周期与调用快照](configuration-lifetimes.md#三逻辑调用及物理尝试) 和 [旧链 Result](control-plane-results.md#live-replacement-of-the-original-interceptor-chain) 为准。`SharpLinkTypedInterceptorRegistryExtensions` 与 registry 操作归这里，不计入 20 个以 `Control` 结尾的接口。
-- 保留 `SharpLinkCallContextValue`、可留存快照和 `Current`。`RpcProxyOptions` 的 `BalancePreparedEndpoints` 不让未准备的新连接自动进入已有调用候选；`Metadata` 不成为握手身份。调用/生成选项已在 [公开语义](public-rpc-semantics.md) 和 [拓扑与准备](resilience.md#连接成功与拓扑就绪) 分界。Context 逃逸或 ambient 优化另由 [#1258](https://github.com/SunSi12138/SharpLink/issues/1258) 裁决，此处不重做或宣称端到端零分配。
+- 保留 `SharpLinkCallContextValue` 和可留存快照，移除 `Current`，嵌套调用按需显式传父期限。`RpcProxyOptions` 的 `BalancePreparedEndpoints` 不让未准备的新连接自动进入已有调用候选；`Metadata` 不成为握手身份。调用/生成选项已在 [公开语义](public-rpc-semantics.md) 和 [拓扑与准备](resilience.md#连接成功与拓扑就绪) 分界。Context 逃逸或 ambient 优化另由 [#1258](https://github.com/SunSi12138/SharpLink/issues/1258) 裁决，此处不重做或宣称端到端零分配。
 
 ## f10: 日志、Telemetry detail、支持快照
 

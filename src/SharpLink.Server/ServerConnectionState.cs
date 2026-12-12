@@ -148,7 +148,7 @@ internal sealed partial class ServerConnectionState
 
     internal bool MarkReady(SharpLinkAuthenticationContext? authenticationContext)
     {
-        var defaultCallContext = new SharpLinkCallContextSnapshot(Session.Id, authenticationContext);
+        var defaultCallContext = new SharpLinkCallContextSnapshot(Session.Id, authenticationContext, default, _timeProvider);
         Volatile.Write(ref _authenticationContext, authenticationContext);
         Volatile.Write(ref _defaultCallContext, defaultCallContext);
         if (Interlocked.CompareExchange(
@@ -223,7 +223,7 @@ internal sealed partial class ServerConnectionState
         ServiceRegistration registration,
         SharpLinkDynamicModuleLease moduleLease,
         IRpcGeneratedServerBridge? generatedBridge,
-        long requestId)
+        long requestId, SharpLinkCallContextSnapshot? callContext = null)
     {
         if (LifecycleState != ServerConnectionLifecycleState.Ready)
         {
@@ -235,7 +235,7 @@ internal sealed partial class ServerConnectionState
         if (_services.TryGetValue(registration, out var existing))
             return AwaitConnectionServiceAsync(registration, existing, moduleLease);
 
-        var candidate = new ConnectionServiceEntry(registration, generatedBridge, requestId);
+        var candidate = new ConnectionServiceEntry(registration, generatedBridge, requestId, callContext);
         var selected = _services.GetOrAdd(registration, candidate);
         return AwaitConnectionServiceAsync(registration, selected, moduleLease);
     }
@@ -455,9 +455,9 @@ internal sealed partial class ServerConnectionState
         internal ConnectionServiceEntry(
             ServiceRegistration registration,
             IRpcGeneratedServerBridge? generatedBridge,
-            long requestId)
+            long requestId, SharpLinkCallContextSnapshot? callContext)
             => _instance = new Lazy<Task<ConnectionServiceInstance>>(
-                () => registration.CreateConnectionServiceAsync(generatedBridge, requestId).AsTask(),
+                () => registration.CreateConnectionServiceAsync(generatedBridge, requestId, callContext).AsTask(),
                 LazyThreadSafetyMode.ExecutionAndPublication);
 
         internal Task<ConnectionServiceInstance> GetServiceAsync() => _instance.Value;

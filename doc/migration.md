@@ -55,26 +55,12 @@ Generated ABI 与网络协议是独立版本轴：3.0 使用 **Protocol v2 / min
 
 ### 需要服务端调用上下文的方法要声明参数
 
-在契约和实现的参数列表末尾加上 `SharpLink.Abstractions.SharpLinkCallContextSnapshot? callContext = null`，
-放在已有的 `CancellationToken` 后。客户端照旧调用，不传这个参数；传非 null 会在本地抛出
-`ArgumentException`。服务器注入当前调用的快照。该参数不进入请求载荷、方法 ID 或 wire hash。
+3.0 移除 `SharpLinkCallContext.Current` 及其 `AsyncLocal`。没有上下文需求的方法无需改签名。依赖旧入口的代码按下列方式改造：
 
-读取会话、认证或 metadata，调用 `SharpLinkAuthorization`，以及要让下游 RPC 继承父 deadline 的方法
-（包括间接调用这些功能的 helper）都要声明该参数。这样 `await` 前后
-`SharpLinkCallContext.Current` 和注入参数指向同一快照；嵌套 RPC 仍以父调用剩余预算为上限。
-不要根据测试环境中是否偶然有 interceptor 来决定能否使用 `Current`。
-
-没有声明上下文的静态 Unary 方法，在 singleton 已完成构造、无服务端 interceptor、使用默认异常映射器、无认证身份、
-无 metadata 且当前没有外层 ambient 时，跳过快照和 AsyncLocal 安装。其入站 deadline 和取消检查仍然有效。
-OneWay、流式、动态模块、其他服务生命周期、首次工厂激活和缺少该生成标记的手写 stub 保留完整上下文。
-生成执行器在解码后检查接收时冻结的 deadline；契约、服务和插件须用同一套 3.0 SDK 重新生成。
-
-只需要不可变信息时，改用最后一个参数 `SharpLinkCallContextValue context = default`。
-它同样不参与 wire identity。已激活的静态 Unary singleton 在没有 interceptor、自定义异常映射器或外层调用作用域时，
-直接收到值，不安装 `Current`；即使请求包含认证身份和 metadata 也是如此。
-流式、动态服务、工厂激活和配置了中间件的调用从各自的正常上下文投影同一组事实。两种参数只能选一种。
-显式值不能让已有的 `SharpLinkAuthorization.Require…` 或普通 typed proxy 自动找到父调用；
-依赖这些 ambient 行为时保留 snapshot，或改为[逐次传父调用上限](calls-and-streaming.md#显式调用上下文与子调用)。
+1. 在契约和实现末尾追加 `SharpLinkCallContextValue call = default`。调用端省略它；服务端显式传值给 helper。需要对象时保留 `SharpLinkCallContextSnapshot? context = null`，用框架注入的 `context.Call` 取值。不要在单例字段里保存本次调用。
+2. 鉴权改为 `SharpLinkAuthorization.RequireScope(in call, "orders.read")` 等。四个辅助方法都以调用值为首参。旧拦截器和泛型拦截器均可从其参数的 `.Call` 获取。
+3. 原来依赖父期限的下游调用必须显式传 `call.ParentDeadline`。在下游契约上按需增加可选 `SharpLinkParentDeadline parent = default`，放在取消令牌之后、服务端注入参数之前。缺省时不继承。见[显式调用上下文与子调用](calls-and-streaming.md#显式调用上下文与子调用)。
+4. 用同一套 3.0 SDK 重新生成契约、服务和插件。手写通道和生成桥接实现同步更新[调用签名](rpc-channel-3.0-migration.md)。控制参数不进入载荷、方法 ID 或 wire hash，不改变协议版本。
 
 ## 手写 Generated Method Descriptor
 

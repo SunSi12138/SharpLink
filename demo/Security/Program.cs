@@ -45,18 +45,18 @@ finally
 [RpcContract]
 public interface ISecureService : IService
 {
-    ValueTask<string> WhoAmIAsync(CancellationToken cancellationToken, SharpLinkCallContextSnapshot? callContext = null);
+    ValueTask<string> WhoAmIAsync(CancellationToken cancellationToken, SharpLinkCallContextValue callContext = default);
 }
 
 [RpcService]
 public sealed class SecureService : ISecureService
 {
-    public ValueTask<string> WhoAmIAsync(CancellationToken cancellationToken, SharpLinkCallContextSnapshot? callContext = null)
+    public ValueTask<string> WhoAmIAsync(CancellationToken cancellationToken, SharpLinkCallContextValue callContext = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var identity = SharpLinkAuthorization.RequireActiveToken();
-        SharpLinkAuthorization.RequireScope("demo.read");
-        SharpLinkAuthorization.RequireTenant("demo-tenant");
+        var identity = SharpLinkAuthorization.RequireActiveToken(in callContext);
+        SharpLinkAuthorization.RequireScope(in callContext, "demo.read");
+        SharpLinkAuthorization.RequireTenant(in callContext, "demo-tenant");
         return ValueTask.FromResult($"authenticated subject={identity.Subject}, tenant={identity.TenantId}");
     }
 }

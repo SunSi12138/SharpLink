@@ -283,8 +283,12 @@ public sealed class HelloService : IHelloService
             .Where(call => call.Expression.ToString() is "bridge.PumpOutboundStreamAsync" or "entryDeadline.PumpInterceptedOutputAsync")
             .ToArray();
         Ensure(CountOccurrences(stub, "in RpcMethodDescriptor method") == 6 &&
-               outputPumps.Length == 4 && outputPumps.All(call => call.ArgumentList.Arguments[^2].ToString() == "method" &&
-                   call.ArgumentList.Arguments[^1].ToString() == "cancellationToken") &&
+               outputPumps.Length == 4 && outputPumps.All(call => call.Expression.ToString() == "bridge.PumpOutboundStreamAsync"
+                   ? call.ArgumentList.Arguments[^3].ToString() == "method" &&
+                     call.ArgumentList.Arguments[^2].ToString() == "cancellationToken" &&
+                     call.ArgumentList.Arguments[^1].ToString() == "entryDeadline.Snapshot"
+                   : call.ArgumentList.Arguments[^2].ToString() == "method" &&
+                     call.ArgumentList.Arguments[^1].ToString() == "cancellationToken") &&
                stub[firstBody..].Contains("method.ResponseNullable", StringComparison.Ordinal),
             "the original and intercepted output pumps consume the captured facts");
         var proxy = generated.FirstOrDefault(static text => text.Contains("private sealed class __Proxy_"));

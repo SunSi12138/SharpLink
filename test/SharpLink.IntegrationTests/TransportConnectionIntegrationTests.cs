@@ -704,19 +704,19 @@ public sealed class ConnectionBehaviorService : IConnectionBehaviorService
 
     public ValueTask<int> RequireScopeAsync(string scope, SharpLinkCallContextSnapshot? callContext = null)
     {
-        SharpLinkAuthorization.RequireScope(scope);
+        SharpLinkAuthorization.RequireScope(callContext?.Call ?? default, scope);
         return ValueTask.FromResult(1);
     }
 
     public ValueTask<int> RequireTenantAsync(string tenantId, SharpLinkCallContextSnapshot? callContext = null)
     {
-        SharpLinkAuthorization.RequireTenant(tenantId);
+        SharpLinkAuthorization.RequireTenant(callContext?.Call ?? default, tenantId);
         return ValueTask.FromResult(1);
     }
 
     public ValueTask<int> RequireActiveTokenAsync(long unixSeconds, SharpLinkCallContextSnapshot? callContext = null)
     {
-        SharpLinkAuthorization.RequireActiveToken(DateTimeOffset.FromUnixTimeSeconds(unixSeconds));
+        SharpLinkAuthorization.RequireActiveToken(callContext?.Call ?? default, DateTimeOffset.FromUnixTimeSeconds(unixSeconds));
         return ValueTask.FromResult(1);
     }
 }

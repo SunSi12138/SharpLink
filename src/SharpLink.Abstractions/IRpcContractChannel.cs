@@ -15,11 +15,11 @@ public interface IRpcContractChannel
     /// <summary>Invokes a unary method of this contract.</summary>
     ValueTask<TResponse> InvokeUnaryAsync<TRequest, TResponse>(RpcMethodDescriptor method, in TRequest request,
         IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec, SharpLinkMetadata? metadata,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default, SharpLinkParentDeadline parentDeadline = default);
 
     /// <summary>Invokes a Unary on this prepared channel under the supplied server call's remaining deadline.</summary>
     /// <remarks>Only the deadline caps this individual call. Authentication, session identity and parent metadata
-    /// are not copied to the request. The normal method timeout, channel metadata and ambient deadline still apply.</remarks>
+    /// are not copied to the request. The normal method timeout and channel metadata still apply.</remarks>
     ValueTask<TResponse> InvokeChildUnaryAsync<TRequest, TResponse>(RpcMethodDescriptor method, in TRequest request,
         IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec, in SharpLinkCallContextValue parent,
         SharpLinkMetadata? metadata = null, CancellationToken cancellationToken = default)
@@ -28,22 +28,22 @@ public interface IRpcContractChannel
     /// <summary>Invokes a one-way method of this contract, optionally with typed client input.</summary>
     ValueTask InvokeOneWayAsync<TRequest, TStreams>(RpcMethodDescriptor method, in TRequest request,
         IRpcCodec<TRequest> requestCodec, in TStreams streams, SharpLinkMetadata? metadata,
-        CancellationToken cancellationToken = default) where TStreams : struct, IRpcClientStreamWriter;
+        CancellationToken cancellationToken = default, SharpLinkParentDeadline parentDeadline = default) where TStreams : struct, IRpcClientStreamWriter;
 
     /// <summary>Invokes a client-streaming method of this contract.</summary>
     ValueTask<TResponse> InvokeClientStreamingAsync<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
         in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec, in TStreams streams,
-        SharpLinkMetadata? metadata, CancellationToken cancellationToken = default) where TStreams : struct, IRpcClientStreamWriter;
+        SharpLinkMetadata? metadata, CancellationToken cancellationToken = default, SharpLinkParentDeadline parentDeadline = default) where TStreams : struct, IRpcClientStreamWriter;
 
     /// <summary>Invokes a server-streaming method of this contract.</summary>
     IAsyncEnumerable<TResponse> InvokeServerStreamingAsync<TRequest, TResponse>(RpcMethodDescriptor method,
         in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
-        SharpLinkMetadata? metadata, CancellationToken cancellationToken = default);
+        SharpLinkMetadata? metadata, CancellationToken cancellationToken = default, SharpLinkParentDeadline parentDeadline = default);
 
     /// <summary>Invokes a duplex method of this contract.</summary>
     IAsyncEnumerable<TResponse> InvokeDuplexStreamingAsync<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
         in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec, in TStreams streams,
-        SharpLinkMetadata? metadata, CancellationToken cancellationToken = default) where TStreams : struct, IRpcClientStreamWriter;
+        SharpLinkMetadata? metadata, CancellationToken cancellationToken = default, SharpLinkParentDeadline parentDeadline = default) where TStreams : struct, IRpcClientStreamWriter;
 }
 
 /// <summary>Identifies a specific local registration of a contract on its issuing client.</summary>

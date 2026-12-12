@@ -51,14 +51,14 @@ namespace SharpLink.Abstractions
     {
         SharpLink.Abstractions.IRpcRuntimeContext RuntimeContext { get; }
         System.Threading.Tasks.ValueTask<TResponse> InvokeChildUnaryAsync<TRequest, TResponse>(SharpLink.Abstractions.RpcMethodDescriptor method, in TRequest request, SharpLink.Abstractions.IRpcCodec<TRequest> requestCodec, SharpLink.Abstractions.IRpcCodec<TResponse> responseCodec, in SharpLink.Abstractions.SharpLinkCallContextValue parent, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default);
-        System.Threading.Tasks.ValueTask<TResponse> InvokeClientStreamingAsync<TRequest, TResponse, TStreams>(SharpLink.Abstractions.RpcMethodDescriptor method, in TRequest request, SharpLink.Abstractions.IRpcCodec<TRequest> requestCodec, SharpLink.Abstractions.IRpcCodec<TResponse> responseCodec, in TStreams streams, SharpLink.Sdk.SharpLinkMetadata? metadata, System.Threading.CancellationToken cancellationToken = default)
+        System.Threading.Tasks.ValueTask<TResponse> InvokeClientStreamingAsync<TRequest, TResponse, TStreams>(SharpLink.Abstractions.RpcMethodDescriptor method, in TRequest request, SharpLink.Abstractions.IRpcCodec<TRequest> requestCodec, SharpLink.Abstractions.IRpcCodec<TResponse> responseCodec, in TStreams streams, SharpLink.Sdk.SharpLinkMetadata? metadata, System.Threading.CancellationToken cancellationToken = default, SharpLink.Abstractions.SharpLinkParentDeadline parentDeadline = default)
             where TStreams :  struct, SharpLink.Abstractions.IRpcClientStreamWriter;
-        System.Collections.Generic.IAsyncEnumerable<TResponse> InvokeDuplexStreamingAsync<TRequest, TResponse, TStreams>(SharpLink.Abstractions.RpcMethodDescriptor method, in TRequest request, SharpLink.Abstractions.IRpcCodec<TRequest> requestCodec, SharpLink.Abstractions.IRpcCodec<TResponse> responseCodec, in TStreams streams, SharpLink.Sdk.SharpLinkMetadata? metadata, System.Threading.CancellationToken cancellationToken = default)
+        System.Collections.Generic.IAsyncEnumerable<TResponse> InvokeDuplexStreamingAsync<TRequest, TResponse, TStreams>(SharpLink.Abstractions.RpcMethodDescriptor method, in TRequest request, SharpLink.Abstractions.IRpcCodec<TRequest> requestCodec, SharpLink.Abstractions.IRpcCodec<TResponse> responseCodec, in TStreams streams, SharpLink.Sdk.SharpLinkMetadata? metadata, System.Threading.CancellationToken cancellationToken = default, SharpLink.Abstractions.SharpLinkParentDeadline parentDeadline = default)
             where TStreams :  struct, SharpLink.Abstractions.IRpcClientStreamWriter;
-        System.Threading.Tasks.ValueTask InvokeOneWayAsync<TRequest, TStreams>(SharpLink.Abstractions.RpcMethodDescriptor method, in TRequest request, SharpLink.Abstractions.IRpcCodec<TRequest> requestCodec, in TStreams streams, SharpLink.Sdk.SharpLinkMetadata? metadata, System.Threading.CancellationToken cancellationToken = default)
+        System.Threading.Tasks.ValueTask InvokeOneWayAsync<TRequest, TStreams>(SharpLink.Abstractions.RpcMethodDescriptor method, in TRequest request, SharpLink.Abstractions.IRpcCodec<TRequest> requestCodec, in TStreams streams, SharpLink.Sdk.SharpLinkMetadata? metadata, System.Threading.CancellationToken cancellationToken = default, SharpLink.Abstractions.SharpLinkParentDeadline parentDeadline = default)
             where TStreams :  struct, SharpLink.Abstractions.IRpcClientStreamWriter;
-        System.Collections.Generic.IAsyncEnumerable<TResponse> InvokeServerStreamingAsync<TRequest, TResponse>(SharpLink.Abstractions.RpcMethodDescriptor method, in TRequest request, SharpLink.Abstractions.IRpcCodec<TRequest> requestCodec, SharpLink.Abstractions.IRpcCodec<TResponse> responseCodec, SharpLink.Sdk.SharpLinkMetadata? metadata, System.Threading.CancellationToken cancellationToken = default);
-        System.Threading.Tasks.ValueTask<TResponse> InvokeUnaryAsync<TRequest, TResponse>(SharpLink.Abstractions.RpcMethodDescriptor method, in TRequest request, SharpLink.Abstractions.IRpcCodec<TRequest> requestCodec, SharpLink.Abstractions.IRpcCodec<TResponse> responseCodec, SharpLink.Sdk.SharpLinkMetadata? metadata, System.Threading.CancellationToken cancellationToken = default);
+        System.Collections.Generic.IAsyncEnumerable<TResponse> InvokeServerStreamingAsync<TRequest, TResponse>(SharpLink.Abstractions.RpcMethodDescriptor method, in TRequest request, SharpLink.Abstractions.IRpcCodec<TRequest> requestCodec, SharpLink.Abstractions.IRpcCodec<TResponse> responseCodec, SharpLink.Sdk.SharpLinkMetadata? metadata, System.Threading.CancellationToken cancellationToken = default, SharpLink.Abstractions.SharpLinkParentDeadline parentDeadline = default);
+        System.Threading.Tasks.ValueTask<TResponse> InvokeUnaryAsync<TRequest, TResponse>(SharpLink.Abstractions.RpcMethodDescriptor method, in TRequest request, SharpLink.Abstractions.IRpcCodec<TRequest> requestCodec, SharpLink.Abstractions.IRpcCodec<TResponse> responseCodec, SharpLink.Sdk.SharpLinkMetadata? metadata, System.Threading.CancellationToken cancellationToken = default, SharpLink.Abstractions.SharpLinkParentDeadline parentDeadline = default);
         System.Threading.Tasks.ValueTask PrepareAsync(System.TimeSpan timeout, System.Threading.CancellationToken cancellationToken = default);
     }
     public interface IRpcContractCodecProviderResolver
@@ -80,9 +80,9 @@ namespace SharpLink.Abstractions
     }
     public interface IRpcGeneratedServerBridge
     {
-        System.Collections.Generic.IAsyncEnumerable<T> CreateInboundStream<T>(long requestId, ushort streamId, SharpLink.Abstractions.IRpcCodec<T> codec, bool payloadNullable, System.Threading.CancellationToken cancellationToken);
-        void EnsureUserCodeEntry(long requestId);
-        System.Threading.Tasks.ValueTask PumpOutboundStreamAsync<T>(long requestId, ushort streamId, System.Collections.Generic.IAsyncEnumerable<T> stream, SharpLink.Abstractions.IRpcCodec<T> codec, SharpLink.Abstractions.RpcMethodDescriptor method, System.Threading.CancellationToken cancellationToken);
+        System.Collections.Generic.IAsyncEnumerable<T> CreateInboundStream<T>(long requestId, ushort streamId, SharpLink.Abstractions.IRpcCodec<T> codec, bool payloadNullable, System.Threading.CancellationToken cancellationToken, SharpLink.Abstractions.SharpLinkCallContextSnapshot? callContext = null);
+        void EnsureUserCodeEntry(long requestId, SharpLink.Abstractions.SharpLinkCallContextSnapshot? callContext = null);
+        System.Threading.Tasks.ValueTask PumpOutboundStreamAsync<T>(long requestId, ushort streamId, System.Collections.Generic.IAsyncEnumerable<T> stream, SharpLink.Abstractions.IRpcCodec<T> codec, SharpLink.Abstractions.RpcMethodDescriptor method, System.Threading.CancellationToken cancellationToken, SharpLink.Abstractions.SharpLinkCallContextSnapshot? callContext = null);
     }
     public interface IRpcGeneratedUnaryClientRequest<TWire>
     {
@@ -652,6 +652,7 @@ namespace SharpLink.Abstractions
     public readonly struct RpcGeneratedEntryDeadline
     {
         public bool HasTypedInterceptors { get; }
+        public SharpLink.Abstractions.SharpLinkCallContextSnapshot? Snapshot { get; }
         public SharpLink.Abstractions.SharpLinkCallContextValue GetCallContextValue() { }
         public bool HasTypedCallInterceptors(in SharpLink.Abstractions.RpcMethodDescriptor method) { }
         public bool HasTypedCallInterceptors<TRequest, TResponse>(in SharpLink.Abstractions.RpcMethodDescriptor method) { }
@@ -853,19 +854,16 @@ namespace SharpLink.Abstractions
     }
     public static class SharpLinkAuthorization
     {
-        public static SharpLink.Abstractions.SharpLinkAuthenticationContext GetRequiredAuthentication(string? message = null) { }
-        public static SharpLink.Abstractions.SharpLinkAuthenticationContext RequireActiveToken(System.DateTimeOffset? now = default, string? message = null) { }
-        public static SharpLink.Abstractions.SharpLinkAuthenticationContext RequireScope(string scope, string? message = null) { }
-        public static SharpLink.Abstractions.SharpLinkAuthenticationContext RequireTenant(string tenantId, string? message = null) { }
-    }
-    public static class SharpLinkCallContext
-    {
-        public static SharpLink.Abstractions.SharpLinkCallContextSnapshot? Current { get; }
+        public static SharpLink.Abstractions.SharpLinkAuthenticationContext GetRequiredAuthentication(in SharpLink.Abstractions.SharpLinkCallContextValue call, string? message = null) { }
+        public static SharpLink.Abstractions.SharpLinkAuthenticationContext RequireActiveToken(in SharpLink.Abstractions.SharpLinkCallContextValue call, System.DateTimeOffset? now = default, string? message = null) { }
+        public static SharpLink.Abstractions.SharpLinkAuthenticationContext RequireScope(in SharpLink.Abstractions.SharpLinkCallContextValue call, string scope, string? message = null) { }
+        public static SharpLink.Abstractions.SharpLinkAuthenticationContext RequireTenant(in SharpLink.Abstractions.SharpLinkCallContextValue call, string tenantId, string? message = null) { }
     }
     public class SharpLinkCallContextSnapshot
     {
         public SharpLinkCallContextSnapshot(string sessionId, SharpLink.Abstractions.SharpLinkAuthenticationContext? authentication, SharpLink.Sdk.SharpLinkMetadata? metadata = null) { }
         public SharpLink.Abstractions.SharpLinkAuthenticationContext? Authentication { get; }
+        public SharpLink.Abstractions.SharpLinkCallContextValue Call { get; }
         public SharpLink.Sdk.SharpLinkMetadata? Metadata { get; }
         public string SessionId { get; }
     }
@@ -873,6 +871,7 @@ namespace SharpLink.Abstractions
     {
         public SharpLink.Abstractions.SharpLinkAuthenticationContext? Authentication { get; }
         public SharpLink.Sdk.SharpLinkMetadata? Metadata { get; }
+        public SharpLink.Abstractions.SharpLinkParentDeadline ParentDeadline { get; }
         public string? SessionId { get; }
     }
     public readonly struct SharpLinkCircuitBreakerPolicySnapshot : System.IEquatable<SharpLink.Abstractions.SharpLinkCircuitBreakerPolicySnapshot>
@@ -1255,6 +1254,7 @@ namespace SharpLink.Abstractions
         public string ServerName { get; }
     }
     public readonly struct SharpLinkNoResponse { }
+    public readonly struct SharpLinkParentDeadline { }
     public enum SharpLinkReadinessState
     {
         NotReady = 0,

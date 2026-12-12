@@ -40,10 +40,10 @@ public sealed class GeneratedOutputFailureCleanupTests
             observations.Record("invocation-thread-entered");
             try
             {
-                using var context = SharpLinkCallContext.Push(new SharpLinkCallContextSnapshot(session.Id, null, deadline, clock));
+                var context = new SharpLinkCallContextSnapshot(session.Id, null, deadline, clock);
                 observations.Record("context-installed");
                 var logical = new RpcSessionGeneratedServerBridge(session).PumpOutboundStreamAsync(
-                    73, 0, stream, new IntCodec(), new RpcMethodDescriptor(101, 202, RpcMethodKind.ServerStreaming, true, false, false, null) { SupportsCancellation = true }, CancellationToken.None).AsTask();
+                    73, 0, stream, new IntCodec(), new RpcMethodDescriptor(101, 202, RpcMethodKind.ServerStreaming, true, false, false, null) { SupportsCancellation = true }, CancellationToken.None, context).AsTask();
                 observations.Record("logical-valuetask-returned:" + logical.Status);
                 var published = returned.TrySetResult(logical);
                 observations.Record($"returned-published:won={published}:state={returned.Task.Status}");

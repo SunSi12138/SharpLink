@@ -71,7 +71,7 @@ internal sealed partial class SharpLinkServer
         }
 
         var invocationMethod = CaptureTypedInvocation(in facts, registration, out var execute);
-        if (registration.TryGetStaticSingleton(connection.GeneratedBridge, requestId, out var singleton))
+        if (registration.TryGetStaticSingleton(connection.GeneratedBridge, requestId, out var singleton, context))
             return InvokeServiceTrackedAsync(execute, singleton, session, connection.GeneratedBridge,
                 requestId, arguments, output, cancellationToken, context, invocationMethod, out handoff.DeferredMetrics,
                 allowMetricsHandoff && output is not null && methodDescriptor.Kind == RpcMethodKind.Unary &&
@@ -94,7 +94,7 @@ internal sealed partial class SharpLinkServer
             if (registration.TryGetAdmittedDynamicSingleton(
                     connection.GeneratedBridge,
                     requestId,
-                    out var dynamicSingleton))
+                    out var dynamicSingleton, context))
             {
                 var invocation = InvokeServiceTrackedAsync(
                     execute,
@@ -129,7 +129,7 @@ internal sealed partial class SharpLinkServer
                 connection,
                 connection.GeneratedBridge,
                 requestId,
-                moduleLease: default); // Owned by the call, not by the service activation.
+                moduleLease: default, callContext: context); // Owned by the call, not by the service activation.
         }
         catch (Exception exception)
         {
@@ -303,7 +303,9 @@ internal sealed partial class SharpLinkServer
             ValueTask invocation;
             try
             {
-                var invocationEntry = entryDeadline.WithTypedInterceptors(method.TypedInterceptors);
+                var invocationEntry = context is null
+                    ? entryDeadline.WithTypedInterceptors(method.TypedInterceptors)
+                    : new RpcGeneratedEntryDeadline(context, method.TypedInterceptors);
                 invocation = InvokeServiceCoreAsync(execute, service, session, generatedBridge,
                     requestId, arguments, output, cancellationToken, context, methodDescriptor, in invocationEntry);
             }
@@ -683,7 +685,7 @@ internal sealed partial class SharpLinkServer
         RpcSession session,
         long requestId,
         RpcMethodDescriptor method,
-        Exception exception)
+        Exception exception, SharpLinkCallContextSnapshot? callContext)
     {
         if (exception is OperationCanceledException && callCancellations.TryCapture(
                 requestId,
@@ -701,9 +703,9 @@ internal sealed partial class SharpLinkServer
             }
         }
 
-        if (SharpLinkCallContext.Current is SharpLinkServerInvocationContext context)
+        if (callContext is SharpLinkServerInvocationContext context)
             return MapServiceException(exception, context);
-        if (SharpLinkCallContext.Current is { } callContext)
+        if (callContext is not null)
         {
             return MapServiceException(
                 exception,

@@ -9,7 +9,7 @@ public interface IRpcGeneratedServerBridge
     /// Claims one boundary at which framework code is about to re-enter user code for a request.
     /// Throws the already-selected call terminal when user code may no longer run.
     /// </summary>
-    void EnsureUserCodeEntry(long requestId);
+    void EnsureUserCodeEntry(long requestId, SharpLinkCallContextSnapshot? callContext = null);
 
     /// <summary>Creates and atomically registers one typed inbound request stream.</summary>
     IAsyncEnumerable<T> CreateInboundStream<T>(
@@ -17,7 +17,7 @@ public interface IRpcGeneratedServerBridge
         ushort streamId,
         IRpcCodec<T> codec,
         bool payloadNullable,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken, SharpLinkCallContextSnapshot? callContext = null);
 
     /// <summary>Pumps one complete outbound response stream, including its terminal state.</summary>
     ValueTask PumpOutboundStreamAsync<T>(
@@ -26,5 +26,5 @@ public interface IRpcGeneratedServerBridge
         IAsyncEnumerable<T> stream,
         IRpcCodec<T> codec,
         RpcMethodDescriptor method,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken, SharpLinkCallContextSnapshot? callContext = null);
 }

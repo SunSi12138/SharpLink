@@ -22,7 +22,7 @@ public class RuntimeHotPathBenchmarks
 {
     private readonly SharpLinkProtocolOptions _limits = new();
     private readonly SharpLinkCallContextSnapshot _callContext =
-        new("benchmark", authentication: null);
+        new("benchmark", null, default, TimeProvider.System);
     private SharpLinkRuntimeContext _context = null!;
     private PendingRequestTable _pending = null!;
     private byte[] _responsePayload = null!;
@@ -92,20 +92,12 @@ public class RuntimeHotPathBenchmarks
         => Parse(_segmentedMetadataFrame);
 
     [Benchmark(Baseline = true)]
-    public void CreatePushAndRestoreCallContext()
-    {
-        var callContext = new SharpLinkCallContextSnapshot("benchmark", authentication: null);
-        using var scope = SharpLinkCallContext.Push(callContext);
-        _ = SharpLinkCallContext.Current;
-    }
+    public SharpLinkCallContextValue CreateAndProjectCallContext()
+        => new SharpLinkCallContextSnapshot("benchmark", null, default, TimeProvider.System).Call;
 
 
     [Benchmark]
-    public void PushAndRestoreCallContext()
-    {
-        using var scope = SharpLinkCallContext.Push(_callContext);
-        _ = SharpLinkCallContext.Current;
-    }
+    public SharpLinkCallContextValue ProjectCallContext() => _callContext.Call;
 
     private ProtocolV2FrameHeader Parse(ReadOnlySequence<byte> frame)
     {

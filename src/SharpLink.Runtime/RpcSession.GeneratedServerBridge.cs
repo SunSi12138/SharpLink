@@ -35,12 +35,11 @@ internal sealed partial class RpcSession
         IAsyncEnumerable<T> stream,
         IRpcCodec<T> codec,
         bool payloadNullable,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, SharpLinkCallContextSnapshot? callContext = null)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(codec);
 
-        var callContext = SharpLinkCallContext.Current;
         var deadline = callContext?.LocalRpcDeadline ?? default;
         var deadlineTimeProvider = callContext?.DeadlineTimeProvider;
         var lifetimeCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -497,9 +496,9 @@ internal sealed partial class RpcSession
 /// </summary>
 internal sealed class RpcSessionGeneratedServerBridge(RpcSession session) : IRpcGeneratedServerBridge
 {
-    public void EnsureUserCodeEntry(long requestId)
+    public void EnsureUserCodeEntry(long requestId, SharpLinkCallContextSnapshot? callContext = null)
     {
-        if (SharpLinkCallContext.Current is { } context &&
+        if (callContext is { } context &&
             context.DeadlineTimeProvider is { } timeProvider &&
             context.LocalRpcDeadline.IsExpired(timeProvider))
         {
@@ -514,7 +513,7 @@ internal sealed class RpcSessionGeneratedServerBridge(RpcSession session) : IRpc
         ushort streamId,
         IRpcCodec<T> codec,
         bool payloadNullable,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, SharpLinkCallContextSnapshot? callContext = null)
         => session.CreateGeneratedInboundStream(
             requestId,
             streamId,
@@ -528,12 +527,12 @@ internal sealed class RpcSessionGeneratedServerBridge(RpcSession session) : IRpc
         IAsyncEnumerable<T> stream,
         IRpcCodec<T> codec,
         RpcMethodDescriptor method,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, SharpLinkCallContextSnapshot? callContext = null)
         => session.PumpGeneratedOutboundStreamAsync(
             requestId,
             streamId,
             stream,
             codec,
             method.ResponseNullable,
-            cancellationToken);
+            cancellationToken, callContext);
 }

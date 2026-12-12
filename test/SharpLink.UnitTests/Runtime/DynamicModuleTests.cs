@@ -202,11 +202,7 @@ public class DynamicModuleTests
         var provider = new ManualTimeProvider();
         var deadline = RpcDeadline.Create(TimeSpan.FromSeconds(1), provider);
         provider.AdvanceWithoutRunningTimers(TimeSpan.FromSeconds(2));
-        using var parent = SharpLinkCallContext.Push(new SharpLinkCallContextSnapshot(
-            "parent",
-            null,
-            deadline,
-            provider));
+        var parent = new SharpLinkParentDeadline(deadline, provider);
 
         var method = new RpcMethodDescriptor(
             ContractId: 1,
@@ -229,7 +225,7 @@ public class DynamicModuleTests
                 client.RuntimeContext.Codecs.GetCodec<int>(),
                 metadata: null,
                 cancellationToken: default,
-                prepared: SharpLinkClient.PreparedBindingSite.Unprepared);
+                prepared: SharpLinkClient.PreparedBindingSite.Unprepared, parent: in parent);
         }
         catch (SharpLinkException exception)
         {

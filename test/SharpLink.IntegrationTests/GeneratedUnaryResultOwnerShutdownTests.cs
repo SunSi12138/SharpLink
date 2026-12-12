@@ -220,12 +220,12 @@ public sealed class GeneratedOwnerShutdownService : IGeneratedOwnerShutdownServi
     internal bool SawCallContext { get; private set; }
     public ValueTask<int> PlainAsync()
     {
-        SawCallContext = SharpLinkCallContext.Current is not null;
+        SawCallContext = false;
         return Source.ValueTask;
     }
     public ValueTask<int> ContextAsync(SharpLinkCallContextSnapshot? context = null)
     {
-        SawCallContext = context is not null && ReferenceEquals(context, SharpLinkCallContext.Current);
+        SawCallContext = context?.Call.SessionId is not null;
         return Source.ValueTask;
     }
 }

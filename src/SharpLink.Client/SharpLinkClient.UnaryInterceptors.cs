@@ -12,7 +12,7 @@ internal sealed partial class SharpLinkClient
     internal ValueTask<TResponse> InvokeUnary<TRequest, TResponse>(RpcMethodDescriptor method,
         in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
         SharpLinkMetadata? metadata, CancellationToken cancellationToken, PreparedBindingSite prepared,
-        in SharpLinkCallContextValue parent = default, RpcMetricIdentity? metricIdentity = null,
+        in SharpLinkParentDeadline parent = default, RpcMetricIdentity? metricIdentity = null,
         UnaryModuleLifetime? unaryLifetime = null, TypedInterceptorSelection typedSelection = default)
     {
         ArgumentNullException.ThrowIfNull(requestCodec);
