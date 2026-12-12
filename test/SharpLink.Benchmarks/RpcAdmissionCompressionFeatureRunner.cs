@@ -8,6 +8,7 @@ using System.Net;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using SharpLink.Abstractions;
@@ -73,6 +74,51 @@ public sealed class FeatureAdmissionUnaryService : IFeatureAdmissionUnary
     }
 }
 
+[RpcContract]
+public interface IFeatureMetadataEcho : IService
+{
+    [NonCancellable]
+    ValueTask<byte[]> EchoBytesAsync(byte[] value, SharpLinkCallContextValue context = default);
+}
+
+[RpcService]
+public sealed class FeatureMetadataEchoService : IFeatureMetadataEcho
+{
+    private int _calls, _absent, _single, _multiple;
+
+    internal int Absent => Volatile.Read(ref _absent);
+    internal int Single => Volatile.Read(ref _single);
+    internal int Multiple => Volatile.Read(ref _multiple);
+
+    // Independent c1 receiver: empty, A, A, B, B, empty; then AABB continuously.
+    // Check both repeated values and transitions, not just the total number of entries.
+    public ValueTask<byte[]> EchoBytesAsync(byte[] value, SharpLinkCallContextValue context = default)
+    {
+        var index = Interlocked.Increment(ref _calls) - 1;
+        var entries = context.Metadata;
+        if (index is 0 or 5)
+        {
+            if (entries is not null)
+                throw new InvalidOperationException("Metadata leaked into the empty control.");
+            Interlocked.Increment(ref _absent);
+        }
+        else if (((index - (index < 5 ? 1 : 6)) & 2) == 0)
+        {
+            if (entries is not { Count: 1 } || entries[0].Key != "label" || entries[0].Value != "a")
+                throw new InvalidOperationException("Missing or stale single-entry metadata.");
+            Interlocked.Increment(ref _single);
+        }
+        else
+        {
+            if (entries is not { Count: 2 } || entries[0].Key != "label" || entries[0].Value != "b" ||
+                entries[1].Key != "region" || entries[1].Value != "east")
+                throw new InvalidOperationException("Missing, stale or reordered multi-entry metadata.");
+            Interlocked.Increment(ref _multiple);
+        }
+        return new(value);
+    }
+}
+
 internal static class RpcAdmissionCompressionFeatureRunner
 {
     private const int ZstdBytes = 8192;
@@ -103,6 +149,8 @@ internal static class RpcAdmissionCompressionFeatureRunner
             "tcp-unary-admission-queue-full" => Scenario.AdmissionQueueFull,
             "tcp-unary-zstd-below-threshold" => Scenario.ZstdBelow,
             "tcp-unary-zstd-compressed" => Scenario.ZstdCompressed,
+            "tcp-unary-metadata-zstd-below-threshold" => Scenario.MetadataBelow,
+            "tcp-unary-metadata-zstd-compressed" => Scenario.MetadataCompressed,
             _ => throw new ArgumentException("Invalid Admission/Compression feature profile.")
         };
         var full = scenario == Scenario.AdmissionQueueFull;
@@ -110,7 +158,9 @@ internal static class RpcAdmissionCompressionFeatureRunner
             throw new ArgumentException("Full admission queue evidence is allocation-only.");
         var queued = full || scenario == Scenario.AdmissionQueued;
         var admission = queued || scenario == Scenario.AdmissionImmediate;
-        var compressed = scenario == Scenario.ZstdCompressed;
+        var compressed = scenario is Scenario.ZstdCompressed or Scenario.MetadataCompressed;
+        var metadata = scenario is Scenario.MetadataBelow or Scenario.MetadataCompressed
+            ? new FeatureMetadataEchoService() : null;
         var allocation = mode == "allocation";
         var service = admission ? new FeatureAdmissionUnaryService() : null;
         var clientProvider = admission ? null : new ProbeZstdProvider();
@@ -135,7 +185,10 @@ internal static class RpcAdmissionCompressionFeatureRunner
         }
         else
         {
-            sb.ReplaceService<IBenchmarkRpc>(new BenchmarkRpcService());
+            if (metadata is null)
+                sb.ReplaceService<IBenchmarkRpc>(new BenchmarkRpcService());
+            else
+                sb.ReplaceService<IFeatureMetadataEcho>(metadata);
             cb.UseRuntime(options => options.Compression.Providers.Add(clientProvider!));
             sb.UseRuntime(options => options.Compression.Providers.Add(serverProvider!));
         }
@@ -156,9 +209,27 @@ internal static class RpcAdmissionCompressionFeatureRunner
         var admissionRpc = admission
             ? await BenchmarkEnvironment.PrepareServiceAsync<IFeatureAdmissionUnary>(client, startup.Token).ConfigureAwait(false)
             : null;
-        var compressionRpc = admission
+        var compressionRpc = admission || metadata is not null
             ? null
             : await BenchmarkEnvironment.PrepareServiceAsync<IBenchmarkRpc>(client, startup.Token).ConfigureAwait(false);
+        IFeatureMetadataEcho? empty = null;
+        IFeatureMetadataEcho[]? pattern = null;
+        if (metadata is not null)
+        {
+            // Prepare immutable proxy snapshots before activation, warmup and all measurement windows.
+            empty = await PrepareAsync(null).ConfigureAwait(false);
+            var a = await PrepareAsync(new SharpLinkMetadata(new KeyValuePair<string, string>("label", "a"))).ConfigureAwait(false);
+            var b = await PrepareAsync(new SharpLinkMetadata(new KeyValuePair<string, string>("label", "b"),
+                new KeyValuePair<string, string>("region", "east"))).ConfigureAwait(false);
+            pattern = [a, a, b, b];
+
+            async ValueTask<IFeatureMetadataEcho> PrepareAsync(SharpLinkMetadata? entries)
+            {
+                var proxy = client.CreateProxy<IFeatureMetadataEcho>(new RpcProxyOptions { Metadata = entries });
+                await proxy.PrepareAsync(s_deadline, startup.Token).ConfigureAwait(false);
+                return proxy.Service;
+            }
+        }
         startup.Dispose();
         var selector = client.GetVersionConnections().Single();
         if (!selector.TryGetConnection(out var originalClient) || selector.ObservedSession is not { } observed)
@@ -220,9 +291,20 @@ internal static class RpcAdmissionCompressionFeatureRunner
         else
         {
             clientProvider!.Capture = serverProvider!.Capture = true;
-            try { await EchoAsync().ConfigureAwait(false); }
-            finally { clientProvider.Capture = serverProvider.Capture = false; }
-            var expected = compressed ? 1 : 0;
+            if (metadata is null)
+            {
+                try { await EchoAsync().ConfigureAwait(false); }
+                finally { clientProvider.Capture = serverProvider.Capture = false; }
+            }
+            else
+            {
+                await EchoMetadataAsync(empty!).ConfigureAwait(false);
+                foreach (var proxy in pattern!)
+                    await EchoMetadataAsync(proxy).ConfigureAwait(false);
+                await EchoMetadataAsync(empty!).ConfigureAwait(false);
+                // Keep capture enabled: each window has its own provider delta.
+            }
+            var expected = compressed ? (metadata is null ? 1 : 6) : 0;
             if (clientProvider.Attempts != expected || clientProvider.CompletedCompress != expected ||
                 serverProvider.Decoded != expected || clientProvider.Decoded != 0 || serverProvider.Attempts != 0)
                 throw new InvalidOperationException("Requested Zstd branch was not confirmed by the actual provider and peer decode.");
@@ -232,7 +314,8 @@ internal static class RpcAdmissionCompressionFeatureRunner
             admission ? null : SharpLinkZstdCompressionProvider.Profile,
             admission ? 0 : ZstdBytes, admission ? 0 : compressed ? CompressThreshold : RawThreshold,
             clientProvider?.Attempts ?? 0, clientProvider?.CompletedCompress ?? 0, serverProvider?.Decoded ?? 0,
-            serverProvider?.Attempts ?? 0, clientProvider?.Decoded ?? 0);
+            serverProvider?.Attempts ?? 0, clientProvider?.Decoded ?? 0,
+            metadata is null ? null : VerifyMetadata(default, 6, absent: 2));
 
         if (full)
             _ = await FullWindowAsync("rpc", 8).ConfigureAwait(false);
@@ -274,7 +357,8 @@ internal static class RpcAdmissionCompressionFeatureRunner
             schemaVersion = 1,
             featureProfile = profile,
             mode,
-            shape = admission ? "prepared-unary-int32-admission" : "prepared-unary-bytes8192-zstd-request",
+            shape = admission ? "prepared-unary-int32-admission" : metadata is null
+                ? "prepared-unary-bytes8192-zstd-request" : "prepared-unary-bytes8192-metadata-zstd-request",
             transport = "tcp-loopback-same-process",
             runtimeProfile = "Balanced",
             configuration = "Release",
@@ -302,6 +386,10 @@ internal static class RpcAdmissionCompressionFeatureRunner
                 if (await admissionRpc!.RunAsync(key).ConfigureAwait(false) != key)
                     throw new InvalidOperationException("Immediate admission returned the wrong key.");
             }
+            else if (pattern is not null)
+            {
+                await EchoMetadataAsync(pattern[(key - 1) & 3]).ConfigureAwait(false);
+            }
             else
             {
                 await EchoAsync().ConfigureAwait(false);
@@ -314,6 +402,27 @@ internal static class RpcAdmissionCompressionFeatureRunner
             var reply = await compressionRpc!.EchoBytesAsync(payload!).ConfigureAwait(false);
             if (!payload.AsSpan().SequenceEqual(reply))
                 throw new InvalidOperationException("Zstd RPC did not echo the exact bytes.");
+        }
+
+        async ValueTask EchoMetadataAsync(IFeatureMetadataEcho proxy)
+        {
+            var reply = await proxy.EchoBytesAsync(payload!).ConfigureAwait(false);
+            if (!payload.AsSpan().SequenceEqual(reply))
+                throw new InvalidOperationException("Metadata/Zstd RPC did not echo the exact bytes.");
+        }
+
+        MetadataReceipt CaptureMetadata() => new(metadata!.Absent, metadata.Single, metadata.Multiple,
+            clientProvider!.Attempts, clientProvider.CompletedCompress, serverProvider!.Decoded,
+            serverProvider.Attempts, clientProvider.Decoded);
+
+        MetadataReceipt VerifyMetadata(MetadataReceipt before, int calls, int absent)
+        {
+            var receipt = CaptureMetadata().Since(before);
+            var pairs = (calls - absent) / 2;
+            var zipped = compressed ? calls : 0;
+            if (receipt != new MetadataReceipt(absent, pairs, pairs, zipped, zipped, zipped, 0, 0))
+                throw new InvalidOperationException("Wrong server metadata or provider counts: " + receipt);
+            return receipt;
         }
 
         async Task<FullWindow> FullWindowAsync(string kind, int count)
@@ -463,6 +572,7 @@ internal static class RpcAdmissionCompressionFeatureRunner
         async Task MeasureAsync(string kind, int count)
         {
             WaitUntilDrained();
+            var before = metadata is null ? default : CaptureMetadata();
             var latencies = allocation ? null : new long[count];
             var bytesStart = allocation ? GC.GetTotalAllocatedBytes(true) : 0;
             var cpuStart = allocation ? 0 : process.TotalProcessorTime.Ticks;
@@ -489,7 +599,8 @@ internal static class RpcAdmissionCompressionFeatureRunner
             WaitUntilDrained();
             var bytesDrained = allocation ? GC.GetTotalAllocatedBytes(true) : 0;
             rows.Add(new(kind, count, completed, queued ? 2 * completed : completed, queued ? completed : 0,
-                true, bytesStart, bytesLogical, bytesDrained, elapsed, cpu, latencies));
+                true, bytesStart, bytesLogical, bytesDrained, elapsed, cpu, latencies,
+                metadata is null ? null : VerifyMetadata(before, completed, absent: 0)));
         }
 
         bool SameSession() => client.ReadyConnectionCount == 1 && originalClient.CanAcceptCalls &&
@@ -565,7 +676,19 @@ internal static class RpcAdmissionCompressionFeatureRunner
     private sealed class ExpectedAdmissionTimeout(TimeoutException cause)
         : TimeoutException("Confirmed held admission follower timeout.", cause);
 
-    private enum Scenario { AdmissionImmediate, AdmissionQueued, AdmissionQueueFull, ZstdBelow, ZstdCompressed }
+    private enum Scenario
+    {
+        AdmissionImmediate, AdmissionQueued, AdmissionQueueFull, ZstdBelow, ZstdCompressed, MetadataBelow, MetadataCompressed
+    }
+
+    private readonly record struct MetadataReceipt(int Absent, int Single, int Multiple, int ClientCompressAttempts,
+        int ClientCompressProduced, int ServerDecoded, int ServerCompressAttempts, int ClientDecoded)
+    {
+        internal MetadataReceipt Since(MetadataReceipt before) => new(Absent - before.Absent, Single - before.Single,
+            Multiple - before.Multiple, ClientCompressAttempts - before.ClientCompressAttempts,
+            ClientCompressProduced - before.ClientCompressProduced, ServerDecoded - before.ServerDecoded,
+            ServerCompressAttempts - before.ServerCompressAttempts, ClientDecoded - before.ClientDecoded);
+    }
 
     private readonly record struct QueueState(int ActivePermits, int QueuedCalls, long QueuedBytes,
         int NativeWaiters, int PendingCalls);
@@ -598,8 +721,10 @@ internal static class RpcAdmissionCompressionFeatureRunner
 
     private sealed record Activation(bool SameSessionDrained, int AdmissionPermits, int QueuedFollowers, int NativeWaiters,
         string? Provider, int PayloadBytes, int RequestThreshold, int ClientCompressAttempts,
-        int ClientCompressProduced, int ServerDecoded, int ServerCompressAttempts, int ClientDecoded);
+        int ClientCompressProduced, int ServerDecoded, int ServerCompressAttempts, int ClientDecoded,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] MetadataReceipt? MetadataReceipt);
     private sealed record Sample(string Kind, int RequestedIterations, int CompletedIterations, int LogicalCompleted,
         int QueuedFollowers, bool SameSessionDrained, long StartAllocatedBytes, long LogicalAllocatedBytes,
-        long DrainedAllocatedBytes, long ElapsedTicks, long CpuTicks, long[]? LatencyTicks);
+        long DrainedAllocatedBytes, long ElapsedTicks, long CpuTicks, long[]? LatencyTicks,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] MetadataReceipt? MetadataReceipt);
 }

@@ -274,6 +274,28 @@
         "F09"
       ],
       "adapter": "typed-allocation"
+    },
+    "tcp-unary-metadata-zstd-below-threshold": {
+      "families": [
+        "F07",
+        "F09"
+      ],
+      "adapter": "admission-compression",
+      "case": "metadata-zstd-below-threshold"
+    },
+    "tcp-unary-metadata-zstd-compressed": {
+      "families": [
+        "F07",
+        "F09"
+      ],
+      "adapter": "admission-compression",
+      "case": "metadata-zstd-compressed"
+    },
+    "tcp-unary-call-di-async-dispose": {
+      "families": [
+        "F08"
+      ],
+      "adapter": "call-lifetime"
     }
   }
 }

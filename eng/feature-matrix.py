@@ -134,10 +134,24 @@ def make_plan(args):
                 (("control", 0, 0), ("fixed-flow", 0, 16), ("steady-item", 128, 16), ("steady-item", 1024, 16),
                  ("control", 0, 0), ("fixed-flow", 0, 16), ("steady-item", 1024, 16), ("steady-item", 128, 16))
                 if args.mode == "allocation" else (("timed-stream", 1024, 128),))]
+        elif config["adapter"] == "call-lifetime":
+            require(name == "tcp-unary-call-di-async-dispose" and families == ["F08"], "wrong Call DI profile")
+            if args.mode == "performance":
+                entry.update(state="planned", adapter=config["adapter"], shape=EXPECTED_SHAPE,
+                             transport=EXPECTED_TRANSPORT, runtime="net10.0-jit", performanceProfile="Balanced",
+                             concurrency=1, accounting="client-server-process-total", operations=512, warmupOperations=64,
+                             rawReport=f"{name}/raw.json", latencyKind="rpc-caller", cpuBoundary="logical-completion",
+                             witness={"serviceHeld": True, "scopeHeld": True})
+            else:
+                entry.update(state="not-run", reason="Call DI async disposal is timing-only.")
         elif config["adapter"] == "admission-compression":
             case = config["case"]
             full = case == "admission-queue-full"
-            require((full or case in ("admission-immediate", "admission-queued", "zstd-below-threshold", "zstd-compressed")) and
+            metadata = case in ("metadata-zstd-below-threshold", "metadata-zstd-compressed")
+            if metadata:
+                require(families == ["F07", "F09"], "wrong metadata/compression families")
+            require((full or metadata or case in ("admission-immediate", "admission-queued",
+                                                 "zstd-below-threshold", "zstd-compressed")) and
                     name == f"tcp-unary-{case}", f"unknown admission/compression feature: {name}")
             admission = case.startswith("admission-")
             queued = full or case == "admission-queued"
@@ -147,7 +161,7 @@ def make_plan(args):
                     entry.update(state="not-run", reason="Admission queue-full evidence is allocation-only.")
                     entries.append(entry)
                     continue
-            compressed = case == "zstd-compressed"
+            compressed = case in ("zstd-compressed", "metadata-zstd-compressed")
             entry.update(state="planned", adapter=config["adapter"], case=case,
                          transport=EXPECTED_TRANSPORT,
                          shape="prepared-unary-int32-admission" if admission else "prepared-unary-bytes8192-zstd-request",
@@ -159,6 +173,9 @@ def make_plan(args):
                                   "payloadBytes": 0 if admission else 8192,
                                   "requestThreshold": 0 if admission else 256 if compressed else 16384,
                                   "requestCompressed": int(compressed)})
+            if metadata:
+                entry.update(shape="prepared-unary-bytes8192-metadata-zstd-request")
+                entry["witness"].update(metadataActivation="empty-A-A-B-B-empty", metadataPattern="A-A-B-B")
             if full:
                 entry["witness"].update(pendingCalls=2, wireCode=9, wireDetail=4, wireMessage=(
                     "Server admission rejected the call (admission_queue; queue/queue_count)."))
@@ -297,6 +314,8 @@ def validate_raw(entry, report):
         return validate_named_credit(entry, report)
     if entry.get("adapter") == "unary-controls":
         return validate_unary_controls(entry, report)
+    if entry.get("adapter") == "call-lifetime":
+        return validate_call_lifetime(entry, report)
     if entry.get("adapter") == "admission-compression":
         return validate_admission_compression(entry, report)
     label = entry["featureProfile"]
@@ -709,6 +728,46 @@ def validate_queue_full(entry, rows):
     return {"windows": measured, "controlSubtraction": False}
 
 
+def validate_call_lifetime(entry, report):
+    def whole(value, minimum=0):
+        return type(value) is int and value >= minimum
+
+    require(entry["mode"] == report["mode"] == "performance" and whole(report["schemaVersion"]) and
+            report["schemaVersion"] == 1 and report["configuration"] == "Release" and report["jit"] is True and
+            report["runtimePatch"].startswith("10.") and report["runtimeProfile"] == entry["performanceProfile"],
+            "wrong Call DI timing mode or runtime")
+    for key in ("featureProfile", "shape", "transport", "accounting", "concurrency", "operations", "warmupOperations"):
+        require(type(report[key]) is type(entry[key]) and report[key] == entry[key], f"wrong Call DI configuration: {key}")
+    require(UUID(report["physicalSession"]).int != 0 and report["sameSessionDrained"] is True and
+            report["sameSessionReused"] is True and all(report["activation"].get(k) is True for k in entry["witness"]),
+            "missing Call DI disposal gates or same-Session recovery")
+    n = entry["operations"]
+    evidence = report["lifecycleWitness"]
+    for key in ("handlerEntered", "handlerPending", "handlerPublished", "handlerConsumed", "serviceCreated",
+                "serviceDisposePending", "serviceDisposed", "scopeCreated", "scopeDisposePending", "scopeDisposed",
+                "completed", "distinctOwners"):
+        require(whole(evidence.get(key)) and evidence[key] == n, f"wrong Call DI lifecycle count: {key}")
+    ticks = report["latencyTicks"]
+    require(whole(report["frequency"], 1) and whole(report["elapsedTicks"], 1) and whole(report["cpuTicks"]) and
+            isinstance(ticks, list) and len(ticks) == n and all(whole(t) for t in ticks), "invalid Call DI timing")
+    samples = sorted(ticks)
+    return {"logicalRpcPerSecond": n * report["frequency"] / report["elapsedTicks"],
+            "totalCpuMicrosecondsPerLogicalRpc": report["cpuTicks"] / (10 * n),
+            "latencyKind": entry["latencyKind"], "cpuBoundary": entry["cpuBoundary"],
+            "latencyMicroseconds": {f"p{int(p * 100)}": samples[math.ceil(n * p) - 1] * 1_000_000 / report["frequency"]
+                                    for p in (0.50, 0.90, 0.99)}}
+
+
+def validate_metadata(row, calls, absent, compressed):
+    zipped = calls * compressed
+    expected = dict(absent=absent, single=(calls - absent) // 2, multiple=(calls - absent) // 2,
+                    clientCompressAttempts=zipped, clientCompressProduced=zipped, serverDecoded=zipped,
+                    serverCompressAttempts=0, clientDecoded=0)
+    actual = row.get("metadataReceipt")
+    require(actual == expected and all(type(v) is int for v in actual.values()),
+            "metadata delivery or per-window Zstd provider evidence mismatch")
+
+
 def validate_admission_compression(entry, report):
     def whole(value, minimum=0):
         return type(value) is int and value >= minimum
@@ -728,7 +787,10 @@ def validate_admission_compression(entry, report):
         require(whole(activation[key]) and activation[key] == witness[key], f"wrong feature witness: {key}")
     require(activation["sameSessionDrained"] is True and activation["provider"] == witness["zstdProvider"],
             "original Session or negotiated compression provider was not witnessed")
-    compressed = witness["requestCompressed"]
+    metadata = "metadataPattern" in witness
+    if metadata:
+        validate_metadata(activation, 6, 2, witness["requestCompressed"])
+    compressed = witness["requestCompressed"] * (6 if metadata else 1)
     for key, expected in (("clientCompressAttempts", compressed), ("clientCompressProduced", compressed),
                           ("serverDecoded", compressed), ("serverCompressAttempts", 0), ("clientDecoded", 0)):
         require(whole(activation[key]) and activation[key] == expected, f"wrong compression direction witness: {key}")
@@ -744,6 +806,8 @@ def validate_admission_compression(entry, report):
         requested = row["requestedIterations"]
         completed = requested if row["kind"] == "rpc" else 0
         logical = 2 * completed if queued else completed
+        if metadata:
+            validate_metadata(row, completed, 0, witness["requestCompressed"])
         require(all(whole(row[key]) for key in ("requestedIterations", "completedIterations", "logicalCompleted",
                                                "queuedFollowers")) and row["completedIterations"] == completed and
                 row["logicalCompleted"] == logical and row["queuedFollowers"] == (completed if queued else 0) and
@@ -814,6 +878,8 @@ def run(args, plan):
             command = common + ["--rpc-feature-named-credit", entry["mode"], name, str(raw)]
         elif entry["adapter"] == "unary-controls":
             command = common + ["--rpc-feature-unary-controls", entry["mode"], name, str(raw)]
+        elif entry["adapter"] == "call-lifetime":
+            command = common + ["--rpc-feature-call-lifetime", entry["mode"], name, str(raw)]
         elif entry["adapter"] == "admission-compression":
             command = common + ["--rpc-feature-admission-compression", entry["mode"], name, str(raw)]
         elif entry["mode"] == "allocation":
