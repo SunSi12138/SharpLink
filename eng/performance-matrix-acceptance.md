@@ -120,7 +120,7 @@ Choose `tcp-unary-zstd-below-threshold` or `tcp-unary-zstd-compressed` for the s
 
 The benchmark executable can also run `--rpc-feature-admission-compression timeout-self-test` to time out the fixture caller wait while the follower is genuinely queued (not the server queue deadline), release the held permit, and verify that both calls drain and the same Session serves the next RPC. This deliberately slow control is not a matrix sample.
 
-### Matched idempotent Unary allocation controls
+### Matched idempotent Unary controls
 
 ~~~sh
 python eng/feature-matrix.py --mode allocation --feature-profile tcp-unary-idempotent-off \
@@ -128,7 +128,7 @@ python eng/feature-matrix.py --mode allocation --feature-profile tcp-unary-idemp
   --feature-profile tcp-unary-idempotent-retry-deadline-typed-meter --output out/matched-unary
 ~~~
 
-These allocation-only cells use the same generated, non-cancellable, idempotent
+These three cells use the same generated, non-cancellable, idempotent
 `RetryAsync(int)` at c1 (one prepared TCP Session per cell). The first has all
 four switches off. The second uses only a five-second request timeout: before
 warmup, a separate handler is held until the caller sees `DeadlineExceeded`,
@@ -142,8 +142,24 @@ and per-side call events in every window, including zero events in controls.
 After 512 warmup calls all sampled requests succeed on their first attempt.
 Retain the two rounds of 128 and 512 calls and their no-RPC controls separately.
 These are unadjusted client **plus** server process bytes, not per-side numbers
-or an attribution of the combined delta to any single switch. No timing or
-performance verdict; selecting these profiles for performance reports not-run.
+or an attribution of the combined delta to any single switch.
+
+### Controlled success timing (smoke only)
+
+~~~sh
+SHARPLINK_MATRIX_PLAN_ONLY=1 python3 eng/feature-matrix.py --mode performance \
+  --feature-profile tcp-unary-idempotent-off --feature-profile tcp-unary-idempotent-deadline \
+  --feature-profile tcp-unary-idempotent-retry-deadline-typed-meter \
+  --feature-profile tcp-unary-idempotent-retry-deadline-typed-meter-recovered
+~~~
+
+For actual measurement, omit the plan-only variable and use a fresh output directory.
+Each matched Unary cell times 1,024 successful logical calls. The recovered cell
+requires 2,048 physical attempts, including 1,024 Unavailable results. Both combined
+cells verify each key, both typed responses and actual Meter events in the measured
+window. Timing and CPU end at logical completion; physical drain is checked separately.
+CPU is a **combined process** measurement. Exhaustion stays allocation-only: no successful
+calls exist for the latency denominator.
 
 ### TCP ACK and single input (allocation only)
 

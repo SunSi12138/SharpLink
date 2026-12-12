@@ -117,7 +117,9 @@ python3 eng/feature-matrix.py --mode allocation --output artifacts/perf/typed-01
 - 成功格先预热 512，然后按 0/128/512/0/512/128 记录每侧原始字节；终态先预热一次，按 0/1/0/1 记录，每窗独立。空窗不扣除，两端另注入已知尾部。每个终态必须见证远端物理等待已注册；调用方确认 DeadlineExceeded 或相同令牌的取消后才释放源，核物理消费恰一次。最终同 Session 再次成功。
 - 每端分别记录起点、逻辑点、物理排空点。客户端逻辑点为调用完成或观察到错误，服务端为业务进入计数达标（终态为获知调用方已观察错误、尚未释放物理源）；两侧总量相加，不相减时钟。终态含异常与配合控制开销，按 B/终态报告，不并入成功 B/RPC。结果不是严格零或性能资格。
 
-### Retry 三种结果（仅 allocation）
+### Retry 三种结果（耗尽仅 allocation）
+
+[首成和重试成功的独立计时](../performance-matrix-acceptance.md#controlled-success-timing-smoke-only)不替代以下分配窗。
 
 ~~~sh
 python3 eng/feature-matrix.py --mode allocation --output artifacts/perf/retry-01 \

@@ -129,8 +129,10 @@ internal static class RpcUnaryFeatureRunner
         var meterEnabled = combined;
         var attemptsPerKey = secondAttempt ? 2 : combined ? 1 : 0;
         var allocation = mode == "allocation";
-        if (matched && !allocation)
-            throw new ArgumentException("The matched idempotent profiles are allocation-only.");
+        // Performance records latency per successful logical call. Exhaustion has
+        // no successful calls and the failure path does not populate latency ticks.
+        if (exhausted && !allocation)
+            throw new ArgumentException("The exhausted idempotent profile is allocation-only.");
         var service = new RpcUnaryFeatureProbe(scenario is Scenario.RetryOnce or Scenario.Recovered,
             exhausted, attemptsPerKey);
         var serverHook = !typed ? null : new TypedResponse(serverSide: true, countHits: combined);

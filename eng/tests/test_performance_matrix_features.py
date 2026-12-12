@@ -342,7 +342,7 @@ class FeatureMatrixTests(unittest.TestCase):
                            physicalSession="00000000-0000-0000-0000-000000000214",
                            frequency=1_000_000, activation=activation, samples=measured)
 
-    def test_matched_unary_allocation_only_and_rejects_unwitnessed_features(self):
+    def test_matched_unary_allocation_rejects_unwitnessed_features(self):
         cases = ("idempotent-off", "idempotent-deadline", "idempotent-retry-deadline-typed-meter")
         names = [f"tcp-unary-{case}" for case in cases]
         entries = feature_matrix.make_plan(Namespace(mode="allocation", feature_profile=names))["profiles"]
@@ -350,7 +350,7 @@ class FeatureMatrixTests(unittest.TestCase):
         self.assertEqual([[], ["F05"], ["F05", "F09", "F10"]], [e["families"] for e in entries])
         self.assertEqual(3, len({e["rawReport"] for e in entries}))
         timed = feature_matrix.make_plan(Namespace(mode="performance", feature_profile=names))
-        self.assertTrue(all(e["state"] == "not-run" for e in timed["profiles"]))
+        self.assertTrue(all(e["state"] == "planned" for e in timed["profiles"]))
         for i, entry in enumerate(entries):
             single, raw = self.unary_feature_raw(cases[i])
             self.assertEqual(entry, single)
@@ -392,7 +392,7 @@ class FeatureMatrixTests(unittest.TestCase):
         self.assertEqual(names, [p["featureProfile"] for p in batch])
         self.assertEqual(3, len({p["rawReport"] for p in batch}))
         timing = feature_matrix.make_plan(Namespace(mode="performance", feature_profile=names))
-        self.assertTrue(all(p["state"] == "not-run" for p in timing["profiles"]))
+        self.assertEqual(["planned", "planned", "not-run"], [p["state"] for p in timing["profiles"]])
         for index, plan in enumerate(batch):
             entry, raw = self.unary_feature_raw(plan["case"])
             self.assertEqual(entry, plan)
@@ -433,6 +433,46 @@ class FeatureMatrixTests(unittest.TestCase):
                 corrupt(bad["samples"][1])
                 with self.subTest(case=plan["case"]), self.assertRaises(ValueError):
                     feature_matrix.validate_raw(entry, bad)
+
+    def test_matched_timing_requires_window_attempts_and_transforms(self):
+        for case in ("idempotent-off", "idempotent-deadline", *feature_matrix.RETRY_OUTCOMES[:2]):
+            entry, raw = self.unary_feature_raw(case, "performance")
+            raw["invocation"] = "idempotent-int32"
+            combined = case in feature_matrix.RETRY_OUTCOMES
+            recovered = case.endswith("-recovered")
+            ticks = 44000000 if combined else None
+            raw["activation"].update(attempts=2 if combined else 1, unavailable=int(combined),
+                                     heldHandlerResult="DeadlineExceeded" if case == "idempotent-deadline" else None,
+                                     clientTypedHits=int(combined), serverTypedHits=int(combined),
+                                     clientCanaryDeadlineTicks=ticks, serverCanaryDeadlineTicks=ticks)
+            row, = raw["samples"]
+            n = 1024 if combined else 0
+            attempts = n * (2 if recovered else 1)
+            if combined:
+                row.update(attempts=attempts, unavailable=attempts - n,
+                           retryOutcome=dict(logicalTerminals=n, failedUnavailable=0, verifiedKeys=n,
+                                             clientTypedHits=n, serverTypedHits=n))
+            meter = dict(attempts=attempts, retries=attempts - n, unexpected=0)
+            for side, count in (("client", n), ("server", attempts)):
+                meter[side] = dict(started=count, activeAdded=count, activeRemoved=count, duration=n, completed=n,
+                                   failedUnavailable=count - n, unavailableDuration=count - n)
+            row["meterReceipt"] = meter
+            result = feature_matrix.validate_raw(entry, raw)
+            self.assertEqual(1024, result["logicalRpcPerSecond"])
+            self.assertEqual(2048 if recovered else 1024, result["attemptsPerSecond"])
+            for edit in (lambda x: x["meterReceipt"]["server"].update(duration=1),
+                         lambda x: x.update(sameSessionDrained=False),
+                         lambda x: x.update(drainedAllocatedBytes=1024),
+                         lambda x: x.update(attempts=0),
+                         lambda x: x.update(latencyTicks=[])):
+                bad = deepcopy(raw)
+                edit(bad["samples"][0])
+                with self.subTest(case=case), self.assertRaises(ValueError):
+                    feature_matrix.validate_raw(entry, bad)
+            if combined:
+                row["retryOutcome"]["verifiedKeys"] -= 1
+                with self.assertRaises(ValueError):
+                    feature_matrix.validate_raw(entry, raw)
 
     def test_verifies_four_unary_profiles_in_both_independent_modes(self):
         for case in ("typed", "typed-deadline", "retry-first", "retry-once"):
