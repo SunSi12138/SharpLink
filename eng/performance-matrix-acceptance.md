@@ -313,3 +313,16 @@ successful receipts. Verify allocation and timing separately; neither mode impli
 Missing, repeated or unexpected IDs, mismatched plans, dirty or different checkouts, invalid
 summaries, changed raw bytes or non-reproducible measurements fail. This checks smoke evidence
 consistency, **not** build provenance, qualification, strict zero allocation or release readiness.
+
+For **performance batches only**, add a read-only latency description after receipt replay:
+
+```bash
+python3 eng/verify-feature-batches.py --expected "$out/performance-plan.json" --commit "$frozen_sha" \
+  --batch "$out/timed" "$timed_dll_sha256" --describe-latency
+```
+
+`latencyDescriptions` reports caller-side nearest-rank P50/P95/P99/P99.9 (`p999`) in microseconds
+for `tcp-named-stream-credit512`. With 128 or 512 samples P99.9 is the maximum, not stable tail
+evidence. The client window includes local drain; separate drain duration is unknown. OneWay
+rates do not supply latency (`not-measured`); other profiles are `unsupported` by this projection.
+No files are rewritten and the result remains smoke-only.
