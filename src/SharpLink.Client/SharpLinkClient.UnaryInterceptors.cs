@@ -146,7 +146,10 @@ internal sealed partial class SharpLinkClient
         {
             if (!deadline.HasValue)
                 return await physical.WaitAsync(cancellationToken).ConfigureAwait(false);
-            if (await SharpLinkTimer.WaitAsync(physical, deadline, clock, cancellationToken).ConfigureAwait(false))
+            var wait = !cancellationToken.CanBeCanceled && ReferenceEquals(clock, TimeProvider.System) && !physical.IsCompleted
+                ? SharpLinkTimer.WaitForUnaryInterceptorDeadlineAsync(physical, deadline, clock)
+                : SharpLinkTimer.WaitAsync(physical, deadline, clock, cancellationToken);
+            if (await wait.ConfigureAwait(false))
                 return await physical.ConfigureAwait(false);
             logical?.TryClaimDeadline();
             throw new SharpLinkException(SharpLinkErrorCode.DeadlineExceeded, "Request deadline exceeded.");
