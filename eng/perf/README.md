@@ -116,3 +116,16 @@ python3 eng/feature-matrix.py --mode allocation --output artifacts/perf/typed-01
 - 双端拦截的真实到期格用原方法、1 秒期限。显式取消和对应成功格使用另一个 `TypedAsync(int, CancellationToken)` 合约、双端拦截、无期限。调用方 CTS 每窗预建，构造不计入，注册及取消计入；不能将两种签名之差归给取消。
 - 成功格先预热 512，然后按 0/128/512/0/512/128 记录每侧原始字节；终态先预热一次，按 0/1/0/1 记录，每窗独立。空窗不扣除，两端另注入已知尾部。每个终态必须见证远端物理等待已注册；调用方确认 DeadlineExceeded 或相同令牌的取消后才释放源，核物理消费恰一次。最终同 Session 再次成功。
 - 每端分别记录起点、逻辑点、物理排空点。客户端逻辑点为调用完成或观察到错误，服务端为业务进入计数达标（终态为获知调用方已观察错误、尚未释放物理源）；两侧总量相加，不相减时钟。终态含异常与配合控制开销，按 B/终态报告，不并入成功 B/RPC。结果不是严格零或性能资格。
+
+### Retry 三种结果（仅 allocation）
+
+~~~sh
+python3 eng/feature-matrix.py --mode allocation --output artifacts/perf/retry-01 \
+  --feature-profile tcp-unary-idempotent-retry-deadline-typed-meter \
+  --feature-profile tcp-unary-idempotent-retry-deadline-typed-meter-recovered \
+  --feature-profile tcp-unary-idempotent-retry-deadline-typed-meter-exhausted
+~~~
+
+这三格固定同一个幂等 `RetryAsync(int)`、net10.0 JIT、TCP loopback、单连接 c1、5 秒正期限、双端 Typed 响应钩和真实 Meter。最多尝试两次，不退避。窗外激活调用均首败次成；**窗内**分别为首成、首个 Unavailable 后成功、连续两个 Unavailable 后停止。每个逻辑请求使用唯一递增正整数，服务端按进入顺序检查每键 1/2/2 次；client.attempts 和 client.retries 只佐证策略，不能替代实际到达。
+
+原始报告中 logicalCompleted 只计成功，retryOutcome.logicalTerminals 包含成功与耗尽。每 N 个请求，服务端分别收到 N/2N/2N 次，Unavailable 次数为 0/N/2N；客户端最终失败数为 0/0/N。两端响应钩各执行 N/N/0 次。Meter 的 duration 只计 Ok，unavailableDuration 和 failedUnavailable 分列异常，零值可省略。四个业务窗与四个空对照均检查原会话物理排空；每窗收据分别用排空原始字节除以逻辑终态数和实际物理尝试数，空对照不扣减。两端同进程总量（含异常处理和 Meter），不是分侧值或正式性能结论。
