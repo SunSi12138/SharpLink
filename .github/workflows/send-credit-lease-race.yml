@@ -1,17 +1,6 @@
 name: Send Credit Lease Race
 
 on:
-  push:
-    branches: ['fix/send-credit-lease-capture-20261011']
-    paths:
-      - '.github/workflows/send-credit-lease-race.yml'
-      - '.github/actions/setup-dotnet/**'
-      - 'eng/send-credit-lease-race/**'
-      - 'src/SharpLink.Runtime/**'
-      - 'test/SharpLink.UnitTests/**'
-      - 'Directory.Build.props'
-      - 'Directory.Packages.props'
-      - 'global.json'
   pull_request:
     types: [opened, synchronize, reopened]
     paths:

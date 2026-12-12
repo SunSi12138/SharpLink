@@ -54,7 +54,7 @@ The matrix uses task gates, framework cancellation tokens, monotonic deadline ma
 
 ## Lifecycle-sensitive P1-targeted gates
 
-The permanent workflow runs `ExtensionFaultContainmentLifecycleRaceTests` separately from the normal P0 rows so lifecycle races stay explicit in evidence. The required dimensions map as follows:
+`ExtensionFaultContainmentLifecycleRaceTests` keeps the lifecycle races separate from the P0 cases in `ExtensionFaultContainmentTests` within the same integration suite. The required dimensions map as follows:
 
 - fault vs cancel: suspended client-stream `MoveNextAsync`, framework producer token cancellation, late MoveNext fault and throwing `DisposeAsync`;
 - fault vs deadline: the same dual fault after deadline wins, plus the fake-time `ClientStreamProducerDeadlineTests` re-entry barrier;
@@ -72,7 +72,12 @@ Each new race has a three-second supervision bound. Cancel/deadline rows additio
 
 ## CI and evidence
 
-`.github/workflows/extension-fault-validation.yml` is a permanent PR gate. Its path filter includes both `SharpLinkTelemetry.cs` and `SharpLinkTelemetry.ObserverIsolation.cs`, direct client lifecycle owners `SharpLinkClient.Telemetry.cs` and `PendingRequestTable.cs`, plus the tracker/telemetry integration fixtures. It records exact checkout SHA, .NET/runtime/OS/CPU provenance, runs P0 and P1-targeted suites serially, and uploads the logs plus a machine-readable summary.
+These cases run as part of the full `SharpLink.IntegrationTests` suite, not as a standalone PR gate.
+[PR Extended](../.github/workflows/pr-extended.yml) runs the suite when a pull request
+is marked ready for review or the workflow is dispatched manually.
+[Release Gate](../.github/workflows/release-gate.yml) also runs the suite.
+Both use `--maximum-parallel-tests 1`. Check the Integration Tests step for the
+tested revision rather than expecting a separate extension-fault report.
 
 ## Tracker policy
 
