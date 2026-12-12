@@ -14,18 +14,19 @@ using SharpLink.Runtime;
 using SharpLink.Sdk;
 using SharpLink.Server;
 using static SharpLink.Benchmarks.RpcFeaturePeer;
+using Rss = SharpLink.Benchmarks.RpcSplitResourceSampler;
 
 namespace SharpLink.Benchmarks;
 
-internal static class RpcUnarySplitFeatureRunner
+internal static partial class RpcUnarySplitFeatureRunner
 {
     private const string Entry = "--rpc-feature-unary-split";
     private const int ReuseKey = -1003;
 
-    private readonly record struct Cell(string Profile, bool Recovered, bool Timed)
+    private readonly record struct Cell(string Profile, bool Recovered, bool Timed, bool Resource)
     {
-        internal int Warmup => Timed ? 512 : 2;
-        internal int Count => Timed ? 1024 : 4;
+        internal int Warmup => Timed || Resource ? 512 : 2;
+        internal int Count => Timed || Resource ? 1024 : 4;
         internal int PerKey => Recovered ? 2 : 1;
         internal int Canary => Recovered ? RpcUnaryFeatureProbe.Canary : -1002;
         internal int Expected(int key) => Recovered ? (key + 17) * 3 : key;
@@ -38,9 +39,9 @@ internal static class RpcUnarySplitFeatureRunner
         }, mode switch
         {
             "performance" => true,
-            "witness" => false,
-            _ => throw new ArgumentException("Expected performance or witness.")
-        });
+            "witness" or "resource" => false,
+            _ => throw new ArgumentException("Expected performance, witness or resource.")
+        }, mode == "resource");
 
         internal RpcAllocationMeterWitness OpenMeter() => new(Recovered,
             typeof(IRpcUnaryFeatureProbe), nameof(IRpcUnaryFeatureProbe.RetryAsync), retryOutcomes: Recovered);
@@ -87,15 +88,21 @@ internal static class RpcUnarySplitFeatureRunner
 #else
         if (args.Length != 3 || Environment.Version.Major != 10 || !RuntimeFeature.IsDynamicCodeCompiled)
             throw new ArgumentException("Expected split Unary mode, profile and path on .NET 10 JIT.");
-        if (args[0] == "peer")
+        if (args[0] == "peer" && args[2] != "resource-client")
         {
             await ServeAsync(Cell.Parse(args[1], args[2])).ConfigureAwait(false);
             return;
         }
 
-        var cell = Cell.Parse(args[1], args[0]);
+        if (args[0] == "resource")
+        {
+            await ObserveResourceAsync(Cell.Parse(args[1], args[0]), args[2]).ConfigureAwait(false);
+            return;
+        }
+        var mode = args[0] == "peer" ? "resource" : args[0];
+        var cell = Cell.Parse(args[1], mode);
         var start = CreatePeerStart(Entry, cell.Profile);
-        start.ArgumentList.Add(args[0]);
+        start.ArgumentList.Add(mode);
         using var peer = Process.Start(start) ?? throw new InvalidOperationException("Could not start Unary peer.");
         await RunWithPeerAsync(peer, PeerWatchdog, guard =>
             ClientAsync(peer, guard, cell, args[2])).ConfigureAwait(false);
@@ -176,8 +183,16 @@ internal static class RpcUnarySplitFeatureRunner
         guard.CancelAfter(PeerWatchdog);
         Send(output, Command.Begin);
         ExpectAck(input);
+        using var observerIn = cell.Resource ? Console.OpenStandardInput() : null;
+        using var observerOut = cell.Resource ? Console.OpenStandardOutput() : null;
+        if (cell.Resource)
+        {
+            WarmIdentity(session, false);
+            RelayBinding(input, observerOut!, cell.Profile, session, serverPid);
+            ExpectAck(observerIn!); // Parent has captured the idle baseline, both peers parked.
+        }
         var cpu = cell.Timed ? process.TotalProcessorTime.Ticks : 0;
-        var start = cell.Timed ? Stopwatch.GetTimestamp() : 0;
+        var start = cell.Timed || cell.Resource ? Stopwatch.GetTimestamp() : 0;
         for (var i = 0; i < cell.Count; i++)
         {
             var key = cell.Warmup + i + 1;
@@ -187,10 +202,24 @@ internal static class RpcUnarySplitFeatureRunner
             if (latencies is not null)
                 latencies[i] = Stopwatch.GetTimestamp() - next;
         }
-        long? elapsed = cell.Timed ? Stopwatch.GetTimestamp() - start : null;
+        var logical = cell.Timed || cell.Resource ? Stopwatch.GetTimestamp() : 0;
+        long? elapsed = cell.Timed ? logical - start : null;
         long? cpuTicks = cell.Timed ? process.TotalProcessorTime.Ticks - cpu : null;
         Send(output, Command.End);
         Drain();
+        if (cell.Resource)
+        {
+            var clientDrained = Stopwatch.GetTimestamp();
+            var serverDrained = ReceiveInt(input);
+            SendInt(observerOut!, start);
+            SendInt(observerOut!, logical);
+            SendInt(observerOut!, clientDrained);
+            SendInt(observerOut!, serverDrained);
+            ExpectAck(observerIn!); // No reuse, JSON, or identity reads before the settled observation.
+            Send(output, Command.Finish);
+            Drain();
+            RelayBinding(input, observerOut!, cell.Profile, session, serverPid);
+        }
         var local = meter.Capture().Since(before);
         cell.CheckMeter(local, cell.Count, false);
         var clientHits = hook.Hits - hits;
@@ -224,11 +253,10 @@ internal static class RpcUnarySplitFeatureRunner
         if (peer.ExitCode != 0)
             throw new InvalidOperationException("Unary peer failed: " + await diagnostics.ConfigureAwait(false));
         guard.CancelAfter(Timeout.InfiniteTimeSpan);
-        await using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-        await JsonSerializer.SerializeAsync(file, new
+        var proof = new
         {
             schemaVersion = 1,
-            mode = cell.Timed ? "performance" : "witness",
+            mode = cell.Resource ? "resource" : cell.Timed ? "performance" : "witness",
             featureProfile = cell.Profile,
             configuration = "Release",
             runtimePatch = Environment.Version.ToString(),
@@ -259,7 +287,14 @@ internal static class RpcUnarySplitFeatureRunner
             latencyTicks = latencies,
             client = new Side(cell.Timed ? Stopwatch.Frequency : null, elapsed, cpuTicks, local),
             remote.Server
-        }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }).ConfigureAwait(false);
+        };
+        if (cell.Resource)
+        {
+            WriteFrame(observerOut!, proof);
+            return;
+        }
+        await using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        await JsonSerializer.SerializeAsync(file, proof, JsonOptions).ConfigureAwait(false);
     }
 
     private static async Task ServeAsync(Cell cell)
@@ -331,8 +366,20 @@ internal static class RpcUnarySplitFeatureRunner
         var cpu = cell.Timed ? process.TotalProcessorTime.Ticks : 0;
         var start = cell.Timed ? Stopwatch.GetTimestamp() : 0;
         Ack(output);
+        if (cell.Resource)
+        {
+            WarmIdentity(session, true);
+            WriteFrame(output, Rss.Identify(session, true));
+        }
         Expect(Command.End);
         Check(cell.Warmup + cell.Count, 1);
+        if (cell.Resource)
+        {
+            SendInt(output, Stopwatch.GetTimestamp());
+            Expect(Command.Finish);
+            Check(cell.Warmup + cell.Count, 1);
+            WriteFrame(output, Rss.Identify(session, true));
+        }
         long? elapsed = cell.Timed ? Stopwatch.GetTimestamp() - start : null;
         long? cpuTicks = cell.Timed ? process.TotalProcessorTime.Ticks - cpu : null;
         var local = meter.Capture().Since(before);

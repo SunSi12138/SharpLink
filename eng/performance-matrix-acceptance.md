@@ -457,3 +457,29 @@ is selected: each side reports zero events when off or five when on, excluding w
 identifies the loaded JIT DLL (not the apphost) or the published NativeAOT EXE.
 Normal shutdown does not prove physical owner drain. This is not a feature batch, cross-runtime
 pair, allocation or performance qualification.
+
+### Split Unary working-set replay (instrumented, separate from timing)
+
+Run only the existing off and recovered profiles, once each, on the same approved .NET 10 JIT
+build. Use a fresh output directory and an independently recorded SHA-256 of the benchmark DLL.
+
+```bash
+off=tcp-unary-idempotent-off-split
+retry=tcp-unary-idempotent-retry-deadline-typed-meter-recovered-split
+dotnet "$dll" --rpc-feature-unary-split resource "$off" "$out/off.json"
+dotnet "$dll" --rpc-feature-unary-split resource "$retry" "$out/retry.json"
+python3 -B eng/replay-split-resources.py --dll-sha256 "$dll_sha256" \
+  --report "$off" "$out/off.json" --report "$retry" "$out/retry.json"
+```
+
+The external observer samples both endpoints after warmup (512) for 1,024 logical calls.
+Only full pairs within the client's logical window count. The 10 ms wait is not a guarantee:
+inspect read spans and gaps. Fewer than two pairs is INCONCLUSIVE. Each process's sampled peak
+is a lower bound. The largest sequential pair sum may double-count shared pages and is not a
+simultaneous peak. Baseline, post-drain and settled (at least 250 ms later) are separate readings,
+not managed heap or leak evidence. CPU and latency remain null; use the normal performance pass.
+
+Replay checks the external entry DLL pin and endpoint identity continuity including loaded
+app-local managed closure hashes. It does not authenticate the observer, process ancestry,
+closure contents or source commit. Retain raw hashes with the external same-commit campaign plan
+and build evidence; neither descriptive values nor a successful replay constitute qualification.
