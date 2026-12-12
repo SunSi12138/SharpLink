@@ -926,6 +926,64 @@ class FeatureMatrixTests(unittest.TestCase):
             with self.subTest(case=case), self.assertRaises(ValueError):
                 feature_matrix.validate_raw(entry, raw)
 
+    @staticmethod
+    def typed_raw(entry):
+        session = "00000000-0000-0000-0000-000000000007"
+        raw = dict(entry, schemaVersion=1, configuration="Release", runtimePatch="10.0.15", jit=True,
+                   runtimeProfile="Balanced", clientPid=12, serverPid=13, physicalSession=session,
+                   serverPhysicalSession=session, sameSessionDrainedAndReused=True, windows=[])
+        for index, (kind, count) in enumerate(entry["windows"]):
+            held = count > 0 and entry["outcome"] != "success"
+            delta = 536 if kind == "injected-tail" else 12 if kind == "control" else 4 * count
+            side = dict(startAllocatedBytes=0, logicalAllocatedBytes=0, drainedAllocatedBytes=delta)
+            raw["windows"].append(dict(
+                id=index, kind=kind, calls=count, pending=count, attempts=count,
+                clientHits=count if entry["clientTyped"] and not held else 0,
+                serverHits=count if entry["serverTyped"] and not held else 0,
+                heldThroughTerminal=held, physicalConsumptions=int(held), server=side.copy(), client=side.copy()))
+        return raw
+
+    def test_typed_caller_source_cost_is_per_window_and_absent_from_legacy_receipts(self):
+        names = ["tcp-typed-cancellable-success", "tcp-typed-cancel", "tcp-typed-timeout", "tcp-typed-success-000"]
+        for entry in feature_matrix.make_plan(Namespace(mode="allocation", feature_profile=names))["profiles"]:
+            token = entry["callerToken"]
+            raw = self.typed_raw(entry)
+            legacy = feature_matrix.validate_raw(entry, raw)
+            self.assertTrue(all("callerSource" not in row for row in legacy["windows"]))
+            if entry["featureProfile"] == "tcp-typed-success-000":
+                self.assertEqual(legacy, feature_matrix.validate_raw(entry, raw, fresh=True))
+                raw["schemaVersion"] = 2
+                with self.assertRaises(ValueError):
+                    feature_matrix.validate_raw(entry, raw)
+                continue
+            with self.assertRaises(ValueError):
+                feature_matrix.validate_raw(entry, raw, fresh=True)
+            for i, row in enumerate(raw["windows"]):
+                row["callerSource"] = dict(count=int(token), allocatedBytes=48 + i * 8 if token else 0)
+            with self.assertRaises(ValueError):
+                feature_matrix.validate_raw(entry, raw)  # v1 must not accept partial backports
+            raw["schemaVersion"] = 2
+            result = feature_matrix.validate_raw(entry, raw, fresh=True)
+            self.assertEqual(result, feature_matrix.validate_raw(entry, raw))
+            for row, observed in zip(raw["windows"], result["windows"]):
+                self.assertEqual(row["callerSource"], observed.pop("callerSource"))
+            self.assertEqual(legacy, result)  # no subtraction or per-call amortization
+            for i, row in enumerate(raw["windows"]):
+                for change in (lambda r: r.pop("callerSource"),
+                               lambda r: r.update(callerSource=None),
+                               lambda r: r["callerSource"].pop("allocatedBytes"),
+                               lambda r: r["callerSource"].pop("count"),
+                               lambda r: r["callerSource"].update(count=int(not token)),
+                               lambda r: r["callerSource"].update(count=2),
+                               lambda r: r["callerSource"].update(count=token),
+                               lambda r: r["callerSource"].update(allocatedBytes=0 if token else 48),
+                               lambda r: r["callerSource"].update(allocatedBytes=-1),
+                               lambda r: r["callerSource"].update(allocatedBytes=token)):
+                    bad = deepcopy(raw)
+                    change(bad["windows"][i])
+                    with self.subTest(profile=entry["featureProfile"], window=row["kind"]), self.assertRaises(ValueError):
+                        feature_matrix.validate_raw(entry, bad)
+
     def test_split_typed_allocation_plan_and_windows(self):
         names = ["tcp-typed-success-" + bits for bits in ("000", "110", "001", "111", "101", "011")]
         names.extend(["tcp-typed-timeout", "tcp-typed-cancellable-success", "tcp-typed-cancel"])
@@ -942,19 +1000,7 @@ class FeatureMatrixTests(unittest.TestCase):
                 self.assertEqual(tuple(v == "1" for v in name[-3:]), (
                     entry["clientTyped"], entry["serverTyped"], entry["deadlineMs"] > 0))
             self.assertEqual("cancel" in name, entry["callerToken"])
-            session = "00000000-0000-0000-0000-000000000007"
-            raw = dict(entry, schemaVersion=1, configuration="Release", runtimePatch="10.0.15", jit=True,
-                       runtimeProfile="Balanced", clientPid=12, serverPid=13, physicalSession=session,
-                       serverPhysicalSession=session, sameSessionDrainedAndReused=True, windows=[])
-            for index, (kind, count) in enumerate(entry["windows"]):
-                held = count > 0 and entry["outcome"] != "success"
-                delta = 536 if kind == "injected-tail" else 12 if kind == "control" else 4 * count
-                side = dict(startAllocatedBytes=0, logicalAllocatedBytes=0, drainedAllocatedBytes=delta)
-                raw["windows"].append(dict(
-                    id=index, kind=kind, calls=count, pending=count, attempts=count,
-                    clientHits=count if entry["clientTyped"] and not held else 0,
-                    serverHits=count if entry["serverTyped"] and not held else 0,
-                    heldThroughTerminal=held, physicalConsumptions=int(held), server=side.copy(), client=side.copy()))
+            raw = self.typed_raw(entry)
             if name == "tcp-typed-success-001":
                 with self.assertRaises(ValueError):
                     feature_matrix.validate_raw(entry, raw)
