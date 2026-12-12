@@ -2,8 +2,8 @@
 
 Immediate dispatch retains its own preparation/admission guards. Both paths
 must perform identical resource work after reserving the server call. The
-immediate path records early input at pre-decode state creation, and only reuses
-plain dispatch permits when no admission program is captured.
+immediate path records early input at pre-decode state creation. Both paths reuse
+plain unary permits, but admission must still exclude detached response handoff.
 """
 from pathlib import Path
 import re
@@ -56,25 +56,17 @@ class AdmittedDispatchParityTests(unittest.TestCase):
         immediate = (SERVER / 'SharpLinkServer.InvocationDispatch.cs').read_text()
         admitted = (SERVER / 'SharpLinkServer.AdmittedRpcDispatch.cs').read_text()
         entry = method(immediate, 'DispatchRpcCore')
-        shared_reservation = (
+        # Do not normalize different eligibility predicates: both paths must
+        # reserve the same physical permit under exactly the same conditions.
+        reservation = (
+            '            var reusePlainPermit = !isCompressed && facts.Descriptor.Kind == RpcMethodKind.Unary;\n'
             '            var admission = _callAdmission.TryReserveDispatchCall(\n'
             '                connection, mayDecode: isCompressed, reusePlainPermit, out var requestOwner);\n'
             '            if (admission != ServerCallAdmissionResult.Acquired)\n'
         )
-        inline_reservation = (
-            '            var reusePlainPermit = !isCompressed && admissionProgram is null && facts.Descriptor.Kind == RpcMethodKind.Unary;\n'
-            + shared_reservation
-        )
-        queued_reservation = (
-            '            var reusePlainPermit = !isCompressed && facts.Descriptor.Kind == RpcMethodKind.Unary;\n'
-            + shared_reservation
-        )
-        inline = resource_skeleton(immediate, 'DispatchRpcCore', inline_reservation)
-        queued = resource_skeleton(admitted, 'DispatchAdmittedRpcAsync', queued_reservation)
+        inline = resource_skeleton(immediate, 'DispatchRpcCore', reservation)
+        queued = resource_skeleton(admitted, 'DispatchAdmittedRpcAsync', reservation)
         self.assertNotIn('var requestOwner = new ServerDispatchPermit(', queued)
-        # Both paths reserve the same physical permit. Only their eligibility
-        # for the reusable slot and the read-loop-only handoff differ.
-        queued = queued.replace(queued_reservation, inline_reservation, 1)
         early_input = ('                    if (facts.Descriptor.HasClientStreams)\n'
                        '                        admittedCallState.SetEarlyInputStreamCount(facts.Descriptor.ClientStreamCount);\n')
         pre_decode = '                    if (!TryPrepareCompressedRequestDecode('
@@ -89,13 +81,15 @@ class AdmittedDispatchParityTests(unittest.TestCase):
         self.assertEqual(inline.count(early_input + pre_decode), 1)
         self.assertNotIn('SetEarlyInputStreamCount(', queued)
         detach_gate = (
-            '            handoff.Enabled &= (reusePlainPermit ||\n'
-            '                (!isCompressed && admissionProgram is null && (flags & ProtocolV2FrameFlags.HasReturn) == 0)) &&\n'
+            '            // Reusing a slot must not opt admitted calls into response handoff.\n'
+            '            handoff.Enabled &= admissionProgram is null && (reusePlainPermit ||\n'
+            '                (!isCompressed && (flags & ProtocolV2FrameFlags.HasReturn) == 0)) &&\n'
             '                !moduleCancellation.CanBeCanceled;\n'
         )
         detach_call = '            return ContinueRpcDispatchCore(\n'
         detach_argument = '                decodedRequestOwner,\n                ref handoff);'
-        self.assertEqual(inline.count(detach_gate), 1)
+        self.assertEqual(inline.count('handoff.Enabled'), 1)
+        self.assertEqual(inline.count(detach_gate + detach_call), 1)
         self.assertEqual(inline.count(detach_call), 1)
         self.assertEqual(inline.count(detach_argument), 1)
         inline = (inline.replace(detach_gate, '', 1)
