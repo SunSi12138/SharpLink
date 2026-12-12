@@ -12,7 +12,7 @@ SharpLink 是一个面向 .NET 10 和 .NET 11 的高性能 RPC 框架。契约�
 
 ## 安装与 package map
 
-下面的示例使用 #999 验证分支的 `CreateProxy` / `PrepareAsync`。请在两端使用同一次构建的 SDK/runtime：仓库内用项目引用，独立项目用该构建的本地 NuGet feed，并将下方 `3.0.0` 换成实际包版本。已发布的 2.x 包请使用对应版本的示例。按项目职责安装：
+下面的示例面向尚未正式发布的 3.0 开发版，使用 `CreateProxy` / `PrepareAsync`。请在两端使用同一次构建的 SDK/runtime：仓库内用项目引用，独立项目用该构建的本地 NuGet feed，并将下方 `3.0.0` 换成实际包版本。使用 2.0.3 包请看 [2.0.3 示例](https://github.com/SunSi12138/SharpLink/blob/v2.0.3/README.md)；升级请看 [3.0 迁移指南](doc/migration.md)。按项目职责安装：
 
 | Project role | Install | Why |
 | --- | --- | --- |
@@ -198,6 +198,7 @@ README 只负责把第一次 RPC 跑通。完整语义以这些文档为准：
 - 服务发现、Retry 与 Circuit Breaker：[`doc/resilience.md`](doc/resilience.md)
 - Server admission：[`doc/admission-control.md`](doc/admission-control.md)
 - Hosting / DI / service lifecycle：[`doc/hosting-and-services.md`](doc/hosting-and-services.md)
+- [强类型拦截器示例](doc/observability.md#全局强类型拦截器)：在 Client 和 Server 上改写请求、处理成功响应或拦截流消息。
 - 日志、Activity 与 Meter：[`doc/observability.md`](doc/observability.md)
 - 多集群与动态模块：[`doc/dynamic-modules-and-multicluster.md`](doc/dynamic-modules-and-multicluster.md)
 - 资源限制与调优：[`doc/limits-and-tuning.md`](doc/limits-and-tuning.md)、[容量与驻留](doc/resource-capacity-and-retention.md)
