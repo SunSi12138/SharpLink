@@ -1,12 +1,15 @@
 using System;
 using System.Diagnostics;
+using System.IO.Pipes;
 using System.Linq;
 using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Threading.Tasks;
 using System.Threading.Tasks.Sources;
 using SharpLink.Abstractions;
 using SharpLink.Client;
+using SharpLink.Runtime;
 using SharpLink.Sdk;
 using SharpLink.Server;
 
@@ -31,7 +34,7 @@ internal sealed class RpcAllocationBaselineFixture : IAsyncDisposable
 
     private RpcAllocationBaselineFixture(
         SharpLinkClient client, SharpLinkServer server, IRpcAllocationBaseline rpc,
-        RpcAllocationBaselineService service)
+        RpcAllocationBaselineService service, string transport)
     {
         (_client, _server, Rpc, _service) = (client, server, rpc, service);
         var selector = client.GetVersionConnections().Single();
@@ -48,24 +51,69 @@ internal sealed class RpcAllocationBaselineFixture : IAsyncDisposable
         _serverConnection = _registry.SnapshotActive().Single();
         if (selector.ObservedSession is not { } peer || peer.PhysicalSessionId != _serverConnection.VersionSessionIdentity)
             throw new InvalidOperationException("The ready peers do not identify the same prepared physical Session.");
+        ClientTransport = Observe(_clientConnection.Session);
+        ServerTransport = Observe(_serverConnection.Session);
+        if (ClientTransport != transport || ServerTransport != transport)
+            throw new InvalidOperationException("Connected RPC transport differs from the allocation profile.");
     }
 
+    // Check the actual transport once after Prepare, not the requested builder setting.
+    private static string Observe(RpcSession session)
+    {
+        if (session.IsPlainTcp)
+            return "tcp";
+        if (session.LocalEndPoint is UnixDomainSocketEndPoint || session.RemoteEndPoint is UnixDomainSocketEndPoint)
+            return "uds";
+        const BindingFlags fields = BindingFlags.NonPublic | BindingFlags.Instance;
+        var transport = typeof(RpcSession).GetField("_transport", fields)?.GetValue(session);
+        if (transport is SharedMemoryTransportConnection)
+            return "sharedmemory";
+        if (transport is StreamTransportConnection &&
+            typeof(StreamTransportConnection).GetField("_stream", fields)?.GetValue(transport)
+                is NamedPipeClientStream or NamedPipeServerStream)
+            return "namedpipe";
+        throw new InvalidOperationException("Unknown allocation transport.");
+    }
+
+    internal string ClientTransport { get; }
+    internal string ServerTransport { get; }
     internal IRpcAllocationBaseline Rpc { get; }
 
     internal Guid PhysicalSession => _serverConnection.VersionSessionIdentity;
 
     internal static async Task<RpcAllocationBaselineFixture> CreateAsync(
-        int concurrency, bool suspendHandler, bool timed)
+        int concurrency, bool suspendHandler, bool timed, string transport = "tcp")
     {
         var service = new RpcAllocationBaselineService(concurrency, suspendHandler);
-        var serverBuilder = SharpLinkServerBuilder.Create()
-            .UseTcp(0, IPAddress.Loopback)
-            .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20));
+        var serverBuilder = SharpLinkServerBuilder.Create();
+        var clientBuilder = SharpClientBuilder.Create();
+        var name = $"sl-alloc-{Guid.NewGuid():N}";
+        switch (transport)
+        {
+            case "tcp":
+                serverBuilder.UseTcp(0, IPAddress.Loopback);
+                var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
+                clientBuilder.UseTcp(IPAddress.Loopback.ToString(), port);
+                break;
+            case "sharedmemory":
+                serverBuilder.UseSharedMemory(name);
+                clientBuilder.UseSharedMemory(name);
+                break;
+            case "namedpipe":
+                serverBuilder.UseNamedPipe(name);
+                clientBuilder.UseNamedPipe(name);
+                break;
+            case "uds" when OperatingSystem.IsLinux() || OperatingSystem.IsMacOS():
+                // A unique relative path stays short for deep checkouts. The listener owns cleanup.
+                serverBuilder.UseUds(name);
+                clientBuilder.UseUds(name);
+                break;
+            default:
+                throw new NotSupportedException("Unsupported allocation transport on this platform.");
+        }
+        serverBuilder.UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20));
+        clientBuilder.UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20));
         serverBuilder.ReplaceService<IRpcAllocationBaseline>(service);
-        var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
-        var clientBuilder = SharpClientBuilder.Create()
-            .UseTcp(IPAddress.Loopback.ToString(), port)
-            .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20));
         if (timed)
             clientBuilder.UseRequestTimeout();
         else
@@ -80,7 +128,7 @@ internal sealed class RpcAllocationBaselineFixture : IAsyncDisposable
             await client.ConnectAsync(startup.Token).ConfigureAwait(false);
             var rpc = await BenchmarkEnvironment.PrepareServiceAsync<IRpcAllocationBaseline>(
                 client, startup.Token).ConfigureAwait(false);
-            return new(client, server, rpc, service);
+            return new(client, server, rpc, service, transport);
         }
         catch
         {

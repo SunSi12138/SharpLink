@@ -38,10 +38,12 @@ internal static class RpcAllocationBaselineRunner
 
             var profile = options.Profile;
             await using var fixture = await RpcAllocationBaselineFixture.CreateAsync(
-                    options.Concurrency, profile == "pending-timed", profile != "sync-untimed")
+                    options.Concurrency, profile == "pending-timed", profile != "sync-untimed", options.Transport)
                 .ConfigureAwait(false);
             await using var workers = new RpcAllocationBaselineWorkers(fixture.Rpc, options.Concurrency);
             report.PhysicalSession = fixture.PhysicalSession;
+            report.ClientTransport = fixture.ClientTransport;
+            report.ServerTransport = fixture.ServerTransport;
             // Attach after Prepare so every measured call uses the registered identity.
             using var meter = new RpcAllocationMeterWitness(options.MeterEnabled);
             report.MeterInstrumentCount = meter.InstrumentCount;
@@ -173,7 +175,7 @@ internal static class RpcAllocationBaselineRunner
 
 
     private sealed record Options(string Output, string Profile, int Concurrency,
-        int Repeats, int PerWorker, bool TraceOnly, bool RequireZero, bool MeterEnabled)
+        int Repeats, int PerWorker, bool TraceOnly, bool RequireZero, bool MeterEnabled, string Transport)
     {
         internal static Options Parse(string[] args)
         {
@@ -185,6 +187,7 @@ internal static class RpcAllocationBaselineRunner
             var trace = false;
             var zero = false;
             var meter = "off";
+            var transport = "tcp";
             for (var i = 0; i < args.Length; i++)
             {
                 string Next() => ++i < args.Length ? args[i] : throw new ArgumentException("Missing option value.");
@@ -197,6 +200,7 @@ internal static class RpcAllocationBaselineRunner
                     case "--per-worker": perWorker = int.Parse(Next(), System.Globalization.CultureInfo.InvariantCulture); break;
                     case "--trace-only": trace = true; break;
                     case "--require-zero": zero = true; break;
+                    case "--transport": transport = Next(); break;
                     case "--meter": meter = Next(); break;
                     default: throw new ArgumentException($"Unknown M01 argument: {args[i]}");
                 }
@@ -207,7 +211,10 @@ internal static class RpcAllocationBaselineRunner
                 perWorker is < 128 or > 8192 || (trace && zero) || meter is not ("off" or "on"))
                 throw new ArgumentException("Require --output, profile sync-timed/pending-timed/sync-untimed, " +
                     "concurrency 1 or 8, repeats 2–10, per-worker 128–8192, --meter off/on, and only one decision mode.");
-            return new(output, profile, concurrency, repeats, perWorker, trace, zero, meter == "on");
+            if (transport != "tcp" &&
+                (transport is not ("sharedmemory" or "namedpipe" or "uds") || profile != "sync-untimed" || concurrency != 1))
+                throw new ArgumentException("Local IPC transports require sync-untimed, concurrency 1.");
+            return new(output, profile, concurrency, repeats, perWorker, trace, zero, meter == "on", transport);
         }
     }
 
@@ -224,7 +231,9 @@ internal static class RpcAllocationBaselineRunner
         public bool ServerGc => GCSettings.IsServerGC;
         public string GcLatencyMode => GCSettings.LatencyMode.ToString();
         public bool Jit => RuntimeFeature.IsDynamicCodeCompiled;
-        public string Transport => "tcp-loopback-same-process";
+        public string Transport => options.Transport == "tcp" ? "tcp-loopback-same-process" : options.Transport + "-same-process";
+        public string? ClientTransport { get; set; }
+        public string? ServerTransport { get; set; }
         public string Shape => "prepared-generated-unary-int32-int32-to-int32";
         public string RuntimeProfile => "Balanced";
         public string Features => "static registration; no caller cancellation, retry policy, compression, " +

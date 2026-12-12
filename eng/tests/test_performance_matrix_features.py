@@ -474,6 +474,54 @@ class FeatureMatrixTests(unittest.TestCase):
             with self.subTest(case=case), self.assertRaises(ValueError):
                 feature_matrix.validate_raw(entry, raw)
 
+    def test_local_unary_transport_is_observed_at_both_peers(self):
+        names = [f"{kind}-unary-{mode}" for kind in ("sharedmemory", "namedpipe", "uds")
+                 for mode in ("plain", "meter")]
+        plan = feature_matrix.make_plan(Namespace(mode="allocation", feature_profile=names))
+        self.assertEqual(names, [cell["featureProfile"] for cell in plan["profiles"]])
+        timed = feature_matrix.make_plan(Namespace(mode="performance", feature_profile=names))
+        self.assertTrue(all(cell["state"] == "not-run" for cell in timed["profiles"]))
+        for name, entry in zip(names, plan["profiles"]):
+            transport = name.split("-")[0]
+            if transport == "uds" and sys.platform not in ("linux", "darwin"):
+                self.assertEqual("not-run", entry["state"])
+                continue
+            self.assertEqual(transport, entry["localTransport"])
+            self.assertEqual("planned", entry["state"])
+            self.assertEqual("on" if name.endswith("-meter") else "off", entry["meter"])
+            raw = dict(schemaVersion=2, physicalSession="00000000-0000-0000-0000-000000000777",
+                       shape=entry["shape"], transport=transport + "-same-process", runtimeProfile="Balanced",
+                       clientTransport=transport, serverTransport=transport, meterMode=entry["meter"],
+                       concurrency=1, configuration="Release", runtimePatch="10.0.15", jit=True,
+                       meterInstrumentCount=1, receipt="PASS", error=None, traceOnly=False,
+                       profile="sync-untimed", samples=[])
+            boundary = dict(sameConnection=True, clientSendIdle=True, serverSendIdle=True, logicalCalls=0,
+                            pendingCalls=0, clientReservations=0, clientSendBytes=0, globalServerCalls=0,
+                            pendingServerAdmissions=0, serverConnectionCalls=0, serverCancellations=0, serverSendBytes=0)
+            for n in (128, 512, 128, 512):
+                for kind in ("harness", "rpc", "injected-tail"):
+                    calls = n if kind == "rpc" else 0
+                    hits = calls if entry["meter"] == "on" else 0
+                    side = dict(started=hits, completed=hits, activeAdded=hits, activeRemoved=hits, duration=hits)
+                    raw["samples"].append(dict(
+                        kind=kind, requested=n, completed=n, valid=True, meterValid=True,
+                        handlerCounts=dict(calls=calls, registered=0, published=0, consumed=0),
+                        initial=boundary.copy(), final=boundary.copy(), startAllocatedBytes=0,
+                        logicalAllocatedBytes=0, drainedAllocatedBytes=536 * n if kind == "injected-tail" else 0,
+                        meterReceipt=dict(client=side.copy(), server=side.copy(), attempts=hits, unexpected=0)))
+            feature_matrix.validate_raw(entry, raw)
+            for change in (lambda r: r.update(clientTransport="tcp"),
+                           lambda r: r.update(serverTransport="tcp"),
+                           lambda r: r["samples"][1]["final"].update(serverConnectionCalls=1),
+                           lambda r: r["samples"][1]["initial"].update(sameConnection=False),
+                           lambda r: r["samples"][1]["handlerCounts"].update(calls=0),
+                           lambda r: r["samples"][2].update(drainedAllocatedBytes=0),
+                           lambda r: r["samples"][1]["meterReceipt"]["server"].update(duration=1)):
+                bad = deepcopy(raw)
+                change(bad)
+                with self.subTest(profile=name), self.assertRaises(ValueError):
+                    feature_matrix.validate_raw(entry, bad)
+
     def test_raw_schema_and_physical_session_are_required(self):
         for mode, version in (("allocation", 2), ("performance", 1)):
             entry = {"mode": mode, "featureProfile": "tcp-unary-plain"}

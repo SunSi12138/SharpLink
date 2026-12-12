@@ -197,3 +197,26 @@ in one direction. In duplex keep the other at 128; report both slopes on each
 side. Reverse the sample order in the second round. The process totals include
 fixture costs, are not control-subtracted, and small negative slopes are noise.
 These cells have no performance mode or release verdict.
+
+### Local IPC Unary controls (allocation only)
+
+~~~sh
+python eng/feature-matrix.py --mode allocation --feature-profile sharedmemory-unary-plain \
+  --feature-profile sharedmemory-unary-meter --feature-profile namedpipe-unary-plain \
+  --feature-profile namedpipe-unary-meter --output out/local-ipc
+# Linux or macOS only
+python eng/feature-matrix.py --mode allocation --feature-profile uds-unary-plain \
+  --feature-profile uds-unary-meter --output out/local-uds
+~~~
+
+These reuse the prepared M01 AddAsync(int, int) service and worker with one caller,
+no deadline, and plain or push Meter enabled. Both peers must observe the selected
+transport on the same prepared Session. Each attempt uses a unique local name or
+socket path and existing default transport options. Windows reports UDS not-run.
+Do not assume that TCP-only optimizations apply to these cells.
+
+After warmup, record two rounds of 128 and 512 requests, each with a no-RPC
+control and an injected-tail positive control. Report **whole process** bytes
+(client plus server), not per-side allocations. A valid sample may be nonzero:
+keep raw windows, strict-zero status, and runtime/OS labels. Do not compare
+absolute numbers across different hosts. No performance or release verdict.

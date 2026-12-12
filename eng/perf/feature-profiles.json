@@ -140,6 +140,57 @@
         "F02"
       ],
       "adapter": "named-credit512"
+    },
+    "sharedmemory-unary-plain": {
+      "families": [
+        "F03"
+      ],
+      "adapter": "prepared-unary",
+      "transport": "sharedmemory",
+      "meter": "off"
+    },
+    "sharedmemory-unary-meter": {
+      "families": [
+        "F03",
+        "F10"
+      ],
+      "adapter": "prepared-unary",
+      "transport": "sharedmemory",
+      "meter": "on"
+    },
+    "namedpipe-unary-plain": {
+      "families": [
+        "F03"
+      ],
+      "adapter": "prepared-unary",
+      "transport": "namedpipe",
+      "meter": "off"
+    },
+    "namedpipe-unary-meter": {
+      "families": [
+        "F03",
+        "F10"
+      ],
+      "adapter": "prepared-unary",
+      "transport": "namedpipe",
+      "meter": "on"
+    },
+    "uds-unary-plain": {
+      "families": [
+        "F03"
+      ],
+      "adapter": "prepared-unary",
+      "transport": "uds",
+      "meter": "off"
+    },
+    "uds-unary-meter": {
+      "families": [
+        "F03",
+        "F10"
+      ],
+      "adapter": "prepared-unary",
+      "transport": "uds",
+      "meter": "on"
     }
   }
 }

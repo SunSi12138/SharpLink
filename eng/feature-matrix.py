@@ -156,8 +156,20 @@ def make_plan(args):
                                  for kind in ("harness", "rpc")] if args.mode == "allocation" else [["rpc", 1024]])
         else:
             require(config["adapter"] == "prepared-unary" and config["meter"] in ("on", "off"), f"unsupported adapter: {name}")
+            transport = config.get("transport", "tcp")
+            case = "meter" if config["meter"] == "on" else "plain"
+            require(transport in ("tcp", "sharedmemory", "namedpipe", "uds") and name == f"{transport}-unary-{case}",
+                    "wrong prepared transport or Meter profile")
+            if transport != "tcp":
+                require(families == (["F03", "F10"] if case == "meter" else ["F03"]), "wrong IPC families")
+                if args.mode != "allocation" or (transport == "uds" and sys.platform not in ("linux", "darwin")):
+                    entry.update(state="not-run", reason="Local IPC is allocation-only; UDS requires Linux or macOS.")
+                    entries.append(entry)
+                    continue
+                entry["localTransport"] = transport
             entry.update(state="planned", adapter=config["adapter"], meter=config["meter"],
-                         transport=EXPECTED_TRANSPORT, shape=EXPECTED_SHAPE, runtime="net10.0-jit",
+                         transport=EXPECTED_TRANSPORT if transport == "tcp" else f"{transport}-same-process",
+                         shape=EXPECTED_SHAPE, runtime="net10.0-jit",
                          performanceProfile="Balanced", concurrency=1,
                          rawReport=f"{name}/raw.json",
                          witness={"meter": "SharpLink", "instrument": "sharplink.calls.duration",
@@ -214,6 +226,9 @@ def validate_raw(entry, report):
     if entry["mode"] == "allocation":
         require(report["receipt"] == "PASS" and report["error"] is None and report["traceOnly"] is False and
                 report["profile"] == "sync-untimed", "M01 allocation receipt was not valid")
+        if "localTransport" in entry:
+            require(report.get("clientTransport") == report.get("serverTransport") == entry["localTransport"],
+                    "actual connected peers did not both use the requested IPC transport")
         windows = report["samples"]
         kinds = ("harness", "rpc", "injected-tail")
         expected = [(kind, size) for _ in range(entry["repetitionsPerWindow"])
@@ -224,6 +239,20 @@ def validate_raw(entry, report):
                     window["completed"] == window["requested"] and
                     0 <= window["startAllocatedBytes"] <= window["logicalAllocatedBytes"] <= window["drainedAllocatedBytes"],
                     "invalid allocation window")
+            if "localTransport" in entry:
+                expected_calls = window["requested"] if window["kind"] == "rpc" else 0
+                require(window["handlerCounts"] == dict(calls=expected_calls, registered=0, published=0, consumed=0),
+                        "wrong IPC handler count")
+                for boundary in (window["initial"], window["final"]):
+                    require(boundary["sameConnection"] is True and boundary["clientSendIdle"] is True and
+                            boundary["serverSendIdle"] is True and
+                            all(type(boundary[k]) is int and boundary[k] == 0 for k in
+                                ("logicalCalls", "pendingCalls", "clientReservations", "clientSendBytes",
+                                 "globalServerCalls", "pendingServerAdmissions", "serverConnectionCalls",
+                                 "serverCancellations", "serverSendBytes")), "IPC Session did not drain")
+                if window["kind"] == "injected-tail":
+                    require(window["drainedAllocatedBytes"] - window["logicalAllocatedBytes"] >= 512 * window["requested"],
+                            "missing injected tail")
             validate_meter(window["meterReceipt"], window["completed"] if meter_on and window["kind"] == "rpc" else 0)
     else:
         count = entry["operations"]
@@ -618,6 +647,8 @@ def run(args, plan):
                                 "--meter", entry["meter"], "--concurrency", "1",
                                 "--repeats", str(entry["repetitionsPerWindow"]), "--per-worker", str(low),
                                 "--output", str(raw)]
+            if "localTransport" in entry:
+                command.extend(["--transport", entry["localTransport"]])
         else:
             command = common + ["--rpc-feature-performance", entry["meter"], str(entry["operations"]), str(raw)]
         result["rawReport"] = entry["rawReport"]
