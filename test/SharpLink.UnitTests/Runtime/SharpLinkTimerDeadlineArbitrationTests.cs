@@ -31,12 +31,15 @@ public class SharpLinkTimerDeadlineArbitrationTests
         var deadline = RpcDeadline.Create(TimeSpan.FromSeconds(5), provider);
         var wait = SharpLinkTimer.WaitAsync(
             owner.Task, deadline, provider, CancellationToken.None).AsTask();
+        var unary = SharpLinkTimer.WaitForUnaryInterceptorDeadlineAsync(owner.Task, deadline, provider).AsTask();
 
         provider.AdvanceWithoutRunningTimers(TimeSpan.FromSeconds(5));
         owner.SetResult();
 
         Ensure(!await wait,
             "a source task that succeeds after the deadline must not replace deadline expiry");
+        Ensure(!await unary && provider.ActiveTimerCount == 0,
+            "the direct Unary wait must preserve expiry at the boundary and release its timer");
     }
 
     [Test]
@@ -48,12 +51,15 @@ public class SharpLinkTimerDeadlineArbitrationTests
         var deadline = RpcDeadline.Create(TimeSpan.FromSeconds(5), provider);
         var wait = SharpLinkTimer.WaitAsync(
             owner.Task, deadline, provider, CancellationToken.None).AsTask();
+        var unary = SharpLinkTimer.WaitForUnaryInterceptorDeadlineAsync(owner.Task, deadline, provider).AsTask();
 
         provider.AdvanceWithoutRunningTimers(TimeSpan.FromSeconds(5));
         owner.SetException(new InvalidOperationException("late fault"));
 
         Ensure(!await wait,
             "a source task that faults after the deadline must not replace deadline expiry");
+        Ensure(!await unary && provider.ActiveTimerCount == 0,
+            "the direct Unary wait must preserve expiry at the boundary and release its timer");
     }
 
     [Test]
@@ -65,12 +71,15 @@ public class SharpLinkTimerDeadlineArbitrationTests
         var deadline = RpcDeadline.Create(TimeSpan.FromSeconds(5), provider);
         var wait = SharpLinkTimer.WaitAsync(
             owner.Task, deadline, provider, CancellationToken.None).AsTask();
+        var unary = SharpLinkTimer.WaitForUnaryInterceptorDeadlineAsync(owner.Task, deadline, provider).AsTask();
 
         provider.AdvanceWithoutRunningTimers(TimeSpan.FromSeconds(5));
         owner.SetCanceled();
 
         Ensure(!await wait,
             "a source task canceled after the deadline must not replace deadline expiry");
+        Ensure(!await unary && provider.ActiveTimerCount == 0,
+            "the direct Unary wait must preserve expiry at the boundary and release its timer");
     }
 
     [Test]
@@ -83,19 +92,24 @@ public class SharpLinkTimerDeadlineArbitrationTests
         var deadline = RpcDeadline.Create(TimeSpan.FromSeconds(5), provider);
         var wait = SharpLinkTimer.WaitAsync(
             owner.Task, deadline, provider, CancellationToken.None).AsTask();
+        var unary = SharpLinkTimer.WaitForUnaryInterceptorDeadlineAsync(owner.Task, deadline, provider).AsTask();
 
         owner.SetException(expected);
 
-        try
+        foreach (var pending in new[] { wait, unary })
         {
-            _ = await wait;
-            throw new Exception("expected source fault");
+            try
+            {
+                _ = await pending;
+                throw new Exception("expected source fault");
+            }
+            catch (InvalidOperationException exception)
+            {
+                Ensure(ReferenceEquals(exception, expected),
+                    "a source fault before the deadline must remain the terminal outcome");
+            }
         }
-        catch (InvalidOperationException exception)
-        {
-            Ensure(ReferenceEquals(exception, expected),
-                "a source fault before the deadline must remain the terminal outcome");
-        }
+        Ensure(provider.ActiveTimerCount == 0, "both waits release their timers on an early fault");
     }
 
     [Test]
