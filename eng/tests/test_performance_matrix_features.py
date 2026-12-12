@@ -474,6 +474,30 @@ class FeatureMatrixTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     feature_matrix.validate_raw(entry, raw)
 
+    def test_named_timing_requires_controlled_calls_and_separate_terminal(self):
+        names = ["tcp-named-stream-credit512-deadline", "tcp-named-stream-credit512-cancel"]
+        alloc = feature_matrix.make_plan(Namespace(mode="allocation", feature_profile=names))
+        self.assertTrue(all(e["state"] == "not-run" for e in alloc["profiles"]))
+        for entry in feature_matrix.make_plan(Namespace(mode="performance", feature_profile=names))["profiles"]:
+            _, raw = self.named_allocation_raw()
+            cancel = entry["featureProfile"].endswith("-cancel")
+            witness = dict(outcome="caller-cancelled" if cancel else "DeadlineExceeded", entered=True,
+                           pendingClientWaiters=2, deadlineMs=0 if cancel else 2000, callerToken=cancel,
+                           callerTokenMatched=cancel, physicalDrained=True, sameSessionReused=True,
+                           serverCancellation=True, separateWindow=True, measuredCallsWithControl=128)
+            side = dict(startAllocatedBytes=0, logicalAllocatedBytes=0, drainedAllocatedBytes=0,
+                        completed=128, cpuTicks=100)
+            row = dict(kind="timed-stream", itemsPerDirection=1024, flows=128, totalInputItems=262144,
+                       client=side, server=side, sameSessionDrained=True, elapsedTicks=1000000, latencyTicks=[1] * 128)
+            raw.update(mode="performance", featureProfile=entry["featureProfile"], windows=[row],
+                       controlWitness=witness)
+            self.assertEqual(128, feature_matrix.validate_raw(entry, raw)["flowsPerSecond"])
+            for key, x in witness.items():
+                bad = deepcopy(raw)
+                bad["controlWitness"][key] = not x if type(x) is bool else None
+                with self.subTest(field=key), self.assertRaises(ValueError):
+                    feature_matrix.validate_raw(entry, bad)
+
     def test_verifies_four_unary_profiles_in_both_independent_modes(self):
         for case in ("typed", "typed-deadline", "retry-first", "retry-once"):
             entry, raw = self.unary_feature_raw(case)
