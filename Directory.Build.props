@@ -31,12 +31,18 @@
         <PackageReadmeFile>README.md</PackageReadmeFile>
         <PackageIcon>sharplink-icon.png</PackageIcon>
         <PackageTags>rpc;dotnet;source-generator;streaming;ipc;tcp;shared-memory;nativeaot</PackageTags>
-        <PackageReleaseNotes>https://github.com/SunSi12138/SharpLink/blob/v$(Version)/CHANGELOG.md</PackageReleaseNotes>
         <RepositoryUrl>https://github.com/SunSi12138/SharpLink</RepositoryUrl>
         <PackageProjectUrl>https://github.com/SunSi12138/SharpLink</PackageProjectUrl>
         <RepositoryType>git</RepositoryType>
         <PublishRepositoryUrl>true</PublishRepositoryUrl>
     </PropertyGroup>
+
+    <!-- PackageVersion (including VersionSuffix) is not resolved when this file is imported. -->
+    <Target Name="SetSharpLinkPackageReleaseNotes" BeforeTargets="GenerateNuspec">
+        <PropertyGroup>
+            <PackageReleaseNotes>https://github.com/SunSi12138/SharpLink/blob/v$(PackageVersion)/CHANGELOG.md</PackageReleaseNotes>
+        </PropertyGroup>
+    </Target>
 
     <!-- 程序集信息 -->
     <PropertyGroup>
