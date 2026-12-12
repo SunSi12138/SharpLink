@@ -1,17 +1,6 @@
 name: Generated Stream Snapshot Ownership
 
 on:
-  push:
-    branches: ['fix/generated-stream-snapshot-ownership-20261011']
-    paths:
-      - '.github/workflows/generated-stream-snapshot-regression.yml'
-      - '.github/actions/setup-dotnet/**'
-      - 'eng/generated-stream-snapshot-regression/**'
-      - 'src/SharpLink.Runtime/**'
-      - 'test/SharpLink.UnitTests/**'
-      - 'Directory.Build.props'
-      - 'Directory.Packages.props'
-      - 'global.json'
   pull_request:
     types: [opened, synchronize, reopened]
     paths:

@@ -1,17 +1,6 @@
 name: Send Credit Terminal Accounting
 
 on:
-  push:
-    branches: ['fix/send-credit-terminal-accounting-20261011']
-    paths:
-      - '.github/workflows/send-credit-terminal-regression.yml'
-      - '.github/actions/setup-dotnet/**'
-      - 'eng/send-credit-terminal-regression/**'
-      - 'src/SharpLink.Runtime/**'
-      - 'test/SharpLink.UnitTests/**'
-      - 'Directory.Build.props'
-      - 'Directory.Packages.props'
-      - 'global.json'
   pull_request:
     types: [opened, synchronize, reopened]
     paths:
