@@ -12,7 +12,7 @@ internal static class RpcFeaturePeer
     internal static readonly TimeSpan PeerWatchdog = TimeSpan.FromSeconds(15);
     // Leave room to reap the peer and observe teardown before Python's outer 90s timeout.
     private static readonly TimeSpan s_cellLimit = TimeSpan.FromSeconds(55);
-    internal enum Command : byte { Prepare = 1, Hold, Release, Begin, End, Stop }
+    internal enum Command : byte { Prepare = 1, Hold, Release, Begin, End, Stop, Finish }
 
     // One reusable deadline per peer. Killing the child releases a blocked pipe read
     // even if the client is currently in a synchronous IPC exchange. The outer wait

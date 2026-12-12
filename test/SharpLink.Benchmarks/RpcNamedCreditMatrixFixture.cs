@@ -17,6 +17,16 @@ namespace SharpLink.Benchmarks;
 public interface IRpcNamedCreditMatrix : IService
 {
     [NonCancellable]
+    IAsyncEnumerable<MatrixCreditItem> DownloadAsync(int count);
+
+    [NonCancellable]
+    IAsyncEnumerable<MatrixCreditItem> ExchangeAsync(int inputCount, int outputCount,
+        IAsyncEnumerable<MatrixCreditItem> input);
+
+    [Oneway, NonCancellable]
+    ValueTask PostAsync(int batch, int sequence, int count, IAsyncEnumerable<MatrixCreditItem> input);
+
+    [NonCancellable]
     ValueTask<int> UploadAsync(int items, IAsyncEnumerable<MatrixCreditItem> input);
 
     [NonCancellable]
@@ -85,6 +95,77 @@ public sealed class RpcNamedCreditMatrixService : IRpcNamedCreditMatrix
 
     internal void ReleaseReadersIfHeld() => Interlocked.Exchange(ref _hold, null)?.TrySetResult();
 
+    public IAsyncEnumerable<MatrixCreditItem> DownloadAsync(int count) =>
+        ProduceAsync(count, Task.CompletedTask);
+
+    public IAsyncEnumerable<MatrixCreditItem> ExchangeAsync(int inputCount, int outputCount,
+        IAsyncEnumerable<MatrixCreditItem> input) =>
+        ProduceAsync(outputCount, ReadAsync(input, inputCount, 0, Volatile.Read(ref _hold)?.Task));
+
+    private async IAsyncEnumerable<MatrixCreditItem> ProduceAsync(int count, Task input)
+    {
+        // Duplex consumes input concurrently; output EOF cannot precede the validated input EOF.
+        try
+        {
+            for (var i = 0; i < count; i++)
+                yield return new MatrixCreditItem(RpcNamedCreditMatrixFixture.RightOffset + i);
+        }
+        finally { await input.ConfigureAwait(false); }
+        Interlocked.Increment(ref _completed);
+    }
+
+    private PostBatch? _posts;
+    private int _invalid;
+
+    internal sealed class PostBatch(int id, int count, int items)
+    {
+        internal readonly int Id = id;
+        internal readonly int Items = items;
+        internal readonly int[] Seen = new int[count];
+        internal readonly TaskCompletionSource? Finish = id == -1
+            ? new(TaskCreationOptions.RunContinuationsAsynchronously) : null;
+        internal int Read;
+        internal int Done;
+    }
+
+    internal void OpenPosts(int id, int count, int items) =>
+        Volatile.Write(ref _posts, new PostBatch(id, count, items));
+
+    internal int PostsRead => Volatile.Read(ref _posts!.Read);
+
+    internal bool PostsDrained(bool held = false)
+    {
+        if (Volatile.Read(ref _invalid) != 0)
+            throw new InvalidOperationException("Invalid stream OneWay post.");
+        var posts = Volatile.Read(ref _posts)!;
+        return Volatile.Read(ref posts.Read) == posts.Seen.Length &&
+            Volatile.Read(ref posts.Done) == (held ? 0 : posts.Seen.Length);
+    }
+
+    internal void ReleasePost() => Volatile.Read(ref _posts)?.Finish?.TrySetResult();
+
+    public async ValueTask PostAsync(int batch, int sequence, int count, IAsyncEnumerable<MatrixCreditItem> input)
+    {
+        try
+        {
+            var posts = Volatile.Read(ref _posts);
+            if (posts is null || posts.Id != batch || posts.Items != count ||
+                (uint)sequence >= (uint)posts.Seen.Length || Interlocked.Exchange(ref posts.Seen[sequence], 1) != 0)
+                throw new InvalidOperationException("Stale, duplicate or unexpected stream OneWay post.");
+            await ReadAsync(input, count, 0, Volatile.Read(ref _hold)?.Task).ConfigureAwait(false);
+            Interlocked.Increment(ref posts.Read);
+            if (posts.Finish is not null)
+                await posts.Finish.Task.ConfigureAwait(false);
+            Interlocked.Increment(ref _completed);
+            Interlocked.Increment(ref posts.Done);
+        }
+        catch
+        {
+            Volatile.Write(ref _invalid, 1);
+            throw;
+        }
+    }
+
     public async ValueTask<int> UploadAsync(int items, IAsyncEnumerable<MatrixCreditItem> input)
     {
         await ReadAsync(input, items, 0, Volatile.Read(ref _hold)?.Task).ConfigureAwait(false);
@@ -144,13 +225,17 @@ internal static class RpcNamedCreditMatrixFixture
     }
 
     // Mirrors the existing DirectionalCreditIntegrationTests witness, outside both measurement modes.
-    internal static void RequireInputsWaiting(StreamFlowController flow, bool single)
+    internal static long RequireWaiting(StreamFlowController flow, int mask) =>
+        RequireWaiting(flow, mask, false, out _);
+
+    internal static long RequireWaiting(StreamFlowController flow, int mask, bool allowUnpooled, out string ownerKind)
     {
         const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
         var gate = (Lock)typeof(StreamFlowController).GetField("_gate", fields)!.GetValue(flow)!;
         using var hold = gate.EnterScope();
         var queue = typeof(StreamFlowController).GetField("_waiters", fields)!.GetValue(flow)!;
         var owner = queue.GetType().GetProperty("First")!.GetValue(queue);
+        ownerKind = string.Empty;
         long request = 0;
         var directions = 0;
         while (owner is not null)
@@ -160,16 +245,18 @@ internal static class RpcNamedCreditMatrixFixture
             var keyType = key.GetType();
             var current = (long)keyType.GetProperty("RequestId")!.GetValue(key)!;
             var direction = (ushort)keyType.GetProperty("StreamId")!.GetValue(key)!;
-            if (ownerType.Name != "SizedCreditWaiter" || current == 0 ||
-                (request != 0 && request != current) || direction is not (1 or 2) ||
+            ownerKind = ownerType.Name;
+            if ((ownerKind != "SizedCreditWaiter" && !(allowUnpooled && ownerKind == "CreditWaiter")) || current == 0 ||
+                (request != 0 && request != current) || direction is not (0 or 1 or 2) ||
                 (directions & (1 << direction)) != 0)
-                throw new InvalidOperationException("Peer credit waits are not for independent named directions.");
+                throw new InvalidOperationException("Unexpected wire-credit owner, request or direction.");
             request = current;
             directions |= 1 << direction;
             owner = ownerType.GetField("Next")!.GetValue(owner);
         }
-        if (directions != (single ? 0b010 : 0b110))
-            throw new InvalidOperationException("Unexpected input credit waiter directions.");
+        if (directions != mask)
+            throw new InvalidOperationException("Unexpected credit waiter directions.");
+        return request;
     }
 
     internal sealed class Source(int count, int offset) : IAsyncEnumerable<MatrixCreditItem>

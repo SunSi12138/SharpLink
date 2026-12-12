@@ -18,6 +18,9 @@ BENCHMARK = ROOT / "test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benc
 FAMILY_IDS = {f"F{i:02}" for i in range(1, 11)}
 EXPECTED_SHAPE = "prepared-generated-unary-int32-int32-to-int32"
 EXPECTED_TRANSPORT = "tcp-loopback-same-process"
+DIRECTIONAL = {"tcp-output-stream-credit512": ("generated-output-fixed4", [0]),
+               "tcp-duplex-stream-credit512": ("generated-duplex-fixed4", [1, 0]),
+               "tcp-oneway-stream-credit512": ("generated-oneway-input-fixed4", [1])}
 MATCHED_UNARY = {"idempotent-off": [], "idempotent-deadline": ["F05"],
                  "idempotent-retry-deadline-typed-meter": ["F05", "F09", "F10"]}
 
@@ -25,6 +28,28 @@ MATCHED_UNARY = {"idempotent-off": [], "idempotent-deadline": ["F05"],
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def directional_plan(entry, name):
+    shape, directions = DIRECTIONAL[name]
+    up, down = int(1 in directions), int(0 in directions)
+    sizes = [(128 * up, 128 * down)]
+    if up:
+        sizes.append((1024, 128 * down))
+    if down:
+        sizes.append((128 * up, 1024))
+    windows = []
+    for order in (sizes, reversed(sizes)):
+        windows.extend([["control", 0, 0, 0], ["fixed-flow", 0, 0, 16]])
+        windows.extend(["steady-item", u, d, 16] for u, d in order)
+    entry.update(state="planned", adapter="named-credit512", transport="tcp-loopback-two-process",
+                 shape=shape, runtime="net10.0-jit", performanceProfile="Balanced", concurrency=1,
+                 rawReport=f"{name}/raw.json", windows=windows,
+                 witness=dict(creditBytes=512, itemBytes=4, clientWaiters=up, serverWaiters=down,
+                              directions=directions, completedItemsPerDirection=256,
+                              simultaneousSameRequest=directions == [1, 0],
+                              localReturnBeforeHandlerCompletion=directions == [1],
+                              sameSession=True, separateWindow=True))
 
 
 def make_plan(args):
@@ -44,6 +69,12 @@ def make_plan(args):
         entry = {"featureProfile": name, "families": families, "mode": args.mode}
         if name in ("tcp-ack-plain", "tcp-input-stream-credit512") and args.mode != "allocation":
             entry.update(state="not-run", reason="ACK and single input are allocation-only.")
+        elif name in DIRECTIONAL:
+            require(config["adapter"] == "named-credit512" and families == ["F02"], "wrong directional profile")
+            if args.mode == "allocation":
+                directional_plan(entry, name)
+            else:
+                entry.update(state="not-run", reason="Directional flow cells are allocation-only.")
         elif "adapter" not in config:
             require(bool(config["reason"]), f"unavailable profile needs a reason: {name}")
             entry.update(state="not-run", reason=config["reason"])
@@ -283,6 +314,8 @@ def validate_named_credit(entry, report):
     session = report["physicalSession"]
     require(isinstance(session, str) and UUID(session).int != 0 and
             session == report["serverPhysicalSession"], "named-credit peers did not observe the same physicalSession")
+    if label in DIRECTIONAL:
+        return validate_directions(entry, report)
     single = label == "tcp-input-stream-credit512"
     directions = 1 if single else 2
     witness = report["creditWitness"]
@@ -343,6 +376,61 @@ def validate_named_credit(entry, report):
             "itemDenominator": "single-input-items" if single else "combined-left-and-right-items; no per-direction estimate",
             "fixedDenominator": "zero-item single input flows; no control subtraction" if single else
                                 "zero-item named flows; no control subtraction"}
+
+
+def validate_directions(entry, report):
+    witness = report["creditWitness"].copy()
+    kinds = {(1,): ("CreditWaiter", "SizedCreditWaiter"), (0,): ("",), (1, 0): ("SizedCreditWaiter",)}
+    owner = witness.pop("clientWaiterKind")
+    require(owner in kinds[tuple(entry["witness"]["directions"])], "wrong client credit owner")
+    require(entry["mode"] == "allocation" and type(report["concurrency"]) is int and
+            json.dumps(witness, sort_keys=True) == json.dumps(entry["witness"], sort_keys=True),
+            "missing directional credit, simultaneous request or OneWay business gate")
+    rows = report["windows"]
+    require(len(rows) == len(entry["windows"]), "wrong number of directional windows")
+    directions = witness["directions"]
+    previous = {"client": 0, "server": 0}
+    samples = []
+    for row, (kind, up, down, count) in zip(rows, entry["windows"]):
+        expected = dict(flows=count, inputItemsPerFlow=up, outputItemsPerFlow=down,
+                        totalInputItems=count * up, totalOutputItems=count * down,
+                        remoteCompleted=count, remoteInputConsumed=count if 1 in directions else None,
+                        localAccepted=count if directions == [1] else None)
+        require(row["kind"] == kind and row["sameSessionDrained"] is True and
+                all(type(row[k]) is type(v) and row[k] == v for k, v in expected.items()),
+                "wrong flow counts, item denominator, acceptance, remote completion or drain")
+        sample = {}
+        for role in previous:
+            side = row[role]
+            stamps = [side[k] for k in ("startAllocatedBytes", "logicalAllocatedBytes", "drainedAllocatedBytes")]
+            require(all(type(n) is int for n in stamps) and previous[role] <= stamps[0] <= stamps[1] <= stamps[2] and
+                    type(side["completed"]) is int and side["completed"] == count and
+                    type(side["cpuTicks"]) is int and side["cpuTicks"] == 0,
+                    f"invalid untimed {role} allocation window")
+            previous[role] = stamps[2]
+            sample[role] = stamps[2] - stamps[0]
+        samples.append(sample)
+
+    rounds = []
+    width = len(rows) // 2
+    for start in (0, width):
+        steady = list(range(start + 2, start + width))
+        low = next(i for i in steady if max(rows[i]["inputItemsPerFlow"], rows[i]["outputItemsPerFlow"]) == 128)
+        result = {role: dict(controlBytes=samples[start][role],
+                             fixedBytesPerFlow=samples[start + 1][role] / rows[start + 1]["flows"])
+                  for role in previous}
+        for direction in directions:
+            label = "Input" if direction else "Output"
+            total = f"total{label}Items"
+            other = "totalOutputItems" if direction else "totalInputItems"
+            high = max(steady, key=lambda i: rows[i][total])
+            delta = rows[high][total] - rows[low][total]
+            require(delta > 0 and rows[high][other] == rows[low][other], "other direction was not held fixed")
+            for role in previous:
+                result[role][f"steadyBytesPer{label}Item"] = (samples[high][role] - samples[low][role]) / delta
+        rounds.append(result)
+    return {"rounds": rounds, "controlSubtracted": False, "clientWaiterKind": owner,
+            "itemDenominator": "one direction only, other held fixed"}
 
 
 def validate_unary_controls(entry, report):

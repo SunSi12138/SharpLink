@@ -199,6 +199,62 @@ class FeatureMatrixTests(unittest.TestCase):
                                          directionCount=2, directions=[1, 2], sameSession=True, separateWindow=True))
         return entry, report
 
+    def test_directional_flow_accounting_and_negative_controls(self):
+        names = ["tcp-output-stream-credit512", "tcp-duplex-stream-credit512", "tcp-oneway-stream-credit512"]
+        cells = feature_matrix.make_plan(Namespace(mode="allocation", feature_profile=names))["profiles"]
+        self.assertEqual(names, [cell["featureProfile"] for cell in cells])
+        timed = feature_matrix.make_plan(Namespace(mode="performance", feature_profile=names))["profiles"]
+        self.assertTrue(all(cell["state"] == "not-run" for cell in timed))
+        for entry, directions in zip(cells, ([0], [1, 0], [1])):
+            _, raw = self.named_allocation_raw()
+            raw.update(featureProfile=entry["featureProfile"], shape=entry["shape"], windows=[],
+                       creditWitness=deepcopy(entry["witness"]))
+            self.assertEqual(directions, raw["creditWitness"]["directions"])
+            self.assertEqual(directions == [1, 0], raw["creditWitness"]["simultaneousSameRequest"])
+            self.assertEqual(directions == [1], raw["creditWitness"]["localReturnBeforeHandlerCompletion"])
+            raw["creditWitness"]["clientWaiterKind"] = {(0,): "", (1, 0): "SizedCreditWaiter",
+                                                         (1,): "CreditWaiter"}[tuple(directions)]
+            for i, (kind, up, down, count) in enumerate(entry["windows"]):
+                start = i * 1_000_000
+
+                def side(fixed, sent, received):
+                    end = start + count * (fixed + sent * up + received * down)
+                    return dict(startAllocatedBytes=start, logicalAllocatedBytes=end, drainedAllocatedBytes=end,
+                                cpuTicks=0, completed=count)
+
+                raw["windows"].append(dict(kind=kind, flows=count, inputItemsPerFlow=up, outputItemsPerFlow=down,
+                                           totalInputItems=count * up, totalOutputItems=count * down,
+                                           localAccepted=count if directions == [1] else None,
+                                           remoteInputConsumed=count if 1 in directions else None,
+                                           remoteCompleted=count, sameSessionDrained=True,
+                                           client=side(16, 2, 3), server=side(32, 5, 7)))
+            result = feature_matrix.validate_raw(entry, raw)
+            self.assertEqual(2, len(result["rounds"]))
+            for pair in result["rounds"]:
+                for role, fixed, up, down in (("client", 16, 2, 3), ("server", 32, 5, 7)):
+                    expected = dict(controlBytes=0, fixedBytesPerFlow=fixed)
+                    if 1 in directions:
+                        expected["steadyBytesPerInputItem"] = up
+                    if 0 in directions:
+                        expected["steadyBytesPerOutputItem"] = down
+                    self.assertEqual(expected, pair[role])
+            for fail in (lambda r: r["creditWitness"].update(directions=[1, 2]),
+                         lambda r: r["creditWitness"].update(clientWaiterKind="unrelated"),
+                         lambda r: r["creditWitness"].update(simultaneousSameRequest=directions != [1, 0]),
+                         lambda r: r["creditWitness"].update(localReturnBeforeHandlerCompletion=directions != [1]),
+                         lambda r: r["windows"][2].update(totalInputItems=123),
+                         lambda r: r["windows"][2].update(totalOutputItems=123),
+                         lambda r: r["windows"][2].update(remoteCompleted=15),
+                         lambda r: r["windows"][2].update(remoteInputConsumed=15),
+                         lambda r: r["windows"][2].update(localAccepted=15),
+                         lambda r: r["windows"][2].update(sameSessionDrained=False),
+                         lambda r: r["windows"][2]["client"].update(cpuTicks=1),
+                         lambda r: r["windows"].reverse()):
+                bad = deepcopy(raw)
+                fail(bad)
+                with self.subTest(profile=entry["featureProfile"]), self.assertRaises(ValueError):
+                    feature_matrix.validate_raw(entry, bad)
+
     def test_single_input_has_one_waiter_and_one_item_denominator(self):
         name = "tcp-input-stream-credit512"
         entry, = feature_matrix.make_plan(Namespace(mode="allocation", feature_profile=[name]))["profiles"]
