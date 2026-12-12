@@ -23,7 +23,7 @@ internal static partial class RpcUnarySplitFeatureRunner
     private const string Entry = "--rpc-feature-unary-split";
     private const int ReuseKey = -1003;
 
-    private readonly record struct Cell(string Profile, bool Recovered, bool Timed, bool Resource, bool? CaptureScopes)
+    private readonly record struct Cell(string Profile, bool Recovered, bool Timed, bool Resource, bool? CaptureScopes, bool Otel)
     {
         internal int Warmup => Timed || Resource ? 512 : 2;
         internal int Count => Timed || Resource ? 1024 : 4;
@@ -45,9 +45,12 @@ internal static partial class RpcUnarySplitFeatureRunner
                 "performance" => true,
                 "witness" or "resource" => false,
                 _ when capture.HasValue => false,
+#if SHARPLINK_OTEL_EVIDENCE
+                OtelMode when recovered => false,
+#endif
                 _ => throw new ArgumentException("Unknown split Unary mode.")
             };
-            return new(profile, recovered, timed, mode == "resource", capture);
+            return new(profile, recovered, timed, mode == "resource", capture, mode == OtelMode);
         }
 
         internal RpcAllocationMeterWitness OpenMeter() => new(Recovered,
@@ -86,7 +89,7 @@ internal static partial class RpcUnarySplitFeatureRunner
 
     private sealed record Side(long? Frequency, long? ElapsedTicks, long? CpuTicks, RpcMeterReceipt MeterReceipt);
     private sealed record Result(Guid Session, string ServerRuntimePatch, int VerifiedKeys, int Attempts, int Unavailable, int Hits,
-        long? DeadlineTicks, Side Server);
+        long? DeadlineTicks, Side? Server);
 
     internal static async Task RunAsync(string[] args)
     {
@@ -174,13 +177,13 @@ internal static partial class RpcUnarySplitFeatureRunner
         if (session != observed.PhysicalSessionId)
             throw new InvalidOperationException("Split Unary peers disagree on the prepared Session.");
 
-        using var meter = cell.OpenMeter();
+        using var meter = new LocalObserver(cell, false);
         for (var key = 1; key <= cell.Warmup; key++)
             if (await rpc.RetryAsync(key).ConfigureAwait(false) != cell.Expected(key))
                 throw new InvalidOperationException("Wrong split Unary warmup response.");
         Drain();
         var before = meter.Capture();
-        cell.CheckMeter(before, cell.Warmup, false);
+        before.Check(cell, cell.Warmup, false);
         var hits = hook.Hits;
         if (hits != (cell.PerKey - 1) * (1 + cell.Warmup) || !meter.IsValidMode())
             throw new InvalidOperationException("Wrong split Unary warmup hooks or Meter mode.");
@@ -228,7 +231,7 @@ internal static partial class RpcUnarySplitFeatureRunner
             RelayBinding(input, observerOut!, cell.Profile, session, serverPid);
         }
         var local = meter.Capture().Since(before);
-        cell.CheckMeter(local, cell.Count, false);
+        local.Check(cell, cell.Count, false);
         var clientHits = hook.Hits - hits;
         var failures = cell.Count * (cell.PerKey - 1);
         if (clientHits != failures || !meter.IsValidMode())
@@ -240,7 +243,10 @@ internal static partial class RpcUnarySplitFeatureRunner
         var bytes = new byte[(int)length];
         input.ReadExactly(bytes);
         var remote = JsonSerializer.Deserialize<Result>(bytes) ?? throw new IOException("No split Unary receipt.");
-        cell.CheckMeter(remote.Server.MeterReceipt, cell.Count, true);
+        if ((remote.Server is null) != cell.Otel)
+            throw new InvalidOperationException("Split Unary endpoints used different observers.");
+        if (remote.Server is not null)
+            cell.CheckMeter(remote.Server.MeterReceipt, cell.Count, true);
         if (remote.Session != session || remote.ServerRuntimePatch != Environment.Version.ToString() ||
             remote.VerifiedKeys != cell.Count ||
             remote.Attempts != cell.Count * cell.PerKey || remote.Unavailable != failures || remote.Hits != failures)
@@ -252,7 +258,7 @@ internal static partial class RpcUnarySplitFeatureRunner
             hook.Hits != hits + clientHits + cell.PerKey - 1)
             throw new InvalidOperationException("Split Unary did not reuse the original connection.");
         Drain();
-        cell.CheckMeter(meter.Capture().Since(before), cell.Count + 1, false);
+        meter.Capture().Since(before).Check(cell, cell.Count + 1, false);
         Send(output, Command.Stop);
         if (ReceiveGuid(input) != session)
             throw new InvalidOperationException("Split Unary server Session changed.");
@@ -262,10 +268,20 @@ internal static partial class RpcUnarySplitFeatureRunner
             scopes = ReadFrame<RpcSplitScopeEvidence>(input);
             scopes.Verify(capture, cell.Warmup, cell.Count, remote.Attempts, remote.Unavailable);
         }
+#if SHARPLINK_OTEL_EVIDENCE
+        var sdk = cell.Otel ? ReadFrame<SdkProof>(input) : null;
+#endif
         await peer.WaitForExitAsync(guard.Token).ConfigureAwait(false);
         if (peer.ExitCode != 0)
             throw new InvalidOperationException("Unary peer failed: " + await diagnostics.ConfigureAwait(false));
         guard.CancelAfter(Timeout.InfiniteTimeSpan);
+#if SHARPLINK_OTEL_EVIDENCE
+        if (sdk is not null)
+        {
+            await WriteSdkProofAsync(path, cell, remote, clientHits, meter.Proof(local), sdk).ConfigureAwait(false);
+            return;
+        }
+#endif
         if (scopes is not null)
         {
             // No application data, raw IDs, fingerprints or timing fields.
@@ -279,7 +295,7 @@ internal static partial class RpcUnarySplitFeatureRunner
                 remote.VerifiedKeys,
                 remote.Attempts,
                 remote.Unavailable,
-                clientRetries = local.Retries,
+                clientRetries = local.Listener!.Value.Retries,
                 clientTypedHits = clientHits,
                 serverTypedHits = remote.Hits,
                 scopes,
@@ -319,7 +335,7 @@ internal static partial class RpcUnarySplitFeatureRunner
             clientCanaryDeadlineTicks = hook.CanaryDeadlineTicks,
             serverCanaryDeadlineTicks = remote.DeadlineTicks,
             latencyTicks = latencies,
-            client = new Side(cell.Timed ? Stopwatch.Frequency : null, elapsed, cpuTicks, local),
+            client = new Side(cell.Timed ? Stopwatch.Frequency : null, elapsed, cpuTicks, local.Listener!.Value),
             remote.Server
         };
         if (cell.Resource)
@@ -389,12 +405,12 @@ internal static partial class RpcUnarySplitFeatureRunner
         }
 
         Check(0, 1);
-        using var meter = cell.OpenMeter();
+        using var meter = new LocalObserver(cell, true);
         SendGuid(output, session);
         Expect(Command.Begin);
         Check(cell.Warmup, 1);
         var before = meter.Capture();
-        cell.CheckMeter(before, cell.Warmup, true);
+        before.Check(cell, cell.Warmup, true);
         if (!meter.IsValidMode())
             throw new InvalidOperationException("Invalid server Meter activation.");
         var keys = service.VerifiedKeys;
@@ -425,12 +441,12 @@ internal static partial class RpcUnarySplitFeatureRunner
         long? elapsed = cell.Timed ? Stopwatch.GetTimestamp() - start : null;
         long? cpuTicks = cell.Timed ? process.TotalProcessorTime.Ticks - cpu : null;
         var local = meter.Capture().Since(before);
-        cell.CheckMeter(local, cell.Count, true);
+        local.Check(cell, cell.Count, true);
         if (!meter.IsValidMode())
             throw new InvalidOperationException("Server Meter mode changed.");
         var result = new Result(session, Environment.Version.ToString(), service.VerifiedKeys - keys, service.Attempts - attempts,
             service.Unavailable - unavailable, hook.Hits - hits, hook.CanaryDeadlineTicks,
-            new Side(cell.Timed ? Stopwatch.Frequency : null, elapsed, cpuTicks, local));
+            cell.Otel ? null : new Side(cell.Timed ? Stopwatch.Frequency : null, elapsed, cpuTicks, local.Listener!.Value));
         var window = scopes?.EndWindow(connection.Session.Id, result.Attempts);
         var bytes = JsonSerializer.SerializeToUtf8Bytes(result);
         SendInt(output, bytes.Length);
@@ -439,10 +455,14 @@ internal static partial class RpcUnarySplitFeatureRunner
 
         Expect(Command.Stop);
         Check(cell.Warmup + cell.Count, 2);
-        cell.CheckMeter(meter.Capture().Since(before), cell.Count + 1, true);
+        meter.Capture().Since(before).Check(cell, cell.Count + 1, true);
         SendGuid(output, connection.VersionSessionIdentity);
         await server.StopAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
         if (scopes is not null)
             WriteFrame(output, RpcSplitScopeEvidence.Complete(scopes, window!.Value));
+#if SHARPLINK_OTEL_EVIDENCE
+        if (cell.Otel)
+            WriteFrame(output, meter.Proof(local));
+#endif
     }
 }

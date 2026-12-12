@@ -317,6 +317,30 @@ Keep the original typed response, retry, Meter, drain and reuse checks. Verify
 session scope disposal after server shutdown before writing count-only results.
 The observer never formats application logs or exports identifiers or fingerprints.
 
+#### Recovered split: OpenTelemetry SDK evidence (untimed)
+
+Only the existing opt-in SDK build accepts this mode. Use its Release .NET 10 DLL.
+The default build rejects the mode and requires no additional dependency.
+
+~~~sh
+dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -c Release -p:SharpLinkOtelEvidence=true
+retry=tcp-unary-idempotent-retry-deadline-typed-meter-recovered-split
+dotnet "$dll" --rpc-feature-unary-split otel-evidence "$retry" "$out/sdk.json"
+~~~
+
+One SDK provider and a manual cumulative reader per process **replace** the
+ordinary exclusive Meter observer. The checking exporter runs in process.
+There is no periodic collection, OTLP receiver or network export. Allocations
+and timing are not measured. Check three explicit collection/export pairs per endpoint:
+after two warmups, four additional calls and original-session reuse. Provider
+shutdown may perform another export; it is not a manual checkpoint.
+
+Match side, contract and method, and classify duration counts by status.
+The business deltas require four client completions, eight attempts and four
+retries; the server must see four completions and four Unavailable failures.
+An active sum of zero proves balance only, not the number of increments or
+decrements. The proof records SDK versions and counts, never payloads or IDs.
+
 ### TCP ACK and single input (allocation only)
 
 ~~~sh
