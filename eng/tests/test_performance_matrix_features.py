@@ -503,6 +503,10 @@ class FeatureMatrixTests(unittest.TestCase):
                     clientHits=count if entry["clientTyped"] and not held else 0,
                     serverHits=count if entry["serverTyped"] and not held else 0,
                     heldThroughTerminal=held, physicalConsumptions=int(held), server=side.copy(), client=side.copy()))
+            if name == "tcp-typed-success-001":
+                with self.assertRaises(ValueError):
+                    feature_matrix.validate_raw(entry, raw)
+                raw["deadlineCanary"] = "DeadlineExceeded"
             receipt = feature_matrix.validate_raw(entry, raw)
             self.assertEqual(8, receipt["combinedBytesPerOperation"])
             self.assertEqual(1280 if entry["outcome"] == "success" else 2, receipt["completed"])

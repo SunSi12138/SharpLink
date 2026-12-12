@@ -30,6 +30,7 @@ internal static class RpcTypedAllocationRunner
 {
     private sealed record Cell(bool Client, bool Server, bool Deadline, bool Token = false, string Outcome = "success")
     {
+        internal bool VerifyDeadline => Deadline && !Client && !Server;
         internal bool Terminal => Outcome != "success";
         internal int[] Counts => Terminal ? [1, 0, 1, 0, 1, -1] : [512, 0, 128, 512, 0, 512, 128, -1];
 
@@ -247,6 +248,33 @@ internal static class RpcTypedAllocationRunner
                 new Side(start, logical, end), remote));
         }
 
+        // With both hooks off, no response interceptor can attest the configured deadline.
+        // Hold a separate real RPC after all windows, keeping the same 5s policy. The peer
+        // watchdog bounds a hang but can never satisfy the RPC exception filter.
+        string? deadlineCanary = null;
+        if (cell.VerifyDeadline)
+        {
+            guard.Token.ThrowIfCancellationRequested();
+            guard.CancelAfter(PeerWatchdog);
+            ExpectAck(input);
+            var call = Call(-3, default);
+            ExpectAck(input);
+            if (call.IsCompleted || connection.PendingCalls.ActiveCount != 1)
+                throw new InvalidOperationException("Deadline canary was not pending at physical entry.");
+            try
+            {
+                _ = await call.ConfigureAwait(false);
+                throw new InvalidOperationException("Deadline canary completed before release.");
+            }
+            catch (SharpLinkException ex) when (ex.Code == SharpLinkErrorCode.DeadlineExceeded)
+            {
+                deadlineCanary = ex.Code.ToString();
+            }
+            Send(output, Command.Release);
+            ExpectAck(input);
+            WaitUntil(drained);
+        }
+
         await CheckAsync(-2).ConfigureAwait(false);
         Send(output, Command.Stop);
         await process.WaitForExitAsync(guard.Token).ConfigureAwait(false);
@@ -270,6 +298,7 @@ internal static class RpcTypedAllocationRunner
             physicalSession = observed.PhysicalSessionId,
             serverPhysicalSession = session,
             sameSessionDrainedAndReused = true,
+            deadlineCanary,
             clientTyped = cell.Client,
             serverTyped = cell.Server,
             deadlineMs = !cell.Deadline ? 0 : cell.Terminal ? 1000 : 5000,
@@ -360,7 +389,31 @@ internal static class RpcTypedAllocationRunner
             SendInt(output, logical);
             SendInt(output, end);
         }
-        if (input.ReadByte() != (int)Command.Stop || service.Attempts != 2 + counts.Where(n => n > 0).Sum())
+        if (cell.VerifyDeadline)
+        {
+            var before = service.Attempts;
+            var held = new HeldReply();
+            Volatile.Write(ref service.Gate, held);
+            try
+            {
+                Ack(output);
+                WaitUntil(() => Volatile.Read(ref held.Registered) == 1);
+                Ack(output);
+                if (input.ReadByte() != (int)Command.Release || Volatile.Read(ref held.Consumed) != 0)
+                    throw new InvalidOperationException("Deadline canary did not retain the held physical source.");
+            }
+            finally
+            {
+                held.Release();
+                Volatile.Write(ref service.Gate, null);
+            }
+            WaitUntil(drained);
+            if (held.Consumed != 1 || service.Attempts != before + 1)
+                throw new InvalidOperationException("Deadline canary did not drain exactly once.");
+            Ack(output);
+        }
+        if (input.ReadByte() != (int)Command.Stop ||
+            service.Attempts != (cell.VerifyDeadline ? 3 : 2) + counts.Where(n => n > 0).Sum())
             throw new InvalidOperationException("Missing post-window Session reuse or unexpected extra attempt.");
         WaitUntil(drained);
         await server.StopAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);

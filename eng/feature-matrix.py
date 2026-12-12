@@ -237,6 +237,8 @@ def validate_typed(entry, report):
             report["physicalSession"] == report["serverPhysicalSession"] and
             UUID(report["physicalSession"]).int != 0 and report["sameSessionDrainedAndReused"] is True,
             "typed allocation requires two processes and one reused Session")
+    if entry["featureProfile"] == "tcp-typed-success-001":
+        require(report.get("deadlineCanary") == "DeadlineExceeded", "missing unhooked deadline proof")
     windows = report["windows"]
     require(len(windows) == len(entry["windows"]), "missing or duplicate typed window")
     readings = []
