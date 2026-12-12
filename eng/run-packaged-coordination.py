@@ -73,12 +73,16 @@ def verify_assets(assets, cache, manifest, version, expected_project):
     return packages
 
 
-def run_process_pair(host, plugins, handoff, output, env, evidence):
+def run_process_pair(host, plugins, handoff, output, env, evidence, transport="tcp", initiator=None):
     handoff.mkdir()
     inputs = ["dotnet", str(host), "process-coordination"]
     suffix = [str(plugins), str(handoff)]
+    label = ""
+    if initiator:
+        suffix.extend([transport, initiator])
+        label = f"-{transport}-{initiator}"
     server_args, client_args = [*inputs, "server", *suffix], [*inputs, "client", *suffix]
-    server_log, client_log = output / "server-process.log", output / "client-process.log"
+    server_log, client_log = output / f"server-process{label}.log", output / f"client-process{label}.log"
     with server_log.open("w") as server_file, client_log.open("w") as client_file:
         server = subprocess.Popen(server_args, env=env, cwd=ROOT, stdout=server_file, stderr=subprocess.STDOUT)
         try:
@@ -100,7 +104,15 @@ def run_process_pair(host, plugins, handoff, output, env, evidence):
     ]
     if server.returncode or any(log.read_text().splitlines().count(marker) != 1 for log, marker in markers):
         raise RuntimeError("Missing either independent endpoint's verified completion")
-    evidence["cases"].append(dict(name="tcp-two-process-r2", status="passed", markers=[marker for _, marker in markers]))
+    case = dict(name="tcp-two-process-r2", status="passed", markers=[marker for _, marker in markers])
+    if initiator:
+        prefix = f"PACKAGE_COORDINATION_APPROVED transport={transport} initiator={initiator} "
+        votes = [[line for line in log.read_text().splitlines() if line.startswith("PACKAGE_COORDINATION_APPROVED ")]
+                 for log in (server_log, client_log)]
+        if len(votes[0]) != 1 or votes[0] != votes[1] or not votes[0][0].startswith(prefix):
+            raise RuntimeError(f"Expected one matching approval at each endpoint: {votes}")
+        case.update(name=f"{transport}-{initiator}-two-process-r2", approval=votes[0][0])
+    evidence["cases"].append(case)
 
 
 def main():
@@ -109,7 +121,16 @@ def main():
     parser.add_argument("--pack-revision", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--cross-process", action="store_true", help="Run only the independently built R1-to-R2 deployment")
+    parser.add_argument("--transport", choices=("tcp", "shared-memory", "both"),
+                        help="Opt in to explicit two-process approvals (default transport: tcp)")
+    parser.add_argument("--initiator", choices=("server", "client", "both"),
+                        help="Opt in to explicit two-process approvals (default initiator: server)")
+    parser.add_argument("--dependencies", type=Path, help="Use only a local directory for non-product packages")
     args = parser.parse_args()
+    if (args.transport or args.initiator) and not args.cross_process:
+        parser.error("--transport and --initiator require --cross-process")
+    if args.dependencies is not None and not args.dependencies.is_dir():
+        parser.error("--dependencies must be a local package directory")
     evidence_dir = args.output.resolve()
     evidence_dir.mkdir(parents=True)
     work = evidence_dir.parent / (evidence_dir.name + "-projects")
@@ -120,8 +141,21 @@ def main():
         evidence.update(version=version, rid=smoke.native_rid())
         feed = args.package_directory.resolve()
         manifest = smoke.package_manifest(feed, version, args.pack_revision)
-        config = ET.parse(ROOT / "test/SharpLink.PackageSmoke/NuGet.config")
-        config.find("./packageSources/add[@key='SharpLink package smoke feed']").set("value", str(feed))
+        if args.dependencies is None:
+            config = ET.parse(ROOT / "test/SharpLink.PackageSmoke/NuGet.config")
+            config.find("./packageSources/add[@key='SharpLink package smoke feed']").set("value", str(feed))
+        else:
+            config = ET.ElementTree(ET.fromstring("""<configuration>
+              <packageSources><clear/></packageSources>
+              <packageSourceMapping>
+                <packageSource key="product"><package pattern="SharpLink.*"/></packageSource>
+                <packageSource key="deps"><package pattern="Microsoft.*"/><package pattern="System.*"/>
+                  <package pattern="SharpPack*"/></packageSource>
+              </packageSourceMapping>
+            </configuration>"""))
+            sources = config.find("./packageSources")
+            ET.SubElement(sources, "add", key="product", value=str(feed))
+            ET.SubElement(sources, "add", key="deps", value=str(args.dependencies.resolve()))
         config.write(work / "NuGet.config", encoding="utf-8", xml_declaration=True)
         cache = work / "packages"
         env = os.environ | dict(NUGET_PACKAGES=str(cache), NUGET_HTTP_CACHE_PATH=str(work / "http"))
@@ -173,7 +207,17 @@ def main():
             (plugins / (SERVICE + ".dll")).rename(plugins / "r1" / (SERVICE + ".dll"))
             shutil.copyfile(r2.parent / "bin/Release/net10.0" / (SERVICE + ".dll"),
                             plugins / "r2" / (SERVICE + ".dll"))
-            run_process_pair(host, plugins, work / "handoff", evidence_dir, env, evidence)
+            if args.transport or args.initiator:
+                transports = ("tcp", "shared-memory") if args.transport == "both" else (args.transport or "tcp",)
+                initiators = ("client", "server") if args.initiator == "both" else (args.initiator or "server",)
+                for transport in transports:
+                    for initiator in initiators:
+                        handoff = work / f"handoff-{transport}-{initiator}"
+                        run_process_pair(host, plugins, handoff, evidence_dir, env, evidence, transport, initiator)
+                if len(evidence["cases"]) != len(transports) * len(initiators):
+                    raise RuntimeError("Incomplete deployment matrix")
+            else:
+                run_process_pair(host, plugins, work / "handoff", evidence_dir, env, evidence)
             evidence["status"] = "passed"
             return 0
 

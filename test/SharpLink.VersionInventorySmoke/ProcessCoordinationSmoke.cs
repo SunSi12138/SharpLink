@@ -10,8 +10,14 @@ using SharpLink.Server;
 
 internal static partial class CoordinationSmoke
 {
-    internal static async Task RunProcessAsync(string role, string plugins, string handoff)
+    internal static async Task RunProcessAsync(string role, string plugins, string handoff,
+        bool sharedMemory, string? requestedInitiator)
     {
+        var manual = requestedInitiator is not null;
+        var mode = manual ? SharpLinkVersionCoordinationMode.Manual : SharpLinkVersionCoordinationMode.Automatic;
+        var initiator = requestedInitiator == "client" ? SharpLinkVersionInitiator.Client : SharpLinkVersionInitiator.Server;
+        SharpLinkVersionChange? approved = null;
+        var votes = 0;
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = deadline.Token;
         var budget = TimeSpan.FromSeconds(5);
@@ -23,18 +29,23 @@ internal static partial class CoordinationSmoke
         {
             using var newLoader = new PluginContext("process-r2", plugins, contract);
             await using var services = new ServiceCollection().AddSingleton(TimeProvider.System).BuildServiceProvider();
-            var builder = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback).UseServiceProvider(services)
+            var builder = SharpLinkServerBuilder.Create().UseServiceProvider(services)
                 .UseAuthenticator(SharpLinkAuthenticator.CreateServer((request, _) => ValueTask.FromResult(
                     request.Payload.Span.SequenceEqual(credential.Span)
                         ? SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("packaged-process"))
                         : SharpLinkAuthenticationResult.Reject())))
                 .RequireAuthentication()
                 .ReplaceService<IVersionInventoryProbe>(new VersionInventoryProbe());
-            var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
+            var memory = sharedMemory ? $"sl-coordinate-{Guid.NewGuid():N}" : null;
+            if (memory is null)
+                builder.UseTcp(0, IPAddress.Loopback);
+            else
+                builder.UseSharedMemory(memory);
+            var endpoint = memory ?? ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port.ToString(CultureInfo.InvariantCulture);
             await using var server = builder.Build();
-            server.SetVersionCoordinationMode(SharpLinkVersionCoordinationMode.Automatic);
+            server.SetVersionCoordinationMode(mode);
             RequireRegistration(server.RegisterAssembly(contract), "server contract");
-            var retired = await ReplaceOriginalAsync(server, newLoader, port);
+            var retired = await ReplaceOriginalAsync(server, newLoader, endpoint);
             for (int attempt = 0; attempt < 10 && (retired.Context.IsAlive || retired.Assembly.IsAlive); attempt++)
             {
                 GC.Collect();
@@ -51,11 +62,13 @@ internal static partial class CoordinationSmoke
         }
         else
         {
-            var port = int.Parse(await WaitForAsync("server-ready"), CultureInfo.InvariantCulture);
-            await using var client = SharpClientBuilder.Create().UseRequestTimeout()
-                .UseAuthenticator(SharpLinkAuthenticator.CreateClient(_ => ValueTask.FromResult(credential)))
-                .UseTcp(IPAddress.Loopback.ToString(), port).Build();
-            client.SetVersionCoordinationMode(SharpLinkVersionCoordinationMode.Automatic);
+            var endpoint = await WaitForAsync("server-ready");
+            var builder = SharpClientBuilder.Create().UseRequestTimeout()
+                .UseAuthenticator(SharpLinkAuthenticator.CreateClient(_ => ValueTask.FromResult(credential)));
+            await using var client = (sharedMemory
+                ? builder.UseSharedMemory(endpoint)
+                : builder.UseTcp(IPAddress.Loopback.ToString(), int.Parse(endpoint, CultureInfo.InvariantCulture))).Build();
+            client.SetVersionCoordinationMode(mode);
             RequireRegistration(client.RegisterAssembly(contract), "client contract");
             await client.ConnectAsync(ct);
             var factory = typeof(CoordinationSmoke).GetMethod(nameof(PreparePlugin), BindingFlags.Static | BindingFlags.NonPublic)!;
@@ -68,11 +81,18 @@ internal static partial class CoordinationSmoke
 
             var before = await client.QueryPeerVersionInventoryAsync(ct);
             var peer = before.Session ?? throw new InvalidOperationException("Expected the actual connected peer.");
-            var participant = new SharpLinkVersionParticipant(peer, SharpLinkVersionInitiator.Server);
+            if (manual)
+            {
+                var declaration = await client.DeclareVersionTargetAsync(plugin.Local, ct);
+                Check(declaration.Session == peer && declaration.Status == SharpLinkVersionDeclarationStatus.ApprovalRequired &&
+                      declaration.ObservedServerRegistration is null, "declaring the target does not skip manual approval");
+            }
+            var participant = new SharpLinkVersionParticipant(peer, initiator);
             var admitted = plugin.Block(ct).AsTask();
-            var joining = client.JoinVersionChangeAsync(plugin.Local, participant, cancellationToken: ct).AsTask();
+            var joining = client.JoinVersionChangeAsync(plugin.Local, participant, manual ? Approve : null, ct).AsTask();
             Signal("client-joined");
             var resumed = await joining.WaitAsync(ct);
+            VerifyApproval(resumed.Change, peer);
             var after = await client.QueryPeerVersionInventoryAsync(ct);
             Check(resumed.Resumed && resumed.Change.Session == peer && after.Session == peer &&
                   before.Registrations.Contains(resumed.Change.Current) &&
@@ -88,11 +108,32 @@ internal static partial class CoordinationSmoke
             Console.WriteLine("PACKAGE_COORDINATION_PROCESS_CLIENT_PASS same-session=true different-implementation=true");
         }
 
+        ValueTask<SharpLinkVersionDecision> Approve(SharpLinkVersionChange change, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            Check(Interlocked.Increment(ref votes) == 1 && change.Initiator == initiator &&
+                  change.Current.RegistrationId != change.Candidate.RegistrationId, "approve one fresh proposal");
+            approved = change;
+            return ValueTask.FromResult(SharpLinkVersionDecision.Approve);
+        }
+
+        void VerifyApproval(SharpLinkVersionChange? outcome, SharpLinkVersionSession peer)
+        {
+            if (!manual)
+                return;
+            var change = approved ?? throw new InvalidOperationException("Manual approval did not run.");
+            Check(votes == 1 && change == outcome && change.Session == peer, "activation matches the approved proposal");
+            var transport = sharedMemory ? "shared-memory" : "tcp";
+            Console.WriteLine($"PACKAGE_COORDINATION_APPROVED transport={transport} initiator={requestedInitiator} " +
+                $"session={peer.PhysicalSessionId:N} transition={change.TransitionId} " +
+                $"from={change.Current.RegistrationId:N} to={change.Candidate.RegistrationId:N}");
+        }
+
         // Keep every strong R1 reference in this activation scope. The live server,
         // shared contract and R2 loader remain owned by the caller during collection.
         [MethodImpl(MethodImplOptions.NoInlining)]
         async Task<(WeakReference Context, WeakReference Assembly, SharpLinkVersionSession Peer)> ReplaceOriginalAsync(
-            ISharpLinkServer server, PluginContext newLoader, int port)
+            ISharpLinkServer server, PluginContext newLoader, string endpoint)
         {
             using var oldLoader = new PluginContext("process-r1", plugins, contract);
             const string filename = "SharpLink.DynamicPlugin.Services.dll";
@@ -100,7 +141,7 @@ internal static partial class CoordinationSmoke
             var oldHandler = original.GetType("SharpLink.DynamicPlugin.DynamicPluginService", throwOnError: true)!;
             RequireRegistration(server.RegisterAssembly(original), "server implementation R1");
             await server.StartAsync(ct);
-            Signal("server-ready", port.ToString(CultureInfo.InvariantCulture));
+            Signal("server-ready", endpoint);
             try
             {
                 await WaitForAsync("client-joined");
@@ -113,14 +154,15 @@ internal static partial class CoordinationSmoke
                 var contractId = declaration.Contracts.Single(item => item.ContractType == contractType).ContractId;
                 var before = server.GetLocalVersionInventory().Registrations.Single(item => item.ContractId == contractId);
                 var peer = server.GetVersionPeers().Single();
-                var participant = new SharpLinkVersionParticipant(peer, SharpLinkVersionInitiator.Server);
+                var participant = new SharpLinkVersionParticipant(peer, initiator);
                 var replacing = server.ReplaceAssemblyCoordinatedAsync(original, replacement, contractId,
-                    [participant], budget, cancellationToken: ct).AsTask();
+                    [participant], budget, manual ? Approve : null, ct).AsTask();
                 await WaitForAsync("client-resumed");
                 Check(!replacing.IsCompleted && Count(oldHandler, "Disposed") == 0 && Count(newHandler, "Created") == 1,
                     "the independently deployed R2 serves requests while the admitted R1 remains owned");
                 oldHandler.GetMethod("ReleaseBlock")!.Invoke(null, null);
                 var completed = await replacing.WaitAsync(ct);
+                VerifyApproval(completed.Peers.Single().Change, peer);
                 var after = server.GetLocalVersionInventory().Registrations.Single(item => item.ContractId == contractId);
                 Check(completed.Replacement.Succeeded && completed.Replacement.ReferencesReleased &&
                       completed.Replacement.RemainingCalls == 0 && Count(oldHandler, "Disposed") == 1 &&
