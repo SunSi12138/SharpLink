@@ -1,5 +1,4 @@
 using System;
-using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -13,6 +12,7 @@ using System.Threading.Tasks;
 using SharpLink.Client;
 using SharpLink.Runtime;
 using SharpLink.Server;
+using static SharpLink.Benchmarks.RpcFeaturePeer;
 
 namespace SharpLink.Benchmarks;
 
@@ -20,11 +20,6 @@ internal static class RpcNamedCreditMatrixRunner
 {
     private const int FixedFlows = 16;
     private const int TimingFlows = 128;
-    private static readonly TimeSpan s_watchdog = TimeSpan.FromSeconds(15);
-    // Leave room to reap the peer and observe teardown before Python's outer 90s timeout.
-    private static readonly TimeSpan s_cellLimit = TimeSpan.FromSeconds(55);
-    private enum Command : byte { Prepare = 1, Hold, Release, Begin, End, Stop }
-
     internal static async Task RunAsync(string[] args)
     {
         if (args is ["peer", var mode])
@@ -51,9 +46,9 @@ internal static class RpcNamedCreditMatrixRunner
         throw new InvalidOperationException("Build Release before running the feature matrix.");
 #else
         var allocation = args[0] == "allocation";
-        using var process = Process.Start(CreatePeerStart(args[0])) ??
+        using var process = Process.Start(CreatePeerStart("--rpc-feature-named-credit", args[0])) ??
             throw new InvalidOperationException("Cannot start the separate server process.");
-        await RunWithPeerAsync(process, s_watchdog, RunScenarioAsync).ConfigureAwait(false);
+        await RunWithPeerAsync(process, PeerWatchdog, RunScenarioAsync).ConfigureAwait(false);
 
         async Task RunScenarioAsync(CancellationTokenSource deadline)
         {
@@ -178,7 +173,7 @@ internal static class RpcNamedCreditMatrixRunner
             void RenewDeadline()
             {
                 deadline.Token.ThrowIfCancellationRequested();
-                deadline.CancelAfter(s_watchdog);
+                deadline.CancelAfter(PeerWatchdog);
             }
 
             Task WarmAsync(int items, int flows)
@@ -216,61 +211,16 @@ internal static class RpcNamedCreditMatrixRunner
 #endif
     }
 
-    // One reusable deadline per peer. Killing the child releases a blocked pipe read
-    // even if the client is currently in a synchronous IPC exchange. The outer wait
-    // also bounds a pending RPC, independently of its configured request timeout.
-    private static async Task RunWithPeerAsync(Process process, TimeSpan timeout, Func<CancellationTokenSource, Task> run)
-    {
-        using var deadline = new CancellationTokenSource();
-        using var terminate = deadline.Token.UnsafeRegister(static state => KillPeer((Process)state!), process);
-        using var total = new CancellationTokenSource(s_cellLimit);
-        using var expire = total.Token.UnsafeRegister(static state => ((CancellationTokenSource)state!).Cancel(), deadline);
-        Task? work = null;
-        deadline.CancelAfter(timeout);
-        try
-        {
-            work = run(deadline);
-            await work.WaitAsync(deadline.Token).ConfigureAwait(false);
-            deadline.Token.ThrowIfCancellationRequested();
-        }
-        catch (Exception failure) when (deadline.IsCancellationRequested)
-        {
-            throw new TimeoutException("Named-credit peer missed its IPC or RPC deadline.", failure);
-        }
-        finally
-        {
-            deadline.CancelAfter(Timeout.InfiniteTimeSpan);
-            try { KillPeer(process); }
-            finally { await process.WaitForExitAsync().WaitAsync(s_watchdog).ConfigureAwait(false); }
-            if (work is { IsCompletedSuccessfully: false })
-            {
-                // Observe teardown after closing the socket. A broken benchmark task
-                // cannot prevent reaping the actual peer.
-                try { await work.WaitAsync(s_watchdog).ConfigureAwait(false); }
-                catch (Exception) { /* The original scenario failure remains authoritative. */ }
-            }
-        }
-    }
-
-    private static void KillPeer(Process process)
-    {
-        if (process.HasExited)
-            return;
-        try { process.Kill(entireProcessTree: true); }
-        catch (InvalidOperationException) when (process.HasExited) { }
-        catch (System.ComponentModel.Win32Exception) when (process.HasExited) { }
-    }
-
     private static async Task VerifyPeerTimeoutAsync()
     {
-        using var process = Process.Start(CreatePeerStart("timeout-test-peer")) ??
+        using var process = Process.Start(CreatePeerStart("--rpc-feature-named-credit", "timeout-test-peer")) ??
             throw new InvalidOperationException("Cannot start timeout-test peer.");
         using var input = process.StandardOutput.BaseStream;
         var announced = 0L;
         var timedOut = false;
         try
         {
-            await RunWithPeerAsync(process, s_watchdog, deadline =>
+            await RunWithPeerAsync(process, PeerWatchdog, deadline =>
             {
                 announced = ReceiveInt(input);
                 deadline.CancelAfter(TimeSpan.FromMilliseconds(250));
@@ -396,80 +346,6 @@ internal static class RpcNamedCreditMatrixRunner
 
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_receiveConnectionCredit")]
     private static extern ref long ReceiveCredit(StreamFlowController flow);
-
-    private static void WaitUntil(Func<bool> ready)
-    {
-        var start = Stopwatch.GetTimestamp();
-        var spin = new SpinWait();
-        while (!ready())
-        {
-            if (Stopwatch.GetElapsedTime(start) >= s_watchdog)
-                throw new TimeoutException("The real credit or original Session drain witness did not arrive.");
-            spin.SpinOnce();
-        }
-    }
-
-    private static ProcessStartInfo CreatePeerStart(string mode)
-    {
-        var start = new ProcessStartInfo(Environment.ProcessPath ?? throw new InvalidOperationException("Host path missing."))
-        {
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false
-        };
-        if (string.Equals(Path.GetFileNameWithoutExtension(start.FileName), "dotnet", StringComparison.OrdinalIgnoreCase))
-            start.ArgumentList.Add(typeof(RpcNamedCreditMatrixRunner).Assembly.Location);
-        start.ArgumentList.Add("--rpc-feature-named-credit");
-        if (mode == "timeout-test-peer")
-        {
-            start.ArgumentList.Add(mode);
-        }
-        else
-        {
-            start.ArgumentList.Add("peer");
-            start.ArgumentList.Add(mode);
-        }
-        return start;
-    }
-
-    private static void Send(Stream stream, Command command) { stream.WriteByte((byte)command); stream.Flush(); }
-    private static void Ack(Stream stream) { stream.WriteByte(1); stream.Flush(); }
-    private static void ExpectAck(Stream stream)
-    {
-        if (stream.ReadByte() != 1)
-            throw new IOException("Named-credit peer failed before acknowledging the command.");
-    }
-
-    private static void SendInt(Stream stream, long value)
-    {
-        Span<byte> bytes = stackalloc byte[8];
-        BinaryPrimitives.WriteInt64LittleEndian(bytes, value);
-        stream.Write(bytes);
-        stream.Flush();
-    }
-
-    private static long ReceiveInt(Stream stream)
-    {
-        Span<byte> bytes = stackalloc byte[8];
-        stream.ReadExactly(bytes);
-        return BinaryPrimitives.ReadInt64LittleEndian(bytes);
-    }
-
-    private static void SendGuid(Stream stream, Guid value)
-    {
-        Span<byte> bytes = stackalloc byte[16];
-        value.TryWriteBytes(bytes);
-        stream.Write(bytes);
-        stream.Flush();
-    }
-
-    private static Guid ReceiveGuid(Stream stream)
-    {
-        Span<byte> bytes = stackalloc byte[16];
-        stream.ReadExactly(bytes);
-        return new(bytes);
-    }
 
     private sealed record Side(long StartAllocatedBytes, long LogicalAllocatedBytes,
         long DrainedAllocatedBytes, long CpuTicks, long Completed);

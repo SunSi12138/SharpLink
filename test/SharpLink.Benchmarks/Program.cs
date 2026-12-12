@@ -15,6 +15,11 @@ public static class Program
             return;
         }
 #endif
+        if (args.Length > 0 && string.Equals(args[0], "--rpc-feature-oneway-allocation", StringComparison.Ordinal))
+        {
+            await RpcOneWayAllocationRunner.RunAsync(args[1..]);
+            return;
+        }
         if (args.Length > 0 && string.Equals(args[0], "--rpc-feature-oneway", StringComparison.Ordinal))
         {
             await RpcOneWayFeatureRunner.RunAsync(args[1..]);

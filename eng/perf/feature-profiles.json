@@ -13,6 +13,10 @@
     "F10": "observability"
   },
   "profiles": {
+    "tcp-oneway-plain": {
+      "families": [],
+      "adapter": "oneway"
+    },
     "tcp-unary-plain": {
       "families": [],
       "adapter": "prepared-unary",

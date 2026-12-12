@@ -43,6 +43,16 @@ def make_plan(args):
         if "adapter" not in config:
             require(bool(config["reason"]), f"unavailable profile needs a reason: {name}")
             entry.update(state="not-run", reason=config["reason"])
+        elif config["adapter"] == "oneway":
+            require(name == "tcp-oneway-plain", "wrong OneWay profile")
+            if args.mode != "allocation":
+                entry.update(state="not-run", reason="OneWay has an allocation probe only, not a timed adapter.")
+            else:
+                entry.update(state="planned", adapter="oneway", transport="tcp-loopback-two-process",
+                             shape="generated-oneway-int32-int32", runtime="net10.0-jit",
+                             performanceProfile="Balanced", clientIssuers=1, rawReport=f"{name}/raw.json",
+                             windows=[["warmup", 512], ["control", 0], ["rpc", 128], ["rpc", 512],
+                                      ["control", 0], ["rpc", 512], ["rpc", 128]])
         elif config["adapter"] == "named-credit512":
             entry.update(state="planned", adapter=config["adapter"], transport="tcp-loopback-two-process",
                          shape="generated-dual-named-input-fixed4", runtime="net10.0-jit",
@@ -120,6 +130,8 @@ def validate_meter(receipt, count):
 
 
 def validate_raw(entry, report):
+    if entry.get("adapter") == "oneway":
+        return validate_oneway(entry, report)
     if entry.get("adapter") == "named-credit512":
         return validate_named_credit(entry, report)
     if entry.get("adapter") == "unary-controls":
@@ -166,6 +178,47 @@ def validate_raw(entry, report):
                 report["sameSessionDrained"] is True and report["meterValid"] is True,
                 "missing or invalid performance window")
         validate_meter(report["meterReceipt"], count if meter_on else 0)
+
+
+def validate_oneway(entry, report):
+    def whole(value, lower=0):
+        return type(value) is int and value >= lower
+
+    require(whole(report["schemaVersion"]) and report["schemaVersion"] == 1 and
+            report["featureProfile"] == entry["featureProfile"] == "tcp-oneway-plain" and
+            report["mode"] == entry["mode"] == "allocation" and report["transport"] == entry["transport"] and
+            report["shape"] == entry["shape"] and report["runtimeProfile"] == entry["performanceProfile"] and
+            whole(report["clientIssuers"]) and report["clientIssuers"] == entry["clientIssuers"] and
+            report["configuration"] == "Release" and isinstance(report["runtimePatch"], str) and
+            report["runtimePatch"].startswith("10.") and report["jit"] is True, "wrong OneWay cell or runtime")
+    require(whole(report["clientPid"], 1) and whole(report["serverPid"], 1) and
+            report["clientPid"] != report["serverPid"], "OneWay requires separate processes")
+    session = report["physicalSession"]
+    require(isinstance(session, str) and UUID(session).int != 0 and session == report["serverPhysicalSession"],
+            "OneWay peers did not observe the same Session")
+    rows = report["windows"]
+    require(isinstance(rows, list) and len(rows) == len(entry["windows"]), "incomplete OneWay windows")
+    last = {"client": 0, "server": 0}
+    measured = []
+    for index, ((kind, count), row) in enumerate(zip(entry["windows"], rows)):
+        require(whole(row["id"]) and row["id"] == index and row["kind"] == kind and
+                row["sameSessionDrained"] is True, "wrong OneWay window or drain")
+        for key in ("localAccepted", "remoteReceived", "remoteCompleted"):
+            require(whole(row[key]) and row[key] == count, f"OneWay {key} does not match the planned count")
+        sample = dict(id=index, kind=kind, calls=count)
+        for role in ("client", "server"):
+            start, logical, drained = (row[role][k] for k in
+                                       ("startAllocatedBytes", "logicalAllocatedBytes", "drainedAllocatedBytes"))
+            require(all(whole(x) for x in (start, logical, drained)) and last[role] <= start <= logical <= drained,
+                    f"{role}: invalid OneWay byte boundaries")
+            last[role] = drained
+            sample[role] = dict(logicalBytes=logical - start, drainedBytes=drained - start)
+            if kind == "rpc":
+                sample[role].update(logicalBytesPerRpc=(logical - start) / count,
+                                    drainedBytesPerRpc=(drained - start) / count)
+        if kind != "warmup":
+            measured.append(sample)
+    return {"windows": measured, "accounting": "process-total-per-side", "controlSubtracted": False}
 
 
 def validate_named_credit(entry, report):
@@ -397,7 +450,9 @@ def run(args, plan):
         raw.parent.mkdir()
         dotnet = args.dotnet
         common = [dotnet, str(BENCHMARK)]
-        if entry["adapter"] == "named-credit512":
+        if entry["adapter"] == "oneway":
+            command = common + ["--rpc-feature-oneway-allocation", name, str(raw)]
+        elif entry["adapter"] == "named-credit512":
             command = common + ["--rpc-feature-named-credit", entry["mode"], name, str(raw)]
         elif entry["adapter"] == "unary-controls":
             command = common + ["--rpc-feature-unary-controls", entry["mode"], name, str(raw)]

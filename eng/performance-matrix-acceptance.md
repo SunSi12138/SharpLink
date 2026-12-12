@@ -80,13 +80,17 @@ Fixtures are labelled synthetic, are never performance evidence and run no bench
 dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -c Release -f net10.0
 python3 eng/feature-matrix.py --mode allocation --output /tmp/sharplink-alloc-attempt \
   --feature-profile tcp-unary-plain --feature-profile tcp-unary-meter \
-  --feature-profile tcp-named-stream-credit512
+  --feature-profile tcp-named-stream-credit512 --feature-profile tcp-oneway-plain
 python3 eng/feature-matrix.py --mode performance --output /tmp/sharplink-perf-attempt \
   --feature-profile tcp-unary-plain --feature-profile tcp-unary-meter \
   --feature-profile tcp-named-stream-credit512
 ```
 
 Set `SHARPLINK_MATRIX_PLAN_ONLY=1` to list the exact cells without a build, run, or output files. `--profile balanced` selects the runtime tuning profile, not a feature combination. See `plan.json`, `summary.json`, and each cell's `raw.json` / `receipt.json`.
+
+**OneWay allocation only.** `tcp-oneway-plain` uses a separate .NET 10 JIT process per endpoint, one issuer, and one prepared loopback TCP Session. Each endpoint records whole-process Start / Logical / Drained bytes. Client logical means local queue acceptance without a deadline, not a flush or remote ACK. Server logical is observed after every distinct sequence has reached the end of the handler. Both sides then independently verify original-Session drain. The server preallocates a per-window sequence table before Start. No held handler or per-call timer from the functional check is part of this sample.
+
+The raw report includes a separate warmup, then two zero-call controls and four RPC windows (128/512, then 512/128). Keep both orders: the client can build up multiple queued sends and exhibit pool growth. Report each side and window without subtracting control bytes or averaging away cold behavior. Performance mode records this profile as not run. This does not change the local-acceptance meaning of ordinary LoadTest results.
 
 The two Unary cells retain the original in-process accounting. The named cell uses a .NET 10 JIT client and server in **separate processes**, one prepared physical TCP Session, and two named inputs with 4B items and 512B negotiated credit. An untimed held-reader control proves two independent pending sized-credit directions, then completion on that Session. It does not claim each subsequent sample waited. Both ends check full connection credit return, original request/stream owners and send-pump drainage before recording the drained boundary.
 
