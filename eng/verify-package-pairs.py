@@ -49,19 +49,19 @@ def check_pins(path, manifest):
     require(pins == {name: value["sha256"] for name, value in manifest.items()}, f"Hash inventory mismatch: {path}")
 
 
-def verify_assets(assets, cache, manifest, version):
+def verify_assets(assets, cache, manifest, version, expected=CORE):
     # NuGet SHA512 in assets excludes the repository signature. Pin the full restored archive instead.
     consumed = set()
     for identity, library in assets["libraries"].items():
         require(library["type"] == "package", f"Non-package dependency: {identity}")
         name, resolved = identity.split("/")
         if name.casefold().startswith("sharplink."):
-            require(name in CORE and resolved == version, f"Unexpected package: {identity}")
+            require(name in expected and resolved == version, f"Unexpected package: {identity}")
             filename = f"{name}.{version}.nupkg"
             archive = cache / name.lower() / version / filename.lower()
             require(digest(archive).hex() == manifest[filename]["sha256"], f"Restored bytes differ: {identity}")
             consumed.add(name)
-    require(consumed == set(CORE), f"Missing packages: {set(CORE) - consumed}")
+    require(consumed == set(expected), f"Missing packages: {set(expected) - consumed}")
 
 
 def build(folder, feed, version, manifest, deps, baseline):

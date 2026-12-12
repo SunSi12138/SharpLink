@@ -3,7 +3,11 @@
 
 import argparse
 import difflib
+import hashlib
 import json
+import re
+import runpy
+import uuid
 from pathlib import Path
 import subprocess
 import tempfile
@@ -21,6 +25,78 @@ PACKAGES = (
 )
 FRAMEWORKS = {"net10.0": "10.0.0", "net11.0": "11.0.0"}
 FORWARDERS = "SharpLink.Sdk.forwarders.txt"
+
+
+# Unique assembly-level friend grants on the reviewed 3.0 line, not a source/API rebaseline.
+FRIENDS = {
+    "Abstractions": "Benchmarks Client Runtime Server UnitTests",
+    "Client": "Benchmarks Hosting IntegrationTests UnitTests",
+    "Compression.Zstd": "",
+    "Hosting": "UnitTests",
+    "Runtime": "Benchmarks ChaosTests Client CodecCompatibility IntegrationTests Server UnitTests",
+    "Sdk": "",
+    "Serializer.SharpPack": "UnitTests",
+    "Server": "Benchmarks ChaosTests Hosting IntegrationTests UnitTests",
+    "Generator": "",
+}
+GENERATOR = "analyzers/dotnet/cs/SharpLink.Generator.dll"
+
+
+def validate_layout(package, names):
+    assets = [n for n in names if n.lower().endswith(".dll") and
+              (n.lower().startswith(("lib/", "ref/", "runtimes/"))
+               or n.rsplit("/", 1)[-1].lower() == "sharplink.generator.dll")]
+    expected = [f"lib/{tfm}/{package}.dll" for tfm in FRAMEWORKS]
+    if package == "SharpLink.Sdk":
+        expected.append(GENERATOR)
+    if sorted(assets) != sorted(expected):
+        raise ValueError(f"{package}: unexpected package assembly layout {assets}")
+
+
+def validate_metadata(row, assembly, tfm, version, commit, build_hash, inventory=None):
+    target = ".NETStandard,Version=v2.0" if tfm == "netstandard2.0" else f".NETCoreApp,Version=v{tfm[3:]}"
+    if (row["Name"] != assembly or row["Version"] != version.split("-")[0] + ".0"
+            or row["TargetFramework"] != target or row["InformationalVersion"] != f"{version}+{commit}"
+            or row["Sha256"] != build_hash or not uuid.UUID(row["ModuleVersionId"]).int):
+        raise ValueError(f"{assembly}/{tfm}: build or identity mismatch")
+    if inventory is not None and any(row[k] != inventory[k] for k in
+                                     ("Name", "Version", "InformationalVersion", "ModuleVersionId")):
+        raise ValueError(f"{assembly}/{tfm}: API inventory identity mismatch")
+    friends = sorted("SharpLink." + x for x in FRIENDS[assembly.removeprefix("SharpLink.")].split())
+    if row["Grants"] != friends or row["Forwarders"]:
+        raise ValueError(f"{assembly}/{tfm}: unreviewed friend or forwarder change")
+
+
+def audit_packages(options, emitter, temporary, pairs, manifest):
+    entries = []
+    for package in PACKAGES:
+        path = options.packages / f"{package}.{options.version}.nupkg"
+        with zipfile.ZipFile(path) as archive:
+            validate_layout(package, archive.namelist())
+            for tfm in FRAMEWORKS:
+                entries.append((package, tfm, f"lib/{tfm}/{package}.dll", temporary / tfm / f"{package}.dll"))
+            if package == "SharpLink.Sdk":
+                generator = temporary / "SharpLink.Generator.dll"
+                generator.write_bytes(archive.read(GENERATOR))
+                entries.append(("SharpLink.Generator", "netstandard2.0", GENERATOR, generator))
+
+    rows = json.loads(subprocess.check_output(["dotnet", str(emitter), "--metadata",
+                                               *(path for _, _, _, path in entries)]))
+    for row, (name, tfm, asset, path) in zip(rows, entries, strict=True):
+        binary = options.build_root / "src" / name / "bin/Release" / tfm / path.name
+        build_hash = hashlib.sha256(binary.read_bytes()).hexdigest()
+        inventory = None
+        if tfm in FRAMEWORKS:
+            directory = options.output / tfm
+            inventory = json.loads((directory / f"{name}.assembly.json").read_text(encoding="utf-8"))
+            if (directory / f"{name}.forwarders.txt").read_text(encoding="utf-8").splitlines() != row["Forwarders"]:
+                raise ValueError(f"{asset}: forwarder inventory mismatch")
+            row["ApiSha256"] = hashlib.sha256((directory / f"{name}.api.txt").read_bytes()).hexdigest()
+        validate_metadata(row, name, tfm, options.version, options.commit, build_hash, inventory)
+        row["Asset"] = asset
+    if pairs["smoke"]["package_manifest"](options.packages, options.version, options.commit) != manifest:
+        raise ValueError("The package batch changed during inspection")
+    return {"commit": options.commit, "packages": manifest, "assemblies": rows}
 
 
 def extract_assemblies(packages, version, framework, assemblies):
@@ -86,14 +162,24 @@ def main():
     parser.add_argument("--baseline", type=Path, default=root / "eng/public-api/3.0.0")
     parser.add_argument("--output", type=Path, default=root / "artifacts/public-api/current")
     parser.add_argument("--update", action="store_true", help="Write a shared candidate baseline if both targets agree")
+    parser.add_argument("--audit-hashes", type=Path, help="Trusted package/symbol SHA256SUMS; pass --commit and fresh --output")
+    parser.add_argument("--commit", help="Full source SHA of this batch")
+    parser.add_argument("--build-root", type=Path, default=root, help="Checkout with the same Release build outputs")
     options = parser.parse_args()
-    options.output.mkdir(parents=True, exist_ok=True)
+    if options.audit_hashes or options.commit is not None or options.build_root != root:
+        if options.update or not options.audit_hashes or not re.fullmatch("[0-9a-f]{40}", options.commit or ""):
+            parser.error("Audit requires --audit-hashes, --commit, fresh --output and no --update")
+    options.output.mkdir(parents=True, exist_ok=not options.audit_hashes)
     (options.output / "public-api.diff").unlink(missing_ok=True)
 
     emitter = root / "eng/SharpLink.PublicApi/bin/Release/net10.0/SharpLink.PublicApi.dll"
     inventories = {}
     with tempfile.TemporaryDirectory(prefix="sharplink-public-api-") as directory:
         temporary = Path(directory)
+        if options.audit_hashes:
+            pairs = runpy.run_path(str(root / "eng/verify-package-pairs.py"))
+            pinned = pairs["smoke"]["package_manifest"](options.packages, options.version, options.commit)
+            pairs["check_pins"](options.audit_hashes, pinned)
         for framework, version in FRAMEWORKS.items():
             assemblies, output = temporary / framework, options.output / framework
             extract_assemblies(options.packages, options.version, framework, assemblies)
@@ -108,7 +194,12 @@ def main():
                             str(emitter), str(assemblies), str(output)], check=True)
             inventories[framework] = read_inventory(output)
 
+        if options.audit_hashes:
+            report = audit_packages(options, emitter, temporary, pairs, pinned)
+
     compare_inventories(inventories, options.baseline, options.output, options.update)
+    if options.audit_hashes:
+        (options.output / "package-audit.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     if not options.update:
         print("Verified eight packed public/protected APIs and SDK forwarders for net10.0 and net11.0.")
 

@@ -58,6 +58,34 @@ class PackedApiGateTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "must contain exactly one lib/net11.0/"):
                     TOOLS["extract_assemblies"](self.root, "3.0.0", "net11.0", self.root / f"case-{copies}")
 
+    def test_sdk_layout_requires_both_libraries_and_unique_generator_no_ref_or_runtime(self):
+        sdk = "SharpLink.Sdk"
+        expected = [f"lib/{tfm}/{sdk}.dll" for tfm in TOOLS["FRAMEWORKS"]] + [TOOLS["GENERATOR"]]
+        validate = TOOLS["validate_layout"]
+        validate(sdk, expected + ["analyzers/dotnet/cs/System.Text.Json.dll"])
+        for invalid in (expected[:-1], expected[1:], expected + [expected[-1]],
+                        expected + ["ref/net10.0/Extra.dll"], expected + ["runtimes/linux/lib/extra.dll"],
+                        expected[:-1] + ["other/SharpLink.Generator.dll"]):
+            with self.subTest(assets=invalid), self.assertRaisesRegex(ValueError, "layout"):
+                validate(sdk, invalid)
+
+    def test_packaged_metadata_rejects_changed_assembly_origin_target_grants_and_forwarders(self):
+        commit, digest = "a" * 40, "b" * 64
+        row = dict(Name="SharpLink.Hosting", Version="3.0.0.0", InformationalVersion=f"3.0.0+{commit}",
+                   ModuleVersionId="5e67b9c7-2c70-4188-8a1d-9911908932e0", Sha256=digest,
+                   TargetFramework=".NETCoreApp,Version=v10.0", Grants=["SharpLink.UnitTests"], Forwarders=[])
+
+        def check(actual):
+            TOOLS["validate_metadata"](actual, row["Name"], "net10.0", "3.0.0", commit, digest, row)
+
+        check(row)
+        for change in ({"ModuleVersionId": "3789a060-939c-4634-8077-dee18788265c"}, {"Sha256": "0" * 64},
+                       {"Name": "SharpLink.Server"}, {"TargetFramework": ".NETCoreApp,Version=v11.0"},
+                       {"InformationalVersion": "3.0.0+other"}, {"Forwarders": ["A -> B"]},
+                       {"Grants": []}, {"Grants": ["Other", "SharpLink.UnitTests"]}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check(row | change)
+
 
 if __name__ == "__main__":
     unittest.main()
