@@ -110,6 +110,20 @@ public class SharpLinkTimerArmRaceTests
             unaryProvider.ActiveTimerCount == 0 && !unarySource.Task.IsCompleted,
             "specialized wait uses remaining budget after disarmed timer creation");
 
+        // Consume the first receipt before a new wait starts, but leave its physical source alive.
+        var nextSource = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var nextDeadline = RpcDeadline.Create(TimeSpan.FromSeconds(5), unaryProvider);
+        var nextWait = SharpLinkTimer.WaitForUnaryInterceptorDeadlineAsync(
+            nextSource.Task, nextDeadline, unaryProvider).AsTask();
+        var late = new InvalidOperationException("late source");
+        unarySource.SetException(late);
+        Ensure(ReferenceEquals(await CaptureFailureAsync(unarySource.Task), late) &&
+            !nextWait.IsCompleted && unaryProvider.ActiveTimerCount == 1,
+            "the old source fault remains independently observable without completing the new wait");
+        nextSource.SetResult();
+        Ensure(await nextWait.WaitAsync(TimeSpan.FromSeconds(2)) && unaryProvider.ActiveTimerCount == 0,
+            "the next wait keeps its own outcome and releases its timer");
+
         var directProvider = new AdvancingOnFirstTimerTimeProvider(TimeSpan.FromSeconds(2));
         var directSource = new TaskCompletionSource<SharpLinkClientInvocationResult>(
             TaskCreationOptions.RunContinuationsAsynchronously);

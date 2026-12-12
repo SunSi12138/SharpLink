@@ -153,6 +153,7 @@ internal static partial class SharpLinkTimer
     // Race the two existing tasks directly rather than allocate a linked CTS
     // and a cancellable Task.WaitAsync proxy. WhenAny removes its registration
     // from the losing task; the caller still observes an abandoned invocation.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal static async ValueTask<bool> WaitForUnaryInterceptorDeadlineAsync(
         Task task,
         RpcDeadline deadline,
