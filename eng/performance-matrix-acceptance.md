@@ -413,3 +413,41 @@ for `tcp-named-stream-credit512`. With 128 or 512 samples P99.9 is the maximum, 
 evidence. The client window includes local drain; separate drain duration is unknown. OneWay
 rates do not supply latency (`not-measured`); other profiles are `unsupported` by this projection.
 No files are rewritten and the result remains smoke-only.
+
+### Static TCP runtime eligibility (separate smoke)
+
+From the repository root on Windows x64 with the pinned SDK, both runtimes and NativeAOT build
+prerequisites, choose one TFM and engine per invocation. Use a fresh output directory.
+
+```powershell
+$tfm = 'net10.0'  # or net11.0
+$engine = 'jit'   # or nativeaot
+$name = 'SharpLink.FeatureRuntimeSmoke'
+$root = "$PWD/test/$name"
+$project = "$root/$name.csproj"
+$out = (New-Item -Type Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid()))).FullName
+if ($engine -eq 'jit') {
+    dotnet build $project -c Release -f $tfm -p:PublishAot=false
+    $entry = "$root/bin/Release/$tfm/$name.dll"
+} else {
+    dotnet publish $project -c Release -f $tfm -r win-x64 -p:PublishAot=true
+    $entry = "$root/bin/Release/$tfm/win-x64/publish/$name.exe"
+}
+if ($LASTEXITCODE) { throw 'Build failed' }
+$sha = (Get-FileHash $entry -Algorithm SHA256).Hash
+foreach ($mode in 'off','on') {
+    $receipt = "$out/$tfm-$engine-$mode.json"
+    if ($engine -eq 'jit') { dotnet $entry $tfm $engine $mode $sha $receipt }
+    else { & $entry $tfm $engine $mode $sha $receipt }
+    if ($LASTEXITCODE) { throw "Failed: $mode" }
+    $receipt
+}
+```
+
+Each process runs both endpoints, using the benchmark's non-cancellable `AddAsync` contract at c1.
+Check the same generated IDs across reports and a stable client-observed session **within** each run.
+One warm-up, four checks and one reuse hit the handler six times. Only `sharplink.calls.duration`
+is selected: each side reports zero events when off or five when on, excluding warm-up. The digest
+identifies the loaded JIT DLL (not the apphost) or the published NativeAOT EXE.
+Normal shutdown does not prove physical owner drain. This is not a feature batch, cross-runtime
+pair, allocation or performance qualification.
