@@ -21,7 +21,7 @@
 
 ### Changed
 
-- **3.0 breaking change:** Create a contract-bound proxy with `CreateProxy` and call `PrepareAsync` before RPCs; this replaces `Get`, `GetWithMetadata` and the unbound channel. Rebuild both peers and generated assemblies together for wire minor 6 and generated API 5. See the [3.0 migration guide](doc/rpc-channel-3.0-migration.md).
+- **3.0 breaking change:** Create a contract-bound proxy with `CreateProxy` and call `PrepareAsync` before RPCs; this replaces `Get`, `GetWithMetadata` and the unbound channel. Rebuild both peers and generated assemblies together for wire minor/floor 5/5 and generated API 5 (exact identity `sharplink-3.0-api5-prepared-contract-v1`). Discard unpublished builds before regenerating all contracts, services and plugins. See the [3.0 migration guide](doc/rpc-channel-3.0-migration.md).
 
 - Client-streaming and duplex calls start producing input after publishing the request, without waiting for a per-call acknowledgement. Input remains flow-controlled and the server still must admit the call before delivering input to the service.
 
