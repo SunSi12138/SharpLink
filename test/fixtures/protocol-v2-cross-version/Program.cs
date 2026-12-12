@@ -49,11 +49,7 @@ public static class Program
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var builder = SharpLinkServerBuilder.Create()
-#if SHARPLINK_BASELINE
-            .UseTcp(0, IPAddress.Loopback.ToString());
-#else
             .UseTcp(0, IPAddress.Loopback);
-#endif
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         await using var server = builder.Build();
         await server.StartAsync(timeout.Token).ConfigureAwait(false);
