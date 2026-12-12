@@ -537,10 +537,51 @@ class FeatureMatrixTests(unittest.TestCase):
                 with self.subTest(cell=names[index]), self.assertRaises(ValueError):
                     feature_matrix.validate_raw(cell, bad)
 
+    def test_named_terminal_is_not_a_whole_stream_or_timed_success(self):
+        names = ["tcp-named-stream-credit512-deadline", "tcp-named-stream-credit512-cancel"]
+        for cell in feature_matrix.make_plan(Namespace(mode="allocation", feature_profile=names))["profiles"]:
+            _, report = self.named_allocation_raw()
+            cancel = cell["featureProfile"].endswith("-cancel")
+            report.update(featureProfile=cell["featureProfile"], controlWitness=dict(
+                terminalMetric="blocked-to-drain-terminal", deadlineMs=0 if cancel else 2000,
+                callerToken=cancel, sameSessionReused=True, measuredTerminals=6), windows=[])
+            for index, kind in enumerate(cell["windows"]):
+                held = kind != "control"
+                start = index * 100
+                size = 20 if kind == "terminal" else 50
+                row = dict(kind=kind, requestId=index + 1 if held else 0, issued=int(held), entered=int(held),
+                           pendingClientWaiters=2 if held else 0, waiterMask=6 if held else 0,
+                           preCreditSerializedBytes=0, preCreditSerializedWaiterCount=0,
+                           clientOutcome=("caller-cancelled" if cancel else "DeadlineExceeded") if held else "control",
+                           callerTokenMatched=held and cancel, serverOwnerMatched=held, serverTokenCancelled=held,
+                           serverReason=("RemoteCancel" if cancel else "DeadlineExceeded") if held else "None",
+                           sameSessionDrained=True)
+                for i, role in enumerate(("client", "server")):
+                    row[role] = dict(startAllocatedBytes=start, logicalAllocatedBytes=start + 2,
+                                     drainedAllocatedBytes=start + size + i)
+                report["windows"].append(row)
+            measured = feature_matrix.validate_raw(cell, report)
+            self.assertEqual({"client": 20, "server": 21}, measured["bytesPerTerminal"])
+            self.assertFalse(measured["controlSubtraction"])
+            for change in (lambda r: r["windows"].pop(), lambda r: r["controlWitness"].update(measuredTerminals=8),
+                           lambda r: r["windows"][3].update(requestId=1), lambda r: r["windows"][2].update(issued=1),
+                           lambda r: r["windows"][3].update(waiterMask=2), lambda r: r["windows"][3].update(entered=0),
+                           lambda r: r["windows"][3].update(serverReason="None"),
+                           lambda r: r["windows"][3].update(callerTokenMatched=not cancel),
+                           lambda r: r["windows"][3].update(serverOwnerMatched=False),
+                           lambda r: r["windows"][3].update(sameSessionDrained=False),
+                           lambda r: r["windows"][3]["client"].update(logicalAllocatedBytes=0),
+                           lambda r: r["windows"][3]["server"].update(startAllocatedBytes=0),
+                           lambda r: r["creditWitness"].update(sameSession=False)):
+                bad = deepcopy(report)
+                change(bad)
+                with self.subTest(case=cell["featureProfile"]), self.assertRaises(ValueError):
+                    feature_matrix.validate_raw(cell, bad)
+
     def test_named_timing_requires_controlled_calls_and_separate_terminal(self):
         names = ["tcp-named-stream-credit512-deadline", "tcp-named-stream-credit512-cancel"]
         alloc = feature_matrix.make_plan(Namespace(mode="allocation", feature_profile=names))
-        self.assertTrue(all(e["state"] == "not-run" for e in alloc["profiles"]))
+        self.assertTrue(all(e["denominator"] == "terminal" for e in alloc["profiles"]))
         for entry in feature_matrix.make_plan(Namespace(mode="performance", feature_profile=names))["profiles"]:
             _, raw = self.named_allocation_raw()
             cancel = entry["featureProfile"].endswith("-cancel")

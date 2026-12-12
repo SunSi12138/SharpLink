@@ -120,7 +120,17 @@ then complete a second held call with 256 items per direction on the original
 Session. To run just those two functional calls, invoke the benchmark executable
 with `--rpc-feature-named-credit witness <one-of-the-two-IDs> <new-report.json>`.
 An empty window list is expected in witness mode, not evidence for any timed cell.
-These two selections do not add allocation measurements.
+In **allocation** mode the same two IDs instead measure blocked-to-drain
+bytes per terminal, not success cost, bytes per item, or whole-flow allocation.
+After both named inputs stall at 512 B of credit on the same request and the
+server proves owner identity, each peer samples local allocation. Client logical
+end is its observed deadline/cancellation result; server logical end is its
+cooperative cancellation signal, not handler completion. Both sample again after
+physical drain. These totals include in-window IPC, observers, exception and
+drain work. Keep cold, warmup and four no-RPC controls separate; only six
+terminal calls contribute to each side's bytes per terminal. Do not subtract
+controls. The post-window 256-item-per-direction success must reuse the original
+session. No timing samples are taken.
 
 Named-credit IPC and RPC stages are bounded. Timeout or error kills and joins the peer; EOF releases the deliberate hold before server shutdown. Run the benchmark executable with `--rpc-feature-named-credit timeout-self-test` for the real child timeout-and-reap control.
 
