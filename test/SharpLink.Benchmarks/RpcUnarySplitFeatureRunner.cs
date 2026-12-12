@@ -23,7 +23,7 @@ internal static partial class RpcUnarySplitFeatureRunner
     private const string Entry = "--rpc-feature-unary-split";
     private const int ReuseKey = -1003;
 
-    private readonly record struct Cell(string Profile, bool Recovered, bool Timed, bool Resource)
+    private readonly record struct Cell(string Profile, bool Recovered, bool Timed, bool Resource, bool? CaptureScopes)
     {
         internal int Warmup => Timed || Resource ? 512 : 2;
         internal int Count => Timed || Resource ? 1024 : 4;
@@ -31,17 +31,24 @@ internal static partial class RpcUnarySplitFeatureRunner
         internal int Canary => Recovered ? RpcUnaryFeatureProbe.Canary : -1002;
         internal int Expected(int key) => Recovered ? (key + 17) * 3 : key;
 
-        internal static Cell Parse(string profile, string mode) => new(profile, profile switch
+        internal static Cell Parse(string profile, string mode)
         {
-            "tcp-unary-idempotent-off-split" => false,
-            "tcp-unary-idempotent-retry-deadline-typed-meter-recovered-split" => true,
-            _ => throw new ArgumentException("Unknown split Unary profile.")
-        }, mode switch
-        {
-            "performance" => true,
-            "witness" or "resource" => false,
-            _ => throw new ArgumentException("Expected performance, witness or resource.")
-        }, mode == "resource");
+            var recovered = profile switch
+            {
+                "tcp-unary-idempotent-off-split" => false,
+                "tcp-unary-idempotent-retry-deadline-typed-meter-recovered-split" => true,
+                _ => throw new ArgumentException("Unknown split Unary profile.")
+            };
+            var capture = RpcSplitScopeEvidence.Select(mode, recovered);
+            var timed = mode switch
+            {
+                "performance" => true,
+                "witness" or "resource" => false,
+                _ when capture.HasValue => false,
+                _ => throw new ArgumentException("Unknown split Unary mode.")
+            };
+            return new(profile, recovered, timed, mode == "resource", capture);
+        }
 
         internal RpcAllocationMeterWitness OpenMeter() => new(Recovered,
             typeof(IRpcUnaryFeatureProbe), nameof(IRpcUnaryFeatureProbe.RetryAsync), retryOutcomes: Recovered);
@@ -249,10 +256,37 @@ internal static partial class RpcUnarySplitFeatureRunner
         Send(output, Command.Stop);
         if (ReceiveGuid(input) != session)
             throw new InvalidOperationException("Split Unary server Session changed.");
+        RpcSplitScopeEvidence? scopes = null;
+        if (cell.CaptureScopes is { } capture)
+        {
+            scopes = ReadFrame<RpcSplitScopeEvidence>(input);
+            scopes.Verify(capture, cell.Warmup, cell.Count, remote.Attempts, remote.Unavailable);
+        }
         await peer.WaitForExitAsync(guard.Token).ConfigureAwait(false);
         if (peer.ExitCode != 0)
             throw new InvalidOperationException("Unary peer failed: " + await diagnostics.ConfigureAwait(false));
         guard.CancelAfter(Timeout.InfiniteTimeSpan);
+        if (scopes is not null)
+        {
+            // No application data, raw IDs, fingerprints or timing fields.
+            await using var evidence = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            await JsonSerializer.SerializeAsync(evidence, new
+            {
+                schemaVersion = 1,
+                mode = scopes.CaptureScopes ? RpcSplitScopeEvidence.On : RpcSplitScopeEvidence.Off,
+                warmupOperations = cell.Warmup,
+                logicalCompleted = cell.Count,
+                remote.VerifiedKeys,
+                remote.Attempts,
+                remote.Unavailable,
+                clientRetries = local.Retries,
+                clientTypedHits = clientHits,
+                serverTypedHits = remote.Hits,
+                scopes,
+                originalSessionDrainedAndReused = true
+            }, JsonOptions).ConfigureAwait(false);
+            return;
+        }
         var proof = new
         {
             schemaVersion = 1,
@@ -305,9 +339,14 @@ internal static partial class RpcUnarySplitFeatureRunner
         var hook = new Hook(true);
         var sb = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20));
+        using var scopes = cell.CaptureScopes is { } capture ? new RpcSplitLoggingWitness(capture) : null;
+        using var factory = scopes?.CreateFactory();
+        if (factory is not null)
+            sb.UseLoggerFactory(factory);
         sb.ReplaceService<IRpcUnaryFeatureProbe>(service);
         if (cell.Recovered)
-            sb.AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.Response<int>(hook));
+            sb.AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.Response<int>(scopes is null
+                ? hook : new RpcSplitScopeEvidence.Response(hook, scopes, cell.Canary, ReuseKey)));
         var port = ((IPEndPoint)sb.Transport!.LocalEndPoint!).Port;
         await using var server = (SharpLinkServer)sb.Build();
         await server.StartAsync().ConfigureAwait(false);
@@ -341,6 +380,8 @@ internal static partial class RpcUnarySplitFeatureRunner
                 connection.ActiveCalls == 0 && connection.CallCancellations.Count == 0 &&
                 connection.PreparedBindings.Snapshot().Users == 0 && connection.Session.QueuedSendBytes == 0 &&
                 connection.Session.HasPendingSendPumpIdleWait);
+            if (scopes is not null)
+                WaitUntil(() => scopes.RequestsDrained);
             var total = keys + controls;
             if (service.VerifiedKeys != keys || service.Attempts != cell.PerKey * total ||
                 service.Unavailable != (cell.PerKey - 1) * total || hook.Hits != (cell.PerKey - 1) * total)
@@ -361,6 +402,7 @@ internal static partial class RpcUnarySplitFeatureRunner
         var unavailable = service.Unavailable;
         var hits = hook.Hits;
         using var process = Process.GetCurrentProcess();
+        scopes?.BeginWindow(connection.Session.Id, cell.Count);
         // Own clock, from just before Begin acknowledgement until server-side drain.
         // Block on the pipe instead of polling the service for every handler entry.
         var cpu = cell.Timed ? process.TotalProcessorTime.Ticks : 0;
@@ -389,6 +431,7 @@ internal static partial class RpcUnarySplitFeatureRunner
         var result = new Result(session, Environment.Version.ToString(), service.VerifiedKeys - keys, service.Attempts - attempts,
             service.Unavailable - unavailable, hook.Hits - hits, hook.CanaryDeadlineTicks,
             new Side(cell.Timed ? Stopwatch.Frequency : null, elapsed, cpuTicks, local));
+        var window = scopes?.EndWindow(connection.Session.Id, result.Attempts);
         var bytes = JsonSerializer.SerializeToUtf8Bytes(result);
         SendInt(output, bytes.Length);
         output.Write(bytes);
@@ -399,5 +442,7 @@ internal static partial class RpcUnarySplitFeatureRunner
         cell.CheckMeter(meter.Capture().Since(before), cell.Count + 1, true);
         SendGuid(output, connection.VersionSessionIdentity);
         await server.StopAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        if (scopes is not null)
+            WriteFrame(output, RpcSplitScopeEvidence.Complete(scopes, window!.Value));
     }
 }
