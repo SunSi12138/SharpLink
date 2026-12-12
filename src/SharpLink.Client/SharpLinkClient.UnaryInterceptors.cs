@@ -64,8 +64,8 @@ internal sealed partial class SharpLinkClient
             {
                 invocation = InvokeConfiguredUnaryAsync(method, request, requestCodec, responseCodec, control,
                     cancellationToken, unaryLifetime);
-                // Consume the private timed frame even if its source won during launch.
-                if (CanUseTypedDeadline<TRequest, TResponse>(control.Deadline,
+                // Consume the private owner frame even if its source won during launch.
+                if (CanUseTypedOwner<TRequest, TResponse>(control.Deadline,
                     _runtimeContext.TimeProvider, cancellationToken, unaryLifetime))
                     return invocation.IsCompleted
                         ? AwaitLogicalInvocationAsync(invocation)
@@ -125,9 +125,11 @@ internal sealed partial class SharpLinkClient
         var deadline = deadlineEnforcedOutside ? default : control.Deadline;
         if (!deadline.HasValue && !cancellationToken.CanBeCanceled)
             return physical;
-        if (CanUseTypedDeadline<TRequest, TResponse>(deadline, clock, cancellationToken, lifetime) &&
+        if (!deadlineEnforcedOutside && CanUseTypedOwner<TRequest, TResponse>(deadline, clock, cancellationToken, lifetime) &&
             !physical.IsCompleted)
-            return WaitForDirectTypedUnaryAsync(physical, deadline, control.LogicalCall);
+            return deadline.HasValue
+                ? WaitForDirectTypedUnaryAsync(physical, deadline, control.LogicalCall)
+                : WaitForCancellableTypedUnaryAsync(physical, cancellationToken);
         // AsTask consumes the private receipt once. Its physical completion and any module
         // lease are independent of the caller's logical cancellation or timeout.
         return WaitForConfiguredUnaryAsync(physical.AsTask(), deadline, clock, control.LogicalCall, cancellationToken);
@@ -154,10 +156,11 @@ internal sealed partial class SharpLinkClient
 
     // Keep the shared stock independent of collectible closures, large payloads
     // and dynamic module leases. All other shapes retain the existing Task path.
-    private static bool CanUseTypedDeadline<TRequest, TResponse>(RpcDeadline deadline,
+    private static bool CanUseTypedOwner<TRequest, TResponse>(RpcDeadline deadline,
         TimeProvider clock, CancellationToken cancellationToken, UnaryModuleLifetime? lifetime)
-        => !cancellationToken.CanBeCanceled && lifetime is null &&
-            CanPoolUnaryInterceptorChain<TRequest, TResponse>(deadline, clock) &&
+        => lifetime is null && ReferenceEquals(clock, TimeProvider.System) &&
+            (deadline.HasValue ? !cancellationToken.CanBeCanceled : cancellationToken.CanBeCanceled) &&
+            !typeof(TRequest).IsCollectible && !typeof(TResponse).IsCollectible &&
             !RuntimeHelpers.IsReferenceOrContainsReferences<TResponse>() && Unsafe.SizeOf<TResponse>() <= 16;
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
@@ -170,6 +173,25 @@ internal sealed partial class SharpLinkClient
             return response;
         logical?.TryClaimDeadline();
         throw new SharpLinkException(SharpLinkErrorCode.DeadlineExceeded, "Request deadline exceeded.");
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private static async ValueTask<TResponse> WaitForCancellableTypedUnaryAsync<TResponse>(
+        ValueTask<TResponse> physical, CancellationToken cancellationToken)
+    {
+        using var race = UnaryInterceptorDeadlineRace.Rent(physical, default);
+        var ready = race.WaitForSourceOrCancellationAsync(cancellationToken, out var registration);
+        bool detached;
+        try { await ready.ConfigureAwait(false); }
+        finally
+        {
+            // A callback already running may still touch this lease. Never block
+            // on its exit and never return that owner to the shared stock.
+            detached = registration == default || registration.Unregister();
+        }
+        if (race.TryClaim(out var response, detached))
+            return response;
+        return await Task.FromCanceled<TResponse>(cancellationToken).ConfigureAwait(false);
     }
 
     private static async ValueTask<TResponse> WaitForConfiguredUnaryAsync<TResponse>(Task<TResponse> physical,

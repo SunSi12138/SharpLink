@@ -4,10 +4,10 @@ using System.Threading.Tasks.Sources;
 
 namespace SharpLink.Abstractions;
 
-// An owner for the pending timed Client Unary interceptor only. The original
+// An owner for a pending timed or caller-cancellable Client Unary interceptor. The original
 // ValueTask has one physical consumer: OnSourceCompleted. Logical readiness
 // does not cancel or consume the source. Only a successful logical claim with
-// a consumed source and detached deadline registration may reuse this owner.
+// a consumed source and detached registration may reuse this owner.
 // Overflow uses the R3 per-call timer and requires synchronous timer drain.
 // Expiry, source faults and incomplete timer disposal are one-shot fallbacks.
 internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSource
@@ -77,7 +77,7 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
             }
         }
 
-        internal ValueTask WaitForReadyAsync()
+        private void ObserveSource()
         {
             // Register the sole source observer before arming the timer, just as the
             // previous AsTask bridge did. A source may complete during registration.
@@ -87,7 +87,43 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
                 OnSourceCompleted();
             else
                 source.UnsafeOnCompleted(_sourceContinuation ??= OnSourceCompleted);
+        }
+
+        internal ValueTask WaitForReadyAsync()
+        {
+            ObserveSource();
             return ArmAndWait();
+        }
+
+        // Caller cancellation ends the outer wait, not the physical interceptor.
+        // Match Task.WaitAsync: an already completed source wins before a
+        // pre-cancelled token; after registration the first publisher wins.
+        internal ValueTask WaitForSourceOrCancellationAsync(CancellationToken token,
+            out CancellationTokenRegistration registration)
+        {
+            ObserveSource();
+            lock (_gate)
+            {
+                if (!_ready && token.IsCancellationRequested)
+                    PublishReadinessUnderGate();
+                if (_ready)
+                {
+                    registration = default;
+                    return new ValueTask(this, _readiness.Version);
+                }
+            }
+
+            registration = token.UnsafeRegister(static state => ((Receipt<T>)state!).CancelWait(), this);
+            return new ValueTask(this, _readiness.Version);
+        }
+
+        private void CancelWait()
+        {
+            lock (_gate)
+            {
+                if (!_closed && !_ready)
+                    PublishReadinessUnderGate();
+            }
         }
 
         private void OnSourceCompleted()
@@ -103,9 +139,9 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
 
             lock (_gate)
             {
-                // Still consume a late success, fault or cancellation. Nothing
-                // from an abandoned source can revive the logical invocation.
-                if (_closed)
+                // Cancellation may have won before the logical waiter resumes.
+                // Still consume the late source, but never replace the winner.
+                if (_closed || (_ready && !_deadline.HasValue))
                     return;
                 _result = result;
                 _failure = failure;
@@ -116,7 +152,7 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
             // consumer may dispose and rent the owner immediately after it exits.
         }
 
-        internal bool TryClaim(out T result)
+        internal bool TryClaim(out T result, bool canReuse = true)
         {
             Exception? failure;
             lock (_gate)
@@ -129,7 +165,7 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
 
                 result = _result;
                 failure = _failure;
-                _successfulClaim = failure is null;
+                _successfulClaim = canReuse && failure is null;
             }
             if (failure is not null)
                 ExceptionDispatchInfo.Throw(failure);

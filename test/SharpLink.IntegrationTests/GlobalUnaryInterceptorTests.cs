@@ -97,6 +97,13 @@ public sealed partial class GlobalUnaryInterceptorTests
     [Arguments(true)]
     public async Task PendingUnaryKeepsSingleConsumptionWhenItsLeaseIsReused(bool cancel)
     {
+        await VerifyPendingLeaseAsync(cancel, withToken: cancel);
+        if (!cancel)
+            await VerifyPendingLeaseAsync(cancel: false, withToken: true);
+    }
+
+    private static async Task VerifyPendingLeaseAsync(bool cancel, bool withToken)
+    {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var caller = new CancellationTokenSource();
         var source = new PendingReply();
@@ -113,7 +120,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         var prepared = client.CreateProxy<IGlobalUnaryProbe>();
         await prepared.PrepareAsync(TimeSpan.FromSeconds(5), guard.Token);
 
-        var pending = prepared.Service.EchoAsync(7, cancellationToken: cancel ? caller.Token : default);
+        var pending = prepared.Service.EchoAsync(7, cancellationToken: withToken ? caller.Token : default);
         try
         {
             Check(capture.Ambient.Value == 0, "the stage does not change the caller's ambient context");
@@ -137,9 +144,12 @@ public sealed partial class GlobalUnaryInterceptorTests
 
         // Keep the first successful receipt unread while new calls use the same generated path.
         for (var i = 1; i <= 16; i++)
-            Check(await prepared.Service.EchoAsync(i) == i, "later invocations get only their own results");
+            Check(await prepared.Service.EchoAsync(i, withToken && !cancel ? caller.Token : default) == i,
+                "later invocations get only their own results");
         Check(((ISharpLinkClientDrainInspector)client).ActiveCallCount == 0,
             "physical and logical cleanup do not wait for the caller to read the earlier result");
+        if (withToken && !cancel)
+            caller.Cancel(); // The unread successful result was already published.
         if (!cancel)
             Check(await pending == 17, "the previous receipt remains valid after the next calls");
         Check(source.Consumptions == 1, "the original pending source is consumed once, including after cancellation");

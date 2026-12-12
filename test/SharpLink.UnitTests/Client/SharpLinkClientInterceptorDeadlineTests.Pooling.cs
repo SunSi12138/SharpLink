@@ -298,6 +298,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
         await VerifySharedSchedulerOverflowAsync(1);
         await VerifySharedSchedulerOverflowAsync(2);
         await VerifyMixedDeadlineOwnersAsync();
+        await VerifyCancellableOwnersAsync();
     }
 
     private static async Task VerifySharedSchedulerOverflowAsync(int shardCount)
@@ -342,6 +343,113 @@ public partial class SharpLinkClientInterceptorDeadlineTests
         Ensure(clock.ActiveTimerCount == shardCount, "the overflow timer is disposed and all shared timers remain");
         scheduler.Dispose();
         Ensure(clock.ActiveTimerCount == 0, "the drained shared timer is released");
+    }
+
+    private static async Task VerifyCancellableOwnersAsync()
+    {
+        var clock = new ManualTimeProvider();
+        var pool = new UnaryInterceptorDeadlineRace.RetainedPool(clock);
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        var done = pool.RentTyped(new ValueTask<int>(17), default);
+        await done.WaitForSourceOrCancellationAsync(cancelled.Token, out var registration);
+        Ensure(registration == default && done.TryClaim(out var value) && value == 17,
+            "a completed physical source precedes an already-cancelled token");
+        done.Dispose();
+
+        var late = new PendingShortCircuitInterceptor(sourceBacked: true);
+        var abandoned = pool.Rent(late.CreateInvocation(), default);
+        await abandoned.WaitForSourceOrCancellationAsync(cancelled.Token, out registration);
+        Ensure(registration == default && !abandoned.TryClaim(out _) && late.Consumptions == 0,
+            "pre-cancellation of a pending wait leaves the physical source with its observer");
+        abandoned.Dispose();
+        late.Publish(1, new InvalidOperationException("late fault"), default);
+        await late.Consumed.WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(late.Consumptions == 1, "late errors are observed once after logical disposal");
+
+        // A physical error already published before caller cancellation keeps its
+        // original instance, including an OCE that carries a different token.
+        foreach (var failure in new Exception[] { new InvalidOperationException(), new OperationCanceledException(cancelled.Token) })
+        {
+            using var outer = new CancellationTokenSource();
+            var source = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var failed = pool.RentTyped(new ValueTask<int>(source.Task), default);
+            var ready = failed.WaitForSourceOrCancellationAsync(outer.Token, out var binding);
+            source.SetException(failure);
+            await ready.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            outer.Cancel();
+            var detached = binding.Unregister();
+            try
+            {
+                failed.TryClaim(out _, detached);
+                throw new InvalidOperationException("caller cancellation replaced an already published source error");
+            }
+            catch (Exception error) when (ReferenceEquals(error, failure)) { }
+        }
+
+        const int count = UnaryInterceptorDeadlineRace.RetainedPool.Capacity + 2;
+        var owners = new UnaryInterceptorDeadlineRace.Receipt<int>[count];
+        var sources = new TaskCompletionSource<int>[count];
+        var bindings = new CancellationTokenRegistration[count];
+        var waits = new Task[count];
+        using var previous = new CancellationTokenSource();
+        using var racing = new CancellationTokenSource();
+        using var following = new CancellationTokenSource();
+        var stock = new HashSet<UnaryInterceptorDeadlineRace>();
+        for (var wave = 0; wave < 4; wave++)
+        {
+            var token = wave == 0 ? previous.Token : wave == 1 ? racing.Token : following.Token;
+            var hits = 0;
+            for (var i = 0; i < count; i++)
+            {
+                sources[i] = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                owners[i] = pool.RentTyped(new ValueTask<int>(sources[i].Task), default);
+                if (stock.Contains(owners[i])) hits++;
+                waits[i] = owners[i].WaitForSourceOrCancellationAsync(token, out bindings[i]).AsTask();
+                Ensure(!waits[i].IsCompleted, "all scalar registrations are live before publication");
+            }
+
+            if (wave == 1)
+            {
+                Ensure(hits == UnaryInterceptorDeadlineRace.RetainedPool.Capacity, "exactly the bounded successful stock is reusable");
+                previous.Cancel();
+                foreach (var wait in waits)
+                    Ensure(!wait.IsCompleted, "old tokens cannot complete the next owner generation");
+                sources[0].SetResult(0);
+                await waits[0].WaitAsync(TimeSpan.FromSeconds(5));
+                await Task.WhenAll(Task.Run(() => racing.Cancel()), Task.Run(() =>
+                {
+                    for (var i = 1; i < count - 1; i++) sources[i].SetResult(i);
+                }));
+                // Let the last physical source finish only after cancellation won.
+                sources[^1].SetResult(count - 1);
+            }
+            else
+            {
+                if (wave == 2)
+                    Ensure(hits == 0, "unconfirmed callback retirement cannot allow cross-generation reuse");
+                if (wave == 3)
+                    Ensure(hits == UnaryInterceptorDeadlineRace.RetainedPool.Capacity, "races do not consume any stock capacity");
+                for (var i = 0; i < count; i++) sources[i].SetResult(i);
+            }
+
+            await Task.WhenAll(waits).WaitAsync(TimeSpan.FromSeconds(5));
+            stock.Clear();
+            for (var i = 0; i < count; i++)
+            {
+                var detached = bindings[i].Unregister();
+                Ensure(detached == (wave != 1), "successful registrations detach; racing callbacks have already run");
+                var claimed = owners[i].TryClaim(out value, detached);
+                if (claimed) Ensure(value == i, "a successful physical claim retains its own value");
+                if (wave != 1 || i == 0)
+                    Ensure(claimed, "later cancellation cannot override a successful claim");
+                if (wave == 1 && i == count - 1)
+                    Ensure(!claimed, "late success cannot reverse a cancellation");
+                Ensure(stock.Add(owners[i]), "each concurrent rental must be unique");
+                owners[i].Dispose();
+            }
+        }
+        Ensure(clock.CreatedTimerCount == 0, "a caller-only wait must not arm any timer");
     }
 
     private static async Task VerifyMixedDeadlineOwnersAsync()
