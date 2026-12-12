@@ -98,5 +98,5 @@ Tier0 RPC6541→6234 bytes/frame0x7F0→0x7E0 but grew FullOpts RPC0x528→0x568
 PGO0x7A8→0x7E8. These mixed results are not throughput regressions or improvements
 by themselves, and none establishes the strict unchanged-ordinary-work criterion.
 Those prototype patches/listings are retained locally, not represented as shipped
-production or publicly replayable evidence. The checked-in paired numeric results
+production or publicly replayable evidence. The archived paired numeric results
 belong only to the combined-capture source actually proposed here.
