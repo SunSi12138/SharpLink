@@ -129,3 +129,14 @@ python3 eng/feature-matrix.py --mode allocation --output artifacts/perf/retry-01
 这三格固定同一个幂等 `RetryAsync(int)`、net10.0 JIT、TCP loopback、单连接 c1、5 秒正期限、双端 Typed 响应钩和真实 Meter。最多尝试两次，不退避。窗外激活调用均首败次成；**窗内**分别为首成、首个 Unavailable 后成功、连续两个 Unavailable 后停止。每个逻辑请求使用唯一递增正整数，服务端按进入顺序检查每键 1/2/2 次；client.attempts 和 client.retries 只佐证策略，不能替代实际到达。
 
 原始报告中 logicalCompleted 只计成功，retryOutcome.logicalTerminals 包含成功与耗尽。每 N 个请求，服务端分别收到 N/2N/2N 次，Unavailable 次数为 0/N/2N；客户端最终失败数为 0/0/N。两端响应钩各执行 N/N/0 次。Meter 的 duration 只计 Ok，unavailableDuration 和 failedUnavailable 分列异常，零值可省略。四个业务窗与四个空对照均检查原会话物理排空；每窗收据分别用排空原始字节除以逻辑终态数和实际物理尝试数，空对照不扣减。两端同进程总量（含异常处理和 Meter），不是分侧值或正式性能结论。
+
+### Admission 排队已满（仅 allocation）
+
+~~~sh
+python3 eng/feature-matrix.py --mode allocation --output artifacts/perf/queue-full-01 \
+  --feature-profile tcp-unary-admission-queue-full
+~~~
+
+TCP loopback、.NET 10 JIT、双端同进程；固定一条已持有许可的请求和一条已占满队列的请求，逐个发出额外请求。每个拒绝必须同时满足 ResourceExhausted、AdmissionQueue 和 queue/queue_count；同样的详情码但 queue_bytes 不计入。前后均须在原会话看到 1 个许可、1 个排队项、正且不变的排队字节数、1 个原生等待者、2 个挂起调用。拒绝窗内业务入口增量为零。
+
+先预热 8 次拒绝，再以 16/64/64/16 次运行，配相同占位的空对照。B/拒绝只用占位就绪到最后一次拒绝后仍保持占位时的字节增量除以实际拒绝数。另列建立占位、释放两次调用并排空、原会话成功恢复一次并排空的成本。空对照不扣减，不测吞吐或延迟。

@@ -78,6 +78,13 @@
       "adapter": "admission-compression",
       "case": "admission-queued"
     },
+    "tcp-unary-admission-queue-full": {
+      "families": [
+        "F06"
+      ],
+      "adapter": "admission-compression",
+      "case": "admission-queue-full"
+    },
     "tcp-unary-zstd-below-threshold": {
       "families": [
         "F07"

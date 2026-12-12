@@ -100,12 +100,16 @@ internal static class RpcAdmissionCompressionFeatureRunner
         {
             "tcp-unary-admission-immediate" => Scenario.AdmissionImmediate,
             "tcp-unary-admission-queued" => Scenario.AdmissionQueued,
+            "tcp-unary-admission-queue-full" => Scenario.AdmissionQueueFull,
             "tcp-unary-zstd-below-threshold" => Scenario.ZstdBelow,
             "tcp-unary-zstd-compressed" => Scenario.ZstdCompressed,
             _ => throw new ArgumentException("Invalid Admission/Compression feature profile.")
         };
-        var queued = scenario == Scenario.AdmissionQueued;
-        var admission = scenario is Scenario.AdmissionImmediate or Scenario.AdmissionQueued;
+        var full = scenario == Scenario.AdmissionQueueFull;
+        if (full && mode != "allocation")
+            throw new ArgumentException("Full admission queue evidence is allocation-only.");
+        var queued = full || scenario == Scenario.AdmissionQueued;
+        var admission = queued || scenario == Scenario.AdmissionImmediate;
         var compressed = scenario == Scenario.ZstdCompressed;
         var allocation = mode == "allocation";
         var service = admission ? new FeatureAdmissionUnaryService() : null;
@@ -230,13 +234,26 @@ internal static class RpcAdmissionCompressionFeatureRunner
             clientProvider?.Attempts ?? 0, clientProvider?.CompletedCompress ?? 0, serverProvider?.Decoded ?? 0,
             serverProvider?.Attempts ?? 0, clientProvider?.Decoded ?? 0);
 
-        for (var i = 0; i < (queued ? 12 : 64); i++)
-            _ = await PerformAsync(time: false).ConfigureAwait(false);
+        if (full)
+            _ = await FullWindowAsync("rpc", 8).ConfigureAwait(false);
+        else
+            for (var i = 0; i < (queued ? 12 : 64); i++)
+                _ = await PerformAsync(time: false).ConfigureAwait(false);
         WaitUntilDrained();
 
         using var process = Process.GetCurrentProcess();
         var rows = new List<Sample>();
-        if (allocation)
+        List<FullWindow>? fullRows = null;
+        if (full)
+        {
+            fullRows = new();
+            foreach (var count in new[] { 16, 64, 64, 16 })
+            {
+                fullRows.Add(await FullWindowAsync("harness", count).ConfigureAwait(false));
+                fullRows.Add(await FullWindowAsync("rpc", count).ConfigureAwait(false));
+            }
+        }
+        else if (allocation)
         {
             for (var round = 0; round < 2; round++)
             {
@@ -263,13 +280,13 @@ internal static class RpcAdmissionCompressionFeatureRunner
             configuration = "Release",
             runtimePatch = Environment.Version.ToString(),
             jit = true,
-            concurrency = queued ? 2 : 1,
+            concurrency = full ? 3 : queued ? 2 : 1,
             physicalSession = observed.PhysicalSessionId,
             accounting = "client-server-process-total",
-            latencyKind = queued ? "queued-follower" : "rpc-caller",
+            latencyKind = full ? "not-timed" : queued ? "queued-follower" : "rpc-caller",
             frequency = Stopwatch.Frequency,
             activation,
-            samples = rows
+            samples = (object?)fullRows ?? rows
         }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, WriteIndented = true }).ConfigureAwait(false);
 
         async ValueTask<long> PerformAsync(bool time)
@@ -299,7 +316,30 @@ internal static class RpcAdmissionCompressionFeatureRunner
                 throw new InvalidOperationException("Zstd RPC did not echo the exact bytes.");
         }
 
-        async ValueTask<long> DoQueuedAsync(int key, bool time, bool forceTimeoutTest = false)
+        async Task<FullWindow> FullWindowAsync(string kind, int count)
+        {
+            WaitUntilDrained();
+            var row = new FullWindow(kind, count);
+            var entries = service!.OrdinaryEntries;
+            row.SetupStart = GC.GetTotalAllocatedBytes(true);
+            _ = await DoQueuedAsync(++next, time: false, window: row).ConfigureAwait(false);
+            WaitUntilDrained();
+            row.PairDrained = GC.GetTotalAllocatedBytes(true);
+            row.FollowerEntries = service.OrdinaryEntries - entries;
+            var recovery = ++next;
+            if (row.FollowerEntries != 1 ||
+                await admissionRpc!.RunAsync(recovery).AsTask().WaitAsync(s_deadline).ConfigureAwait(false) != recovery)
+                throw new InvalidOperationException("Admission pair or recovery failed after saturation.");
+            WaitUntilDrained();
+            row.RecoveryDrained = GC.GetTotalAllocatedBytes(true);
+            row.RecoveryEntries = service.OrdinaryEntries - entries - row.FollowerEntries;
+            if (row.RecoveryEntries != 1)
+                throw new InvalidOperationException("Expected exactly one recovery call.");
+            row.SameSessionDrained = true;
+            return row;
+        }
+
+        async ValueTask<long> DoQueuedAsync(int key, bool time, bool forceTimeoutTest = false, FullWindow? window = null)
         {
             var hold = service!.Arm();
             Task<int>? holder = null;
@@ -324,6 +364,63 @@ internal static class RpcAdmissionCompressionFeatureRunner
                 if (!SameSession() || holder.IsCompleted || follower.IsCompleted || service.OrdinaryEntries != before ||
                     !HasQueueCharge() || limiter.WaitingCount != 1 || admissionKernel.ActivePermits != 1)
                     throw new InvalidOperationException("The original follower did not enter the native concurrency wait queue.");
+                if (window is not null)
+                {
+                    window.Before = HeldState();
+                    window.RejectionStart = GC.GetTotalAllocatedBytes(true);
+                    for (var i = 0; i < window.RequestedIterations; i++)
+                    {
+                        if (window.Kind == "harness")
+                        {
+                            GC.KeepAlive(client);
+                            continue;
+                        }
+                        var requestKey = ++next;
+                        if (i == 0)
+                            window.FirstKey = requestKey;
+                        window.LastKey = requestKey;
+                        try
+                        {
+                            _ = await admissionRpc.RunAsync(requestKey).ConfigureAwait(false);
+                            throw new InvalidOperationException("A full admission queue accepted a new call.");
+                        }
+                        catch (SharpLinkException ex) when (ex.Code == SharpLinkErrorCode.ResourceExhausted &&
+                            ex.DetailCode == SharpLinkErrorDetails.ResourceExhausted.AdmissionQueue &&
+                            ex.Message == "Server admission rejected the call (admission_queue; queue/queue_count).")
+                        {
+                            window.WireCode = ex.Code;
+                            window.WireDetail = ex.DetailCode;
+                            window.WireMessage = ex.Message;
+                            window.Rejected++;
+                        }
+                    }
+                    window.LogicalEnd = GC.GetTotalAllocatedBytes(true);
+                    window.After = HeldState();
+                    window.HeldEnd = GC.GetTotalAllocatedBytes(true);
+                    window.BusinessEntries = service.OrdinaryEntries - before;
+                    if (window.Before != window.After || window.BusinessEntries != 0 ||
+                        window.Rejected != (window.Kind == "rpc" ? window.RequestedIterations : 0))
+                        throw new InvalidOperationException("The rejected calls disturbed the held pair.");
+
+                    QueueState HeldState()
+                    {
+                        var began = Stopwatch.GetTimestamp();
+                        var spin = new SpinWait();
+                        while (SameSession() && !holder.IsCompleted && !follower.IsCompleted &&
+                            admissionKernel.ActivePermits == 1 && HasQueueCharge() && limiter.WaitingCount == 1)
+                        {
+                            if (originalClient.PendingCalls.ActiveCount == 2 &&
+                                originalClient.Session.QueuedSendBytes == 0 && originalClient.Session.HasPendingSendPumpIdleWait &&
+                                originalServer.Session.QueuedSendBytes == 0 && originalServer.Session.HasPendingSendPumpIdleWait)
+                                return new(admissionKernel.ActivePermits, admissionKernel.QueuedCalls,
+                                    admissionKernel.QueuedBytes, limiter.WaitingCount, originalClient.PendingCalls.ActiveCount);
+                            if (Stopwatch.GetElapsedTime(began) > s_deadline)
+                                throw new TimeoutException("The saturated admission Session did not settle.");
+                            spin.SpinOnce();
+                        }
+                        throw new InvalidOperationException("Lost original holder, follower or queue charge.");
+                    }
+                }
                 if (forceTimeoutTest)
                 {
                     try { _ = await follower.WaitAsync(TimeSpan.FromMilliseconds(50)).ConfigureAwait(false); }
@@ -468,7 +565,37 @@ internal static class RpcAdmissionCompressionFeatureRunner
     private sealed class ExpectedAdmissionTimeout(TimeoutException cause)
         : TimeoutException("Confirmed held admission follower timeout.", cause);
 
-    private enum Scenario { AdmissionImmediate, AdmissionQueued, ZstdBelow, ZstdCompressed }
+    private enum Scenario { AdmissionImmediate, AdmissionQueued, AdmissionQueueFull, ZstdBelow, ZstdCompressed }
+
+    private readonly record struct QueueState(int ActivePermits, int QueuedCalls, long QueuedBytes,
+        int NativeWaiters, int PendingCalls);
+
+    // Both original calls stay in flight until HeldEnd. Never charge their release or
+    // the extra recovery RPC to a queue rejection.
+    private sealed class FullWindow(string kind, int requested)
+    {
+        public string Kind { get; } = kind;
+        public int RequestedIterations { get; } = requested;
+        public int FirstKey { get; set; }
+        public int LastKey { get; set; }
+        public int Rejected { get; set; }
+        public SharpLinkErrorCode WireCode { get; set; }
+        public ushort WireDetail { get; set; }
+        public string? WireMessage { get; set; }
+        public int BusinessEntries { get; set; }
+        public QueueState Before { get; set; }
+        public QueueState After { get; set; }
+        public int FollowerEntries { get; set; }
+        public int RecoveryEntries { get; set; }
+        public bool SameSessionDrained { get; set; }
+        public long SetupStart { get; set; }
+        public long RejectionStart { get; set; }
+        public long LogicalEnd { get; set; }
+        public long HeldEnd { get; set; }
+        public long PairDrained { get; set; }
+        public long RecoveryDrained { get; set; }
+    }
+
     private sealed record Activation(bool SameSessionDrained, int AdmissionPermits, int QueuedFollowers, int NativeWaiters,
         string? Provider, int PayloadBytes, int RequestThreshold, int ClientCompressAttempts,
         int ClientCompressProduced, int ServerDecoded, int ServerCompressAttempts, int ClientDecoded);

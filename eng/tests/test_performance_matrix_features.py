@@ -492,6 +492,54 @@ class FeatureMatrixTests(unittest.TestCase):
                                            serverDecoded=witness["requestCompressed"], serverCompressAttempts=0,
                                            clientDecoded=0))
 
+    def test_full_queue_only_charges_real_rejections_on_the_held_pair(self):
+        entry, raw = self.admission_compression_raw("admission-queue-full")
+        timing = feature_matrix.make_plan(Namespace(mode="performance", feature_profile=[entry["featureProfile"]]))
+        self.assertEqual("not-run", timing["profiles"][0]["state"])
+        self.assertEqual(3, entry["concurrency"])
+        self.assertEqual(["F06"], entry["families"])
+        raw["samples"] = []
+        state = dict(activePermits=1, queuedCalls=1, queuedBytes=4, nativeWaiters=1, pendingCalls=2)
+        for i, (kind, requested) in enumerate(entry["windows"]):
+            n = requested if kind == "rpc" else 0
+            first = 100 * i if n else 0
+            start = 1000 * i + 100
+            raw["samples"].append(dict(
+                kind=kind, requestedIterations=requested, rejected=n, firstKey=first, lastKey=first + n - 1 if n else 0,
+                wireCode=9 if n else 0, wireDetail=4 if n else 0,
+                wireMessage="Server admission rejected the call (admission_queue; queue/queue_count)." if n else None,
+                businessEntries=0, followerEntries=1, recoveryEntries=1, sameSessionDrained=True,
+                before=state.copy(), after=state.copy(), setupStart=start - 100, rejectionStart=start,
+                logicalEnd=start + n, heldEnd=start + 2 * n, pairDrained=start + 300, recoveryDrained=start + 400))
+        receipt = feature_matrix.validate_raw(entry, raw)["windows"]
+        self.assertNotIn("bytesPerRejection", receipt[0])
+        self.assertEqual(2, receipt[1]["bytesPerRejection"])
+        self.assertEqual(100, receipt[1]["setupBytes"])
+        self.assertEqual(268, receipt[1]["pairReleaseAndDrainBytes"])
+        self.assertEqual(100, receipt[1]["recoveryAndDrainBytes"])
+        for corrupt in (
+            lambda rows: rows[1].update(wireCode=10),
+            lambda rows: rows[1].update(wireDetail=1),
+            lambda rows: rows[1].update(wireMessage="Server admission rejected the call (admission_queue; queue/queue_bytes)."),
+            lambda rows: rows[1].update(businessEntries=1),
+            lambda rows: rows[1].update(rejected=18),
+            lambda rows: rows[1].update(followerEntries=0),
+            lambda rows: rows[1].update(recoveryEntries=0),
+            lambda rows: rows[1].update(sameSessionDrained=False),
+            lambda rows: rows[1].update(heldEnd=1000),
+            lambda rows: rows[3].update(firstKey=100, lastKey=163),
+            lambda rows: rows[1]["before"].update(queuedBytes=0),
+            lambda rows: rows[0]["after"].update(queuedBytes=8),
+            lambda rows: rows[1]["after"].update(nativeWaiters=0),
+            lambda rows: rows[1]["before"].update(pendingCalls=1),
+            lambda rows: rows[0].update(rejected=1),
+            lambda rows: rows.pop(),
+        ):
+            bad = deepcopy(raw)
+            corrupt(bad["samples"])
+            with self.assertRaises(ValueError):
+                feature_matrix.validate_raw(entry, bad)
+
     def test_admission_compression_modes_have_explicit_counts_and_threshold(self):
         for case in ("admission-immediate", "admission-queued", "zstd-below-threshold", "zstd-compressed"):
             entry, raw = self.admission_compression_raw(case)
