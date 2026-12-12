@@ -220,3 +220,33 @@ control and an injected-tail positive control. Report **whole process** bytes
 (client plus server), not per-side allocations. A valid sample may be nonzero:
 keep raw windows, strict-zero status, and runtime/OS labels. Do not compare
 absolute numbers across different hosts. No performance or release verdict.
+
+### Verify a frozen feature selection across batches
+
+Before collecting any results, freeze the approved **IDs and mode**, not the union of reports.
+Generate the expected plan with the existing entry point. For example (Bash, UTF-8, outside the checkout):
+
+```bash
+plan() { SHARPLINK_MATRIX_PLAN_ONLY=1 python3 eng/feature-matrix.py --mode allocation "$@"; }
+plan --feature-profile tcp-oneway-plain --feature-profile tcp-ack-plain > "$out/expected.json"
+plan --feature-profile tcp-oneway-plain > "$out/first.json"
+plan --feature-profile tcp-ack-plain > "$out/second.json"
+python3 eng/verify-feature-batches.py --expected "$out/expected.json" \
+  --plan "$out/first.json" --plan "$out/second.json"
+```
+
+After the independent runs, use their original directories and the trusted full checkout SHA and
+per-build lowercase DLL SHA-256 from outside the reports. No benchmark is launched by either check.
+
+```bash
+python3 eng/verify-feature-batches.py --expected "$out/expected.json" --commit "$frozen_sha" \
+  --batch "$out/first" "$first_dll_sha256" --batch "$out/second" "$second_dll_sha256"
+```
+
+Run the verifier from the same revision with identical manifest bytes. Include UDS only for
+Linux/macOS workers and verify such a combined selection on Linux/macOS. The approved IDs must be
+executable in that mode. Keep unsupported cases and failed attempts in the release ledger, not as
+successful receipts. Verify allocation and timing separately; neither mode implies the other.
+Missing, repeated or unexpected IDs, mismatched plans, dirty or different checkouts, invalid
+summaries, changed raw bytes or non-reproducible measurements fail. This checks smoke evidence
+consistency, **not** build provenance, qualification, strict zero allocation or release readiness.
