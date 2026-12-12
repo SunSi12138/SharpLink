@@ -2,7 +2,7 @@ namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
 {
-    private async Task AwaitOneWayDispatchAsync(
+    private Task AwaitOneWayDispatchAsync(
         ValueTask invokeTask,
         ServerCallCancellationState callState,
         long requestId,
@@ -12,7 +12,29 @@ internal sealed partial class SharpLinkServer
         RpcSession session,
         RpcMethodDescriptor method,
         CancellationToken cancellationToken,
-        ServerRequestPermit requestPermit)
+        ServerDispatchPermit requestPermit)
+        => requestPermit.HeapOwner is { } heapOwner
+            ? AwaitOneWayDispatchCoreAsync(
+                invokeTask, callState, requestId, requestCancellationMap, connection,
+                callContext, session, method, cancellationToken, heapOwner)
+            : AwaitOneWayDispatchCoreAsync(
+                invokeTask, callState, requestId, requestCancellationMap, connection,
+                callContext, session, method, cancellationToken, requestPermit);
+
+    // Keep heap-backed suspensions at one permit reference. Inline rentals
+    // retain their connection and exact generation until the handler finishes.
+    private async Task AwaitOneWayDispatchCoreAsync<TOwner>(
+        ValueTask invokeTask,
+        ServerCallCancellationState callState,
+        long requestId,
+        StripedLongMap<ServerCallCancellationState> requestCancellationMap,
+        ServerConnectionState connection,
+        SharpLinkCallContextSnapshot callContext,
+        RpcSession session,
+        RpcMethodDescriptor method,
+        CancellationToken cancellationToken,
+        TOwner requestPermit)
+        where TOwner : IDispatchPermitCarrier
     {
         try
         {
@@ -42,7 +64,7 @@ internal sealed partial class SharpLinkServer
                 requestId,
                 requestCancellationMap,
                 connection,
-                requestPermit);
+                requestPermit.AsDispatchPermit());
         }
     }
 }

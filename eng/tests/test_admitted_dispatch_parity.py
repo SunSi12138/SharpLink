@@ -3,7 +3,7 @@
 Immediate dispatch retains its own preparation/admission guards. Both paths
 must perform identical resource work after reserving the server call. The
 immediate path records early input at pre-decode state creation, and only reuses
-plain unary permits when no admission program is captured.
+plain dispatch permits when no admission program is captured.
 """
 from pathlib import Path
 import re
@@ -21,7 +21,7 @@ def method(source: str, name: str) -> str:
     return source[start:end]
 
 
-def resource_skeleton(source: str, name: str, start: str = '            var admission = TryReserveCall') -> str:
+def resource_skeleton(source: str, name: str, start: str = '            var admission = _callAdmission.TryReserveDispatchCall(') -> str:
     body = method(source, name)
     return body[body.index(start):]
 
@@ -45,6 +45,11 @@ class AdmittedDispatchParityTests(unittest.TestCase):
                       method(detached, 'DispatchRpcWithPersistentDecodeAsync'))
 
     def test_one_way_resource_skeleton(self):
+        queued = (SERVER / 'SharpLinkServer.AdmittedOneWayDispatch.cs').read_text()
+        self.assertIn('            const bool reusePlainPermit = false;\n'
+                      '            var admission = _callAdmission.TryReserveDispatchCall(\n'
+                      '                connection, mayDecode: isCompressed, reusePlainPermit, out var requestOwner);',
+                      method(queued, 'DispatchAdmittedOneWayRpc'))
         self.assert_pair('AdmissionDispatch', 'AdmittedOneWayDispatch', 'DispatchOneWayRpc')
 
     def test_rpc_resource_skeleton(self):

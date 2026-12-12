@@ -194,8 +194,14 @@ internal sealed partial class SharpLinkServer
                 return ValueTask.CompletedTask;
             }
 
-            var admission = TryReserveCall(connection, mayDecode: isCompressed, out var requestPermit);
-            if (admission != ServerCallAdmissionResult.Acquired || requestPermit is null)
+            // Share the existing Unary slots only on direct, plain OneWay dispatch.
+            // A busy cache still falls back to a normal, capacity-counted heap permit.
+            var reusePlainPermit = admissionProgram is null && admittedCallState is null &&
+                !isCompressed && !isCancellable && !request.RpcDeadline.HasValue &&
+                !moduleCancellation.CanBeCanceled && descriptor.ClientStreamCount == 0;
+            var admission = _callAdmission.TryReserveDispatchCall(
+                connection, mayDecode: isCompressed, reusePlainPermit, out var requestOwner);
+            if (admission != ServerCallAdmissionResult.Acquired)
             {
                 DrainRejectedOneWayStreams(session, requestId, descriptor.ClientStreamCount);
                 if (admittedCallState is not null)
@@ -210,7 +216,6 @@ internal sealed partial class SharpLinkServer
                 }
                 return ValueTask.CompletedTask;
             }
-            var requestOwner = requestPermit;
 
             IRpcByteBufferWriter? decodedRequestOwner = null;
             try
@@ -226,7 +231,7 @@ internal sealed partial class SharpLinkServer
                         moduleCancellation,
                         requestCancellationMap);
                     if (!TryPrepareCompressedRequestDecode(
-                            new ServerDispatchPermit(requestOwner),
+                            requestOwner,
                             retainedAdmissionPayload?.RetainedPermit,
                             flags,
                             payload,
@@ -349,7 +354,7 @@ internal sealed partial class SharpLinkServer
 
             if (admittedCallState is not null)
             {
-                if (!admittedCallState.TryActivateRequest(new ServerDispatchPermit(requestOwner)))
+                if (!admittedCallState.TryActivateRequest(requestOwner))
                 {
                     session.ReturnDecodedPayload(decodedRequestOwner);
                     decodedRequestOwner = null;
@@ -715,7 +720,7 @@ internal sealed partial class SharpLinkServer
         long requestId,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         ServerConnectionState connection,
-        ServerRequestPermit requestPermit)
+        ServerDispatchPermit requestPermit)
     {
         _ = connection;
         if (callState is not null)
