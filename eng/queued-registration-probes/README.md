@@ -40,9 +40,11 @@ new or empty because the runtime appends native listings. The script captures
 SDK/runtime versions, source cleanliness, assembly hashes, managed layouts and
 FullOpts/non-PGO/default-tiered native listings. It does not infer throughput.
 
-The checked-in numeric results retain all four default-PGO runs for each arm,
-including the candidate's occasional extra ordinary cancellation-token spill.
-They describe the combined-capture representation, not an acceptance threshold.
-No environment variables, credentials or prior denied research archives are
-included. The fresh CI artifact, when available, is generated directly from this
-source and the pinned public baseline.
+## Historical samples
+
+The [.NET 10.0.2](https://github.com/SunSi12138/SharpLink/blob/feb4769e6a342dc4faeb694ebf34d2be012e34b6/eng/queued-registration-probes/results/combined-capture-10.0.2.json)
+and [.NET 10.0.13](https://github.com/SunSi12138/SharpLink/blob/feb4769e6a342dc4faeb694ebf34d2be012e34b6/eng/queued-registration-probes/results/combined-capture-10.0.13.json)
+captures compare `13928a35` with `0d161acf`. They retain all four default-PGO
+runs per arm, including the candidate’s occasional extra cancellation-token
+spill. They are not acceptance thresholds or measurements of the current tree.
+Use the command above with a new output directory for a fresh comparison.
