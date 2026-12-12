@@ -29,6 +29,7 @@ internal sealed partial class RpcSession
                 RuntimeContext.PerformanceProfile);
             pump = new SendPump(
                 Output,
+                _transport is StreamTransportConnection { IsWindowsNamedPipe: true },
                 flushPolicyState,
                 RuntimeContext.FlowControl.MaxSendQueueBytes,
                 RuntimeContext.TimeProvider,
