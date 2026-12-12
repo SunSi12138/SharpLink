@@ -128,7 +128,7 @@ Generated ABI 与网络 minor 是独立版本轴。SharpLink 2.0 以 Protocol v2
 2.0 不保留 `SharpLinkCallOptions` 或兼容 options bag。旧调用点按能力迁移：
 
 - `SharpLinkCallOptions.Metadata` → `client.GetWithMetadata<TContract>(metadata)`，用于调用方为单次/一组显式 invocation 选择 metadata；横切 metadata policy 仍可使用 Client interceptor。
-- `SharpLinkCallOptions.Timeout` → 契约方法 `[Timeout]`，或普通 Unary 调用的 Client `UseRequestTimeout` / `DisableRequestTimeout` fallback policy。OneWay 和三类 Streaming 不自动继承 Client-wide fallback；它们需要方法 `[Timeout]` 或继承父调用 lifetime 才会携带对应 `TimeBudget`。timeout 不再是业务方法伪参数。
+- `SharpLinkCallOptions.Timeout` → 契约方法 `[Timeout]`，或普通 Unary 调用的 Client `UseRequestTimeout` / `DisableRequestTimeout` fallback policy。OneWay 和三类 Streaming 不自动继承 Client-wide fallback；它们需要方法 `[Timeout]` 或显式传入父期限 才会携带对应 `TimeBudget`。timeout 不再是业务方法伪参数。
 - `SharpLinkCallOptions.Deadline` → 删除。2.0 不再公开或重建跨机器 absolute UTC deadline，也没有新的 per-call absolute-deadline 替代项；使用相对 timeout policy，并由 runtime 解析本地 monotonic `RpcDeadline`、在 wire 上只传播剩余 `TimeBudget`。
 - 调用方取消仍使用业务方法原有的 `CancellationToken` 参数；它从来不是 `SharpLinkCallOptions` 字段。删除旧 options 伪参数时保留正常的 cancellation-token 参数；没有 token 的 RPC 必须明确审计 `[NonCancellable]`。
 - `WaitForReady` 不再有每调用兼容开关；连接/readiness 使用 Client readiness API 和拓扑策略表达。
@@ -152,7 +152,7 @@ builder.UseRequestTimeout(TimeSpan.FromSeconds(10));
 builder.DisableRequestTimeout();
 ```
 
-方法 `[Timeout]` 仍优先于 Client fallback；继承的父调用 `TimeBudget` 仍是独立 hard cap。OneWay 和三类 Streaming 不会仅因为选择了 Client-wide fallback 就自动获得该 fallback，它们仍依赖方法 `[Timeout]` 或继承的父调用 lifetime。
+方法 `[Timeout]` 仍优先于 Client fallback；显式传入的父期限 仍是独立 hard cap。OneWay 和三类 Streaming 不会仅因为选择了 Client-wide fallback 就自动获得该 fallback，它们仍依赖方法 `[Timeout]` 或显式传入父期限。
 
 MultiCluster coordinator 同样必须显式选择 policy。静态 child slot 以及运行时 Add/Replace child 在没有自行选择 timeout policy 时继承 coordinator 在 Build 后冻结的 policy；child 显式调用 `UseRequestTimeout(...)` 或 `DisableRequestTimeout()` 时覆盖 coordinator policy。迁移时应在 coordinator builder 上做一次明确选择，只在确有不同 lifetime 需求的 child 上覆盖。
 

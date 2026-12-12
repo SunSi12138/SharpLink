@@ -24,9 +24,9 @@ Timeout 来源按以下规则组合：
 - 方法显式 `[Timeout(...)]` 优先于 client fallback。
 - Unary 默认可以使用 `UseRequestTimeout(...)` 的 client fallback。
 - OneWay 和三类 Streaming **不会自动继承 client fallback timeout**；要给这些调用固定 timeout，应在方法上使用 `[Timeout]`（无参数 `[Timeout]` 明确要求使用 client fallback）。
-- 嵌套/ambient SharpLink 调用会继承父调用 deadline，而且子调用不能把父 deadline 延长。不同 `TimeProvider` 之间只投影“剩余时间”，不会制造额外预算。
+- 嵌套调用默认独立。仅显式传入 `call.ParentDeadline` 时，子调用才受父期限约束，以本地期限和父期限中更早者为准。该参数不传递身份、会话、metadata 或取消令牌。不同 `TimeProvider` 之间只投影“剩余时间”，不会制造额外预算。
 
-`UseRequestTimeout()` 提供的是 client-wide Unary fallback，不应被当成业务 SLO 的替代品。需要更具体的服务/方法预算时，应使用方法 timeout 或让上游调用 lifetime 继续向下游传播。
+`UseRequestTimeout()` 提供的是 client-wide Unary fallback，不应被当成业务 SLO 的替代品。需要更具体的服务/方法预算时，应使用方法 timeout 或显式传入父期限。
 
 ### 1.2 一个 deadline 覆盖哪些阶段
 
@@ -182,7 +182,7 @@ OneWay、ClientStreaming、ServerStreaming、DuplexStreaming 都不 retry。自�
 
 ### Streaming startup、acknowledgement 与 lifetime
 
-Streaming 不自动获得 Unary 的 client fallback timeout；但一旦它有方法 deadline 或继承的 ambient deadline，这个 deadline 属于**整个 logical stream call**，不会在 request startup 完成、第一次 `MoveNextAsync` 或 producer 启动后重置。已开始的 stream 也不会因为 reconnect/retry 跨连接迁移。
+Streaming 不自动获得 Unary 的 client fallback timeout；但一旦它有方法 deadline 或显式传入的父期限，这个 deadline 属于**整个 logical stream call**，不会在 request startup 完成、第一次 `MoveNextAsync` 或 producer 启动后重置。已开始的 stream 也不会因为 reconnect/retry 跨连接迁移。
 
 ClientStreaming、Duplex 和带输入的 OneWay 在 Request 达到本地发送边界后就可以开始生产，不等逐请求确认。原待完成请求拥有启动决定；取消或 deadline 先终结请求时，不再启动生产者。服务端仍独立准入，准入前不向业务交付输入。
 
