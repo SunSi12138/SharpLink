@@ -6,9 +6,17 @@ using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using System.Collections.Generic;
 using System.Runtime.Loader;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using PublicApiGenerator;
+
+// Read the compiler plug-in's metadata without loading its private dependencies.
+if (args.Length > 1 && args[0] == "--metadata")
+{
+    Console.WriteLine(JsonSerializer.Serialize(args.Skip(1).Select(ReadMetadata)));
+    return;
+}
 
 if (args.Length != 2)
     throw new ArgumentException("Usage: SharpLink.PublicApi <assembly-directory> <output-directory>");
@@ -100,4 +108,58 @@ static IReadOnlyList<string> GetTypeForwarders(string assemblyPath)
         results.Add(typeName + " -> " + metadata.GetString(targetAssembly.Name));
     }
     return results.OrderBy(static line => line, StringComparer.Ordinal).ToArray();
+}
+
+static object ReadMetadata(string path)
+{
+    using var file = File.OpenRead(path);
+    var hash = Convert.ToHexStringLower(SHA256.HashData(file));
+    file.Position = 0;
+    using var pe = new PEReader(file);
+    var reader = pe.GetMetadataReader();
+    var assembly = reader.GetAssemblyDefinition();
+    var grants = new List<string>();
+    string? framework = null, version = null;
+    foreach (var handle in assembly.GetCustomAttributes())
+    {
+        var attribute = reader.GetCustomAttribute(handle);
+        if (attribute.Constructor.Kind != HandleKind.MemberReference)
+            continue;
+        var parent = reader.GetMemberReference((MemberReferenceHandle)attribute.Constructor).Parent;
+        if (parent.Kind != HandleKind.TypeReference)
+            continue;
+        var type = reader.GetTypeReference((TypeReferenceHandle)parent);
+        var name = reader.GetString(type.Namespace) + "." + reader.GetString(type.Name);
+        switch (name)
+        {
+            case "System.Runtime.CompilerServices.InternalsVisibleToAttribute":
+                grants.Add(ReadString(attribute));
+                break;
+            case "System.Runtime.Versioning.TargetFrameworkAttribute":
+                framework = ReadString(attribute);
+                break;
+            case "System.Reflection.AssemblyInformationalVersionAttribute":
+                version = ReadString(attribute);
+                break;
+        }
+    }
+    return new
+    {
+        Name = reader.GetString(assembly.Name),
+        Version = assembly.Version.ToString(),
+        InformationalVersion = version,
+        TargetFramework = framework,
+        ModuleVersionId = reader.GetGuid(reader.GetModuleDefinition().Mvid),
+        Sha256 = hash,
+        Grants = grants.Order(StringComparer.Ordinal),
+        Forwarders = GetTypeForwarders(path),
+    };
+
+    string ReadString(CustomAttribute attribute)
+    {
+        var blob = reader.GetBlobReader(attribute.Value);
+        if (blob.ReadUInt16() != 1)
+            throw new BadImageFormatException(path);
+        return blob.ReadSerializedString() ?? throw new BadImageFormatException(path);
+    }
 }

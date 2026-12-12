@@ -8,13 +8,19 @@ IP and standalone RuntimeContext. Both builders must remain publicly constructib
 and fluent, while external subclasses must fail specifically with CS0509.
 Explicit logger configuration and Hosting registration remain public, while each
 Host-only logger fallback must be inaccessible to the external consumer.
+Opt in to both shipping TFMs with --packages DIR --commit SHA --audit-hashes FILE --dependencies DIR
+for the actual candidate feed and an offline dependency feed. No source fallback.
 No runtime socket or benchmark workload runs.
 """
 
+import argparse
+import json
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import tempfile
+from xml.sax.saxutils import quoteattr
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -206,32 +212,61 @@ def verify_host_only_logger_fallbacks(folder: Path) -> None:
         print(f"PASS: external {builder}.UseLoggerFactoryIfUnset access rejected")
 
 
-def main() -> None:
-    verify_static_contract()
-    verify_no_legacy_server_calls_in_checkout()
+def run_consumer(tfm: str, options, manifest=None) -> None:
     with tempfile.TemporaryDirectory(prefix="sharplink-external-tcp-") as location:
         folder = Path(location).resolve()
+        if manifest is not None and ROOT in folder.parents:
+            raise ValueError("Use a temporary root outside the source checkout for package checks")
         (folder / "global.json").write_bytes((ROOT / "global.json").read_bytes())
+        paths = (CLIENT, SERVER, RUNTIME, HOSTING)
+        restore_args = []
+        if manifest is None:
+            references = [f'    <ProjectReference Include={quoteattr(str(path))} />' for path in paths]
+        else:
+            version, inventory, verify_assets = manifest
+            names = {path.stem for path in paths} | {"SharpLink.Sdk", "SharpLink.Abstractions"}
+            references = [f'    <PackageReference Include="{name}" Version="[{version}]" />'
+                          for name in sorted(names)]
+            cache = folder / "obj" / "packages"
+            config = folder / "NuGet.config"
+            config.write_text(f"""<configuration>
+  <packageSources><clear/>
+    <add key="release" value={quoteattr(str(options.packages.resolve()))}/>
+    <add key="deps" value={quoteattr(str(options.dependencies.resolve()))}/>
+  </packageSources>
+  <packageSourceMapping>
+    <packageSource key="release"><package pattern="SharpLink.*"/></packageSource>
+    <packageSource key="deps"><package pattern="Microsoft.*"/><package pattern="System.*"/></packageSource>
+  </packageSourceMapping>
+</configuration>""", encoding="utf-8")
+            restore_args = ["--configfile", str(config), "--packages", str(cache),
+                            "--no-cache", "-p:DisableImplicitNuGetFallbackFolder=true"]
+        print(f"Consumer: {tfm}, {'packages' if manifest else 'projects'}")
         (folder / "Consumer.csproj").write_text(
             '<Project Sdk="Microsoft.NET.Sdk">\n'
             '  <PropertyGroup>\n'
-            '    <TargetFramework>net10.0</TargetFramework>\n'
+            f'    <TargetFramework>{tfm}</TargetFramework>\n'
             '    <Nullable>enable</Nullable>\n'
             '    <ImplicitUsings>enable</ImplicitUsings>\n'
             '  </PropertyGroup>\n'
             '  <ItemGroup>\n'
-            f'    <ProjectReference Include="{CLIENT}" />\n'
-            f'    <ProjectReference Include="{SERVER}" />\n'
-            f'    <ProjectReference Include="{RUNTIME}" />\n'
-            f'    <ProjectReference Include="{HOSTING}" />\n'
+            + "\n".join(references) + "\n"
             '  </ItemGroup>\n'
             '</Project>\n',
             encoding="utf-8",
         )
         restored = run("dotnet", "restore", str(folder / "Consumer.csproj"),
-                       "--verbosity", "minimal", cwd=folder)
+                       *restore_args, "--verbosity", "minimal", cwd=folder)
         if restored.returncode:
             raise RuntimeError("External consumer restore failed:\n" + restored.stdout + restored.stderr)
+
+        if manifest is not None:
+            assets = json.loads((folder / "obj/project.assets.json").read_text(encoding="utf-8-sig"))
+            verify_assets(assets, cache, inventory, version, expected=names)
+            for name in names:
+                target = assets["targets"][tfm][f"{name}/{version}"]
+                if list(target["compile"]) != [f"lib/{tfm}/{name}.dll"]:
+                    raise ValueError(f"Unexpected compile asset for {name} on {tfm}")
 
         passed = compile_project(POSITIVE, folder)
         if passed.returncode:
@@ -243,8 +278,10 @@ def main() -> None:
         for name, source in (("plain", NEGATIVE_PLAIN), ("tls", NEGATIVE_TLS)):
             rejected = compile_project(source, folder)
             details = rejected.stdout + rejected.stderr
-            if rejected.returncode == 0 or not any(
-                code in details for code in ("error CS1503", "error CS1929")
+            errors = re.findall(r"(?m)^.*\berror\s+[A-Z]+\d+.*$", details)
+            if rejected.returncode == 0 or not errors or any(
+                not re.search(r"Probe\.cs\(\d+,\d+\): error CS(?:1503|1929):", error)
+                for error in errors
             ):
                 raise RuntimeError(
                     f"Expected only the removed Server {name} string IP API to fail compilation:\n"
@@ -253,6 +290,29 @@ def main() -> None:
             print(f"PASS: Server {name} string IP rejected by C# compiler")
         verify_sealed_builders(folder)
         verify_host_only_logger_fallbacks(folder)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--packages", type=Path)
+    parser.add_argument("--dependencies", type=Path)
+    parser.add_argument("--commit")
+    parser.add_argument("--audit-hashes", type=Path, help="The trusted SHA256SUMS used for verify-public-api")
+    options = parser.parse_args()
+    if all(value is None for value in vars(options).values()):
+        verify_static_contract()
+        verify_no_legacy_server_calls_in_checkout()
+        run_consumer("net10.0", options)
+    else:
+        if not (options.packages and options.audit_hashes and options.dependencies and options.dependencies.is_dir()
+                and re.fullmatch(r"[0-9a-f]{40}", options.commit or "")):
+            parser.error("Supply --packages, --audit-hashes, --dependencies (local feed) and --commit (full SHA)")
+        pairs = runpy.run_path(str(ROOT / "eng/verify-package-pairs.py"))
+        version = json.loads((ROOT / "eng/release-versions.json").read_text(encoding="utf-8"))["release"]
+        inventory = pairs["smoke"]["package_manifest"](options.packages, version, options.commit)
+        pairs["check_pins"](options.audit_hashes, inventory)
+        for tfm in ("net10.0", "net11.0"):
+            run_consumer(tfm, options, (version, inventory, pairs["verify_assets"]))
     print("PASS: 3.0 TCP, Builder and logger external-API contracts")
 
 
