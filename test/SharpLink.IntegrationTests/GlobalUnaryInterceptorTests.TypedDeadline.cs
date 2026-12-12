@@ -8,12 +8,21 @@ public sealed partial class GlobalUnaryInterceptorTests
     [Arguments(true)]
     public async Task TypedDeadlineKeepsLogicalOutcomeAcrossLateOuterFault(bool cancel)
     {
+        await VerifyLateOuterFaultAsync(cancel, deadline: true);
+        if (cancel)
+            await VerifyLateOuterFaultAsync(cancel: true, deadline: false);
+    }
+
+    private static async Task VerifyLateOuterFaultAsync(bool cancel, bool deadline)
+    {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var caller = new CancellationTokenSource();
         var service = new GlobalUnaryProbe();
         var stage = new HoldAfterTypedNext();
         var sb = SharpLinkServerBuilder.Create().ReplaceService<IGlobalUnaryProbe>(service);
-        var cb = SharpClientBuilder.Create().UseRequestTimeout(TimeSpan.FromSeconds(2)).AddTypedInterceptor(stage);
+        var cb = SharpClientBuilder.Create().AddTypedInterceptor(stage);
+        if (deadline) cb.UseRequestTimeout(TimeSpan.FromSeconds(2));
+        else cb.DisableRequestTimeout();
         ConnectTransports(sb, cb, sharedMemory: false);
         await using var server = sb.Build();
         await using var client = cb.Build();
@@ -44,7 +53,7 @@ public sealed partial class GlobalUnaryInterceptorTests
                 throw new Exception("Logical wait should have stopped.");
             }
             catch (SharpLinkException ex) when (!cancel && ex.Code == SharpLinkErrorCode.DeadlineExceeded) { }
-            catch (OperationCanceledException ex) when (cancel && ex.CancellationToken == caller.Token) { }
+            catch (OperationCanceledException ex) when (cancel && ex.CancellationToken == caller.Token) { Check(deadline || ex is TaskCanceledException, "caller-only wait preserves TaskCanceledException"); }
             Check(stage.Pending.Consumptions == 0, "logical terminal must not consume the held physical hook");
         }
         finally { stage.Pending.Complete(1); }
