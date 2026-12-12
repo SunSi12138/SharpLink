@@ -474,6 +474,58 @@ class FeatureMatrixTests(unittest.TestCase):
             with self.subTest(case=case), self.assertRaises(ValueError):
                 feature_matrix.validate_raw(entry, raw)
 
+    def test_split_typed_allocation_plan_and_windows(self):
+        names = ["tcp-typed-success-" + bits for bits in ("000", "110", "001", "111", "101", "011")]
+        names.extend(["tcp-typed-timeout", "tcp-typed-cancellable-success", "tcp-typed-cancel"])
+        entries = feature_matrix.make_plan(Namespace(mode="allocation", feature_profile=names))["profiles"]
+        timed = feature_matrix.make_plan(Namespace(mode="performance", feature_profile=names))["profiles"]
+        self.assertEqual(names, [entry["featureProfile"] for entry in entries])
+        self.assertTrue(all(entry["state"] == "not-run" for entry in timed))
+        for entry in entries:
+            name = entry["featureProfile"]
+            self.assertEqual("planned", entry["state"])
+            self.assertEqual(entry, feature_matrix.make_plan(
+                Namespace(mode="allocation", feature_profile=[name]))["profiles"][0])
+            if name.startswith("tcp-typed-success-"):
+                self.assertEqual(tuple(v == "1" for v in name[-3:]), (
+                    entry["clientTyped"], entry["serverTyped"], entry["deadlineMs"] > 0))
+            self.assertEqual("cancel" in name, entry["callerToken"])
+            session = "00000000-0000-0000-0000-000000000007"
+            raw = dict(entry, schemaVersion=1, configuration="Release", runtimePatch="10.0.15", jit=True,
+                       runtimeProfile="Balanced", clientPid=12, serverPid=13, physicalSession=session,
+                       serverPhysicalSession=session, sameSessionDrainedAndReused=True, windows=[])
+            for index, (kind, count) in enumerate(entry["windows"]):
+                held = count > 0 and entry["outcome"] != "success"
+                delta = 536 if kind == "injected-tail" else 12 if kind == "control" else 4 * count
+                side = dict(startAllocatedBytes=0, logicalAllocatedBytes=0, drainedAllocatedBytes=delta)
+                raw["windows"].append(dict(
+                    id=index, kind=kind, calls=count, pending=count, attempts=count,
+                    clientHits=count if entry["clientTyped"] and not held else 0,
+                    serverHits=count if entry["serverTyped"] and not held else 0,
+                    heldThroughTerminal=held, physicalConsumptions=int(held), server=side.copy(), client=side.copy()))
+            if name == "tcp-typed-success-001":
+                with self.assertRaises(ValueError):
+                    feature_matrix.validate_raw(entry, raw)
+                raw["deadlineCanary"] = "DeadlineExceeded"
+            receipt = feature_matrix.validate_raw(entry, raw)
+            self.assertEqual(8, receipt["combinedBytesPerOperation"])
+            self.assertEqual(1280 if entry["outcome"] == "success" else 2, receipt["completed"])
+            for change in (lambda r: r.update(serverPid=r["clientPid"]),
+                           lambda r: r.update(sameSessionDrainedAndReused=False),
+                           lambda r: r.update(callerToken=not r["callerToken"]),
+                           lambda r: r["windows"].pop(),
+                           lambda r: r["windows"][2].update(attempts=0),
+                           lambda r: r["windows"][2].update(pending=0),
+                           lambda r: r["windows"][2].update(clientHits=9999),
+                           lambda r: r["windows"][2].update(serverHits=9999),
+                           lambda r: r["windows"][2].update(physicalConsumptions=2),
+                           lambda r: r["windows"][2].update(heldThroughTerminal=entry["outcome"] == "success"),
+                           lambda r: r["windows"][-1]["server"].update(drainedAllocatedBytes=0)):
+                bad = deepcopy(raw)
+                change(bad)
+                with self.subTest(profile=name), self.assertRaises(ValueError):
+                    feature_matrix.validate_raw(entry, bad)
+
     def test_local_unary_transport_is_observed_at_both_peers(self):
         names = [f"{kind}-unary-{mode}" for kind in ("sharedmemory", "namedpipe", "uds")
                  for mode in ("plain", "meter")]

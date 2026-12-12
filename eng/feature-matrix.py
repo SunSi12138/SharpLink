@@ -52,6 +52,30 @@ def directional_plan(entry, name):
                               sameSession=True, separateWindow=True))
 
 
+def plan_typed(entry):
+    name = entry["featureProfile"]
+    bits = name.removeprefix("tcp-typed-success-")
+    token = name in ("tcp-typed-cancellable-success", "tcp-typed-cancel")
+    timeout = name == "tcp-typed-timeout"
+    require(token or timeout or (bits != name and bits in ("000", "110", "001", "111", "101", "011")),
+            "unknown typed profile")
+    client, server, deadline = (True, True, timeout) if token or timeout else tuple(bit == "1" for bit in bits)
+    require(entry["families"] == (["F05"] if token or deadline else []) + (["F09"] if client or server else []),
+            "unexpected Typed profile families")
+    if entry["mode"] != "allocation":
+        entry.update(state="not-run", reason="Split Typed profiles are allocation-only.")
+        return
+    outcome = "DeadlineExceeded" if timeout else "caller-cancel" if name == "tcp-typed-cancel" else "success"
+    counts = [512, 0, 128, 512, 0, 512, 128] if outcome == "success" else [1, 0, 1, 0, 1]
+    windows = [["warmup" if i == 0 else "control" if not n else outcome, n] for i, n in enumerate(counts)]
+    entry.update(state="planned", adapter="typed-allocation", transport="tcp-loopback-two-process",
+                 runtime="net10.0-jit", performanceProfile="Balanced", concurrency=1,
+                 shape="TypedAsync(int,CancellationToken)" if token else "TypedAsync(int)",
+                 clientTyped=client, serverTyped=server, deadlineMs=1000 if timeout else 5000 if deadline else 0,
+                 callerToken=token, outcome=outcome, windows=windows + [["injected-tail", 0]],
+                 rawReport=f"{name}/raw.json")
+
+
 def make_plan(args):
     contents = MANIFEST.read_bytes()
     manifest = json.loads(contents)
@@ -78,6 +102,8 @@ def make_plan(args):
         elif "adapter" not in config:
             require(bool(config["reason"]), f"unavailable profile needs a reason: {name}")
             entry.update(state="not-run", reason=config["reason"])
+        elif config["adapter"] == "typed-allocation":
+            plan_typed(entry)
         elif config["adapter"] == "oneway":
             require(name in ("tcp-oneway-plain", "tcp-ack-plain"), "wrong delivery profile")
             ack = name == "tcp-ack-plain"
@@ -196,7 +222,60 @@ def validate_meter(receipt, count):
                 f"{side} Meter events did not match {count} calls")
 
 
+def validate_typed(entry, report):
+    def natural(value):
+        return type(value) is int and value >= 0
+
+    require(report["schemaVersion"] == 1 and report["mode"] == entry["mode"] == "allocation" and
+            report["configuration"] == "Release" and report["runtimePatch"].startswith("10.") and
+            report["runtimeProfile"] == "Balanced" and report["jit"] is True and
+            all(type(report[k]) is type(entry[k]) and report[k] == entry[k] for k in
+                ("featureProfile", "transport", "concurrency", "clientTyped", "serverTyped",
+                 "deadlineMs", "callerToken", "outcome")), "wrong typed configuration")
+    require(all(natural(report[k]) and report[k] > 0 for k in ("clientPid", "serverPid")) and
+            report["clientPid"] != report["serverPid"] and
+            report["physicalSession"] == report["serverPhysicalSession"] and
+            UUID(report["physicalSession"]).int != 0 and report["sameSessionDrainedAndReused"] is True,
+            "typed allocation requires two processes and one reused Session")
+    if entry["featureProfile"] == "tcp-typed-success-001":
+        require(report.get("deadlineCanary") == "DeadlineExceeded", "missing unhooked deadline proof")
+    windows = report["windows"]
+    require(len(windows) == len(entry["windows"]), "missing or duplicate typed window")
+    readings = []
+    calls = 0
+    sides = ("client", "server")
+    totals = dict.fromkeys(sides, 0)
+    for index, (row, (kind, count)) in enumerate(zip(windows, entry["windows"])):
+        terminal = count > 0 and entry["outcome"] != "success"
+        require(all(natural(row[k]) for k in ("id", "calls", "attempts", "pending", "clientHits", "serverHits",
+                                              "physicalConsumptions")) and
+                row["id"] == index and row["kind"] == kind and row["calls"] == row["attempts"] ==
+                row["pending"] == count and row["heldThroughTerminal"] is terminal and
+                row["physicalConsumptions"] == int(terminal), "missing pending, terminal or physical consumption")
+        require(row["clientHits"] == (count if entry["clientTyped"] and not terminal else 0) and
+                (row["serverHits"] <= count if terminal else
+                 row["serverHits"] == (count if entry["serverTyped"] else 0)), "wrong typed response hits")
+        reading = {"kind": kind, "calls": count}
+        for side in sides:
+            start, logical, drained = [row[side][k + "AllocatedBytes"] for k in ("start", "logical", "drained")]
+            require(all(natural(n) for n in (start, logical, drained)) and start <= logical <= drained and
+                    (kind != "injected-tail" or drained - logical >= 512), "invalid typed allocation boundary")
+            reading[side] = dict(rawBytes=drained - start, physicalTailBytes=drained - logical)
+            if kind == entry["outcome"]:
+                totals[side] += drained - start
+        if kind == entry["outcome"]:
+            calls += count
+        readings.append(reading)
+    require(calls > 0, "empty typed denominator")
+    return dict(windows=readings, denominator="rpc" if entry["outcome"] == "success" else "terminal",
+                completed=calls, physicalAttempts=calls, rawBytes=totals, controlSubtracted=False,
+                bytesPerOperation={side: totals[side] / calls for side in sides},
+                combinedBytesPerOperation=sum(totals.values()) / calls)
+
+
 def validate_raw(entry, report):
+    if entry.get("adapter") == "typed-allocation":
+        return validate_typed(entry, report)
     if entry.get("adapter") == "oneway":
         return validate_oneway(entry, report)
     if entry.get("adapter") == "named-credit512":
@@ -633,7 +712,9 @@ def run(args, plan):
         raw.parent.mkdir()
         dotnet = args.dotnet
         common = [dotnet, str(BENCHMARK)]
-        if entry["adapter"] == "oneway":
+        if entry["adapter"] == "typed-allocation":
+            command = common + ["--rpc-feature-typed-allocation", name, str(raw)]
+        elif entry["adapter"] == "oneway":
             command = common + ["--rpc-feature-oneway-" + entry["mode"], name, str(raw)]
         elif entry["adapter"] == "named-credit512":
             command = common + ["--rpc-feature-named-credit", entry["mode"], name, str(raw)]

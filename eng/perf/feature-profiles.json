@@ -191,6 +191,64 @@
       "adapter": "prepared-unary",
       "transport": "uds",
       "meter": "on"
+    },
+    "tcp-typed-success-000": {
+      "families": [],
+      "adapter": "typed-allocation"
+    },
+    "tcp-typed-success-110": {
+      "families": [
+        "F09"
+      ],
+      "adapter": "typed-allocation"
+    },
+    "tcp-typed-success-001": {
+      "families": [
+        "F05"
+      ],
+      "adapter": "typed-allocation"
+    },
+    "tcp-typed-success-111": {
+      "families": [
+        "F05",
+        "F09"
+      ],
+      "adapter": "typed-allocation"
+    },
+    "tcp-typed-success-101": {
+      "families": [
+        "F05",
+        "F09"
+      ],
+      "adapter": "typed-allocation"
+    },
+    "tcp-typed-success-011": {
+      "families": [
+        "F05",
+        "F09"
+      ],
+      "adapter": "typed-allocation"
+    },
+    "tcp-typed-timeout": {
+      "families": [
+        "F05",
+        "F09"
+      ],
+      "adapter": "typed-allocation"
+    },
+    "tcp-typed-cancellable-success": {
+      "families": [
+        "F05",
+        "F09"
+      ],
+      "adapter": "typed-allocation"
+    },
+    "tcp-typed-cancel": {
+      "families": [
+        "F05",
+        "F09"
+      ],
+      "adapter": "typed-allocation"
     }
   }
 }
