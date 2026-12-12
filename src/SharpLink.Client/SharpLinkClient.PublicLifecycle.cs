@@ -105,9 +105,10 @@ internal sealed partial class SharpLinkClient
         var delay = CaptureReconnectPolicy().Policy.InitialDelay;
         while (!_shutdownCts.IsCancellationRequested)
         {
+            CredentialAttempt? origin = null;
             try
             {
-                await ConnectAsync(_shutdownCts.Token).ConfigureAwait(false);
+                await ConnectCoreAsync(_shutdownCts.Token, out origin).ConfigureAwait(false);
                 return;
             }
             catch (OperationCanceledException) when (_shutdownCts.IsCancellationRequested)
@@ -116,10 +117,10 @@ internal sealed partial class SharpLinkClient
             }
             catch (Exception exception)
             {
-                LogClientConnectionAttemptFailed(
+                LogDialFailure(
                     _logger,
                     nameof(RunInitialConnectivitySupervisorAsync),
-                    exception);
+                    exception, origin);
                 if (!_shutdownCts.IsCancellationRequested)
                 {
                     _ = Interlocked.CompareExchange(

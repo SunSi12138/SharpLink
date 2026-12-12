@@ -16,7 +16,7 @@ internal sealed partial class SharpLinkClient
         SupportTopologyCapture CaptureSupportTopology(
             SharpLinkClientSupportSnapshotOptions options,
             long? failureEndpointKey);
-        ValueTask ConnectAsync(CancellationToken cancellationToken);
+        ValueTask ConnectAsync(CancellationToken cancellationToken, out CredentialAttempt? credential);
         void BeginStop();
         // A null result is permitted only when the Retry caller explicitly accepts a
         // policy-only denial and no candidate acquired a lease or reserved a connection.

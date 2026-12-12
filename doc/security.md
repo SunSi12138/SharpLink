@@ -6,6 +6,8 @@ SharpLink 把传输机密性、连接认证和逐调用授权分开。生产部�
 
 `ISharpLinkClientAuthenticator.CreatePayloadAsync` 为每次物理连接的 RPC 握手返回不透明字节。回调可获取短期凭据；返回的字节应在握手发送期间保持稳定。不要记录凭据，也不要把握手凭据放进调用 Metadata。
 
+凭据提供者也不要把令牌、密钥或认证载荷写入异常消息、内部异常、异常数据或自己的日志。SharpLink 只收紧自身的后台连接失败日志：确认是本次握手调用 `CreatePayloadAsync` 抛出的异常时，Warning 6101 只记录固定模板、安全的异常类别和 `FailureId`，不把异常对象交给日志框架。显式调用 `ConnectAsync` 仍可收到原异常或包含它的集群异常。应用、服务宿主和第三方组件自行记录这些异常时，须自行处理敏感信息。
+
 ```csharp
 builder.UseAuthenticator(SharpLinkAuthenticator.CreateClient(
     cancellationToken => ValueTask.FromResult<ReadOnlyMemory<byte>>(tokenBytes)));
