@@ -16,7 +16,7 @@ public static class DemoTcp
         where TService : class, TInterface, new()
     {
         var builder = SharpLinkServerBuilder.Create()
-            .UseTcp(port, IPAddress.Loopback.ToString())
+            .UseTcp(port, IPAddress.Loopback)
             ;
 
         configure?.Invoke(builder);
@@ -51,14 +51,6 @@ public static class DemoTcp
 
         await server.StopAsync(TimeSpan.Zero);
         await terminal;
-    }
-
-    public static async Task EnsureConnectedAsync(
-        ISharpLinkClient client,
-        CancellationToken cancellationToken,
-        string? errorMessage = null)
-    {
-        await client.ConnectAsync(cancellationToken);
     }
 
     public static async Task ShutdownAsync(

@@ -24,6 +24,8 @@ internal sealed class ClientConnection :
     private readonly TimeProvider _timeProvider;
     private readonly CancellationTokenSource _cancellation;
     private readonly Func<long, IStreamDispatchState?, ValueTask> _consumerAbandonedCallback;
+    private PlainOneWayDeadlineWaiter? _oneWayDeadlineWaiter;
+    private PlainOneWayDeadlineOverflow? _oneWayDeadlineOverflow;
     private LateResponseLogLimiter _lateResponseLogLimiter;
     private int _state = (int)ClientConnectionState.Ready;
     private int _auxiliaryActiveCallCount;
@@ -72,7 +74,7 @@ internal sealed class ClientConnection :
            Session.CanAcceptCalls;
 
     public int ActiveCallCount
-        => PendingCalls.ActiveCount + Volatile.Read(ref _auxiliaryActiveCallCount);
+        => PendingCalls.ActiveCount + PendingCalls.ActiveInputProducerCount + Volatile.Read(ref _auxiliaryActiveCallCount);
 
     internal int CallAdmissionReservationCount => Volatile.Read(ref _callAdmissionReservations);
 
@@ -125,6 +127,9 @@ internal sealed class ClientConnection :
         admitted = null!;
         return false;
     }
+
+    // A caller prepared for a physical Session may not follow a refresh redirect.
+    internal bool TryReserveExactCallAdmission() => TryReserveOwnCallAdmission(notifyTestHook: true);
 
     internal bool TryReserveSessionRefreshCommit()
     {
@@ -314,6 +319,8 @@ internal sealed class ClientConnection :
         if (previousState == (int)ClientConnectionState.Draining)
             SharpLinkTelemetry.AddClientRetiringConnections(-1);
 
+        exception = Session.PublishedFailure ?? exception;
+        List<Exception>? cleanupFailures = null;
         Exception? cancellationException = null;
         try
         {
@@ -326,10 +333,16 @@ internal sealed class ClientConnection :
         {
             cancellationException = callbackException;
         }
-        PendingCalls.FailAllPendingRequests(exception);
-        Session.StreamManager.CompleteAll(exception);
+        try { PendingCalls.FailAllPendingRequests(exception); }
+        catch (Exception cleanupException) { (cleanupFailures ??= []).Add(cleanupException); }
+        try { Session.StreamManager.CompleteAll(exception); }
+        catch (Exception cleanupException) { (cleanupFailures ??= []).Add(cleanupException); }
         if (cancellationException is not null)
-            _client.ReportConnectionCancellationCallbackFailure(cancellationException);
+        {
+            try { _client.ReportConnectionCancellationCallbackFailure(cancellationException); }
+            catch (Exception cleanupException) { (cleanupFailures ??= []).Add(cleanupException); }
+        }
+        ThrowCleanupFailures(cleanupFailures);
     }
 
     public bool TryBeginUntrackedCall()
@@ -348,6 +361,56 @@ internal sealed class ClientConnection :
 
     public void EndUntrackedCall() => ReleaseAuxiliaryActiveCall();
 
+    internal PlainOneWayDeadlineWaiter? TryReservePlainOneWayDeadlineWaiter(RpcDeadline deadline)
+    {
+        if (!ReferenceEquals(_timeProvider, TimeProvider.System))
+            return null;
+        var remaining = deadline.GetRemaining(_timeProvider);
+        if (remaining < PlainOneWayDeadlineWaiter.MinimumTimeout || remaining > SharpLinkTimer.MaximumDelay)
+            return null;
+        var waiter = Volatile.Read(ref _oneWayDeadlineWaiter) ?? CreateOneWayDeadlineWaiter();
+        if (waiter is null || waiter.TryReserve(deadline, skipWaitingSlot: true))
+            return waiter;
+        return (Volatile.Read(ref _oneWayDeadlineOverflow) ?? CreateOneWayDeadlineOverflow())?.TryReserve(deadline);
+    }
+
+    private PlainOneWayDeadlineWaiter? CreateOneWayDeadlineWaiter()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            return null;
+        var created = new PlainOneWayDeadlineWaiter(_timeProvider);
+        var existing = Interlocked.CompareExchange(ref _oneWayDeadlineWaiter, created, null);
+        if (existing is not null)
+        {
+            created.Dispose();
+            return existing;
+        }
+        if (Volatile.Read(ref _disposed) == 0)
+            return created;
+
+        // Disposal can cross lazy publication. Only the side which removes the slot closes it.
+        Interlocked.Exchange(ref _oneWayDeadlineWaiter, null)?.Dispose();
+        return null;
+    }
+
+    private PlainOneWayDeadlineOverflow? CreateOneWayDeadlineOverflow()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            return null;
+        var created = new PlainOneWayDeadlineOverflow(_timeProvider);
+        var existing = Interlocked.CompareExchange(ref _oneWayDeadlineOverflow, created, null);
+        if (existing is not null)
+        {
+            created.Dispose();
+            return existing;
+        }
+        if (Volatile.Read(ref _disposed) == 0)
+            return created;
+
+        Interlocked.Exchange(ref _oneWayDeadlineOverflow, null)?.Dispose();
+        return null;
+    }
+
     public async Task SendClientStreamAsync<T>(
         long requestId,
         ushort streamId,
@@ -358,7 +421,7 @@ internal sealed class ClientConnection :
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(codec);
         cancellationToken.ThrowIfCancellationRequested();
-        if (!PendingCalls.TryGetProducerDeadline(requestId, out var deadline))
+        if (!PendingCalls.TryGetProducerDeadline(requestId, streamId, out var deadline, out var poolPendingSizedCredit))
             throw new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "The owning RPC call is no longer active.");
 
         try
@@ -366,30 +429,34 @@ internal sealed class ClientConnection :
             var exactSizeCodec = codec as IRpcSizedCodec<T>;
             if (exactSizeCodec is not null && !exactSizeCodec.CanExactSize)
                 exactSizeCodec = null;
+            var sizedCreditMode = RpcSession.ClientSizedCreditMode<T>.ForSerialGeneratedProducer(
+                poolPendingSizedCredit && exactSizeCodec is not null);
 
-            await using var enumerator = stream.GetAsyncEnumerator(cancellationToken);
-            while (true)
+            // Enumerator disposal belongs to production, not to cleanup after
+            // the successful wire terminal. A peer can answer as soon as it
+            // receives clean EOF; disposal failure must reach the error path
+            // before that frame is committed.
+            await using (var enumerator = stream.GetAsyncEnumerator(cancellationToken))
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (!PendingCalls.TryAcceptProducerProgress(requestId, deadline))
-                    throw new SharpLinkException(
-                        SharpLinkErrorCode.DeadlineExceeded,
-                        "RPC deadline exceeded during client stream production.");
+                while (true)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!PendingCalls.TryAcceptProducerProgress(requestId, deadline))
+                        throw new SharpLinkException(
+                            SharpLinkErrorCode.DeadlineExceeded,
+                            "RPC deadline exceeded during client stream production.");
 
-                if (!await enumerator.MoveNextAsync().ConfigureAwait(false))
-                    break;
+                    if (!await enumerator.MoveNextAsync().ConfigureAwait(false))
+                        break;
 
-                await Session.SendClientStreamChunkAsync(
-                    requestId,
-                    streamId,
-                    enumerator.Current,
-                    codec,
-                    exactSizeCodec,
-                    deadline,
-                    _timeProvider,
-                    cancellationToken).ConfigureAwait(false);
+                    await Session.SendClientStreamChunkAsync(
+                        requestId, streamId, enumerator.Current, codec, exactSizeCodec,
+                        deadline, _timeProvider, cancellationToken, sizedCreditMode).ConfigureAwait(false);
+                }
             }
 
+            // Disposal may itself suspend across the original deadline or
+            // another terminal claim. Recheck before publishing clean EOF.
             cancellationToken.ThrowIfCancellationRequested();
             if (!PendingCalls.TryAcceptProducerProgress(requestId, deadline))
                 throw new SharpLinkException(
@@ -595,17 +662,36 @@ internal sealed class ClientConnection :
             TrySendCancel(requestId, ProtocolV2CancelReason.ConsumerAbandoned);
     }
 
-    public ValueTask DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
-            return Session.DisposeAsync();
+        {
+            await Session.DisposeAsync().ConfigureAwait(false);
+            return;
+        }
 
-        Fail(new SharpLinkException(
-            SharpLinkErrorCode.ConnectionClosed,
-            "Client connection is disposed."));
-        _cancellation.Dispose();
-        PendingCalls.Dispose();
-        return Session.DisposeAsync();
+        List<Exception>? failures = null;
+        try { Fail(new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "Client connection is disposed.")); }
+        catch (Exception exception) { (failures ??= []).Add(exception); }
+        try { _cancellation.Dispose(); }
+        catch (Exception exception) { (failures ??= []).Add(exception); }
+        try { Interlocked.Exchange(ref _oneWayDeadlineWaiter, null)?.Dispose(); }
+        catch (Exception exception) { (failures ??= []).Add(exception); }
+        try { Interlocked.Exchange(ref _oneWayDeadlineOverflow, null)?.Dispose(); }
+        catch (Exception exception) { (failures ??= []).Add(exception); }
+        try { PendingCalls.Dispose(); }
+        catch (Exception exception) { (failures ??= []).Add(exception); }
+        try { await Session.DisposeAsync().ConfigureAwait(false); }
+        catch (Exception exception) { (failures ??= []).Add(exception); }
+        ThrowCleanupFailures(failures);
+    }
+
+    private static void ThrowCleanupFailures(List<Exception>? failures)
+    {
+        if (failures is { Count: 1 })
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failures[0]).Throw();
+        if (failures is not null)
+            throw new AggregateException(failures);
     }
 
     private void ReleaseAuxiliaryActiveCall()

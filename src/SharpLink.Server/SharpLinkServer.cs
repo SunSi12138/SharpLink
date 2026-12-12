@@ -31,6 +31,7 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
     private readonly int _maxConcurrentCallsPerServer;
     private readonly RpcSessionFlushOptions? _rpcSessionFlushOptions;
     private ServerInterceptorGeneration _serverInterceptorGeneration;
+    public SharpLinkInterceptorRegistry TypedInterceptors { get; }
     private readonly IRpcExceptionMapper _exceptionMapper;
     private readonly ServerServiceCleanup _serviceCleanup;
     private readonly SharpLinkAdmissionController? _admissionController;
@@ -79,9 +80,17 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
         _protocolOptions = composition.ProtocolOptions;
         _rpcSessionFlushOptions = composition.RpcSessionFlushOptions;
         _serverInterceptorGeneration = ServerInterceptorGeneration.Create(composition.Interceptors);
+        TypedInterceptors = new(composition.UnaryInterceptors);
         _exceptionMapper = composition.ExceptionMapper;
         _serviceProvider = composition.ServiceProvider;
         _staticManifests = composition.StaticManifests;
+        foreach (var registration in composition.Services.Values)
+        {
+            var manifest = _staticManifests.First(
+                manifest => ReferenceEquals(manifest.OwnerAssembly, registration.ContractType.Assembly));
+            registration.PrepareContractMethods(manifest,
+                manifest.Contracts.Single(contract => contract.ContractType == registration.ContractType));
+        }
         _admissionController = composition.AdmissionController;
         _connectionAdmission = composition.ConnectionAdmission;
         _shutdownPlan = composition.ShutdownPlan;
@@ -170,23 +179,37 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
 
     private SharpLinkCallContextSnapshot CreateCallContext(
         ServerConnectionState connection,
-        IRpcStub stub,
-        long methodId,
+        RpcMethodDescriptor method,
         long requestId,
         RpcDeadline deadline,
         SharpLinkMetadata? metadata,
         CancellationToken cancellationToken)
+        => CreateCallContextIfNeeded(connection, method, requestId, deadline, metadata, cancellationToken,
+            canOmit: false)!;
+
+    private SharpLinkCallContextSnapshot? CreateCallContextIfNeeded(
+        ServerConnectionState connection,
+        RpcMethodDescriptor method,
+        long requestId,
+        RpcDeadline deadline,
+        SharpLinkMetadata? metadata,
+        CancellationToken cancellationToken,
+        bool canOmit, bool readsValue = false)
     {
         var session = connection.Session;
         var interceptors = Volatile.Read(ref _serverInterceptorGeneration);
         if (interceptors.Count == 0)
+        {
+            if (canOmit && _exceptionMapper is DefaultRpcExceptionMapper &&
+                (readsValue || metadata is null && connection.AuthenticationContext is null))
+                return null;
             return connection.GetCallContextSnapshot(deadline, metadata);
+        }
 
-        var method = GetMethodDescriptor(stub, methodId);
         if (method.Kind != RpcMethodKind.OneWay)
         {
             ReservePreInvocationRequestStreams(
-                session,
+                connection,
                 method.ClientStreamCount,
                 requestId,
                 cancellationToken);
@@ -229,22 +252,6 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
             interceptors);
     }
 
-    private static RpcMethodDescriptor GetMethodDescriptor(IRpcStub stub, long methodId)
-    {
-        if (!stub.TryGetMethodDescriptor(methodId, out var method))
-        {
-            method = new RpcMethodDescriptor(
-                stub.InterfaceHash,
-                methodId,
-                RpcMethodKind.Unary,
-                HasResponsePayload: false,
-                HasClientStreams: false,
-                HasMethodTimeout: false,
-                MethodTimeout: null);
-        }
-        return method;
-    }
-
     internal ServerCallAdmissionResult TryAcquireCall(ServerConnectionState connection)
         => _callAdmission.TryAcquireCall(connection);
 
@@ -257,6 +264,31 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
                 SharpLinkResourceExhaustion.ServerCallCapacity,
             _ => throw new ArgumentOutOfRangeException(nameof(result), result, "A capacity result is required.")
         };
+
+    private static ValueTask SendCallReservationRejectionAsync(
+        ServerConnectionState connection,
+        long requestId,
+        ServerCallAdmissionResult admission)
+    {
+        if (admission is not (ServerCallAdmissionResult.PerConnectionCapacityExhausted or
+                              ServerCallAdmissionResult.ServerCapacityExhausted))
+        {
+            return connection.Session.SendRpcErrorWithBackpressureAsync(
+                requestId, SharpLinkErrorCode.Unavailable, SharpLinkErrorDetails.Unspecified,
+                "Server is draining.", connection.ConnectionToken);
+        }
+
+        const string connectionMessage =
+            $"Server call capacity is exhausted ({SharpLinkResourceExhaustion.PerConnectionCallCapacity}).";
+        const string serverMessage =
+            $"Server call capacity is exhausted ({SharpLinkResourceExhaustion.ServerCallCapacity}).";
+        var reason = GetCallCapacityExhaustionReason(admission);
+        SharpLinkTelemetry.RecordResourceExhausted("server", reason);
+        return connection.Session.SendRpcErrorWithBackpressureAsync(
+            requestId, SharpLinkErrorCode.ResourceExhausted, SharpLinkResourceExhaustion.GetDetailCode(reason),
+            admission == ServerCallAdmissionResult.PerConnectionCapacityExhausted ? connectionMessage : serverMessage,
+            connection.ConnectionToken);
+    }
 
     private bool TryAcceptRequest(ServerConnectionState connection, long requestId)
     {
@@ -326,7 +358,7 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
     private void TransitionTo(ServerState state)
         => Interlocked.Exchange(ref _state, (int)state);
 
-    internal void ForceStop() => _lifecycle.ForceStop();
+
 
     internal static FrameworkTaskSupervisor CreateFrameworkTaskSupervisor(ILogger logger)
     {

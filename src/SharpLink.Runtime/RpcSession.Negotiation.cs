@@ -47,11 +47,16 @@ internal sealed partial class RpcSession
         var phase = Volatile.Read(ref _protocolState).Phase;
         if (Volatile.Read(ref _terminal) is { } terminal)
             throw terminal.Exception;
+        if (frameType == ContractBindingWire.OneWayInputRequest &&
+            (Role != RpcSessionRole.Server || NegotiatedOptions?.ProtocolMinorVersion != ContractBindingWire.Minor))
+        {
+            throw InvalidContractBindingFrame("Counted OneWay input requires its negotiated server Session.");
+        }
 
         if (RpcSessionProtocolRules.IsFrameAllowed(phase, frameType) ||
             (allowRequestWhileDraining &&
              phase == RpcSessionProtocolPhase.Draining &&
-             frameType == ProtocolV2FrameType.Request))
+             ContractBindingWire.IsRequestFrame(frameType)))
         {
             return;
         }
@@ -160,15 +165,13 @@ internal sealed partial class RpcSession
     {
         if (RpcSessionProtocolRules.IsFrameAllowed(phase, frameType))
             return;
-        if (phase == RpcSessionProtocolPhase.Draining && frameType == ProtocolV2FrameType.Request)
+        if (phase == RpcSessionProtocolPhase.Draining && ContractBindingWire.IsRequestFrame(frameType))
         {
             throw new SharpLinkException(
                 SharpLinkErrorCode.Unavailable,
                 "The connection is draining and cannot start a new request.");
         }
-        throw new SharpLinkException(
-            SharpLinkErrorCode.ProtocolViolation,
-            $"Frame {frameType} is not allowed while the session is {phase}.");
+        throw new OutboundFramePhaseException(phase, frameType);
     }
 
     private void TransitionProtocolPhase(
@@ -223,4 +226,13 @@ internal sealed partial class RpcSession
             }
         }
     }
+}
+
+internal sealed class OutboundFramePhaseException(
+    RpcSessionProtocolPhase phase, ProtocolV2FrameType frameType)
+    : SharpLinkException(SharpLinkErrorCode.ProtocolViolation,
+        $"Frame {frameType} is not allowed while the session is {phase}.")
+{
+    internal RpcSessionProtocolPhase Phase { get; } = phase;
+    internal ProtocolV2FrameType FrameType { get; } = frameType;
 }

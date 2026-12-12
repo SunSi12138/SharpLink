@@ -101,6 +101,8 @@ internal sealed class ServiceRegistration : IAsyncDisposable
         _disposeScopedService = disposeScopedService;
         Module = module;
         _hasModule = Module is not null;
+        if (_hasModule)
+            _queuedWeakIdentity = new WeakReference<ServiceRegistration>(this);
         _singletonGate = lifetime == SharpLinkServiceLifetime.Singleton ? new Lock() : null;
     }
 
@@ -108,6 +110,57 @@ internal sealed class ServiceRegistration : IAsyncDisposable
     internal IRpcStub Stub { get; }
     internal SharpLinkServiceLifetime Lifetime { get; }
     internal SharpLinkDynamicModule? Module { get; }
+    private readonly Guid _nStaticRegistration = Guid.NewGuid();
+    private FrozenDictionary<long, PreparedMethodFacts> _preparedMethods = FrozenDictionary<long, PreparedMethodFacts>.Empty;
+    private RpcGeneratedMethodExecutor[] _preparedExecutors = [];
+    private RpcMetricIdentity[] _preparedMetricIdentities = [];
+    internal RpcHash128 RegisteredContractFingerprint { get; private set; }
+    internal VersionTarget VersionTarget => Module is { } module
+        ? new(module.VersionRegistration, module.VersionPublication)
+        : new(_nStaticRegistration, 1);
+
+    internal void PrepareContractMethods(ISharpLinkGeneratedAssemblyManifest manifest,
+        SharpLinkGeneratedContractDescriptor contract)
+    {
+        var methods = new Dictionary<long, PreparedMethodFacts>(contract.Methods.Count);
+        var executors = new RpcGeneratedMethodExecutor[contract.Methods.Count];
+        var metricIdentities = new RpcMetricIdentity[contract.Methods.Count];
+        var slot = 0;
+        foreach (var declared in contract.Methods)
+        {
+            var method = declared.Invocation;
+            if (!Stub.TryPrepareMethod(declared.MethodId, out var prepared) || prepared.Execute is null ||
+                prepared.Descriptor != method)
+                throw new InvalidOperationException("The private registration needs exact generated method facts.");
+            methods.Add(method.MethodId, new(method, slot, !HasModule && Lifetime == SharpLinkServiceLifetime.Singleton &&
+                method.Kind == RpcMethodKind.Unary && prepared.CanOmitCallContext,
+                prepared.UsesCallContextValue, prepared.SupportsUnaryInterception));
+            metricIdentities[slot] = new RpcMetricIdentity(method);
+            executors[slot++] = prepared.Execute;
+        }
+        _preparedExecutors = executors;
+        _preparedMetricIdentities = metricIdentities;
+        _preparedMethods = methods.ToFrozenDictionary();
+        RegisteredContractFingerprint = manifest.RpcAssemblyHash;
+    }
+
+    internal bool TryGetPreparedMethod(long method, out PreparedMethodFacts facts)
+    {
+        if (!_preparedMethods.TryGetValue(method, out facts))
+            return false;
+        // A lazy factory is application code too. Keep its entry guard and snapshot until it publishes the singleton.
+        if (facts.CanOmitCallContext && Volatile.Read(ref _singleton) is null)
+            facts = facts with { CanOmitCallContext = false };
+        return true;
+    }
+
+    // The slot is local to the exact registration which supplied the facts.
+    internal RpcGeneratedMethodExecutor GetPreparedExecutor(int slot) => _preparedExecutors[slot];
+    internal RpcMetricIdentity GetPreparedMethodMetricIdentity(int slot) => _preparedMetricIdentities[slot];
+    // One immutable weak identity per dynamic registration. Queued attempts borrow it without
+    // allocating a weak handle, and the identity never owns the registration's lifetime.
+    private readonly WeakReference<ServiceRegistration>? _queuedWeakIdentity;
+    internal WeakReference<ServiceRegistration> QueuedWeakIdentity => _queuedWeakIdentity!;
     internal bool HasModule => _hasModule;
     internal CancellationToken ModuleCancellation => _hasModule ? Module!.ForcedCancellation : CancellationToken.None;
     internal bool AcceptsCalls => !_hasModule || Module!.State == SharpLinkDynamicModuleState.Running;
@@ -120,7 +173,7 @@ internal sealed class ServiceRegistration : IAsyncDisposable
     internal bool TryGetStaticSingleton(
         IRpcGeneratedServerBridge? generatedBridge,
         long requestId,
-        out object service)
+        out object service, SharpLinkCallContextSnapshot? callContext = null)
     {
         if (_hasModule || Lifetime != SharpLinkServiceLifetime.Singleton)
         {
@@ -129,7 +182,24 @@ internal sealed class ServiceRegistration : IAsyncDisposable
         }
 
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        service = Volatile.Read(ref _singleton) ?? GetOrCreateSingleton(generatedBridge, requestId);
+        service = Volatile.Read(ref _singleton) ?? GetOrCreateSingleton(generatedBridge, requestId, callContext);
+        return true;
+    }
+
+    // The caller already holds the exact dynamic execution lease.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TryGetAdmittedDynamicSingleton(
+        IRpcGeneratedServerBridge generatedBridge, long requestId, out object service, SharpLinkCallContextSnapshot? callContext = null)
+    {
+        if (!_hasModule || Lifetime != SharpLinkServiceLifetime.Singleton)
+        {
+            service = null!;
+            return false;
+        }
+
+        if (Volatile.Read(ref _disposed) != 0)
+            throw CreateDisposedRegistrationException();
+        service = Volatile.Read(ref _singleton) ?? GetOrCreateSingleton(generatedBridge, requestId, callContext);
         return true;
     }
 
@@ -161,7 +231,8 @@ internal sealed class ServiceRegistration : IAsyncDisposable
         }
 
         var module = Module!;
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (Volatile.Read(ref _disposed) != 0)
+            throw CreateDisposedRegistrationException();
         if (!module.TryAcquire(isStream, out moduleLease))
         {
             throw new SharpLinkException(
@@ -221,7 +292,8 @@ internal sealed class ServiceRegistration : IAsyncDisposable
         IRpcGeneratedServerBridge? generatedBridge,
         long requestId)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (Volatile.Read(ref _disposed) != 0)
+            throw CreateDisposedRegistrationException();
         SharpLinkDynamicModuleLease moduleLease = default;
         if (_hasModule && !Module!.TryAcquire(isStream, out moduleLease))
         {
@@ -230,15 +302,27 @@ internal sealed class ServiceRegistration : IAsyncDisposable
                 "RPC module is draining"));
         }
 
+        return AcquireAdmittedServiceAsync(connection, generatedBridge, requestId, moduleLease);
+    }
+
+    // Takes ownership of the module lease, including when activation fails.
+    internal ValueTask<ServiceLease> AcquireAdmittedServiceAsync(
+        ServerConnectionState connection,
+        IRpcGeneratedServerBridge? generatedBridge,
+        long requestId,
+        SharpLinkDynamicModuleLease moduleLease, SharpLinkCallContextSnapshot? callContext = null)
+    {
         try
         {
+            if (Volatile.Read(ref _disposed) != 0)
+                throw CreateDisposedRegistrationException();
             if (_rootProvider is not null)
                 return ValueTask.FromResult(new ServiceLease(
-                    GetOrCreateSingleton(generatedBridge, requestId),
+                    GetOrCreateSingleton(generatedBridge, requestId, callContext),
                     moduleLease: moduleLease));
             if (Lifetime == SharpLinkServiceLifetime.Connection)
-                return connection.AcquireServiceAsync(this, moduleLease, generatedBridge, requestId);
-            return AcquirePerCallAsync(moduleLease, generatedBridge, requestId);
+                return connection.AcquireServiceAsync(this, moduleLease, generatedBridge, requestId, callContext);
+            return AcquirePerCallAsync(moduleLease, generatedBridge, requestId, callContext);
         }
         catch
         {
@@ -252,14 +336,14 @@ internal sealed class ServiceRegistration : IAsyncDisposable
 
     internal async ValueTask<ConnectionServiceInstance> CreateConnectionServiceAsync(
         IRpcGeneratedServerBridge? generatedBridge,
-        long requestId)
+        long requestId, SharpLinkCallContextSnapshot? callContext = null)
     {
-        EnsureUserCodeEntry(generatedBridge, requestId);
+        EnsureUserCodeEntry(generatedBridge, requestId, callContext);
         var scope = (_scopeFactory ?? throw new InvalidOperationException("Service scope factory is unavailable."))
             .CreateScope();
         try
         {
-            EnsureUserCodeEntry(generatedBridge, requestId);
+            EnsureUserCodeEntry(generatedBridge, requestId, callContext);
             var service = (_factory ?? throw new InvalidOperationException("Service factory is unavailable."))
                 .Invoke(scope.ServiceProvider) ??
                 throw new InvalidOperationException("The SharpLink service factory returned null.");
@@ -282,15 +366,15 @@ internal sealed class ServiceRegistration : IAsyncDisposable
     private async ValueTask<ServiceLease> AcquirePerCallAsync(
         SharpLinkDynamicModuleLease moduleLease,
         IRpcGeneratedServerBridge? generatedBridge,
-        long requestId)
+        long requestId, SharpLinkCallContextSnapshot? callContext = null)
     {
         IServiceScope? scope = null;
         try
         {
-            EnsureUserCodeEntry(generatedBridge, requestId);
+            EnsureUserCodeEntry(generatedBridge, requestId, callContext);
             scope = (_scopeFactory ?? throw new InvalidOperationException("Service scope factory is unavailable."))
                 .CreateScope();
-            EnsureUserCodeEntry(generatedBridge, requestId);
+            EnsureUserCodeEntry(generatedBridge, requestId, callContext);
             var service = (_factory ?? throw new InvalidOperationException("Service factory is unavailable."))
                 .Invoke(scope.ServiceProvider) ??
                 throw new InvalidOperationException("The SharpLink service factory returned null.");
@@ -298,7 +382,6 @@ internal sealed class ServiceRegistration : IAsyncDisposable
         }
         catch (Exception activationException)
         {
-            moduleLease.Dispose();
             try
             {
                 if (scope is not null)
@@ -307,6 +390,10 @@ internal sealed class ServiceRegistration : IAsyncDisposable
             catch (Exception cleanupException)
             {
                 throw new AggregateException(activationException, cleanupException);
+            }
+            finally
+            {
+                moduleLease.Dispose();
             }
             throw;
         }
@@ -336,7 +423,7 @@ internal sealed class ServiceRegistration : IAsyncDisposable
 
     private object GetOrCreateSingleton(
         IRpcGeneratedServerBridge? generatedBridge,
-        long requestId)
+        long requestId, SharpLinkCallContextSnapshot? callContext = null)
     {
         var singleton = Volatile.Read(ref _singleton);
         if (singleton is not null)
@@ -348,7 +435,7 @@ internal sealed class ServiceRegistration : IAsyncDisposable
             singleton = _singleton;
             if (singleton is not null)
                 return singleton;
-            EnsureUserCodeEntry(generatedBridge, requestId);
+            EnsureUserCodeEntry(generatedBridge, requestId, callContext);
             singleton = (_factory ?? throw new InvalidOperationException("Service factory is unavailable."))
                 .Invoke(_rootProvider!) ??
                 throw new InvalidOperationException("The SharpLink service factory returned null.");
@@ -359,8 +446,16 @@ internal sealed class ServiceRegistration : IAsyncDisposable
 
     private static void EnsureUserCodeEntry(
         IRpcGeneratedServerBridge? generatedBridge,
-        long requestId)
-        => generatedBridge?.EnsureUserCodeEntry(requestId);
+        long requestId, SharpLinkCallContextSnapshot? callContext = null)
+        => generatedBridge?.EnsureUserCodeEntry(requestId, callContext);
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private Exception CreateDisposedRegistrationException()
+    {
+        if (_hasModule && Module!.State != SharpLinkDynamicModuleState.Running)
+            return new SharpLinkException(SharpLinkErrorCode.Unavailable, "RPC module is draining");
+        return new ObjectDisposedException(GetType().FullName);
+    }
 }
 
 internal sealed class ConnectionServiceInstance : IAsyncDisposable
@@ -410,7 +505,7 @@ internal sealed class ConnectionServiceInstance : IAsyncDisposable
     }
 }
 
-internal readonly struct ServiceLease : IAsyncDisposable
+internal readonly partial struct ServiceLease : IAsyncDisposable
 {
     private readonly IServiceScope? _scope;
     private readonly bool _disposeService;

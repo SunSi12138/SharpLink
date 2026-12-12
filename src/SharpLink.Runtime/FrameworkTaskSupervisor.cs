@@ -84,7 +84,7 @@ internal sealed class FrameworkTaskSupervisor
     internal FrameworkTaskSupervisor(Action<string, Exception>? unexpectedFaultObserver = null)
         => _unexpectedFaultObserver = unexpectedFaultObserver;
 
-    internal FrameworkTaskRegistration Track(
+    internal void Track(
         Task task,
         string operation,
         TaskObservationMode observationMode,
@@ -111,17 +111,11 @@ internal sealed class FrameworkTaskSupervisor
                 // Async methods that complete synchronously can share Task.CompletedTask. Such
                 // invocations are already terminal and have no fault to observe, so Task object
                 // identity cannot be used to reject another logical registration.
-                registration = new FrameworkTaskRegistration(
-                    this,
-                    task,
-                    operation,
-                    observationMode,
-                    shutdownExpectedExceptionClassifier,
-                    ++_nextSequence);
+                ++_nextSequence;
                 _totalTracked++;
                 if (_sealed)
                     _lateRegistrations++;
-                return registration;
+                return;
             }
             if (_active.ContainsKey(task))
             {
@@ -152,7 +146,6 @@ internal sealed class FrameworkTaskSupervisor
             CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously,
             TaskScheduler.Default);
-        return registration;
     }
 
     internal void Seal()

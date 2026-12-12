@@ -5,7 +5,8 @@ internal sealed partial class SharpLinkServer
     private static bool TryAcceptInboundStreamProgress(
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         long requestId,
-        out bool hasOwningCallState)
+        out bool hasOwningCallState,
+        out TerminalInputProgress terminalOwner)
     {
         if (!requestCancellationMap.TryCapture(
                 requestId,
@@ -14,18 +15,46 @@ internal sealed partial class SharpLinkServer
         {
             // No owning state yet: preserve pre-admission buffering.
             hasOwningCallState = false;
+            terminalOwner = default;
             return true;
         }
 
+        return TryAcceptCapturedInboundStreamProgress(
+            requestCancellationMap, requestId, callLease, out hasOwningCallState, out terminalOwner);
+    }
+
+    private static bool TryAcceptCapturedInboundStreamProgress(
+        StripedLongMap<ServerCallCancellationState> requestCancellationMap,
+        long requestId,
+        ServerCallCancellationLease callLease,
+        out bool hasOwningCallState,
+        out TerminalInputProgress terminalOwner)
+    {
+        // Losing a pooled generation is not a terminal decision. Retry current ownership;
+        // removal falls back to ordinary existing-route handling, never terminal abandonment.
+        var retries = 0;
+        while (!callLease.TryAcquire())
+        {
+            if (++retries > 3)
+                throw new SharpLinkException(SharpLinkErrorCode.ConnectionClosed,
+                    "Inbound stream call ownership could not be acquired safely.");
+            if (!requestCancellationMap.TryCapture(
+                    requestId, static (id, state) => state.CaptureLease(id), out callLease))
+            {
+                hasOwningCallState = false;
+                terminalOwner = default;
+                return true;
+            }
+        }
         hasOwningCallState = true;
-        if (!callLease.TryAcquire())
-            return false;
 
         var releaseLease = true;
         try
         {
             var accepted = callLease.State.TryAcceptStreamDataDeferredCancellation(
                 out var notifyCancellation);
+            terminalOwner = accepted ? default : new TerminalInputProgress(
+                callLease.TerminalOwner, callLease.State.EarlyInputStreamCount);
             if (notifyCancellation)
             {
                 // The connection read loop owns frame parsing for every call on this transport.
@@ -33,17 +62,7 @@ internal sealed partial class SharpLinkServer
                 // until the best-effort notification completes so the pooled state cannot be
                 // recycled underneath the queued work.
                 releaseLease = false;
-                _ = Task.Run(() =>
-                {
-                    try
-                    {
-                        callLease.State.NotifyInvocationCancellation();
-                    }
-                    finally
-                    {
-                        callLease.ReleaseUse();
-                    }
-                });
+                QueueInboundCancellation(callLease);
             }
             return accepted;
         }
@@ -52,6 +71,22 @@ internal sealed partial class SharpLinkServer
             if (releaseLease)
                 callLease.ReleaseUse();
         }
+    }
+
+    private static void QueueInboundCancellation(ServerCallCancellationLease callLease)
+    {
+        // Keep the captured lease in the notification path, not in every frame check.
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                callLease.State.NotifyInvocationCancellation();
+            }
+            finally
+            {
+                callLease.ReleaseUse();
+            }
+        });
     }
 
     private async Task ProcessRequestLoop(ServerConnectionState connection)
@@ -83,6 +118,17 @@ internal sealed partial class SharpLinkServer
                             header.Type,
                             allowRequestWhileDraining: true);
 
+                        var oneWayInputCount = 0;
+                        if (header.Type == ContractBindingWire.OneWayInputRequest)
+                        {
+                            // Count is independent of the registry. Check the entire
+                            // compressed envelope before stripping the count byte.
+                            oneWayInputCount = ContractBindingWire.ReadOneWayInputCount(payload);
+                            session.ValidateInboundPayloadEnvelope(header.Type, header.Flags, payload);
+                            payload = payload.Slice(1);
+                            header = header with { Type = ProtocolV2FrameType.Request };
+                        }
+
                         var isStreamProgress = header.Type is
                             ProtocolV2FrameType.StreamData or ProtocolV2FrameType.StreamComplete;
                         var streamRequestId = isStreamProgress
@@ -93,22 +139,22 @@ internal sealed partial class SharpLinkServer
                             !TryAcceptInboundStreamProgress(
                                 requestCancellationMap,
                                 streamRequestId,
-                                out hasOwningStreamCallState))
+                                out hasOwningStreamCallState,
+                                out var terminalOwner))
                         {
+                            await DrainTerminalStreamProgressAsync(
+                                session, header.Type, header.Flags, streamRequestId, payload, decoded: false, terminalOwner)
+                                .ConfigureAwait(false);
                             continue;
                         }
 
                         IRpcByteBufferWriter? decodedOwner = null;
+                        var compressedMailboxOwnedFrame = false;
                         try
                         {
                             if (header.Type == ProtocolV2FrameType.StreamData &&
-                                (header.Flags & ProtocolV2FrameFlags.Compressed) != 0 &&
-                                !hasOwningStreamCallState)
+                                (header.Flags & ProtocolV2FrameFlags.Compressed) != 0)
                             {
-                                // Only a genuinely pre-admission stream may use the manager's
-                                // compressed buffering path. Once an owning call state exists,
-                                // decode stays in this loop so we can re-arbitrate immediately
-                                // after the potentially user-supplied decompressor returns.
                                 var preAdmissionStreams = session.StreamManager;
                                 session.ValidateInboundPayloadEnvelope(
                                     header.Type, header.Flags, payload);
@@ -120,9 +166,19 @@ internal sealed partial class SharpLinkServer
                                         streamId,
                                         payload,
                                         originalLength,
-                                        out var preAdmissionDispatch))
+                                        out var preAdmissionDispatch,
+                                        out var hasRoute))
                                 {
+                                    compressedMailboxOwnedFrame = true;
                                     await preAdmissionDispatch.ConfigureAwait(false);
+                                    continue;
+                                }
+                                if (!hasRoute)
+                                {
+                                    // Rejected input needs neither a route nor a decompressor.
+                                    preAdmissionStreams.RecordUnroutedStreamData();
+                                    if (streamId != 0)
+                                        session.RefundDiscardedStreamData(streamRequestId, streamId, originalLength);
                                     continue;
                                 }
                             }
@@ -134,8 +190,8 @@ internal sealed partial class SharpLinkServer
                                 // prefix. Never perform potentially blocking decompression here:
                                 // dispatch must first resolve that relative budget into one local
                                 // RpcDeadline and then carry the same boundary through decode.
-                                session.ValidateInboundPayloadEnvelope(
-                                    header.Type, header.Flags, payload);
+                                if (oneWayInputCount == 0)
+                                    session.ValidateInboundPayloadEnvelope(header.Type, header.Flags, payload);
                             }
                             else
                             {
@@ -157,7 +213,7 @@ internal sealed partial class SharpLinkServer
                                         DrainRejectedOneWayStreams(
                                             session,
                                             failedRequestId,
-                                            ResolveRawRequestClientStreamCount(payload));
+                                            ResolveRejectedOneWayInputCount(connection, payload, oneWayInputCount));
                                     }
                                     else
                                     {
@@ -177,8 +233,13 @@ internal sealed partial class SharpLinkServer
                                         !TryAcceptInboundStreamProgress(
                                             requestCancellationMap,
                                             failedRequestId,
-                                            out _))
+                                            out _,
+                                            out var failedTerminalOwner))
                                     {
+                                        if (!compressedMailboxOwnedFrame)
+                                            await DrainTerminalStreamProgressAsync(
+                                                session, header.Type, header.Flags, failedRequestId, payload, decoded: false, failedTerminalOwner)
+                                                .ConfigureAwait(false);
                                         continue;
                                     }
 
@@ -200,10 +261,20 @@ internal sealed partial class SharpLinkServer
                             !TryAcceptInboundStreamProgress(
                                 requestCancellationMap,
                                 streamRequestId,
-                                out _))
+                                out _,
+                                out var decodedTerminalOwner))
                         {
-                            session.ReturnDecodedPayload(decodedOwner);
-                            decodedOwner = null;
+                            try
+                            {
+                                await DrainTerminalStreamProgressAsync(
+                                    session, header.Type, header.Flags, streamRequestId, payload, decoded: true, decodedTerminalOwner)
+                                    .ConfigureAwait(false);
+                            }
+                            finally
+                            {
+                                session.ReturnDecodedPayload(decodedOwner);
+                                decodedOwner = null;
+                            }
                             continue;
                         }
 
@@ -220,6 +291,30 @@ internal sealed partial class SharpLinkServer
                                     break;
                                 case ProtocolV2FrameType.Pong:
                                     DebugLogClientHeartbeatReceived(_logger);
+                                    break;
+                                case ContractBindingWire.Bind:
+                                    await HandleContractBindAsync(connection, header.RequestId,
+                                        ContractBindingWire.ReadBind(payload), ct).ConfigureAwait(false);
+                                    break;
+                                case ContractBindingWire.TargetDeclaration:
+                                    await HandleVersionTargetDeclarationAsync(connection, header.RequestId,
+                                        ContractBindingWire.ReadTargetDeclaration(payload), ct).ConfigureAwait(false);
+                                    break;
+                                case ContractBindingWire.InventoryQuery:
+                                    if (!payload.IsEmpty)
+                                        throw RpcSession.InvalidContractBindingFrame("A server inventory query does not carry a Session scope.");
+                                    await HandleVersionInventoryAsync(connection, header.RequestId, ct).ConfigureAwait(false);
+                                    break;
+                                case ContractBindingWire.InventoryReply:
+                                    session.OnVersionInventoryReply(header.RequestId, payload);
+                                    break;
+                                case ContractBindingWire.Release:
+                                    session.EnsureContractBindingReady(RpcSessionRole.Server);
+                                    connection.PreparedBindings.Release(ContractBindingWire.ReadRelease(payload));
+                                    break;
+                                case ContractBindingWire.Coordination:
+                                    // Client-to-server coordination messages are queued synchronously.
+                                    _ = session.OnVersionCoordination(header.RequestId, payload);
                                     break;
                                 case ProtocolV2FrameType.ResponseCompressionPreferenceUpdate:
                                     var responseCompressionPreference =
@@ -239,15 +334,15 @@ internal sealed partial class SharpLinkServer
                                             header.Flags,
                                             payload,
                                             requestCancellationMap,
-                                            ct);
+                                            ct,
+                                            oneWayInputCount,
+                                            detachResponse: true);
                                         break;
                                     }
                                 case ProtocolV2FrameType.Cancel:
                                     var cancelRequestId = unchecked((long)header.RequestId);
                                     var cancelReason = session.ReadNegotiatedCancelReason(payload);
-                                    session.AbortSendStreams(
-                                        cancelRequestId,
-                                        ServerCallTerminationMapper.CreateRemoteCancellationException(cancelReason));
+                                    session.AbortSendStreams(cancelRequestId, cancelReason);
                                     if (requestCancellationMap.TryCapture(
                                             cancelRequestId,
                                             static (requestId, state) => state.CaptureLease(requestId),
@@ -346,9 +441,12 @@ internal sealed partial class SharpLinkServer
         ProtocolV2FrameFlags flags,
         ReadOnlySequence<byte> payload,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
-        CancellationToken serverLoopToken)
+        CancellationToken serverLoopToken,
+        int oneWayInputCount,
+        bool detachResponse)
     {
-        using var requestScope = BeginRequestLogScope(_logger, requestId);
+        var requestScope = BeginRequestLogScope(_logger, requestId);
+        ServerPreparedBindings.Use bindingUse = default;
         try
         {
             if (!TryAcceptRequest(connection, requestId))
@@ -360,7 +458,7 @@ internal sealed partial class SharpLinkServer
                     DrainRejectedOneWayStreams(
                         connection.Session,
                         requestId,
-                        ResolveRawRequestClientStreamCount(payload));
+                        ResolveRejectedOneWayInputCount(connection, payload, oneWayInputCount));
                     return;
                 }
 
@@ -376,10 +474,14 @@ internal sealed partial class SharpLinkServer
                 return;
             }
 
-            var admissionProgram = CaptureAdmissionProgram(requestId);
             ValueTask dispatchTask;
+            var handoff = new DetachedResponseHandoff(detachResponse);
             try
             {
+                var request = ReadRequestEnvelope(connection.Session, payload, flags);
+                var preparation = connection.PreparedBindings.BorrowDispatch(request.InterfaceHash, request.MethodHash,
+                    out bindingUse);
+                var admissionProgram = CaptureAdmissionProgram(requestId);
                 dispatchTask = (flags & ProtocolV2FrameFlags.OneWay) != 0
                     ? DispatchOneWayRpc(
                         connection,
@@ -388,15 +490,23 @@ internal sealed partial class SharpLinkServer
                         payload,
                         requestCancellationMap,
                         serverLoopToken,
-                        admissionProgram)
-                    : DispatchRpcAsync(
+                        admissionProgram,
+                        request,
+                        in preparation,
+                        bindingUse,
+                        oneWayInputCount)
+                    : DispatchRpcCore(
                         connection,
                         requestId,
                         flags,
                         payload,
                         requestCancellationMap,
                         serverLoopToken,
-                        admissionProgram);
+                        admissionProgram,
+                        request,
+                        in preparation,
+                        bindingUse,
+                        ref handoff);
             }
             catch (SharpLinkException exception) when (
                 exception.Code == SharpLinkErrorCode.ProtocolViolation)
@@ -423,7 +533,19 @@ internal sealed partial class SharpLinkServer
             }
 
             payload = default;
-            if (!dispatchTask.IsCompletedSuccessfully)
+            if (handoff.State is { } detached)
+            {
+                // The inner response owns the physical call. Its existing state now
+                // consumes the result and releases this request's original ownership.
+                if (handoff.ReadyInvocation)
+                    detached.ObserveReadyInvocation(this, ref bindingUse, ref requestScope);
+                else if (handoff.QueuedAdmission)
+                    detached.ObserveQueuedRpcDispatch(this, ref bindingUse, ref requestScope);
+                else
+                    detached.ObserveDetachedResponse(this, dispatchTask, ref bindingUse, ref requestScope);
+                return;
+            }
+            if (!TryConsumeCompletedDispatch(dispatchTask))
                 await dispatchTask.ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -437,6 +559,23 @@ internal sealed partial class SharpLinkServer
         {
             LogRpcDispatchUnhandledException(_logger, ex);
         }
+        finally
+        {
+            try { bindingUse.Dispose(); }
+            finally { requestScope?.Dispose(); }
+        }
+    }
+
+    // The usual inline dispatch returns default. A real source can also have completed
+    // before its owner checks it: GetResult returns that frame to its pool.
+    internal static bool TryConsumeCompletedDispatch(ValueTask dispatch)
+    {
+        if (dispatch == ValueTask.CompletedTask)
+            return true;
+        if (!dispatch.IsCompletedSuccessfully)
+            return false;
+        dispatch.GetAwaiter().GetResult();
+        return true;
     }
 
     private async Task AwaitDispatchAsync(ValueTask dispatchTask, long requestId)
@@ -458,8 +597,7 @@ internal sealed partial class SharpLinkServer
         }
     }
 
-    private void ObserveUserCall(ValueTask dispatchTask, long requestId)
-        => _ = AwaitDispatchAsync(dispatchTask, requestId);
+
 
     private async Task ObserveDecodedRequestErrorSend(ValueTask dispatchTask, long requestId)
     {
@@ -467,14 +605,20 @@ internal sealed partial class SharpLinkServer
         await AwaitDispatchAsync(dispatchTask, requestId).ConfigureAwait(false);
     }
 
-    private static async Task DispatchStreamChunkAsync(RpcSession session, long requestId, ReadOnlySequence<byte> payload)
+    private static ValueTask DispatchStreamChunkAsync(RpcSession session, long requestId, ReadOnlySequence<byte> payload)
     {
         var reader = new SequenceReader<byte>(payload);
         if (!reader.TryReadLittleEndian(out short streamIdBits))
             throw new SharpLinkProtocolViolationException(ProtocolViolationReason.MalformedFrame, "StreamData stream ID is truncated.");
         var streamId = unchecked((ushort)streamIdBits);
         var streamPayload = payload.Slice(sizeof(ushort));
-        await session.StreamManager.DispatchChunkAsync(requestId, streamId, streamPayload);
+        if (session.StreamManager.TryDispatchChunk(requestId, streamId, streamPayload, out var dispatch))
+            return dispatch;
+        // A rejected request may have no input route at all. Its sender already
+        // debited the frame, and the receiver retains nothing.
+        if (streamId != 0)
+            session.RefundDiscardedStreamData(requestId, streamId, Math.Max(1, checked((int)streamPayload.Length)));
+        return ValueTask.CompletedTask;
     }
 
     private static void DispatchStreamComplete(

@@ -120,6 +120,22 @@ removal is a single CAS boundary for response, remote error/stream complete, cal
 deadline, consumer abandonment, send failure, connection close and GoAway. Response-stream
 cleanup is subordinate to that terminal decision and late frames cannot republish a removed slot.
 
+### Disconnect cleanup
+
+A completed response or cancellation is not reopened. For a pending call, use
+an already published session failure in preference to a later disconnect error.
+A confirmed expired deadline wins. If reading the clock fails, expiry is
+unknown: keep the transport cause rather than synthesizing a timeout or an
+elapsed-time sample. A failing observer cannot strand a removed
+pending call, later frames, flush markers, queued bytes or capacity waiters.
+Finish draining both queues and surface cleanup failures separately when cleanup
+is joined, without replacing the original cause. Neither the queued
+disconnect handler nor the send pump can assume the other has already cleared the pending table.
+
+See [component tests](../test/SharpLink.UnitTests/Runtime/TerminalObserverDrainTests.cs),
+[public disconnect tests](../test/SharpLink.IntegrationTests/TerminalObserverDrainIntegrationTests.cs)
+and the [original validation record](https://github.com/SunSi12138/SharpLink/blob/99cc82c8f797c556029bdaf5e35ad50b1a81b97d/doc/terminal-observer-drain-validation.md).
+
 ### Server
 
 `ServerCallCancellationState` remains the authoritative server terminal gate whenever a call state
@@ -131,6 +147,24 @@ lookup solely for structural uniformity.
 Inbound stream mailboxes are request children, not terminal authorities: they publish stream peer
 terminal/credit bookkeeping beneath that call lifetime, but cannot change the logical call's
 winning terminal cause.
+
+### Dynamic OneWay input drain
+
+For a dynamic OneWay call with input streams, capture the input mailboxes before
+invoking user code. Removing a route or finishing the handler does not mean a
+child has stopped decoding. Close admission on **all** captured siblings before
+the first discard, disposal or credit callback. Join already admitted work,
+physical child disposal and lease detachment before releasing the service lease,
+including on failure, cancellation or module replacement. Wait for the detach
+callback itself to return, not just its logical detached flag. Late discarded data
+still returns credit; peer termination can reclaim the remaining route without
+reopening a business callback. This local cleanup does not add a remote ACK.
+
+See [input drain](../src/SharpLink.Runtime/StreamManager.InputStreamDrain.cs),
+[sibling ordering](../test/SharpLink.UnitTests/Runtime/DynamicInputDrainOrderingTests.cs),
+[physical disposal](../test/SharpLink.IntegrationTests/DynamicInputDrainComponentTests.cs),
+[dynamic lifetime tests](../test/SharpLink.IntegrationTests/RuntimeAssemblyIntegrationTests.OneWayDrain.cs)
+and the [original validation record](https://github.com/SunSi12138/SharpLink/blob/99cc82c8f797c556029bdaf5e35ad50b1a81b97d/doc/dynamic-oneway-input-drain-validation.md).
 
 ## Removed transfer machinery
 

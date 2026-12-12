@@ -5,9 +5,19 @@
     <EmitCompilerGeneratedFiles>true</EmitCompilerGeneratedFiles>
     <CompilerGeneratedFilesOutputPath>$(BaseIntermediateOutputPath)Generated</CompilerGeneratedFilesOutputPath>
     <DefineConstants Condition="'$(Configuration)' == 'Release'">$(DefineConstants);SHARPLINK_RELEASE_BUILD</DefineConstants>
+    <DefineConstants Condition="'$(SharpLinkOtelEvidence)' == 'true'">$(DefineConstants);SHARPLINK_OTEL_EVIDENCE</DefineConstants>
   </PropertyGroup>
 
+  <ItemGroup Condition="'$(SharpLinkOtelEvidence)' == 'true'">
+    <PackageReference Include="OpenTelemetry" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(SharpLinkOtelEvidence)' != 'true'">
+    <Compile Remove="OtelMeterEvidenceRunner.cs" />
+  </ItemGroup>
+
   <ItemGroup>
+    <Compile Include="../Shared/RuntimeControlPublicationAssertions.cs" Link="Testing/RuntimeControlPublicationAssertions.cs" />
     <ProjectReference Include="..\..\src\SharpLink.Abstractions\SharpLink.Abstractions.csproj" />
     <ProjectReference Include="..\..\src\SharpLink.Server\SharpLink.Server.csproj" />
     <ProjectReference Include="..\..\src\SharpLink.Client\SharpLink.Client.csproj" />
@@ -26,6 +36,11 @@
           Link="SharpLink.DynamicPlugin.Services.dll"
           CopyToOutputDirectory="PreserveNewest"
           CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="../SharpLink.UnitTests/TestOnlyCodecBuilderExtensions.cs" Link="TestOnlyCodecBuilderExtensions.cs" />
+    <Compile Include="../SharpLink.UnitTests/TestOnlyRpcSessionSendExtensions.cs" Link="TestOnlyRpcSessionSendExtensions.cs" />
   </ItemGroup>
 
   <ItemGroup>

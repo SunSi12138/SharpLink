@@ -43,7 +43,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         using var plugin = PluginBundle.Load("dynamic-cancelled-unregister-waits");
         plugin.ResetServiceState();
         await RegisterAllAsync(harness, plugin);
-        object? proxy = GetProxy(harness.Client, plugin.ContractType);
+        object? proxy = await PrepareGeneratedServiceAsync(harness.Client, plugin.ContractType);
         var blocked = InvokeValueTaskAsync<int>(
             proxy,
             plugin.ContractType,
@@ -82,7 +82,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         Ensure(serverRegistration.Succeeded,
             "server background drain removes the cancelled waiter's old registration");
         await WaitForRemoteContractManifestAsync(harness.Client, plugin.ContractType);
-        object? reRegisteredProxy = GetProxy(harness.Client, plugin.ContractType);
+        object? reRegisteredProxy = await PrepareGeneratedServiceAsync(harness.Client, plugin.ContractType);
         Ensure(await InvokeValueTaskAsync<int>(
                 reRegisteredProxy,
                 plugin.ContractType,
@@ -117,7 +117,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         using var plugin = PluginBundle.Load("dynamic-shared-unregister");
         plugin.ResetServiceState();
         await RegisterAllAsync(harness, plugin);
-        object? proxy = GetProxy(harness.Client, plugin.ContractType);
+        object? proxy = await PrepareGeneratedServiceAsync(harness.Client, plugin.ContractType);
         var blocked = InvokeValueTaskAsync<int>(
             proxy,
             plugin.ContractType,
@@ -160,7 +160,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         using var oldPlugin = PluginBundle.Load("replace-dependency-old");
         using var newPlugin = PluginBundle.Load("replace-dependency-new");
         await RegisterAllAsync(harness, oldPlugin);
-        object? oldProxy = GetProxy(harness.Client, oldPlugin.ContractType);
+        object? oldProxy = await PrepareGeneratedServiceAsync(harness.Client, oldPlugin.ContractType);
 
         Ensure(string.Equals(
                 oldPlugin.ContractAssembly.FullName,
@@ -222,7 +222,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             "client Contract replacement without dependants remains supported");
         // Local replacement does not acknowledge the asynchronous server manifest notification.
         await WaitForRemoteContractManifestAsync(harness.Client, newPlugin.ContractType);
-        object? newProxy = GetProxy(harness.Client, newPlugin.ContractType);
+        object? newProxy = await PrepareGeneratedServiceAsync(harness.Client, newPlugin.ContractType);
         Ensure(await InvokeValueTaskAsync<int>(
                 newProxy, newPlugin.ContractType, "UnaryAsync", 4, CancellationToken.None) == 5,
             "safe-order replacement publishes a usable new Contract/service generation");
@@ -246,7 +246,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         await using var harness = await DynamicHarness.CreateAsync();
         using var plugin = PluginBundle.Load("replace-validation");
         await RegisterAllAsync(harness, plugin);
-        object? proxy = GetProxy(harness.Client, plugin.ContractType);
+        object? proxy = await PrepareGeneratedServiceAsync(harness.Client, plugin.ContractType);
 
         var result = await harness.Client.ReplaceAssemblyAsync(
             plugin.ContractAssembly,
@@ -321,9 +321,11 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
     [Test]
     [NotInParallel]
-    public async Task CollectibleContextShouldUnloadAfterFrameworkReferencesAreReleased()
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task CollectibleContextShouldUnloadAfterFrameworkReferencesAreReleased(bool suspendServerInterceptor)
     {
-        var tracked = await LoadInvokeUnregisterAndUnloadAsync();
+        var tracked = await LoadInvokeUnregisterAndUnloadAsync(suspendServerInterceptor);
         for (var attempt = 0; attempt < 20 && tracked.AnyAlive; attempt++)
         {
             GC.Collect();
@@ -333,6 +335,13 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         }
         Ensure(!tracked.AnyAlive,
             $"collectible plugin state must not be rooted by SharpLink; alive: {tracked.AliveNames}");
+
+        // Keep the original regression and its discovery census. Use a fresh context
+        // for each retry/observer path and collect while the live harness stays rooted.
+        foreach (var mode in suspendServerInterceptor
+                     ? new[] { "activity", "intercepted", "intercepted-meter" }
+                     : new[] { "direct", "meter-only" })
+            await VerifyCollectibleRetryUnloadAsync(mode);
     }
 
     [Test]

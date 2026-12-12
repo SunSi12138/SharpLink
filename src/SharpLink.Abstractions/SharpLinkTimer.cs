@@ -1,12 +1,13 @@
+using System.Runtime.CompilerServices;
+
 namespace SharpLink.Abstractions;
 
-internal static class SharpLinkTimer
+internal static partial class SharpLinkTimer
 {
     internal static readonly TimeSpan MaximumDelay = TimeSpan.FromMilliseconds(int.MaxValue);
     private static readonly Task Never = Task.Delay(Timeout.InfiniteTimeSpan);
 
-    internal static ValueTask DelayAsync(TimeSpan delay, CancellationToken cancellationToken)
-        => DelayAsync(delay, TimeProvider.System, cancellationToken);
+
 
     internal static async ValueTask DelayAsync(
         TimeSpan delay,
@@ -22,6 +23,8 @@ internal static class SharpLinkTimer
         await Task.Delay(delay, timeProvider, cancellationToken).ConfigureAwait(false);
     }
 
+    // This deadline-aware result is directly awaited once by the private Retry wrapper.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal static async ValueTask<bool> DelayAsync(
         TimeSpan delay,
         RpcDeadline deadline,
@@ -144,7 +147,53 @@ internal static class SharpLinkTimer
         }
     }
 
-    private sealed class AbsoluteDeadlineSignal : IDisposable
+    // The timed client Unary interceptor already has a unique Task receipt for
+    // its physical invocation. There is no independent waiter cancellation:
+    // cancellation of the invocation itself is still a source terminal outcome.
+    // Race the two existing tasks directly rather than allocate a linked CTS
+    // and a cancellable Task.WaitAsync proxy. WhenAny removes its registration
+    // from the losing task; the caller still observes an abandoned invocation.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal static async ValueTask<bool> WaitForUnaryInterceptorDeadlineAsync(
+        Task task,
+        RpcDeadline deadline,
+        TimeProvider timeProvider)
+    {
+        ArgumentNullException.ThrowIfNull(task);
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        if (deadline.IsExpired(timeProvider))
+            return false;
+        if (task.IsCompleted)
+            return await ClaimTaskCompletionAsync(task, deadline, timeProvider).ConfigureAwait(false);
+
+        // Keep the existing absolute timer creation, arm/recheck and disposal.
+        using var deadlineSignal = new AbsoluteDeadlineSignal(deadline, timeProvider);
+        if (deadlineSignal.IsCompleted)
+            return false;
+
+        var completed = await Task.WhenAny(task, deadlineSignal.Completion).ConfigureAwait(false);
+        if (ReferenceEquals(completed, deadlineSignal.Completion))
+        {
+            // A readiness notification is not a terminal claim. Source completion
+            // still checks the frozen clock, so deadline wins an exact tie.
+            return task.IsCompleted &&
+                await ClaimTaskCompletionAsync(task, deadline, timeProvider).ConfigureAwait(false);
+        }
+
+        // Preserve the original source-terminal arbitration, including faults and
+        // canceled source tasks. Do not synthesize cancellation of the waiter.
+        try
+        {
+            await task.ConfigureAwait(false);
+            return await ClaimTaskCompletionAsync(task, deadline, timeProvider).ConfigureAwait(false);
+        }
+        catch
+        {
+            return await ClaimTaskCompletionAsync(task, deadline, timeProvider).ConfigureAwait(false);
+        }
+    }
+
+    private class AbsoluteDeadlineSignal : IDisposable
     {
         private readonly RpcDeadline _deadline;
         private readonly TimeProvider _timeProvider;
@@ -164,12 +213,25 @@ internal static class SharpLinkTimer
                 this,
                 Timeout.InfiniteTimeSpan,
                 Timeout.InfiniteTimeSpan);
-            ArmFromAbsoluteDeadline();
+            try { ArmFromAbsoluteDeadline(); }
+            catch (Exception armFailure)
+            {
+                // The caller's using declaration cannot own a failed constructor.
+                try { _timer.Dispose(); }
+                catch (Exception disposeFailure) { throw new AggregateException(armFailure, disposeFailure); }
+                throw;
+            }
         }
 
         internal Task Completion => _completion.Task;
 
         internal bool IsCompleted => _completion.Task.IsCompleted;
+
+        // Used by the pending generated-send race. Timer and caller cancellation
+        // compete for the same signal without canceling or consuming the physical source.
+        internal CancellationTokenRegistration ObserveWaitCancellation(CancellationToken token)
+            => token.UnsafeRegister(static (state, canceledToken) =>
+                ((AbsoluteDeadlineSignal)state!)._completion.TrySetCanceled(canceledToken), this);
 
         private void OnTimer()
         {
@@ -218,11 +280,7 @@ internal static class SharpLinkTimer
         return true;
     }
 
-    internal static async ValueTask<bool> WaitAsync(
-        Task task,
-        TimeSpan timeout,
-        CancellationToken cancellationToken = default)
-        => await WaitAsync(task, timeout, TimeProvider.System, cancellationToken).ConfigureAwait(false);
+
 
     internal static async ValueTask<bool> WaitAsync(
         Task task,
@@ -358,15 +416,7 @@ internal static class SharpLinkTimer
         }
     }
 
-    internal static async ValueTask<bool> WaitAsync(
-        SemaphoreSlim semaphore,
-        TimeSpan timeout,
-        CancellationToken cancellationToken)
-        => await WaitAsync(
-            semaphore,
-            timeout,
-            TimeProvider.System,
-            cancellationToken).ConfigureAwait(false);
+
 
     internal static async ValueTask<bool> WaitAsync(
         SemaphoreSlim semaphore,

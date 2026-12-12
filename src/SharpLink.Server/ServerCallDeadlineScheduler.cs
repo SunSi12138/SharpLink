@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Runtime.ExceptionServices;
 namespace SharpLink.Server;
 
 /// <summary>
@@ -20,6 +21,7 @@ internal sealed class ServerCallDeadlineScheduler : IDisposable
     private RpcDeadline _approximateEarliestDeadline;
     private long _deadlineRevision;
     private bool _hasApproximateEarliestDeadline;
+    private bool _mustRetryDeadlineArm;
     private int _scanRunning;
     private int _disposed;
 
@@ -101,11 +103,18 @@ internal sealed class ServerCallDeadlineScheduler : IDisposable
                     deadline,
                     _timeProvider.GetTimestamp()))
             {
-                return;
+                // An earlier bound covers this call only if its timer didn't fail twice.
+                if (!_mustRetryDeadlineArm)
+                    return;
+            }
+            else
+            {
+                _approximateEarliestDeadline = deadline;
+                _hasApproximateEarliestDeadline = true;
             }
 
-            _approximateEarliestDeadline = deadline;
-            _hasApproximateEarliestDeadline = true;
+            // Claim this attempt before Change can reenter with another later deadline.
+            _mustRetryDeadlineArm = false;
             _deadlineRevision++;
         }
 
@@ -126,6 +135,7 @@ internal sealed class ServerCallDeadlineScheduler : IDisposable
             {
                 _approximateEarliestDeadline = default;
                 _hasApproximateEarliestDeadline = false;
+                _mustRetryDeadlineArm = false;
                 _deadlineRevision++;
             }
 
@@ -251,6 +261,7 @@ internal sealed class ServerCallDeadlineScheduler : IDisposable
 
     private void ReconcileDeadlineTimer()
     {
+        ExceptionDispatchInfo? originalFailure = null;
         while (Volatile.Read(ref _disposed) == 0)
         {
             RpcDeadline next;
@@ -258,23 +269,51 @@ internal sealed class ServerCallDeadlineScheduler : IDisposable
             lock (_deadlineGate)
             {
                 if (Volatile.Read(ref _disposed) != 0 || !_hasApproximateEarliestDeadline)
-                    return;
+                    break;
                 next = _approximateEarliestDeadline;
                 revision = _deadlineRevision;
             }
 
-            ArmDeadlineTimer(next);
+            try
+            {
+                ArmDeadlineTimer(next);
+            }
+            catch (Exception error)
+            {
+                if (originalFailure is null)
+                {
+                    // A provider can reenter and then change the timer before throwing.
+                    // Retry once with the latest bound, never with our stale snapshot.
+                    originalFailure = ExceptionDispatchInfo.Capture(error);
+                    continue;
+                }
+
+                lock (_deadlineGate)
+                {
+                    // The timer's physical state is uncertain, even if another registration
+                    // succeeded during Change. Keep the current minimum, not the failed one.
+                    if (Volatile.Read(ref _disposed) == 0 && _hasApproximateEarliestDeadline)
+                    {
+                        _mustRetryDeadlineArm = true;
+                        _deadlineRevision++;
+                    }
+                }
+                break;
+            }
 
             lock (_deadlineGate)
             {
-                if (Volatile.Read(ref _disposed) != 0 ||
-                    !_hasApproximateEarliestDeadline ||
-                    revision == _deadlineRevision)
+                if (Volatile.Read(ref _disposed) != 0 || !_hasApproximateEarliestDeadline)
+                    break;
+                if (revision == _deadlineRevision)
                 {
-                    return;
+                    _mustRetryDeadlineArm = false;
+                    break;
                 }
             }
         }
+
+        originalFailure?.Throw();
     }
 
     private void ArmDeadlineTimer(RpcDeadline deadline)

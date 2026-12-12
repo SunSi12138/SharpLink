@@ -35,6 +35,8 @@ internal readonly struct ServerCallCancellationLease
 
     internal long Generation { get; }
 
+    internal StreamTerminalOwner TerminalOwner => new(State.StreamOwnerId, Generation);
+
     internal ServerCallCancellationState State
         => _state ?? throw new InvalidOperationException("The server call cancellation lease is empty.");
 
@@ -48,12 +50,16 @@ internal readonly struct ServerCallCancellationLease
 /// Owns cancellation, deadline timing and terminal-response eligibility for one server invocation.
 /// The first terminal source wins and all later sources become no-ops.
 /// </summary>
-internal sealed class ServerCallCancellationState : IDisposable
+internal sealed partial class ServerCallCancellationState : IDisposable
 {
     private const int MaxRetained = 4096;
-    private static readonly ConcurrentStack<ServerCallCancellationState> Pool = new();
+    private const int ShardCount = 8;
+    private const int ShardMask = ShardCount - 1;
+    private const int ShardCapacity = MaxRetained / ShardCount;
+    private static readonly RetainedShard[] PoolShards =
+        [new(), new(), new(), new(), new(), new(), new(), new()];
     private static Action<ServerCallCancellationState>? s_beforeRequestActivationForTests;
-    private static int s_retainedCount;
+    private static long s_nextStreamOwnerId;
 
     private readonly Lock _lifetimeGate = new();
     private readonly Lock _terminalGate = new();
@@ -68,10 +74,16 @@ internal sealed class ServerCallCancellationState : IDisposable
     private int _externalUsers;
     private long _leaseGeneration;
     private AdmissionProgram? _admissionProgramUse;
-    private AdmissionLease? _admissionLease;
+    private object? _admissionPermit;
+    private SharpLinkDynamicModuleLease _executionLease;
     private SharpLinkBufferWriterPool? _payloadPool;
     private IRpcByteBufferWriter? _payloadOwner;
     private ServerDecodedBytesPermit? _decodedBytesPermit;
+    private ServerGeneratedInputOwner? _generatedInputs;
+    // Only the physical response dispatcher transfers, completes and clears this scope.
+    // Cancellation callbacks and external leases never touch it.
+    private SharpLinkTelemetry.CallScope _deferredMetrics;
+    private int _earlyInputStreamCount;
     private TimeProvider? _timeProvider;
 
     private ServerCallCancellationState()
@@ -79,11 +91,29 @@ internal sealed class ServerCallCancellationState : IDisposable
     }
 
     public long RequestId { get; private set; }
+    internal long StreamOwnerId { get; } = Interlocked.Increment(ref s_nextStreamOwnerId);
 
     public RpcDeadline Deadline { get; private set; }
 
     public CancellationToken InvocationToken
         => _invocationCancellation?.Token ?? CancellationToken.None;
+
+    // No consumer of the current token exists before queue reservation. The
+    // new source belongs to this generation only and follows normal cleanup.
+    internal CancellationToken BeginDeferredAdmissionCancellation()
+    {
+        lock (_terminalGate)
+        {
+            if (_invocationCancellation is { } existing)
+                return existing.Token;
+
+            var source = new CancellationTokenSource();
+            if (Reason != ServerCallCancellationReason.None)
+                source.Cancel(); // No waiter can have registered yet.
+            _invocationCancellation = source;
+            return source.Token;
+        }
+    }
 
     public ServerCallCancellationReason Reason
         => (ServerCallCancellationReason)Volatile.Read(ref _reason);
@@ -91,6 +121,10 @@ internal sealed class ServerCallCancellationState : IDisposable
     public bool IsAbandoned => Reason is not (ServerCallCancellationReason.None or ServerCallCancellationReason.Completed);
 
     internal bool HasPayloadOwnerForDiagnostics => Volatile.Read(ref _payloadOwner) is not null;
+
+    // Read under this generation's acquired call lease. Dynamic execution attaches
+    // before admission to user code and cannot detach while the call is pinned.
+    internal bool HasDynamicExecutionLease => _executionLease.IsAcquired;
 
     internal static Action<ServerCallCancellationState>? BeforeRequestActivationForTests
     {
@@ -123,10 +157,7 @@ internal sealed class ServerCallCancellationState : IDisposable
         CancellationToken moduleDrainingToken,
         bool supportsCooperativeCancellation)
     {
-        if (!Pool.TryPop(out var state))
-            state = new ServerCallCancellationState();
-        else
-            Interlocked.Decrement(ref s_retainedCount);
+        var state = TakeRetained() ?? new ServerCallCancellationState();
 
         _ = Interlocked.Increment(ref state._leaseGeneration);
         state.RequestId = requestId;
@@ -136,12 +167,13 @@ internal sealed class ServerCallCancellationState : IDisposable
         state._abandonedRecorded = 0;
         state._moduleDrainResponseClaimed = 0;
         state._admissionProgramUse = null;
-        state._admissionLease = null;
+        state._admissionPermit = null;
         state._payloadPool = null;
         state._payloadOwner = null;
         state._decodedBytesPermit = null;
         state._disposeRequested = false;
         state._externalUsers = 0;
+        state._detachedResponseGate = 0;
         state._serverStoppingRegistration = default;
         state._connectionClosedRegistration = default;
         state._moduleDrainingRegistration = default;
@@ -185,11 +217,90 @@ internal sealed class ServerCallCancellationState : IDisposable
             throw new InvalidOperationException("An admission program use is already attached to this call.");
     }
 
+    internal int EarlyInputStreamCount => Volatile.Read(ref _earlyInputStreamCount);
+
+    internal void SetEarlyInputStreamCount(int streamCount)
+        => Volatile.Write(ref _earlyInputStreamCount, streamCount);
+
+    internal void TrackGeneratedInput(ServerGeneratedInputOwner input)
+    {
+        if (EarlyInputStreamCount == 0)
+            return;
+        input.Next = _generatedInputs;
+        _generatedInputs = input;
+    }
+
+    internal ServerGeneratedInputOwner? TakeGeneratedInputs() => Interlocked.Exchange(ref _generatedInputs, null);
+
+    // Transfer only after EnsureTrackedCallState succeeds and before the single response
+    // continuation is started. No extra lock or reference survives the pooled owner's lease.
+    internal void AttachDeferredMetrics(ref SharpLinkTelemetry.CallScope telemetry)
+    {
+        if (!telemetry.IsEnabled)
+            return;
+        System.Diagnostics.Debug.Assert(!_deferredMetrics.IsEnabled);
+        _deferredMetrics = telemetry;
+        telemetry = default;
+    }
+
+    internal void CompleteDeferredMetrics(Exception? exception = null)
+    {
+        if (_deferredMetrics.IsEnabled)
+            SharpLinkServer.CompleteDeferredServerMetrics(ref _deferredMetrics, exception);
+    }
+
     internal void AttachAdmissionLease(AdmissionLease lease)
     {
         ArgumentNullException.ThrowIfNull(lease);
-        if (Interlocked.CompareExchange(ref _admissionLease, lease, null) is not null)
+        AttachAdmissionPermit(lease);
+    }
+
+    private void AttachAdmissionPermit(object permit)
+    {
+        if (Interlocked.CompareExchange(ref _admissionPermit, permit, null) is not null)
             throw new InvalidOperationException("An admission lease is already attached to this call.");
+    }
+
+    // The producer holds a generation use until the count and its owner agree.
+    // It drops that use before publication, so response cleanup does not wait
+    // for the producer's separate result-source acknowledgement.
+    internal void BindLogicalAdmission(AdmissionStateKernel kernel)
+    {
+        AttachAdmissionPermit(kernel);
+        kernel.OnLeaseCreated();
+    }
+
+    internal void ReleaseBoundLogicalAdmission()
+    {
+        var kernel = Volatile.Read(ref _admissionPermit) as AdmissionStateKernel;
+        if (kernel is not null && ReferenceEquals(Interlocked.CompareExchange(ref _admissionPermit, null, kernel), kernel))
+            kernel.OnLeaseDisposed();
+    }
+
+    private void ReleaseAdmissionPermit()
+    {
+        var permit = Interlocked.Exchange(ref _admissionPermit, null);
+        if (permit is AdmissionLease lease)
+            lease.Dispose();
+        else
+            ((AdmissionStateKernel?)permit)?.OnLeaseDisposed();
+    }
+
+    // Dispatch transfers its one original execution lease. The call owner
+    // outlives application exception mapping, scope cleanup, and callbacks.
+    internal void AttachExecutionLease(SharpLinkDynamicModuleLease lease)
+    {
+        lock (_lifetimeGate)
+        {
+            if (!_disposeRequested && !_executionLease.IsAcquired && lease.IsAcquired)
+            {
+                _executionLease = lease;
+                return;
+            }
+        }
+
+        lease.Dispose();
+        throw new InvalidOperationException("A dynamic execution lease needs one live call owner.");
     }
 
     internal void AttachPayloadOwner(
@@ -230,9 +341,8 @@ internal sealed class ServerCallCancellationState : IDisposable
         }
     }
 
-    internal bool TryActivateRequest(ServerRequestPermit requestPermit)
+    internal bool TryActivateRequest(ServerDispatchPermit requestPermit)
     {
-        ArgumentNullException.ThrowIfNull(requestPermit);
         Volatile.Read(ref s_beforeRequestActivationForTests)?.Invoke(this);
         lock (_terminalGate)
         {
@@ -404,11 +514,157 @@ internal sealed class ServerCallCancellationState : IDisposable
 
     private void ReturnCore()
     {
+        var executionLease = _executionLease;
+        _executionLease = default;
+        try
+        {
+            ClearOwnedResources();
+        }
+        finally
+        {
+            executionLease.Dispose();
+        }
+
+        // The detached response consumes the inner source and releases the binding/scope
+        // after physical cleanup. Do not publish the state to the pool until both exit.
+        // Normal calls still return directly after the original cleanup boundary.
+        RetainAfterPhysicalCleanup();
+    }
+
+    private static ServerCallCancellationState? TakeRetained()
+        => TakeRetained(PoolShards, Environment.CurrentManagedThreadId & ShardMask);
+
+    // The explicit shard set lets race tests exercise this same lookup against an
+    // isolated pool. The optional test seam is reached only outside shard gates.
+    internal static ServerCallCancellationState? TakeRetained(
+        RetainedShard[] shards, int home, Action? beforeContendedRetry = null)
+    {
+        var local = shards[home];
+        lock (local.Gate)
+        {
+            if (local.Count != 0)
+                return local.PopUnderGate();
+        }
+
+        // Preserve the nonblocking donor fast path. Distinguish a nonempty
+        // observation whose lock was busy from a donor observed empty.
+        var contended = 0;
+        for (var offset = 1; offset < ShardCount; offset++)
+        {
+            var index = (home + offset) & ShardMask;
+            var donor = shards[index];
+            if (Volatile.Read(ref donor.Count) == 0)
+                continue;
+            if (!donor.Gate.TryEnter())
+            {
+                contended |= 1 << index;
+                continue;
+            }
+
+            try
+            {
+                if (donor.Count != 0)
+                    return donor.PopUnderGate();
+            }
+            finally
+            {
+                donor.Gate.Exit();
+            }
+        }
+
+        if (contended == 0)
+            return null;
+
+        // Only a failed complete scan with observed contention pays this cost.
+        // Recheck each previously busy donor at most once under its gate.
+        // Never nest gates, retry indefinitely, or wait on an empty observation.
+        beforeContendedRetry?.Invoke();
+        for (var offset = 1; offset < ShardCount; offset++)
+        {
+            var index = (home + offset) & ShardMask;
+            if ((contended & (1 << index)) == 0)
+                continue;
+            var donor = shards[index];
+            lock (donor.Gate)
+            {
+                if (donor.Count != 0)
+                    return donor.PopUnderGate();
+            }
+        }
+
+        // The pool may really have become empty while the donor scan raced.
+        return null;
+    }
+
+    private static void Retain(ServerCallCancellationState state)
+    {
+        var home = Environment.CurrentManagedThreadId & ShardMask;
+        var local = PoolShards[home];
+        lock (local.Gate)
+        {
+            if (local.Count < ShardCapacity)
+            {
+                local.PushUnderGate(state);
+                return;
+            }
+        }
+
+        // Each stripe caps independently: at most ShardCount*ShardCapacity states
+        // are retained even when different threads return concurrently.
+        for (var offset = 1; offset < ShardCount; offset++)
+        {
+            var spare = PoolShards[(home + offset) & ShardMask];
+            if (Volatile.Read(ref spare.Count) >= ShardCapacity || !spare.Gate.TryEnter())
+                continue;
+
+            try
+            {
+                if (spare.Count < ShardCapacity)
+                {
+                    spare.PushUnderGate(state);
+                    return;
+                }
+            }
+            finally
+            {
+                spare.Gate.Exit();
+            }
+        }
+    }
+
+    internal sealed class RetainedShard
+    {
+        internal readonly Lock Gate = new();
+        internal int Count;
+        private ServerCallCancellationState?[]? _items;
+
+        internal ServerCallCancellationState PopUnderGate()
+        {
+            var items = _items!;
+            var index = --Count;
+            var item = items[index]!;
+            items[index] = null;
+            return item;
+        }
+
+        internal void PushUnderGate(ServerCallCancellationState state)
+        {
+            var items = _items ??= new ServerCallCancellationState?[ShardCapacity];
+            items[Count++] = state;
+        }
+    }
+
+    private void ClearOwnedResources()
+    {
+        // Dispatch completes transferred metrics before releasing its physical owner.
+        // Never invoke Meter callbacks from pool return or a cancellation callback.
+        System.Diagnostics.Debug.Assert(!_deferredMetrics.IsEnabled);
+        _deferredMetrics = default;
         _moduleDrainingRegistration.Dispose();
         _connectionClosedRegistration.Dispose();
         _serverStoppingRegistration.Dispose();
         _invocationCancellation?.Dispose();
-        Interlocked.Exchange(ref _admissionLease, null)?.Dispose();
+        ReleaseAdmissionPermit();
         Interlocked.Exchange(ref _admissionProgramUse, null)?.ReleaseUse();
         var payloadOwner = Interlocked.Exchange(ref _payloadOwner, null);
         var payloadPool = Interlocked.Exchange(ref _payloadPool, null);
@@ -436,15 +692,6 @@ internal sealed class ServerCallCancellationState : IDisposable
         _reason = (int)ServerCallCancellationReason.None;
         _abandonedRecorded = 0;
         _moduleDrainResponseClaimed = 0;
-
-        while (true)
-        {
-            var retained = Volatile.Read(ref s_retainedCount);
-            if (retained >= MaxRetained)
-                return;
-            if (Interlocked.CompareExchange(ref s_retainedCount, retained + 1, retained) == retained)
-                break;
-        }
-        Pool.Push(this);
+        _earlyInputStreamCount = 0;
     }
 }

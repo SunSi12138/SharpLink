@@ -17,6 +17,7 @@ internal sealed partial class SharpLinkClient
         private readonly Lock _gate = new();
         private readonly HashSet<ClientConnection> _retiringConnections = [];
         private Task? _connectTask;
+        private CredentialAttempt? _initialCredential;
         private Task? _stopTask;
         private int _reconnectCursor;
         private int _initialDialReservations;
@@ -49,23 +50,15 @@ internal sealed partial class SharpLinkClient
         public int ActiveStreamCount => CountConnections(static connection =>
             connection.Session.StreamManager.ActiveStreamCount);
 
-        public SharpLinkEndpointSelectionPolicySnapshot GetEndpointSelectionPolicySnapshot()
-            => _topology.GetEndpointSelectionPolicySnapshot();
-
-        public void UpdateLoadBalancing(SharpLinkLoadBalancingStrategy strategy)
-            => _topology.UpdateLoadBalancing(strategy);
-
-        public void UpdateEndpointSelector(ISharpLinkEndpointSelector selector)
-            => _topology.UpdateEndpointSelector(selector);
-
         public void BeginStop()
         {
             lock (_gate)
                 Volatile.Write(ref _stopping, 1);
         }
 
-        public ValueTask ConnectAsync(CancellationToken cancellationToken)
+        public ValueTask ConnectAsync(CancellationToken cancellationToken, out CredentialAttempt? credential)
         {
+            credential = null;
             Task task;
             lock (_gate)
             {
@@ -75,12 +68,14 @@ internal sealed partial class SharpLinkClient
                     return ValueTask.FromException(CreateConnectionClosedException("Client has stopped."));
                 if (ReadyConnectionCount != 0)
                     return ValueTask.CompletedTask;
-                _client.TransitionTo(SharpLinkConnectionState.Connecting);
+                _client.TransitionTo(ClientDialPhase.Connecting);
                 // A cluster initialization attempt belongs to the client, not to the first caller.
                 // Individual callers still observe their own cancellation through WaitAsync below.
                 if (_connectTask is null || _connectTask.IsFaulted || _connectTask.IsCanceled)
                 {
-                    _connectTask = ConnectInitialAsync(_client._shutdownCts.Token);
+                    var origin = _client.BeginCredentialAttempt();
+                    var initial = ConnectInitialAsync(_client._shutdownCts.Token, origin);
+                    (_connectTask, _initialCredential) = (initial, origin);
                     _client.TrackFrameworkTask(
                         _connectTask,
                         "StaticClusterInitialConnect",
@@ -88,21 +83,24 @@ internal sealed partial class SharpLinkClient
                 }
                 else if (_connectTask.IsCompleted)
                 {
-                    _connectTask = WaitForRecoveryAsync();
+                    (_connectTask, _initialCredential) = (WaitForRecoveryAsync(), null);
                     _client.TrackFrameworkTask(
                         _connectTask,
                         "StaticClusterRecoveryWait",
                         TaskObservationMode.ExternallyObserved);
                 }
-                task = _connectTask;
+                (task, credential) = (_connectTask, _initialCredential);
             }
             return cancellationToken.CanBeCanceled ? new ValueTask(task.WaitAsync(cancellationToken)) : new ValueTask(task);
         }
 
-        public ClientConnection GetReadyConnection(
+        public ClientConnection? GetReadyConnection(
             RpcMethodDescriptor? method,
-            EndpointRetrySelectionState? retrySelection,
-            AttemptOutcomeState? attemptOutcome)
+            scoped Span<EndpointRetrySelectionState> retrySelection,
+            AttemptOutcomeState? attemptOutcome,
+            bool reserveCall = true,
+            PreparedBindingSite? prepared = null,
+            bool deferAdmissionDenial = false)
         {
             var snapshot = _topology.SelectionSnapshot;
             var selectionPolicy = _topology.CaptureSelectionPolicy();
@@ -113,9 +111,21 @@ internal sealed partial class SharpLinkClient
                 throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "No SharpLink endpoint is ready.");
             }
 
-            var excluded = retrySelection?.GetExcludedMask(snapshot, endpoints.Length) ?? 0UL;
+            ulong unprepared = 0;
+            if (prepared is not null)
+                for (var i = 0; i < endpoints.Length; i++)
+                    if (!prepared.CanSelectFrom(endpoints[i].ReadyConnections))
+                        unprepared |= 1UL << i;
+            var excluded = unprepared;
+            if (!retrySelection.IsEmpty)
+                excluded |= retrySelection[0].GetExcludedMask(snapshot, endpoints.Length, unprepared);
+            var all = endpoints.Length == 64 ? ulong.MaxValue : (1UL << endpoints.Length) - 1;
+            var policyDenied = false;
+            var reservationMissed = false;
             for (var attempt = 0; attempt < endpoints.Length; attempt++)
             {
+                if (prepared is not null && excluded == all)
+                    break;
                 var selectedIndex = _topology.SelectEndpoint(snapshot, selectionPolicy, excluded);
                 if ((uint)selectedIndex >= (uint)endpoints.Length || (excluded & (1UL << selectedIndex)) != 0)
                 {
@@ -126,18 +136,23 @@ internal sealed partial class SharpLinkClient
                 var candidate = snapshot.Candidates[selectedIndex];
                 if (method is not null && attemptOutcome is not null && !attemptOutcome.TryAcquire(candidate))
                 {
-                    retrySelection?.Exclude(snapshot, selectedIndex);
+                    policyDenied = true;
+                    if (!retrySelection.IsEmpty)
+                        retrySelection[0].Exclude(snapshot, selectedIndex);
                     excluded |= 1UL << selectedIndex;
                     continue;
                 }
-                var connection = SelectConnection(endpoints[selectedIndex]);
-                retrySelection?.Exclude(snapshot, selectedIndex);
+                var connection = EndpointSelectionKernel.SelectConnection(endpoints[selectedIndex].ReadyConnections, reserveCall, prepared);
+                if (!retrySelection.IsEmpty)
+                    retrySelection[0].Exclude(snapshot, selectedIndex);
                 if (connection is not null)
                 {
-                    if (connection.ActiveCallCount != 0)
+                    // Expansion opens transport only. It does not add the new Session to a prepared cohort.
+                    if (reserveCall && connection.ActiveCallCount != 0)
                         EnsureExpansion(endpoints[selectedIndex]);
                     return connection;
                 }
+                reservationMissed = true;
                 attemptOutcome?.CompleteWithoutPending(
                     PendingCallCompletionReason.ConnectionClosed,
                     CreateConnectionClosedException("The selected static endpoint connection is no longer ready."));
@@ -145,7 +160,9 @@ internal sealed partial class SharpLinkClient
             }
 
             SharpLinkTelemetry.RecordSelectionFailure("no_admitted_connection");
-            throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "No SharpLink endpoint connection is ready.");
+            if (deferAdmissionDenial && policyDenied && !reservationMissed)
+                return null;
+            throw CreateUnadmittedClusterException();
         }
 
         public void MarkConnectionDraining(ClientConnection connection)
@@ -193,7 +210,7 @@ internal sealed partial class SharpLinkClient
 
             EnsureReconnect(endpoint);
             if (ReadyConnectionCount == 0)
-                _client.TransitionTo(SharpLinkConnectionState.Reconnecting);
+                _client.TransitionTo(ClientDialPhase.Reconnecting);
         }
 
         public bool TryGetEndpointCandidate(ClientConnection connection, out SharpLinkEndpointCandidate candidate)
@@ -262,15 +279,15 @@ internal sealed partial class SharpLinkClient
             }
         }
 
-        private async Task ConnectInitialAsync(CancellationToken cancellationToken)
+        private async Task ConnectInitialAsync(CancellationToken cancellationToken, CredentialAttempt? credential)
         {
             Interlocked.Increment(ref _initialConnectCoordinatorCount);
             try
             {
-                Exception? lastFailure = null;
+                InitialDialResult selected = default;
                 var parallelism = Math.Min(Math.Min(TargetReadyEndpointCount, _endpoints.Length), 4);
                 var nextEndpoint = 0;
-                var remaining = new List<Task<Exception?>>(parallelism);
+                var remaining = new List<Task<InitialDialResult>>(parallelism);
                 while (nextEndpoint < parallelism)
                 {
                     var endpoint = _endpoints[nextEndpoint++];
@@ -285,7 +302,7 @@ internal sealed partial class SharpLinkClient
                 {
                     var completed = await Task.WhenAny(remaining).ConfigureAwait(false);
                     remaining.Remove(completed);
-                    lastFailure ??= await completed.ConfigureAwait(false);
+                    if (selected.Failure is null) selected = await completed.ConfigureAwait(false);
                     if (ReadyConnectionCount != 0)
                     {
                         EnsureMinimumReadyEndpoints();
@@ -307,11 +324,12 @@ internal sealed partial class SharpLinkClient
                 EnsureMinimumReadyEndpoints();
                 if (ReadyConnectionCount == 0)
                 {
-                    _client.TransitionTo(SharpLinkConnectionState.Faulted);
+                    _client.TransitionTo(ClientDialPhase.Faulted);
+                    credential?.Select(selected.Origin);
                     throw new SharpLinkException(
                         SharpLinkErrorCode.Unavailable,
                         "No static SharpLink endpoint could connect.",
-                        lastFailure);
+                        selected.Failure);
                 }
             }
             finally
@@ -346,7 +364,7 @@ internal sealed partial class SharpLinkClient
             }
         }
 
-        private void TrackInitialDials(IEnumerable<Task<Exception?>> attempts)
+        private void TrackInitialDials(IEnumerable<Task<InitialDialResult>> attempts)
         {
             var tracked = attempts.ToArray();
             lock (_gate)
@@ -361,7 +379,7 @@ internal sealed partial class SharpLinkClient
             }
         }
 
-        private async Task ObserveInitialDialAsync(Task<Exception?> attempt)
+        private async Task ObserveInitialDialAsync(Task<InitialDialResult> attempt)
         {
             var shouldReconcile = false;
             try
@@ -384,23 +402,15 @@ internal sealed partial class SharpLinkClient
                 EnsureMinimumReadyEndpoints();
         }
 
-        private async Task<Exception?> TryConnectOneAfterInitialReservationAsync(
-            EndpointState endpoint,
-            CancellationToken cancellationToken,
-            Task startGate)
+        private async Task<InitialDialResult> TryConnectOneAfterInitialReservationAsync(
+            EndpointState endpoint, CancellationToken cancellationToken, Task startGate)
         {
             await startGate.ConfigureAwait(false);
-            return await TryConnectOneAsync(endpoint, cancellationToken).ConfigureAwait(false);
-        }
-
-        private async Task<Exception?> TryConnectOneAsync(
-            EndpointState endpoint,
-            CancellationToken cancellationToken)
-        {
+            var origin = _client.BeginCredentialAttempt();
             try
             {
-                await ConnectOneAsync(endpoint, cancellationToken).ConfigureAwait(false);
-                return null;
+                await ConnectOneAsync(endpoint, cancellationToken, origin).ConfigureAwait(false);
+                return default;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || _client._shutdownCts.IsCancellationRequested)
             {
@@ -408,11 +418,11 @@ internal sealed partial class SharpLinkClient
             }
             catch (Exception exception)
             {
-                return exception;
+                return new InitialDialResult(exception, origin);
             }
         }
 
-        private async Task ConnectOneAsync(EndpointState endpoint, CancellationToken cancellationToken)
+        private async Task ConnectOneAsync(EndpointState endpoint, CancellationToken cancellationToken, CredentialAttempt? credential)
         {
             lock (_gate)
             {
@@ -449,7 +459,7 @@ internal sealed partial class SharpLinkClient
                         _client._requestCompressionPolicy));
                 transport = null;
 
-                await _client.CompleteHandshakeAsync(session, attemptCts.Token, cancellationToken)
+                await _client.CompleteHandshakeAsync(session, attemptCts.Token, cancellationToken, credential)
                     .ConfigureAwait(false);
                 failureStage = SharpLinkConnectionFailureStage.Readiness;
                 if (_client._beforeReadyPublicationTestHook is not null)
@@ -547,8 +557,8 @@ internal sealed partial class SharpLinkClient
             if (Volatile.Read(ref _stopping) == 0)
             {
                 _client.TransitionTo(ReadyConnectionCount == 0
-                    ? SharpLinkConnectionState.Reconnecting
-                    : SharpLinkConnectionState.Ready);
+                    ? ClientDialPhase.Reconnecting
+                    : ClientDialPhase.Ready);
                 EnsureReconnect(endpoint);
                 EnsureMinimumReadyEndpoints();
             }
@@ -622,16 +632,17 @@ internal sealed partial class SharpLinkClient
 
         private async Task ExpandAsync(EndpointState endpoint)
         {
+            var origin = _client.BeginCredentialAttempt();
             try
             {
-                await ConnectOneAsync(endpoint, _client._shutdownCts.Token).ConfigureAwait(false);
+                await ConnectOneAsync(endpoint, _client._shutdownCts.Token, origin).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (_client._shutdownCts.IsCancellationRequested)
             {
             }
             catch (Exception exception)
             {
-                LogClientConnectionAttemptFailed(_client._logger, nameof(ExpandAsync), exception);
+                LogDialFailure(_client._logger, nameof(ExpandAsync), exception, origin);
                 if (endpoint.ReadyConnections.Length == 0)
                     EnsureReconnect(endpoint);
             }
@@ -654,6 +665,7 @@ internal sealed partial class SharpLinkClient
                         baseDelay = ResolveReconnectDelay(endpoint.ReconnectDelayTicks, generation.Policy);
                     }
 
+                    var origin = _client.BeginCredentialAttempt();
                     try
                     {
                         if (!await _client.WaitForReconnectDelayAsync(
@@ -669,7 +681,7 @@ internal sealed partial class SharpLinkClient
                             break;
 
                         SharpLinkTelemetry.ReconnectAttempt();
-                        await ConnectOneAsync(endpoint, _client._shutdownCts.Token).ConfigureAwait(false);
+                        await ConnectOneAsync(endpoint, _client._shutdownCts.Token, origin).ConfigureAwait(false);
                         var completionPolicy = generation.Policy;
                         lock (_gate)
                         {
@@ -689,7 +701,7 @@ internal sealed partial class SharpLinkClient
                     }
                     catch (Exception exception)
                     {
-                        LogClientConnectionAttemptFailed(_client._logger, nameof(ReconnectAsync), exception);
+                        LogDialFailure(_client._logger, nameof(ReconnectAsync), exception, origin);
                         var completionPolicy = generation.Policy;
                         lock (_gate)
                         {
@@ -719,7 +731,7 @@ internal sealed partial class SharpLinkClient
             if (ReadyConnectionCount == 0)
                 return;
             _client._readyTimestamp = _client._runtimeContext.TimeProvider.GetTimestamp();
-            _client.TransitionTo(SharpLinkConnectionState.Ready);
+            _client.TransitionTo(ClientDialPhase.Ready);
         }
 
         private void PublishReadySnapshotLocked()
@@ -736,9 +748,6 @@ internal sealed partial class SharpLinkClient
                 ReadyConnections: publication.ReadyConnections,
                 TargetReadyEndpoints: TargetReadyEndpointCount));
         }
-
-        private static ClientConnection? SelectConnection(EndpointState endpoint)
-            => EndpointSelectionKernel.SelectConnection(endpoint.ReadyConnections);
 
         private EndpointState? FindEndpointLocked(ClientConnection connection)
         {

@@ -51,9 +51,17 @@ public class SharedMemoryPipelineLifecycleTests
             await first.WaitAsync(TimeSpan.FromSeconds(2));
             throw new Exception("expected the active read to observe its cancellation token");
         }
-        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        catch (OperationCanceledException exception) when (exception.CancellationToken == cancellation.Token)
         {
         }
+
+        // Cancellation of the first wait must not poison a reused state machine or pulse.
+        var next = reader.ReadAsync();
+        await Assert.That(next.IsCompleted).IsFalse();
+        reader.CancelPendingRead();
+        var canceled = await next.AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        await Assert.That(canceled.IsCanceled && canceled.Buffer.IsEmpty).IsTrue();
+        reader.AdvanceTo(canceled.Buffer.End);
         reader.Complete();
     }
 
@@ -85,6 +93,226 @@ public class SharedMemoryPipelineLifecycleTests
             reader.AdvanceTo(result.Buffer.End);
 
         await Assert.That(activeReadObservedData).IsTrue();
+    }
+
+    [Test]
+    [Arguments(8)]
+    [Arguments(64)]
+    public async Task ShortSpinShouldStillArmAndReceiveARegularWrite(int spinCount)
+    {
+        await using var harness = await PipelineHarness.CreateAsync();
+        var reader = new SharedMemoryPipeReader(harness.Direction, harness.Control, spinCount);
+        var writer = new SharedMemoryPipeWriter(harness.Direction, harness.PeerControl, spinCount);
+        var read = reader.ReadAsync().AsTask();
+        await Assert.That(read.IsCompleted).IsFalse();
+
+        writer.GetSpan(1)[0] = 42;
+        writer.Advance(1);
+        await writer.FlushAsync();
+
+        var result = await read.WaitAsync(TimeSpan.FromSeconds(2));
+        await Assert.That(result.Buffer.Length).IsEqualTo(1L);
+        await Assert.That(result.Buffer.FirstSpan[0]).IsEqualTo((byte)42);
+        reader.AdvanceTo(result.Buffer.End);
+        reader.Complete();
+        writer.Complete();
+    }
+
+    [Test]
+    [Arguments(8)]
+    [Arguments(64)]
+    public async Task ShortSpinShouldStillResumeAWriterAfterSpaceReturns(int spinCount)
+    {
+        await using var harness = await PipelineHarness.CreateAsync();
+        var reader = new SharedMemoryPipeReader(harness.Direction, harness.Control, spinCount);
+        var writer = new SharedMemoryPipeWriter(harness.Direction, harness.PeerControl, spinCount);
+        var capacity = harness.Direction.Capacity;
+        writer.GetSpan(capacity)[..capacity].Clear();
+        writer.Advance(capacity);
+        await writer.FlushAsync();
+
+        writer.GetSpan(1)[0] = 42;
+        writer.Advance(1);
+        var flush = writer.FlushAsync().AsTask();
+        await Assert.That(flush.IsCompleted).IsFalse();
+        await Assert.That(reader.TryRead(out var full)).IsTrue();
+        await Assert.That(full.Buffer.Length).IsEqualTo((long)capacity);
+        reader.AdvanceTo(full.Buffer.End);
+
+        await flush.WaitAsync(TimeSpan.FromSeconds(2));
+        await Assert.That(reader.TryRead(out var next)).IsTrue();
+        await Assert.That(next.Buffer.Length).IsEqualTo(1L);
+        await Assert.That(next.Buffer.FirstSpan[0]).IsEqualTo((byte)42);
+        reader.AdvanceTo(next.Buffer.End);
+        reader.Complete();
+        writer.Complete();
+    }
+
+    [Test]
+    public async Task ReaderShouldWaitForNewBytesAfterExaminingTheStagedTail()
+    {
+        await using var harness = await PipelineHarness.CreateAsync();
+        var reader = new SharedMemoryPipeReader(harness.Direction, harness.Control, spinCount: 0);
+        var writer = new SharedMemoryPipeWriter(harness.Direction, harness.PeerControl, spinCount: 0);
+        var capacity = harness.Direction.Capacity;
+
+        try
+        {
+            await WriteAsync(capacity, 1);
+            var first = await ReadAsync();
+            reader.AdvanceTo(first.Buffer.Start, first.Buffer.End);
+
+            await WriteAsync(capacity, 2);
+            var firstTwo = await ReadAsync();
+            await Assert.That(firstTwo.Buffer.Length).IsEqualTo(2L * capacity);
+            reader.AdvanceTo(firstTwo.Buffer.GetPosition(capacity), firstTwo.Buffer.End);
+
+            await WriteAsync(capacity, 3);
+            var lastTwo = await ReadAsync();
+            await Assert.That(lastTwo.Buffer.Length).IsEqualTo(2L * capacity);
+            await Assert.That(lastTwo.Buffer.FirstSpan.Length).IsEqualTo(capacity);
+            await Assert.That(lastTwo.Buffer.FirstSpan[0]).IsEqualTo((byte)2);
+            // This releases the current first staging segment, whose running index is nonzero.
+            reader.AdvanceTo(lastTwo.Buffer.GetPosition(capacity), lastTwo.Buffer.End);
+
+            await Assert.That(reader.TryRead(out _)).IsFalse();
+            await WriteAsync(1, 4);
+            var tail = await ReadAsync();
+            await Assert.That(tail.Buffer.Length).IsEqualTo(capacity + 1L);
+            await Assert.That(tail.Buffer.FirstSpan[0]).IsEqualTo((byte)3);
+            await Assert.That(tail.Buffer.Slice(capacity).FirstSpan[0]).IsEqualTo((byte)4);
+            reader.AdvanceTo(tail.Buffer.End);
+        }
+        finally
+        {
+            reader.Complete();
+            writer.Complete();
+        }
+
+        Task<System.IO.Pipelines.ReadResult> ReadAsync() => reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+
+        async Task WriteAsync(int length, byte value)
+        {
+            writer.GetSpan(length)[..length].Fill(value);
+            writer.Advance(length);
+            await writer.FlushAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        }
+    }
+
+    [Test]
+    [NotInParallel]
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task LateReadDuringCompletionMustNotBorrowAnotherConnectionsStagingHead(bool useAsyncRead)
+    {
+        const BindingFlags PrivateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
+        await using var first = await PipelineHarness.CreateAsync();
+        await using var second = await PipelineHarness.CreateAsync();
+        var firstReader = new SharedMemoryPipeReader(first.Direction, first.Control, spinCount: 0);
+        var firstWriter = new SharedMemoryPipeWriter(first.Direction, first.PeerControl, spinCount: 0);
+        var secondReader = new SharedMemoryPipeReader(second.Direction, second.Control, spinCount: 0);
+        var secondWriter = new SharedMemoryPipeWriter(second.Direction, second.PeerControl, spinCount: 0);
+
+        var staging = typeof(SharedMemoryPipeReader).GetField("_staging", PrivateInstance)!;
+        var heads = staging.FieldType.GetField("HeadPool", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
+        var rent = heads.GetType().GetMethod("TryRent", PrivateInstance)!;
+        var @return = heads.GetType().GetMethod("Return", PrivateInstance)!;
+        var held = new List<object>();
+        // Leave the returned head as the only available shell in this isolated test.
+        while (rent.Invoke(heads, null) is { } idle)
+            held.Add(idle);
+
+        Task? close = null;
+        try
+        {
+            await WriteAsync(firstWriter, 4096, 0x31);
+            var firstPrefix = await firstReader.ReadAsync();
+            firstReader.AdvanceTo(firstPrefix.Buffer.Start, firstPrefix.Buffer.End);
+            var head = (ReadOnlySequenceSegment<byte>)staging.GetValue(firstReader)!;
+            await WriteAsync(firstWriter, 1, 0x42);
+
+            await WriteAsync(secondWriter, 4096, 0x53);
+            var secondPrefix = await secondReader.ReadAsync();
+
+            var outboundGate = typeof(SharedMemoryControlChannel).GetField("_outboundStateGate", PrivateInstance)!
+                .GetValue(first.Control)!;
+            System.IO.Pipelines.ReadResult late = default;
+            bool observedLocalEnd;
+            object? borrowedHead = null;
+            // Make Complete publish local closure, then stop at the real space
+            // notification before it can detach staging. A late read must not
+            // enter the old staging epoch even while that owner is still attached.
+            lock (outboundGate)
+            {
+                first.Direction.SetWriterWaiting();
+                close = Task.Run(() => firstReader.Complete());
+                if (!SpinWait.SpinUntil(() => first.Direction.IsReaderClosed, TimeSpan.FromSeconds(5)))
+                    throw new TimeoutException("Reader did not publish local closure.");
+                if (!ReferenceEquals(staging.GetValue(firstReader), head))
+                    throw new InvalidOperationException("Close was not held before the staging detach.");
+
+                bool received;
+                if (useAsyncRead)
+                {
+                    var pending = firstReader.ReadAsync();
+                    received = pending.IsCompletedSuccessfully;
+                    if (received)
+                        late = pending.Result;
+                    else
+                        firstReader.CancelPendingRead();
+                }
+                else
+                {
+                    received = firstReader.TryRead(out late);
+                }
+
+                observedLocalEnd = received && late.IsCompleted && !late.IsCanceled && late.Buffer.IsEmpty;
+                if (received && !late.Buffer.IsEmpty)
+                    firstReader.AdvanceTo(late.Buffer.End);
+                if (observedLocalEnd)
+                {
+                    secondReader.AdvanceTo(secondPrefix.Buffer.Start, secondPrefix.Buffer.End);
+                    borrowedHead = staging.GetValue(secondReader);
+                }
+                else
+                {
+                    secondReader.AdvanceTo(secondPrefix.Buffer.End);
+                }
+            }
+
+            await close.WaitAsync(TimeSpan.FromSeconds(5));
+            await Assert.That(observedLocalEnd).IsTrue();
+            await Assert.That(ReferenceEquals(borrowedHead, head)).IsTrue();
+            await Assert.That(firstReader.TryRead(out var afterReuse) &&
+                afterReuse.IsCompleted && afterReuse.Buffer.IsEmpty).IsTrue();
+
+            await WriteAsync(secondWriter, 1, 0x64);
+            secondWriter.Complete(); // A peer EOF must still expose staged bytes.
+            var secondTail = await secondReader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            await Assert.That(secondTail.IsCompleted && !secondTail.IsCanceled).IsTrue();
+            await Assert.That(secondTail.Buffer.Length).IsEqualTo(4097L);
+            await Assert.That(secondTail.Buffer.FirstSpan[0]).IsEqualTo((byte)0x53);
+            await Assert.That(secondTail.Buffer.Slice(4096).FirstSpan[0]).IsEqualTo((byte)0x64);
+            secondReader.AdvanceTo(secondTail.Buffer.End);
+        }
+        finally
+        {
+            if (close is not null)
+                await close.WaitAsync(TimeSpan.FromSeconds(5));
+            firstReader.Complete();
+            secondReader.Complete();
+            firstWriter.Complete();
+            secondWriter.Complete();
+            foreach (var idle in held)
+                @return.Invoke(heads, [idle]);
+        }
+
+        static async Task WriteAsync(System.IO.Pipelines.PipeWriter writer, int size, byte value)
+        {
+            writer.GetSpan(size)[..size].Fill(value);
+            writer.Advance(size);
+            await writer.FlushAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        }
     }
 
     [Test]

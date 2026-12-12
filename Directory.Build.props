@@ -1,13 +1,27 @@
 <Project>
     <PropertyGroup>
-        <TargetFramework Condition="'$(MSBuildProjectName)' != 'SharpLink.Generator'">net10.0</TargetFramework>
+        <!-- Only shipping libraries multi-target. Preserve the existing framework of test,
+             demo, tool and explicit platform projects; keep the analyzer host compatible. -->
+        <SharpLinkShippingLibrary Condition="
+            '$(MSBuildProjectName)' == 'SharpLink.Abstractions' or
+            '$(MSBuildProjectName)' == 'SharpLink.Client' or
+            '$(MSBuildProjectName)' == 'SharpLink.Compression.Zstd' or
+            '$(MSBuildProjectName)' == 'SharpLink.Hosting' or
+            '$(MSBuildProjectName)' == 'SharpLink.Runtime' or
+            '$(MSBuildProjectName)' == 'SharpLink.Sdk' or
+            '$(MSBuildProjectName)' == 'SharpLink.Serializer.SharpPack' or
+            '$(MSBuildProjectName)' == 'SharpLink.Server'">true</SharpLinkShippingLibrary>
+        <!-- The repository SDK and package lane always ship both. Historical compatibility
+             lanes that pin a .NET 10 SDK still compile their previous net10.0 graph. -->
+        <TargetFrameworks Condition="'$(SharpLinkShippingLibrary)' == 'true' and '$(NETCoreSdkVersion)' != '' and $([MSBuild]::VersionGreaterThanOrEquals('$(NETCoreSdkVersion)', '11.0.100'))">net10.0;net11.0</TargetFrameworks>
+        <TargetFramework Condition="'$(TargetFramework)' == '' and '$(TargetFrameworks)' == '' and '$(MSBuildProjectName)' != 'SharpLink.Generator'">net10.0</TargetFramework>
         <TargetFramework Condition="'$(MSBuildProjectName)' == 'SharpLink.Generator'">netstandard2.0</TargetFramework>
         <Nullable>enable</Nullable>
         <ImplicitUsings>disable</ImplicitUsings>
     </PropertyGroup>
     <!-- Nuget包信息 -->
     <PropertyGroup>
-        <VersionPrefix>2.0.4</VersionPrefix>
+        <VersionPrefix>3.0.0</VersionPrefix>
         <!-- The first 2.0 release is frozen by eng/public-api. Once published, every later
              2.x package must also preserve the available 2.0.0 binary baseline. -->
         <PackageValidationBaselineVersion Condition="'$(PackageValidationBaselineVersion)' == '' and $([MSBuild]::VersionGreaterThan('$(VersionPrefix)', '2.0.0')) and $([MSBuild]::VersionLessThan('$(VersionPrefix)', '3.0.0'))">2.0.0</PackageValidationBaselineVersion>
@@ -17,12 +31,18 @@
         <PackageReadmeFile>README.md</PackageReadmeFile>
         <PackageIcon>sharplink-icon.png</PackageIcon>
         <PackageTags>rpc;dotnet;source-generator;streaming;ipc;tcp;shared-memory;nativeaot</PackageTags>
-        <PackageReleaseNotes>https://github.com/SunSi12138/SharpLink/blob/v$(Version)/CHANGELOG.md</PackageReleaseNotes>
         <RepositoryUrl>https://github.com/SunSi12138/SharpLink</RepositoryUrl>
         <PackageProjectUrl>https://github.com/SunSi12138/SharpLink</PackageProjectUrl>
         <RepositoryType>git</RepositoryType>
         <PublishRepositoryUrl>true</PublishRepositoryUrl>
     </PropertyGroup>
+
+    <!-- PackageVersion (including VersionSuffix) is not resolved when this file is imported. -->
+    <Target Name="SetSharpLinkPackageReleaseNotes" BeforeTargets="GenerateNuspec">
+        <PropertyGroup>
+            <PackageReleaseNotes>https://github.com/SunSi12138/SharpLink/blob/v$(PackageVersion)/CHANGELOG.md</PackageReleaseNotes>
+        </PropertyGroup>
+    </Target>
 
     <!-- 程序集信息 -->
     <PropertyGroup>
@@ -38,7 +58,7 @@
     <!-- 项目描述 -->
     <PropertyGroup>
         <Description Condition="'$(MSBuildProjectName)' == 'SharpLink.Abstractions'">SharpLink RPC contracts, protocol models, and transport abstractions for .NET.</Description>
-        <Description Condition="'$(MSBuildProjectName)' == 'SharpLink.Compression.Zstd'">Official Zstandard compression provider for SharpLink RPC on .NET 10.</Description>
+        <Description Condition="'$(MSBuildProjectName)' == 'SharpLink.Compression.Zstd'">Official Zstandard compression provider for SharpLink RPC on .NET.</Description>
         <Description Condition="'$(MSBuildProjectName)' == 'SharpLink.Client'">High-performance SharpLink RPC client with generated proxies, streaming, resilience, and multiple transports.</Description>
         <Description Condition="'$(MSBuildProjectName)' == 'SharpLink.Generator'">Compile-time analyzers and source generators used by SharpLink.Sdk.</Description>
         <Description Condition="'$(MSBuildProjectName)' == 'SharpLink.Hosting'">Microsoft.Extensions.Hosting and dependency-injection integration for SharpLink RPC clients and servers.</Description>

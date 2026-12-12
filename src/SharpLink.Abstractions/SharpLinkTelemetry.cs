@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Threading;
+using System.Runtime.CompilerServices;
 
 namespace SharpLink.Abstractions;
 
@@ -140,15 +141,16 @@ public static class SharpLinkTelemetry
     private static readonly Histogram<double> MultiClusterMutationDuration =
         Meter.CreateHistogram<double>("sharplink.client.multicluster.mutation.duration", unit: "ms");
 
-    internal static CallScope StartClientCall(RpcMethodDescriptor method)
-        => StartCall(ClientActivitySource, ActivityKind.Client, "client", method, requestId: 0);
+    internal static CallScope StartClientCall(RpcMethodDescriptor method, RpcMetricIdentity? metricIdentity = null)
+        => StartCall(ClientActivitySource, ActivityKind.Client, "client", method, requestId: 0, metricIdentity);
 
     /// <summary>Starts telemetry for one physical attempt within a logical client call.</summary>
     /// <remarks>
     /// Attempt activities deliberately do not affect the logical call counters. This lets retry
     /// diagnostics show every network attempt while the normal call metrics remain one-per-call.
     /// </remarks>
-    internal static AttemptScope StartClientAttempt(RpcMethodDescriptor method, int attempt)
+    internal static AttemptScope StartClientAttempt(
+        RpcMethodDescriptor method, int attempt, RpcMetricIdentity? metricIdentity = null)
     {
         if (!ClientActivitySource.HasListeners())
             return default;
@@ -162,19 +164,32 @@ public static class SharpLinkTelemetry
         if (activity.IsAllDataRequested)
         {
             activity.SetTag("rpc.system", "sharplink");
-            activity.SetTag("rpc.sharplink.contract_id", method.ContractId);
-            activity.SetTag("rpc.sharplink.method_id", method.MethodId);
-            activity.SetTag("rpc.sharplink.method_kind", method.Kind.ToString());
-            activity.SetTag("rpc.sharplink.attempt", attempt);
+            activity.SetTag("rpc.sharplink.contract_id", metricIdentity?.ContractTag ?? (object)method.ContractId);
+            activity.SetTag("rpc.sharplink.method_id", metricIdentity?.MethodTag ?? (object)method.MethodId);
+            activity.SetTag("rpc.sharplink.method_kind", GetActivityMethodKindName(method.Kind));
+            var attemptNumbers = AttemptNumberTags.Values;
+            var attemptIndex = unchecked((uint)(attempt - 1));
+            activity.SetTag("rpc.sharplink.attempt",
+                attemptIndex < (uint)attemptNumbers.Length ? attemptNumbers[attemptIndex] : attempt);
         }
         return new AttemptScope(activity);
     }
 
-    internal static CallScope StartServerCall(RpcMethodDescriptor method, long requestId)
-        => StartCall(ServerActivitySource, ActivityKind.Server, "server", method, requestId);
+    private static class AttemptNumberTags
+    {
+        // Retry policy validation caps attempts at ten. Keep the fallback for
+        // direct callers, without paying for these boxes until full sampling.
+        internal static readonly object[] Values = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    }
+
+    internal static CallScope StartServerCall(RpcMethodDescriptor method, long requestId, RpcMetricIdentity? metricIdentity = null)
+        => StartCall(ServerActivitySource, ActivityKind.Server, "server", method, requestId, metricIdentity);
 
     internal static bool ClientCallsEnabled =>
         ClientActivitySource.HasListeners() || CallMetricsEnabled;
+
+    internal static bool ServerCallsEnabled =>
+        ServerActivitySource.HasListeners() || CallMetricsEnabled;
 
     internal static void ConnectionOpened(string side)
     {
@@ -327,12 +342,49 @@ public static class SharpLinkTelemetry
     }
 
     internal static void RecordSharedMemoryConnection(string side, int capacity)
-        => SharpLinkTelemetryObserverIsolation.Add(
+    {
+        // Do not box or initialize the capacity cache before the listener guard.
+        if (!SharedMemoryConnections.Enabled)
+            return;
+
+        SharpLinkTelemetryObserverIsolation.Add(
             SharedMemoryConnections,
             1,
             new KeyValuePair<string, object?>("rpc.side", side),
-            new KeyValuePair<string, object?>("sharplink.shared_memory.capacity", capacity),
+            new KeyValuePair<string, object?>("sharplink.shared_memory.capacity", SharedMemoryCapacityTags.Get(capacity)),
             new KeyValuePair<string, object?>("sharplink.shared_memory.notification_backend", "named-pipe-control"));
+    }
+
+    private static class SharedMemoryCapacityTags
+    {
+        // SharedMemoryTransportOptions validates the 13 powers of two from 64 KiB to
+        // 256 MiB. Keep this cache bounded, and preserve the int tag for any other input.
+        private const int MinShift = 16;
+        private const int MaxShift = 28;
+        private static readonly object[] Boxes = CreateBoxes();
+
+        // Do not mark this type beforefieldinit: initialization is listener-driven.
+        static SharedMemoryCapacityTags() { }
+
+        internal static object Get(int capacity)
+        {
+            if (capacity >= (1 << MinShift) && capacity <= (1 << MaxShift) &&
+                System.Numerics.BitOperations.IsPow2(capacity))
+            {
+                return Boxes[System.Numerics.BitOperations.Log2((uint)capacity) - MinShift];
+            }
+
+            return capacity;
+        }
+
+        private static object[] CreateBoxes()
+        {
+            var boxes = new object[MaxShift - MinShift + 1];
+            for (var i = 0; i < boxes.Length; i++)
+                boxes[i] = 1 << (MinShift + i);
+            return boxes;
+        }
+    }
 
     internal static void RecordSharedMemoryDirectWriteBytes(long bytes)
         => RecordPositive(SharedMemoryDirectWriteBytes, bytes);
@@ -389,7 +441,8 @@ public static class SharpLinkTelemetry
         ActivityKind kind,
         string side,
         RpcMethodDescriptor method,
-        long requestId)
+        long requestId,
+        RpcMetricIdentity? metricIdentity)
     {
         if (!source.HasListeners() && !CallMetricsEnabled)
             return default;
@@ -404,18 +457,28 @@ public static class SharpLinkTelemetry
             if (activity is not null && activity.IsAllDataRequested)
             {
                 activity.SetTag("rpc.system", "sharplink");
-                activity.SetTag("rpc.sharplink.contract_id", method.ContractId);
-                activity.SetTag("rpc.sharplink.method_id", method.MethodId);
-                activity.SetTag("rpc.sharplink.method_kind", method.Kind.ToString());
+                activity.SetTag("rpc.sharplink.contract_id", metricIdentity?.ContractTag ?? (object)method.ContractId);
+                activity.SetTag("rpc.sharplink.method_id", metricIdentity?.MethodTag ?? (object)method.MethodId);
+                activity.SetTag("rpc.sharplink.method_kind", GetActivityMethodKindName(method.Kind));
                 if (requestId != 0)
                     activity.SetTag("rpc.sharplink.request_id", requestId);
             }
         }
 
-        RecordCallMetric(StartedCalls, 1, side, method, status: null);
-        RecordCallDelta(ActiveCalls, 1, side, method);
-        return new CallScope(side, method, activity, RequestDuration.Enabled ? Stopwatch.GetTimestamp() : 0);
+        return CallScope.Start(side, method, activity, metricIdentity);
     }
+
+    // Generated methods use these five names. Keep Enum.ToString's numeric
+    // representation for unknown descriptors without boxing the normal values.
+    private static string GetActivityMethodKindName(RpcMethodKind kind) => kind switch
+    {
+        RpcMethodKind.Unary => nameof(RpcMethodKind.Unary),
+        RpcMethodKind.OneWay => nameof(RpcMethodKind.OneWay),
+        RpcMethodKind.ClientStreaming => nameof(RpcMethodKind.ClientStreaming),
+        RpcMethodKind.ServerStreaming => nameof(RpcMethodKind.ServerStreaming),
+        RpcMethodKind.DuplexStreaming => nameof(RpcMethodKind.DuplexStreaming),
+        _ => kind.ToString()
+    };
 
     private static void Record(Counter<long> instrument, long value, string side)
         => SharpLinkTelemetryObserverIsolation.Add(
@@ -446,11 +509,14 @@ public static class SharpLinkTelemetry
         }
     }
 
+    internal static string GetMetricStatusName(SharpLinkErrorCode code)
+        => Enum.GetName(code) ?? code.ToString();
+
     private static void RecordCallMetric(
         Counter<long> instrument,
         long value,
         string side,
-        RpcMethodDescriptor method,
+        ref CallMetricIds ids,
         SharpLinkErrorCode? status)
     {
         if (!instrument.Enabled)
@@ -458,11 +524,11 @@ public static class SharpLinkTelemetry
         var tags = new TagList
         {
             { "rpc.side", side },
-            { "rpc.sharplink.contract_id", method.ContractId },
-            { "rpc.sharplink.method_id", method.MethodId }
+            { "rpc.sharplink.contract_id", ids.ContractTag },
+            { "rpc.sharplink.method_id", ids.MethodTag }
         };
         if (status is { } code)
-            tags.Add("rpc.sharplink.status", code.ToString());
+            tags.Add("rpc.sharplink.status", GetMetricStatusName(code));
         SharpLinkTelemetryObserverIsolation.Add(instrument, value, tags);
     }
 
@@ -470,7 +536,7 @@ public static class SharpLinkTelemetry
         UpDownCounter<long> instrument,
         long value,
         string side,
-        RpcMethodDescriptor method)
+        ref CallMetricIds ids)
     {
         if (!instrument.Enabled)
             return;
@@ -478,32 +544,62 @@ public static class SharpLinkTelemetry
             instrument,
             value,
             new KeyValuePair<string, object?>("rpc.side", side),
-            new KeyValuePair<string, object?>("rpc.sharplink.contract_id", method.ContractId),
-            new KeyValuePair<string, object?>("rpc.sharplink.method_id", method.MethodId));
+            new KeyValuePair<string, object?>("rpc.sharplink.contract_id", ids.ContractTag),
+            new KeyValuePair<string, object?>("rpc.sharplink.method_id", ids.MethodTag));
+    }
+
+    // Registered calls reuse boxed IDs even if a listener attaches while the call is pending.
+    // Descriptor-only internal callers retain lazy boxing on their first enabled measurement.
+    private struct CallMetricIds(RpcMethodDescriptor method, RpcMetricIdentity? metricIdentity)
+    {
+        private readonly long _contractId = method.ContractId;
+        private readonly long _methodId = method.MethodId;
+        private object? _contractTag = metricIdentity?.ContractTag;
+        private object? _methodTag = metricIdentity?.MethodTag;
+
+        internal object ContractTag => _contractTag ??= _contractId;
+        internal object MethodTag => _methodTag ??= _methodId;
     }
 
     internal struct CallScope
     {
         private readonly string? _side;
-        private readonly RpcMethodDescriptor _method;
+        private CallMetricIds _ids;
         private readonly Activity? _activity;
-        private readonly long _started;
+        private long _started;
         private bool _completed;
 
         internal CallScope(
             string side,
             RpcMethodDescriptor method,
             Activity? activity,
-            long started)
+            long started,
+            RpcMetricIdentity? metricIdentity = null)
         {
             _side = side;
-            _method = method;
+            _ids = new CallMetricIds(method, metricIdentity);
             _activity = activity;
             _started = started;
             _completed = false;
         }
 
+        internal static CallScope Start(string side, RpcMethodDescriptor method, Activity? activity,
+            RpcMetricIdentity? metricIdentity = null)
+        {
+            var scope = new CallScope(side, method, activity, started: 0, metricIdentity);
+            RecordCallMetric(StartedCalls, 1, side, ref scope._ids, status: null);
+            RecordCallDelta(ActiveCalls, 1, side, ref scope._ids);
+            if (RequestDuration.Enabled)
+                scope._started = Stopwatch.GetTimestamp();
+            return scope;
+        }
+
+        internal readonly bool HasCurrentFullActivity =>
+            _activity is { IsAllDataRequested: true } activity && ReferenceEquals(Activity.Current, activity);
+
         internal readonly bool IsEnabled => _side is not null;
+        internal readonly bool HasActivity => _activity is not null;
+        internal readonly bool HasAllActivityData => _activity?.IsAllDataRequested == true;
 
         internal readonly void SetTag(string key, object? value)
         {
@@ -511,12 +607,32 @@ public static class SharpLinkTelemetry
                 _activity.SetTag(key, value);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal void Complete(Exception? exception = null)
         {
             if (_side is null || _completed)
                 return;
             _completed = true;
+            CompleteEnabled(_side, exception);
+        }
 
+        // Consumer abandonment is a telemetry terminal reason, not a thrown exception.
+        // Retain the previous cancellation status and error.type without allocating an exception.
+        internal void CompleteConsumerAbandoned()
+        {
+            if (_side is null || _completed)
+                return;
+            _completed = true;
+            RecordCallMetric(FailedCalls, 1, _side, ref _ids, SharpLinkErrorCode.Cancelled);
+            _activity?.SetStatus(ActivityStatusCode.Error, nameof(SharpLinkErrorCode.Cancelled));
+            _activity?.SetTag("error.type", typeof(OperationCanceledException).FullName);
+            FinishCompletion(_side, SharpLinkErrorCode.Cancelled);
+        }
+
+        // Keep the no-observer and already-completed guards small enough to inline.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void CompleteEnabled(string side, Exception? exception)
+        {
             var status = exception switch
             {
                 null => (SharpLinkErrorCode?)null,
@@ -526,30 +642,35 @@ public static class SharpLinkTelemetry
             };
             if (exception is null)
             {
-                RecordCallMetric(CompletedCalls, 1, _side, _method, status: null);
+                RecordCallMetric(CompletedCalls, 1, side, ref _ids, status: null);
                 _activity?.SetStatus(ActivityStatusCode.Ok);
             }
             else
             {
-                RecordCallMetric(FailedCalls, 1, _side, _method, status);
-                _activity?.SetStatus(ActivityStatusCode.Error, status?.ToString());
+                RecordCallMetric(FailedCalls, 1, side, ref _ids, status);
+                _activity?.SetStatus(ActivityStatusCode.Error, GetMetricStatusName(status.GetValueOrDefault()));
                 _activity?.SetTag("error.type", exception.GetType().FullName);
                 if (status == SharpLinkErrorCode.ResourceExhausted)
                 {
                     var reason = SharpLinkResourceExhaustion.GetReason(exception);
-                    RecordResourceExhausted(_side, reason);
+                    RecordResourceExhausted(side, reason);
                     _activity?.SetTag("rpc.sharplink.resource_exhaustion_reason", reason);
                 }
             }
-            RecordCallDelta(ActiveCalls, -1, _side, _method);
+            FinishCompletion(side, status);
+        }
+
+        private void FinishCompletion(string side, SharpLinkErrorCode? status)
+        {
+            RecordCallDelta(ActiveCalls, -1, side, ref _ids);
             if (_started != 0 && RequestDuration.Enabled)
             {
                 var tags = new TagList
                 {
-                    { "rpc.side", _side },
-                    { "rpc.sharplink.contract_id", _method.ContractId },
-                    { "rpc.sharplink.method_id", _method.MethodId },
-                    { "rpc.sharplink.status", status?.ToString() ?? "Ok" }
+                    { "rpc.side", side },
+                    { "rpc.sharplink.contract_id", _ids.ContractTag },
+                    { "rpc.sharplink.method_id", _ids.MethodTag },
+                    { "rpc.sharplink.status", status is { } code ? GetMetricStatusName(code) : "Ok" }
                 };
                 SharpLinkTelemetryObserverIsolation.Record(
                     RequestDuration,
@@ -570,27 +691,38 @@ public static class SharpLinkTelemetry
             _activity = activity;
         }
 
+        internal readonly bool HasActivity => _activity is not null;
+
         internal void Complete(Exception? exception = null)
         {
-            if (_completed)
+            // A declined or absent Activity has no terminal status to format.
+            if (_completed || _activity is null)
                 return;
             _completed = true;
             if (exception is null)
             {
-                _activity?.SetStatus(ActivityStatusCode.Ok);
+                _activity.SetStatus(ActivityStatusCode.Ok);
             }
             else
             {
                 var status = exception switch
                 {
-                    SharpLinkException sharpLinkException => sharpLinkException.Code.ToString(),
-                    OperationCanceledException => SharpLinkErrorCode.Cancelled.ToString(),
-                    _ => SharpLinkErrorCode.Internal.ToString()
+                    SharpLinkException sharpLinkException => sharpLinkException.Code,
+                    OperationCanceledException => SharpLinkErrorCode.Cancelled,
+                    _ => SharpLinkErrorCode.Internal
                 };
-                _activity?.SetStatus(ActivityStatusCode.Error, status);
-                _activity?.SetTag("error.type", exception.GetType().FullName);
+                _activity.SetStatus(ActivityStatusCode.Error, GetMetricStatusName(status));
+                _activity.SetTag("error.type", exception.GetType().FullName);
             }
             SharpLinkTelemetryObserverIsolation.DisposeActivity(_activity);
         }
     }
+}
+
+// A registered method owns these two numeric tag objects. Never retain the contract Type,
+// registration, executor or module here: pending telemetry must not root a collectible ALC.
+internal sealed class RpcMetricIdentity(RpcMethodDescriptor method)
+{
+    internal object ContractTag { get; } = method.ContractId;
+    internal object MethodTag { get; } = method.MethodId;
 }

@@ -7,8 +7,10 @@ public sealed class DynamicAdmissionRuntimeControlTests
     public async Task InitiallyDisabledPublicEnableShouldGovernNextRequest()
     {
         await using var harness = await Harness.CreateAsync();
+        var service = await harness.ClientA.PrepareTestServiceAsync<ITestService>();
         var publicServer = (ISharpLinkServer)harness.Server;
-        publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(1));
+        Ensure(publicServer.TryEnableAdmissionControl(options => options.Global.UseConcurrency(1)).Succeeded,
+            "typed enable must publish a generation for future RPCs");
         var program = harness.Server.CurrentAdmissionProgramForTests
             ?? throw new Exception("public enable must publish an admission program");
         var held = await program.Controller.AcquireAsync(
@@ -18,7 +20,7 @@ public sealed class DynamicAdmissionRuntimeControlTests
         try
         {
             var failure = await CaptureFailureAsync(
-                harness.ClientA.Get<ITestService>().AddAsync(20, 22).AsTask());
+                service.AddAsync(20, 22).AsTask());
             Ensure(failure is SharpLinkException { Code: SharpLinkErrorCode.ResourceExhausted },
                 "request captured after public enable returns must be governed by the new program");
         }
@@ -27,7 +29,7 @@ public sealed class DynamicAdmissionRuntimeControlTests
             held.Lease!.Dispose();
         }
 
-        Ensure(await harness.ClientA.Get<ITestService>().AddAsync(20, 22) == 42,
+        Ensure(await service.AddAsync(20, 22) == 42,
             "connection must remain reusable after controlled admission rejection");
         publicServer.DisableAdmissionControl();
         await WaitUntilAsync(() => program.IsReclaimed,
@@ -40,6 +42,7 @@ public sealed class DynamicAdmissionRuntimeControlTests
     public async Task RequestCapturedDisabledShouldRemainBypassWhenPublicEnablePublishes()
     {
         await using var harness = await Harness.CreateAsync();
+        var service = await harness.ClientA.PrepareTestServiceAsync<ITestService>();
         var publicServer = (ISharpLinkServer)harness.Server;
         AdmissionDecision held = default;
         AdmissionProgram? replacement = null;
@@ -62,14 +65,14 @@ public sealed class DynamicAdmissionRuntimeControlTests
                 Ensure(held.IsAcquired, "test must occupy the newly published permit");
             };
 
-            Ensure(await harness.ClientA.Get<ITestService>().AddAsync(20, 22) == 42,
+            Ensure(await service.AddAsync(20, 22) == 42,
                 "request that captured disabled must bypass the later public enable");
             Ensure(replacement is not null,
                 "capture seam must have published the public enabled generation");
             SharpLinkServer.AfterAdmissionCaptureForTests = null;
 
             var nextFailure = await CaptureFailureAsync(
-                harness.ClientA.Get<ITestService>().AddAsync(20, 22).AsTask());
+                service.AddAsync(20, 22).AsTask());
             Ensure(nextFailure is SharpLinkException { Code: SharpLinkErrorCode.ResourceExhausted },
                 "next request must observe the public enabled publication");
         }
@@ -95,19 +98,21 @@ public sealed class DynamicAdmissionRuntimeControlTests
         TestService.ResetBlockingAdd();
         await using var harness = await Harness.CreateAsync(
             admissionConfigure: options => options.Global.UseConcurrency(1));
+        var service = await harness.ClientA.PrepareTestServiceAsync<ITestService>();
+        var secondService = await harness.ClientB.PrepareTestServiceAsync<ITestService>();
         var publicServer = (ISharpLinkServer)harness.Server;
         var original = harness.Server.CurrentAdmissionProgramForTests!;
-        var service = harness.ClientA.Get<ITestService>();
         var active = service.BlockingAddAsync(1, 1, CancellationToken.None).AsTask();
 
         try
         {
             await TestService.WaitForBlockingAddStartedAsync().WaitAsync(TimeSpan.FromSeconds(5));
-            publicServer.DisableAdmissionControl();
+            Ensure(publicServer.TryDisableAdmissionControl().Succeeded,
+                "typed disable must succeed during an active invocation");
             publicServer.DisableAdmissionControl();
             Ensure(original.IsRetired && !original.IsReclaimed && original.ActiveUses == 1,
                 "disable must retire the current program without cancelling its captured active request");
-            Ensure(await harness.ClientB.Get<ITestService>().AddAsync(20, 22) == 42,
+            Ensure(await secondService.AddAsync(20, 22) == 42,
                 "request captured after disable returns must bypass admission immediately");
             Ensure(!active.IsCompleted,
                 "public disable must not cancel the already-admitted active request");
@@ -143,9 +148,10 @@ public sealed class DynamicAdmissionRuntimeControlTests
                 options.MaxQueuedBytes = 64 * 1024;
                 options.MaxQueueDelay = TimeSpan.FromSeconds(10);
             });
+        var service = await harness.ClientA.PrepareTestServiceAsync<ITestService>();
+        var secondService = await harness.ClientB.PrepareTestServiceAsync<ITestService>();
         var publicServer = (ISharpLinkServer)harness.Server;
         var original = harness.Server.CurrentAdmissionProgramForTests!;
-        var service = harness.ClientA.Get<ITestService>();
         var active = service.BlockingAddAsync(1, 1, CancellationToken.None).AsTask();
         Task<int>? queuedTwoWay = null;
 
@@ -162,7 +168,7 @@ public sealed class DynamicAdmissionRuntimeControlTests
             publicServer.DisableAdmissionControl();
             Ensure(original.IsRetired && !original.IsReclaimed && original.ActiveUses == 2,
                 "active and queued captures must keep the retired generation alive");
-            Ensure(await harness.ClientB.Get<ITestService>().AddAsync(3, 4) == 7,
+            Ensure(await secondService.AddAsync(3, 4) == 7,
                 "new request must bypass admission while old queued work remains retained");
 
             TestService.ReleaseBlockingAdd();
@@ -197,24 +203,38 @@ public sealed class DynamicAdmissionRuntimeControlTests
 
     [Test]
     [NotInParallel]
-    public async Task ServerCallCapacityShouldRemainEnforcedAfterRuntimeAdmissionDisable()
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ServerCallCapacityShouldRemainEnforcedAfterRuntimeAdmissionDisable(bool perConnection)
     {
         TestService.ResetBlockingAdd();
         await using var harness = await Harness.CreateAsync(
-            serverRuntimeConfigure: options => options.FlowControl.MaxConcurrentCallsPerServer = 1,
+            serverRuntimeConfigure: options =>
+            {
+                if (perConnection)
+                    options.FlowControl.MaxConcurrentCallsPerConnection = 1;
+                else
+                    options.FlowControl.MaxConcurrentCallsPerServer = 1;
+            },
             admissionConfigure: options => options.Global.UseConcurrency(2));
+        var service = await harness.ClientA.PrepareTestServiceAsync<ITestService>();
+        var rejectedClient = perConnection ? harness.ClientA : harness.ClientB;
+        var rejectedService = perConnection ? service : await rejectedClient.PrepareTestServiceAsync<ITestService>();
+        var connection = ((SharpLinkClient)rejectedClient).GetVersionConnections().Single();
+        var sessionId = connection.ObservedSession?.PhysicalSessionId;
+        Ensure(sessionId is { } physical && physical != Guid.Empty, "the rejection must exercise a real TCP session");
         var publicServer = (ISharpLinkServer)harness.Server;
-        var service = harness.ClientA.Get<ITestService>();
         var active = service.BlockingAddAsync(1, 1, CancellationToken.None).AsTask();
 
         try
         {
             await TestService.WaitForBlockingAddStartedAsync().WaitAsync(TimeSpan.FromSeconds(5));
             publicServer.DisableAdmissionControl();
-            var failure = await CaptureFailureAsync(
-                harness.ClientB.Get<ITestService>().AddAsync(20, 22).AsTask());
-            Ensure(failure is SharpLinkException { Code: SharpLinkErrorCode.ResourceExhausted },
-                "ServerResourceGovernor call capacity must remain enforced while admission is runtime-disabled");
+            var first = await CaptureFailureAsync(rejectedService.AddAsync(20, 22).AsTask());
+            var second = await CaptureFailureAsync(rejectedService.AddAsync(20, 22).AsTask());
+            Ensure(IsExpectedCapacityRejection(first, perConnection) && IsExpectedCapacityRejection(second, perConnection) &&
+                !ReferenceEquals(first, second),
+                "each hard-cap rejection must publish its original wire reason and a fresh exception");
         }
         finally
         {
@@ -223,10 +243,81 @@ public sealed class DynamicAdmissionRuntimeControlTests
 
         Ensure(await active.WaitAsync(TimeSpan.FromSeconds(5)) == 2,
             "resource-governor owner must complete normally");
-        Ensure(await harness.ClientB.Get<ITestService>().AddAsync(20, 22) == 42,
-            "controlled call-capacity rejection must keep the connection reusable");
+        await WaitUntilAsync(() => harness.Server.ActiveCallCountForDiagnostics == 0,
+            "active call releases its server capacity before the recovery request");
+        Ensure(await rejectedService.AddAsync(20, 22) == 42 && connection.ObservedSession?.PhysicalSessionId == sessionId,
+            "the same connection must remain reusable after controlled call-capacity rejection");
         AssertKernelEmpty(harness.Server.AdmissionStateKernelForTests!, "runtime-disabled resource governor");
     }
+
+    [Test]
+    [NotInParallel]
+    public async Task QueuedGrantShouldReportHardCapacityAndReleaseItsAdmissionLease()
+    {
+        TestService.ResetBlockingAdd();
+        await using var harness = await Harness.CreateAsync(
+            serverRuntimeConfigure: options => options.FlowControl.MaxConcurrentCallsPerServer = 1);
+        var activeService = await harness.ClientA.PrepareTestServiceAsync<ITestService>();
+        var queuedService = await harness.ClientB.PrepareTestServiceAsync<ITestService>();
+        var active = activeService.BlockingAddAsync(1, 1, CancellationToken.None).AsTask();
+        Task<int>? queued = null;
+        try
+        {
+            await TestService.WaitForBlockingAddStartedAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            ((ISharpLinkServer)harness.Server).EnableAdmissionControl(options =>
+            {
+                options.Global.UseConcurrency(1);
+                options.MaxQueuedCalls = 2;
+                options.MaxQueuedBytes = 64 * 1024;
+                options.MaxQueueDelay = TimeSpan.FromSeconds(10);
+            });
+            var program = harness.Server.CurrentAdmissionProgramForTests!;
+            var held = await program.Controller.AcquireAsync(
+                CreateAdmissionContext(), 1, allowQueue: false, CancellationToken.None);
+            Ensure(held.IsAcquired, "a separate admission permit must force the actual request into the queue");
+            var lease = held.Lease;
+            try
+            {
+                queued = queuedService.AddAsync(20, 22).AsTask();
+                await WaitUntilAsync(() => program.Controller.QueuedCalls == 1,
+                    "the request must be queued before releasing its admission permit");
+                lease!.Dispose();
+                lease = null;
+                var failure = await CaptureFailureAsync(queued);
+                Ensure(IsExpectedCapacityRejection(failure, perConnection: false) &&
+                    !active.IsCompleted && harness.Server.ActiveCallCountForDiagnostics == 1,
+                    "the queued grant must report hard capacity without using the occupied dispatch permit");
+                var kernel = harness.Server.AdmissionStateKernelForTests!;
+                await WaitUntilAsync(() => kernel.ActivePermits == 0 && kernel.QueuedCalls == 0 && kernel.QueuedBytes == 0,
+                    "the rejected queued grant must return its admission lease and retained bytes");
+            }
+            finally
+            {
+                lease?.Dispose();
+            }
+        }
+        finally
+        {
+            TestService.ReleaseBlockingAdd();
+            await ObserveTerminalAsync(active);
+            if (queued is not null)
+                await ObserveTerminalAsync(queued);
+        }
+
+        Ensure(await active == 2, "the original dispatch owner still completes");
+        await WaitUntilAsync(() => harness.Server.ActiveCallCountForDiagnostics == 0,
+            "wait for the original dispatch permit to return");
+        Ensure(await queuedService.AddAsync(20, 22) == 42, "the queued client must remain usable");
+    }
+
+    private static bool IsExpectedCapacityRejection(Exception? error, bool perConnection) =>
+        error is SharpLinkException { Code: SharpLinkErrorCode.ResourceExhausted } capacity &&
+        capacity.DetailCode == (perConnection
+            ? SharpLinkErrorDetails.ResourceExhausted.PerConnectionCallCapacity
+            : SharpLinkErrorDetails.ResourceExhausted.ServerCallCapacity) &&
+        capacity.Message == (perConnection
+            ? "Server call capacity is exhausted (per_connection_call_capacity)."
+            : "Server call capacity is exhausted (server_call_capacity).");
 
     private static SharpLinkAdmissionContext CreateAdmissionContext()
         => new(1, 2, RpcMethodKind.Unary, "runtime-control-integration", null, null);
@@ -317,7 +408,7 @@ public sealed class DynamicAdmissionRuntimeControlTests
                 serverBuilder.UseRuntime(serverRuntimeConfigure);
             if (admissionConfigure is not null)
                 serverBuilder.UseAdmissionControl(admissionConfigure);
-            serverBuilder.UseTcp(0, IPAddress.Loopback.ToString());
+            serverBuilder.UseTcp(0, IPAddress.Loopback);
             var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
             var server = (SharpLinkServer)serverBuilder.Build();
             var serverTask = RunServerAsync(server, serverCancellation.Token);

@@ -10,10 +10,10 @@ internal sealed partial class SharpLinkMultiClusterClient
     {
         get
         {
-            var aggregateState = (SharpLinkMultiClusterState)Volatile.Read(ref _state);
-            if (aggregateState == SharpLinkMultiClusterState.Draining)
+            var aggregateState = (CoordinatorConnectionPhase)Volatile.Read(ref _state);
+            if (aggregateState == CoordinatorConnectionPhase.Draining)
                 return SharpLinkClientLifecycleState.Draining;
-            if (aggregateState == SharpLinkMultiClusterState.Stopped)
+            if (aggregateState == CoordinatorConnectionPhase.Stopped)
                 return SharpLinkClientLifecycleState.Stopped;
             return (SharpLinkClientLifecycleState)Volatile.Read(ref _lifecycleState);
         }
@@ -168,8 +168,8 @@ internal sealed partial class SharpLinkMultiClusterClient
                     await slot.Client.StartAsync(token).ConfigureAwait(false)).ConfigureAwait(false);
             _ = Interlocked.CompareExchange(
                 ref _state,
-                (int)SharpLinkMultiClusterState.Degraded,
-                (int)SharpLinkMultiClusterState.Created);
+                (int)CoordinatorConnectionPhase.Degraded,
+                (int)CoordinatorConnectionPhase.Created);
             Volatile.Write(ref _lifecycleState, (int)SharpLinkClientLifecycleState.Running);
         }
         catch (OperationCanceledException) when (_shutdown.IsCancellationRequested)
@@ -183,8 +183,8 @@ internal sealed partial class SharpLinkMultiClusterClient
             await StopSlotsAsync(Volatile.Read(ref _snapshot).Slots, failures).ConfigureAwait(false);
             _ = Interlocked.CompareExchange(
                 ref _state,
-                (int)SharpLinkMultiClusterState.Faulted,
-                (int)SharpLinkMultiClusterState.Created);
+                (int)CoordinatorConnectionPhase.Faulted,
+                (int)CoordinatorConnectionPhase.Created);
             if (failures.Count == 1)
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(startException).Throw();
             throw new AggregateException(failures);

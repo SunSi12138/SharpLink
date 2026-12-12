@@ -6,13 +6,46 @@ namespace SharpLink.Server;
 
 internal static class AdmissionSingleSlot
 {
+    internal static bool TryAcquireReservedConcurrency(
+        AdmissionStateKernel owner,
+        ResizableConcurrencyState concurrency,
+        ref AdmissionPartitionRuntimeGeneration? partition,
+        out AdmissionLease? admissionLease)
+    {
+        var reserved = false;
+        try
+        {
+            reserved = concurrency.TryReserveImmediatePermit();
+            if (!reserved)
+            {
+                admissionLease = null;
+                return false;
+            }
+
+            // The single admission receipt now owns the actual permit and the optional raw partition pin.
+            admissionLease = new AdmissionLease(owner, concurrency, partition);
+            partition = null;
+            return true;
+        }
+        catch
+        {
+            if (reserved)
+            {
+                try { concurrency.ReleaseReservedPermit(); }
+                catch { /* Keep the first failure while returning the unpublished pin. */ }
+            }
+            AdmissionPartitionRuntimeGeneration.ReleasePinPreservingFailure(ref partition);
+            throw;
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static bool TryAcquire(
         AdmissionStateKernel owner,
         AdmissionLimiterSlot slot,
         IAdmissionLimiter? suppliedLimiter,
         RateLimitLease? suppliedLease,
-        ref AdmissionPartitionLease? partition,
+        ref AdmissionPartitionRuntimeGeneration? partition,
         out AdmissionLease? admissionLease,
         out AdmissionLimiterSlot failedSlot)
     {
@@ -21,6 +54,14 @@ internal static class AdmissionSingleSlot
             suppliedLease.Dispose();
             throw new InvalidOperationException(
                 "The supplied admission limiter is not part of this request.");
+        }
+
+        if (suppliedLease is null && partition is null &&
+            slot.Limiter is ResizableConcurrencyState concurrency && concurrency.IsOwnedBy(owner))
+        {
+            var accepted = TryAcquireReservedConcurrency(owner, concurrency, ref partition, out admissionLease);
+            failedSlot = accepted ? default : slot;
+            return accepted;
         }
 
         var lease = suppliedLease ?? slot.Limiter.AttemptAcquire(1);

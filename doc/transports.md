@@ -4,32 +4,45 @@ SharpLink 的协议、错误、心跳和生命周期位于 transport 之上。�
 
 ## TCP 与 TLS
 
+仅本机开发：
+
 ```csharp
-// 默认仅监听 loopback，且保持明文，适合本机开发和单机进程间调用。
 serverBuilder.UseTcp(19090);
 clientBuilder.UseTcp("127.0.0.1", 19090);
-
-// 需要向其他网卡暴露时，显式扩大监听范围。
-serverBuilder
-    .UseTcp(19090)
-    .ListenOnAnyAddress()
-    .UseTls(serverTlsOptions)
-    .AllowUnauthenticated();
-
-// 仅在可信网络、反向代理后等受控场景显式允许明文 TCP。
-serverBuilder
-    .UseTcp(19090)
-    .ListenOnAnyAddress()
-    .AllowUnencrypted()
-    .AllowUnauthenticated();
 ```
 
-`UseTcp(port)` 现在默认绑定 `IPAddress.Loopback`。`ListenOnAnyAddress()`、`ListenOn(IPAddress)` 和
-`UseTls(...)` 彼此独立；非 loopback 且无 TLS 的 TCP 配置会在 `Build()` 时被拒绝，直到调用
-`AllowUnencrypted()` 与 `AllowUnauthenticated()` 分别显式 opt-in。旧的字符串式 `UseTcp(port, ip)` 重载保留兼容，
-但新代码应优先使用 typed `IPAddress` 重载或 `ListenOn(address)`。
+跨主机部署应选择明确的监听地址、受信证书和应用认证器。使用默认强制 TLS 加密选项：
 
-TLS 在 SharpLink 握手前完成，拥有独立的 TLS handshake timeout。Client 默认保留系统证书验证；不要在生产中用总是返回 true 的回调。多 endpoint TLS factory 会复制认证选项，并优先使用 endpoint `Authority` 作为 SNI/TargetHost。
+```csharp
+var serverTlsOptions = new SslServerAuthenticationOptions
+{
+    ServerCertificate = serverCertificate
+};
+var clientTlsOptions = new SslClientAuthenticationOptions
+{
+    TargetHost = certificateHostname
+};
+
+serverBuilder
+    .UseTcp(19090, serverTlsOptions, listenAddress)
+    .UseAuthenticator(serverAuthenticator)
+    .RequireAuthentication();
+clientBuilder
+    .UseTcp(serverIp, 19090, clientTlsOptions)
+    .UseAuthenticator(clientAuthenticator);
+```
+
+`UseTcp(port)` 默认绑定 `IPAddress.Loopback`。显式指定地址（或使用 `ListenOn(IPAddress)`）与启用 TLS/应用认证是不同的决定。非 loopback 内置 TCP 的两个 Build 门禁相互独立：缺少强制 TLS 加密时才需要 `AllowUnencrypted()`；缺少必需应用认证时才需要 `AllowUnauthenticated()`。生产部署不要默认选择这些例外。
+
+3.0 移除了 Server 两个旧的字符串地址重载：`UseTcp(port, stringIp, backlog)` 与
+`UseTcp(port, tlsOptions, stringIp, backlog, tlsHandshakeTimeout)`。需显式解析字符串，
+改用 `UseTcp(port, IPAddress.Parse(ip), backlog)` 或
+`UseTcp(port, tlsOptions, IPAddress.Parse(ip), backlog, tlsHandshakeTimeout)`；
+也可使用 `UseTcp(port).ListenOn(IPAddress.Parse(ip))`。建议持有 `IPAddress`
+时直接传值，避免无意义的 `ToString()` / `Parse()` 往返。Client 端
+`UseTcp(string ip, int port)` 及其 TLS 重载**保持不变**（当前要求 IP 字符串）。
+
+TLS 先于 SharpLink 握手完成，拥有独立超时（默认 10 秒）。Client 默认使用 .NET 证书校验。直接 TCP TLS 的选项需要指定 `TargetHost`；多 endpoint TLS factory 保留显式 `TargetHost`，未指定时才取 endpoint `Authority`，TCP 再回退到地址 `Host`。
 
 ## Unix-domain socket
 
@@ -113,6 +126,12 @@ Session 是 transport 的唯一直接 owner：`Fault`、shutdown 和 `DisposeAsy
 transport 的 `DisposeAsync` 只会启动一次，所有显式 Session disposal 等待者观察同一个
 结果。EOF 或物理错误应由 transport 完成/fault Input/Output 暴露；不要再维护第二个
 `isConnected` 回调。不要让多个 Client/Server 隐式共享一个可释放 factory/listener。
+
+内置流式 transport（包括 TLS）和 AnonymousPipe 在发送泵已停止且所有输出操作实际结束后，
+若该泵故障赢得 Session 的终止状态，清理会丢弃尚未成功完成的输出缓冲，不会通过 disposal
+再次发送它们。写入失败前可能已有部分字节到达对端，因此调用结果仍可能未知；这不是自动重试。
+正常 `DisposeAsync`、graceful drain、先发生的 shutdown 或其他来源故障，以及自定义 transport
+的既有完成契约保持不变。
 
 ## 可运行矩阵
 

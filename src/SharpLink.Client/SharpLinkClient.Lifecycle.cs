@@ -2,17 +2,23 @@ namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkClient
 {
+    private CredentialAttempt? _initialCredential;
+
     public ValueTask ConnectAsync(CancellationToken cancellationToken = default)
+        => ConnectCoreAsync(cancellationToken, out _);
+
+    private ValueTask ConnectCoreAsync(CancellationToken cancellationToken, out CredentialAttempt? credential)
     {
+        credential = null;
         if (_cluster is not null)
-            return _cluster.ConnectAsync(cancellationToken);
+            return _cluster.ConnectAsync(cancellationToken, out credential);
 
         Task connectTask;
         lock (_stateGate)
         {
-            if (State == SharpLinkConnectionState.Ready)
+            if (DialPhase == ClientDialPhase.Ready)
                 return ValueTask.CompletedTask;
-            if (State is SharpLinkConnectionState.Draining or SharpLinkConnectionState.Stopped ||
+            if (DialPhase is ClientDialPhase.Draining or ClientDialPhase.Stopped ||
                 _shutdownCts.IsCancellationRequested)
             {
                 return ValueTask.FromException(CreateConnectionClosedException("Client has stopped."));
@@ -20,16 +26,22 @@ internal sealed partial class SharpLinkClient
 
             if (_connectTask is not { IsCompleted: false })
             {
-                TransitionTo(SharpLinkConnectionState.Connecting);
+                // Recovery belongs to the existing dial loop, not to any waiting caller.
+                if (_reconnectTask is { IsCompleted: false })
+                    return new ValueTask(WaitForPublishedReadinessAsync(1, cancellationToken).AsTask());
+
+                TransitionTo(ClientDialPhase.Connecting);
                 // The initialization attempt belongs to the client. A caller may cancel only its
                 // WaitAsync below; shutdown remains the operation's lifetime boundary.
-                _connectTask = ConnectInitialAsync(CancellationToken.None);
+                var origin = BeginCredentialAttempt();
+                var initial = ConnectInitialAsync(CancellationToken.None, origin);
+                (_connectTask, _initialCredential) = (initial, origin);
                 TrackFrameworkTask(
                     _connectTask,
                     "InitialConnect",
                     TaskObservationMode.ExternallyObserved);
             }
-            connectTask = _connectTask;
+            (connectTask, credential) = (_connectTask, _initialCredential);
         }
 
         return cancellationToken.CanBeCanceled
@@ -37,13 +49,13 @@ internal sealed partial class SharpLinkClient
             : new ValueTask(connectTask);
     }
 
-    private async Task ConnectInitialAsync(CancellationToken cancellationToken)
+    private async Task ConnectInitialAsync(CancellationToken cancellationToken, CredentialAttempt? credential)
     {
         var connected = new List<ClientConnection>(_connectionPoolOptions.MinConnections);
         try
         {
             for (var index = 0; index < _connectionPoolOptions.MinConnections; index++)
-                connected.Add(await ConnectOneAsync(cancellationToken).ConfigureAwait(false));
+                connected.Add(await ConnectOneAsync(cancellationToken, credential).ConfigureAwait(false));
             PublishReadyState();
         }
         catch (Exception connectException)
@@ -62,7 +74,7 @@ internal sealed partial class SharpLinkClient
                 }
             }
             if (!_shutdownCts.IsCancellationRequested)
-                TransitionTo(SharpLinkConnectionState.Faulted);
+                TransitionTo(ClientDialPhase.Faulted);
             if (cleanupExceptions is not null)
             {
                 cleanupExceptions.Insert(0, connectException);
@@ -72,7 +84,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private async Task<ClientConnection> ConnectOneAsync(CancellationToken cancellationToken)
+    private async Task<ClientConnection> ConnectOneAsync(CancellationToken cancellationToken, CredentialAttempt? credential)
     {
         using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(
             cancellationToken,
@@ -93,7 +105,7 @@ internal sealed partial class SharpLinkClient
                     _requestCompressionPolicy));
             connection = null;
 
-            await CompleteHandshakeAsync(session, attemptCts.Token, cancellationToken).ConfigureAwait(false);
+            await CompleteHandshakeAsync(session, attemptCts.Token, cancellationToken, credential).ConfigureAwait(false);
             if (_beforeReadyPublicationTestHook is not null)
                 await _beforeReadyPublicationTestHook(attemptCts.Token).ConfigureAwait(false);
 
@@ -113,7 +125,7 @@ internal sealed partial class SharpLinkClient
             lock (_poolGate)
             {
                 if (_shutdownCts.IsCancellationRequested ||
-                    State is SharpLinkConnectionState.Stopped)
+                    DialPhase is ClientDialPhase.Stopped)
                 {
                     poolException = CreateConnectionClosedException("Client stopped while connecting.");
                 }
@@ -194,7 +206,8 @@ internal sealed partial class SharpLinkClient
     private async Task CompleteHandshakeAsync(
         RpcSession session,
         CancellationToken operationCancellation,
-        CancellationToken propagatedCancellation)
+        CancellationToken propagatedCancellation,
+        CredentialAttempt? credential)
     {
         using var handshakeTimeout = new CancellationTokenSource(
             _protocolOptions.HandshakeTimeout,
@@ -205,7 +218,7 @@ internal sealed partial class SharpLinkClient
         Exception? handshakeException;
         try
         {
-            handshakeException = await ProcessHandshakeAsync(session, handshakeCancellation.Token)
+            handshakeException = await ProcessHandshakeAsync(session, handshakeCancellation.Token, credential)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (handshakeCancellation.IsCancellationRequested)
@@ -240,7 +253,7 @@ internal sealed partial class SharpLinkClient
                 _readyTimestamp = _runtimeContext.TimeProvider.GetTimestamp();
                 _hasReconnectReadyTimestamp = true;
             }
-            TransitionTo(SharpLinkConnectionState.Ready);
+            TransitionTo(ClientDialPhase.Ready);
         }
     }
 
@@ -325,50 +338,18 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    public T Get<T>() where T : IService
+    private async Task<Exception?> ProcessHandshakeAsync(RpcSession session, CancellationToken ct, CredentialAttempt? credential)
     {
-        if (Volatile.Read(ref _proxies).TryGetValue(typeof(T), out var registration))
+        var authPayload = ReadOnlyMemory<byte>.Empty;
+        if (_authenticator is not null)
         {
-            ValidateRemoteContractAssembly(registration);
-            var existing = Volatile.Read(ref registration.Proxy);
-            if (existing is not null)
-                return (T)existing;
-
-            var channel = registration.Module is null
-                ? (IRpcChannel)this
-                : new SharpLinkModuleRpcChannel(this, registration.Module);
-            var created = registration.Descriptor.ProxyFactory(channel, registration.Codecs);
-            var published = Interlocked.CompareExchange(ref registration.Proxy, created, null);
-            return (T)(published ?? created);
+            try { authPayload = await _authenticator.CreatePayloadAsync(ct).ConfigureAwait(false); }
+            catch (Exception error)
+            {
+                credential?.Record(error);
+                throw;
+            }
         }
-
-        throw new InvalidOperationException($"Proxy for service interface {typeof(T).FullName} is not registered.");
-    }
-
-    public T GetWithMetadata<T>(SharpLinkMetadata metadata) where T : IService
-    {
-        ArgumentNullException.ThrowIfNull(metadata);
-        if (metadata.Count == 0)
-            return Get<T>();
-
-        if (Volatile.Read(ref _proxies).TryGetValue(typeof(T), out var registration))
-        {
-            ValidateRemoteContractAssembly(registration);
-            IRpcChannel channel = registration.Module is null
-                ? this
-                : new SharpLinkModuleRpcChannel(this, registration.Module);
-            channel = new SharpLinkMetadataRpcChannel(channel, metadata);
-            return (T)registration.Descriptor.ProxyFactory(channel, registration.Codecs);
-        }
-
-        throw new InvalidOperationException($"Proxy for service interface {typeof(T).FullName} is not registered.");
-    }
-
-    private async Task<Exception?> ProcessHandshakeAsync(RpcSession session, CancellationToken ct)
-    {
-        var authPayload = _authenticator is null
-            ? ReadOnlyMemory<byte>.Empty
-            : await _authenticator.CreatePayloadAsync(ct).ConfigureAwait(false);
         if (authPayload.Length > _protocolOptions.MaxMetadataBytes)
         {
             throw new SharpLinkException(
@@ -376,12 +357,14 @@ internal sealed partial class SharpLinkClient
                 $"Authentication payload exceeds {_protocolOptions.MaxMetadataBytes} bytes.");
         }
         var compressionProviders = _runtimeContext.Compression.ProviderBindings;
+        session.ConfigureVersionCoordination(VersionCoordinationMode);
         var negotiationPolicy = ProtocolV2ContractManifestNegotiation.CreateImplementedPolicy(
             _protocolOptions.MaxFramePayloadBytes,
             _runtimeContext.FlowControl.StreamReceiveWindowBytes,
             _runtimeContext.FlowControl.ConnectionReceiveWindowBytes,
             compressionProviders,
-            enableSessionRefresh: session.SupportsSessionRefreshReplacement);
+            enableSessionRefresh: session.SupportsSessionRefreshReplacement,
+            enableVersionCoordination: session.HandshakeVersionCoordinationPolicy != VersionCoordinationPolicy.Disabled);
         var handshakePreference = CaptureResponseCompressionPreference();
         var handshakeRequest = ProtocolV2Negotiator.CreateClientOffer(
             negotiationPolicy,
@@ -567,6 +550,26 @@ internal sealed partial class SharpLinkClient
                             case ProtocolV2FrameType.Pong:
                                 DebugLogServerHeartbeatReceived(_logger);
                                 break;
+                            case ContractBindingWire.BindAck:
+                                session.OnContractBindAck(header.RequestId, payload);
+                                break;
+                            case ContractBindingWire.TargetDeclarationReply:
+                                session.OnVersionTargetDeclarationReply(header.RequestId, payload);
+                                break;
+                            case ContractBindingWire.InventoryQuery:
+                                await HandleVersionInventoryAsync(session, header.RequestId,
+                                    ContractBindingWire.ReadInventoryQueryAuthority(payload), ct).ConfigureAwait(false);
+                                break;
+                            case ContractBindingWire.InventoryReply:
+                                session.OnVersionInventoryReply(header.RequestId, payload);
+                                break;
+                            case ContractBindingWire.Invalidated:
+                                session.OnPreparedBindingInvalidated(payload);
+                                break;
+                            case ContractBindingWire.Coordination:
+                                if (session.OnVersionCoordination(header.RequestId, payload, () => VersionCoordinationMode) is { } offer)
+                                    TrackFrameworkTask(offer, "NStudyOfferAdmission");
+                                break;
                             case ProtocolV2FrameType.ResponseCompressionPreferenceAck:
                                 session.ApplyResponseCompressionPreferenceAck(
                                     ProtocolV2PayloadCodec.ReadResponseCompressionPreferenceAck(payload).AppliedGeneration);
@@ -727,7 +730,10 @@ internal sealed partial class SharpLinkClient
                 error.Code,
                 error.DetailCode,
                 error.Message);
-            if (connection.PendingCalls.DispatchError(requestId, remoteException))
+            var dispatched = error.Code == SharpLinkErrorCode.Unavailable
+                ? connection.PendingCalls.DispatchWireUnavailable(requestId, remoteException)
+                : connection.PendingCalls.DispatchError(requestId, remoteException);
+            if (dispatched)
                 return;
         }
         else

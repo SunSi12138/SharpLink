@@ -39,15 +39,24 @@ dotnet run --project test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj \
   -c Release --no-build -- --server-call-admission-smoke-test
 ```
 
-A negative-control run can inject managed allocation into each measured target operation:
+On the #999 study branch, real RPC benchmark setup calls `PrepareAsync` before the timed work.
+Endpoint-selection cases prepare the full Ready set after their configured readiness gate.
+`LocalProxyCreationBenchmarks` measures only `CreateProxy` on disconnected clients: static and
+collectible registrations are set up before timing, and neither case connects or binds. The historical
+`ProxyCacheBenchmarks.RepeatedGet_*` measured cache retrieval on the old API; those rows are not
+an A/B baseline for the new creation benchmark. Measure cold Prepare separately if needed.
+
+Run the same negative control as CI:
 
 ```bash
-./eng/run-allocation-gate.sh \
-  --filter rpc-add-sharedmemory-c1 \
-  --inject-bytes-per-operation 512
+bash ./eng/run-allocation-negative-control.sh
 ```
 
-That command is expected to fail once budgets are calibrated. It exists to prove that the gate is capable of rejecting a concrete per-operation regression rather than only producing evidence.
+It injects 2,048 B per `rpc-add-sharedmemory-c1` operation, more than the unchanged 1,450 B/op
+budget even if the uninstrumented path's allocations fall to zero. The script succeeds only when the
+harness exits with its failure status and a fresh, single-case report shows a median over the
+checked-in budget with a complete, stable sample set. A crash or inconclusive measurement does not
+prove the gate rejected the injection.
 
 ## Budget maintenance
 
@@ -58,3 +67,79 @@ Use Linux Release builds and the repository-pinned SDK. Warmup, operation counts
 When the repository moves to a new .NET runtime major, the gate deliberately fails because `runtimeMajor` no longer matches. Re-run all cases on the new runtime, inspect at least five repeated CI executions, update the checked-in budgets in a dedicated PR, and retain before/after artifacts in the PR discussion. A runtime migration must not silently inherit the previous runtime's allocation budget.
 
 Throughput and latency remain soft evidence in the existing performance workflows. They are not coupled to these deterministic allocation thresholds.
+
+## Exact-head RPC allocation evidence
+
+The separate [M01 evidence runner](../../doc/rpc-allocation-baseline.md) records generated TCP
+Unary logical and drain windows, original Session identity, unmodified raw process counters,
+and a delayed positive control. It never updates or replaces the regression budgets above.
+
+## 功能组合：首批可执行 smoke
+
+[`feature-profiles.json`](feature-profiles.json) 是实际组合定义，引用[配置合同 F01–F10](../../doc/configuration-contract-ledger.md)，不是每个配置族都已经有负载。运行器只展开明确选中的组合；`--feature-profile` 可重复，`--profile` 仅表示性能调优，首批只支持 Balanced。原性能矩阵和 Allocation Gate 的选项、结果与门槛不变。
+
+```bash
+# 单选、批量都可以仅输出计划（stdout），不构建、不运行、不新建输出目录。
+SHARPLINK_MATRIX_PLAN_ONLY=1 python3 eng/feature-matrix.py --mode allocation \
+  --feature-profile tcp-unary-plain
+SHARPLINK_MATRIX_PLAN_ONLY=1 python3 eng/feature-matrix.py --mode performance \
+  --feature-profile tcp-unary-plain --feature-profile tcp-unary-meter
+
+# 由仓库锁定的 SDK 构建，实际运行需要 .NET 10 JIT。
+dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -c Release -f net10.0
+python3 eng/feature-matrix.py --mode allocation --output artifacts/perf/feature-alloc-01 \
+  --feature-profile tcp-unary-plain --feature-profile tcp-unary-meter
+python3 eng/feature-matrix.py --mode performance --output artifacts/perf/feature-perf-01 \
+  --feature-profile tcp-unary-plain --feature-profile tcp-unary-meter
+```
+
+两者复用同一已准备的生成 Unary、TCP loopback（双端同进程）、单连接、并发 1、无请求期限。只改变 SharpLink Meter 的订阅。正例要求成功调用在 client/server 各发出一个匹配的 `sharplink.calls.duration`：`rpc.side`、生成合约/方法 ID 和 `rpc.sharplink.status=Ok` 均校验，同时校验 started/completed/active、尝试次数和排空；plain 无启用的 SharpLink Meter/Activity。此 Meter 见证没有 exporter/轮询，其回调参与量测，不能外推到 OTel 或所有生产订阅器。
+
+分配独立调用 M01，保存进程总字节、真实完成数、逻辑及物理排空边界、夹具与注入对照；不报告伪客户端/服务端分配。性能窗口不读取分配计数，独立保存总 CPU/墙钟和每 RPC tick，供计算 QPS 与各分位；`elapsedTicks` 和 `latencyTicks` 用原始报告的 `frequency` 换算，`cpuTicks` 是 TimeSpan tick（100 ns），不能用 Stopwatch 频率换算。物理排空在计时窗口之后单独验。没有 A/A、AB/BA 或通过性能门的结论。每个新的 attempt 目录保存共用清单的 hash 和选中计划，为每个组合单独保存原始输出与日志；缺文件、未命中或不同配置均不得通过。摘要中的 `checkoutCommit` 和 `benchmarkDllSha256` 只记录运行侧来源，不能独立证明 DLL 来源。双具名输入 `tcp-named-stream-credit512` 已支持分配和独立性能冒烟，不代表双工或发布资格。
+
+这是 [3.0 #1194](https://github.com/SunSi12138/SharpLink/issues/1194) 的窄 smoke，不是冻结候选的完整配置或发布资格。发布矩阵的组合、精确候选、平台及正式阈值仍须独立验收。
+
+### Typed Unary 分侧分配（仅 allocation）
+
+同一个 Release net10.0 构建，一次选择多格，按格顺序启动两个独立进程：
+
+~~~sh
+python3 eng/feature-matrix.py --mode allocation --output artifacts/perf/typed-01 \
+  --feature-profile tcp-typed-success-000 --feature-profile tcp-typed-success-110 \
+  --feature-profile tcp-typed-success-001 --feature-profile tcp-typed-success-111 \
+  --feature-profile tcp-typed-success-101 --feature-profile tcp-typed-success-011 \
+  --feature-profile tcp-typed-timeout --feature-profile tcp-typed-cancellable-success \
+  --feature-profile tcp-typed-cancel
+~~~
+
+- 成功六格固定原 `TypedAsync(int)`、TCP loopback、c1 和同步业务。三位依次为客户端响应拦截（×3）、服务端响应拦截（+17）、5 秒请求期限。核真实返回值和两端次数；pending 指调用端返回时尚未完成，并非业务必定挂起。无拦截的 001 在计量窗后另扣一次真实请求，须在 5 秒请求期限触发 DeadlineExceeded 后才释放，物理回执恰消费一次并复用原会话；工具超时不算通过。
+- 双端拦截的真实到期格用原方法、1 秒期限。显式取消和对应成功格使用另一个 `TypedAsync(int, CancellationToken)` 合约、双端拦截、无期限。注册和取消仍计入业务窗；不能将两种签名之差归给取消。
+- 以上到期、可取消成功、显式取消三格的 v2 原始报告在每个窗口（含预热、空对照及注入）单列 `callerSource.count` 和 `callerSource.allocatedBytes`。只在客户端同线程同步测量构造：带令牌的两格每窗新建一个 CTS，真实到期格不建，记录 0 个、0 B。它不是每次调用的成本，不除以 RPC 数、不与两端业务字节相加或相减。激活与复用探针不在其内。旧 v1 回放不含该字段，表示未测，不满足这三格的新证据要求。
+- 成功格先预热 512，然后按 0/128/512/0/512/128 记录每侧原始字节；终态先预热一次，按 0/1/0/1 记录，每窗独立。空窗不扣除，两端另注入已知尾部。每个终态必须见证远端物理等待已注册；调用方确认 DeadlineExceeded 或相同令牌的取消后才释放源，核物理消费恰一次。最终同 Session 再次成功。
+- 每端分别记录起点、逻辑点、物理排空点。客户端逻辑点为调用完成或观察到错误，服务端为业务进入计数达标（终态为获知调用方已观察错误、尚未释放物理源）；两侧总量相加，不相减时钟。终态含异常与配合控制开销，按 B/终态报告，不并入成功 B/RPC。结果不是严格零或性能资格。
+
+### Retry 三种结果（耗尽仅 allocation）
+
+[首成和重试成功的独立计时](../performance-matrix-acceptance.md#controlled-success-timing-smoke-only)不替代以下分配窗。
+
+~~~sh
+python3 eng/feature-matrix.py --mode allocation --output artifacts/perf/retry-01 \
+  --feature-profile tcp-unary-idempotent-retry-deadline-typed-meter \
+  --feature-profile tcp-unary-idempotent-retry-deadline-typed-meter-recovered \
+  --feature-profile tcp-unary-idempotent-retry-deadline-typed-meter-exhausted
+~~~
+
+这三格固定同一个幂等 `RetryAsync(int)`、net10.0 JIT、TCP loopback、单连接 c1、5 秒正期限、双端 Typed 响应钩和真实 Meter。最多尝试两次，不退避。窗外激活调用均首败次成；**窗内**分别为首成、首个 Unavailable 后成功、连续两个 Unavailable 后停止。每个逻辑请求使用唯一递增正整数，服务端按进入顺序检查每键 1/2/2 次；client.attempts 和 client.retries 只佐证策略，不能替代实际到达。
+
+原始报告中 logicalCompleted 只计成功，retryOutcome.logicalTerminals 包含成功与耗尽。每 N 个请求，服务端分别收到 N/2N/2N 次，Unavailable 次数为 0/N/2N；客户端最终失败数为 0/0/N。两端响应钩各执行 N/N/0 次。Meter 的 duration 只计 Ok，unavailableDuration 和 failedUnavailable 分列异常，零值可省略。四个业务窗与四个空对照均检查原会话物理排空；每窗收据分别用排空原始字节除以逻辑终态数和实际物理尝试数，空对照不扣减。两端同进程总量（含异常处理和 Meter），不是分侧值或正式性能结论。
+
+### Admission 排队已满（仅 allocation）
+
+~~~sh
+python3 eng/feature-matrix.py --mode allocation --output artifacts/perf/queue-full-01 \
+  --feature-profile tcp-unary-admission-queue-full
+~~~
+
+TCP loopback、.NET 10 JIT、双端同进程；固定一条已持有许可的请求和一条已占满队列的请求，逐个发出额外请求。每个拒绝必须同时满足 ResourceExhausted、AdmissionQueue 和 queue/queue_count；同样的详情码但 queue_bytes 不计入。前后均须在原会话看到 1 个许可、1 个排队项、正且不变的排队字节数、1 个原生等待者、2 个挂起调用。拒绝窗内业务入口增量为零。
+
+先预热 8 次拒绝，再以 16/64/64/16 次运行，配相同占位的空对照。B/拒绝只用占位就绪到最后一次拒绝后仍保持占位时的字节增量除以实际拒绝数。另列建立占位、释放两次调用并排空、原会话成功恢复一次并排空的成本。空对照不扣减，不测吞吐或延迟。

@@ -4,7 +4,7 @@ namespace SharpLink.Runtime;
 /// Coordinates negotiated byte credits for every stream and for the owning connection.
 /// The uncontended path is allocation-free; waiters are allocated only after credit is exhausted.
 /// </summary>
-internal sealed class StreamFlowController
+internal sealed partial class StreamFlowController
 {
     private const int MaxPendingSendStateWaiters = 1;
     private const int MaxPooledReceiveStates = 128;
@@ -20,7 +20,7 @@ internal sealed class StreamFlowController
     private readonly int _connectionUpdateThreshold;
     private readonly Dictionary<StreamKey, SendState> _sendStates = [];
     private readonly Dictionary<StreamKey, ReceiveState> _receiveStates = [];
-    private readonly LinkedList<CreditWaiter> _waiters = [];
+    private CreditWaiterQueue _waiters;
     private Queue<ConsumedCreditUpdate>? _consumedCreditUpdates;
     // Keep pooling controller-local and below the negotiated maximum. At most 128 receive
     // states retain roughly 6 KiB on 64-bit runtimes, rather than retaining every idle stream.
@@ -118,13 +118,24 @@ internal sealed class StreamFlowController
         long requestId,
         ushort streamId,
         int encodedBytes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allowSizedCreditSlot = false)
+        => AcquireSendCreditAsync(requestId, streamId, encodedBytes, cancellationToken, allowSizedCreditSlot, null);
+
+    internal ValueTask AcquireSendCreditAsync(
+        long requestId,
+        ushort streamId,
+        int encodedBytes,
+        CancellationToken cancellationToken,
+        bool allowSizedCreditSlot,
+        IGeneratedOutputCreditRegistration? outputRegistration)
     {
         ValidateEncodedBytes(encodedBytes);
         cancellationToken.ThrowIfCancellationRequested();
 
         var key = new StreamKey(requestId, streamId);
         SendState? state;
+        long expectedLease;
         lock (_gate)
         {
             ThrowIfTerminated();
@@ -151,14 +162,11 @@ internal sealed class StreamFlowController
                     return ValueTask.CompletedTask;
                 }
             }
+            expectedLease = state?.Lease ?? 0L;
         }
 
         return AcquireContendedSendCreditAsync(
-            key,
-            state,
-            state?.Lease ?? 0L,
-            encodedBytes,
-            cancellationToken);
+            key, state, expectedLease, encodedBytes, cancellationToken, allowSizedCreditSlot, outputRegistration);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -167,11 +175,20 @@ internal sealed class StreamFlowController
         SendState? expectedState,
         long expectedLease,
         int encodedBytes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allowSizedCreditSlot,
+        IGeneratedOutputCreditRegistration? outputRegistration)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        // Taking a call lease can acquire another lock. Only resolve it after the
+        // fast grant misses and before rechecking this direction under the flow gate.
+        if (outputRegistration is not null)
+        {
+            allowSizedCreditSlot = outputRegistration.IsStaticRegistration;
+            cancellationToken.ThrowIfCancellationRequested();
+        }
         CreditWaiter waiter;
-        List<CreditWaiter>? ready;
+        CreditCompletionBatch ready;
         lock (_gate)
         {
             ThrowIfTerminated();
@@ -199,7 +216,8 @@ internal sealed class StreamFlowController
                     throw abortException;
                 if (state.Completed)
                     throw CreateStreamClosedException();
-                if (_waiters.Count == 0 && CanReserve(state.Credit, _sendConnectionCredit, encodedBytes))
+                if (CanReserve(state.Credit, _sendConnectionCredit, encodedBytes) &&
+                    (_waiters.Count == 0 || (allowSizedCreditSlot && AllPredecessorsBlockedOnOtherStreams(key))))
                 {
                     Reserve(state, encodedBytes);
                     return ValueTask.CompletedTask;
@@ -213,21 +231,31 @@ internal sealed class StreamFlowController
                 throw CreatePendingStreamCapacityLimitException();
             }
 
-            waiter = new CreditWaiter(this, key, encodedBytes, waitsForStateCapacity);
+            // Older waiters can force an enqueue that AdmitWaiters settles in this same
+            // lock. Only rent a slot when the existing windows prove it cannot grant yet.
+            var slot = allowSizedCreditSlot && state is { SizedCreditReuseDisabled: false } &&
+                !CanReserve(state.Credit, _sendConnectionCredit, encodedBytes)
+                ? TryRentSizedCreditSlot(state, key, encodedBytes)
+                : null;
+            waiter = (CreditWaiter?)slot ?? new CreditWaiter(this, key, encodedBytes, waitsForStateCapacity);
             if (waitsForStateCapacity)
                 _pendingSendStateWaiterCount++;
-            waiter.Node = _waiters.AddLast(waiter);
+            _waiters.AddLast(waiter);
             ready = AdmitWaiters();
+            // A live Task can be consumed independently. Do not resume pooling in this
+            // direction while that consumption could still overlap a future wait.
+            if (slot is null && state is not null && _waiters.Contains(waiter))
+                state.SizedCreditReuseDisabled = true;
         }
 
-        CompleteReadyWaiters(ready);
-        return new ValueTask(waiter.WaitAsync(cancellationToken));
+        ready.Complete();
+        return waiter.WaitAsync(cancellationToken);
     }
 
     public void ApplyWindowUpdate(long requestId, ushort streamId, int credit)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(credit);
-        List<CreditWaiter>? ready = null;
+        CreditCompletionBatch ready;
         lock (_gate)
         {
             ThrowIfTerminated();
@@ -242,14 +270,13 @@ internal sealed class StreamFlowController
                 return;
             }
 
-            // A benign double return can overshoot a window: the peer may
-            // release credit at stream detach and then return it again as it
-            // drains the frames that arrive afterwards. Clamp the excess
-            // instead of treating it as a violation; the credit beyond the
-            // negotiated window is obsolete.
+            // A late/duplicate WindowUpdate can exceed this stream's outstanding
+            // debt after abort/retirement refunded its send credit. Discard the
+            // excess instead of granting phantom connection credit to other streams.
             var updatedStreamCredit = Math.Min(checked(state.Credit + credit), _streamWindow);
+            var returnedCredit = updatedStreamCredit - state.Credit;
             var updatedConnectionCredit = Math.Min(
-                checked(_sendConnectionCredit + credit), _connectionWindow);
+                checked(_sendConnectionCredit + returnedCredit), _connectionWindow);
 
             state.Credit = updatedStreamCredit;
             _sendConnectionCredit = updatedConnectionCredit;
@@ -258,19 +285,19 @@ internal sealed class StreamFlowController
             ready = AdmitWaiters();
         }
 
-        CompleteReadyWaiters(ready);
+        ready.Complete();
     }
 
     public void ReturnUnsentCredit(long requestId, ushort streamId, int credit)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(credit);
-        List<CreditWaiter>? ready;
+        CreditCompletionBatch ready;
         lock (_gate)
         {
             if (_terminalException is not null)
                 return;
             var key = new StreamKey(requestId, streamId);
-            if (!_sendStates.TryGetValue(key, out var state) || state.AbortException is not null)
+            if (!_sendStates.TryGetValue(key, out var state) || state.CreditRefundedByAbort)
                 return;
 
             var updatedStreamCredit = checked(state.Credit + credit);
@@ -288,13 +315,13 @@ internal sealed class StreamFlowController
             ready = AdmitWaiters();
         }
 
-        CompleteReadyWaiters(ready);
+        ready.Complete();
     }
 
     public void CompleteSendStream(long requestId, ushort streamId, Exception? exception = null)
     {
-        List<CreditWaiter>? rejected = null;
-        List<CreditWaiter>? ready;
+        CreditCompletionBatch rejected = default;
+        CreditCompletionBatch ready;
         lock (_gate)
         {
             var key = new StreamKey(requestId, streamId);
@@ -311,6 +338,7 @@ internal sealed class StreamFlowController
                     state.Completed = true;
                     state.AbortException = exception;
                 }
+                DropSizedCreditSlot(state);
                 // The receiver may already have consumed bytes and have a WindowUpdate in
                 // flight. Keep the terminal state until all outstanding credit is returned;
                 // deleting it here would turn that valid late update into ProtocolViolation.
@@ -318,45 +346,53 @@ internal sealed class StreamFlowController
                     RemoveSendState(key, state);
             }
 
-            var node = _waiters.First;
-            while (node is not null)
+            var waiter = _waiters.First;
+            while (waiter is not null)
             {
-                var next = node.Next;
-                if (node.Value.Key == key)
+                var next = waiter.Next;
+                if (waiter.Key == key)
                 {
-                    RemoveWaiter(node.Value);
-                    (rejected ??= []).Add(node.Value);
+                    RemoveWaiter(waiter);
+                    rejected.Add(waiter);
                 }
-                node = next;
+                waiter = next;
             }
             ready = AdmitWaiters();
         }
 
-        if (rejected is not null)
-        {
-            var completionException = exception ?? CreateStreamClosedException();
-            for (var index = 0; index < rejected.Count; index++)
-                rejected[index].Completion.TrySetException(completionException);
-        }
-        CompleteReadyWaiters(ready);
+        if (!rejected.IsEmpty)
+            rejected.Complete(exception ?? CreateStreamClosedException());
+        ready.Complete();
     }
 
     public void AbortSendStreams(long requestId, Exception exception)
     {
         ArgumentNullException.ThrowIfNull(exception);
+        AbortSendStreams(requestId, exception, default);
+    }
+
+    // A remote Cancel may belong to a unary call and have no stream to fault.
+    public void AbortSendStreams(long requestId, ProtocolV2CancelReason cancelReason)
+        => AbortSendStreams(requestId, exception: null, cancelReason);
+
+    private void AbortSendStreams(long requestId, Exception? exception, ProtocolV2CancelReason cancelReason)
+    {
         List<StreamKey>? removedKeys = null;
-        List<CreditWaiter>? rejected = null;
-        List<CreditWaiter>? ready;
+        CreditCompletionBatch rejected = default;
+        CreditCompletionBatch ready;
         lock (_gate)
         {
             foreach (var pair in _sendStates)
             {
                 if (pair.Key.RequestId != requestId)
                     continue;
+                exception ??= CreateRemoteCancellationException(cancelReason);
                 var state = pair.Value;
+                DropSizedCreditSlot(state);
                 _sendConnectionCredit = checked(
                     _sendConnectionCredit + (_streamWindow - state.Credit));
                 state.Credit = _streamWindow;
+                state.CreditRefundedByAbort = true;
                 state.AbortException = exception;
                 if (state.Completed)
                     (removedKeys ??= []).Add(pair.Key);
@@ -367,158 +403,42 @@ internal sealed class StreamFlowController
                     _sendStates.Remove(removedKeys[index]);
             }
 
-            var node = _waiters.First;
-            while (node is not null)
+            var waiter = _waiters.First;
+            while (waiter is not null)
             {
-                var next = node.Next;
-                if (node.Value.Key.RequestId == requestId)
+                var next = waiter.Next;
+                if (waiter.Key.RequestId == requestId)
                 {
-                    RemoveWaiter(node.Value);
-                    node.Value.Rejection = exception;
-                    (rejected ??= []).Add(node.Value);
+                    exception ??= CreateRemoteCancellationException(cancelReason);
+                    RemoveWaiter(waiter);
+                    waiter.Rejection = exception;
+                    rejected.Add(waiter);
                 }
-                node = next;
+                waiter = next;
             }
             ready = AdmitWaiters();
         }
 
-        CompleteReadyWaiters(rejected);
-        CompleteReadyWaiters(ready);
-    }
-
-    public void AcceptReceived(long requestId, ushort streamId, int encodedBytes)
-    {
-        ValidateEncodedBytes(encodedBytes);
-        lock (_gate)
-        {
-            ThrowIfTerminated();
-            var key = new StreamKey(requestId, streamId);
-            if (!_receiveStates.TryGetValue(key, out var state))
-            {
-                if (_receiveStates.Count >= _maxConcurrentStreams)
-                    throw Violation("The peer exceeded the negotiated concurrent stream limit.");
-                state = RentReceiveState();
-                _receiveStates.Add(key, state);
-            }
-
-            if (!CanReserve(state.Credit, _receiveConnectionCredit, encodedBytes))
-                throw Violation("StreamData exceeds the negotiated receive window.");
-            state.Credit -= encodedBytes;
-            _receiveConnectionCredit -= encodedBytes;
-        }
-    }
-
-    /// <summary>Returns a non-zero credit delta when a WindowUpdate should be emitted.</summary>
-    public int RecordConsumed(long requestId, ushort streamId, int encodedBytes)
-    {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(encodedBytes);
-        lock (_gate)
-        {
-            if (_terminalException is not null)
-                return 0;
-            var key = new StreamKey(requestId, streamId);
-            if (!_receiveStates.TryGetValue(key, out var state))
-                return 0;
-
-            var streamCredit = checked(state.Credit + encodedBytes);
-            var connectionCredit = checked(_receiveConnectionCredit + encodedBytes);
-            if (streamCredit > _streamWindow || connectionCredit > _connectionWindow)
-            {
-                throw Violation(
-                    $"Consumed stream bytes exceed outstanding credit " +
-                    $"(request={requestId}, stream={streamId}, bytes={encodedBytes}, " +
-                    $"streamCredit={state.Credit}/{_streamWindow}, " +
-                    $"connectionCredit={_receiveConnectionCredit}/{_connectionWindow}).");
-            }
-
-            state.Credit = streamCredit;
-            _receiveConnectionCredit = connectionCredit;
-            state.PendingConsumed = checked(state.PendingConsumed + encodedBytes);
-            _pendingConnectionConsumed = checked(_pendingConnectionConsumed + encodedBytes);
-            if (state.Completed)
-            {
-                var completedDelta = TakePendingCredit(state);
-                if (state.Credit == _streamWindow)
-                    RemoveReceiveState(key, state);
-                return completedDelta;
-            }
-            if (state.PendingConsumed >= _streamUpdateThreshold)
-                return TakePendingCredit(state);
-            if (_pendingConnectionConsumed < _connectionUpdateThreshold)
-                return 0;
-
-            return FlushPendingConnectionCredit(key);
-        }
-    }
-
-    public bool TryTakeConsumedCreditUpdate(out long requestId, out ushort streamId, out int credit)
-    {
-        // Connection-threshold flushes are rare. Avoid taking the flow-control gate after every
-        // ordinary stream item when there are no cross-stream updates to drain.
-        if (Volatile.Read(ref _consumedCreditUpdates) is null)
-        {
-            requestId = 0;
-            streamId = 0;
-            credit = 0;
-            return false;
-        }
-
-        lock (_gate)
-        {
-            var updates = _consumedCreditUpdates;
-            if (updates is null || !updates.TryDequeue(out var update))
-            {
-                _consumedCreditUpdates = null;
-                requestId = 0;
-                streamId = 0;
-                credit = 0;
-                return false;
-            }
-
-            requestId = update.Key.RequestId;
-            streamId = update.Key.StreamId;
-            credit = update.Credit;
-            if (updates.Count == 0)
-                _consumedCreditUpdates = null;
-            return true;
-        }
-    }
-
-    public int FlushConsumed(long requestId, ushort streamId)
-    {
-        lock (_gate)
-        {
-            var key = new StreamKey(requestId, streamId);
-            if (_terminalException is not null ||
-                !_receiveStates.TryGetValue(key, out var state))
-            {
-                return 0;
-            }
-            state.Completed = true;
-            var delta = TakePendingCredit(state);
-            if (state.Credit == _streamWindow)
-                RemoveReceiveState(key, state);
-            return delta;
-        }
+        rejected.Complete();
+        ready.Complete();
     }
 
     public void Complete(Exception exception)
     {
         ArgumentNullException.ThrowIfNull(exception);
-        CreditWaiter[] waiters;
+        CreditCompletionBatch waiters = default;
         lock (_gate)
         {
             if (_terminalException is not null)
                 return;
             _terminalException = exception;
-            waiters = new CreditWaiter[_waiters.Count];
-            var waiterIndex = 0;
-            for (var node = _waiters.First; node is not null; node = node.Next)
-                waiters[waiterIndex++] = node.Value;
-            _waiters.Clear();
-            for (var index = 0; index < waiters.Length; index++)
-                waiters[index].Node = null;
-            _pendingSendStateWaiterCount = 0;
+            while (_waiters.First is { } waiter)
+            {
+                RemoveWaiter(waiter);
+                waiters.Add(waiter);
+            }
+            Debug.Assert(_pendingSendStateWaiterCount == 0);
+            ClearSizedCreditSlots();
             _sendStates.Clear();
             ClearPooledSendStates();
             _activeSendStreamCount = 0;
@@ -530,8 +450,7 @@ internal sealed class StreamFlowController
             _consumedCreditUpdates = null;
         }
 
-        for (var index = 0; index < waiters.Length; index++)
-            waiters[index].Completion.TrySetException(exception);
+        waiters.Complete(exception);
     }
 
     internal long SendConnectionCredit
@@ -558,6 +477,15 @@ internal sealed class StreamFlowController
         {
             lock (_gate)
                 return _sendStates.Count;
+        }
+    }
+
+    internal int PendingSendCreditWaiterCount
+    {
+        get
+        {
+            lock (_gate)
+                return _waiters.Count;
         }
     }
 
@@ -593,7 +521,8 @@ internal sealed class StreamFlowController
             state.Next = null;
             state.Credit = _streamWindow;
             state.Completed = false;
-            state.AbortException = null;
+            state.CreditRefundedByAbort = false;
+            state.SizedCreditReuseDisabled = false;
         }
 
         state.Lease = ++_sendStateLeaseCounter;
@@ -610,7 +539,8 @@ internal sealed class StreamFlowController
     {
         Debug.Assert(state.Completed);
         Debug.Assert(state.Credit == _streamWindow);
-        Debug.Assert(state.Next is null);
+        Debug.Assert(state.Next is null && state.SizedCreditSlot is null);
+        state.AbortException = null; // Release the completed stream's exception graph before pooling.
         var pooledState = _pooledSendStates;
         if (pooledState is null)
         {
@@ -722,14 +652,13 @@ internal sealed class StreamFlowController
         _sendConnectionCredit -= encodedBytes;
     }
 
-    private List<CreditWaiter>? AdmitWaiters()
+    private CreditCompletionBatch AdmitWaiters()
     {
-        List<CreditWaiter>? ready = null;
-        var node = _waiters.First;
-        while (node is not null)
+        CreditCompletionBatch ready = default;
+        var waiter = _waiters.First;
+        while (waiter is not null)
         {
-            var next = node.Next;
-            var waiter = node.Value;
+            var next = waiter.Next;
             SendState? state = null;
             if (!_sendStates.TryGetValue(waiter.Key, out state))
             {
@@ -737,38 +666,40 @@ internal sealed class StreamFlowController
                 {
                     RemoveWaiter(waiter);
                     waiter.Rejection = CreateStreamClosedException();
-                    (ready ??= []).Add(waiter);
-                    node = next;
+                    ready.Add(waiter);
+                    waiter = next;
                     continue;
                 }
                 if (_sendStates.Count >= _maxConcurrentStreams)
                 {
-                    node = next;
+                    waiter = next;
                     continue;
                 }
                 state = AddSendState(waiter.Key);
             }
+            if (waiter.CanCreateState)
+                state.SizedCreditReuseDisabled = true; // State admission already has a Task receipt.
             ReleasePendingSendStateWaiter(waiter);
             if (state.Completed || state.AbortException is not null)
             {
                 RemoveWaiter(waiter);
                 waiter.Rejection = state.AbortException ?? CreateStreamClosedException();
-                (ready ??= []).Add(waiter);
-                node = next;
+                ready.Add(waiter);
+                waiter = next;
                 continue;
             }
             if (!HasConnectionCredit(_sendConnectionCredit, waiter.EncodedBytes))
                 break;
             if (!HasStreamCredit(state.Credit, waiter.EncodedBytes))
             {
-                node = next;
+                waiter = next;
                 continue;
             }
 
             Reserve(state, waiter.EncodedBytes);
             RemoveWaiter(waiter);
-            (ready ??= []).Add(waiter);
-            node = next;
+            ready.Add(waiter);
+            waiter = next;
         }
         return ready;
     }
@@ -778,20 +709,6 @@ internal sealed class StreamFlowController
 
     private bool HasConnectionCredit(long credit, int encodedBytes)
         => encodedBytes <= credit || (encodedBytes > _connectionWindow && credit == _connectionWindow);
-
-    private static void CompleteReadyWaiters(List<CreditWaiter>? ready)
-    {
-        if (ready is null)
-            return;
-        for (var index = 0; index < ready.Count; index++)
-        {
-            var waiter = ready[index];
-            if (waiter.Rejection is { } rejection)
-                waiter.Completion.TrySetException(rejection);
-            else
-                waiter.Completion.TrySetResult(true);
-        }
-    }
 
     private int TakePendingCredit(ReceiveState state)
     {
@@ -838,16 +755,16 @@ internal sealed class StreamFlowController
 
     private void CancelWaiter(CreditWaiter waiter, CancellationToken cancellationToken)
     {
-        List<CreditWaiter>? ready;
+        CreditCompletionBatch ready;
         lock (_gate)
         {
-            if (waiter.Node is null)
+            if (!_waiters.Contains(waiter))
                 return;
             RemoveWaiter(waiter);
             ready = AdmitWaiters();
         }
-        waiter.Completion.TrySetCanceled(cancellationToken);
-        CompleteReadyWaiters(ready);
+        waiter.CompleteCanceled(cancellationToken);
+        ready.Complete();
     }
 
     private void ValidateEncodedBytes(int encodedBytes)
@@ -873,6 +790,20 @@ internal sealed class StreamFlowController
     private static SharpLinkException CreateStreamClosedException()
         => new(SharpLinkErrorCode.ConnectionClosed, "The stream is closed.");
 
+    private static SharpLinkException CreateRemoteCancellationException(ProtocolV2CancelReason reason)
+        => reason switch
+        {
+            ProtocolV2CancelReason.DeadlineExceeded => new SharpLinkException(
+                SharpLinkErrorCode.DeadlineExceeded,
+                "Remote RPC deadline exceeded."),
+            ProtocolV2CancelReason.ConsumerAbandoned => new SharpLinkException(
+                SharpLinkErrorCode.Cancelled,
+                "Remote consumer abandoned the RPC stream."),
+            _ => new SharpLinkException(
+                SharpLinkErrorCode.Cancelled,
+                "Remote caller cancelled the RPC stream.")
+        };
+
     private static SharpLinkException CreatePendingStreamCapacityLimitException()
         => new(
             SharpLinkErrorCode.ResourceExhausted,
@@ -885,8 +816,7 @@ internal sealed class StreamFlowController
 
     private void RemoveWaiter(CreditWaiter waiter)
     {
-        _waiters.Remove(waiter.Node!);
-        waiter.Node = null;
+        _waiters.Remove(waiter);
         ReleasePendingSendStateWaiter(waiter);
     }
 
@@ -907,8 +837,11 @@ internal sealed class StreamFlowController
         public long Credit = initialCredit;
         public bool Completed;
         public Exception? AbortException;
+        public bool CreditRefundedByAbort;
         public long Lease;
         public SendState? Next;
+        public SizedCreditWaiter? SizedCreditSlot;
+        public bool SizedCreditReuseDisabled;
     }
 
     private sealed class ReceiveState(long initialCredit)
@@ -924,34 +857,6 @@ internal sealed class StreamFlowController
             PendingConsumed = 0;
             Completed = false;
             Next = null;
-        }
-    }
-
-    private sealed class CreditWaiter(
-        StreamFlowController owner,
-        StreamKey key,
-        int encodedBytes,
-        bool canCreateState = false)
-    {
-        public readonly TaskCompletionSource<bool> Completion =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public readonly StreamFlowController Owner = owner;
-        public readonly StreamKey Key = key;
-        public readonly int EncodedBytes = encodedBytes;
-        public bool CanCreateState = canCreateState;
-        public LinkedListNode<CreditWaiter>? Node;
-        public Exception? Rejection;
-
-        public async Task WaitAsync(CancellationToken cancellationToken)
-        {
-            using var registration = cancellationToken.UnsafeRegister(
-                static (state, token) =>
-                {
-                    var waiter = (CreditWaiter)state!;
-                    waiter.Owner.CancelWaiter(waiter, token);
-                },
-                this);
-            await Completion.Task.ConfigureAwait(false);
         }
     }
 }

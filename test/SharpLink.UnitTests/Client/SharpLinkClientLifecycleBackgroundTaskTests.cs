@@ -28,7 +28,7 @@ public sealed class SharpLinkClientLifecycleBackgroundTaskTests
         Ensure(ContainsException(failure, static exception =>
                 exception is InvalidOperationException { Message: "unexpected reconnect cleanup failure" }),
             "shutdown cancellation must not hide an unexpected completed reconnect failure");
-        Ensure(client.State == SharpLinkConnectionState.Stopped,
+        Ensure(client.ClusterState == SharpLinkClusterState.Stopped,
             "client cleanup must still reach the stopped state when it reports the failure");
     }
 

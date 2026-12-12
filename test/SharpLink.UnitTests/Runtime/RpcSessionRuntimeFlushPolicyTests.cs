@@ -5,7 +5,7 @@ using System.Reflection;
 namespace SharpLink.UnitTests.Runtime;
 
 [NotInParallel]
-public sealed class RpcSessionRuntimeFlushPolicyTests
+public sealed partial class RpcSessionRuntimeFlushPolicyTests
 {
     [Test]
     [Arguments(false)]
@@ -193,9 +193,10 @@ public sealed class RpcSessionRuntimeFlushPolicyTests
     public async Task LatencyIncreaseShouldIgnoreOldTimerBoundary()
     {
         var clock = new ManualTimeProvider();
+        var provider = new TimerCountingTimeProvider(clock);
         var initial = new RpcSessionFlushOptions(1024 * 1024, TimeSpan.FromSeconds(2));
         using var context = new SharpLinkRuntimeContextBuilder()
-            .UseTimeProvider(clock)
+            .UseTimeProvider(provider)
             .Build(includeGeneratedAssemblyCatalog: false);
         var owner = CompressionSendPolicyState.CreateInitial(new SharpLinkCompressionSendPolicy());
         var policy = owner.GetOrCreateSessionFlushPolicyState(initial, context.PerformanceProfile);
@@ -207,16 +208,19 @@ public sealed class RpcSessionRuntimeFlushPolicyTests
             var readTask = output.Reader.ReadAsync().AsTask();
             session.SendPacket(CreateFrame(session, 64, 1));
             await WaitUntilAsync(() => session.QueuedSendBytes > 0 && clock.ActiveTimerCount > 0);
+            var oldTimerCount = provider.TimerCount;
             clock.Advance(TimeSpan.FromSeconds(1));
+            var extended = TimeSpan.FromSeconds(10);
+            Ensure(policy.Publish(1024 * 1024, extended), "latency increase must publish");
+            await WaitUntilAsync(() => readTask.IsCompleted ||
+                (provider.TimerCount > oldTimerCount && clock.EarliestTimerTimestamp != long.MaxValue));
+            Ensure(!readTask.IsCompleted && clock.EarliestTimerTimestamp == extended.Ticks,
+                "the longer timer must be measured from the first frame, not policy publication");
 
-            Ensure(policy.Publish(1024 * 1024, TimeSpan.FromSeconds(10)), "latency increase must publish");
-            await Task.Yield();
-            clock.Advance(TimeSpan.FromSeconds(1));
-            await Task.Yield();
+            clock.Advance(TimeSpan.FromSeconds(9) - TimeSpan.FromTicks(1));
             Ensure(!readTask.IsCompleted,
-                "completion of the old two-second timer must not flush a batch after latency increases");
-
-            clock.Advance(TimeSpan.FromSeconds(8));
+                "neither the old boundary nor the tick before the extended deadline may flush");
+            clock.Advance(TimeSpan.FromTicks(1));
             var read = await readTask.WaitAsync(TimeSpan.FromSeconds(2));
             Ensure(!read.Buffer.IsEmpty, "the batch must flush at the recomputed ten-second boundary");
             output.Reader.AdvanceTo(read.Buffer.End);

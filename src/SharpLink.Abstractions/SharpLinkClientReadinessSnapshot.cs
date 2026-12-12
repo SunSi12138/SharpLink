@@ -5,7 +5,7 @@ namespace SharpLink.Abstractions;
 /// The topology can change immediately after the snapshot is returned; the value is not a lease or
 /// a guarantee that the observed readiness level will be retained.
 /// </summary>
-/// <param name="State">The current Client lifecycle state.</param>
+/// <param name="ClusterState">The observed cluster connectivity, independent of local lifecycle.</param>
 /// <param name="ActiveEndpoints">
 /// The number of endpoints in the active routing topology currently accepted and owned by the Client.
 /// Retired dynamic generations and old draining endpoints are excluded.
@@ -14,18 +14,18 @@ namespace SharpLink.Abstractions;
 /// <param name="ReadyConnections">The total number of ready connections across active ready endpoints.</param>
 /// <param name="TargetReadyEndpoints">The convergence target for the currently active topology.</param>
 public readonly record struct SharpLinkClientReadinessSnapshot(
-    SharpLinkConnectionState State,
+    SharpLinkClusterState ClusterState,
     int ActiveEndpoints,
     int ReadyEndpoints,
     int ReadyConnections,
     int TargetReadyEndpoints)
 {
     /// <summary>
-    /// Gets whether this point-in-time observation is in the Ready lifecycle state and satisfies the
+    /// Gets whether this point-in-time observation is in the Ready connectivity state and satisfies the
     /// configured convergence target with at least one ready connection.
     /// </summary>
     public bool MeetsTarget =>
-        State == SharpLinkConnectionState.Ready &&
+        ClusterState == SharpLinkClusterState.Ready &&
         TargetReadyEndpoints > 0 &&
         ReadyConnections > 0 &&
         ReadyEndpoints >= TargetReadyEndpoints;

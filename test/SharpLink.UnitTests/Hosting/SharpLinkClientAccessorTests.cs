@@ -55,14 +55,17 @@ public class SharpLinkClientAccessorTests
     }
 
     [Test]
-    public async Task ConcurrentPublicationMustNotResurrectClientAfterStop()
+    // Give the framework time for the already bounded workers and both cleanup joins.
+    [TUnit.Core.Timeout(150_000)]
+    public async Task ConcurrentPublicationMustNotResurrectClientAfterStop(CancellationToken cancellationToken)
     {
         const int attempts = 100_000;
         using var start = new Barrier(3);
         // Keep all 100,000 race rounds. Hosted macOS runners can spend over 30 seconds
         // scheduling these barriers alongside the full suite; this bounds test workers,
         // not any production lifecycle operation.
-        using var workersCancellation = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        using var workersCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        workersCancellation.CancelAfter(TimeSpan.FromMinutes(2));
         var accessor = new SharpLinkClientAccessor();
         var client = new FakeSharpLinkClient();
         Exception? publicationFailure = null;
@@ -223,7 +226,7 @@ public class SharpLinkClientAccessorTests
 
         Ensure(first.ConnectCompleted.Task.IsCompleted && !second.ConnectCompleted.Task.IsCompleted,
             "one endpoint may become usable without releasing the second endpoint gate");
-        Ensure(snapshot.State == SharpLinkConnectionState.Ready &&
+        Ensure(snapshot.ClusterState == SharpLinkClusterState.Ready &&
                snapshot.ActiveEndpoints == 2 &&
                snapshot.ReadyEndpoints == 1 &&
                snapshot.ReadyConnections == 1 &&
@@ -341,9 +344,8 @@ public class SharpLinkClientAccessorTests
             throw new Exception(message);
     }
 
-    private class FakeSharpLinkClient : ISharpLinkClient
+    private class FakeSharpLinkClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient
     {
-        public SharpLinkConnectionState State => SharpLinkConnectionState.Ready;
 
         public ValueTask ConnectAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
 
@@ -359,11 +361,6 @@ public class SharpLinkClientAccessorTests
             => throw new NotSupportedException();
 
 
-
-        public T GetWithMetadata<T>(SharpLinkMetadata metadata) where T : IService
-
-
-            => throw new NotSupportedException();
 
         public SharpLinkAssemblyRegistrationResult RegisterAssembly(Assembly assembly)
             => default;
@@ -433,7 +430,7 @@ public class SharpLinkClientAccessorTests
         public ValueTask DisposeAsync() => _inner.DisposeAsync();
     }
 
-    private sealed class BlockingStopClient : ISharpLinkClient
+    private sealed class BlockingStopClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient
     {
         private readonly TaskCompletionSource _release =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -441,7 +438,6 @@ public class SharpLinkClientAccessorTests
         internal TaskCompletionSource StopStarted { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public SharpLinkConnectionState State => SharpLinkConnectionState.Draining;
         public ValueTask ConnectAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
 
         public ValueTask StopAsync(CancellationToken cancellationToken = default)
@@ -458,10 +454,6 @@ public class SharpLinkClientAccessorTests
 
 
 
-        public T GetWithMetadata<T>(SharpLinkMetadata metadata) where T : IService
-
-
-            => throw new NotSupportedException();
         public SharpLinkAssemblyRegistrationResult RegisterAssembly(Assembly assembly) => default;
         public ValueTask<SharpLinkAssemblyUnregisterResult> UnregisterAssemblyAsync(
             Assembly assembly,
@@ -479,12 +471,11 @@ public class SharpLinkClientAccessorTests
         internal void ReleaseStop() => _release.TrySetResult();
     }
 
-    private sealed class CancellationSensitiveClient : ISharpLinkClient
+    private sealed class CancellationSensitiveClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient
     {
         private int _disposeCount;
 
         internal int DisposeCount => Volatile.Read(ref _disposeCount);
-        public SharpLinkConnectionState State => SharpLinkConnectionState.Draining;
         public ValueTask ConnectAsync(CancellationToken cancellationToken = default)
             => ValueTask.CompletedTask;
         public ValueTask StopAsync(CancellationToken cancellationToken = default)
@@ -503,9 +494,6 @@ public class SharpLinkClientAccessorTests
         public T Get<T>() where T : IService => throw new NotSupportedException();
 
 
-        public T GetWithMetadata<T>(SharpLinkMetadata metadata) where T : IService
-
-            => throw new NotSupportedException();
         public SharpLinkAssemblyRegistrationResult RegisterAssembly(Assembly assembly) => default;
         public ValueTask<SharpLinkAssemblyUnregisterResult> UnregisterAssemblyAsync(
             Assembly assembly,

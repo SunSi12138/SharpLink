@@ -56,13 +56,28 @@ public sealed class DynamicCompressionPolicyIntegrationTests
             var connect = client.ConnectAsync().AsTask();
             await allHooksEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
 
-            await client.SetResponseCompressionPreferenceAsync(false).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+            using var alreadyCancelled = new CancellationTokenSource();
+            alreadyCancelled.Cancel();
+            var preference = client.TrySetResponseCompressionPreferenceAsync(false, alreadyCancelled.Token);
+            Ensure(preference.IsCompletedSuccessfully && (await preference).Succeeded,
+                $"{topology}: a cancelled waiter still publishes, and an empty Ready cohort completes synchronously");
             releaseHooks.TrySetResult();
             await connect.WaitAsync(TimeSpan.FromSeconds(5));
 
+            // A prepared cohort only captures currently Ready sessions. ConnectAsync
+            // can finish after the first one, before the other released hook publishes.
+            using var readinessBudget = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await client.WaitForReadinessAsync(servers.Count, readinessBudget.Token);
+            var proxy = client.CreateProxy<ICompressionService>(topology == "static"
+                ? new RpcProxyOptions { BalancePreparedEndpoints = true }
+                : null);
+            await proxy.PrepareAsync(TimeSpan.FromSeconds(5));
             var payload = Enumerable.Repeat((byte)0x2a, 8192).ToArray();
-            var response = await client.Get<ICompressionService>().EchoBytesAsync(payload);
-            Ensure(response.SequenceEqual(payload), $"{topology}: response payload");
+            for (var index = 0; index < servers.Count; index++)
+                Ensure((await proxy.Service.EchoBytesAsync(payload)).SequenceEqual(payload),
+                    $"{topology}: response payload for cohort call {index + 1}");
+            Ensure(servers.All(static server => server.Provider.DecompressCount > 0),
+                $"{topology}: each Ready server must actually carry a prepared request");
             Ensure(servers.All(static server => server.Provider.CompressCount == 0),
                 $"{topology}: a preference published in the handshake/Ready gap must disable every newly Ready server response");
             Ensure(clientProvider.DecompressCount == 0,
@@ -88,28 +103,65 @@ public sealed class DynamicCompressionPolicyIntegrationTests
             .UseRequestCompressionPolicy(EnabledPolicy)
             .Build();
         await client.ConnectAsync();
-        var service = client.Get<ICompressionService>();
+        var service = await client.PrepareTestServiceAsync<ICompressionService>();
 
         await AssertAllRpcShapesAsync(service, clientProvider, server.Provider,
             expectRequestCompression: true, expectResponseCompression: true, "initial enabled");
 
-        client.UpdateRequestCompressionPolicy(DisabledPolicy);
+        Ensure(client.TryUpdateRequestCompressionPolicy(DisabledPolicy).Succeeded,
+            "typed local client request policy publication must succeed");
+        var invalidRequestPolicy = false;
+        try
+        {
+            ((ISharpLinkClientRequestCompressionControl)client).TryUpdateRequestCompressionPolicy(
+                new SharpLinkCompressionSendPolicy { MinimumSavingsRatio = double.NaN });
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            invalidRequestPolicy = true;
+        }
+        Ensure(invalidRequestPolicy, "invalid request policy must not replace the published disabled policy");
         await AssertAllRpcShapesAsync(service, clientProvider, server.Provider,
             expectRequestCompression: false, expectResponseCompression: true, "request disabled");
 
         client.UpdateRequestCompressionPolicy(EnabledPolicy);
-        await client.SetResponseCompressionPreferenceAsync(false);
+        var control = (ISharpLinkClientResponseCompressionPreferenceControl)client;
+        Ensure((await control.TrySetResponseCompressionPreferenceAsync(false)).Succeeded,
+            "optional remote preference must converge before successful completion");
         await AssertAllRpcShapesAsync(service, clientProvider, server.Provider,
             expectRequestCompression: true, expectResponseCompression: false, "remote response preference disabled");
 
         await client.SetResponseCompressionPreferenceAsync(true);
-        server.Server.UpdateResponseCompressionPolicy(DisabledPolicy);
+        Ensure(server.Server.TryUpdateResponseCompressionPolicy(DisabledPolicy).Succeeded,
+            "typed local server response policy publication must succeed");
+        var invalidPolicyRejected = false;
+        try
+        {
+            ((ISharpLinkServerResponseCompressionControl)server.Server).TryUpdateResponseCompressionPolicy(
+                new SharpLinkCompressionSendPolicy { MinimumSavingsRatio = double.NaN });
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            invalidPolicyRejected = true;
+        }
+        Ensure(invalidPolicyRejected, "an invalid complete policy is rejected without replacing the disabled one");
         await AssertAllRpcShapesAsync(service, clientProvider, server.Provider,
             expectRequestCompression: true, expectResponseCompression: false, "server response policy disabled");
 
         server.Server.UpdateResponseCompressionPolicy(EnabledPolicy);
         await AssertAllRpcShapesAsync(service, clientProvider, server.Provider,
             expectRequestCompression: true, expectResponseCompression: true, "re-enabled");
+        await client.StopAsync();
+        Ensure((await client.TrySetResponseCompressionPreferenceAsync(false)).FailureCode ==
+               SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
+            "stopped client rejects remote preference without publishing");
+        Ensure(client.TryUpdateRequestCompressionPolicy(DisabledPolicy).FailureCode ==
+               SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
+            "stopped client rejects an otherwise valid request policy");
+        await server.Server.StopAsync(TimeSpan.Zero);
+        Ensure(server.Server.TryUpdateResponseCompressionPolicy(DisabledPolicy).FailureCode ==
+               SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
+            "stopped server rejects otherwise valid compression policy");
     }
 
     [Test]
@@ -144,7 +196,9 @@ public sealed class DynamicCompressionPolicyIntegrationTests
 
             await client.SetResponseCompressionPreferenceAsync(false).AsTask().WaitAsync(TimeSpan.FromSeconds(3));
             var payload = Enumerable.Repeat((byte)0x33, 8192).ToArray();
-            var service = client.Get<ICompressionService>();
+            var proxy = client.CreateProxy<ICompressionService>(new RpcProxyOptions { BalancePreparedEndpoints = true });
+            await proxy.PrepareAsync(TimeSpan.FromSeconds(5));
+            var service = proxy.Service;
             Ensure((await service.EchoBytesAsync(payload)).SequenceEqual(payload), "first cohort response");
             Ensure((await service.EchoBytesAsync(payload)).SequenceEqual(payload), "second cohort response");
 
@@ -179,7 +233,8 @@ public sealed class DynamicCompressionPolicyIntegrationTests
                         options.MinReadyEndpoints = 2;
                         options.MaxConnections = 2;
                         options.MaxConnectionsPerEndpoint = 1;
-                    });
+                    })
+                    .UseEndpointSelector(new AlternatingSelector());
                 return;
             case "dynamic":
                 builder.UseEndpointResolver(
@@ -365,7 +420,7 @@ public sealed class DynamicCompressionPolicyIntegrationTests
                 .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(5))
                 .UseRuntime(options => options.Compression.Providers.Add(provider))
                 .UseResponseCompressionPolicy(EnabledPolicy)
-                .UseTcp(0, IPAddress.Loopback.ToString());
+                .UseTcp(0, IPAddress.Loopback);
             var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
             return Task.FromResult(new CompressionServerScope(builder.Build(), provider, port));
         }

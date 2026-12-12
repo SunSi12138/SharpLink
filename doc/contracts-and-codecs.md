@@ -4,8 +4,8 @@
 
 Generator 根据签名生成五类调用：Unary、OneWay、ClientStreaming、ServerStreaming、DuplexStreaming。一个方法可以有多个客户端流参数；每个流在请求内有独立 stream id，共享连接级接收窗口。
 
-- 普通响应：`ValueTask<T>`。
-- 无返回业务值：`ValueTask`。
+- 普通响应：推荐 `ValueTask<T>`，也支持 `Task<T>`。
+- 无返回业务值：推荐 `ValueTask`，也支持 `Task`。见[等待与共享一次调用的结果](calls-and-streaming.md#等待与共享一次调用的结果)。
 - OneWay：标注 `[Oneway]`；本地成功只表示请求已被框架接受，不表示服务端业务完成。
 - 客户端流：一个或多个 `IAsyncEnumerable<T>` 参数。
 - 服务端流：返回 `IAsyncEnumerable<T>`。
@@ -20,9 +20,11 @@ Generator 根据签名生成五类调用：Unary、OneWay、ClientStreaming、Se
 
 普通 `T[]`（`byte[]` 除外）、`List<T>`、`Dictionary<K,V>`、Tuple/ValueTuple、DTO/record 和普通 user struct/class 不属于 Framework wire primitive。它们即使默认实现使用 generated/native/blit fast path，也仍然是 configurable payload type。换言之：**fast path != primitive != policy immutability**。
 
-当一个值类型没有命中共享内置 Codec、显式/生成 Codec 或 resolver，且其运行时表示不包含 managed reference 时，Runtime 可以回退到 `UnsafeBlitCodec<T>`，直接把 `Unsafe.SizeOf<T>()` 范围内的 managed representation 写入 payload。这个原始表示包含结构体 padding；它既不是 canonical field-wise 编码，也不能把普通 `new`/`default` 后的 padding 为零当作跨运行时安全保证。涉及 unsafe/native/uninitialized 来源或机密边界时，可靠的支持路径是为该 **user-defined payload type** 显式绑定 field-wise/non-raw representation 的自定义 Codec/Adapter，而不是依赖调用方先清 padding 后再经过可能发生的 struct copy。完整边界见 [UnsafeBlit padding 安全评估](unsafe-blit-padding-security.md)；跨运行时 ABI/兼容性范围见 [UnsafeBlit 兼容性](codec-compatibility.md)。这里描述的是 RPC payload Codec，不改变 SharpLink 自身协议 framing 字段的编码。
+3.0 中，生成的 UnsafeBlit factory 直接携带 ABI requirement，并由所属 manifest 的冻结 Codec graph 验证。缺少生成或显式 Codec 的任意 unmanaged 类型不再自动回退到反射，包括未裁剪 JIT。3.0 已移除独立 RuntimeContext 的 `AddCodec<T>` / `UseCodecResolver`；生成 RPC 的编码策略通过编译期 `RpcCodec`/Adapter 绑定。独立序列化可直接使用应用持有的 `IRpcCodec<T>`。详细迁移见 [3.0 UnsafeBlit migration](unsafe-blit-3.0-migration.md)。
 
-NativeAOT 和受支持的 trimmed consumer 不会在运行时重新反射 UnsafeBlit payload 的字段图。Generator 从最终 `FinalUnsafeBlitCodecPlan` 直接发布 native-pointer width 与 framework raw-ABI requirement；Runtime 只验证这份 resolved metadata。没有 source-generated ABI metadata 的任意 unmanaged fallback 在 NativeAOT 或受支持的 trimming 模式下 fail-closed；只有未裁剪 JIT runtime 保留运行时字段图检查。2.x 的 ProjectReference trimming 支持范围为 `TrimMode=full`；PackageReference trimming 则通过包内 feature switch 覆盖 `TrimMode=full` 和 `TrimMode=partial`。ProjectReference `TrimMode=partial` 不属于 2.x 支持合同。
+UnsafeBlit 仍直接发送 managed representation，包括 padding；它不是 canonical field-wise 编码。机密边界应使用 field-wise/non-raw 自定义 Codec/Adapter，不能把普通 `new`/`default` 当作 padding sanitizer。见 [padding 安全评估](unsafe-blit-padding-security.md) 和 [ABI 兼容性](codec-compatibility.md)。
+
+生成 factory 路径在 ProjectReference/PackageReference 的 JIT、`TrimMode=full`、`TrimMode=partial` 和 NativeAOT 中一致；不依赖 package feature switch、linker substitution 或 trim-warning suppression，也不全局修改 Runtime 的 `IsTrimmable`。这不改变 mobile `TrimMode=copy` 的库级策略。
 
 DTO 演进规则：
 
@@ -30,6 +32,23 @@ DTO 演进规则：
 - 新增可选字段通常兼容；删除字段前确认所有对端已停止发送。
 - required、nullable、wire type 或嵌套 schema 变化可能不兼容。
 - 当前 Phase 1 identity 模型由最终 Codec graph 上的 fixed-width `CodecHash`、方法/契约 hash 与 `RpcAssemblyHash` 组成；dispatch route ID 只负责路由，不承担 wire compatibility identity。远端 assembly hash 发布与 bind-time exact equality 仍属于 #396 后续阶段。
+
+### 跨时区传递日期和时间
+
+内置 `DateTime` 编解码保留 `Ticks` 和 `Kind`，标量、可空值与集合元素遵循相同规则。
+例如，东京发送的 `09:00 Local` 在 UTC 主机上读出仍是 `09:00 Local`，而不是 `00:00 UTC`。
+`Unspecified` 不指定时区。要让两端表示同一时刻，请在发送前转换为 UTC；若还要保留偏移量，请使用 `DateTimeOffset`。
+
+修改时间编解码时，在装有 UTC 和东京时区数据的 Linux 主机上从仓库根目录运行：
+
+```sh
+dotnet build test/SharpLink.UnitTests -c Release
+python3 eng/validate-codec-semantics.py --mode regression
+```
+
+该命令在独立进程中检查跨时区往返，包括接近 `DateTime.MaxValue` 的本地时间。
+同时记录的 `DateTimeOffset` 分段解码耗时不作为性能门槛。需要单独比较集合解码实现时，可在同一次构建后运行
+`python3 eng/validate-datetimeoffset-performance.py`。
 
 ## 自定义 Codec
 
@@ -53,7 +72,7 @@ public sealed class MyTypeCodec : IRpcCodec<MyType>
 
 如果确实需要为 `int`、`string`、enum 等 Framework wire primitive 定义不同 wire representation，应创建 user-defined wrapper struct/class，并为 wrapper 配置 Codec。这样 final graph 仍保持每个 closed `T` 唯一，同时不会把所有 framework primitive 暴露成 configurable policy surface。
 
-`UseSerializer(Func<Type, IRpcCodec?>)` 是实例级 Runtime Context fallback resolver，仅用于未被 generated Contract assembly frozen graph 接管的运行时解析；它不会覆盖 generated RPC 的最终 wire Codec binding。
+3.0 不再提供 Server `UseSerializer(Func<Type, IRpcCodec?>)`。生成式 RPC 的 Codec 必须在编译期通过 `[RpcCodec]` / Adapter/Route 绑定，不再存在 endpoint runtime resolver。
 
 ## Codec Adapter 与 SharpPack
 

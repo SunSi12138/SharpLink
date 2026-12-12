@@ -189,7 +189,19 @@ public partial class RpcGenerator
             return;
         }
 
-        sb.AppendLine($"        var items = new {GetArrayCreationType(model.ElementType!, "count")};");
+        if (model.Kind == GeneratedCodecKind.ImmutableArray)
+        {
+            sb.AppendLine("        if (count == 0)");
+            sb.AppendLine("        {");
+            sb.AppendLine("            RpcGeneratedCodecWire.EnsureFullyConsumed(reader);");
+            sb.AppendLine($"            return {model.TypeName}.Empty;");
+            sb.AppendLine("        }");
+        }
+
+        if (model.Kind is GeneratedCodecKind.Array or GeneratedCodecKind.Memory or GeneratedCodecKind.ReadOnlyMemory)
+            sb.AppendLine($"        var items = count == 0 ? global::System.Array.Empty<{model.ElementType}>() : new {GetArrayCreationType(model.ElementType!, "count")};");
+        else
+            sb.AppendLine($"        var items = new {GetArrayCreationType(model.ElementType!, "count")};");
         sb.AppendLine("        for (var index = 0; index < count; index++)");
         sb.AppendLine("            items[index] = __elementCodec.Deserialize(RpcGeneratedCodecWire.ReadLengthDelimited(ref reader))!;");
         sb.AppendLine("        RpcGeneratedCodecWire.EnsureFullyConsumed(reader);");
@@ -198,7 +210,8 @@ public partial class RpcGenerator
             GeneratedCodecKind.Array => "items",
             GeneratedCodecKind.Memory => $"new {model.TypeName}(items)",
             GeneratedCodecKind.ReadOnlyMemory => $"new {model.TypeName}(items)",
-            GeneratedCodecKind.ImmutableArray => "ImmutableArray.CreateRange(items)",
+            // The decoder owns the fresh array and never exposes a mutable alias.
+            GeneratedCodecKind.ImmutableArray => "global::System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(items)",
             _ => "items"
         };
         sb.AppendLine($"        return {returnExpression};");
@@ -206,12 +219,13 @@ public partial class RpcGenerator
 
     private static string GetArrayCreationType(string elementType, string lengthExpression)
     {
-        if (elementType.EndsWith("[]", StringComparison.Ordinal))
-        {
-            var firstRank = elementType.IndexOf("[]", StringComparison.Ordinal);
-            return elementType.Substring(0, firstRank) + "[" + lengthExpression + "]" +
-                   elementType.Substring(firstRank);
-        }
-        return elementType + "[" + lengthExpression + "]";
+        // Only the trailing array ranks belong to the element type itself.
+        // Ranks inside generic type arguments must not receive the allocation length.
+        var suffixStart = elementType.Length;
+        while (suffixStart >= 2 &&
+               elementType.Substring(suffixStart - 2, 2) == "[]")
+            suffixStart -= 2;
+        return elementType.Substring(0, suffixStart) + "[" + lengthExpression + "]" +
+               elementType.Substring(suffixStart);
     }
 }

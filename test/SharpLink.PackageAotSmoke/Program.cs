@@ -32,23 +32,25 @@ public static class Program
         public int Value;
     }
 
-    public static void Main()
+    public static async Task Main(string[] args)
     {
-        if (!SharpLinkGeneratedUnsafeBlitCatalog.TryGet(
-                typeof(PackageAotPayload),
-                out var requirement))
+        var includeSharedMemory = args switch
         {
-            throw new InvalidOperationException(
-                "Package NativeAOT smoke did not receive generated UnsafeBlit ABI metadata.");
-        }
+            [] => false,
+            ["--include-shared-memory"] => true,
+            _ => throw new ArgumentException("Expected no arguments or --include-shared-memory.", nameof(args))
+        };
+        VerifyPackagedCodecs();
+        await NativeVersionInventoryProbe.RunAsync("tcp");
+        if (includeSharedMemory)
+            await NativeVersionInventoryProbe.RunAsync("shared-memory");
+    }
 
-        if (requirement.NativePointerWidth != IntPtr.Size)
-        {
-            throw new InvalidOperationException(
-                $"Generated UnsafeBlit ABI pointer width {requirement.NativePointerWidth} " +
-                $"does not match runtime width {IntPtr.Size}.");
-        }
-
+    private static void VerifyPackagedCodecs()
+    {
+        SharpLink.PackageSmoke.GenerationControlSerializationProbe.Run();
+        // The generated owner-local factory carries and validates the ABI requirement.
+        // No process-global Type catalog is needed by generated consumers.
         using var context = new SharpLinkRuntimeContextBuilder().Build();
         var codec = context.Codecs.GetCodec<PackageAotPayload>();
 

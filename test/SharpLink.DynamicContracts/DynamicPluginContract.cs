@@ -21,6 +21,15 @@ public interface IDynamicPluginService : IService
     [Oneway]
     ValueTask NotifyAsync(int value, CancellationToken cancellationToken);
 
+    ValueTask NoReturnAsync(int value, CancellationToken cancellationToken);
+
+    [Oneway]
+    ValueTask NotifyStreamAsync(IAsyncEnumerable<int> values, CancellationToken cancellationToken);
+
+    [Oneway]
+    ValueTask NotifyBatchAsync(byte[] context, IAsyncEnumerable<byte[]> first,
+        IAsyncEnumerable<byte[]> second, CancellationToken cancellationToken);
+
     ValueTask<int> ClientStreamAsync(
         IAsyncEnumerable<int> values,
         CancellationToken cancellationToken);
@@ -32,6 +41,9 @@ public interface IDynamicPluginService : IService
     IAsyncEnumerable<int> ServerStreamAsync(
         int count,
         CancellationToken cancellationToken);
+
+    [Timeout(1)]
+    IAsyncEnumerable<int> TimedServerStreamAsync(int count, CancellationToken cancellationToken);
 
     IAsyncEnumerable<int> ThrowingServerStreamAsync(
         CancellationToken cancellationToken);
@@ -48,6 +60,13 @@ public interface IDynamicPluginService : IService
     ValueTask<int> BlockSynchronously();
 
     ValueTask<int> UsePayloadAsync(DynamicPayload payload, CancellationToken cancellationToken);
+
+    // R01: exercise both collectible-request/ordinary-result and collectible-result closures.
+    [Idempotent]
+    ValueTask<int> RetryPayloadValueAsync(DynamicPayload payload, CancellationToken cancellationToken);
+
+    [Idempotent]
+    ValueTask<DynamicPayload> RetryPayloadEchoAsync(DynamicPayload payload, CancellationToken cancellationToken);
 }
 
 [RpcContract]

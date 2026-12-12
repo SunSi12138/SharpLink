@@ -8,13 +8,13 @@ public class RuntimeInterceptorUnwindIntegrationTests
     [Test]
     public async Task ClientFaultUnwindShouldRetainCapturedGenerationAcrossReplacement()
     {
-        await using var harness = await UnwindHarness.CreateAsync();
+        await using var harness = await InterceptorHarness.CreateAsync();
         var oldLog = new ConcurrentQueue<string>();
         var newLog = new ConcurrentQueue<string>();
         var a = new UnwindClientInterceptor("A", oldLog);
         var b = new UnwindClientInterceptor("B", oldLog);
         var c = new GatedUnwindClientInterceptor("C", oldLog);
-        harness.Client.ReplaceInterceptors([a, b, c]);
+        harness.Client.TryReplaceInterceptors([a, b, c]).RequirePublished();
 
         var call = harness.Service.FailAsync().AsTask();
         await c.UnwindObserved.WaitAsync(TimeSpan.FromSeconds(3));
@@ -22,10 +22,10 @@ public class RuntimeInterceptorUnwindIntegrationTests
             "client fault must remain gated inside the captured interceptor unwind");
         EnsureSequence(oldLog, "A:before", "B:before", "C:before", "C:catch");
 
-        harness.Client.ReplaceInterceptors([
+        harness.Client.TryReplaceInterceptors([
             new UnwindClientInterceptor("X", newLog),
             new UnwindClientInterceptor("Y", newLog),
-            new UnwindClientInterceptor("Z", newLog)]);
+            new UnwindClientInterceptor("Z", newLog)]).RequirePublished();
         c.Release();
 
         var failure = await CaptureExceptionAsync(call).WaitAsync(TimeSpan.FromSeconds(5));
@@ -40,13 +40,13 @@ public class RuntimeInterceptorUnwindIntegrationTests
     [Test]
     public async Task ClientCancellationUnwindShouldRetainCapturedGenerationAcrossReplacement()
     {
-        await using var harness = await UnwindHarness.CreateAsync();
+        await using var harness = await InterceptorHarness.CreateAsync();
         var oldLog = new ConcurrentQueue<string>();
         var newLog = new ConcurrentQueue<string>();
         var a = new UnwindClientInterceptor("A", oldLog);
         var b = new UnwindClientInterceptor("B", oldLog);
         var c = new GatedUnwindClientInterceptor("C", oldLog);
-        harness.Client.ReplaceInterceptors([a, b, c]);
+        harness.Client.TryReplaceInterceptors([a, b, c]).RequirePublished();
 
         using var cancellation = new CancellationTokenSource();
         var requestEnumerationStarted = new TaskCompletionSource(
@@ -61,10 +61,10 @@ public class RuntimeInterceptorUnwindIntegrationTests
             "client cancellation must remain gated inside the captured interceptor unwind");
         EnsureSequence(oldLog, "A:before", "B:before", "C:before", "C:catch");
 
-        harness.Client.ReplaceInterceptors([
+        harness.Client.TryReplaceInterceptors([
             new UnwindClientInterceptor("X", newLog),
             new UnwindClientInterceptor("Y", newLog),
-            new UnwindClientInterceptor("Z", newLog)]);
+            new UnwindClientInterceptor("Z", newLog)]).RequirePublished();
         c.Release();
 
         var failure = await CaptureExceptionAsync(call).WaitAsync(TimeSpan.FromSeconds(5));
@@ -80,13 +80,13 @@ public class RuntimeInterceptorUnwindIntegrationTests
     [Test]
     public async Task ServerFaultUnwindShouldRetainCapturedGenerationAcrossReplacement()
     {
-        await using var harness = await UnwindHarness.CreateAsync();
+        await using var harness = await InterceptorHarness.CreateAsync();
         var oldLog = new ConcurrentQueue<string>();
         var newLog = new ConcurrentQueue<string>();
         var a = new UnwindServerInterceptor("A", oldLog);
         var b = new UnwindServerInterceptor("B", oldLog);
         var c = new GatedUnwindServerInterceptor("C", oldLog);
-        harness.Server.ReplaceInterceptors([a, b, c]);
+        harness.Server.TryReplaceInterceptors([a, b, c]).RequirePublished();
 
         var call = harness.Service.FailAsync().AsTask();
         await c.UnwindObserved.WaitAsync(TimeSpan.FromSeconds(3));
@@ -94,10 +94,10 @@ public class RuntimeInterceptorUnwindIntegrationTests
             "server fault must remain gated inside the captured interceptor unwind");
         EnsureSequence(oldLog, "A:before", "B:before", "C:before", "C:catch");
 
-        harness.Server.ReplaceInterceptors([
+        harness.Server.TryReplaceInterceptors([
             new UnwindServerInterceptor("X", newLog),
             new UnwindServerInterceptor("Y", newLog),
-            new UnwindServerInterceptor("Z", newLog)]);
+            new UnwindServerInterceptor("Z", newLog)]).RequirePublished();
         c.Release();
 
         var failure = await CaptureExceptionAsync(call).WaitAsync(TimeSpan.FromSeconds(5));
@@ -283,56 +283,6 @@ public class RuntimeInterceptorUnwindIntegrationTests
                 log.Enqueue($"{id}:after");
                 _completed.TrySetResult();
             }
-        }
-    }
-
-    private sealed class UnwindHarness : IAsyncDisposable
-    {
-        private readonly CancellationTokenSource _serverCts;
-        private readonly Task _serverTask;
-
-        public ISharpLinkServer Server { get; }
-        public ISharpLinkClient Client { get; }
-        public IInterceptorTestService Service { get; }
-
-        private UnwindHarness(
-            CancellationTokenSource serverCts,
-            Task serverTask,
-            ISharpLinkServer server,
-            ISharpLinkClient client)
-        {
-            _serverCts = serverCts;
-            _serverTask = serverTask;
-            Server = server;
-            Client = client;
-            Service = client.Get<IInterceptorTestService>();
-        }
-
-        public static async Task<UnwindHarness> CreateAsync()
-        {
-            var cts = new CancellationTokenSource();
-            var serverBuilder = SharpLinkServerBuilder.Create()
-                .UseTcp(0, IPAddress.Loopback.ToString())
-                .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2));
-            var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
-            var server = serverBuilder.Build();
-            var serverTask = Task.Run(() => server.RunUntilStoppedAsync(cts.Token).AsTask(), CancellationToken.None);
-
-            var client = SharpClientBuilder.Create().DisableRequestTimeout()
-                .UseTcp(IPAddress.Loopback.ToString(), port)
-                .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2))
-                .Build();
-            await client.ConnectAsync(cts.Token);
-            return new UnwindHarness(cts, serverTask, server, client);
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            await Client.DisposeAsync();
-            await _serverCts.CancelAsync();
-            await Server.DisposeAsync();
-            await Task.WhenAny(_serverTask, Task.Delay(1000, CancellationToken.None));
-            _serverCts.Dispose();
         }
     }
 }

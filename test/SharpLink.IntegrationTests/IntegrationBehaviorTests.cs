@@ -170,7 +170,7 @@ public partial class IntegrationBehaviorTests
             }
             server = ServerLifecycleResourceInspector.Capture(harness.Server);
         }
-        Ensure(harness.Client.State == SharpLinkConnectionState.Stopped,
+        Ensure(harness.Client.ClusterState == SharpLinkClusterState.Stopped,
             $"{scenario}: client stopped within the bound");
         Ensure(harness.Server.HealthStatus == SharpLinkHealthStatus.Unhealthy,
             $"{scenario}: server stopped within the bound");
@@ -360,6 +360,13 @@ public partial class IntegrationBehaviorTests
         public ISharpLinkClient Client { get; }
         internal ISharpLinkServer Server => _server;
 
+        internal async ValueTask<TContract> PrepareServiceAsync<TContract>() where TContract : IService
+        {
+            var proxy = Client.CreateProxy<TContract>();
+            await proxy.PrepareAsync(TimeSpan.FromSeconds(5), _serverCts.Token);
+            return proxy.Service;
+        }
+
         private TestHarness(
             ISharpLinkServer server,
             Task serverTask,
@@ -374,7 +381,6 @@ public partial class IntegrationBehaviorTests
 
         public static async Task<TestHarness> CreateAsync(
             TimeSpan? requestTimeout = null,
-            Func<Type, IRpcCodec?>? codecResolver = null,
             Action<SharpLinkRuntimeOptions>? runtimeConfigure = null,
             Action<SharpLinkConnectionPoolOptions>? poolConfigure = null,
             bool disableRequestTimeout = false,
@@ -387,8 +393,6 @@ public partial class IntegrationBehaviorTests
             var cts = new CancellationTokenSource();
             var serverBuilder = SharpLinkServerBuilder.Create()
                 .UseHeartbeat(TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(5));
-            if (codecResolver is not null)
-                serverBuilder.UseSerializer(codecResolver);
             if (runtimeConfigure is not null)
                 serverBuilder.UseRuntime(runtimeConfigure);
             if (serverRuntimeConfigure is not null)
@@ -401,7 +405,7 @@ public partial class IntegrationBehaviorTests
                 serverBuilder.UseSharedMemory(sharedMemoryName);
             else
             {
-                serverBuilder.UseTcp(0, IPAddress.Loopback.ToString());
+                serverBuilder.UseTcp(0, IPAddress.Loopback);
                 port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
             }
             var server = serverBuilder.Build();
@@ -428,8 +432,6 @@ public partial class IntegrationBehaviorTests
 
             var clientBuilder = SharpClientBuilder.Create().DisableRequestTimeout()
                 .UseHeartbeat(TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(5));
-            if (codecResolver is not null)
-                clientBuilder.UseSerializer(codecResolver);
             if (useSharedMemory)
                 clientBuilder.UseSharedMemory(sharedMemoryName);
             else
@@ -594,7 +596,7 @@ public interface ITestService : IService
     [Sdk.Timeout(2)]
     ValueTask<string> DescribeCallAsync(
         int value,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken, SharpLinkCallContextSnapshot? callContext = null);
     [NonCancellable]
     ValueTask<Person> EchoAsync(Person person);
     [NonCancellable]
@@ -745,10 +747,9 @@ public class TestService : ITestService
 
     public ValueTask<string> DescribeCallAsync(
         int value,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, SharpLinkCallContextSnapshot? callContext = null)
     {
-        var context = SharpLinkCallContext.Current;
-        var tenant = context?.Metadata is { Count: > 0 } metadata
+        var tenant = callContext?.Metadata is { Count: > 0 } metadata
             ? metadata[0].Value
             : "missing";
         const string deadline = "no-deadline";

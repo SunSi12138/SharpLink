@@ -45,14 +45,25 @@ public partial class StreamFlowControllerTests
         await controller.AcquireSendCreditAsync(1, 0, 1, CancellationToken.None);
 
         using var cancellation = new CancellationTokenSource();
-        var canceled = controller.AcquireSendCreditAsync(2, 0, 1, cancellation.Token);
+        var head = controller.AcquireSendCreditAsync(2, 0, 1, CancellationToken.None);
+        var canceled = controller.AcquireSendCreditAsync(3, 0, 1, cancellation.Token);
+        var tail = controller.AcquireSendCreditAsync(4, 0, 1, CancellationToken.None);
+        Ensure(controller.PendingSendCreditWaiterCount == 3, "all three waiters must join the queue");
         cancellation.Cancel();
-        await ExpectCancellation(canceled);
+        try
+        {
+            await canceled.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            throw new InvalidOperationException("Expected the middle waiter to cancel.");
+        }
+        catch (OperationCanceledException exception) when (exception.CancellationToken == cancellation.Token) { }
+        Ensure(controller.PendingSendCreditWaiterCount == 2 && !head.IsCompleted && !tail.IsCompleted,
+            "canceling the middle waiter should not remove or complete either neighbor");
 
-        var closed = controller.AcquireSendCreditAsync(3, 0, 1, CancellationToken.None);
-        var exception = new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "closed");
-        controller.Complete(exception);
-        await ExpectSameException(closed, exception);
+        var shutdown = new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "closed");
+        controller.Complete(shutdown);
+        await ExpectSameException(new ValueTask(head.AsTask().WaitAsync(TimeSpan.FromSeconds(5))), shutdown);
+        await ExpectSameException(new ValueTask(tail.AsTask().WaitAsync(TimeSpan.FromSeconds(5))), shutdown);
+        Ensure(controller.PendingSendCreditWaiterCount == 0, "termination must detach all pending waiters");
     }
 
     [Test]
@@ -62,13 +73,22 @@ public partial class StreamFlowControllerTests
         await controller.AcquireSendCreditAsync(1, 1, 4, CancellationToken.None);
         var second = controller.AcquireSendCreditAsync(2, 1, 2, CancellationToken.None);
         var third = controller.AcquireSendCreditAsync(3, 1, 1, CancellationToken.None);
+        var fourth = controller.AcquireSendCreditAsync(4, 1, 2, CancellationToken.None);
+        var fifth = controller.AcquireSendCreditAsync(5, 1, 1, CancellationToken.None);
 
         controller.ApplyWindowUpdate(1, 1, 2);
-        await second;
+        await second.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         Ensure(!third.IsCompleted, "FIFO waiter should not bypass exhausted connection credit");
 
-        controller.ApplyWindowUpdate(1, 1, 1);
-        await third;
+        controller.ApplyWindowUpdate(2, 1, 2);
+        await third.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(controller.PendingSendCreditWaiterCount == 2 && controller.SendConnectionCredit == 1,
+            "the one-byte waiter must not bypass the earlier two-byte waiter");
+        controller.ApplyWindowUpdate(1, 1, 2);
+        await fourth.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        await fifth.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(controller.PendingSendCreditWaiterCount == 0 && controller.SendConnectionCredit == 0,
+            "one update must release the eligible batch in order without losing credit");
     }
 
     [Test]
@@ -77,10 +97,14 @@ public partial class StreamFlowControllerTests
         var controller = new StreamFlowController(2, 4, 1024);
         await controller.AcquireSendCreditAsync(1, 0, 2, CancellationToken.None);
         using var cancellation = new CancellationTokenSource();
+        using var grantedCancellation = new CancellationTokenSource();
         var head = controller.AcquireSendCreditAsync(1, 0, 1, cancellation.Token);
-        var next = controller.AcquireSendCreditAsync(2, 0, 1, CancellationToken.None);
+        var next = controller.AcquireSendCreditAsync(2, 0, 1, grantedCancellation.Token);
         Ensure(next.IsCompletedSuccessfully,
             "a stream-credit-blocked head must not stall an independent eligible stream");
+        grantedCancellation.Cancel();
+        Ensure(next.IsCompletedSuccessfully && !head.IsCompleted && controller.SendConnectionCredit == 1,
+            "canceling an already admitted waiter must not complete its neighbor or refund granted credit");
 
         cancellation.Cancel();
         await ExpectCancellation(head);
@@ -496,7 +520,12 @@ public partial class StreamFlowControllerTests
         {
             try
             {
-                session.SendStreamCompleteAsync(1, 1);
+                session.SendClientStreamComplete(
+                    requestId: 1,
+                    streamId: 1,
+                    deadline: default,
+                    timeProvider: TimeProvider.System,
+                    terminalToken: CancellationToken.None);
                 throw new Exception("expected the bounded send queue to reject StreamComplete");
             }
             catch (SharpLinkException exception) when (exception.Code == SharpLinkErrorCode.ResourceExhausted)
@@ -518,11 +547,22 @@ public partial class StreamFlowControllerTests
         await controller.AcquireSendCreditAsync(1, 0, 4, CancellationToken.None);
         var retired = GetSendState(controller, 1, 0);
         var retiredLease = GetPrivateField<long>(retired, "Lease");
+        var blocked = controller.AcquireSendCreditAsync(1, 0, 1, CancellationToken.None);
+        Ensure(!blocked.IsCompleted, "the original stream must have a waiter to reject");
+        var failure = new SharpLinkException(SharpLinkErrorCode.Cancelled, "consumer abandoned");
 
-        controller.CompleteSendStream(1, 0);
+        controller.CompleteSendStream(1, 0, failure);
+        await ExpectSameException(blocked, failure);
+        Ensure(ReferenceEquals(GetPrivateField<object?>(retired, "AbortException"), failure),
+            "the completed tombstone must retain its terminal error until outstanding credit returns");
         controller.ApplyWindowUpdate(1, 0, 4);
         Ensure(GetPrivateField<long>(retired, "Credit") == 4,
             "a pooled send state must hold the full window before being rented again");
+        Ensure(GetPrivateField<object?>(retired, "AbortException") is null,
+            "returning a send state to the idle pool must release its terminal exception before another rent");
+        Ensure(controller.SendConnectionCredit == 4 && controller.RetainedSendStreamCount == 0 &&
+            controller.ActiveSendStreamCount == 0,
+            "pooling must release the stream slot without changing the exact returned connection credit");
         await controller.AcquireSendCreditAsync(2, 0, 4, CancellationToken.None);
 
         var reused = GetSendState(controller, 2, 0);
@@ -541,18 +581,35 @@ public partial class StreamFlowControllerTests
     [Test]
     public async Task SendStatePoolShouldClearOnConnectionCompletion()
     {
-        var controller = new StreamFlowController(4, 4, 1024, maxConcurrentStreams: 1);
+        var controller = new StreamFlowController(4, 8, 1024, maxConcurrentStreams: 2);
         await controller.AcquireSendCreditAsync(1, 0, 4, CancellationToken.None);
-        controller.CompleteSendStream(1, 0);
+        await controller.AcquireSendCreditAsync(2, 0, 4, CancellationToken.None);
+        var first = GetSendState(controller, 1, 0);
+        var second = GetSendState(controller, 2, 0);
         controller.ApplyWindowUpdate(1, 0, 4);
-        Ensure(GetPooledSendStateLinkCount(controller) == 1,
-            "a fully released send state should be pooled");
+        controller.ApplyWindowUpdate(2, 0, 4);
+        controller.CompleteSendStream(1, 0,
+            new SharpLinkException(SharpLinkErrorCode.Cancelled, "first stream failed"));
+        controller.CompleteSendStream(2, 0,
+            new SharpLinkException(SharpLinkErrorCode.Cancelled, "second stream failed"));
+        Ensure(GetPooledSendStateLinkCount(controller) == 2 &&
+            GetPrivateField<int>(controller, "_pooledSendStateOverflowCount") == 1,
+            "fully credited failed streams should fill both the pool head and its overflow link");
+        Ensure(GetPrivateField<object?>(first, "AbortException") is null &&
+            GetPrivateField<object?>(second, "AbortException") is null,
+            "both idle pool nodes must release terminal errors when completion returns them to the pool");
+        Ensure(controller.SendConnectionCredit == 8 && controller.RetainedSendStreamCount == 0 &&
+            controller.ActiveSendStreamCount == 0,
+            "completion must preserve exact credit while releasing both stream slots");
 
         controller.Complete(new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "closed"));
         Ensure(GetPrivateField<object?>(controller, "_pooledSendStates") is null,
             "connection completion must clear the send-state pool");
         Ensure(GetPrivateField<int>(controller, "_pooledSendStateOverflowCount") == 0,
             "connection completion must clear the send-state pool counter");
+        Ensure(GetPrivateField<object?>(first, "Next") is null &&
+            GetPrivateField<object?>(second, "Next") is null,
+            "connection completion must unlink every node in the send-state pool");
     }
 
     private static async Task ExpectCancellation(ValueTask pending)

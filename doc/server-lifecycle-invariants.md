@@ -34,6 +34,18 @@ The normal stop path currently performs these ownership transitions:
 
 A non-cooperative user invocation may therefore outlive `StopAsync`. Transport/framework teardown is bounded; the service graph required by outstanding ownership is not disposed merely because the transport stop operation has returned.
 
+### Absolute stop deadline
+
+Sequential waits that share a shutdown deadline pass its original timestamp to
+the timer. Time spent registering the timer does not buy another timeout. A task
+already complete at entry keeps its success, fault or cancellation. Otherwise an
+expired budget returns a timeout. If the timer subsequently wins but the task is
+already complete when checked, the task’s own outcome is preserved. This is the
+graceful cleanup rule, not a change to RPC deadline precedence.
+
+See [ServerStopAbsoluteBudgetRebaseTests](../test/SharpLink.UnitTests/Server/ServerStopAbsoluteBudgetRebaseTests.cs)
+and the [original validation record](https://github.com/SunSi12138/SharpLink/blob/99cc82c8f797c556029bdaf5e35ad50b1a81b97d/doc/cold-stop-absolute-budget-validation.md).
+
 ## Pending admission is drain ownership
 
 The current server call-admission path has an explicit `_pendingCallAdmissions` ownership counter in addition to connection-local and server-global active-call counters.

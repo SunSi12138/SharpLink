@@ -54,7 +54,7 @@ public partial class RpcGenerator
     private static readonly DiagnosticDescriptor ControlParameterOrderRule = new(
         id: "SHARPLINK008",
         title: "Invalid RPC CancellationToken Position",
-        messageFormat: "RPC method '{0}' must place CancellationToken last",
+        messageFormat: "RPC method '{0}' must place CancellationToken last, except for an optional server-injected call context",
         category: "SharpLink.Generator",
         defaultSeverity: DiagnosticSeverity.Error,
         isEnabledByDefault: true);
@@ -254,7 +254,7 @@ public partial class RpcGenerator
     private static readonly DiagnosticDescriptor InvalidClusterRouteAttributeRule = new(
         id: "SHARPLINK041",
         title: "Multi-Cluster Route Attribute Is Invalid",
-        messageFormat: "SharpLinkClusterContractAssembly requires a literal cluster key and a concrete marker type",
+        messageFormat: "SharpLinkClusterContractAssembly requires a literal cluster key and a concrete marker type accessible from generated code",
         category: "SharpLink.Generator",
         defaultSeverity: DiagnosticSeverity.Error,
         isEnabledByDefault: true);
@@ -361,6 +361,22 @@ public partial class RpcGenerator
         id: "SHARPLINK057",
         title: "Inherited RPC Signatures Conflict",
         messageFormat: "RPC method '{0}' is invalid: {1}",
+        category: "SharpLink.Generator",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor InvalidUnaryRequestProjectionRule = new(
+        id: "SHARPLINK065",
+        title: "Typed Unary Request Is Invalid",
+        messageFormat: "RPC method '{0}' has an invalid typed request: {1}",
+        category: "SharpLink.Generator",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor ConflictingWireOverloadsRule = new(
+        id: "SHARPLINK066",
+        title: "RPC Overloads Share a Wire Identity",
+        messageFormat: "RPC method '{0}' cannot be routed: {1}",
         category: "SharpLink.Generator",
         defaultSeverity: DiagnosticSeverity.Error,
         isEnabledByDefault: true);

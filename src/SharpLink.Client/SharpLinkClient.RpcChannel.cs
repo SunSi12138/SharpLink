@@ -2,83 +2,6 @@ namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkClient
 {
-    private void SendRpcCall(
-        RpcSession session,
-        long interfaceHash,
-        long methodHash,
-        long requestId,
-        ProtocolV2FrameFlags flags,
-        Action<IBufferWriter<byte>>? payloadWriter,
-        RpcDeadline deadline = default,
-        SharpLinkMetadata? metadata = null)
-    {
-        var hasMetadata = metadata is { Count: > 0 };
-        var metadataLength = 0;
-        if (deadline.HasValue)
-            flags |= ProtocolV2FrameFlags.HasTimeBudget;
-        if (hasMetadata)
-        {
-            if ((session.NegotiatedCapabilities & ProtocolV2Capabilities.Metadata) == 0)
-            {
-                throw new SharpLinkException(
-                    SharpLinkErrorCode.Unimplemented,
-                    "The connected server did not negotiate request metadata support.");
-            }
-            metadataLength = ProtocolV2PayloadCodec.GetMetadataPayloadLength(metadata!);
-            if (metadataLength > _protocolOptions.MaxMetadataBytes)
-            {
-                throw new SharpLinkException(
-                    SharpLinkErrorCode.ResourceExhausted,
-                    $"Request metadata exceeds {_protocolOptions.MaxMetadataBytes} bytes.");
-            }
-            flags |= ProtocolV2FrameFlags.HasMetadata;
-        }
-
-        var writer = session.RentFrameWriter();
-        var ownsWriter = true;
-        try
-        {
-            using (writer.BeginPacketScope(
-                       ProtocolV2FrameType.Request, flags, unchecked((ulong)requestId)))
-            {
-                var prefixLength = ProtocolV2Constants.RequestPrefixBytes +
-                    (deadline.HasValue ? sizeof(long) : 0);
-                var span = writer.GetSpan(prefixLength);
-                BinaryPrimitives.WriteInt64LittleEndian(span, interfaceHash);
-                BinaryPrimitives.WriteInt64LittleEndian(span[8..], methodHash);
-                if (deadline.HasValue)
-                {
-                    BinaryPrimitives.WriteInt64LittleEndian(
-                        span[ProtocolV2Constants.RequestPrefixBytes..],
-                        deadline.GetRemaining(_runtimeContext.TimeProvider).Ticks);
-                }
-                writer.Advance(prefixLength);
-                if (hasMetadata)
-                {
-                    ProtocolV2PayloadCodec.WriteVarUInt32(writer, checked((uint)metadataLength));
-                    ProtocolV2PayloadCodec.WriteMetadata(writer, metadata!);
-                }
-                payloadWriter?.Invoke(writer);
-            }
-
-            ownsWriter = false;
-            session.SendPacket(writer);
-        }
-        finally
-        {
-            if (ownsWriter)
-                _runtimeContext.Buffers.Return(writer);
-        }
-    }
-
-    public Task SendClientStreamAsync<T>(
-        long requestId,
-        ushort streamId,
-        IAsyncEnumerable<T> stream,
-        IRpcCodec<T> codec,
-        CancellationToken cancellationToken = default)
-        => Task.FromException(new InvalidOperationException(
-            "Client streams must use the connection-bound sink supplied to generated stream writers."));
 
     private static ValueTask DispatchStreamChunkAsync(RpcSession session, long requestId, ReadOnlySequence<byte> payload)
     {
@@ -164,7 +87,7 @@ internal sealed partial class SharpLinkClient
 
         if (ReadyConnectionCount != 0)
         {
-            TransitionTo(SharpLinkConnectionState.Ready);
+            TransitionTo(ClientDialPhase.Ready);
             EnsureReconnectLoop();
             return;
         }
@@ -182,8 +105,7 @@ internal sealed partial class SharpLinkClient
         }
         if (HasReachedReconnectStableWindow(readyTimestamp, hasReadyTimestamp, reconnectPolicy))
             Volatile.Write(ref _reconnectDelayTicks, reconnectPolicy.InitialDelay.Ticks);
-        TransitionTo(SharpLinkConnectionState.Reconnecting);
-        EnsureReconnectLoop();
+        EnsureReconnectLoop(publishRecoveryState: true);
     }
 
     internal void HandleConnectionFatalFailure(ClientConnection connection, Exception exception)
@@ -199,12 +121,14 @@ internal sealed partial class SharpLinkClient
         HandleDisconnected(connection, exception);
     }
 
-    private void EnsureReconnectLoop()
+    private void EnsureReconnectLoop(bool publishRecoveryState = false)
     {
         lock (_stateGate)
         {
-            if (_shutdownCts.IsCancellationRequested)
+            if (_shutdownCts.IsCancellationRequested || Volatile.Read(ref _stopStarted) != 0)
                 return;
+            if (publishRecoveryState && ReadyConnectionCount == 0)
+                TransitionTo(ClientDialPhase.Reconnecting);
             if (_reconnectTask is not { IsCompleted: false })
             {
                 _reconnectTask = ReconnectLoopAsync();
@@ -233,12 +157,13 @@ internal sealed partial class SharpLinkClient
             {
                 var generation = CaptureReconnectPolicy();
                 var baseDelay = ResolveReconnectDelay(Volatile.Read(ref _reconnectDelayTicks), generation.Policy);
+                var origin = BeginCredentialAttempt();
                 try
                 {
                     if (!await WaitForReconnectDelayAsync(baseDelay, generation, _shutdownCts.Token).ConfigureAwait(false))
                         continue;
                     SharpLinkTelemetry.ReconnectAttempt();
-                    await ConnectOneAsync(_shutdownCts.Token).ConfigureAwait(false);
+                    await ConnectOneAsync(_shutdownCts.Token, origin).ConfigureAwait(false);
                     PublishReadyState();
                     var completionPolicy = generation.Policy;
                     if (IsCurrentReconnectPolicyGeneration(generation))
@@ -255,7 +180,7 @@ internal sealed partial class SharpLinkClient
                 catch (Exception ex)
                 {
                     using var scope = BeginSessionLogScope(_logger, "reconnect");
-                    LogClientConnectionAttemptFailed(_logger, nameof(ReconnectLoopAsync), ex);
+                    LogDialFailure(_logger, nameof(ReconnectLoopAsync), ex, origin);
                     var completionPolicy = generation.Policy;
                     if (IsCurrentReconnectPolicyGeneration(generation))
                     {
@@ -263,63 +188,37 @@ internal sealed partial class SharpLinkClient
                             ref _reconnectDelayTicks,
                             ResolveReconnectCompletionDelay(baseDelay, reconnected: false, completionPolicy).Ticks);
                     }
-                    TransitionTo(SharpLinkConnectionState.Reconnecting);
+                    TransitionTo(ClientDialPhase.Reconnecting);
                 }
             }
         }
     }
 
-    private ClientConnection GetReadyConnection()
-    {
-        if (_cluster is not null)
-            return _cluster.GetReadyConnection(method: null, retrySelection: null, attemptOutcome: null);
-
-        for (var snapshotAttempt = 0; snapshotAttempt < 2; snapshotAttempt++)
-        {
-            var connections = Volatile.Read(ref _readyConnections);
-            if (_shutdownCts.IsCancellationRequested || connections.Length == 0)
-                break;
-
-            ClientConnection selected;
-            if (connections.Length == 1)
-            {
-                selected = connections[0];
-            }
-            else
-            {
-                var first = Random.Shared.Next(connections.Length);
-                var second = Random.Shared.Next(connections.Length - 1);
-                if (second >= first)
-                    second++;
-                selected = EndpointSelectionKernel.SelectLeastLoaded(connections, first, second);
-            }
-
-            if (selected.TryReserveCallAdmission(out var admitted))
-            {
-                if (admitted.ActiveCallCount != 0)
-                    EnsureExpansion();
-                return admitted;
-            }
-        }
-
-        if (_shutdownCts.IsCancellationRequested || State == SharpLinkConnectionState.Stopped)
-            throw CreateConnectionClosedException("Client is not accepting new calls.");
-        throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "No SharpLink connection is ready.");
-    }
-
     private ClientConnection GetReadyConnection(
         RpcMethodDescriptor method,
-        EndpointRetrySelectionState? retrySelection,
-        AttemptOutcomeState? attemptOutcome)
+        scoped Span<EndpointRetrySelectionState> retrySelection,
+        AttemptOutcomeState? attemptOutcome,
+        PreparedBindingSite prepared)
+        => GetReadyConnectionOrAdmissionDenial(method, retrySelection, attemptOutcome, prepared, deferFixedDenial: false)!;
+
+    private ClientConnection? GetReadyConnectionOrAdmissionDenial(
+        RpcMethodDescriptor method,
+        scoped Span<EndpointRetrySelectionState> retrySelection,
+        AttemptOutcomeState? attemptOutcome,
+        PreparedBindingSite prepared,
+        bool deferFixedDenial)
     {
+        // Reached only by a remote continuation, not by a local interceptor result.
+        if (ReferenceEquals(prepared, PreparedBindingSite.Unprepared))
+            throw PreparedBindingSite.Unavailable();
+
         if (_cluster is not null)
-            return _cluster.GetReadyConnection(method, retrySelection, attemptOutcome);
+            return !prepared.IsBalanced
+                ? ReserveClusterPreparedSite(prepared, attemptOutcome)
+                : _cluster.GetReadyConnection(method, retrySelection, attemptOutcome, prepared: prepared)!;
 
-        if (attemptOutcome is null || _fixedEndpoint is null)
-            return GetReadyConnection();
-
-        if (ReadyConnectionCount == 0)
-            return GetReadyConnection();
+        if (attemptOutcome is null || _fixedEndpoint is null || ReadyConnectionCount == 0)
+            return ReservePreparedSite(prepared);
 
         var candidate = new SharpLinkEndpointCandidate(
             _fixedEndpoint,
@@ -327,16 +226,94 @@ internal sealed partial class SharpLinkClient
             ActiveClientCallCount,
             generation: 0);
         if (!attemptOutcome.TryAcquire(candidate))
-            throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The configured endpoint admission policy rejected the endpoint.");
+        {
+            if (deferFixedDenial)
+                return null;
+            throw CreateFixedAdmissionRejection();
+        }
         try
         {
-            return GetReadyConnection();
+            return ReservePreparedSite(prepared);
         }
         catch (Exception exception)
         {
             attemptOutcome.CompleteLocalFailure(exception);
             throw;
         }
+    }
+
+    private static SharpLinkException CreateFixedAdmissionRejection()
+        => new(SharpLinkErrorCode.Unavailable, "The configured endpoint admission policy rejected the endpoint.");
+
+    private ClientConnection ReserveClusterPreparedSite(PreparedBindingSite prepared, AttemptOutcomeState? outcome)
+    {
+        // Without endpoint admission policy, the captured binding and the exact connection's
+        // reservation gate are sufficient. Refresh, endpoint retirement and failure close that
+        // gate; resolving the endpoint again would block an ordinary call on the topology lock.
+        if (outcome is null)
+            return ReservePreparedSite(prepared);
+
+        if (_shutdownCts.IsCancellationRequested || DialPhase == ClientDialPhase.Stopped)
+            throw CreateConnectionClosedException("Client is not accepting new calls.");
+        if (!prepared.TryGetReadyPinnedConnection(out var owner) ||
+            !TryGetPreparationClusterCandidate(owner, out var candidate))
+            throw PreparedBindingSite.Unavailable();
+        if (!outcome.TryAcquire(candidate))
+            throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The endpoint admission policy rejected the prepared endpoint.");
+        try
+        {
+            // Do not use the cluster picker or the Session refresh redirect here.
+            return ReservePreparedSite(prepared);
+        }
+        catch (Exception exception)
+        {
+            outcome.CompleteLocalFailure(exception);
+            throw;
+        }
+    }
+
+    private ClientConnection ReservePreparedSite(PreparedBindingSite prepared)
+    {
+        if (_shutdownCts.IsCancellationRequested || DialPhase == ClientDialPhase.Stopped)
+            throw CreateConnectionClosedException("Client is not accepting new calls.");
+        if (prepared.IsBalanced)
+            return ReserveFixedPoolPreparedCohort(prepared);
+
+        if (!prepared.TryGetReadyPinnedConnection(out var connection) ||
+            !connection.TryReserveExactCallAdmission())
+            throw PreparedBindingSite.Unavailable();
+        return connection;
+    }
+
+    private ClientConnection ReserveFixedPoolPreparedCohort(PreparedBindingSite prepared)
+    {
+        for (var snapshotAttempt = 0; snapshotAttempt < 2; snapshotAttempt++)
+        {
+            ClientConnection? selected = null;
+            var leastLoad = long.MaxValue;
+            foreach (var candidate in Volatile.Read(ref _readyConnections))
+            {
+                if (!candidate.CanAcceptCalls || prepared.Find(candidate) is null)
+                    continue;
+                var load = (long)candidate.ActiveCallCount + candidate.CallAdmissionReservationCount;
+                if (load < leastLoad)
+                {
+                    selected = candidate;
+                    leastLoad = load;
+                }
+            }
+            if (selected is null)
+                break;
+            if (selected.TryReserveExactCallAdmission())
+            {
+                // Expand the transport pool under load, without binding or using the new Session here.
+                if (selected.ActiveCallCount != 0)
+                    EnsureExpansion();
+                return selected;
+            }
+        }
+
+        throw PreparedBindingSite.Unavailable();
     }
 
     private bool RemoveReadyConnection(ClientConnection connection)
@@ -372,15 +349,25 @@ internal sealed partial class SharpLinkClient
     private void QueueConnectionCleanup(ClientConnection connection, string operation, Exception? failure = null)
         => TrackFrameworkTask(Task.Run(async () =>
         {
+            Exception? completionFailure = null;
             try
             {
                 if (failure is not null)
                     connection.Fail(failure);
             }
-            finally
+            catch (Exception exception)
             {
-                await DisposeDisconnectedConnectionAsync(connection).ConfigureAwait(false);
+                completionFailure = exception;
             }
+            try { await DisposeDisconnectedConnectionAsync(connection).ConfigureAwait(false); }
+            catch (Exception exception)
+            {
+                if (completionFailure is not null)
+                    throw new AggregateException(completionFailure, exception);
+                throw;
+            }
+            if (completionFailure is not null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(completionFailure).Throw();
         }), operation);
 
     private void MarkConnectionDraining(ClientConnection connection)
@@ -398,13 +385,8 @@ internal sealed partial class SharpLinkClient
 
         RetireDrainingConnectionIfIdle(connection);
 
-        if (ReadyConnectionCount != 0)
-        {
-            EnsureReconnectLoop();
-            return;
-        }
-        TransitionTo(SharpLinkConnectionState.Draining);
-        EnsureReconnectLoop();
+        // The peer is draining this connection, not stopping the client.
+        EnsureReconnectLoop(publishRecoveryState: true);
     }
 
     private void ReportGoAwayToCircuitBreaker(ClientConnection connection)
@@ -464,11 +446,12 @@ internal sealed partial class SharpLinkClient
 
     private async Task ExpandOneAsync()
     {
+        var origin = BeginCredentialAttempt();
         try
         {
             if (ReadyConnectionCount >= _connectionPoolOptions.MaxConnections)
                 return;
-            await ConnectOneAsync(_shutdownCts.Token).ConfigureAwait(false);
+            await ConnectOneAsync(_shutdownCts.Token, origin).ConfigureAwait(false);
             PublishReadyState();
         }
         catch (OperationCanceledException) when (_shutdownCts.IsCancellationRequested)
@@ -477,11 +460,11 @@ internal sealed partial class SharpLinkClient
         catch (Exception ex)
         {
             using var scope = BeginSessionLogScope(_logger, "pool-expand");
-            LogClientConnectionAttemptFailed(_logger, nameof(ExpandOneAsync), ex);
+            LogDialFailure(_logger, nameof(ExpandOneAsync), ex, origin);
             if (!_shutdownCts.IsCancellationRequested &&
                 ReadyConnectionCount < _connectionPoolOptions.MinConnections)
             {
-                TransitionTo(SharpLinkConnectionState.Reconnecting);
+                TransitionTo(ClientDialPhase.Reconnecting);
                 EnsureReconnectLoop();
             }
         }

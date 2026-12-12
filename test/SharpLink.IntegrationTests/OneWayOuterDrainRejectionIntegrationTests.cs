@@ -15,8 +15,9 @@ public class OneWayOuterDrainRejectionIntegrationTests
             options.FlowControl.ConnectionReceiveWindowBytes = 128;
         });
         var interceptor = new HoldUnaryServerInterceptor();
-        harness.Server.ReplaceInterceptors([interceptor]);
-        var service = harness.Client.Get<IOneWayInboundDrainService>();
+        harness.Server.TryReplaceInterceptors([interceptor]).RequirePublished();
+        var service = await harness.Client.PrepareTestServiceAsync<IOneWayInboundDrainService>();
+        var drain = new OneWayDrainObservation(harness.Client, harness.Server);
 
         try
         {
@@ -28,6 +29,7 @@ public class OneWayOuterDrainRejectionIntegrationTests
             var rejectedSend = service.IgnoreStreamAfterGateAsync(
                 ManyPayloads(128, 32)).AsTask();
             await rejectedSend.WaitAsync(PhaseTimeout);
+            await drain.WaitForDrainAsync(PhaseTimeout);
 
             Ensure(!OneWayInboundDrainService.Entered.IsCompleted,
                 "a OneWay request rejected by the outer connection-drain gate must not invoke the service");
@@ -114,7 +116,7 @@ public class OneWayOuterDrainRejectionIntegrationTests
         {
             var cts = new CancellationTokenSource();
             var serverBuilder = SharpLinkServerBuilder.Create()
-                .UseTcp(0, IPAddress.Loopback.ToString())
+                .UseTcp(0, IPAddress.Loopback)
                 .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2))
                 .UseRuntime(runtimeConfigure);
             var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;

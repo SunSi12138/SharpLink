@@ -28,8 +28,13 @@ public partial class RpcGenerator
             {
                 var returnType = GetTypeName(m.ReturnType);
                 var displayReturnType = m.ReturnType.ToDisplayString(FullyQualifiedNullableFormat);
-                var isGenericTask = m.ReturnType is INamedTypeSymbol { IsGenericType: true } &&
-                                    m.ReturnType.ToDisplayString().StartsWith("System.Threading.Tasks");
+                // Use the Roslyn symbol, not rendered nullable text ("Task?"), to classify
+                // task objects. Nullability of Task<T?>'s payload is handled separately.
+                var namedReturn = m.ReturnType as INamedTypeSymbol;
+                var taskDefinition = namedReturn?.OriginalDefinition;
+                var isTaskLike = taskDefinition?.ContainingNamespace.ToDisplayString() == "System.Threading.Tasks" &&
+                                 taskDefinition.Name is "Task" or "ValueTask";
+                var isGenericTask = isTaskLike && taskDefinition!.Arity == 1;
                 var genericArg = isGenericTask
                     ? GetTypeName(((INamedTypeSymbol)m.ReturnType).TypeArguments[0])
                     : null;
@@ -37,7 +42,7 @@ public partial class RpcGenerator
                     ? ((INamedTypeSymbol)m.ReturnType).TypeArguments[0].ToDisplayString(FullyQualifiedNullableFormat)
                     : null;
 
-                var isNonGenericTaskLike = m.ReturnType.ToDisplayString() is "System.Threading.Tasks.Task" or "System.Threading.Tasks.ValueTask";
+                var isNonGenericTaskLike = isTaskLike && taskDefinition!.Arity == 0;
                 var isOneWay = m.GetAttributes().Any(IsOnewayAttribute);
                 var isIdempotent = m.GetAttributes().Any(IsIdempotentAttribute);
                 var timeoutTicks = GetTimeoutTicksOrNull(m, out var hasTimeoutAttribute);
@@ -76,19 +81,20 @@ public partial class RpcGenerator
                         isNullableReference,
                         IsNullablePayload(payloadType),
                         isCancellationToken,
+                        IsCallContextParameter(p),
                         GetEnumUnderlyingType(p.Type),
                         pItemType is null ? null : GetEnumUnderlyingType(pItemType),
                         p.Locations.FirstOrDefault());
                 }).ToImmutableArray();
 
                 var paramTypes = m.Parameters
-                    .Where(static parameter => !IsCancellationTokenParameter(parameter))
+                    .Where(static parameter => !IsControlParameter(parameter))
                     .Select(static p => GetTypeName(p.Type))
                     .ToArray();
                 var methodHash = Hashing.GetMethodHash(m.Name, paramTypes);
 
                 var requestSchema = string.Join(";", paramArray
-                    .Where(static parameter => !parameter.IsCancellationToken)
+                    .Where(static parameter => !parameter.IsControl)
                     .Select(static parameter =>
                         $"{parameter.Name}:{parameter.Type}:{(parameter.IsStream ? "stream" : "value")}:{(parameter.PayloadNullable ? "nullable" : "required")}"));
                 var responsePayload = isGenericTask
@@ -129,7 +135,10 @@ public partial class RpcGenerator
                     ResponseNullable: responseNullable,
                     ResponseEnumUnderlyingType: responsePayload is null ? null : GetEnumUnderlyingType(responsePayload),
                     StreamItemEnumUnderlyingType: itemTypeSymbol is null ? null : GetEnumUnderlyingType(itemTypeSymbol),
-                    Location: m.Locations.FirstOrDefault());
+                    Location: m.Locations.FirstOrDefault())
+                {
+                    UnaryRequest = GetUnaryRequestProjection(symbol, m, out _)
+                };
             }).ToImmutableArray();
 
         var fullname = symbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
@@ -138,7 +147,7 @@ public partial class RpcGenerator
             .OrderBy(static method => method.Hash)
             .Select(static method => method.Fingerprint));
         var dependencyTypes = GetContractMethods(symbol)
-            .SelectMany(static method => method.Parameters.Select(static parameter => parameter.Type)
+            .SelectMany(static method => method.Parameters.Where(static parameter => !IsCallContextParameter(parameter)).Select(static parameter => parameter.Type)
                 .Append(method.ReturnType));
         return new RpcInterfaceModel(
             GetGeneratedContractName(symbol),

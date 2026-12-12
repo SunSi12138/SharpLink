@@ -1,0 +1,73 @@
+using System.Runtime.CompilerServices;
+
+namespace SharpLink.Abstractions;
+
+/// <summary>Represents successful completion of a call with no business response, such as ACK or OneWay.</summary>
+public readonly struct SharpLinkNoResponse;
+
+public sealed partial class RpcGeneratedUnaryInterceptors
+{
+    private readonly MessagePlan? _requestMessages;
+    private readonly MessagePlan? _responseMessages;
+
+    internal bool HasRequestMessages => _requestMessages is not null;
+    internal bool HasResponseMessages => _responseMessages is not null;
+
+    /// <summary>Applies request-item hooks in registration order, without buffering items ahead.</summary>
+    public IAsyncEnumerable<T> InterceptRequestMessages<T>(IAsyncEnumerable<T> source, SharpLinkUnaryCallContext context,
+        bool payloadNullable)
+        => _requestMessages?.For(typeof(T)) is { Length: > 0 } stages
+            ? EnumerateMessages(source, context, stages, response: false, payloadNullable) : source;
+
+    /// <summary>Applies response-item hooks in reverse registration order, without buffering items ahead.</summary>
+    public IAsyncEnumerable<T> InterceptResponseMessages<T>(IAsyncEnumerable<T> source, SharpLinkUnaryCallContext context)
+        => _responseMessages?.For(typeof(T)) is { Length: > 0 } stages
+            ? EnumerateMessages(source, context, stages, response: true, payloadNullable: context.Method.ResponseNullable) : source;
+
+    private static async IAsyncEnumerable<T> EnumerateMessages<T>(IAsyncEnumerable<T> source,
+        SharpLinkUnaryCallContext context, UnaryInterceptorStage[] stages, bool response, bool payloadNullable,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        await foreach (var item in source.WithCancellation(cancellationToken).ConfigureAwait(false))
+        {
+            // A message does not re-admit its call. Match the transport's lifetime
+            // checks without rejecting an accepted stream when its credential expires.
+            context.EnsureProgress(recheckAuthentication: false);
+            cancellationToken.ThrowIfCancellationRequested();
+            var value = item;
+            foreach (var stage in stages)
+                value = response ? stage.Transform(value, context) : stage.TransformRequest(value, context);
+            if (!payloadNullable && default(T) is null && value is null)
+                throw new SharpLinkException(response ? SharpLinkErrorCode.Internal : SharpLinkErrorCode.InvalidArgument,
+                    "A non-nullable intercepted stream item was null.");
+            yield return value;
+        }
+    }
+
+    private sealed class MessagePlan(UnaryInterceptorStage[] stages, bool response)
+    {
+        private readonly ConditionalWeakTable<Type, UnaryInterceptorStage[]>? _plans =
+            Array.Exists(stages, static s => s.IsClosed) ? new() : null;
+
+        internal static MessagePlan? Create(UnaryInterceptorStage[] stages, UnaryInterceptorStage.MessageDirection direction)
+        {
+            var items = Array.FindAll(stages, stage => stage.Messages == direction);
+            if (items.Length == 0)
+                return null;
+            var response = direction == UnaryInterceptorStage.MessageDirection.Response;
+            if (response)
+                Array.Reverse(items);
+            return new MessagePlan(items, response);
+        }
+
+        internal UnaryInterceptorStage[] For(Type item)
+        {
+            if (_plans is not { } plans)
+                return stages;
+            return plans.TryGetValue(item, out var cached) ? cached : plans.GetValue(item, Build);
+        }
+
+        private UnaryInterceptorStage[] Build(Type item)
+            => Array.FindAll(stages, stage => stage.Matches(item, response ? item : null));
+    }
+}

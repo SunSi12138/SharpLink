@@ -25,7 +25,7 @@ public sealed class Stack13ClockTests
         var clock = new CountingClock();
         await using var publicClient = CreateClient(clock);
         var client = (SharpLinkClient)publicClient;
-        client.UpdateRequestTimeout(TimeSpan.FromSeconds(1));
+        Ensure(client.TryUpdateRequestTimeout(TimeSpan.FromSeconds(1)).Succeeded, "timeout publication should succeed");
         clock.Reads = 0;
         var call = client.ResolveCallControl(null, true, false, null);
         // Resolution captures the boundary once. Validating it against a second sample belongs to
@@ -33,7 +33,7 @@ public sealed class Stack13ClockTests
         // checkpoint and the publication gate each take their own authoritative sample, and
         // SharpLinkClientDeadlineClockReadTests pins the resulting per-call read budget.
         Ensure(call.Deadline.HasValue && clock.Reads == 1, "timed call captures its boundary once");
-        client.DisableRequestTimeout();
+        Ensure(client.TryDisableRequestTimeout().Succeeded, "timeout disable should succeed");
         clock.Reads = 0;
         call = client.ResolveCallControl(null, true, false, null);
         Ensure(!call.Deadline.HasValue && clock.Reads == 0, "disable only affects future calls");
@@ -46,8 +46,7 @@ public sealed class Stack13ClockTests
         await using var publicClient = CreateClient(clock);
         var client = (SharpLinkClient)publicClient;
         var parentDeadline = RpcDeadline.Create(TimeSpan.FromSeconds(10), clock);
-        using var scope = SharpLinkCallContext.Push(
-            new SharpLinkCallContextSnapshot("parent", null, parentDeadline, clock));
+        var parent = new SharpLinkParentDeadline(parentDeadline, clock);
 
         clock.Reads = 0;
         var resolveStarted = clock.Now;
@@ -65,7 +64,7 @@ public sealed class Stack13ClockTests
                     null,
                     includeClientDefault: true,
                     hasMethodTimeout: true,
-                    methodTimeout: TimeSpan.FromSeconds(1));
+                    methodTimeout: TimeSpan.FromSeconds(1), parent: parent);
                 throw new Exception("expired local deadline was accepted after inherited comparison");
             }
             catch (SharpLinkException exception)
@@ -87,15 +86,15 @@ public sealed class Stack13ClockTests
         await using var publicClient = CreateClient(clock);
         var client = (SharpLinkClient)publicClient;
         var deadline = RpcDeadline.Create(TimeSpan.FromSeconds(5), clock);
-        using var scope = SharpLinkCallContext.Push(new SharpLinkCallContextSnapshot("parent", null, deadline, clock));
+        var parent = new SharpLinkParentDeadline(deadline, clock);
         clock.Now += 2 * clock.TimestampFrequency;
-        var call = client.ResolveCallControl(null, true, false, null);
+        var call = client.ResolveCallControl(null, true, false, null, parent);
         Ensure(call.Deadline.HasValue && call.Deadline.Timestamp == deadline.Timestamp,
             "shared parent boundary must not be re-anchored or omitted");
         clock.Now += 3 * clock.TimestampFrequency;
         try
         {
-            _ = client.ResolveCallControl(null, true, false, null);
+            _ = client.ResolveCallControl(null, true, false, null, parent);
             throw new Exception("expired parent was accepted");
         }
         catch (SharpLinkException exception)
@@ -112,9 +111,9 @@ public sealed class Stack13ClockTests
         await using var publicClient = CreateClient(childClock);
         var client = (SharpLinkClient)publicClient;
         var deadline = RpcDeadline.Create(TimeSpan.FromSeconds(5), parentClock);
-        using var scope = SharpLinkCallContext.Push(new SharpLinkCallContextSnapshot("parent", null, deadline, parentClock));
+        var parent = new SharpLinkParentDeadline(deadline, parentClock);
         parentClock.Now += 2 * parentClock.TimestampFrequency;
-        var call = client.ResolveCallControl(null, true, false, null);
+        var call = client.ResolveCallControl(null, true, false, null, parent);
         Ensure(call.Deadline.HasValue && call.Deadline.GetRemaining(childClock) == TimeSpan.FromSeconds(3),
             "cross-clock parent remaining budget must survive untimed local policy");
     }

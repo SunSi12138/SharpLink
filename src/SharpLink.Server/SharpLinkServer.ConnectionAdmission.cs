@@ -1,27 +1,24 @@
 namespace SharpLink.Server;
 
-internal sealed partial class SharpLinkServer : ISharpLinkConnectionAdmissionRuntimeControl
+internal sealed partial class SharpLinkServer : ISharpLinkServerConnectionAdmissionControl
 {
-    void ISharpLinkConnectionAdmissionRuntimeControl.UpdateConnectionAdmission(
-        Action<SharpLinkConnectionAdmissionOptions> configure)
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkServerConnectionAdmissionControl.TryUpdateConnectionAdmission(
+        int maxConcurrentConnections,
+        int maxConcurrentHandshakes)
     {
-        ArgumentNullException.ThrowIfNull(configure);
+        var candidate = ServerConnectionAdmission.AdmissionTargets.Create(
+            maxConcurrentConnections, maxConcurrentHandshakes);
 
-        var options = new SharpLinkConnectionAdmissionOptions();
-        configure(options);
-        var candidate = options.CloneValidated();
-
-        lock (_registryGate)
+        // Serialize against both the graceful Stop seal and terminal failure, which can
+        // publish Faulted without entering the connection registry gate.
+        lock (_stateGate)
         {
-            if (CurrentState is ServerState.Draining or ServerState.Stopped or ServerState.Faulted)
-            {
-                throw new InvalidOperationException(
-                    "Connection admission publication is sealed because the server is stopping.");
-            }
+            var state = CurrentState;
+            if (_lifecycle.HasStopStarted || IsRuntimeConfigurationPublicationClosed(state))
+                return LifecycleClosed("Connection admission publication is sealed because the server is stopping.");
 
-            _connectionAdmission.UpdateTargets(
-                candidate.MaxConcurrentConnections,
-                candidate.MaxConcurrentHandshakes);
+            _connectionAdmission.PublishTargets(candidate);
+            return SharpLinkRuntimeConfigurationUpdateResult.Success();
         }
     }
 }

@@ -18,11 +18,17 @@ public readonly record struct SharpLinkConnectionPoolSizingSnapshot(
     int MaxConnections,
     int MaxConnectionsPerEndpoint);
 
-internal interface ISharpLinkConnectionPoolSizingRuntime
+/// <summary>Optional live limits and snapshot for a client-owned connection pool.</summary>
+public interface ISharpLinkClientConnectionPoolSizingControl
 {
+    /// <summary>Gets the active pool kind, immutable limits, and publication generation.</summary>
     SharpLinkConnectionPoolSizingSnapshot GetConnectionPoolSizingSnapshot();
-    void UpdateFixedConnectionPoolSizing(int minConnections, int maxConnections);
-    void UpdateClusterConnectionPoolSizing(int maxConnections, int maxConnectionsPerEndpoint);
+
+    /// <summary>Attempts to replace the fixed pool's minimum target and hard maximum.</summary>
+    SharpLinkRuntimeConfigurationUpdateResult TryUpdateFixedConnectionPoolSizing(int minConnections, int maxConnections);
+
+    /// <summary>Attempts to replace the cluster pool's total and per-endpoint hard maximum.</summary>
+    SharpLinkRuntimeConfigurationUpdateResult TryUpdateClusterConnectionPoolSizing(int maxConnections, int maxConnectionsPerEndpoint);
 }
 
 /// <summary>Runtime connection-capacity controls for <see cref="ISharpLinkClient"/>.</summary>
@@ -32,7 +38,7 @@ public static class SharpLinkConnectionPoolSizingExtensions
     public static SharpLinkConnectionPoolSizingSnapshot GetConnectionPoolSizingSnapshot(this ISharpLinkClient client)
     {
         ArgumentNullException.ThrowIfNull(client);
-        return client is ISharpLinkConnectionPoolSizingRuntime runtime
+        return client is ISharpLinkClientConnectionPoolSizingControl runtime
             ? runtime.GetConnectionPoolSizingSnapshot()
             : throw new NotSupportedException(
                 "This ISharpLinkClient implementation does not expose runtime connection-pool sizing.");
@@ -46,13 +52,7 @@ public static class SharpLinkConnectionPoolSizingExtensions
         this ISharpLinkClient client,
         int minConnections,
         int maxConnections)
-    {
-        ArgumentNullException.ThrowIfNull(client);
-        ValidateFixed(minConnections, maxConnections);
-        if (client is not ISharpLinkConnectionPoolSizingRuntime runtime)
-            throw new NotSupportedException("This ISharpLinkClient implementation does not support runtime connection-pool sizing.");
-        runtime.UpdateFixedConnectionPoolSizing(minConnections, maxConnections);
-    }
+        => RequireSucceeded(client.TryUpdateFixedConnectionPoolSizing(minConnections, maxConnections));
 
     /// <summary>
     /// Atomically replaces an endpoint cluster's total and per-endpoint hard connection limits. Surplus
@@ -62,12 +62,15 @@ public static class SharpLinkConnectionPoolSizingExtensions
         this ISharpLinkClient client,
         int maxConnections,
         int maxConnectionsPerEndpoint)
+        => RequireSucceeded(client.TryUpdateClusterConnectionPoolSizing(maxConnections, maxConnectionsPerEndpoint));
+
+    private static void RequireSucceeded(SharpLinkRuntimeConfigurationUpdateResult result)
     {
-        ArgumentNullException.ThrowIfNull(client);
-        ValidateCluster(maxConnections, maxConnectionsPerEndpoint);
-        if (client is not ISharpLinkConnectionPoolSizingRuntime runtime)
+        if (result.Succeeded)
+            return;
+        if (result.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation)
             throw new NotSupportedException("This ISharpLinkClient implementation does not support runtime connection-pool sizing.");
-        runtime.UpdateClusterConnectionPoolSizing(maxConnections, maxConnectionsPerEndpoint);
+        throw new InvalidOperationException(result.Message ?? "Connection-pool sizing publication was rejected.");
     }
 
     internal static void ValidateFixed(int minConnections, int maxConnections)

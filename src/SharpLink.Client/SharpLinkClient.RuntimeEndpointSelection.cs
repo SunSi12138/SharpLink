@@ -1,51 +1,63 @@
 namespace SharpLink.Client;
 
-internal sealed partial class SharpLinkClient
+internal sealed partial class SharpLinkClient : ISharpLinkClientEndpointSelectionControl
 {
-    internal SharpLinkEndpointSelectionPolicySnapshot CaptureEndpointSelectionPolicySnapshot()
+    bool ISharpLinkClientEndpointSelectionControl.TryGetEndpointSelectionPolicySnapshot(
+        out SharpLinkEndpointSelectionPolicySnapshot snapshot)
     {
-        var cluster = _cluster ?? throw new NotSupportedException(
-            "Fixed-endpoint clients do not have an endpoint-selection policy.");
-        return cluster.GetEndpointSelectionPolicySnapshot();
+        var cluster = _cluster;
+        if (cluster is null)
+        {
+            snapshot = default;
+            return false;
+        }
+
+        snapshot = cluster.GetEndpointSelectionPolicySnapshot();
+        return true;
     }
 
-    internal void PublishEndpointSelectionStrategy(SharpLinkLoadBalancingStrategy strategy)
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientEndpointSelectionControl.TryUpdateLoadBalancing(
+        SharpLinkLoadBalancingStrategy strategy)
+        => TryUpdateLoadBalancingCore(strategy);
+
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientEndpointSelectionControl.TryUpdateEndpointSelector(
+        ISharpLinkEndpointSelector selector)
+        => TryUpdateEndpointSelectorCore(selector);
+
+    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateLoadBalancingCore(
+        SharpLinkLoadBalancingStrategy strategy)
     {
         if (!Enum.IsDefined(strategy))
             throw new ArgumentOutOfRangeException(nameof(strategy));
-        var cluster = _cluster ?? throw new NotSupportedException(
-            "Fixed-endpoint clients do not support endpoint-selection policy updates.");
 
         lock (_stateGate)
         {
-            EnsureEndpointSelectionPublicationAllowed();
-            cluster.UpdateLoadBalancing(strategy);
+            var state = DialPhase;
+            if (IsRuntimeConfigurationPublicationClosed(state))
+                return LifecycleClosed($"Endpoint selection policy cannot be updated while the client is {state}.");
+            if (_cluster is null)
+                return ModeConflict("Fixed-endpoint clients do not support endpoint-selection policy updates.");
+
+            _cluster.UpdateLoadBalancing(strategy);
+            return SharpLinkRuntimeConfigurationUpdateResult.Success();
         }
     }
 
-    internal void PublishEndpointSelector(ISharpLinkEndpointSelector selector)
+    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateEndpointSelectorCore(
+        ISharpLinkEndpointSelector selector)
     {
         ArgumentNullException.ThrowIfNull(selector);
-        var cluster = _cluster ?? throw new NotSupportedException(
-            "Fixed-endpoint clients do not support endpoint-selection policy updates.");
 
         lock (_stateGate)
         {
-            EnsureEndpointSelectionPublicationAllowed();
-            cluster.UpdateEndpointSelector(selector);
-        }
-    }
+            var state = DialPhase;
+            if (IsRuntimeConfigurationPublicationClosed(state))
+                return LifecycleClosed($"Endpoint selection policy cannot be updated while the client is {state}.");
+            if (_cluster is null)
+                return ModeConflict("Fixed-endpoint clients do not support endpoint-selection policy updates.");
 
-    private void EnsureEndpointSelectionPublicationAllowed()
-    {
-        var state = State;
-        if (Volatile.Read(ref _stopStarted) != 0 ||
-            state is SharpLinkConnectionState.Draining or
-                SharpLinkConnectionState.Stopped or
-                SharpLinkConnectionState.Faulted)
-        {
-            throw new InvalidOperationException(
-                $"Endpoint selection policy cannot be updated while the client is {state}.");
+            _cluster.UpdateEndpointSelector(selector);
+            return SharpLinkRuntimeConfigurationUpdateResult.Success();
         }
     }
 }

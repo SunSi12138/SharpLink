@@ -8,11 +8,16 @@ internal sealed partial class SharpLinkClient
     internal ClientInterceptorGeneration CaptureInterceptorGenerationForInvocation()
         => Volatile.Read(ref _clientInterceptorGeneration);
 
+    internal RpcGeneratedUnaryInterceptors? CaptureTypedInterceptors(in RpcMethodDescriptor method)
+        => TypedInterceptors.Capture() is { } snapshot && snapshot.AppliesTo(in method) ? snapshot : null;
+
     internal ResolvedCallControl ResolveCallControlForInvocation(
         RpcMethodDescriptor method,
         SharpLinkMetadata? metadata,
         bool includeClientDefault,
-        ClientInterceptorGeneration interceptors)
+        ClientInterceptorGeneration interceptors,
+        in SharpLinkParentDeadline parent = default, RpcMetricIdentity? metricIdentity = null,
+        TypedInterceptorSelection typedSelection = default)
     {
         ArgumentNullException.ThrowIfNull(interceptors);
         var lifetimeSource = ClientCallLifetimeSource.None;
@@ -24,15 +29,19 @@ internal sealed partial class SharpLinkClient
                 method.HasMethodTimeout,
                 method.MethodTimeout,
                 ref lifetimeSource,
-                allocateSharedLogicalCall: MayObserveSharedLogicalCallAcrossParticipants(method, interceptors));
-            return CaptureRetryGenerationForInvocation(method, control);
+                allocateSharedLogicalCall: MayObserveSharedLogicalCallAcrossParticipants(method, interceptors),
+                parent: in parent);
+            return CaptureRetryGenerationForInvocation(method, control) with
+            {
+                TypedInterceptors = typedSelection.Captured ? typedSelection.Snapshot : CaptureTypedInterceptors(in method)
+            };
         }
         catch (SharpLinkException exception)
         {
             if (SharpLinkTelemetry.ClientCallsEnabled)
             {
                 var detailMode = CaptureTelemetryDetailGeneration().Mode;
-                var scope = SharpLinkTelemetry.StartClientCall(method);
+                var scope = SharpLinkTelemetry.StartClientCall(method, metricIdentity);
                 TagLifetimeSource(scope, lifetimeSource, detailMode);
                 scope.Complete(exception);
             }

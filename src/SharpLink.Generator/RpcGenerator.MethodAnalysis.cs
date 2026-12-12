@@ -17,11 +17,20 @@ public partial class RpcGenerator
             list.Add(new InvalidRpcMethodModel(
                 InvalidRpcMethodKind.InheritedSignatureConflict,
                 method.Name,
-                "inherited declarations with the same CLR signature must agree on return type, call shape, execution policy, and request schema",
+                "inherited declarations with the same CLR signature must agree on semantics and resolve to a single C# member; if multiple parents declare it independently, redeclare the method explicitly on the derived contract",
                 method.Locations.FirstOrDefault() ?? symbol.Locations.FirstOrDefault()));
         }
+        foreach (var method in GetConflictingWireOverloads(symbol))
+            list.Add(new InvalidRpcMethodModel(InvalidRpcMethodKind.WireOverloadCollision, method.Name,
+                "the wire cannot distinguish overloads that have the same business parameter signature; use distinct RPC names or business parameter types",
+                method.Locations.FirstOrDefault()));
         foreach (var method in GetContractMethods(symbol))
         {
+            GetUnaryRequestProjection(symbol, method, out var projectionError);
+            if (projectionError is not null)
+                list.Add(new InvalidRpcMethodModel(InvalidRpcMethodKind.UnaryRequestProjection, method.Name,
+                    projectionError, method.Locations.FirstOrDefault()));
+
             var isOneWay = false;
             if (method.IsStatic)
             {
@@ -29,6 +38,12 @@ public partial class RpcGenerator
                     InvalidRpcMethodKind.Static,
                     method.Name,
                     "RPC routes must be instance methods",
+                    method.Locations.FirstOrDefault()));
+            }
+            if (!HasValidCallContextParameter(method) || HasContextOverloadCollision(symbol, method))
+            {
+                list.Add(new InvalidRpcMethodModel(InvalidRpcMethodKind.ContractMember, method.Name,
+                    "optional controls must follow the payload in order: cancellation, parent deadline, server context; use default placeholders for deadline and context and do not distinguish overloads by them",
                     method.Locations.FirstOrDefault()));
             }
             if (HasByReferenceSignature(method))
@@ -111,23 +126,23 @@ public partial class RpcGenerator
         var list = ImmutableArray.CreateBuilder<InvalidControlParameterOrderModel>();
         foreach (var method in GetContractMethods(symbol))
         {
-            var cancellationIndex = -1;
-            for (var index = 0; index < method.Parameters.Length; index++)
-            {
-                if (IsCancellationTokenParameter(method.Parameters[index]))
-                    cancellationIndex = index;
-            }
-
-            if (cancellationIndex < 0 || cancellationIndex == method.Parameters.Length - 1)
+            if (HasValidControlParameterOrder(method))
                 continue;
             list.Add(new InvalidControlParameterOrderModel(method.Name, method.Locations.FirstOrDefault()));
         }
         return list.ToImmutable();
     }
 
+    private static bool HasContextOverloadCollision(INamedTypeSymbol contract, IMethodSymbol method)
+        => method.Parameters.Any(IsCallContextParameter) && GetContractMethods(contract).Any(other =>
+            other.Name == method.Name && !SymbolEqualityComparer.Default.Equals(other, method) &&
+            other.Parameters.Where(p => !IsControlParameter(p)).Select(p => GetTypeName(p.Type))
+                .SequenceEqual(method.Parameters.Where(p => !IsControlParameter(p)).Select(p => GetTypeName(p.Type))));
+
     private static bool HasInvalidRpcMethodShape(INamedTypeSymbol interfaceSymbol)
     {
-        if (GetConflictingInheritedRpcSignatures(interfaceSymbol).Any())
+        if (GetConflictingInheritedRpcSignatures(interfaceSymbol).Any() ||
+            GetConflictingWireOverloads(interfaceSymbol).Any())
             return true;
 
         return GetContractMethods(interfaceSymbol)
@@ -140,7 +155,9 @@ public partial class RpcGenerator
                 ContainsPointerOrFunctionPointer(m.ReturnType) ||
                 m.Parameters.Any(static parameter => ContainsPointerOrFunctionPointer(parameter.Type)) ||
                 m.Parameters.Count(IsCancellationTokenParameter) > 1 ||
-                !HasValidControlParameterOrder(m) ||
+                !HasValidControlParameterOrder(m) || !HasValidCallContextParameter(m) ||
+                HasContextOverloadCollision(interfaceSymbol, m) ||
+                HasInvalidUnaryRequestProjection(interfaceSymbol, m) ||
                 HasInvalidMethodAttributes(m));
     }
 

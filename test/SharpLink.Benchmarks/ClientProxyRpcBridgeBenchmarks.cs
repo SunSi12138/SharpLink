@@ -48,7 +48,7 @@ public class ClientProxyRpcBridgeBenchmarks
     public async Task Setup()
     {
         var serverBuilder = SharpLinkServerBuilder.Create()
-            .UseTcp(0, IPAddress.Loopback.ToString());
+            .UseTcp(0, IPAddress.Loopback);
         var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
         _server = serverBuilder.Build();
 
@@ -66,9 +66,18 @@ public class ClientProxyRpcBridgeBenchmarks
 
         _client = SharpClientBuilder.Create()
             .UseTcp(IPAddress.Loopback.ToString(), port)
+            .DisableRequestTimeout()
             .Build();
-        await _client.ConnectAsync(_shutdown.Token);
-        _rpc = _client.Get<IClientBridgeRpc>();
+        try
+        {
+            await _client.ConnectAsync(_shutdown.Token);
+            _rpc = await BenchmarkEnvironment.PrepareServiceAsync<IClientBridgeRpc>(_client, _shutdown.Token);
+        }
+        catch
+        {
+            await Cleanup();
+            throw;
+        }
         _streamValues = Values(16);
     }
 

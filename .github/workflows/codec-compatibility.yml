@@ -11,8 +11,22 @@ on:
         required: false
         type: boolean
         default: true
+  pull_request:
+    paths:
+      - '.github/workflows/codec-compatibility.yml'
+      - 'eng/run-codec-runtime-pair.mjs'
+      - '.github/actions/setup-dotnet11/**'
+      - 'eng/net11/global.json'
+      - '.github/actions/setup-dotnet10/**'
+      - 'eng/net10/global.json'
+      - 'test/SharpLink.CodecCompatibility.Browser/**'
   workflow_dispatch:
     inputs:
+      runtime_pair_evidence:
+        description: Also exchange .NET 10/11 JIT and NativeAOT corpora on each desktop host
+        required: false
+        type: boolean
+        default: false
       browser_evidence:
         description: Run Browser/WASM and Browser-to-desktop compatibility evidence
         required: false
@@ -23,7 +37,7 @@ jobs:
   produce:
     strategy:
       fail-fast: false
-      matrix:
+      matrix: &desktop_hosts
         include:
           - id: linux-x64
             os: ubuntu-24.04
@@ -45,8 +59,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup .NET CI environment
-        uses: ./.github/actions/setup-dotnet
+      - name: Setup .NET 10 compatibility environment
+        uses: ./.github/actions/setup-dotnet10
 
       - name: Record SDK version
         shell: bash
@@ -67,8 +81,31 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  runtime-pair:
+    if: github.event_name == 'workflow_dispatch' && inputs.runtime_pair_evidence
+    strategy:
+      fail-fast: false
+      matrix: *desktop_hosts
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    env:
+      SHARPLINK_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-dotnet11
+      - name: Verify all four runtime lanes on this host
+        run: node eng/run-codec-runtime-pair.mjs ${{ matrix.id }}
+      - name: Preserve executable, corpus and report hashes, including partial evidence on failure
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: codec-runtime-pair-${{ matrix.id }}
+          path: artifacts/codec-runtime-pair
+          if-no-files-found: error
+          retention-days: 30
+
   browser-produce:
-    if: inputs.browser_evidence
+    if: inputs.browser_evidence || (github.event_name == 'pull_request' && !contains(toJSON(inputs), 'browser_evidence'))
     continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -78,8 +115,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup .NET CI environment
-        uses: ./.github/actions/setup-dotnet
+      - name: Setup .NET 10 compatibility environment
+        uses: ./.github/actions/setup-dotnet10
 
       - name: Install WebAssembly workload
         run: dotnet workload install wasm-tools
@@ -113,42 +150,19 @@ jobs:
           retention-days: 30
 
   browser-coreclr-produce:
-    if: inputs.browser_evidence
+    if: inputs.browser_evidence || (github.event_name == 'pull_request' && !contains(toJSON(inputs), 'browser_evidence'))
     continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
       SHARPLINK_COMMIT: ${{ github.sha }}
-      DOTNET_11_SDK: 11.0.100-rc.1.26425.128
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Pin .NET 11 RC1 SDK for Browser CoreCLR
-        shell: bash
-        run: |
-          cat > global.json <<EOF
-          {
-            "sdk": {
-              "version": "$DOTNET_11_SDK",
-              "rollForward": "disable",
-              "allowPrerelease": true
-            }
-          }
-          EOF
-
-      - name: Setup .NET 11 RC1
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
-        with:
-          dotnet-version: 11.0.100-rc.1.26425.128
-
-      - name: Record SDK version
-        shell: bash
-        run: |
-          actual="$(dotnet --version)"
-          test "$actual" = "$DOTNET_11_SDK"
-          echo "SHARPLINK_SDK_VERSION=$actual" >> "$GITHUB_ENV"
+      - name: Setup .NET 11 GA
+        uses: ./.github/actions/setup-dotnet11
 
       - name: Publish Browser CoreCLR probe
         run: >-
@@ -201,8 +215,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup .NET CI environment
-        uses: ./.github/actions/setup-dotnet
+      - name: Setup .NET 10 compatibility environment
+        uses: ./.github/actions/setup-dotnet10
 
       - name: Record SDK version
         shell: bash
@@ -235,7 +249,7 @@ jobs:
           retention-days: 30
 
   browser-verify:
-    if: inputs.browser_evidence
+    if: inputs.browser_evidence || (github.event_name == 'pull_request' && !contains(toJSON(inputs), 'browser_evidence'))
     continue-on-error: true
     needs: [produce, browser-produce]
     runs-on: ubuntu-24.04
@@ -246,8 +260,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup .NET CI environment
-        uses: ./.github/actions/setup-dotnet
+      - name: Setup .NET 10 compatibility environment
+        uses: ./.github/actions/setup-dotnet10
 
       - name: Install WebAssembly workload
         run: dotnet workload install wasm-tools
@@ -313,7 +327,7 @@ jobs:
           retention-days: 30
 
   browser-desktop-verify:
-    if: inputs.browser_evidence
+    if: inputs.browser_evidence || (github.event_name == 'pull_request' && !contains(toJSON(inputs), 'browser_evidence'))
     continue-on-error: true
     needs: [produce, browser-produce]
     strategy:
@@ -410,7 +424,7 @@ jobs:
           retention-days: 30
 
   browser-coreclr-verify:
-    if: inputs.browser_evidence
+    if: inputs.browser_evidence || (github.event_name == 'pull_request' && !contains(toJSON(inputs), 'browser_evidence'))
     continue-on-error: true
     needs: [produce, browser-produce, browser-coreclr-produce]
     runs-on: ubuntu-24.04
@@ -418,35 +432,12 @@ jobs:
     env:
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
       SHARPLINK_COMMIT: ${{ github.sha }}
-      DOTNET_11_SDK: 11.0.100-rc.1.26425.128
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Pin .NET 11 RC1 SDK for Browser CoreCLR
-        shell: bash
-        run: |
-          cat > global.json <<EOF
-          {
-            "sdk": {
-              "version": "$DOTNET_11_SDK",
-              "rollForward": "disable",
-              "allowPrerelease": true
-            }
-          }
-          EOF
-
-      - name: Setup .NET 11 RC1
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
-        with:
-          dotnet-version: 11.0.100-rc.1.26425.128
-
-      - name: Record SDK version
-        shell: bash
-        run: |
-          actual="$(dotnet --version)"
-          test "$actual" = "$DOTNET_11_SDK"
-          echo "SHARPLINK_SDK_VERSION=$actual" >> "$GITHUB_ENV"
+      - name: Setup .NET 11 GA
+        uses: ./.github/actions/setup-dotnet11
 
       - name: Download desktop producer corpora
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -512,7 +503,7 @@ jobs:
           retention-days: 30
 
   browser-coreclr-desktop-verify:
-    if: inputs.browser_evidence
+    if: inputs.browser_evidence || (github.event_name == 'pull_request' && !contains(toJSON(inputs), 'browser_evidence'))
     continue-on-error: true
     needs: [produce, browser-coreclr-produce]
     strategy:
@@ -611,7 +602,7 @@ jobs:
   browser-coreclr-evidence:
     continue-on-error: true
     needs: [browser-coreclr-verify, browser-coreclr-desktop-verify]
-    if: ${{ inputs.browser_evidence && always() }}
+    if: ${{ (inputs.browser_evidence || (github.event_name == 'pull_request' && !contains(toJSON(inputs), 'browser_evidence'))) && always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -641,7 +632,7 @@ jobs:
   browser-evidence:
     continue-on-error: true
     needs: [browser-verify, browser-desktop-verify]
-    if: ${{ inputs.browser_evidence && always() }}
+    if: ${{ (inputs.browser_evidence || (github.event_name == 'pull_request' && !contains(toJSON(inputs), 'browser_evidence'))) && always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -679,8 +670,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup .NET CI environment
-        uses: ./.github/actions/setup-dotnet
+      - name: Setup .NET 10 compatibility environment
+        uses: ./.github/actions/setup-dotnet10
 
       - name: Record SDK version
         shell: bash

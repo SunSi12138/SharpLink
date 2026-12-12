@@ -361,6 +361,7 @@ internal sealed partial class SharpLinkServer
 
             lock (_server._registryGate)
                 _server.TransitionTo(ServerState.Draining);
+            _server._runtimeContext.SealVersionObservations();
             _server._admissionController?.StopAccepting();
             _server.BeginDrainDynamicModules();
             _server._frameworkTasks.Seal();
@@ -381,7 +382,28 @@ internal sealed partial class SharpLinkServer
                 var callsDrained = _callsDrained.Task.IsCompletedSuccessfully;
                 Task flushTask = Task.CompletedTask;
                 if (callsDrained)
+                {
                     flushTask = FlushAllSessionsAsync();
+                    // Released calls can still have accepted responses in the send pump.
+                    // Give the flush barrier the remainder of the original grace before
+                    // closing its transport. Forced stop has no delivery wait.
+                    if (!flushTask.IsCompleted && gracefulTimeout > TimeSpan.Zero)
+                    {
+                        try
+                        {
+                            // Only wait for readiness here. The original flush task is
+                            // joined below, so a simultaneous flush failure cannot hide
+                            // a failure in the independent clock/timer used by this wait.
+                            await WaitUntilWithRuntimeTimeAsync(Task.WhenAny(flushTask), gracefulDeadline)
+                                .ConfigureAwait(false);
+                        }
+                        catch (Exception waitFailure)
+                        {
+                            faulted = true;
+                            (stopFailures ??= []).Add(waitFailure);
+                        }
+                    }
+                }
 
                 var unfinishedCalls = _server._callAdmission.ActiveCallCount;
                 if (!callsDrained)
@@ -492,6 +514,7 @@ internal sealed partial class SharpLinkServer
                 _server._shutdownPlan.CleanupBudget,
                 timeProvider.TimestampFrequency);
 
+            _server._runtimeContext.SealVersionObservations();
             CancelForShutdown(_acceptCts, "AcceptCancellation");
             _server._admissionController?.StopAccepting();
             _server.BeginDrainDynamicModules();
@@ -629,17 +652,6 @@ internal sealed partial class SharpLinkServer
             {
                 throw new InvalidOperationException(
                     "Server call drain completed before global active calls reached zero.");
-            }
-        }
-
-        internal void ForceStop()
-        {
-            try
-            {
-                _forceStopCts.Cancel();
-            }
-            catch (ObjectDisposedException) when (_server.CurrentState == ServerState.Stopped)
-            {
             }
         }
 

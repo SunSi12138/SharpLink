@@ -1,0 +1,235 @@
+namespace SharpLink.Server;
+
+internal sealed partial class SharpLinkServer
+{
+    // Dedicated queued continuation: admission identity never enters immediate dispatch.
+    // The post-admission resource skeleton mirrors the immediate method and requires parity tests.
+    private ValueTask DispatchAdmittedRpcAsync(
+        CancellationToken moduleCancellation,
+        PreparedMethodFacts facts,
+        ServerPreparedBindings.Use binding,
+        ServerConnectionState connection,
+        long requestId,
+        ProtocolV2FrameFlags flags,
+        ReadOnlySequence<byte> payload,
+        StripedLongMap<ServerCallCancellationState> requestCancellationMap,
+        CancellationToken serverLoopToken,
+        AdmissionProgram? admissionProgram,
+        ServerCallCancellationState? admittedCallState = null,
+        bool admissionGranted = false,
+        ServerRetainedAdmissionPayload? retainedAdmissionPayload = null)
+    {
+        var ownsAdmissionProgramUse = admissionProgram is not null && !admissionGranted;
+        try
+        {
+            var session = connection.Session;
+            var isCompressed = (flags & ProtocolV2FrameFlags.Compressed) != 0;
+
+            var request = ReadRetainedAdmissionEnvelope(
+                session, payload, flags, admittedCallState?.Deadline ?? default, retainedAdmissionPayload?.TakeMetadata());
+            if (IsDeadlineExceeded(request.RpcDeadline))
+            {
+                ValueTask responseSend;
+                try
+                {
+                    responseSend = session.SendRpcErrorWithBackpressureAsync(
+                        requestId,
+                        new SharpLinkException(
+                            SharpLinkErrorCode.DeadlineExceeded,
+                            "Request deadline exceeded before dispatch."),
+                        connection.ConnectionToken);
+                }
+                finally
+                {
+                    if (admittedCallState is not null)
+                        ReleasePendingAdmissionState(session, requestCancellationMap, requestId, admittedCallState);
+                }
+                return responseSend;
+            }
+            if (!binding.CanPrepareDispatch())
+            {
+                ValueTask responseSend;
+                try
+                {
+                    responseSend = session.SendRpcErrorWithBackpressureAsync(
+                        requestId,
+                        new SharpLinkException(
+                            SharpLinkErrorCode.Unavailable,
+                            "RPC module is draining"),
+                        connection.ConnectionToken);
+                }
+                finally
+                {
+                    if (admittedCallState is not null)
+                        ReleasePendingAdmissionState(session, requestCancellationMap, requestId, admittedCallState);
+                }
+                return responseSend;
+            }
+
+            var reusePlainPermit = !isCompressed && facts.Descriptor.Kind == RpcMethodKind.Unary;
+            var admission = _callAdmission.TryReserveDispatchCall(
+                connection, mayDecode: isCompressed, reusePlainPermit, out var requestOwner);
+            if (admission != ServerCallAdmissionResult.Acquired)
+            {
+                if (admittedCallState is not null)
+                    ReleasePendingAdmissionState(session, requestCancellationMap, requestId, admittedCallState);
+                return SendCallReservationRejectionAsync(connection, requestId, admission);
+            }
+
+            if (isCompressed && ShouldUsePersistentDecode(flags, payload))
+            {
+                return DispatchRpcWithPersistentDecodeAsync(
+                    connection,
+                    requestId,
+                    flags,
+                    payload,
+                    request,
+                    moduleCancellation,
+                    facts,
+                    binding,
+                    requestCancellationMap,
+                    serverLoopToken,
+                    admittedCallState,
+                    requestOwner,
+                    retainedAdmissionPayload);
+            }
+
+            IRpcByteBufferWriter? decodedRequestOwner = null;
+            try
+            {
+                if (isCompressed)
+                {
+                    admittedCallState = EnsurePreDecodeCallState(
+                        connection,
+                        admittedCallState,
+                        requestId,
+                        request.RpcDeadline,
+                        serverLoopToken,
+                        moduleCancellation,
+                        requestCancellationMap);
+                    if (!TryPrepareCompressedRequestDecode(
+                            requestOwner,
+                            retainedAdmissionPayload?.RetainedPermit,
+                            flags,
+                            payload,
+                            out var decodePermit,
+                            out var resourceRejection))
+                    {
+                        retainedAdmissionPayload?.Dispose();
+                        var rejection = resourceRejection ?? throw new InvalidOperationException(
+                            "Compressed request decode resource rejection is missing its error.");
+                        CompleteFailedRequestStreams(session, requestId, rejection);
+                        var responseSend = session.SendRpcErrorWithBackpressureAsync(
+                            requestId, rejection, connection.ConnectionToken);
+                        return ReleaseDispatchResourcesAfterResponseAsync(
+                            responseSend,
+                            admittedCallState,
+                            requestId,
+                            requestCancellationMap,
+                            connection,
+                            requestOwner);
+                    }
+
+                    if ((flags & ProtocolV2FrameFlags.HasMetadata) == 0)
+                    {
+                        // Preserve the original no-metadata decode/release/parse path.
+                        // Do not snapshot the encoded sequence or compare its prefix.
+                        payload = session.DecodeInboundPayload(
+                            ProtocolV2FrameType.Request,
+                            flags,
+                            payload,
+                            admittedCallState.InvocationToken,
+                            out decodedRequestOwner);
+                        retainedAdmissionPayload?.Dispose();
+                        decodePermit!.CompleteDecode();
+                        request = ReadRequestEnvelope(
+                            session, payload, flags, request.RpcDeadline);
+                    }
+                    else
+                    {
+                        var encodedPayload = payload;
+                        payload = session.DecodeInboundPayload(
+                            ProtocolV2FrameType.Request,
+                            flags,
+                            payload,
+                            admittedCallState.InvocationToken,
+                            out decodedRequestOwner);
+                        // Only metadata reuse needs both owners alive while comparing.
+                        request = ServerRequestEnvelopeReader.ReadDecoded(
+                            session, payload, encodedPayload, in request, flags,
+                            _protocolOptions.MaxMetadataBytes, _runtimeContext.TimeProvider);
+                        retainedAdmissionPayload?.Dispose();
+                        decodePermit!.CompleteDecode();
+                    }
+                }
+            }
+            catch (SharpLinkException exception) when (
+                exception.Code is SharpLinkErrorCode.DataLoss or SharpLinkErrorCode.Internal)
+            {
+                retainedAdmissionPayload?.Dispose();
+                session.ReturnDecodedPayload(decodedRequestOwner);
+                decodedRequestOwner = null;
+                CompleteFailedRequestStreams(session, requestId, exception);
+                var responseSend = session.SendRpcErrorWithBackpressureAsync(
+                    requestId, exception, connection.ConnectionToken);
+                return ReleaseDispatchResourcesAfterResponseAsync(
+                    responseSend,
+                    admittedCallState,
+                    requestId,
+                    requestCancellationMap,
+                    connection,
+                    requestOwner);
+            }
+            catch (OperationCanceledException exception)
+            {
+                retainedAdmissionPayload?.Dispose();
+                session.ReturnDecodedPayload(decodedRequestOwner);
+                decodedRequestOwner = null;
+                CompleteFailedRequestStreams(session, requestId, exception);
+                var responseSend = session.SendRpcErrorWithBackpressureAsync(
+                    requestId,
+                    MapServerCancellationException(admittedCallState, request.RpcDeadline),
+                    connection.ConnectionToken);
+                return ReleaseDispatchResourcesAfterResponseAsync(
+                    responseSend,
+                    admittedCallState,
+                    requestId,
+                    requestCancellationMap,
+                    connection,
+                    requestOwner);
+            }
+            catch (Exception exception)
+            {
+                retainedAdmissionPayload?.Dispose();
+                session.ReturnDecodedPayload(decodedRequestOwner);
+                CompleteFailedRequestStreams(session, requestId, exception);
+                ReleaseDispatchResources(
+                    admittedCallState,
+                    requestId,
+                    requestCancellationMap,
+                    connection,
+                    requestOwner);
+                throw;
+            }
+
+            return ContinueRpcDispatch(
+                connection,
+                requestId,
+                flags,
+                request,
+                moduleCancellation,
+                facts,
+                binding,
+                requestCancellationMap,
+                serverLoopToken,
+                admittedCallState,
+                requestOwner,
+                decodedRequestOwner);
+        }
+        finally
+        {
+            if (ownsAdmissionProgramUse)
+                admissionProgram!.ReleaseUse();
+        }
+    }
+}

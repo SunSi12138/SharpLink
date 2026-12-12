@@ -8,6 +8,58 @@ public static class Program
 {
     public static async Task Main(string[] args)
     {
+#if SHARPLINK_OTEL_EVIDENCE
+        if (args.Length > 0 && string.Equals(args[0], "--otel-meter-evidence", StringComparison.Ordinal))
+        {
+            OtelMeterEvidenceRunner.Run(args[1..]);
+            return;
+        }
+#endif
+        if (args is ["--rpc-feature-typed-allocation", ..])
+        {
+            await RpcTypedAllocationRunner.RunAsync(args[1..]);
+            return;
+        }
+        if (args is ["--rpc-feature-oneway-allocation" or "--rpc-feature-oneway-performance", ..])
+        {
+            await RpcOneWayMatrixRunner.RunAsync(args[1..], timed: args[0] == "--rpc-feature-oneway-performance");
+            return;
+        }
+        if (args.Length > 0 && string.Equals(args[0], "--rpc-feature-oneway", StringComparison.Ordinal))
+        {
+            await RpcOneWayFeatureRunner.RunAsync(args[1..]);
+            return;
+        }
+        if (args.Length > 0 && string.Equals(args[0], "--rpc-feature-admission-compression", StringComparison.Ordinal))
+        {
+            await RpcAdmissionCompressionFeatureRunner.RunAsync(args[1..]);
+            return;
+        }
+        if (args is ["--rpc-feature-unary-split", ..])
+        {
+            await RpcUnarySplitFeatureRunner.RunAsync(args[1..]);
+            return;
+        }
+        if (args is ["--rpc-feature-admission-retry", ..])
+        {
+            await RpcAdmissionRetryFeatureRunner.RunAsync(args[1..]);
+            return;
+        }
+        if (args is ["--rpc-feature-call-lifetime", ..])
+        {
+            await RpcCallLifetimeFeatureRunner.RunAsync(args[1..]);
+            return;
+        }
+        if (args.Length > 0 && string.Equals(args[0], "--rpc-feature-unary-controls", StringComparison.Ordinal))
+        {
+            await RpcUnaryFeatureRunner.RunAsync(args[1..]);
+            return;
+        }
+        if (args.Length > 0 && string.Equals(args[0], "--rpc-feature-named-credit", StringComparison.Ordinal))
+        {
+            await RpcNamedCreditMatrixRunner.RunAsync(args[1..]);
+            return;
+        }
         if (args.Length > 0 && string.Equals(
             args[0], "--zstd-evidence", StringComparison.Ordinal))
         {
@@ -27,9 +79,37 @@ public static class Program
             return;
         }
         if (args.Length > 0 && string.Equals(
+            args[0], "--rpc-allocation-baseline", StringComparison.Ordinal))
+        {
+            await RpcAllocationBaselineRunner.RunAsync(args[1..]);
+            return;
+        }
+        if (args.Length > 0 && string.Equals(
+            args[0], "--rpc-feature-performance", StringComparison.Ordinal))
+        {
+            await RpcFeaturePerformanceRunner.RunAsync(args[1..]);
+            return;
+        }
+        if (args.Length > 0 && string.Equals(
             args[0], "--allocation-gate", StringComparison.Ordinal))
         {
             await AllocationGateRunner.RunAsync(args[1..]);
+            return;
+        }
+        if (args.Length > 0 && string.Equals(
+            args[0], "--wakeup-late-registration-evidence", StringComparison.Ordinal))
+        {
+            WakeupLateRegistrationEvidenceRunner.Run(args[1..]);
+            return;
+        }
+        if (args.Length > 0 && string.Equals(args[0], "--all-push-meter-diagnostic", StringComparison.Ordinal))
+        {
+            AllPushMeterAllocationProbe.RunDiagnostic(args[1..]);
+            return;
+        }
+        if (args.Length > 0 && string.Equals(args[0], "--observable-meter-evidence", StringComparison.Ordinal))
+        {
+            ObservableMeterAllocationProbe.RunEvidence(args[1..]);
             return;
         }
         if (args.Length > 0 && string.Equals(

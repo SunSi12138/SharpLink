@@ -32,7 +32,7 @@ internal sealed partial class ClientAssemblyRegistry
     private readonly SharpLinkRuntimeContext _runtimeContext;
     private readonly IReadOnlyList<ISharpLinkGeneratedAssemblyManifest> _staticManifests;
     private readonly ClientProxyLookup _proxyLookup;
-    private readonly Func<SharpLinkConnectionState> _stateProvider;
+    private readonly Func<ClientDialPhase> _stateProvider;
     private readonly Action<Task, string, TaskObservationMode> _trackFrameworkTask;
     private readonly Lock _gate = new();
     private readonly Dictionary<Assembly, SharpLinkDynamicModule> _dynamicModules =
@@ -46,7 +46,7 @@ internal sealed partial class ClientAssemblyRegistry
         SharpLinkRuntimeContext runtimeContext,
         IReadOnlyList<ISharpLinkGeneratedAssemblyManifest> staticManifests,
         ClientProxyLookup proxyLookup,
-        Func<SharpLinkConnectionState> stateProvider,
+        Func<ClientDialPhase> stateProvider,
         Action<Task, string, TaskObservationMode> trackFrameworkTask)
     {
         _runtimeContext = runtimeContext ?? throw new ArgumentNullException(nameof(runtimeContext));
@@ -61,10 +61,7 @@ internal sealed partial class ClientAssemblyRegistry
     internal FrozenDictionary<Type, SharpLinkClient.ClientProxyRegistration> CaptureProxySnapshot()
         => _proxyLookup.Capture();
 
-    internal bool TryGetProxyRegistration(
-        Type contractType,
-        out SharpLinkClient.ClientProxyRegistration registration)
-        => _proxyLookup.TryGetValue(contractType, out registration);
+
 
     internal ISharpLinkGeneratedAssemblyManifest FindOwningManifest(
         SharpLinkClient.ClientProxyRegistration registration)
@@ -168,13 +165,21 @@ internal sealed partial class ClientAssemblyRegistry
                             rollbackError = dependencyError;
                             return SharpLinkAssemblyRegistrationResult.Failure(dependencyError);
                         }
-                        _runtimeContext.PublishGeneratedCodecs(candidate.Codecs, codecRegistration);
-                        _runtimeContext.AdoptGeneratedManifest(codecRegistration);
-                        _proxyLookup.Publish(candidate.Proxies);
-                        _dynamicModules.Add(assembly, module);
-                        _generation++;
-                        published = true;
-                        return SharpLinkAssemblyRegistrationResult.Success();
+                        if (generation != _generation ||
+                            !_runtimeContext.TryPublishGeneratedCodecs(candidate.Codecs, codecRegistration))
+                        {
+                            retry = true;
+                        }
+                        else
+                        {
+                            _runtimeContext.AdoptGeneratedManifest(codecRegistration);
+                            module.VersionPublication = NextVersionPublication;
+                            _proxyLookup.Publish(candidate.Proxies);
+                            _dynamicModules.Add(assembly, module);
+                            _generation++;
+                            published = true;
+                            return SharpLinkAssemblyRegistrationResult.Success();
+                        }
                     }
                 }
                 if (retry)
@@ -342,18 +347,27 @@ internal sealed partial class ClientAssemblyRegistry
                             return ValueTask.FromResult(SharpLinkAssemblyReplacementResult.Failure(dependencyError));
                         }
 
-                        drainCompletion = new TaskCompletionSource<SharpLinkAssemblyUnregisterResult>(
-                            TaskCreationOptions.RunContinuationsAsynchronously);
-                        drainOperation = drainCompletion.Task;
-                        _runtimeContext.PublishGeneratedCodecs(candidate.Codecs, codecRegistration);
-                        _dynamicModules.Add(newAssembly, newModule);
-                        _unregisterOperations.Add(oldAssembly, drainOperation);
-                        _runtimeContext.AdoptGeneratedManifest(codecRegistration);
-                        _proxyLookup.Publish(candidate.Proxies);
-                        _generation++;
-                        oldModule.TryBeginDraining();
-                        published = true;
-                        break;
+                        if (generation != _generation ||
+                            !_runtimeContext.TryPublishGeneratedCodecs(candidate.Codecs, codecRegistration))
+                        {
+                            retry = true;
+                        }
+                        else
+                        {
+                            drainCompletion = new TaskCompletionSource<SharpLinkAssemblyUnregisterResult>(
+                                TaskCreationOptions.RunContinuationsAsynchronously);
+                            drainOperation = drainCompletion.Task;
+                            _dynamicModules.Add(newAssembly, newModule);
+                            _unregisterOperations.Add(oldAssembly, drainOperation);
+                            _runtimeContext.AdoptGeneratedManifest(codecRegistration);
+                            newModule.VersionPublication = NextVersionPublication;
+                            CarryVersionResumeReceipts(oldModule, newModule, candidate.Proxies);
+                            _proxyLookup.Publish(candidate.Proxies);
+                            _generation++;
+                            oldModule.TryBeginDraining();
+                            published = true;
+                            break;
+                        }
                     }
                 }
                 if (retry)
@@ -412,12 +426,18 @@ internal sealed partial class ClientAssemblyRegistry
             if (!_dynamicModules.TryGetValue(assembly, out var module))
                 return ValueTask.FromResult(new SharpLinkAssemblyUnregisterResult { ReferencesReleased = false });
             EnsureNoDynamicDependants(module);
+            if (module.TryBeginDraining())
+            {
+                // Reentrant metadata must not admit dependants while this live owner drains.
+                _generation++;
+                _runtimeContext.InvalidateGeneratedCodecPublication();
+            }
             var completion = new TaskCompletionSource<SharpLinkAssemblyUnregisterResult>(
                 TaskCreationOptions.RunContinuationsAsynchronously);
             operation = completion.Task;
             _unregisterOperations.Add(assembly, operation);
             _ = CompleteUnregisterOperationAsync(assembly, module, gracefulTimeout, completion);
-            if (_stateProvider() != SharpLinkConnectionState.Draining)
+            if (_stateProvider() != ClientDialPhase.Draining)
             {
                 _trackFrameworkTask(
                     operation,
@@ -478,7 +498,8 @@ internal sealed partial class ClientAssemblyRegistry
                 registrations.Add(contract.ContractType, new SharpLinkClient.ClientProxyRegistration(
                     contract,
                     null,
-                    RpcGeneratedCodecResolver.GetProvider(runtimeContext, contract.ContractType)));
+                    RpcGeneratedCodecResolver.GetProvider(runtimeContext, contract.ContractType),
+                    manifest.RpcAssemblyHash));
             }
         }
         return registrations.ToFrozenDictionary();
@@ -488,81 +509,22 @@ internal sealed partial class ClientAssemblyRegistry
         ISharpLinkGeneratedAssemblyManifest manifest)
         => SharpLinkGeneratedManifestCompatibility.ThrowIfIncompatible(manifest);
 
-    internal static int[] GetShutdownDependencyOrder(
-        string[] identities,
-        string[][] dependencies)
-    {
-        ArgumentNullException.ThrowIfNull(identities);
-        ArgumentNullException.ThrowIfNull(dependencies);
-        if (identities.Length != dependencies.Length)
-            throw new ArgumentException("Dependency rows must match the module identity count.", nameof(dependencies));
-
-        var remaining = new bool[identities.Length];
-        Array.Fill(remaining, true);
-        var order = new int[identities.Length];
-        for (var outputIndex = 0; outputIndex < order.Length; outputIndex++)
-        {
-            var selected = -1;
-            for (var candidate = 0; candidate < identities.Length; candidate++)
-            {
-                if (!remaining[candidate])
-                    continue;
-
-                var hasRemainingDependant = false;
-                for (var dependant = 0; dependant < identities.Length; dependant++)
-                {
-                    if (dependant == candidate || !remaining[dependant])
-                        continue;
-                    if (dependencies[dependant].Any(dependency =>
-                            string.Equals(dependency, identities[candidate], StringComparison.Ordinal)))
-                    {
-                        hasRemainingDependant = true;
-                        break;
-                    }
-                }
-
-                if (!hasRemainingDependant)
-                {
-                    selected = candidate;
-                    break;
-                }
-            }
-
-            if (selected < 0)
-            {
-                for (var candidate = identities.Length - 1; candidate >= 0; candidate--)
-                {
-                    if (remaining[candidate])
-                    {
-                        selected = candidate;
-                        break;
-                    }
-                }
-            }
-
-            order[outputIndex] = selected;
-            remaining[selected] = false;
-        }
-
-        return order;
-    }
-
-    private bool RejectMutation(out SharpLinkConnectionState state)
+    private bool RejectMutation(out ClientDialPhase state)
     {
         state = _stateProvider();
         return Volatile.Read(ref _shutdownStarted) ||
-               state is SharpLinkConnectionState.Draining or
-                   SharpLinkConnectionState.Stopped or
-                   SharpLinkConnectionState.Faulted;
+               state is ClientDialPhase.Draining or
+                   ClientDialPhase.Stopped or
+                   ClientDialPhase.Faulted;
     }
 
-    private bool RejectMutationLocked(out SharpLinkConnectionState state)
+    private bool RejectMutationLocked(out ClientDialPhase state)
     {
         state = _stateProvider();
         return _shutdownStarted ||
-               state is SharpLinkConnectionState.Draining or
-                   SharpLinkConnectionState.Stopped or
-                   SharpLinkConnectionState.Faulted;
+               state is ClientDialPhase.Draining or
+                   ClientDialPhase.Stopped or
+                   ClientDialPhase.Faulted;
     }
 
     private async Task<SharpLinkAssemblyUnregisterResult> UnregisterCoreAsync(
@@ -632,31 +594,36 @@ internal sealed partial class ClientAssemblyRegistry
     private void ReleaseModule(Assembly assembly, SharpLinkDynamicModule module)
     {
         RpcGeneratedManifestRegistration codecRegistration;
-        lock (_gate)
+        while (true)
         {
-            if (!_dynamicModules.TryGetValue(assembly, out var current) || !ReferenceEquals(current, module))
-                return;
-            var nextProxies = _proxyLookup.Capture()
-                .Where(pair => !ReferenceEquals(pair.Value.Module, module))
-                .ToDictionary(static pair => pair.Key, static pair => pair.Value)
-                .ToFrozenDictionary();
-            var factories = _runtimeContext.CreateGeneratedCodecSnapshot();
-            codecRegistration = module.CodecRegistration;
-            var codecTypes = codecRegistration.Codecs.Keys.ToArray();
-            var nextFactories = factories.ToDictionary(static pair => pair.Key, static pair => pair.Value);
-            for (var index = 0; index < codecTypes.Length; index++)
+            lock (_gate)
             {
-                var codecType = codecTypes[index];
-                var replacement = FindReplacementCodec(codecType, module);
-                if (replacement is null)
-                    nextFactories.Remove(codecType);
-                else
-                    nextFactories[codecType] = replacement;
+                if (!_dynamicModules.TryGetValue(assembly, out var current) || !ReferenceEquals(current, module))
+                    return;
+                var nextProxies = _proxyLookup.Capture()
+                    .Where(pair => !ReferenceEquals(pair.Value.Module, module))
+                    .ToDictionary(static pair => pair.Key, static pair => pair.Value)
+                    .ToFrozenDictionary();
+                var factories = _runtimeContext.CreateGeneratedCodecSnapshot();
+                codecRegistration = module.CodecRegistration;
+                var codecTypes = codecRegistration.Codecs.Keys.ToArray();
+                var nextFactories = factories.ToDictionary(static pair => pair.Key, static pair => pair.Value);
+                for (var index = 0; index < codecTypes.Length; index++)
+                {
+                    var codecType = codecTypes[index];
+                    var replacement = FindReplacementCodec(codecType, module);
+                    if (replacement is null)
+                        nextFactories.Remove(codecType);
+                    else
+                        nextFactories[codecType] = replacement;
+                }
+                if (!_runtimeContext.TryPublishGeneratedCodecs(nextFactories))
+                    continue;
+                _proxyLookup.Publish(nextProxies);
+                _dynamicModules.Remove(assembly);
+                _generation++;
+                break;
             }
-            _runtimeContext.PublishGeneratedCodecs(nextFactories);
-            _proxyLookup.Publish(nextProxies);
-            _dynamicModules.Remove(assembly);
-            _generation++;
         }
         try
         {

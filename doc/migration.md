@@ -1,4 +1,91 @@
-# 迁移到 2.0
+# 迁移到 3.0
+
+## 当前 3.0 边界
+
+SharpLink 3.0 是破坏性 major 升级，不承诺与 2.0.3 的源代码、进程内二进制或跨版本 Client/Server 互操作兼容。同一进程内的 SharpLink 包须统一为匹配的 3.0 版本；删除旧 `bin/obj` 和缓存生成源码，重新生成、构建并部署全部契约、服务和插件程序集。原有 `Get` / `GetWithMetadata` 调用改用准备过的代理；相关输入流取消写法见 [3.0 调用与输入流迁移](rpc-channel-3.0-migration.md)。
+
+**分组切换与回滚**：将 2.x 和 3.0 的客户端、服务端分别部署在独立的路由组中，每组只连接同版本的对端。保留 2.x 组，验证 3.0 组后再逐步将新流量切过去，让旧组的在途调用和流自然排空。需要回滚时，将流量整组切回原来的 2.x 客户端和服务端，不要只回退一端或跨主版本混连。
+
+**从 2.x 迁移启动配置时，先改这四处：**
+
+- **Builder 子类**：`SharpClientBuilder`、`SharpLinkServerBuilder` 已是 `sealed`。把子类中的配置改成接收 Builder 的方法或扩展方法；需要持有状态时，用组合代替继承。Server 的扩展接口 `ISharpLinkServerBuilder` 保留。
+- **Server 监听地址**：普通 TCP 改用 `server.UseTcp(port, IPAddress.Parse(ip))`；TLS 改用 `server.UseTcp(port, tlsOptions, IPAddress.Parse(ip))`。原有 backlog 和 TLS 握手超时可照传。Client 的 `UseTcp(ip, port, …)` 仍接受字符串。
+- **日志**：应用显式调用 `UseLoggerFactory`；若使用 Host 默认日志，则交给 Hosting，不再调用 `UseLoggerFactoryIfUnset`。见[多集群与 Host 的优先级](3.0-builder-logger-migration.md)。
+- **自定义序列化**：移除 Server 的 `UseSerializer` 和独立 RuntimeContext Builder 的 `AddCodec` / `UseCodecResolver`。RPC 契约改用编译期 `[RpcCodec(typeof(MyCodec))]` 或 Codec/Adapter 策略绑定并重新生成；仅在应用内独立序列化时，可直接持有和使用自己的 `IRpcCodec<T>`。见[生成式 Codec 与 UnsafeBlit 迁移](unsafe-blit-3.0-migration.md)。
+- **旧 Codec 大小计算开关**：移除了公开的 `RpcGeneratedCodecSizing.IsSuppressed/Enter/Exit`。当前生成器不调用它，正常生成的 codec 不需要替换调用；重新生成即可。手写 codec 若只借它传递自己的嵌套开关，改成该 codec 自己拥有的状态，或显式传给内部调用。要复用框架的精确大小路径，继续使用 `IRpcSizedCodec<T>` 的 snapshot overload，把同一个 snapshot 传给 `SerializeSized` 并在 `finally` 里 `ReleaseSnapshot`；不需要全局或线程静态开关。
+
+3.0 移除了 `SharpLink.Sdk.dll` 中 20 条旧类型转发。契约类型仍在 `SharpLink.Abstractions.dll`，C# 命名空间（包括 `SharpLink.Sdk`）不变；纯契约项目仍只需引用 `SharpLink.Sdk` 包，它会传递引入 Abstractions。若反射、配置或持久化数据使用了旧的程序集限定名，例如 `SharpLink.Sdk.IService, SharpLink.Sdk`，请改为 `SharpLink.Sdk.IService, SharpLink.Abstractions`。不能重编译且依赖旧程序集身份的插件需继续使用匹配的 2.x 环境。
+
+当前 Generated ABI 是 **API 5**，要求精确 identity `sharplink-3.0-api5-prepared-contract-v1`。契约清单的 JSON 格式仍为 **Manifest 2**，不会随 ABI 升为 5。API 3、API 4 和精确 identity 不匹配的程序集会在 Manifest 构造或发布前被拒绝；不能只比较整数 API 号。手写 locator 应使用当前 `SharpLinkGeneratedManifestVersions` 常量。自行实现生成接口的项目见[手写 Manifest 或 Stub 迁移到 API 5](rpc-channel-3.0-migration.md#手写-manifest-或-stub-迁移到-api-5)。
+
+Generated ABI 与网络协议是独立版本轴：3.0 使用 **Protocol v2 / minor 5**，兼容下限为 5。旧 minor 在握手阶段拒绝，不把旧 ContractId 当作 3.0 的 Session BindingId。握手仍校验 required capabilities、compression profile 与 frame/window 限制；契约绑定按精确 `RpcAssemblyHash` 校验。不支持的 wire generation 或不匹配的契约不得被当作可执行业务的输入。
+
+发布要求验证当前 3.0 包的 Client/Server 互操作及拒绝路径的正确性。历史命名的 `eng/verify-protocol-v2-cross-version.sh` 实际从同一批当前包构建 Client/Server，覆盖双进程 Unary、Client/Server/Duplex Streaming 和 OneWay；它不是 2.0.3 ↔ 3.0 矩阵，不提供跨 major 成功互操作证据。该说明定义验证范围，不宣称任一候选已经通过。
+
+### 迁移拦截器
+
+已有的 `AddInterceptor` 仍在外层执行。需要读写强类型业务值时，Client 和 Server 的 Builder 使用相同的接口，按用途选择：
+
+| 目的 | 接口与注册入口 | 调用约定 |
+| --- | --- | --- |
+| 改写请求 | `ISharpLinkRequestInterceptor` → `AddRequestInterceptor` | 同步返回原值或同类型替换值，框架继续调用。 |
+| 改写成功响应 | `ISharpLinkResponseInterceptor` → `AddResponseInterceptor` | 同步返回结果，不接收异常、取消或 ACK、OneWay 完成信号。 |
+| 等待下游或短路 | `ISharpLinkInterceptor` → `AddTypedInterceptor` | 这三类中只有它接收 `next`。实现者最多调用一次，直接返回或等待其结果，不得留到调用结束后使用。 |
+
+全局注册不必逐方法改契约。单个非流业务参数保留原类型；多个非流业务参数由声明契约的程序集生成两端共用的只读结构体。
+例如 `AddAsync(int x, int y, CancellationToken ct)` 的请求包含 `X`、`Y`，不包含取消令牌。
+需要让多个方法共用一种请求类型时，在这些方法上显式标注 `[RpcRequest(typeof(Operands))]`，生成器会校验映射。
+只匹配某种请求或响应类型时，用 `AddTypedInterceptorRegistration`；运行时通过 `TryGetTypedInterceptors` 增删、启停或调整顺序，已受理的调用保留原快照。
+
+生成式 Unary、ACK、OneWay 和三种流式 RPC 都可拦截。流的整次调用与逐条消息分开：
+要转换流元素，分别注册 `RequestMessages` 或 `ResponseMessages`。OneWay 的本地完成不表示远端已执行。
+用同一版 3.0 SDK 重新生成契约、代理和服务端 Stub，不能只替换运行时包。参见[完整注册与请求类型示例](observability.md#全局强类型拦截器)。
+
+### 自定义客户端与测试替身：把业务契约注入应用
+
+2.x 的测试客户端可以用 `Get<T>()` 直接返回业务替身。3.0 的 `ISharpLinkClient` 和 `ISharpLinkMultiClusterClient` 默认在 `CreateProxy<T>()` 抛出 `NotSupportedException`。`RpcProxy<T>` 没有公开构造器，本地契约句柄也由框架签发；不能把已有的 `T` 包装成已准备的代理。
+
+业务代码改为接收契约接口（例如 `IOrders`）或应用自己的门面。生产启动时调用 `var proxy = client.CreateProxy<IOrders>();`，连接就绪后执行 `await proxy.PrepareAsync(timeout, cancellationToken);`，再注入 `proxy.Service`；单元测试直接注入实现 `IOrders` 的替身。
+
+如果保留客户端包装器，它可以把 `CreateProxy<T>(options)` 原样转发给内层框架客户端并返回该代理，调用方仍须准备它。版本清单与换代协调是另一条边界：`GetLocalVersionInventory()`、`JoinVersionChangeAsync(...)` 等扩展方法要求接收者是内建客户端。需要这些能力时，由应用门面显式在真实内层客户端上调用。
+
+### 生成式 Codec：空集合身份
+
+托管元素的空数组、`Memory<T>` 和 `ReadOnlyMemory<T>` 解码结果可能复用同一空数组。因此，重复解码不保证得到不同的数组引用，空 Memory 之间的 `Equals` 也可能从不等变为相等。不要把空结果作为并发锁、请求身份或唯一字典键；区分调用时应使用显式标识。
+
+空值和保留的 null/default 标记仍可区分；编解码字节、非空结果独占存储和输入校验不变。见[生成式空集合解码](generated-empty-collections.md)。
+
+### 需要服务端调用上下文的方法要声明参数
+
+3.0 移除 `SharpLinkCallContext.Current` 及其 `AsyncLocal`。没有上下文需求的方法无需改签名。依赖旧入口的代码按下列方式改造：
+
+1. 在契约和实现末尾追加 `SharpLinkCallContextValue call = default`。调用端省略它；服务端显式传值给 helper。需要对象时保留 `SharpLinkCallContextSnapshot? context = null`，用框架注入的 `context.Call` 取值。不要在单例字段里保存本次调用。
+2. 鉴权改为 `SharpLinkAuthorization.RequireScope(in call, "orders.read")` 等。四个辅助方法都以调用值为首参。旧拦截器和泛型拦截器均可从其参数的 `.Call` 获取。
+3. 原来依赖父期限的下游调用必须显式传 `call.ParentDeadline`。在下游契约上按需增加可选 `SharpLinkParentDeadline parent = default`，放在取消令牌之后、服务端注入参数之前。缺省时不继承。见[显式调用上下文与子调用](calls-and-streaming.md#显式调用上下文与子调用)。
+4. 用同一套 3.0 SDK 重新生成契约、服务和插件。手写通道和生成桥接实现同步更新[调用签名](rpc-channel-3.0-migration.md)。控制参数不进入载荷、方法 ID 或 wire hash，不改变协议版本。
+
+## 手写 Generated Method Descriptor
+
+普通业务契约无需改声明，但须重新生成契约、服务和插件。2.0.3 的正式生成产物是 API 4；
+3.0 在实例化 Manifest 前校验 API 版本和精确 identity。未发布的开发产物不是兼容基线，
+即使版本号相同也不要混用。清理旧构建和生成物，重新生成并整体部署，不要只替换 Runtime DLL。
+
+手写 Manifest 或测试夹具现在通过五参数构造：
+
+```csharp
+var descriptor = new SharpLinkGeneratedMethodDescriptor(
+    name, requestSchema, responseSchema, fingerprint, invocation);
+var updated = descriptor with { Invocation = descriptor.Invocation with { MethodId = newId } };
+var (methodName, request, response, methodFingerprint, facts) = updated;
+```
+
+`invocation` 必须提供完整且准确的 `RpcMethodDescriptor`；其契约 ID 要匹配外层契约，
+服务端 Stub 如声明同一方法，也要准备出完全相同的描述符。`MethodId`、`Kind`、`SupportsCancellation` 仍可读取，
+不能再单独 `init`。修改这些值时在 `Invocation` 中更新；不要从旧七参数填造缺失的调用事实。
+
+## 历史参考：1.1.1 → 2.0
+
+以下 2.0/API 4 说明保留历史迁移背景，不是 3.0 的当前 Generated ABI 或跨 major 兼容承诺；直接升级到 3.0 时以本页开头和 [3.0 Codec 迁移](unsafe-blit-3.0-migration.md) 为准。
 
 SharpLink 2.0 将进程内 Generated ABI 从已发布的 1.1.1/API 3 原子升级一次到 API 4，同时把 Protocol v2 minor 升到 4，并以剩余 `TimeBudget` 取代跨机器绝对 deadline。2.0 的版本计算只以已发布的 1.1.1 为基线；开发期间出现过的中间 ABI 编号不构成兼容边界，也不会继续累加版本号。由于 `IRpcChannel` 调用 ABI 在 #287 中发生破坏性变化，所有 1.1.1/API 3 生成程序集都必须使用 2.0 SDK 重新生成。升级前让同一进程中的全部 SharpLink 包使用 2.0，并在独立环境完成 Client/Server 互操作、AOT、负载和故障测试。
 
@@ -43,7 +130,7 @@ Generated ABI 与网络 minor 是独立版本轴。SharpLink 2.0 以 Protocol v2
 2.0 不保留 `SharpLinkCallOptions` 或兼容 options bag。旧调用点按能力迁移：
 
 - `SharpLinkCallOptions.Metadata` → `client.GetWithMetadata<TContract>(metadata)`，用于调用方为单次/一组显式 invocation 选择 metadata；横切 metadata policy 仍可使用 Client interceptor。
-- `SharpLinkCallOptions.Timeout` → 契约方法 `[Timeout]`，或普通 Unary 调用的 Client `UseRequestTimeout` / `DisableRequestTimeout` fallback policy。OneWay 和三类 Streaming 不自动继承 Client-wide fallback；它们需要方法 `[Timeout]` 或继承父调用 lifetime 才会携带对应 `TimeBudget`。timeout 不再是业务方法伪参数。
+- `SharpLinkCallOptions.Timeout` → 契约方法 `[Timeout]`，或普通 Unary 调用的 Client `UseRequestTimeout` / `DisableRequestTimeout` fallback policy。OneWay 和三类 Streaming 不自动继承 Client-wide fallback；它们需要方法 `[Timeout]` 或显式传入父期限 才会携带对应 `TimeBudget`。timeout 不再是业务方法伪参数。
 - `SharpLinkCallOptions.Deadline` → 删除。2.0 不再公开或重建跨机器 absolute UTC deadline，也没有新的 per-call absolute-deadline 替代项；使用相对 timeout policy，并由 runtime 解析本地 monotonic `RpcDeadline`、在 wire 上只传播剩余 `TimeBudget`。
 - 调用方取消仍使用业务方法原有的 `CancellationToken` 参数；它从来不是 `SharpLinkCallOptions` 字段。删除旧 options 伪参数时保留正常的 cancellation-token 参数；没有 token 的 RPC 必须明确审计 `[NonCancellable]`。
 - `WaitForReady` 不再有每调用兼容开关；连接/readiness 使用 Client readiness API 和拓扑策略表达。
@@ -67,7 +154,7 @@ builder.UseRequestTimeout(TimeSpan.FromSeconds(10));
 builder.DisableRequestTimeout();
 ```
 
-方法 `[Timeout]` 仍优先于 Client fallback；继承的父调用 `TimeBudget` 仍是独立 hard cap。OneWay 和三类 Streaming 不会仅因为选择了 Client-wide fallback 就自动获得该 fallback，它们仍依赖方法 `[Timeout]` 或继承的父调用 lifetime。
+方法 `[Timeout]` 仍优先于 Client fallback；显式传入的父期限 仍是独立 hard cap。OneWay 和三类 Streaming 不会仅因为选择了 Client-wide fallback 就自动获得该 fallback，它们仍依赖方法 `[Timeout]` 或显式传入父期限。
 
 MultiCluster coordinator 同样必须显式选择 policy。静态 child slot 以及运行时 Add/Replace child 在没有自行选择 timeout policy 时继承 coordinator 在 Build 后冻结的 policy；child 显式调用 `UseRequestTimeout(...)` 或 `DisableRequestTimeout()` 时覆盖 coordinator policy。迁移时应在 coordinator builder 上做一次明确选择，只在确有不同 lifetime 需求的 child 上覆盖。
 
@@ -81,9 +168,13 @@ ReplaceClusterAsync -> ValueTask<SharpLinkClusterReplacementResult>
 RemoveClusterAsync  -> ValueTask<SharpLinkClusterRemovalResult>
 ```
 
-旧代码若只是 `await client.AddClusterAsync(...);` / `await client.ReplaceClusterAsync(...);` 并忽略返回值，可以继续按语句形式调用；需要处理正常 control-plane rejection 的代码应改为检查 `Succeeded` 与 `FailureCode`，不要再依赖 `InvalidOperationException` / `ArgumentException` message。稳定分支包括 `AlreadyExists`、`NotFound`、`Busy`、`LifecycleClosed`、`RouteConflict`、`CapacityExceeded` 和 replacement 的 `CandidateUnavailable`。诊断 `Message` 不是机器分支 contract。
+旧代码若只是 `await client.AddClusterAsync(...);` / `await client.ReplaceClusterAsync(...);` 并忽略返回值，可以继续按语句形式调用；需要处理正常 control-plane rejection 的代码应改为检查 `Succeeded` 与 `FailureCode`，不要再依赖 `InvalidOperationException` / `ArgumentException` message。稳定分支包括 `AlreadyExists`、`NotFound`、`Busy`、`LifecycleClosed`、`RouteConflict`、`CapacityExceeded`、replacement 的 `CandidateUnavailable`，以及外部实现未 opt-in 时的 `UnsupportedByImplementation`。诊断 `Message` 不是机器分支 contract。
 
 Add 的 `Succeeded = true` 只表示本地 slot/routes publication 已提交，不代表远端 Ready；需要立即发起 RPC 时继续显式 `WaitForReadyAsync(cluster)`。Replace 保持 ready-before-swap：`Published = false` 的 expected failure 保留旧 generation；swap 已提交时 `Succeeded = true` / `Published = true`，旧资源的 bounded retirement 另由 `ReferencesReleased` / `ForcedStop` 报告。Remove 保留相同 cleanup 字段，并把 valid-but-missing / Busy / lifecycle closed 收敛为 structured rejection。
+
+自定义多集群运行时可用 `ISharpLinkMultiClusterMutationControl` 支持整组 slot mutation。
+扩展先校验参数和预取消；不支持时不运行任何 configure，不接管候选。外部 provider 只在操作中借用
+已配置 builder，若构建 child，则负责其发布前的处置；发布后由协调器负责，调用方取消不撤销发布。
 
 明显非法参数、configure/builder/manifest 错误、caller cancellation、内部 invariant、unexpected cleanup/runtime failure 仍然抛异常。不要用 catch-all 把这些异常转成普通 result；也不要引入旧 throwing overload 或 generic `Result<T>` compatibility shim。
 
@@ -132,7 +223,7 @@ serverBuilder.UseConnectionAdmission(options =>
 
 ## Client readiness API
 
-`ISharpLinkClient` 新增 `GetReadinessSnapshot()` 和 `WaitForReadinessAsync(...)`。内置 Client 提供固定、静态与 resolver 拓扑的精确快照；`ConnectAsync` 仍只承担 connectivity，不会等待多 endpoint 收敛。第三方 `ISharpLinkClient` 实现必须随本次 major 升级重新编译，并实现新继承的 capability/registry 接口。readiness 的接口默认实现会明确抛出 `NotSupportedException`，不会伪造单 endpoint 数据；默认实现不是跨 major 二进制兼容承诺。包装或代理实现如果希望支持 readiness，应转发这两个成员并保留调用方独立取消与终止状态语义。
+端点拓扑就绪是可选能力 `ISharpLinkClientTopologyReadiness`，不是 `ISharpLinkClient` 的必需成员。内置固定、静态多端点与 resolver Client 提供该能力。在 `ISharpLinkClient` 上使用 `GetReadinessSnapshot()` 或 `WaitForReadinessAsync(minimumReadyEndpoints, token)` 时，扩展方法会转发给真实 provider；不支持时报告 `NotSupportedException`，不会伪造端点统计。第三方实现需要针对 3.0 重新编译；若实现或包装支持该能力，应显式提供或转发。拓扑阈值等待在需要时会加入共享连接操作，`ConnectAsync` 本身不承诺等待多个端点收敛。只想等待已启动 Client 的调用就绪时，用 `WaitForReadyAsync()`；取消只影响该调用方的等待。
 
 ## 包依赖变化
 
@@ -159,7 +250,7 @@ SDK 中的 type forwards 也参与审计。下表补充上述专题，覆盖签�
 | `IRpcChannel.Invoke*` options、`SendClientStreamAsync` | 重新生成 API 4；metadata 进入窄参数，client stream 通过 `IRpcClientStreamSink`。业务代码只调用契约 proxy。 |
 | `IRpcStub.Invoke*` 的 Session/专用 writer 参数 | 改为 `IRpcGeneratedServerBridge` 和 `IBufferWriter<byte>`，由 Generator 生成。 |
 | `IRpcGeneratedCodecFactory.SchemaId/WireFormatId`、adapter `WireFormatId`、registration attribute 的第三参数 | 采用 `CodecHash` 与 `[RpcCodecSemanticIdentity]`；改变 wire 含义时改变 semantic identity。详见 [契约与 Codec](contracts-and-codecs.md)。 |
-| Client/Server `UseCodec<T>`、Client `UseSerializer` | Generated RPC 在契约中用 `[RpcCodec]`/`[RpcCodecImplementation]` 或 adapter attribute 绑定；不能用运行时 resolver 覆盖冻结的 generated Codec。Standalone Context 的 `AddCodec`/resolver 仍供独立 codec 使用。 |
+| Client/Server `UseCodec<T>`、Client `UseSerializer` | Generated RPC 在契约中用 `[RpcCodec]`/`[RpcCodecImplementation]` 或 adapter attribute 绑定；不能用运行时 resolver 覆盖冻结的 generated Codec。Standalone Context 的 `AddCodec`/resolver 仍供独立 codec 使用（2.0 的历史行为；3.0 已退役，见 [3.0 UnsafeBlit/Codec 迁移](unsafe-blit-3.0-migration.md)）。 |
 | `SharpLinkGeneratedAssemblyManifestAttribute(Type)` | 重新生成携带 API、Protocol、Generator version 和 ABI identity 的 locator。 |
 | `SharpLinkGeneratedContractDescriptor` 旧构造函数和 factories | 重新生成 provider-aware proxy/stub factory；无 legacy 构造函数或 adapter。 |
 | `ISharpLinkClient` / `ISharpLinkServer` 直接声明的 assembly registry 方法 | 统一继承 `ISharpLinkAssemblyRegistry`；普通调用语法不变，显式接口实现需要重编译并调整所属接口。 |
@@ -180,11 +271,54 @@ SDK 中的 type forwards 也参与审计。下表补充上述专题，覆盖签�
 
 ## Runtime 配置更新与 Session 刷新
 
-需要处理配置拒绝的调用方使用 operation-specific `TryUpdate*` result 与稳定 failure code，
-不要依赖异常消息；现有 throwing API 仍用于错误属于编程错误的入口，详见
-[control-plane-results](control-plane-results.md)。连接的 desired session 配置与当前连接实际
-协商结果分别报告；配置发布成功不等于已有 Session 已应用。需要主动换代时使用
-[session-refresh](session-refresh.md) 的有界刷新流程，检查 Ready/retirement 结果。
+从正式发布的 2.0.3 迁移运行时写入时，使用下表中的结构化入口并检查 `Succeeded` 与
+`FailureCode`，不要靠异常或 `Message` 判断正常拒绝。非法参数、配置、调用方取消、
+provider 故障与非预期内部错误仍抛异常。其中 reconnect、request timeout、heartbeat、retry、endpoint admission、circuit breaker 及两端旧 interceptor 链替换的根接口写入改用 Try。根读取、两个本地压缩旧写及两个异步写保留；应用启动时的 Builder 设置不改名。
+
+| 2.0.3 运行时入口 | 3.0 结构化替代 |
+| --- | --- |
+| Client `UpdateReconnectPolicy(policy)` | `TryUpdateReconnectPolicy(policy)` |
+| Client `UpdateHeartbeat(interval, timeout)` | `TryUpdateHeartbeat(interval, timeout)` |
+| Client `UpdateHeartbeatInterval(interval)` / `UpdateHeartbeatTimeout(timeout)` | `TryUpdateHeartbeatInterval(interval)` / `TryUpdateHeartbeatTimeout(timeout)`；勿用先读再写两字段模拟单字段。 |
+| Client `UpdateRequestTimeout(timeout)` / `DisableRequestTimeout()` | `TryUpdateRequestTimeout(timeout)` / `TryDisableRequestTimeout()` |
+| Client `UpdateRetryPolicy(options)` / `UpdateRetryPolicy(policy)` / `UpdateRetryPolicy(policy, limits)` / `DisableRetry()` | 对应的三个 `TryUpdateRetryPolicy(...)` 重载或 `TryDisableRetry()`。 |
+| Client `UpdateEndpointAdmissionPolicy(policy)` / `DisableEndpointAdmissionPolicy()` | `TryUpdateEndpointAdmissionPolicy(policy)` / `TryDisableEndpointAdmissionPolicy()` |
+| Client `UpdateCircuitBreaker(options)` / `DisableCircuitBreaker()` | `TryUpdateCircuitBreaker(options)` / `TryDisableCircuitBreaker()` |
+| Client `UpdateRequestCompressionPolicy(policy)` | `TryUpdateRequestCompressionPolicy(policy)`；改本机请求发送策略。 |
+| Client `SetResponseCompressionPreferenceAsync(allow, token)` | `await TrySetResponseCompressionPreferenceAsync(allow, token)`；改对端回包偏好，取消只结束当前等待。 |
+| Client / Server `ReplaceInterceptors(interceptors)` | 各自 `TryReplaceInterceptors(interceptors)`；替换旧拦截链，不改 typed 注册表。 |
+| Server `PublishDesiredSessionAsync(configuration, mode, token)` | `await TryPublishDesiredSessionAsync(configuration, mode, token)`；用专用 result，发布与实际 rollout 分开。 |
+| Server `UpdateResponseCompressionPolicy(policy)` | `TryUpdateResponseCompressionPolicy(policy)` |
+| Client / Server `UpdateRpcSessionFlushPolicy(size, latency)` / `UpdateTelemetryDetailPolicy(mode)` | 各端的 `TryUpdateRpcSessionFlushPolicy(size, latency)` / `TryUpdateTelemetryDetailPolicy(mode)` |
+| Server `UpdateCallCapacity(perConnection, perServer)` / `UpdateConnectionAdmission(configure)` | `TryUpdateCallCapacity(perConnection, perServer)` / `TryUpdateConnectionAdmission(configure)`；分别控制活跃调用和连接/握手。 |
+| Server `EnableAdmissionControl(configure)` / `UpdateAdmissionControl(configure)` / `DisableAdmissionControl()` | `TryEnableAdmissionControl(configure)` / `TryUpdateAdmissionControl(configure)` / `TryDisableAdmissionControl()` |
+| Client `UpdateFixedConnectionPoolSizing(...)` / `UpdateClusterConnectionPoolSizing(...)` | `TryUpdateFixedConnectionPoolSizing(...)` / `TryUpdateClusterConnectionPoolSizing(...)` |
+| Client `UpdateLoadBalancing(...)` / `UpdateEndpointSelector(...)` | `TryUpdateLoadBalancing(...)` / `TryUpdateEndpointSelector(...)`；可用 `TryGetEndpointSelectionPolicySnapshot` 探测并读取。 |
+
+需要读取旧 Client 的 `GetReconnectPolicy`、`GetHeartbeatConfigurationSnapshot`、
+`GetRequestTimeoutPolicySnapshot`、`GetRetryPolicySnapshot`、`GetEndpointAdmissionPolicySnapshot`
+或 `GetCircuitBreakerPolicySnapshot`，可分别检测 `ISharpLinkClientReconnectControl`、
+`ISharpLinkClientHeartbeatControl`、`ISharpLinkClientRequestTimeoutControl`、`ISharpLinkClientRetryControl`、
+`ISharpLinkClientEndpointAdmissionControl`、`ISharpLinkClientCircuitBreakerControl` 后调用同名读取。
+Server 的 `DesiredSession` 在 `ISharpLinkServerDesiredSessionControl` 上可读。
+
+```csharp
+// 引用 SharpLink.Client；client 可是内建或显式支持心跳控制的外部实现。
+var update = client.TryUpdateHeartbeat(TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(12));
+if (!update.Succeeded)
+    Console.WriteLine(update.FailureCode);
+```
+
+未提供可选能力时，写入返回 `UnsupportedByImplementation`，不试探旧 throwing 成员。
+3.0 的 typed 拦截器注册表用 `TryGetTypedInterceptors(out var registry)` 发现已有实例，
+装饰器可转发而不构造新 registry。版本库存和版本协调不同：两端的
+`VersionInventoryExtensions` / `VersionCoordinationExtensions` 要求真实内建端点。
+本地库存、连接与 peer 列表只读取本地状态；远端库存查询绑定确切物理会话，跨端协商还需
+对应参与 token 与 wire 交互。包装器应该使用真实内层端点，而不是伪造 token 或推断会话。
+
+连接的 desired session 配置与实际协商分别报告；发布成功不等于已有 Session 已应用。
+主动换代使用 [session-refresh](session-refresh.md) 的有界流程，检查 Ready/retirement。
+完整结果语义见 [control-plane-results](control-plane-results.md)。
 
 ## RuntimeContext、Catalog 与释放所有权
 
@@ -220,10 +354,10 @@ Catalog 保留弱引用不代表应用引用已经释放。详见 [边界 ADR](a
 - 每个运行时 NuGet 包包含与主程序集同名的 XML IntelliSense 文件。
 - 旧 `audit-*`、`migration-0.x.*`、`performance-0.x.*` 是开发过程证据，不是 2.0 用户契约，已由当前主题文档、CHANGELOG、测试和最终性能基线替代。
 
-## 升级清单
+## 当前 3.0 升级清单
 
-1. 统一 SDK、Generator、Abstractions、Runtime、Client、Server、Hosting 和 serializer adapter 为 2.0；同一进程不混装 1.1.x。
-2. 清理所有契约、服务和插件项目的旧 `bin/obj`，重新生成 API 4，并把 Generator diagnostics 当错误处理。
+1. 统一 SDK（含 Generator）、Abstractions、Runtime、Client、Server、Hosting 和 serializer adapter 为匹配的 3.0；同一进程不混装旧 major。
+2. 清理所有契约、服务和插件项目的旧 `bin/obj`，重新生成 API 5，并核对当前 owner-bound ABI identity；把 Generator diagnostics 当错误处理。
 3. 为每个 Client 和 MultiCluster builder 显式选择 `UseRequestTimeout()`、`UseRequestTimeout(timeout)` 或 `DisableRequestTimeout()`；不要依赖旧的隐式 30 秒 fallback。
 4. 为所有没有 token 的 RPC 显式确认 `[NonCancellable]` 是否合理。
 5. 验证 DTO field id、required/nullability 和 custom Codec wire identity。
@@ -233,4 +367,4 @@ Catalog 保留弱引用不代表应用引用已经释放。详见 [边界 ADR](a
 9. 若使用动态模块，验证替换期间旧调用排空与 ALC 最终回收。
 10. 对实际发布入口执行包含五种调用形态的 NativeAOT smoke（若适用）、PackageSmoke 和固定负载基线。
 
-Protocol v2 的当前 wire 定义见 [protocol-v2.md](protocol-v2.md)。Generated ABI（API 4）与 Protocol v2 minor 是独立版本轴；2.0 的 wire lifetime baseline 是 minor-4 `TimeBudget`。pre-2.0 跨版本互操作不在本版本发布门禁范围内。
+Protocol v2 的当前 wire 定义见 [protocol-v2.md](protocol-v2.md)。当前 Generated ABI（API 5）与 Protocol v2 minor 5 是独立版本轴；3.0 发布门禁验证当前包互操作与正确拒绝，不增加 2.0.3 跨 major 兼容承诺。

@@ -7,7 +7,7 @@ public partial class TransportConnectionIntegrationTests
     {
         using var cts = new CancellationTokenSource();
         var serverBuilder = SharpLinkServerBuilder.Create()
-            .UseTcp(0, IPAddress.Loopback.ToString())
+            .UseTcp(0, IPAddress.Loopback)
 
             .UseAuthenticator(CreateServerAuthenticator(static message => message == "expected-token"
                 ? SharpLinkAuthenticationResult.Success
@@ -40,8 +40,8 @@ public partial class TransportConnectionIntegrationTests
         try
         {
             await client.ConnectAsync(cts.Token);
-            Ensure(client.State == SharpLinkConnectionState.Ready, "custom authenticator should connect");
-            var svc = client.Get<IConnectionBehaviorService>();
+            Ensure(client.ClusterState == SharpLinkClusterState.Ready, "custom authenticator should connect");
+            var svc = await PrepareServiceAsync(client, cts.Token);
             Ensure(await svc.PingAsync(12) == 13, "custom authenticator ping");
         }
         finally
@@ -58,7 +58,7 @@ public partial class TransportConnectionIntegrationTests
     {
         using var cts = new CancellationTokenSource();
         var serverBuilder = SharpLinkServerBuilder.Create()
-            .UseTcp(0, IPAddress.Loopback.ToString())
+            .UseTcp(0, IPAddress.Loopback)
 
             .UseAuthenticator(CreateServerAuthenticator(static message => message == "expected-token"
                 ? SharpLinkAuthenticationResult.Success
@@ -109,7 +109,7 @@ public partial class TransportConnectionIntegrationTests
     {
         using var cts = new CancellationTokenSource();
         var serverBuilder = SharpLinkServerBuilder.Create()
-            .UseTcp(0, IPAddress.Loopback.ToString())
+            .UseTcp(0, IPAddress.Loopback)
 
             .UseAuthenticator(CreateServerAuthenticator(static message => message == "expected-token"
                 ? SharpLinkAuthenticationResult.Success
@@ -163,7 +163,7 @@ public partial class TransportConnectionIntegrationTests
     {
         using var cts = new CancellationTokenSource();
         var serverBuilder = SharpLinkServerBuilder.Create()
-            .UseTcp(0, IPAddress.Loopback.ToString())
+            .UseTcp(0, IPAddress.Loopback)
             .UseAuthenticator(SharpLinkAuthenticator.CreateServer(static (_, _) => ValueTask.FromResult(
                 new SharpLinkAuthenticationResult(
                     IsAuthenticated: true,
@@ -202,7 +202,7 @@ public partial class TransportConnectionIntegrationTests
     {
         using var cts = new CancellationTokenSource();
         var serverBuilder = SharpLinkServerBuilder.Create()
-            .UseTcp(0, IPAddress.Loopback.ToString())
+            .UseTcp(0, IPAddress.Loopback)
             .UseAuthenticator(SharpLinkAuthenticator.CreateServer(static (_, _) => ValueTask.FromResult(
                 new SharpLinkAuthenticationResult(
                     IsAuthenticated: false,
@@ -241,7 +241,7 @@ public partial class TransportConnectionIntegrationTests
     {
         using var cts = new CancellationTokenSource();
         var serverBuilder = SharpLinkServerBuilder.Create()
-            .UseTcp(0, IPAddress.Loopback.ToString())
+            .UseTcp(0, IPAddress.Loopback)
 
             .UseAuthenticator(SharpLinkAuthenticator.CreateServer(static (_, _) => ValueTask.FromResult(
                 SharpLinkAuthenticationResult.Authenticate(
@@ -279,7 +279,7 @@ public partial class TransportConnectionIntegrationTests
         const int maxAuthenticationBytes = 32;
         using var cts = new CancellationTokenSource();
         var serverBuilder = SharpLinkServerBuilder.Create()
-            .UseTcp(0, IPAddress.Loopback.ToString())
+            .UseTcp(0, IPAddress.Loopback)
 
             .UseProtocol(static options => options.MaxMetadataBytes = maxAuthenticationBytes);
 
@@ -316,7 +316,7 @@ public partial class TransportConnectionIntegrationTests
         var expiresAt = new DateTimeOffset(2030, 4, 19, 12, 34, 56, TimeSpan.Zero);
         using var cts = new CancellationTokenSource();
         var serverBuilder = SharpLinkServerBuilder.Create()
-            .UseTcp(0, IPAddress.Loopback.ToString())
+            .UseTcp(0, IPAddress.Loopback)
 
             .UseAuthenticator(CreateServerAuthenticator(static message => message == "expected-token"
                 ? SharpLinkAuthenticationResult.Authenticate(
@@ -358,8 +358,8 @@ public partial class TransportConnectionIntegrationTests
         try
         {
             await client.ConnectAsync(cts.Token);
-            Ensure(client.State == SharpLinkConnectionState.Ready, "structured authenticator should connect");
-            var svc = client.Get<IConnectionBehaviorService>();
+            Ensure(client.ClusterState == SharpLinkClusterState.Ready, "structured authenticator should connect");
+            var svc = await PrepareServiceAsync(client, cts.Token);
             Ensure(await svc.GetAuthenticationSummaryAsync() == "user-42|admin", "authentication context should flow into service");
             Ensure(
                 await svc.GetAuthenticationDetailsAsync() == $"tenant-a|True|True|{expiresAt:O}",
@@ -379,7 +379,7 @@ public partial class TransportConnectionIntegrationTests
     {
         using var cts = new CancellationTokenSource();
         var serverBuilder = SharpLinkServerBuilder.Create()
-            .UseTcp(0, IPAddress.Loopback.ToString())
+            .UseTcp(0, IPAddress.Loopback)
 
             .UseAuthenticator(CreateServerAuthenticator(static token =>
                 SharpLinkAuthenticationResult.Authenticate(
@@ -410,8 +410,8 @@ public partial class TransportConnectionIntegrationTests
             await Task.WhenAll(
                 firstClient.ConnectAsync(cts.Token).AsTask(),
                 secondClient.ConnectAsync(cts.Token).AsTask());
-            var firstService = firstClient.Get<IConnectionBehaviorService>();
-            var secondService = secondClient.Get<IConnectionBehaviorService>();
+            var firstService = await PrepareServiceAsync(firstClient, cts.Token);
+            var secondService = await PrepareServiceAsync(secondClient, cts.Token);
             var calls = new Task<string>[200];
             for (var index = 0; index < calls.Length; index += 2)
             {
@@ -442,7 +442,7 @@ public partial class TransportConnectionIntegrationTests
         var expiresAt = new DateTimeOffset(2030, 4, 19, 12, 34, 56, TimeSpan.Zero);
         using var cts = new CancellationTokenSource();
         var serverBuilder = SharpLinkServerBuilder.Create()
-            .UseTcp(0, IPAddress.Loopback.ToString())
+            .UseTcp(0, IPAddress.Loopback)
 
             .UseAuthenticator(CreateServerAuthenticator(static message => message == "expected-token"
                 ? SharpLinkAuthenticationResult.Authenticate(
@@ -484,8 +484,8 @@ public partial class TransportConnectionIntegrationTests
         try
         {
             await client.ConnectAsync(cts.Token);
-            Ensure(client.State == SharpLinkConnectionState.Ready, "authorization guard client should connect");
-            var svc = client.Get<IConnectionBehaviorService>();
+            Ensure(client.ClusterState == SharpLinkClusterState.Ready, "authorization guard client should connect");
+            var svc = await PrepareServiceAsync(client, cts.Token);
 
             await EnsureThrowsSharpLink(
                 svc.RequireScopeAsync("rpc.write").AsTask(),

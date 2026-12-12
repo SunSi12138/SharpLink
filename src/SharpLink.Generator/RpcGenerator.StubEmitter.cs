@@ -39,126 +39,73 @@ public partial class RpcGenerator
         RpcInterfaceModel model,
         IReadOnlyDictionary<string, string> concreteCodecTypes)
     {
-        var noReturnMethods = model.Methods.Where(m => m.IsVoid || m.IsStreamReturn).ToArray();
-        var responseMethods = model.Methods.Where(m => !m.IsVoid && !m.IsStreamReturn).ToArray();
-
         sb.AppendLine($"    public long InterfaceHash => {model.Hash}L;");
         AppendStubCodecFieldsAndConstructor(sb, model, concreteCodecTypes);
         AppendSizeFieldsByType(sb, model.Methods);
-        AppendCancellationSupport(sb, model.Methods);
-        AppendMethodDescriptors(sb, model);
-        AppendStubResponseAwaitHelpers(sb, responseMethods);
-        sb.AppendLine($$"""
+        AppendPreparedMethods(sb, model);
+        AppendStubResponseAwaitHelpers(sb, model.Methods.Where(StubWritesResponse), concreteCodecTypes);
+        if (model.Methods.Any(method => CanPoolClientStreamStubResult(method, concreteCodecTypes)))
+            sb.AppendLine("""
+                    private static class __ClientStreamResultLifetime<TResult>
+                    {
+                        internal static readonly bool Poolable = !typeof(__ClientStreamResultLifetime<TResult>).IsCollectible;
+                    }
+
+                """);
+        if (model.Methods.Any(method => CanPoolUnaryStubResult(method, concreteCodecTypes)))
+            AppendPooledUnaryStubResult(sb);
+        sb.AppendLine("""
                             private static void __ValidateResponse<T>(T result, bool responseNullable)
                             {
                                 if (!responseNullable && default(T) is null && result is null)
                                     throw new SharpLinkException(SharpLinkErrorCode.Internal, "A non-nullable RPC response was null.");
                             }
 
-                            private static async ValueTask __AwaitTaskIgnoreAsync<T>(Task<T> task)
-                            {
-                                _ = await task.ConfigureAwait(false);
-                            }
-
-                            private static async ValueTask __AwaitValueTaskIgnoreAsync<T>(ValueTask<T> task)
-                            {
-                                _ = await task.ConfigureAwait(false);
-                            }
-
-                            public ValueTask InvokeNoReturnAsync(object service, IRpcGeneratedServerBridge bridge, long methodHash, long requestId, ReadOnlySequence<byte> args)
-                                => InvokeNoReturnCoreAsync(service, bridge, methodHash, requestId, args, CancellationToken.None);
-
-                            public ValueTask InvokeNoReturnCancellableAsync(object service, IRpcGeneratedServerBridge bridge, long methodHash, long requestId, ReadOnlySequence<byte> args, CancellationToken cancellationToken)
-                                => InvokeNoReturnCoreAsync(service, bridge, methodHash, requestId, args, cancellationToken);
-
-                            private ValueTask InvokeNoReturnCoreAsync(object service, IRpcGeneratedServerBridge bridge, long methodHash, long requestId, ReadOnlySequence<byte> args, CancellationToken cancellationToken)
-                            {
-                                var impl = ({{model.FullName}})service;
-                                var reader = new SequenceReader<byte>(args);
                         """);
-
-        if (noReturnMethods.Length == 0)
-        {
-            sb.AppendLine("""
-                                throw new SharpLinkException(SharpLinkErrorCode.Unimplemented, "Method is not implemented.");
-                            }
-""");
-        }
-        else
-        {
-            var needsCompletedReturn = noReturnMethods.Any(static m => !m.IsStreamReturn);
-            sb.AppendLine("""
-        switch (methodHash)
-        {
-""");
-            AppendStubDispatchCases(sb, noReturnMethods, model.Hash, writeResponse: false);
-            sb.AppendLine("            default: throw new SharpLinkException(SharpLinkErrorCode.Unimplemented, \"Method is not implemented.\");");
-            sb.AppendLine("        }");
-            if (needsCompletedReturn)
-                sb.AppendLine("        return ValueTask.CompletedTask;");
-            sb.AppendLine("    }");
-        }
-
-        sb.AppendLine($$"""
-                            public ValueTask InvokeAsync(object service, IRpcGeneratedServerBridge bridge, long methodHash, long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte> output)
-                                => InvokeCoreAsync(service, bridge, methodHash, requestId, args, output, CancellationToken.None);
-
-                            public ValueTask InvokeCancellableAsync(object service, IRpcGeneratedServerBridge bridge, long methodHash, long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte> output, CancellationToken cancellationToken)
-                                => InvokeCoreAsync(service, bridge, methodHash, requestId, args, output, cancellationToken);
-
-                            private ValueTask InvokeCoreAsync(object service, IRpcGeneratedServerBridge bridge, long methodHash, long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte> output, CancellationToken cancellationToken)
-                            {
-                                var impl = ({{model.FullName}})service;
-                                var reader = new SequenceReader<byte>(args);
-                        """);
-
-        if (responseMethods.Length == 0)
-        {
-            sb.AppendLine("""
-                                throw new SharpLinkException(SharpLinkErrorCode.Unimplemented, "Method is not implemented.");
-                            }
-""");
-        }
-        else
-        {
-            sb.AppendLine("""
-        switch (methodHash)
-        {
-""");
-            AppendStubDispatchCases(sb, responseMethods, model.Hash, writeResponse: true);
-            sb.AppendLine("            default: throw new SharpLinkException(SharpLinkErrorCode.Unimplemented, \"Method is not implemented.\");");
-            sb.AppendLine("        }");
-            sb.AppendLine("        return ValueTask.CompletedTask;");
-            sb.AppendLine("    }");
-        }
-
+        AppendStubExecutionBodies(sb, model, concreteCodecTypes);
     }
+
+    private static bool StubWritesResponse(RpcMethodModel method)
+        => !method.IsVoid && !method.IsStreamReturn;
+
+    private static bool CanPoolClientStreamStubResult(
+        RpcMethodModel method, IReadOnlyDictionary<string, string> concreteCodecTypes)
+        => StubWritesResponse(method) && method.ReturnsValueTask && !method.IsOneWay &&
+           method.Parameters.Count(static parameter => parameter.IsStream) == 1 &&
+           !concreteCodecTypes.ContainsKey(GetResponseCodecLookupType(method));
 
     private static void AppendStubResponseAwaitHelpers(
         StringBuilder sb,
-        IEnumerable<RpcMethodModel> methods)
+        IEnumerable<RpcMethodModel> methods,
+        IReadOnlyDictionary<string, string> concreteCodecTypes)
     {
         foreach (var method in methods)
         {
-            var suffix = GetMethodSuffix(method);
-            var responseType = GetResponseType(method);
-            var responseNullable = method.ResponseNullable ? "true" : "false";
-            var codecField = GetStubResponseCodecField(method);
-            if (method.ReturnsValueTask)
-            {
-                sb.AppendLine($"    private async ValueTask __AwaitValueTaskResultAsync_{suffix}(ValueTask<{responseType}> task, IBufferWriter<byte> output)");
-            }
-            else
-            {
-                sb.AppendLine($"    private async ValueTask __AwaitTaskResultAsync_{suffix}(Task<{responseType}> task, IBufferWriter<byte> output)");
-            }
-            sb.AppendLine("    {");
-            sb.AppendLine("        var result = await task.ConfigureAwait(false);");
-            sb.AppendLine($"        __ValidateResponse(result, {responseNullable});");
-            sb.AppendLine($"        {codecField}.Serialize(result!, output);");
-            sb.AppendLine("    }");
-            sb.AppendLine();
+            AppendStubResponseAwaitHelper(sb, method, pooled: false);
+            if (!method.ReturnsValueTask)
+                AppendStubResponseAwaitHelper(sb, method, pooled: false, unaryProjection: true);
+            if (CanPoolClientStreamStubResult(method, concreteCodecTypes))
+                AppendStubResponseAwaitHelper(sb, method, pooled: true);
         }
+    }
+
+    private static void AppendStubResponseAwaitHelper(StringBuilder sb, RpcMethodModel method, bool pooled,
+        bool unaryProjection = false)
+    {
+        var suffix = GetMethodSuffix(method);
+        var responseType = GetResponseType(method);
+        var codecField = GetStubResponseCodecField(method);
+        var task = method.ReturnsValueTask || unaryProjection ? "ValueTask" : "Task";
+        var name = pooled ? "__AwaitPooledClientStreamResultAsync" : $"__Await{task}ResultAsync";
+        if (pooled)
+            sb.AppendLine("    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]");
+        sb.AppendLine($"    private async ValueTask {name}_{suffix}({task}<{responseType}> task, IBufferWriter<byte> output, bool responseNullable)");
+        sb.AppendLine("    {");
+        sb.AppendLine("        var result = await task.ConfigureAwait(false);");
+        sb.AppendLine("        __ValidateResponse(result, responseNullable);");
+        sb.AppendLine($"        {codecField}.Serialize(result!, output);");
+        sb.AppendLine("    }");
+        sb.AppendLine();
     }
 
     private static void AppendStubCodecFieldsAndConstructor(
@@ -178,7 +125,7 @@ public partial class RpcGenerator
                 }
                 else if (parameter is
                 {
-                    IsCancellationToken: false,
+                    IsControl: false,
                     IsBlittable: false
                 })
                 {
@@ -210,7 +157,7 @@ public partial class RpcGenerator
                 }
                 else if (parameter is
                 {
-                    IsCancellationToken: false,
+                    IsControl: false,
                     IsBlittable: false
                 })
                 {
@@ -234,74 +181,64 @@ public partial class RpcGenerator
     private static string GetStubResponseCodecField(RpcMethodModel method)
         => $"__responseCodec_{GetMethodSuffix(method)}";
 
-    private static void AppendCancellationSupport(StringBuilder sb, EquatableArray<RpcMethodModel> methods)
+    private static bool StubSupportsCancellation(RpcMethodModel method)
+        => method.HasCancellationToken || method.IsStreamReturn ||
+           method.Parameters.Any(static parameter => parameter.IsStream);
+
+    private static string GetMethodDescriptorExpression(RpcInterfaceModel model, RpcMethodModel method)
     {
-        var cancellableMethods = methods
-            .Where(static method => method.HasCancellationToken ||
-                                    method.IsStreamReturn ||
-                                    method.Parameters.Any(static parameter => parameter.IsStream))
-            .ToArray();
-
-        if (cancellableMethods.Length == 0)
-        {
-            sb.AppendLine("    public bool SupportsCancellation(long methodHash) => false;");
-            return;
-        }
-
-        sb.AppendLine("    public bool SupportsCancellation(long methodHash)");
-        sb.AppendLine("        => methodHash switch");
-        sb.AppendLine("        {");
-        foreach (var method in cancellableMethods)
-            sb.AppendLine($"            {method.Hash}L => true,");
-        sb.AppendLine("            _ => false");
-        sb.AppendLine("        };");
+        var kind = GetMethodKind(method);
+        var hasPayloadResponse = !method.IsOneWay && !method.IsVoid;
+        var clientStreamCount = method.Parameters.Count(static parameter => parameter.IsStream);
+        var methodTimeout = method.TimeoutTicks is { } ticks
+            ? $"TimeSpan.FromTicks({ticks.ToString(InvariantCulture)}L)"
+            : "null";
+        return $"new RpcMethodDescriptor({model.Hash}L, {method.Hash}L, RpcMethodKind.{kind}, {(hasPayloadResponse ? "true" : "false")}, {(clientStreamCount != 0 ? "true" : "false")}, {(method.HasTimeoutAttribute ? "true" : "false")}, {methodTimeout}, {(method.IsIdempotent ? "true" : "false")}, {clientStreamCount}, {(method.ResponseNullable ? "true" : "false")}) {{ SupportsCancellation = {(StubSupportsCancellation(method) ? "true" : "false")} }}";
     }
 
-    private static void AppendMethodDescriptors(StringBuilder sb, RpcInterfaceModel model)
+    private static void AppendPreparedMethods(StringBuilder sb, RpcInterfaceModel model)
     {
-        sb.AppendLine("    public bool TryGetMethodDescriptor(long methodHash, out RpcMethodDescriptor descriptor)");
+        sb.AppendLine("    public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)");
         sb.AppendLine("    {");
-        sb.AppendLine("        switch (methodHash)");
+        sb.AppendLine("        switch (methodId)");
         sb.AppendLine("        {");
         foreach (var method in model.Methods)
         {
-            var kind = GetMethodKind(method);
-            var hasPayloadResponse = !method.IsOneWay && !method.IsVoid;
-            var clientStreamCount = method.Parameters.Count(static parameter => parameter.IsStream);
-            var hasClientStreams = clientStreamCount != 0;
-            var methodTimeout = method.TimeoutTicks is { } ticks
-                ? $"TimeSpan.FromTicks({ticks.ToString(InvariantCulture)}L)"
-                : "null";
             sb.AppendLine($"            case {method.Hash}L:");
-            sb.AppendLine($"                descriptor = new RpcMethodDescriptor({model.Hash}L, {method.Hash}L, RpcMethodKind.{kind}, {(hasPayloadResponse ? "true" : "false")}, {(hasClientStreams ? "true" : "false")}, {(method.HasTimeoutAttribute ? "true" : "false")}, {methodTimeout}, {(method.IsIdempotent ? "true" : "false")}, {clientStreamCount}, {(method.ResponseNullable ? "true" : "false")});");
+            var demand = GetMethodKind(method) != "Unary"
+                ? " { SupportsUnaryInterception = true }" :
+                method.Parameters.Any(p => p.IsCallContextValue)
+                    ? " { CanOmitCallContext = true, UsesCallContextValue = true, SupportsUnaryInterception = true }" :
+                method.Parameters.Any(p => p.IsCallContext && !p.IsParentDeadline) ? " { SupportsUnaryInterception = true }" :
+                    " { CanOmitCallContext = true, SupportsUnaryInterception = true }";
+            sb.AppendLine($"                method = new({GetMethodDescriptorExpression(model, method)}, __Invoke_{GetMethodSuffix(method)}){demand};");
             sb.AppendLine("                return true;");
         }
-        sb.AppendLine("            default:");
-        sb.AppendLine("                descriptor = default;");
-        sb.AppendLine("                return false;");
+        sb.AppendLine("            default: method = default; return false;");
         sb.AppendLine("        }");
         sb.AppendLine("    }");
     }
 
-    private static void AppendStubDispatchCases(
+    private static void AppendStubExecutionBodies(
         StringBuilder sb,
-        IEnumerable<RpcMethodModel> methods,
-        long interfaceHash,
-        bool writeResponse)
+        RpcInterfaceModel model,
+        IReadOnlyDictionary<string, string> concreteCodecTypes)
     {
-        foreach (var method in methods)
+        foreach (var method in model.Methods)
         {
-            sb.AppendLine($"            case {method.Hash}L:");
-            sb.AppendLine("            {");
+            sb.AppendLine($"    private ValueTask __Invoke_{GetMethodSuffix(method)}(object service, IRpcGeneratedServerBridge bridge, in RpcMethodDescriptor method, long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)");
+            sb.AppendLine("    {");
+            sb.AppendLine($"                var impl = ({model.FullName})service;");
+            sb.AppendLine("                var reader = new SequenceReader<byte>(args);");
             var indexedParameters = method.Parameters
                 .Select(static (parameter, index) => (Parameter: parameter, Index: index))
                 .ToArray();
             var streamParams = indexedParameters.Where(static item => item.Parameter.IsStream).ToArray();
-            var blittableParams = method.Parameters.Where(p => !p.IsStream && p is { IsCancellationToken: false, IsBlittable: true }).ToList();
+            var blittableParams = method.Parameters.Where(p => !p.IsStream && p is { IsControl: false, IsBlittable: true }).ToList();
             var complexParams = indexedParameters.Where(static item =>
                 !item.Parameter.IsStream && item.Parameter is
                 {
-                    IsCancellationToken: false,
+                    IsControl: false,
                     IsBlittable: false
                 }).ToArray();
             var streamId = 1;
@@ -370,18 +307,30 @@ public partial class RpcGenerator
             foreach (var item in streamParams)
             {
                 var p = item.Parameter;
-                sb.AppendLine($"                stream_{p.Name} = bridge.CreateInboundStream(requestId, (ushort){streamId}, {GetStubParameterCodecField(method, item.Index)}, {(p.PayloadNullable ? "true" : "false")}, cancellationToken);");
+                sb.AppendLine($"                stream_{p.Name} = bridge.CreateInboundStream(requestId, (ushort){streamId}, {GetStubParameterCodecField(method, item.Index)}, {(p.PayloadNullable ? "true" : "false")}, cancellationToken, entryDeadline.Snapshot);");
                 streamId++;
             }
 
             sb.AppendLine("                bridge.EnsureUserCodeEntry(requestId);");
-            var callArgs = string.Join(", ", method.Parameters.Select(p => p.IsStream ? $"stream_{p.Name}" : $"arg_{p.Name}"));
+            sb.AppendLine("                entryDeadline.ThrowIfExpired();");
+            foreach (var p in method.Parameters.Where(p => p.IsCallContext))
+                if (p.IsParentDeadline)
+                    sb.AppendLine($"                arg_{p.Name} = default;");
+                else if (p.IsCallContextValue)
+                    sb.AppendLine($"                arg_{p.Name} = entryDeadline.GetCallContextValue();");
+                else
+                    sb.AppendLine($"                arg_{p.Name} = entryDeadline.Snapshot ?? throw new global::System.InvalidOperationException(\"The server did not supply a call context.\");");
+            var callArgs = string.Join(", ", method.Parameters.Select(p => p.IsStream
+                ? $"entryDeadline.InterceptRequestMessages(stream_{p.Name}, in method, cancellationToken, {(p.PayloadNullable ? "true" : "false")})"
+                : $"arg_{p.Name}"));
             var callLine = $"impl.{EscapeIdentifier(method.Name)}({callArgs})";
+            AppendStubUnaryInterception(sb, method, concreteCodecTypes);
 
             if (method.IsStreamReturn)
             {
                 sb.AppendLine($"                var resultStream = {callLine};");
-                sb.AppendLine($"                return bridge.PumpOutboundStreamAsync(requestId, 0, resultStream, {GetStubResponseCodecField(method)}, {(method.ResponseNullable ? "true" : "false")}, {interfaceHash}L, {method.Hash}L, cancellationToken);");
+                sb.AppendLine("                resultStream = entryDeadline.InterceptResponseMessages(resultStream, in method, cancellationToken);");
+                sb.AppendLine($"                return bridge.PumpOutboundStreamAsync(requestId, 0, resultStream, {GetStubResponseCodecField(method)}, method, cancellationToken, entryDeadline.Snapshot);");
             }
             else if (method.IsVoid)
             {
@@ -390,6 +339,8 @@ public partial class RpcGenerator
                     sb.AppendLine($"                var pending = {callLine};");
                     sb.AppendLine("                if (!pending.IsCompletedSuccessfully)");
                     sb.AppendLine("                    return pending;");
+                    // A completed IValueTaskSource-backed ValueTask still owns a GetResult call.
+                    sb.AppendLine("                pending.GetAwaiter().GetResult();");
                 }
                 else
                 {
@@ -405,14 +356,24 @@ public partial class RpcGenerator
                     sb.AppendLine($"                var pending = {callLine};");
                     sb.AppendLine("                if (pending.IsCompletedSuccessfully)");
                     sb.AppendLine("                {");
-                    if (writeResponse)
-                        AppendStubCompletedResponse(sb, method, "pending.Result");
+                    AppendStubCompletedResponse(sb, method, "pending.Result");
                     sb.AppendLine("                }");
                     sb.AppendLine("                else");
                     sb.AppendLine("                {");
-                    sb.AppendLine(writeResponse
-                        ? $"                    return __AwaitValueTaskResultAsync_{GetMethodSuffix(method)}(pending, output);"
-                        : "                    return __AwaitValueTaskIgnoreAsync(pending);");
+                    if (CanPoolUnaryStubResult(method, concreteCodecTypes))
+                    {
+                        var pool = $"__UnaryResultPool<{GetResponseType(method)}>";
+                        sb.AppendLine($"                    if ({pool}.Enabled)");
+                        sb.AppendLine($"                        return {pool}.WriteAsync(pending, {GetStubResponseCodecField(method)}, output!, method.ResponseNullable);");
+                    }
+                    else if (CanPoolClientStreamStubResult(method, concreteCodecTypes))
+                    {
+                        // Generated input cleanup awaits this writer once, even after logical
+                        // cancellation. Do not pool a stub or TResult from a collectible module.
+                        sb.AppendLine($"                    if (__ClientStreamResultLifetime<{GetResponseType(method)}>.Poolable)");
+                        sb.AppendLine($"                        return __AwaitPooledClientStreamResultAsync_{GetMethodSuffix(method)}(pending, output!, method.ResponseNullable);");
+                    }
+                    sb.AppendLine($"                    return __AwaitValueTaskResultAsync_{GetMethodSuffix(method)}(pending, output!, method.ResponseNullable);");
                     sb.AppendLine("                }");
                 }
                 else
@@ -420,21 +381,19 @@ public partial class RpcGenerator
                     sb.AppendLine($"                var pending = {callLine};");
                     sb.AppendLine("                if (pending.IsCompletedSuccessfully)");
                     sb.AppendLine("                {");
-                    if (writeResponse)
-                        AppendStubCompletedResponse(sb, method, "pending.GetAwaiter().GetResult()");
+                    AppendStubCompletedResponse(sb, method, "pending.GetAwaiter().GetResult()");
                     sb.AppendLine("                }");
                     sb.AppendLine("                else");
                     sb.AppendLine("                {");
-                    sb.AppendLine(writeResponse
-                        ? $"                    return __AwaitTaskResultAsync_{GetMethodSuffix(method)}(pending, output);"
-                        : "                    return __AwaitTaskIgnoreAsync(pending);");
+                    sb.AppendLine($"                    return __AwaitTaskResultAsync_{GetMethodSuffix(method)}(pending, output!, method.ResponseNullable);");
                     sb.AppendLine("                }");
                 }
             }
 
             if (!method.IsStreamReturn)
-                sb.AppendLine("                break;");
-            sb.AppendLine("            }");
+                sb.AppendLine("                return ValueTask.CompletedTask;");
+            sb.AppendLine("    }");
+            AppendStubUnaryTerminal(sb, model, method);
         }
     }
 
@@ -444,15 +403,15 @@ public partial class RpcGenerator
         string resultExpression)
     {
         sb.AppendLine($"                    var result = {resultExpression};");
-        sb.AppendLine($"                    __ValidateResponse(result, {(method.ResponseNullable ? "true" : "false")});");
-        sb.AppendLine($"                    {GetStubResponseCodecField(method)}.Serialize(result!, output);");
+        sb.AppendLine("                    __ValidateResponse(result, method.ResponseNullable);");
+        sb.AppendLine($"                    {GetStubResponseCodecField(method)}.Serialize(result!, output!);");
     }
 
     private static void AppendSizeFieldsByType(StringBuilder sb, EquatableArray<RpcMethodModel> methods)
     {
         var blittableTypes = methods
             .SelectMany(m => m.Parameters)
-            .Where(p => !p.IsStream && p is { IsCancellationToken: false, IsBlittable: true })
+            .Where(p => !p.IsStream && p is { IsControl: false, IsBlittable: true })
             .Select(p => p.Type)
             .Distinct()
             .ToArray();

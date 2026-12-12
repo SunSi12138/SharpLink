@@ -13,7 +13,7 @@ public class ServerInterceptorDeadlineReentryTests
         var second = new CountingServerInterceptor();
         using var serverCancellation = new CancellationTokenSource();
         var serverBuilder = SharpLinkServerBuilder.Create()
-            .UseTcp(0, IPAddress.Loopback.ToString())
+            .UseTcp(0, IPAddress.Loopback)
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2))
             .AddInterceptor(first)
             .AddInterceptor(second);
@@ -31,9 +31,8 @@ public class ServerInterceptorDeadlineReentryTests
         try
         {
             await client.ConnectAsync(serverCancellation.Token);
-            var call = client.Get<IInterceptorTestService>()
-                .DescribeNumberAsync(41)
-                .AsTask();
+            var service = await client.PrepareTestServiceAsync<IInterceptorTestService>();
+            var call = service.DescribeNumberAsync(41).AsTask();
 
             await first.Entered.WaitAsync(TimeSpan.FromSeconds(3));
             var failure = await CaptureSharpLinkException(call);

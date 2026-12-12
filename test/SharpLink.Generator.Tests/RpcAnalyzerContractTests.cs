@@ -220,8 +220,8 @@ public interface ISecondService : SharpLink.Sdk.IService
 
         var generated = RunGeneratorAndGetSources(source);
         var all = string.Join("\n", generated);
-        Ensure(all.Contains("__IFirstService_SharpLinkRequest_"), "first contract helper type");
-        Ensure(all.Contains("__ISecondService_SharpLinkRequest_"), "second contract helper type");
+        Ensure(all.Contains("public readonly struct IFirstService_Add_Int32_Int32"), "first contract request type");
+        Ensure(all.Contains("public readonly struct ISecondService_Add_Int32_Int32"), "second contract request type");
         return Task.CompletedTask;
     }
 

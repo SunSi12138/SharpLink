@@ -10,7 +10,9 @@ public class ProtocolV2NegotiatorTests
     public void ClientOfferShouldContainOnlyPolicyAndAuthenticationInputs()
     {
         var providers = Bindings("client-first", "client-second");
-        var policy = ProtocolV2Negotiator.CreateImplementedPolicy(
+        var policy = ProtocolV2NegotiationPolicy.Create(
+            ProtocolV2Constants.MinorVersion,
+            ProtocolV2Negotiator.AlwaysImplementedCapabilities | ProtocolV2Capabilities.Compression,
             8192,
             2048,
             4096,
@@ -178,6 +180,34 @@ public class ProtocolV2NegotiatorTests
 
             Ensure(failure.Code == SharpLinkErrorCode.Unimplemented,
                 $"unsupported required capability {capability} must have the stable Unimplemented classification");
+        }
+    }
+
+    [Test]
+    public void VersionPolicyDeferralRequiresBilateralNegotiation()
+    {
+        var current = ProtocolV2ContractManifestNegotiation.CreateImplementedPolicy(
+            8192, 2048, 4096, [], enableVersionCoordination: true);
+        var prior = CreatePolicy(current.SupportedCapabilities & ~ContractBindingWire.PolicyDeferralCapability);
+        var disabled = ProtocolV2ContractManifestNegotiation.CreateImplementedPolicy(
+            8192, 2048, 4096, [], enableVersionCoordination: false);
+
+        Check(current, current, coordination: true, deferral: true);
+        Check(current, prior, coordination: true, deferral: false);
+        Check(prior, current, coordination: true, deferral: false);
+        Check(current, disabled, coordination: false, deferral: false);
+        Check(disabled, current, coordination: false, deferral: false);
+
+        static void Check(ProtocolV2NegotiationPolicy clientPolicy, ProtocolV2NegotiationPolicy serverPolicy,
+            bool coordination, bool deferral)
+        {
+            var offer = ProtocolV2Negotiator.CreateClientOffer(clientPolicy, ProtocolV2Capabilities.None, default);
+            var server = ProtocolV2Negotiator.NegotiateServer(offer, serverPolicy);
+            var client = ProtocolV2Negotiator.ValidateServerResponse(offer, server.Response, clientPolicy);
+            Ensure(client.Capabilities == server.Options.Capabilities &&
+                   ((client.Capabilities & ContractBindingWire.CoordinationCapability) != 0) == coordination &&
+                   ((client.Capabilities & ContractBindingWire.PolicyDeferralCapability) != 0) == deferral,
+                "Ordinary compatibility remains, and Defer requires support at both endpoints.");
         }
     }
 

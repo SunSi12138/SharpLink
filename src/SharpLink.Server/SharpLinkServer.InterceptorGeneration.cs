@@ -30,8 +30,8 @@ internal sealed partial class SharpLinkServer
         private static async ValueTask InvokeTerminalAsync(SharpLinkServerInvocationContext context)
         {
             context.InterceptorTerminalReached = true;
-            var stub = context.InterceptorStub as IRpcStub
-                ?? throw new InvalidOperationException("The Server interceptor terminal stub is unavailable.");
+            var execute = context.InterceptorExecutor
+                ?? throw new InvalidOperationException("The Server interceptor terminal entry is unavailable.");
             var service = context.InterceptorService
                 ?? throw new InvalidOperationException("The Server interceptor terminal service is unavailable.");
             var generatedBridge = context.InterceptorGeneratedBridge as IRpcGeneratedServerBridge
@@ -42,18 +42,10 @@ internal sealed partial class SharpLinkServer
 
             try
             {
-                if (output is null)
-                {
-                    await stub.InvokeNoReturnCancellableAsync(
-                        service, generatedBridge, context.InterceptorMethodId, context.RequestId,
-                        context.InterceptorArguments, context.CancellationToken).ConfigureAwait(false);
-                }
-                else
-                {
-                    await stub.InvokeCancellableAsync(
-                        service, generatedBridge, context.InterceptorMethodId, context.RequestId,
-                        context.InterceptorArguments, output, context.CancellationToken).ConfigureAwait(false);
-                }
+                var method = context.Method;
+                var entry = new RpcGeneratedEntryDeadline(context, context.InterceptorTypedInterceptors);
+                await execute(service, generatedBridge, in method, context.RequestId, context.InterceptorArguments,
+                    output, context.CancellationToken, in entry).ConfigureAwait(false);
                 if (context.Status == SharpLinkInvocationStatus.Pending)
                     context.Status = SharpLinkInvocationStatus.Succeeded;
             }
@@ -78,7 +70,7 @@ internal sealed partial class SharpLinkServer
                 {
                     var generatedBridge = context.InterceptorGeneratedBridge as IRpcGeneratedServerBridge
                         ?? throw new InvalidOperationException("The Server interceptor generated bridge is unavailable.");
-                    generatedBridge.EnsureUserCodeEntry(context.RequestId);
+                    generatedBridge.EnsureUserCodeEntry(context.RequestId, context);
                     return interceptor.InvokeAsync(context, next);
                 }
                 catch (Exception exception)

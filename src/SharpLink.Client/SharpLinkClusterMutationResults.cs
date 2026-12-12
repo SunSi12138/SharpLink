@@ -18,7 +18,9 @@ public enum SharpLinkClusterMutationFailureCode
     /// <summary>The mutation would exceed a configured cluster or connection-budget limit.</summary>
     CapacityExceeded = 6,
     /// <summary>A replacement candidate could not become remotely available before publication.</summary>
-    CandidateUnavailable = 7
+    CandidateUnavailable = 7,
+    /// <summary>The client did not opt into runtime cluster-slot mutations.</summary>
+    UnsupportedByImplementation = 8
 }
 
 /// <summary>Reports whether a runtime cluster add was atomically published.</summary>

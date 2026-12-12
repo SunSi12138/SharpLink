@@ -4,7 +4,34 @@
 
 ## [Unreleased]
 
-## [2.0.4] - 2026-10-11
+### Fixed
+
+- Preserve client-stream snapshot and writer ownership when `ReleaseSnapshot` throws. Release each non-null snapshot once, return unpublished writers even if cleanup fails, and retain the original serialization or cancellation exception.
+
+- Fixed a deadline wait that could remain pending when the clock crossed its absolute deadline between sampling the remaining time and installing the relative timer delay. Task waits and deadline-limited retry backoff now claim an expiry observed immediately after arming, without requiring another timer tick.
+
+- Return credit for client-stream input that the server discards, including input arriving after admission rejects a call. Discarded compressed frames use the declared original length without running the decompressor.
+
+### Added
+
+- Client and Server now share [typed interceptors](doc/observability.md#全局强类型拦截器) for generated Unary, ACK, OneWay and streaming RPCs. Register hooks globally or by exact type. Regenerate contracts, proxies and stubs together for shared request types and stream message hooks. See the [migration guide](doc/migration.md#迁移拦截器).
+
+- Added native 3.0 contract inventory and coordinated assembly replacement. Eligible calls already executing stay on the old registration through physical completion; activated peers can use the replacement on the same connection. See [coordinating a service replacement](doc/coordinated-version-change.md).
+
+- Removed the legacy SDK type forwarders. The contract types and their `SharpLink.Sdk` namespace remain unchanged in `SharpLink.Abstractions`; rebuild against 3.0 and update any stored type names or reflection lookups that refer to the old SDK assembly identity.
+- Retired the draft `SharpLink.GenerationControl` package from the 3.0 shipping set. Use built-in version coordination for prepared connection routes; deployment-specific inventory contracts remain application-owned RPCs.
+
+### Changed
+
+- **3.0 breaking change:** Replaced ambient `SharpLinkCallContext.Current` with explicit server call values and optional outbound parent deadlines. [Migrate authorization, nested calls and custom channels](doc/migration.md#需要服务端调用上下文的方法要声明参数).
+
+- **3.0 breaking change:** Create a contract-bound proxy with `CreateProxy` and call `PrepareAsync` before RPCs; this replaces `Get`, `GetWithMetadata` and the unbound channel. Rebuild both peers and generated assemblies together for wire minor/floor 5/5 and generated API 5 (exact identity `sharplink-3.0-api5-prepared-contract-v1`). Discard unpublished builds before regenerating all contracts, services and plugins. See the [3.0 migration guide](doc/rpc-channel-3.0-migration.md).
+
+- Client-streaming and duplex calls start producing input after publishing the request, without waiting for a per-call acknowledgement. Input remains flow-controlled and the server still must admit the call before delivering input to the service.
+
+## 2.0.4 开发记录 - 2026-10-11
+
+此处保留开发时的版本号和记录日期，不代表正式发布。3.0 的迁移基线是 [2.0.3 正式版](https://github.com/SunSi12138/SharpLink/releases/tag/v2.0.3)，无需先升级到 2.0.4。
 
 ### Changed
 

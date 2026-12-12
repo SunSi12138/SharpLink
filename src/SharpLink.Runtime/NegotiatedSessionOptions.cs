@@ -50,7 +50,9 @@ internal static class RpcSessionProtocolRules
         ProtocolV2Capabilities.HealthCheck |
         ProtocolV2Capabilities.CancellationReason |
         ProtocolV2Capabilities.ContractManifest |
-        ProtocolV2Capabilities.SessionRefresh;
+        ProtocolV2Capabilities.SessionRefresh |
+        ContractBindingWire.CoordinationCapability | ContractBindingWire.TargetDeclarationCapability |
+        ContractBindingWire.OfferAdmissionCapability | ContractBindingWire.PolicyDeferralCapability;
 
     internal static bool IsFrameAllowed(
         RpcSessionProtocolPhase phase,
@@ -75,7 +77,10 @@ internal static class RpcSessionProtocolRules
                     ProtocolV2FrameType.ContractManifest or
                     ProtocolV2FrameType.ResponseCompressionPreferenceUpdate or
                     ProtocolV2FrameType.ResponseCompressionPreferenceAck or
-                    ProtocolV2FrameType.SessionRefreshRequested,
+                    ProtocolV2FrameType.SessionRefreshRequested or ContractBindingWire.Bind or ContractBindingWire.BindAck or
+                    ContractBindingWire.Release or ContractBindingWire.Invalidated or
+                    ContractBindingWire.OneWayInputRequest or ContractBindingWire.Coordination or ContractBindingWire.InventoryQuery or ContractBindingWire.InventoryReply or
+                    ContractBindingWire.TargetDeclaration or ContractBindingWire.TargetDeclarationReply,
             RpcSessionProtocolPhase.Draining =>
                 frameType is ProtocolV2FrameType.Ping or
                     ProtocolV2FrameType.Pong or
@@ -88,7 +93,7 @@ internal static class RpcSessionProtocolRules
                     ProtocolV2FrameType.HealthResponse or
                     ProtocolV2FrameType.ResponseCompressionPreferenceUpdate or
                     ProtocolV2FrameType.ResponseCompressionPreferenceAck or
-                    ProtocolV2FrameType.SessionRefreshRequested,
+                    ProtocolV2FrameType.SessionRefreshRequested or ContractBindingWire.Invalidated,
             RpcSessionProtocolPhase.Stopping or RpcSessionProtocolPhase.Terminal => false,
             _ => false
         };

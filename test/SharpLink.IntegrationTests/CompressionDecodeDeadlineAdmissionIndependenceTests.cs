@@ -17,8 +17,8 @@ public class CompressionDecodeDeadlineAdmissionIndependenceTests
             useAdvancedAdmission,
             TimeSpan.FromMilliseconds(100));
         var payload = Enumerable.Repeat((byte)0x51, 32 * 1024).ToArray();
-        var call = harness.Client.Get<IDeadlineCompressionProbeService>()
-            .EchoAsync(payload)
+        var service = await harness.Client.PrepareTestServiceAsync<IDeadlineCompressionProbeService>();
+        var call = service.EchoAsync(payload)
             .AsTask();
 
         await serverProvider.WaitForDecompressionAsync().WaitAsync(TimeSpan.FromSeconds(2));
@@ -161,7 +161,7 @@ public class CompressionDecodeDeadlineAdmissionIndependenceTests
                     options.Global.UseConcurrency(8));
             }
 
-            serverBuilder.UseTcp(0, IPAddress.Loopback.ToString());
+            serverBuilder.UseTcp(0, IPAddress.Loopback);
             var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
             var server = serverBuilder.Build();
             var serverTask = Task.Run(async () =>

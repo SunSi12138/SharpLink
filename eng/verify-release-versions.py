@@ -1,32 +1,51 @@
 #!/usr/bin/env python3
-"""Enforce the reviewed version calibration against the published 1.1.1 boundary."""
+"""Enforce the reviewed version calibration against the reviewed published release boundary."""
 
 import json
 from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
 
-root = Path(__file__).resolve().parent.parent
-manifest = json.loads((root / "eng/release-versions.json").read_text())
-if manifest["schemaVersion"] != 1:
-    raise ValueError("Unknown version-calibration manifest schema")
-version = ET.parse(root / "Directory.Build.props").findtext(".//VersionPrefix")
-if version != manifest["release"]:
-    raise ValueError(f"Release version {version} needs an explicitly reviewed calibration manifest")
-
-observed = {}
-for entry in manifest["versions"]:
-    matches = re.findall(entry["pattern"], (root / entry["path"]).read_text(encoding="utf-8-sig"))
-    if len(matches) != 1 or int(matches[0]) != entry["current"]:
-        raise ValueError(f"{entry['name']}: expected {entry['current']}, found {matches}")
+def verify_transition(entry, observed):
     before, after, policy = entry["published"], entry["current"], entry["policy"]
-    valid = {
-        "increment": before is not None and after == before + 1,
-        "unchanged": before is not None and after == before,
-        "initial": before is None and after == 1,
-        "floor": before is None and after == observed.get("Protocol minor"),
-    }
-    if not valid.get(policy, False):
+    # Only published versions define migration boundaries.
+    if "reservedDraftVersions" in entry or type(after) is not int:
         raise ValueError(f"Invalid release calibration for {entry['name']}: {policy}")
-    observed[entry["name"]] = after
-print(f"Verified {len(observed)} version declarations against released 1.1.1; no development-only increments.")
+
+    if policy == "initial":
+        valid = before is None and after == 1
+    elif type(before) is not int:
+        valid = False
+    elif policy == "unchanged":
+        valid = after == before
+    elif policy == "increment":
+        valid = after == before + 1
+    elif policy == "floor":
+        valid = after == before + 1 and after == observed.get("Protocol minor")
+    else:
+        valid = False
+    if not valid:
+        raise ValueError(f"Invalid release calibration for {entry['name']}: {policy}")
+
+
+def verify(root):
+    manifest = json.loads((root / "eng/release-versions.json").read_text(encoding="utf-8"))
+    if manifest["schemaVersion"] != 1:
+        raise ValueError("Unknown version-calibration manifest schema")
+    version = ET.parse(root / "Directory.Build.props").findtext(".//VersionPrefix")
+    if version != manifest["release"]:
+        raise ValueError(f"Release version {version} needs an explicitly reviewed calibration manifest")
+
+    observed = {}
+    for entry in manifest["versions"]:
+        matches = re.findall(entry["pattern"], (root / entry["path"]).read_text(encoding="utf-8-sig"))
+        if len(matches) != 1 or int(matches[0]) != entry["current"]:
+            raise ValueError(f"{entry['name']}: expected {entry['current']}, found {matches}")
+        verify_transition(entry, observed)
+        observed[entry["name"]] = entry["current"]
+    print(f"Verified {len(observed)} declarations against released {manifest['publishedBaseline']['version']} "
+          "using published version boundaries.")
+
+
+if __name__ == "__main__":
+    verify(Path(__file__).resolve().parent.parent)

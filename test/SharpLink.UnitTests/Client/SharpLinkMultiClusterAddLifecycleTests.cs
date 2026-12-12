@@ -47,8 +47,8 @@ public sealed class SharpLinkMultiClusterAddLifecycleTests : SharpLinkMultiClust
         await bootstrapTransport.ConnectStarted.Task.WaitAsync(RaceCoordinationTimeout);
         await client.StartAsync();
         Ensure(client.LifecycleState == SharpLinkClientLifecycleState.Running &&
-               client.State == SharpLinkMultiClusterState.Connecting,
-            "the mixed compatibility path must expose Running + aggregate Connecting before Add");
+               !legacyConnect.IsCompleted && client.GetClusterReadiness("bootstrap") == SharpLinkReadinessState.NotReady,
+            "local startup must complete while the existing connection batch remains pending");
 
         var add = AddClusterWithFixedDiscoveryAsync(client,
             "candidate",
@@ -62,8 +62,6 @@ public sealed class SharpLinkMultiClusterAddLifecycleTests : SharpLinkMultiClust
         bootstrapTransport.ReleaseConnect();
         await legacyConnect.WaitAsync(RaceCoordinationTimeout);
 
-        Ensure(client.State == SharpLinkMultiClusterState.Degraded,
-            "legacy connect completion must project aggregate state from the latest snapshot");
         Ensure(client.Readiness == SharpLinkReadinessState.Degraded,
             "latest readiness must include the newly published not-ready slot");
         Ensure(client.GetClusterReadiness("candidate") == SharpLinkReadinessState.NotReady,

@@ -6,7 +6,9 @@ SharpLink errors have two machine-readable identifiers and one diagnostic messag
 - `SharpLinkException.DetailCode` is a stable `ushort` whose namespace is scoped by `Code`.
 - `SharpLinkException.Message` is human-readable diagnostic text only. It can be truncated or reworded and must not be parsed to make program decisions.
 
-`DetailCode == 0` means that no finer-grained classification was supplied. Unknown non-zero detail values are preserved by the protocol and exposed to callers. Code that does not recognize a detail value should treat it as an unknown detail within the corresponding top-level `Code`; it must not reinterpret it from `Message`.
+`DetailCode == 0` means that no finer-grained classification was supplied. The binary decoder preserves a non-zero value present on the wire, and normal RPC error responses expose it to callers. Treat an unrecognized value as an unknown detail within its top-level `Code`; do not reinterpret it from `Message`.
+
+A stream producer can fail after the normal RPC response boundary. The built-in client and server `StreamComplete` error writers currently send the code and message with an unspecified detail (0); on the server, received input-stream failures are exposed with code and message. Do not rely on a producer's non-zero detail surviving a stream terminal.
 
 For example:
 
@@ -21,7 +23,7 @@ catch (SharpLinkException exception) when (
 
 ## ResourceExhausted detail codes
 
-The initial `SharpLinkErrorCode.ResourceExhausted` namespace is:
+The `SharpLinkErrorCode.ResourceExhausted` namespace is:
 
 | Detail | Constant | Meaning |
 | ---: | --- | --- |
@@ -40,12 +42,13 @@ The initial `SharpLinkErrorCode.ResourceExhausted` namespace is:
 | 12 | `ServerDecodedBytes` | Server decoded-bytes budget. |
 | 13 | `ServerDecodeQueue` | Server decode queue capacity. |
 | 14 | `ServerPreAdmissionStreamBytes` | Server pre-admission stream-byte budget. |
+| 15 | `PreparedBindingCapacity` | `PrepareAsync` could not allocate a prepared-binding slot on this physical connection. Existing bindings are unaffected. |
 
 The public constants live under `SharpLinkErrorDetails.ResourceExhausted`.
 
 ## Wire format and compatibility
 
-Protocol v2 minor 4 encodes every binary error payload as:
+SharpLink 3.0 uses Protocol v2 minor 5, with a minimum compatible minor of 5. It retains the binary error payload layout introduced in minor 4:
 
 ```text
 SharpLinkErrorCode : uint16 little-endian
@@ -56,4 +59,4 @@ Message            : MessageLength bytes of UTF-8
 
 Message truncation only changes the UTF-8 message and the frame's `Truncated` flag; it never removes or changes `DetailCode`.
 
-This binary shape is not compatible with the published 1.1.1/minor-3 `(Code, Message)` layout. SharpLink 2.0 increments that released baseline once and sets both `ProtocolV2Constants.MinorVersion` and `MinimumCompatibleMinorVersion` to 4. A minor-3 peer is rejected during handshake instead of allowing either side to misinterpret an error payload. Development-only minor numbers are not released compatibility boundaries.
+The published 1.1.1/minor-3 layout carried only `(Code, Message)`; SharpLink 2.0 introduced `DetailCode` in minor 4. A 3.0 peer rejects both older minors during handshake, even though minor 4 uses the same error layout. See [Protocol v2](protocol-v2.md) for negotiation rules.

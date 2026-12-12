@@ -16,6 +16,7 @@ public sealed class SharpLinkClientServerStreamingTerminalSignalTests
             transport,
             builder => builder.UseTimeProvider(timeProvider));
         await client.ConnectAsync();
+        var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
 
         var method = new RpcMethodDescriptor(
             ContractId: 1,
@@ -25,7 +26,7 @@ public sealed class SharpLinkClientServerStreamingTerminalSignalTests
             HasClientStreams: false,
             HasMethodTimeout: true,
             MethodTimeout: TimeSpan.FromSeconds(5));
-        var channel = (IRpcChannel)client;
+        var channel = (SharpLinkClient)client;
         var request = default(RpcEmptyRequest);
         var connection = GetOnlyReadyConnection(client);
         await connection.Session.FlushSendQueueAsync();
@@ -42,18 +43,25 @@ public sealed class SharpLinkClientServerStreamingTerminalSignalTests
 
         try
         {
-            await using var enumerator = channel.InvokeServerStreamingAsync(
+            await using var enumerator = SharpLinkModuleRpcChannel.InvokeServerStreamingDeferred(
+                channel,
+                null,
                 method,
                 in request,
                 RpcEmptyRequestCodec.Instance,
                 channel.RuntimeContext.Codecs.GetCodec<int>(),
                 metadata: null,
-                cancellationToken: default).GetAsyncEnumerator();
+                cancellationToken: default,
+                prepared).GetAsyncEnumerator();
             var moveNext = enumerator.MoveNextAsync().AsTask();
 
             await writeStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Ensure(!moveNext.IsCompleted,
                 "the response stream must still be waiting while the accepted Request is stalled");
+
+            var hadEmissionWait = false;
+            foreach (var active in channel.FrameworkTaskSnapshotForDiagnostics.Operations)
+                hadEmissionWait |= active.Operation == "ServerStreamingInvoker";
 
             timeProvider.Advance(TimeSpan.FromSeconds(5));
             var failure = await CaptureSharpLinkExceptionAsync(moveNext).WaitAsync(TimeSpan.FromSeconds(5));
@@ -70,6 +78,8 @@ public sealed class SharpLinkClientServerStreamingTerminalSignalTests
             Ensure(cancelled?.Header.Type == ProtocolV2FrameType.Cancel &&
                    cancelled!.Value.Header.RequestId == published!.Value.Header.RequestId,
                 "the terminal deadline cancel must stay ordered behind its accepted Request");
+            Ensure(!hadEmissionWait,
+                "an accepted uncompressed head must remain pump-owned without a separate startup emission wait");
         }
         finally
         {

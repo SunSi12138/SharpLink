@@ -1,39 +1,15 @@
 namespace SharpLink.Client;
 
-internal sealed partial class SharpLinkClient
+internal sealed partial class SharpLinkClient : ISharpLinkClientReconnectControl
 {
     private ReconnectPolicyGeneration? _reconnectPolicyConfiguration;
 
     public SharpLinkReconnectPolicy GetReconnectPolicy()
         => CaptureReconnectPolicy().Policy;
 
-    public void UpdateReconnectPolicy(SharpLinkReconnectPolicy policy)
-    {
-        ArgumentNullException.ThrowIfNull(policy);
-        ReconnectPolicyGeneration? previous;
-        lock (_stateGate)
-        {
-            EnsureReconnectPolicyPublicationAllowed();
-            var current = CaptureReconnectPolicy();
-            if (current.Policy == policy)
-                return;
-            if (current.Generation == ulong.MaxValue)
-                throw new InvalidOperationException("The reconnect policy generation is exhausted.");
-
-            var candidate = new ReconnectPolicyGeneration(current.Generation + 1, policy);
-            // Link the captured generation before publishing the new head. An in-flight reconnect
-            // attempt may therefore reconcile its completion against the replacement policy even
-            // when several updates race with the same attempt.
-            current.SetSuccessor(candidate);
-            Volatile.Write(ref _reconnectPolicyConfiguration, candidate);
-            previous = current;
-        }
-
-        // Policy publication never rewrites topology-owned failure streaks, backoff positions, or
-        // stable-ready timestamps. It only wakes waits captured from the previous generation so the
-        // existing reconnect owner can reconcile that live state against the newly published bounds.
-        previous.SignalChanged();
-    }
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientReconnectControl.TryUpdateReconnectPolicy(
+        SharpLinkReconnectPolicy policy)
+        => TryUpdateReconnectPolicyCore(policy);
 
     private ReconnectPolicyGeneration CaptureReconnectPolicy()
         => Volatile.Read(ref _reconnectPolicyConfiguration)
@@ -115,17 +91,6 @@ internal sealed partial class SharpLinkClient
         return policy.StableResetWindow == TimeSpan.Zero
             ? policy.InitialDelay
             : baseDelay;
-    }
-
-    private void EnsureReconnectPolicyPublicationAllowed()
-    {
-        var state = State;
-        if (Volatile.Read(ref _stopStarted) != 0 ||
-            state is SharpLinkConnectionState.Draining or SharpLinkConnectionState.Stopped or SharpLinkConnectionState.Faulted)
-        {
-            throw new InvalidOperationException(
-                $"Client state '{state}' does not accept reconnect policy updates.");
-        }
     }
 
     private sealed class ReconnectPolicyGeneration

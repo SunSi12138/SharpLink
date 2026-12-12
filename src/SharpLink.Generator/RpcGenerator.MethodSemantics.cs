@@ -5,9 +5,45 @@ public partial class RpcGenerator
     private static bool IsCancellationTokenParameter(IParameterSymbol parameter)
         => parameter.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat) == "global::System.Threading.CancellationToken";
 
+    private static bool IsCallContextParameter(IParameterSymbol parameter)
+        => parameter.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat) is
+            "global::SharpLink.Abstractions.SharpLinkCallContextSnapshot" or
+            "global::SharpLink.Abstractions.SharpLinkCallContextValue" or
+            "global::SharpLink.Abstractions.SharpLinkParentDeadline";
+
+    private static bool IsControlParameter(IParameterSymbol parameter)
+        => IsCancellationTokenParameter(parameter) || IsCallContextParameter(parameter);
+
+    private static bool HasValidCallContextParameter(IMethodSymbol method)
+    {
+        // Optional outgoing deadline precedes the optional server-only injection.
+        var next = method.Parameters.Length - 1;
+        var sawDeadline = false;
+        var sawInjection = false;
+        for (var i = next; i >= 0; i--)
+        {
+            var p = method.Parameters[i];
+            if (!IsCallContextParameter(p))
+                continue;
+            if (i != next-- || !p.HasExplicitDefaultValue || p.ExplicitDefaultValue is not null)
+                return false;
+            if (p.Type.Name == "SharpLinkParentDeadline")
+            {
+                if (sawDeadline) return false;
+                sawDeadline = true;
+            }
+            else
+            {
+                if (sawInjection || sawDeadline) return false;
+                sawInjection = true;
+            }
+        }
+        return true;
+    }
+
     private static bool HasValidControlParameterOrder(IMethodSymbol method)
         => !method.Parameters.Any(IsCancellationTokenParameter) ||
-           IsCancellationTokenParameter(method.Parameters[method.Parameters.Length - 1]);
+           IsCancellationTokenParameter(method.Parameters.Last(p => !IsCallContextParameter(p)));
 
     private static bool InheritsIService(INamedTypeSymbol symbol)
         => symbol.AllInterfaces.Any(IsIService);
@@ -117,6 +153,32 @@ public partial class RpcGenerator
             groups[groupIndex] = group with { Reported = true };
             yield return group.Representative;
         }
+
+        // Agreeing wire signatures are not enough: independent declarations in
+        // sibling parents are still an ambiguous C# invocation on the combined
+        // service interface. Do not silently choose one parent's implementation.
+        foreach (var group in groups)
+        {
+            if (group.Reported || group.HasDirectDeclaration)
+                continue;
+
+            var declarations = methods
+                .Where(method => HasSameContractSignature(group.Representative, method))
+                .ToArray();
+            var visible = declarations.Where(candidate =>
+                !declarations.Any(other =>
+                    !SymbolEqualityComparer.Default.Equals(other.ContainingType, candidate.ContainingType) &&
+                    other.ContainingType.AllInterfaces.Any(inherited =>
+                        SymbolEqualityComparer.Default.Equals(inherited, candidate.ContainingType))))
+                // Compare the constructed members, not OriginalDefinition:
+                // IBase<int>.Read and IBase<string>.Read are distinct C# members,
+                // even when their source declaration is IBase<T>.Read.
+                .Distinct(SymbolEqualityComparer.Default)
+                .Take(2)
+                .Count();
+            if (visible > 1)
+                yield return group.Representative;
+        }
     }
 
     private static bool HasCompatibleInheritedRpcSemantics(
@@ -129,7 +191,7 @@ public partial class RpcGenerator
         {
             var leftParameter = left.Parameters[index];
             var rightParameter = right.Parameters[index];
-            if (IsCancellationTokenParameter(leftParameter))
+            if (IsControlParameter(leftParameter))
                 continue;
             if (!string.Equals(leftParameter.Name, rightParameter.Name, StringComparison.Ordinal) ||
                 !SymbolEqualityComparer.IncludeNullability.Equals(leftParameter.Type, rightParameter.Type))

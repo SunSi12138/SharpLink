@@ -11,29 +11,39 @@ public class SharpLinkAuthorizationTests
     }
 
     [Test]
-    public async Task CallContextScopeShouldFlowAcrossAwaitAndRestoreNestedScope()
+    public async Task ExplicitGuardsShouldKeepIndependentValuesAcrossAwait()
     {
-        var previous = SharpLinkCallContext.Current;
-        var outerSnapshot = new SharpLinkCallContextSnapshot("outer", authentication: null);
-        var innerSnapshot = new SharpLinkCallContextSnapshot("inner", authentication: null);
-        var outer = SharpLinkCallContext.Push(outerSnapshot);
-
+        var outer = new SharpLinkCallContextSnapshot("outer", new SharpLinkAuthenticationContext(tenantId: "outer"), default, TimeProvider.System).Call;
+        var inner = new SharpLinkCallContextSnapshot("inner", new SharpLinkAuthenticationContext(tenantId: "inner"), default, TimeProvider.System).Call;
+        await Task.Yield();
+        SharpLinkAuthorization.RequireTenant(in outer, "outer");
+        SharpLinkAuthorization.RequireTenant(in inner, "inner");
         try
         {
-            await Task.Yield();
-            Ensure(ReferenceEquals(outerSnapshot, SharpLinkCallContext.Current), "outer context after await");
-
-            using (SharpLinkCallContext.Push(innerSnapshot))
-                Ensure(ReferenceEquals(innerSnapshot, SharpLinkCallContext.Current), "inner context");
-
-            Ensure(ReferenceEquals(outerSnapshot, SharpLinkCallContext.Current), "outer context after nested dispose");
+            SharpLinkAuthorization.GetRequiredAuthentication(default);
+            throw new Exception("Missing identity accepted.");
         }
-        finally
+        catch (SharpLinkException ex)
         {
-            outer.Dispose();
+            Ensure(ex.Code == SharpLinkErrorCode.AuthenticationRejected, "a default call has no authority");
         }
+        SharpLinkAuthorization.RequireTenant(in outer, "outer");
+    }
 
-        Ensure(ReferenceEquals(previous, SharpLinkCallContext.Current), "previous context after outer dispose");
+    [Test]
+    public void UserConstructedSnapshotsAreNotServerIdentities()
+    {
+        var data = new SharpLinkCallContextSnapshot("local", new SharpLinkAuthenticationContext(tenantId: "local"));
+        Ensure(data.Authentication?.TenantId == "local" && data.Call.SessionId is null, "data-only snapshot");
+        try
+        {
+            SharpLinkAuthorization.RequireTenant(data.Call, "local");
+            throw new Exception("Expected a server-supplied identity.");
+        }
+        catch (SharpLinkException ex)
+        {
+            Ensure(ex.Code == SharpLinkErrorCode.AuthenticationRejected, "requires bound invocation");
+        }
     }
 
     [Test]
@@ -44,8 +54,8 @@ public class SharpLinkAuthorizationTests
             tenantId: "tenant-a",
             scopes: ["rpc.read"]);
 
-        using var scope = SharpLinkCallContext.Push(new SharpLinkCallContextSnapshot("session-1", authentication));
-        var resolved = SharpLinkAuthorization.RequireScope("rpc.read");
+        var call = new SharpLinkCallContextSnapshot("session-1", authentication, default, TimeProvider.System).Call;
+        var resolved = SharpLinkAuthorization.RequireScope(in call, "rpc.read");
 
         Ensure(ReferenceEquals(authentication, resolved), "scope guard should return original authentication context");
     }
@@ -54,11 +64,11 @@ public class SharpLinkAuthorizationTests
     public void RequireTenantShouldThrowAuthorizationDeniedWhenTenantDiffers()
     {
         var authentication = new SharpLinkAuthenticationContext(tenantId: "tenant-a");
-        using var scope = SharpLinkCallContext.Push(new SharpLinkCallContextSnapshot("session-1", authentication));
+        var call = new SharpLinkCallContextSnapshot("session-1", authentication, default, TimeProvider.System).Call;
 
         try
         {
-            SharpLinkAuthorization.RequireTenant("tenant-b");
+            SharpLinkAuthorization.RequireTenant(in call, "tenant-b");
             throw new Exception("expected RequireTenant to throw");
         }
         catch (SharpLinkException ex)
@@ -72,11 +82,11 @@ public class SharpLinkAuthorizationTests
     {
         var authentication = new SharpLinkAuthenticationContext(
             expiresAt: new DateTimeOffset(2026, 4, 19, 12, 0, 0, TimeSpan.Zero));
-        using var scope = SharpLinkCallContext.Push(new SharpLinkCallContextSnapshot("session-1", authentication));
+        var call = new SharpLinkCallContextSnapshot("session-1", authentication, default, TimeProvider.System).Call;
 
         try
         {
-            SharpLinkAuthorization.RequireActiveToken(new DateTimeOffset(2026, 4, 19, 12, 0, 1, TimeSpan.Zero));
+            SharpLinkAuthorization.RequireActiveToken(in call, new DateTimeOffset(2026, 4, 19, 12, 0, 1, TimeSpan.Zero));
             throw new Exception("expected RequireActiveToken to throw");
         }
         catch (SharpLinkException ex)

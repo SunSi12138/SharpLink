@@ -9,10 +9,14 @@ public sealed class EndpointSelectionRuntimeTests
     public async Task BuiltInAndCustomTransitionsShouldPublishCompleteGenerations()
     {
         await using var client = CreateStaticClient();
-        var initial = client.GetEndpointSelectionPolicySnapshot();
+        var control = (ISharpLinkClientEndpointSelectionControl)client;
+        Ensure(control.TryGetEndpointSelectionPolicySnapshot(out var initial) &&
+               client.GetEndpointSelectionPolicySnapshot() == initial,
+            "explicit and legacy reads discover the same immutable policy");
         EnsureBuiltIn(initial, generation: 0, SharpLinkLoadBalancingStrategy.PowerOfTwoChoices);
 
-        client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random);
+        Ensure(client.TryUpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random).Succeeded,
+            "the typed strategy change publishes for future attempts");
         EnsureBuiltIn(
             client.GetEndpointSelectionPolicySnapshot(),
             generation: 1,
@@ -31,7 +35,8 @@ public sealed class EndpointSelectionRuntimeTests
             SharpLinkLoadBalancingStrategy.LeastPending);
 
         var firstSelector = new FixedIndexSelector(0);
-        client.UpdateEndpointSelector(firstSelector);
+        Ensure(control.TryUpdateEndpointSelector(firstSelector).Succeeded,
+            "an explicit typed caller can publish a custom selector");
         EnsureCustom(client.GetEndpointSelectionPolicySnapshot(), generation: 4);
 
         client.UpdateEndpointSelector(firstSelector);
@@ -87,11 +92,21 @@ public sealed class EndpointSelectionRuntimeTests
 
         foreach (var client in new[] { fixedClient, singleStaticClient })
         {
+            Ensure(!client.TryGetEndpointSelectionPolicySnapshot(out var absent) && absent == default &&
+                   client.TryUpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random).FailureCode ==
+                       SharpLinkRuntimeConfigurationUpdateFailureCode.ModeConflict &&
+                   client.TryUpdateEndpointSelector(new FixedIndexSelector(0)).FailureCode ==
+                       SharpLinkRuntimeConfigurationUpdateFailureCode.ModeConflict,
+                "fixed endpoint reports absent snapshot and distinct mode conflict without throwing");
             EnsureThrows<NotSupportedException>(() => client.GetEndpointSelectionPolicySnapshot());
             EnsureThrows<NotSupportedException>(() =>
                 client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random));
             EnsureThrows<NotSupportedException>(() =>
                 client.UpdateEndpointSelector(new FixedIndexSelector(0)));
+            await client.StopAsync();
+            Ensure(client.TryUpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random).FailureCode ==
+                   SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
+                "lifecycle seal takes precedence over a fixed-endpoint topology mismatch");
         }
     }
 
@@ -112,8 +127,14 @@ public sealed class EndpointSelectionRuntimeTests
     public async Task StopShouldSealFurtherSelectionPolicyPublication()
     {
         await using var client = CreateStaticClient();
+        var prior = client.GetEndpointSelectionPolicySnapshot();
         await client.StopAsync();
-
+        Ensure(client.TryUpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random).FailureCode ==
+                   SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
+               client.TryUpdateEndpointSelector(new FixedIndexSelector(0)).FailureCode ==
+                   SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
+               client.TryGetEndpointSelectionPolicySnapshot(out var stopped) && stopped == prior,
+            "true Stop closes both writers without replacing the readable final policy");
         EnsureThrows<InvalidOperationException>(() =>
             client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random));
         EnsureThrows<InvalidOperationException>(() =>
@@ -167,7 +188,8 @@ public sealed class EndpointSelectionRuntimeTests
                 ulong previousGeneration = 0;
                 for (var iteration = 0; iteration < 20_000; iteration++)
                 {
-                    var snapshot = client.GetEndpointSelectionPolicySnapshot();
+                    Ensure(client.TryGetEndpointSelectionPolicySnapshot(out var snapshot),
+                        "a cluster exposes an endpoint selection policy throughout ongoing replacements");
                     Ensure(snapshot.Generation >= previousGeneration,
                         "one reader must never observe endpoint-selection generations moving backwards");
                     previousGeneration = snapshot.Generation;

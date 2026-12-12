@@ -78,7 +78,7 @@ public partial class RpcGenerator
         IReadOnlyDictionary<string, RpcHashValue> codecHashes)
     {
         var payloadParameters = method.Parameters
-            .Where(static parameter => !parameter.IsCancellationToken)
+            .Where(static parameter => !parameter.IsControl)
             .ToArray();
         var parts = new List<string>
         {

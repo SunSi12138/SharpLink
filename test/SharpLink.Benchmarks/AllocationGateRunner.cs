@@ -97,7 +97,7 @@ internal static class AllocationGateRunner
         try
         {
             EnsureReleaseBuild();
-            RunPolicySelfTests();
+            RunPolicySelfTests(report);
             report.Passed = true;
         }
         catch (Exception exception)
@@ -455,8 +455,14 @@ internal static class AllocationGateRunner
         return selected;
     }
 
-    private static void RunPolicySelfTests()
+    private static void RunPolicySelfTests(AllocationGateReport report)
     {
+        AllPushMeterAllocationProbe.Run(report.AllPushMeterRawBytes);
+        ObservableMeterAllocationProbe.Run(report.ObservableMeterSamples);
+        MeterIdentityAllocationProbe.Run();
+        ServerMetricsOwnerProbe.RunAsync().GetAwaiter().GetResult();
+        StreamTelemetryProbe.Run();
+
         if (ComputeBytesPerOperation(0, 100, 100) != 0)
             throw new InvalidOperationException("Zero-allocation self-test failed.");
 
@@ -659,6 +665,8 @@ internal static class AllocationGateRunner
         public DateTimeOffset StartedAtUtc { get; set; }
         public DateTimeOffset CompletedAtUtc { get; set; }
         public List<AllocationCaseReport> Cases { get; set; } = [];
+        public List<long> AllPushMeterRawBytes { get; } = [];
+        public List<ObservableMeterAllocationProbe.PollSample> ObservableMeterSamples { get; } = [];
         public List<string> Errors { get; set; } = [];
     }
 

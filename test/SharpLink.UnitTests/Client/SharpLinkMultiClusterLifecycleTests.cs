@@ -20,7 +20,7 @@ public sealed class SharpLinkMultiClusterLifecycleTests : SharpLinkMultiClusterC
         await client.StopAsync();
         await EnsureThrows<OperationCanceledException>(async () => await connecting);
 
-        Ensure(client.State == SharpLinkMultiClusterState.Stopped,
+        Ensure(client.LifecycleState == SharpLinkClientLifecycleState.Stopped,
             "shutdown must own the terminal state when it races the initial shared connect");
         await client.StopAsync();
     }
@@ -28,26 +28,19 @@ public sealed class SharpLinkMultiClusterLifecycleTests : SharpLinkMultiClusterC
     [Test]
     public async Task ReadyStateReadsShouldNotAllocate()
     {
-        SharpLinkClusterKey cluster = "ready";
-        var child = new CoordinatedUnregisterClient(SharpLinkConnectionState.Ready);
-        var slot = new SharpLinkClusterSlot(cluster, child, AllowDynamicContracts: true);
-        await using var client = new SharpLinkMultiClusterClient(
-            new SharpLinkMultiClusterOptions(),
-            new Dictionary<SharpLinkClusterKey, SharpLinkClusterSlot> { [cluster] = slot }
-                .ToFrozenDictionary(),
-            FrozenDictionary<Type, SharpLinkClusterRouteRegistration>.Empty,
-            []);
-        typeof(SharpLinkMultiClusterClient)
-            .GetField("_state", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .SetValue(client, (int)SharpLinkMultiClusterState.Ready);
+        await using var client = CreateStaticBuilder()
+            .AddCluster("orders", child => child.UseTransport(new TestClientTransportFactory()))
+            .Build();
+        await client.StartAsync();
+        await client.WaitForReadyAsync().AsTask().WaitAsync(RaceCoordinationTimeout);
         // Let tiered PGO finish its instrumented warm-up before measuring the steady-state path.
         for (var index = 0; index < 100_000; index++)
-            _ = client.State;
+            _ = client.Readiness;
 
         var before = GC.GetAllocatedBytesForCurrentThread();
         var readyReads = 0;
         for (var index = 0; index < 100_000; index++)
-            readyReads += client.State == SharpLinkMultiClusterState.Ready ? 1 : 0;
+            readyReads += client.Readiness == SharpLinkReadinessState.Ready ? 1 : 0;
         var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
 
         Ensure(readyReads == 100_000, "every state read should preserve Ready semantics");
@@ -74,7 +67,7 @@ public sealed class SharpLinkMultiClusterLifecycleTests : SharpLinkMultiClusterC
             cancellation.Token).AsTask();
         await EnsureThrows<ArgumentException>(() =>
         {
-            _ = client.GetClusterState(cluster);
+            _ = client.GetClusterRuntimeState(cluster);
             return Task.CompletedTask;
         });
         cancellation.Cancel();
@@ -82,7 +75,7 @@ public sealed class SharpLinkMultiClusterLifecycleTests : SharpLinkMultiClusterC
         await EnsureThrows<OperationCanceledException>(async () => await removal);
         await EnsureThrows<ArgumentException>(() =>
         {
-            _ = client.GetClusterState(cluster);
+            _ = client.GetClusterRuntimeState(cluster);
             return Task.CompletedTask;
         });
 
@@ -238,7 +231,7 @@ public sealed class SharpLinkMultiClusterLifecycleTests : SharpLinkMultiClusterC
 
         child.ReleaseStop();
         await coordinatorStop.WaitAsync(TimeSpan.FromSeconds(2));
-        Ensure(child.State == SharpLinkConnectionState.Stopped,
+        Ensure(child.SimulatedConnectivity == SharpLinkClusterState.Stopped,
             "retired child cleanup must finish before coordinator StopAsync completes");
     }
 

@@ -81,7 +81,7 @@ public sealed class SharpLinkReconnectPolicyTests
             .UseTimeProvider(fixedTime)
             .UseTransport(new CountingTransportFactory(fixedCounter))
             .Build();
-        fixedClient.UpdateReconnectPolicy(policy);
+        Ensure(fixedClient.TryUpdateReconnectPolicy(policy).Succeeded, "reconnect policy publication should succeed");
 
         var staticTime = new ManualTimeProvider();
         var staticCounter = new ConnectCounter();
@@ -92,7 +92,7 @@ public sealed class SharpLinkReconnectPolicyTests
                 [Endpoint("static-a", 5151), Endpoint("static-b", 5152)],
                 _ => new CountingTransportFactory(staticCounter))
             .Build();
-        staticClient.UpdateReconnectPolicy(policy);
+        Ensure(staticClient.TryUpdateReconnectPolicy(policy).Succeeded, "reconnect policy publication should succeed");
 
         var dynamicTime = new ManualTimeProvider();
         var dynamicCounter = new ConnectCounter();
@@ -103,7 +103,7 @@ public sealed class SharpLinkReconnectPolicyTests
                 new FixedResolver(new SharpLinkEndpointSnapshot(1, [Endpoint("dynamic", 5153)])),
                 _ => new CountingTransportFactory(dynamicCounter))
             .Build();
-        dynamicClient.UpdateReconnectPolicy(policy);
+        Ensure(dynamicClient.TryUpdateReconnectPolicy(policy).Succeeded, "reconnect policy publication should succeed");
 
         for (var index = 0; index < 8; index++)
             await Task.Yield();
@@ -174,7 +174,7 @@ public sealed class SharpLinkReconnectPolicyTests
 
         var retryBefore = client.GetRetryPolicySnapshot();
         var reconnect = Policy(17, 221, 1.6d, 0.95d, 1.05d, 333);
-        client.UpdateReconnectPolicy(reconnect);
+        Ensure(client.TryUpdateReconnectPolicy(reconnect).Succeeded, "reconnect policy publication should succeed");
         var retryAfterReconnectUpdate = client.GetRetryPolicySnapshot();
 
         Ensure(retryAfterReconnectUpdate == retryBefore,
@@ -182,13 +182,13 @@ public sealed class SharpLinkReconnectPolicyTests
         Ensure(client.GetReconnectPolicy() == reconnect,
             "reconnect publication must expose the complete immutable policy");
 
-        client.UpdateRetryPolicy(new SharpLinkRetryOptions
+        client.TryUpdateRetryPolicy(new SharpLinkRetryOptions
         {
             MaxAttempts = 2,
             InitialBackoff = TimeSpan.FromMilliseconds(5),
             MaxBackoff = TimeSpan.FromMilliseconds(20),
             JitterRatio = 0d
-        });
+        }).RequirePublished();
         Ensure(client.GetReconnectPolicy() == reconnect,
             "retry publication must not mutate the reconnect generation");
     }
@@ -216,7 +216,7 @@ public sealed class SharpLinkReconnectPolicyTests
             Ensure(factory.ConnectCount == 1,
                 "the first reconnect wait must not dial before its timer expires");
 
-            client.UpdateReconnectPolicy(updated);
+            Ensure(client.TryUpdateReconnectPolicy(updated).Succeeded, "reconnect policy publication should succeed");
             await time.WaitForCreatedTimerCountAsync(2);
             Ensure(factory.ConnectCount == 1,
                 "publishing a new policy must wake/reschedule the wait without starting an eager duplicate dial");
@@ -263,7 +263,7 @@ public sealed class SharpLinkReconnectPolicyTests
             await factory.ReconnectEntered.WaitAsync(TimeSpan.FromSeconds(3));
             Ensure(factory.ConnectCount == 2, "second dial must be the topology-owned reconnect attempt");
 
-            client.UpdateReconnectPolicy(Policy(25, 250, 2d, 1d, 1d, 0));
+            Ensure(client.TryUpdateReconnectPolicy(Policy(25, 250, 2d, 1d, 1d, 0)).Succeeded, "reconnect policy publication should succeed");
             await Task.Yield();
             await Task.Yield();
 

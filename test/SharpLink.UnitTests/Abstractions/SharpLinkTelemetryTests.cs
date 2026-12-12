@@ -380,6 +380,64 @@ public class SharpLinkTelemetryTests
             "multi-cluster mutation low-cardinality tags");
     }
 
+    [Test]
+    [NotInParallel]
+    public void RegisteredCallMetricIdentityShouldReuseNumericTags()
+    {
+        var method = new RpcMethodDescriptor(0x12345678, 0x76543210, RpcMethodKind.Unary,
+            HasResponsePayload: true, HasClientStreams: false, HasMethodTimeout: false, MethodTimeout: null);
+        var identity = new RpcMetricIdentity(method);
+        using var listener = new MeterListener();
+        var measurements = 0;
+        var sameBoxes = true;
+        void Observe(ReadOnlySpan<KeyValuePair<string, object?>> tags)
+        {
+            object? contract = null;
+            object? methodId = null;
+            foreach (var tag in tags)
+            {
+                if (tag.Key == "rpc.sharplink.contract_id")
+                    contract = tag.Value;
+                else if (tag.Key == "rpc.sharplink.method_id")
+                    methodId = tag.Value;
+            }
+            sameBoxes &= ReferenceEquals(contract, identity.ContractTag) &&
+                         ReferenceEquals(methodId, identity.MethodTag);
+            measurements++;
+        }
+
+        listener.InstrumentPublished = static (instrument, owner) =>
+        {
+            if (ReferenceEquals(instrument.Meter, SharpLinkTelemetry.Meter) &&
+                instrument.Name is "sharplink.calls.started" or "sharplink.calls.completed" or
+                    "sharplink.calls.active" or "sharplink.calls.duration")
+                owner.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<long>((_, _, tags, _) => Observe(tags));
+        listener.SetMeasurementEventCallback<double>((_, _, tags, _) => Observe(tags));
+        listener.Start();
+
+        void Record()
+        {
+            var client = SharpLinkTelemetry.StartClientCall(method, identity);
+            client.Complete();
+            var server = SharpLinkTelemetry.StartServerCall(method, 1, identity);
+            server.Complete();
+        }
+
+        // The test host can install process-wide diagnostic listeners. The exact
+        // allocation gate runs this scenario in the standalone benchmark process.
+        const int iterations = 4;
+        for (var i = 0; i < iterations; i++)
+            Record();
+
+        Ensure(measurements == iterations * 10, "both sides must publish all five call measurements");
+        Ensure(sameBoxes, "all call metrics must reuse the registered numeric tag objects");
+        Ensure(identity.ContractTag is long contract && contract == method.ContractId &&
+               identity.MethodTag is long methodId && methodId == method.MethodId,
+            "metric identity must preserve numeric tag values and types");
+    }
+
     private static string? FindTag(
         ReadOnlySpan<KeyValuePair<string, object?>> tags,
         string key)

@@ -3,6 +3,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace SharpLink.Generator.Tests;
 
@@ -392,14 +393,18 @@ public interface IUnsafeLayoutIdentityContract : SharpLink.Sdk.IService
 
     private static string ExtractGeneratedMethodId(string manifest, string methodName)
     {
-        var lines = manifest.Split('\n');
-        for (var index = 0; index + 2 < lines.Length; index++)
+        foreach (var entry in CSharpSyntaxTree.ParseText(manifest).GetRoot()
+            .DescendantNodes().OfType<ObjectCreationExpressionSyntax>())
         {
-            if (lines[index].Contains("new SharpLinkGeneratedMethodDescriptor(", StringComparison.Ordinal) &&
-                lines[index + 1].Contains($"\"{methodName}\"", StringComparison.Ordinal))
-            {
-                return lines[index + 2].Trim();
-            }
+            if (entry.Type.ToString() != "SharpLinkGeneratedMethodDescriptor" ||
+                entry.ArgumentList is not { Arguments.Count: 5 } arguments ||
+                arguments.Arguments[0].Expression is not LiteralExpressionSyntax name ||
+                name.Token.ValueText != methodName ||
+                arguments.Arguments[4].Expression is not ObjectCreationExpressionSyntax invocation ||
+                invocation.ArgumentList is not { Arguments.Count: >= 2 } facts)
+                continue;
+
+            return facts.Arguments[1].Expression.ToString();
         }
 
         throw new InvalidOperationException($"Generated method descriptor '{methodName}' was not found.");
