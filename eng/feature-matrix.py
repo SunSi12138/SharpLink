@@ -21,8 +21,10 @@ EXPECTED_TRANSPORT = "tcp-loopback-same-process"
 DIRECTIONAL = {"tcp-output-stream-credit512": ("generated-output-fixed4", [0]),
                "tcp-duplex-stream-credit512": ("generated-duplex-fixed4", [1, 0]),
                "tcp-oneway-stream-credit512": ("generated-oneway-input-fixed4", [1])}
+COMBINED = "idempotent-retry-deadline-typed-meter"
+RETRY_OUTCOMES = (COMBINED, COMBINED + "-recovered", COMBINED + "-exhausted")
 MATCHED_UNARY = {"idempotent-off": [], "idempotent-deadline": ["F05"],
-                 "idempotent-retry-deadline-typed-meter": ["F05", "F09", "F10"]}
+                 **{case: ["F05", "F09", "F10"] for case in RETRY_OUTCOMES}}
 
 
 def require(condition, message):
@@ -164,7 +166,7 @@ def make_plan(args):
                     entry.update(state="not-run", reason="Matched idempotent cells are allocation-only.")
                     entries.append(entry)
                     continue
-            combined = case == "idempotent-retry-deadline-typed-meter"
+            combined = case in RETRY_OUTCOMES
             retry = combined or case.startswith("retry-")
             typed = combined or case in ("typed", "typed-deadline")
             entry.update(state="planned", adapter=config["adapter"], case=case,
@@ -541,6 +543,30 @@ def validate_directions(entry, report):
             "itemDenominator": "one direction only, other held fixed"}
 
 
+def validate_retry_outcome(row, logical, successful, retried):
+    def expect(values, key, count, optional=False):
+        actual = values.get(key, 0 if optional else None)
+        require(type(actual) is int and actual == count, f"wrong Retry witness for {key}: expected {count}")
+
+    outcome, meter = row.get("retryOutcome", {}), row["meterReceipt"]
+    expect(outcome, "logicalTerminals", logical)
+    expect(outcome, "verifiedKeys", logical)
+    expect(outcome, "failedUnavailable", logical - successful)
+    expect(outcome, "clientTypedHits", successful)
+    expect(outcome, "serverTypedHits", successful)
+    attempts = logical * (2 if retried else 1)
+    expect(meter, "attempts", attempts)
+    expect(meter, "retries", attempts - logical, optional=True)
+    expect(meter, "unexpected", 0)
+    for side, started in (("client", logical), ("server", attempts)):
+        for field in ("started", "activeAdded", "activeRemoved"):
+            expect(meter[side], field, started)
+        for field in ("completed", "duration"):
+            expect(meter[side], field, successful)
+        for field in ("failedUnavailable", "unavailableDuration"):
+            expect(meter[side], field, started - successful, optional=True)
+
+
 def validate_unary_controls(entry, report):
     def whole(value, minimum=0):
         return type(value) is int and value >= minimum
@@ -582,8 +608,11 @@ def validate_unary_controls(entry, report):
     measurements = []
     for row in rows:
         requested = row["requested"]
-        completed = requested if row["kind"] == "rpc" else 0
-        unavailable = completed if entry["case"] == "retry-once" else 0
+        logical = requested if row["kind"] == "rpc" else 0
+        case = entry["case"]
+        completed = 0 if case == COMBINED + "-exhausted" else logical
+        retried = case in ("retry-once", COMBINED + "-recovered", COMBINED + "-exhausted")
+        unavailable = logical * (2 if retried else 1) - completed
         require(all(whole(row[k]) for k in ("requested", "logicalCompleted", "attempts", "unavailable"))
                 and row["logicalCompleted"] == completed and row["attempts"] == completed + unavailable
                 and row["unavailable"] == unavailable and row["sameSessionDrained"] is True,
@@ -593,7 +622,9 @@ def validate_unary_controls(entry, report):
         if allocation:
             require(row["elapsedTicks"] == row["cpuTicks"] == 0 and row["latencyTicks"] is None,
                     "Unary allocation included performance timing")
-            if matched:
+            if case in RETRY_OUTCOMES:
+                validate_retry_outcome(row, logical, completed, retried)
+            elif matched:
                 meter = row["meterReceipt"]
                 require(whole(meter["attempts"]) and whole(meter["unexpected"]) and
                         all(whole(meter[side][key]) for side in ("client", "server") for key in
@@ -601,6 +632,10 @@ def validate_unary_controls(entry, report):
                         "invalid matched Meter counts")
                 validate_meter(meter, completed if witness["meter"] else 0)
             measured = {"kind": row["kind"], "requested": requested, "rawBytes": stamps[2] - stamps[0]}
+            if logical and case in RETRY_OUTCOMES:
+                measured.update(logicalTerminals=logical, successful=completed, failedUnavailable=logical - completed,
+                                physicalAttempts=row["attempts"], bytesPerTerminal=measured["rawBytes"] / logical,
+                                bytesPerAttempt=measured["rawBytes"] / row["attempts"])
             if completed:
                 measured.update(bytesPerLogicalRpc=measured["rawBytes"] / completed, physicalAttempts=row["attempts"])
             measurements.append(measured)

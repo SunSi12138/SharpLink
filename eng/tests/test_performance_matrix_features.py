@@ -365,6 +365,9 @@ class FeatureMatrixTests(unittest.TestCase):
                 n = row["logicalCompleted"] if i == 2 else 0
                 side = dict(started=n, completed=n, activeAdded=n, activeRemoved=n, duration=n)
                 row["meterReceipt"] = dict(client=side.copy(), server=side.copy(), attempts=n, unexpected=0)
+                if i == 2:
+                    row["retryOutcome"] = dict(logicalTerminals=n, failedUnavailable=0, verifiedKeys=n,
+                                               clientTypedHits=n, serverTypedHits=n)
             self.assertEqual(8, len(feature_matrix.validate_raw(entry, raw)["windows"]))
             for invalidate in (
                 lambda r: r.update(invocation="typed-response"),
@@ -381,6 +384,54 @@ class FeatureMatrixTests(unittest.TestCase):
                 bad = deepcopy(raw)
                 invalidate(bad)
                 with self.subTest(case=cases[i]), self.assertRaises(ValueError):
+                    feature_matrix.validate_raw(entry, bad)
+
+    def test_combined_retry_receipts_separate_attempts_terminals_and_response_hooks(self):
+        names = [f"tcp-unary-{case}" for case in feature_matrix.RETRY_OUTCOMES]
+        batch = feature_matrix.make_plan(Namespace(mode="allocation", feature_profile=names))["profiles"]
+        self.assertEqual(names, [p["featureProfile"] for p in batch])
+        self.assertEqual(3, len({p["rawReport"] for p in batch}))
+        timing = feature_matrix.make_plan(Namespace(mode="performance", feature_profile=names))
+        self.assertTrue(all(p["state"] == "not-run" for p in timing["profiles"]))
+        for index, plan in enumerate(batch):
+            entry, raw = self.unary_feature_raw(plan["case"])
+            self.assertEqual(entry, plan)
+            raw["invocation"] = "idempotent-int32"
+            raw["activation"].update(attempts=2, unavailable=1, clientCanaryDeadlineTicks=49000000,
+                                     serverCanaryDeadlineTicks=48000000)
+            for row in raw["samples"]:
+                logical = row["logicalCompleted"]
+                attempts = logical if index == 0 else logical * 2
+                success = logical if index != 2 else 0
+                meter = dict(attempts=attempts, retries=attempts - logical, unexpected=0)
+                for role, n in (("client", logical), ("server", attempts)):
+                    meter[role] = dict(started=n, activeAdded=n, activeRemoved=n, completed=success,
+                                       duration=success, failedUnavailable=n - success, unavailableDuration=n - success)
+                row.update(attempts=attempts, unavailable=attempts - success, logicalCompleted=success,
+                           drainedAllocatedBytes=logical * 10, meterReceipt=meter,
+                           retryOutcome=dict(logicalTerminals=logical, failedUnavailable=logical - success,
+                                             verifiedKeys=logical, clientTypedHits=success, serverTypedHits=success))
+            result = feature_matrix.validate_raw(entry, raw)["windows"][1]
+            self.assertEqual(10, result["bytesPerTerminal"])
+            self.assertEqual(10 if index == 0 else 5, result["bytesPerAttempt"])
+            self.assertEqual(index != 2, "bytesPerLogicalRpc" in result)
+            for corrupt in (
+                lambda row: row.update(attempts=0),
+                lambda row: row.update(logicalCompleted=1),
+                lambda row: row.update(unavailable=1),
+                lambda row: row.update(sameSessionDrained=False),
+                lambda row: row["retryOutcome"].update(verifiedKeys=127),
+                lambda row: row["retryOutcome"].update(failedUnavailable=1),
+                lambda row: row["retryOutcome"].update(clientTypedHits=1),
+                lambda row: row["retryOutcome"].update(serverTypedHits=1),
+                lambda row: row["meterReceipt"].update(retries=1),
+                lambda row: row["meterReceipt"]["client"].update(failedUnavailable=1),
+                lambda row: row["meterReceipt"]["server"].update(unavailableDuration=1),
+                lambda row: row["meterReceipt"]["server"].update(completed=1),
+            ):
+                bad = deepcopy(raw)
+                corrupt(bad["samples"][1])
+                with self.subTest(case=plan["case"]), self.assertRaises(ValueError):
                     feature_matrix.validate_raw(entry, bad)
 
     def test_verifies_four_unary_profiles_in_both_independent_modes(self):

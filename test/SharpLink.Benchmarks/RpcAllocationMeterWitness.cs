@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics.Metrics;
 using System.Linq;
+using System.Text.Json.Serialization;
 using SharpLink.Abstractions;
 using SharpLink.Runtime;
 
@@ -18,6 +19,8 @@ internal sealed class RpcAllocationMeterWitness : IDisposable
     private readonly long _methodId;
     private readonly Side _client = new();
     private readonly Side _server = new();
+    private readonly bool _retryOutcomes;
+    private long _retries;
     private long _attempts;
     private long _unexpected;
     private bool _otherObserver;
@@ -25,8 +28,9 @@ internal sealed class RpcAllocationMeterWitness : IDisposable
     internal RpcAllocationMeterWitness(bool enabled)
         : this(enabled, typeof(IRpcAllocationBaseline), nameof(IRpcAllocationBaseline.AddAsync)) { }
 
-    internal RpcAllocationMeterWitness(bool enabled, Type contractType, string methodName)
+    internal RpcAllocationMeterWitness(bool enabled, Type contractType, string methodName, bool retryOutcomes = false)
     {
+        _retryOutcomes = retryOutcomes;
         _enabled = enabled;
         var load = SharpLinkAssemblyManifestLoader.TryLoad(contractType.Assembly, out var manifest);
         if (!load.Succeeded)
@@ -82,10 +86,21 @@ internal sealed class RpcAllocationMeterWitness : IDisposable
                 else
                     Interlocked.Increment(ref _unexpected);
                 return;
+            case "sharplink.client.retries":
+                if (_retryOutcomes && value == 1 && tags.IsEmpty)
+                    Interlocked.Increment(ref _retries);
+                else
+                    Interlocked.Increment(ref _unexpected);
+                return;
             case "sharplink.calls.failed":
+                var failed = MatchCallTags(tags, withStatus: true, out var unavailable);
+                if (failed is not null && unavailable && value == 1)
+                    Interlocked.Increment(ref failed.FailedUnavailable);
+                else
+                    Interlocked.Increment(ref _unexpected);
+                return;
             case "sharplink.calls.abandoned":
             case "sharplink.resource_exhausted":
-            case "sharplink.client.retries":
             case "sharplink.responses.late_dropped":
                 Interlocked.Increment(ref _unexpected);
                 return;
@@ -97,7 +112,7 @@ internal sealed class RpcAllocationMeterWitness : IDisposable
                 return;
         }
 
-        var side = MatchCallTags(tags, duration: false);
+        var side = MatchCallTags(tags, withStatus: false, out _);
         if (side is null)
             return;
         switch (instrument.Name)
@@ -124,16 +139,18 @@ internal sealed class RpcAllocationMeterWitness : IDisposable
     {
         if (instrument.Name != "sharplink.calls.duration")
             return;
-        var side = MatchCallTags(tags, duration: true);
+        var side = MatchCallTags(tags, withStatus: true, out var unavailable);
         if (side is null)
             return;
-        if (double.IsFinite(value) && value >= 0)
-            Interlocked.Increment(ref side.Duration);
-        else
+        if (!double.IsFinite(value) || value < 0)
             Interlocked.Increment(ref _unexpected);
+        else if (unavailable)
+            Interlocked.Increment(ref side.UnavailableDuration);
+        else
+            Interlocked.Increment(ref side.Duration);
     }
 
-    private Side? MatchCallTags(ReadOnlySpan<KeyValuePair<string, object?>> tags, bool duration)
+    private Side? MatchCallTags(ReadOnlySpan<KeyValuePair<string, object?>> tags, bool withStatus, out bool unavailable)
     {
         string? sideName = null;
         object? contract = null;
@@ -151,10 +168,11 @@ internal sealed class RpcAllocationMeterWitness : IDisposable
         }
 
         var side = sideName switch { "client" => _client, "server" => _server, _ => null };
-        if (side is null || tags.Length != (duration ? 4 : 3) ||
+        unavailable = _retryOutcomes && withStatus && status == "Unavailable";
+        if (side is null || tags.Length != (withStatus ? 4 : 3) ||
             contract is not long contractId || contractId != _contractId ||
             method is not long methodId || methodId != _methodId ||
-            (duration ? status != "Ok" : status is not null))
+            (withStatus ? status != "Ok" && !unavailable : status is not null))
         {
             Interlocked.Increment(ref _unexpected);
             return null;
@@ -171,7 +189,7 @@ internal sealed class RpcAllocationMeterWitness : IDisposable
     }
 
     internal RpcMeterReceipt Capture() => new(_client.Capture(), _server.Capture(),
-        Volatile.Read(ref _attempts), Volatile.Read(ref _unexpected));
+        Volatile.Read(ref _attempts), Volatile.Read(ref _unexpected), Volatile.Read(ref _retries));
 
     public void Dispose() => _listener.Dispose();
 
@@ -184,27 +202,39 @@ internal sealed class RpcAllocationMeterWitness : IDisposable
         internal long ActiveAdded;
         internal long ActiveRemoved;
         internal long Duration;
+        internal long FailedUnavailable;
+        internal long UnavailableDuration;
 
         internal RpcMeterSideReceipt Capture() => new(Volatile.Read(ref Started), Volatile.Read(ref Completed),
-            Volatile.Read(ref ActiveAdded), Volatile.Read(ref ActiveRemoved), Volatile.Read(ref Duration));
+            Volatile.Read(ref ActiveAdded), Volatile.Read(ref ActiveRemoved), Volatile.Read(ref Duration),
+            Volatile.Read(ref FailedUnavailable), Volatile.Read(ref UnavailableDuration));
     }
 }
 
-internal readonly record struct RpcMeterSideReceipt(long Started, long Completed, long ActiveAdded, long ActiveRemoved, long Duration)
+internal readonly record struct RpcMeterSideReceipt(long Started, long Completed, long ActiveAdded, long ActiveRemoved, long Duration,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] long FailedUnavailable = 0,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] long UnavailableDuration = 0)
 {
     internal RpcMeterSideReceipt Since(RpcMeterSideReceipt before) => new(Started - before.Started,
         Completed - before.Completed, ActiveAdded - before.ActiveAdded, ActiveRemoved - before.ActiveRemoved,
-        Duration - before.Duration);
+        Duration - before.Duration, FailedUnavailable - before.FailedUnavailable,
+        UnavailableDuration - before.UnavailableDuration);
 
-    internal bool Matches(int count) => Started == count && Completed == count &&
-        ActiveAdded == count && ActiveRemoved == count && Duration == count;
+    internal bool Matches(int count, int failed = 0) => Started == count && Completed == count - failed &&
+        ActiveAdded == count && ActiveRemoved == count && Duration == count - failed &&
+        FailedUnavailable == failed && UnavailableDuration == failed;
 }
 
-internal readonly record struct RpcMeterReceipt(RpcMeterSideReceipt Client, RpcMeterSideReceipt Server, long Attempts, long Unexpected)
+internal readonly record struct RpcMeterReceipt(RpcMeterSideReceipt Client, RpcMeterSideReceipt Server, long Attempts, long Unexpected,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] long Retries = 0)
 {
     internal RpcMeterReceipt Since(RpcMeterReceipt before) => new(Client.Since(before.Client),
-        Server.Since(before.Server), Attempts - before.Attempts, Unexpected - before.Unexpected);
+        Server.Since(before.Server), Attempts - before.Attempts, Unexpected - before.Unexpected, Retries - before.Retries);
 
     internal bool Matches(int count) => Client.Matches(count) && Server.Matches(count) &&
-        Attempts == count && Unexpected == 0;
+        Attempts == count && Unexpected == 0 && Retries == 0;
+
+    internal bool MatchesRetry(int logical, int successes) => Attempts == 2 * logical && Retries == logical &&
+        Unexpected == 0 && Client.Matches(logical, logical - successes) &&
+        Server.Matches(2 * logical, 2 * logical - successes);
 }
