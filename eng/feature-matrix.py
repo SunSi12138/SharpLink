@@ -126,11 +126,8 @@ def make_plan(args):
             require(controlled or name in ("tcp-named-stream-credit512", "tcp-input-stream-credit512"), "wrong input profile")
             if controlled:
                 require(families == ["F02", "F05"], "wrong named control families")
-                if args.mode != "performance":
-                    entry.update(state="not-run", reason="Controlled named stream cells are timing-only.")
-                    entries.append(entry)
-                    continue
-                cancel = name.endswith("-cancel")
+            cancel = name.endswith("-cancel")
+            if controlled and args.mode == "performance":
                 entry["controlWitness"] = dict(outcome="caller-cancelled" if cancel else "DeadlineExceeded",
                                                entered=True, pendingClientWaiters=2, deadlineMs=0 if cancel else 2000,
                                                callerToken=cancel, callerTokenMatched=cancel, physicalDrained=True,
@@ -144,6 +141,14 @@ def make_plan(args):
                          witness={"creditBytes": 512, "itemBytes": 4, "directionCount": 1 if single else 2,
                                   "kind": "held-reader-one-client-credit-waiter" if single else
                                           "held-readers-two-client-credit-waiters", "separateWindow": True})
+            if controlled and args.mode == "allocation":
+                entry.update(denominator="terminal",
+                             controlWitness=dict(terminalMetric="blocked-to-drain-terminal",
+                                                 deadlineMs=0 if cancel else 2000, callerToken=cancel,
+                                                 sameSessionReused=True, measuredTerminals=6),
+                             windows=["cold", "warmup"] + 2 * ["control", "terminal", "terminal", "terminal", "control"])
+                entries.append(entry)
+                continue
             entry["windows"] = [list(row) for row in (
                 (("control", 0, 0), ("fixed-flow", 0, 16), ("steady-item", 128, 16), ("steady-item", 1024, 16),
                  ("control", 0, 0), ("fixed-flow", 0, 16), ("steady-item", 1024, 16), ("steady-item", 128, 16))
@@ -489,6 +494,52 @@ def validate_oneway(entry, report):
     return {"windows": measured, "accounting": "process-total-per-side", "controlSubtracted": False}
 
 
+def validate_named_terminals(entry, report):
+    rows = report["windows"]
+    require(isinstance(rows, list) and [r["kind"] for r in rows] == entry["windows"],
+            "missing, duplicated or reordered terminal windows")
+    cancel = entry["controlWitness"]["callerToken"]
+    seen = set()
+    last = {"client": 0, "server": 0}
+    totals = {"client": 0, "server": 0}
+    samples = []
+    count = 0
+    for row in rows:
+        kind, request = row["kind"], row["requestId"]
+        held = kind != "control"
+        require(type(request) is int and (request > 0 and request not in seen if held else request == 0),
+                "missing, repeated or spurious terminal request")
+        if held:
+            seen.add(request)
+        outcome = ("caller-cancelled" if cancel else "DeadlineExceeded") if held else "control"
+        reason = ("RemoteCancel" if cancel else "DeadlineExceeded") if held else "None"
+        expected = dict(issued=int(held), entered=int(held), pendingClientWaiters=2 if held else 0,
+                        waiterMask=6 if held else 0, preCreditSerializedBytes=0, preCreditSerializedWaiterCount=0,
+                        clientOutcome=outcome, callerTokenMatched=held and cancel, serverReason=reason,
+                        serverTokenCancelled=held, serverOwnerMatched=held, sameSessionDrained=True)
+        for key, value in expected.items():
+            require(type(row.get(key)) is type(value) and row[key] == value, f"wrong {kind} terminal witness: {key}")
+        require(set(row) == set(expected) | {"kind", "requestId", "client", "server"},
+                "unexpected fields in terminal allocation window")
+        sample = dict(kind=kind, requestId=request)
+        for role in ("client", "server"):
+            side = row[role]
+            keys = ("startAllocatedBytes", "logicalAllocatedBytes", "drainedAllocatedBytes")
+            require(set(side) == set(keys) and all(type(side[key]) is int for key in keys),
+                    f"{role}: invalid terminal allocation stamps")
+            start, logical, end = (side[key] for key in keys)
+            require(last[role] <= start <= logical <= end, f"{role}: invalid terminal boundary order")
+            last[role] = end
+            sample[role] = dict(logicalBytes=logical - start, drainTailBytes=end - logical, rawBytes=end - start)
+            if kind == "terminal":
+                totals[role] += end - start
+        count += int(kind == "terminal")
+        samples.append(sample)
+    require(count == entry["controlWitness"]["measuredTerminals"], "wrong blocked-terminal denominator")
+    return {"measuredTerminals": count, "bytesPerTerminal": {k: v / count for k, v in totals.items()},
+            "controlSubtraction": False, "windows": samples}
+
+
 def validate_named_credit(entry, report):
     label = entry["featureProfile"]
 
@@ -509,8 +560,7 @@ def validate_named_credit(entry, report):
     if label in DIRECTIONAL:
         return validate_directions(entry, report)
     if label in NAMED_CONTROLS:
-        require(entry["mode"] == "performance" and
-                json.dumps(report.get("controlWitness"), sort_keys=True) == json.dumps(entry["controlWitness"], sort_keys=True),
+        require(json.dumps(report.get("controlWitness"), sort_keys=True) == json.dumps(entry["controlWitness"], sort_keys=True),
                 "missing named stream control, terminal or same-Session recovery")
     single = label == "tcp-input-stream-credit512"
     directions = 1 if single else 2
@@ -523,6 +573,8 @@ def validate_named_credit(entry, report):
              "sameSession": True, "separateWindow": True},
             "real pending client credit waits and completion were not witnessed")
     require(whole(report["frequency"], 1), "invalid timing frequency")
+    if label in NAMED_CONTROLS and entry["mode"] == "allocation":
+        return validate_named_terminals(entry, report)
     rows = report["windows"]
     require([[row["kind"], row["itemsPerDirection"], row["flows"]] for row in rows] == entry["windows"],
             "missing, reordered or duplicate named-credit windows")

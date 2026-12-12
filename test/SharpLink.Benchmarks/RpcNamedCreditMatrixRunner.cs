@@ -27,7 +27,11 @@ internal static partial class RpcNamedCreditMatrixRunner
     {
         if (args is ["peer", var mode])
         {
-            await RunServerAsync(mode != "performance" && !RpcNamedControlFeatureRunner.Matches(mode), mode).ConfigureAwait(false);
+            if (mode.StartsWith(RpcNamedControlFeatureRunner.TerminalPrefix, StringComparison.Ordinal) &&
+                RpcNamedControlFeatureRunner.Matches(mode[RpcNamedControlFeatureRunner.TerminalPrefix.Length..]))
+                await RunServerAsync(true, mode[RpcNamedControlFeatureRunner.TerminalPrefix.Length..]).ConfigureAwait(false);
+            else
+                await RunServerAsync(mode != "performance" && !RpcNamedControlFeatureRunner.Matches(mode), mode).ConfigureAwait(false);
             return;
         }
         if (args is ["timeout-test-peer"])
@@ -44,7 +48,7 @@ internal static partial class RpcNamedCreditMatrixRunner
         }
         if (args is not [("allocation" or "performance" or "witness"), var profile, var path] ||
             !(profile == "tcp-named-stream-credit512" && args[0] != "witness" ||
-              ((args[0] is "performance" or "witness") && RpcNamedControlFeatureRunner.Matches(profile)) ||
+              RpcNamedControlFeatureRunner.Matches(profile) ||
               (args[0] == "allocation" && profile is ("tcp-input-stream-credit512" or Output or Duplex or Post))) ||
             Environment.Version.Major != 10)
             throw new ArgumentException("Expected named-credit mode, profile, and report on .NET 10.");
@@ -56,7 +60,9 @@ internal static partial class RpcNamedCreditMatrixRunner
         var directions = single ? 1 : 2;
         var directional = profile is Output or Duplex or Post;
         var controlled = RpcNamedControlFeatureRunner.Matches(profile);
-        var startInfo = CreatePeerStart("--rpc-feature-named-credit", directional || controlled ? profile : args[0]);
+        var terminal = allocation && controlled;
+        var startInfo = CreatePeerStart("--rpc-feature-named-credit", terminal
+            ? RpcNamedControlFeatureRunner.TerminalPrefix + profile : directional || controlled ? profile : args[0]);
         if (args[0] == "witness")
             startInfo.RedirectStandardError = false;
         using var process = Process.Start(startInfo) ??
@@ -113,7 +119,12 @@ internal static partial class RpcNamedCreditMatrixRunner
             }
             else
             {
-                if (controlled)
+                if (terminal)
+                {
+                    controlledEntries = await RpcNamedControlFeatureRunner.MeasureTerminalsAsync(profile, rpc,
+                        input, output, connection.Session, flow, ClientDrained, RenewDeadline, rows).ConfigureAwait(false);
+                }
+                else if (controlled)
                 {
                     RenewDeadline();
                     try
@@ -156,9 +167,16 @@ internal static partial class RpcNamedCreditMatrixRunner
                     }
                 }
                 await witness.WaitAsync(deadline.Token).ConfigureAwait(false);
-                if (args[0] == "witness")
+                if (terminal || args[0] == "witness")
                 {
                     WaitUntil(ClientDrained);
+                    if (terminal)
+                    {
+                        var active = client.GetVersionConnections().Single();
+                        if (!active.TryGetConnection(out var live) || !ReferenceEquals(connection, live) ||
+                            active.ObservedSession?.PhysicalSessionId != serverSession)
+                            throw new InvalidOperationException("Named terminal recovery changed the client Session.");
+                    }
                 }
                 else
                 {
@@ -226,7 +244,8 @@ internal static partial class RpcNamedCreditMatrixRunner
                 clientPid = Environment.ProcessId,
                 serverPid = process.Id,
                 creditWitness = credit,
-                controlWitness = controlled ? RpcNamedControlFeatureRunner.Witness(profile, controlledEntries) : null,
+                controlWitness = terminal ? RpcNamedControlFeatureRunner.AllocationWitness(profile, controlledEntries)
+                    : controlled ? RpcNamedControlFeatureRunner.Witness(profile, controlledEntries) : null,
                 frequency = Stopwatch.Frequency,
                 windows = rows
             };
@@ -392,6 +411,9 @@ internal static partial class RpcNamedCreditMatrixRunner
                         if (mode == Post)
                             WaitUntil(() => service.PostsDrained(held: true));
                         Ack(output);
+                        break;
+                    case Command.Finish when control is not null && allocation && !inWindow:
+                        control.MeasureSignal(input, output, connection, ServerDrained);
                         break;
                     case Command.Finish when control is not null && !inWindow:
                         try

@@ -12,7 +12,7 @@ namespace SharpLink.Benchmarks;
 
 // Both arms time successful calls only. Exercise the terminal signal outside
 // the timed window, while BOTH inputs of one real request are credit-blocked.
-internal sealed class RpcNamedControlFeatureRunner(string profile)
+internal sealed partial class RpcNamedControlFeatureRunner(string profile)
 {
     internal const string Deadline = "tcp-named-stream-credit512-deadline";
     internal const string Cancel = "tcp-named-stream-credit512-cancel";
@@ -20,9 +20,9 @@ internal sealed class RpcNamedControlFeatureRunner(string profile)
     internal static bool Matches(string profile) => profile is Deadline or Cancel;
 
     private readonly bool _deadline = profile == Deadline;
-    private readonly TaskCompletionSource<CancellationToken> _entered =
+    private TaskCompletionSource<CancellationToken> _entered =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private long _admitted;
     internal long Admitted => Interlocked.Read(ref _admitted);
