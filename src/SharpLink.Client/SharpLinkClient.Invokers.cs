@@ -6,7 +6,7 @@ internal sealed partial class SharpLinkClient
         in TRequest request, IRpcCodec<TRequest> requestCodec, in TStreams streams, SharpLinkMetadata? metadata,
         CancellationToken cancellationToken, PreparedBindingSite prepared, RpcMetricIdentity? metricIdentity = null,
         SharpLinkClientStreamModuleLeaseOwner? typedLifetime = null, TypedInterceptorSelection typedSelection = default,
-        in SharpLinkParentDeadline parent = default)
+        in SharpLinkParentDeadline parent = default, bool staticSingleInput = false)
         where TStreams : struct, IRpcClientStreamWriter
     {
         ArgumentNullException.ThrowIfNull(requestCodec);
@@ -16,7 +16,7 @@ internal sealed partial class SharpLinkClient
         var control = ResolveCallControlForInvocation(
             method, metadata, includeClientDefault: false, interceptors, in parent, metricIdentity,
             typedSelection: typedSelection) with
-        { PreparedSite = prepared, InputLifetime = typedLifetime };
+        { PreparedSite = prepared, InputLifetime = typedLifetime, StaticOneWayInput = staticSingleInput };
         Interlocked.Increment(ref _activeLogicalInvocations);
         try
         {
@@ -609,7 +609,12 @@ internal sealed partial class SharpLinkClient
                     oneWayInputCount: method.ClientStreamCount);
                 await emission.ConfigureAwait(false);
                 // No receipt is involved: the exact local head append is sufficient.
-                if (table.TryStartInputProducer(requestId, admission))
+                // Non-intercepted module calls also have a null InputLifetime. Only the
+                // static single-input route opts in, once, after the head is published.
+                var pooledInputs = control.StaticOneWayInput && !typeof(TStreams).IsCollectible
+                    ? GetPooledSizedCreditInputCount(connection, method, in control)
+                    : 0;
+                if (table.TryStartInputProducer(requestId, admission, pooledInputs))
                 {
                     await streams.WriteAsync(connection, requestId, streamCancellationToken).ConfigureAwait(false);
                     sentEof = true;

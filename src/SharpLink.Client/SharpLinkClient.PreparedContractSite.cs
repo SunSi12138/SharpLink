@@ -723,7 +723,8 @@ internal sealed partial class SharpLinkClient
             return _registration.Module is { } module
                 ? SharpLinkModuleRpcChannel.InvokeOneWayWithModule(_client, module, method, request, codec, streams,
                     metadata ?? _metadata, ct, prepared, facts.MetricIdentity, parent: in parentDeadline)
-                : _client.InvokeOneWay(method, request, codec, streams, metadata ?? _metadata, ct, prepared, facts.MetricIdentity, parent: in parentDeadline);
+                : _client.InvokeOneWay(method, request, codec, streams, metadata ?? _metadata, ct, prepared,
+                    facts.MetricIdentity, parent: in parentDeadline, staticSingleInput: method.ClientStreamCount == 1);
         }
 
         private PreparedBindingSite CaptureSiteForCall(RpcMethodDescriptor method, RpcMethodKind kind)

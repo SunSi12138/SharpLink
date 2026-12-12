@@ -541,7 +541,6 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
 
             deadline = current.Deadline;
             poolPendingSizedCredit = streamId != 0 &&
-                current.Kind is (PendingCallKind.ClientStreaming or PendingCallKind.DuplexStreaming) &&
                 current.InputProducer is { } admission && streamId <= admission.PooledSizedCreditInputCount;
             return true;
         }

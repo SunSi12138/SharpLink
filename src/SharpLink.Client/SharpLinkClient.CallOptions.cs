@@ -275,5 +275,6 @@ internal sealed partial class SharpLinkClient
     {
         internal PreparedBindingSite SiteForDispatch => PreparedSite ?? PreparedBindingSite.Unprepared;
         internal RpcGeneratedUnaryInterceptors? TypedInterceptors { get; init; }
+        internal bool StaticOneWayInput { get; init; }
     }
 }
