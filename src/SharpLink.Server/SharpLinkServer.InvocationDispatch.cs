@@ -269,9 +269,9 @@ internal sealed partial class SharpLinkServer
             handoff.MayDeferRuntimeScope = handoff.Enabled && !isCompressed &&
                 admissionProgram is null && moduleCancellation.CanBeCanceled;
 
-            // Reuse only on ordinary, uncompressed unary. Other shapes and admission/decode
-            // paths keep their existing unique heap permit.
-            var reusePlainPermit = !isCompressed && admissionProgram is null && facts.Descriptor.Kind == RpcMethodKind.Unary;
+            // A direct grant can reuse the same request permit slot as a resumed grant.
+            // The admission lease and its lifetime are independent of this slot.
+            var reusePlainPermit = !isCompressed && facts.Descriptor.Kind == RpcMethodKind.Unary;
             var admission = _callAdmission.TryReserveDispatchCall(
                 connection, mayDecode: isCompressed, reusePlainPermit, out var requestOwner);
             if (admission != ServerCallAdmissionResult.Acquired)
@@ -419,8 +419,9 @@ internal sealed partial class SharpLinkServer
                 throw;
             }
 
-            handoff.Enabled &= (reusePlainPermit ||
-                (!isCompressed && admissionProgram is null && (flags & ProtocolV2FrameFlags.HasReturn) == 0)) &&
+            // Reusing a slot must not opt admitted calls into response handoff.
+            handoff.Enabled &= admissionProgram is null && (reusePlainPermit ||
+                (!isCompressed && (flags & ProtocolV2FrameFlags.HasReturn) == 0)) &&
                 !moduleCancellation.CanBeCanceled;
             return ContinueRpcDispatchCore(
                 connection,
