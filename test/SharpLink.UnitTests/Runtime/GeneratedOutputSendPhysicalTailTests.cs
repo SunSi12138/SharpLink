@@ -29,10 +29,10 @@ public sealed class GeneratedOutputSendPhysicalTailTests
         var stream = new PhysicalLifetimeStream();
         Task pump;
         Task? physicalJoin = null;
-        using (SharpLinkCallContext.Push(new SharpLinkCallContextSnapshot(session.Id, null, deadline, clock)))
+        var context = new SharpLinkCallContextSnapshot(session.Id, null, deadline, clock);
         {
             pump = new RpcSessionGeneratedServerBridge(session).PumpOutboundStreamAsync(
-                73, 0, stream, codec, new RpcMethodDescriptor(101, 202, RpcMethodKind.ServerStreaming, true, false, false, null) { SupportsCancellation = true }, CancellationToken.None).AsTask();
+                73, 0, stream, codec, new RpcMethodDescriptor(101, 202, RpcMethodKind.ServerStreaming, true, false, false, null) { SupportsCancellation = true }, CancellationToken.None, context).AsTask();
         }
         try
         {

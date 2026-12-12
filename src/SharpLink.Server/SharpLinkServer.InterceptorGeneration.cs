@@ -21,23 +21,10 @@ internal sealed partial class SharpLinkServer
             SharpLinkServerInvocationDelegate next = Terminal;
             for (var index = snapshot.Length - 1; index >= 0; index--)
             {
-                var node = new ServerInterceptorNode(snapshot[index], BindContinuation(next));
+                var node = new ServerInterceptorNode(snapshot[index], next);
                 next = node.InvokeAsync;
             }
             return new ServerInterceptorGeneration(snapshot.Length, next);
-        }
-
-        // An interceptor may hand (context, next) to an already-running worker. That worker
-        // has its own ExecutionContext; the explicit argument owns this continuation.
-        private static SharpLinkServerInvocationDelegate BindContinuation(SharpLinkServerInvocationDelegate next)
-            => context => ReferenceEquals(SharpLinkCallContext.Current, context)
-                ? next(context) : ResumeInCallAsync(context, next);
-
-        private static async ValueTask ResumeInCallAsync(
-            SharpLinkServerInvocationContext context, SharpLinkServerInvocationDelegate next)
-        {
-            using var scope = SharpLinkCallContext.Push(context);
-            await next(context).ConfigureAwait(false);
         }
 
         private static async ValueTask InvokeTerminalAsync(SharpLinkServerInvocationContext context)
@@ -56,7 +43,7 @@ internal sealed partial class SharpLinkServer
             try
             {
                 var method = context.Method;
-                var entry = default(RpcGeneratedEntryDeadline).WithTypedInterceptors(context.InterceptorTypedInterceptors);
+                var entry = new RpcGeneratedEntryDeadline(context, context.InterceptorTypedInterceptors);
                 await execute(service, generatedBridge, in method, context.RequestId, context.InterceptorArguments,
                     output, context.CancellationToken, in entry).ConfigureAwait(false);
                 if (context.Status == SharpLinkInvocationStatus.Pending)
@@ -83,7 +70,7 @@ internal sealed partial class SharpLinkServer
                 {
                     var generatedBridge = context.InterceptorGeneratedBridge as IRpcGeneratedServerBridge
                         ?? throw new InvalidOperationException("The Server interceptor generated bridge is unavailable.");
-                    generatedBridge.EnsureUserCodeEntry(context.RequestId);
+                    generatedBridge.EnsureUserCodeEntry(context.RequestId, context);
                     return interceptor.InvokeAsync(context, next);
                 }
                 catch (Exception exception)

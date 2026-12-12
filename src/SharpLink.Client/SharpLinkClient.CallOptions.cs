@@ -6,7 +6,7 @@ internal sealed partial class SharpLinkClient
         SharpLinkMetadata? metadata,
         bool includeClientDefault,
         bool hasMethodTimeout,
-        TimeSpan? methodTimeout)
+        TimeSpan? methodTimeout, SharpLinkParentDeadline parent = default)
     {
         var lifetimeSource = ClientCallLifetimeSource.None;
         return ResolveCallControl(
@@ -14,7 +14,7 @@ internal sealed partial class SharpLinkClient
             includeClientDefault,
             hasMethodTimeout,
             methodTimeout,
-            ref lifetimeSource);
+            ref lifetimeSource, parent: in parent);
     }
 
     private ResolvedCallControl ResolveCallControl(
@@ -24,7 +24,7 @@ internal sealed partial class SharpLinkClient
         TimeSpan? methodTimeout,
         ref ClientCallLifetimeSource lifetimeSource,
         bool allocateSharedLogicalCall = true,
-        in SharpLinkCallContextValue parent = default)
+        in SharpLinkParentDeadline parent = default)
     {
         if (methodTimeout is { } configuredMethodTimeout)
             ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(configuredMethodTimeout, TimeSpan.Zero);
@@ -73,10 +73,6 @@ internal sealed partial class SharpLinkClient
             deadline = RpcDeadline.Create(timeout, validationTimestamp, timeProvider.TimestampFrequency);
         }
 
-        var ambientCall = SharpLinkCallContext.Current;
-        if (ambientCall is not null && ambientCall.LocalRpcDeadline.HasValue && ambientCall.DeadlineTimeProvider is { } ambientClock)
-            ApplyParentDeadline(ambientCall.LocalRpcDeadline, ambientClock, timeProvider, ref deadline,
-                ref validationTimestamp, ref lifetimeSource);
         if (parent.Deadline.HasValue && parent.Clock is { } parentClock)
             ApplyParentDeadline(parent.Deadline, parentClock, timeProvider, ref deadline,
                 ref validationTimestamp, ref lifetimeSource);

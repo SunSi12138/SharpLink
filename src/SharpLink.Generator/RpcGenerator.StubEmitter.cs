@@ -209,7 +209,7 @@ public partial class RpcGenerator
                 ? " { SupportsUnaryInterception = true }" :
                 method.Parameters.Any(p => p.IsCallContextValue)
                     ? " { CanOmitCallContext = true, UsesCallContextValue = true, SupportsUnaryInterception = true }" :
-                method.Parameters.Any(p => p.IsCallContext) ? " { SupportsUnaryInterception = true }" :
+                method.Parameters.Any(p => p.IsCallContext && !p.IsParentDeadline) ? " { SupportsUnaryInterception = true }" :
                     " { CanOmitCallContext = true, SupportsUnaryInterception = true }";
             sb.AppendLine($"                method = new({GetMethodDescriptorExpression(model, method)}, __Invoke_{GetMethodSuffix(method)}){demand};");
             sb.AppendLine("                return true;");
@@ -307,18 +307,19 @@ public partial class RpcGenerator
             foreach (var item in streamParams)
             {
                 var p = item.Parameter;
-                sb.AppendLine($"                stream_{p.Name} = bridge.CreateInboundStream(requestId, (ushort){streamId}, {GetStubParameterCodecField(method, item.Index)}, {(p.PayloadNullable ? "true" : "false")}, cancellationToken);");
+                sb.AppendLine($"                stream_{p.Name} = bridge.CreateInboundStream(requestId, (ushort){streamId}, {GetStubParameterCodecField(method, item.Index)}, {(p.PayloadNullable ? "true" : "false")}, cancellationToken, entryDeadline.Snapshot);");
                 streamId++;
             }
 
             sb.AppendLine("                bridge.EnsureUserCodeEntry(requestId);");
-            if (GetMethodKind(method) == "Unary" && !method.Parameters.Any(p => p.IsCallContext && !p.IsCallContextValue))
-                sb.AppendLine("                entryDeadline.ThrowIfExpired();");
+            sb.AppendLine("                entryDeadline.ThrowIfExpired();");
             foreach (var p in method.Parameters.Where(p => p.IsCallContext))
-                if (p.IsCallContextValue)
+                if (p.IsParentDeadline)
+                    sb.AppendLine($"                arg_{p.Name} = default;");
+                else if (p.IsCallContextValue)
                     sb.AppendLine($"                arg_{p.Name} = entryDeadline.GetCallContextValue();");
                 else
-                    sb.AppendLine($"                arg_{p.Name} = global::SharpLink.Abstractions.SharpLinkCallContext.Current ?? throw new global::System.InvalidOperationException(\"The server did not supply a call context.\");");
+                    sb.AppendLine($"                arg_{p.Name} = entryDeadline.Snapshot ?? throw new global::System.InvalidOperationException(\"The server did not supply a call context.\");");
             var callArgs = string.Join(", ", method.Parameters.Select(p => p.IsStream
                 ? $"entryDeadline.InterceptRequestMessages(stream_{p.Name}, in method, cancellationToken, {(p.PayloadNullable ? "true" : "false")})"
                 : $"arg_{p.Name}"));
@@ -329,7 +330,7 @@ public partial class RpcGenerator
             {
                 sb.AppendLine($"                var resultStream = {callLine};");
                 sb.AppendLine("                resultStream = entryDeadline.InterceptResponseMessages(resultStream, in method, cancellationToken);");
-                sb.AppendLine($"                return bridge.PumpOutboundStreamAsync(requestId, 0, resultStream, {GetStubResponseCodecField(method)}, method, cancellationToken);");
+                sb.AppendLine($"                return bridge.PumpOutboundStreamAsync(requestId, 0, resultStream, {GetStubResponseCodecField(method)}, method, cancellationToken, entryDeadline.Snapshot);");
             }
             else if (method.IsVoid)
             {

@@ -12,7 +12,7 @@
 - listener/accepted connection 的服务端编排和 Session 生命周期接入。
 - 服务 Registry、Contract owner、服务替换和服务实例生命周期。
 - `ISharpLinkServerAuthenticator`、`RequireAuthentication()` 与认证上下文建立。
-- `SharpLinkCallContext`、metadata、peer、deadline 和认证上下文的调用侧传播。
+- 显式 `SharpLinkCallContextValue`、metadata、peer、deadline 和认证上下文的调用侧传播。
 - Server interceptor、异常映射、授权 helper 与服务端 telemetry policy。
 - Unary/OneWay/Streaming invocation 的开始、完成、取消、排空和资源释放。
 - admission control、health/draining 等“是否接收/执行新调用”的服务端策略。
@@ -56,7 +56,7 @@ Server 不拥有：
 1. Builder 收集 transport/listener、service registration、auth、interceptor、admission 和 Runtime Context 相关配置。
 2. Build 验证并冻结配置，形成稳定的服务 Registry 与实例级 policy。
 3. Run/Start 打开 listener，接受物理连接，并为每条连接建立 Runtime Session 与服务端 connection state。
-4. 每次调用根据生成 Descriptor/Stub 与 Registry 建立 invocation state；服务端按方法与中间件需求安装 `SharpLinkCallContext`。
+4. 每次调用根据生成 Descriptor/Stub 与 Registry 建立 invocation state；服务端按方法与中间件需求显式传入值或快照，不安装调用级 `AsyncLocal`。
 5. Streaming 的服务实例/Scope 和调用状态保持到整条流真正终止，而不是只保持到方法返回一个 enumerable/stream handle。
 6. Stop/Draining 停止接收新工作，并按 grace 规则等待已接收调用；listener、Session 和其他 framework/transport teardown 可以在有界停止流程中完成。无法协作终止的 invocation 可以晚于 `StopAsync` 返回，仍被这些调用持有的 service graph、Scope 或旧 generation 必须继续保留，并在最后一个 owner 释放后延迟清理。
 

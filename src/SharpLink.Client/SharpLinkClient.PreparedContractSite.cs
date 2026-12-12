@@ -683,8 +683,8 @@ internal sealed partial class SharpLinkClient
 
         ValueTask<TResponse> IRpcContractChannel.InvokeUnaryAsync<TRequest, TResponse>(RpcMethodDescriptor method,
             in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
-            SharpLinkMetadata? metadata, CancellationToken cancellationToken)
-            => InvokeUnary(ValidateMethod(method), request, requestCodec, responseCodec, metadata, cancellationToken);
+            SharpLinkMetadata? metadata, CancellationToken cancellationToken, SharpLinkParentDeadline parentDeadline)
+            => InvokeUnary(ValidateMethod(method), request, requestCodec, responseCodec, metadata, cancellationToken, in parentDeadline);
 
         ValueTask<TResponse> IRpcContractChannel.InvokeChildUnaryAsync<TRequest, TResponse>(RpcMethodDescriptor method,
             in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
@@ -692,12 +692,12 @@ internal sealed partial class SharpLinkClient
         {
             if (parent.SessionId is null)
                 throw new ArgumentException("An injected server call context is required.", nameof(parent));
-            return InvokeUnary(ValidateMethod(method), request, requestCodec, responseCodec, metadata, cancellationToken, in parent);
+            return InvokeUnary(ValidateMethod(method), request, requestCodec, responseCodec, metadata, cancellationToken, parent.ParentDeadline);
         }
 
         private ValueTask<TResponse> InvokeUnary<TRequest, TResponse>(PreparedClientMethodFacts facts,
             in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
-            SharpLinkMetadata? metadata, CancellationToken cancellationToken, in SharpLinkCallContextValue parent = default)
+            SharpLinkMetadata? metadata, CancellationToken cancellationToken, in SharpLinkParentDeadline parent = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var method = facts.Descriptor;
@@ -710,11 +710,11 @@ internal sealed partial class SharpLinkClient
         }
 
         ValueTask IRpcContractChannel.InvokeOneWayAsync<TRequest, TStreams>(RpcMethodDescriptor method, in TRequest request,
-            IRpcCodec<TRequest> codec, in TStreams streams, SharpLinkMetadata? metadata, CancellationToken ct)
-            => InvokeOneWay(ValidateMethod(method), request, codec, streams, metadata, ct);
+            IRpcCodec<TRequest> codec, in TStreams streams, SharpLinkMetadata? metadata, CancellationToken ct, SharpLinkParentDeadline parentDeadline)
+            => InvokeOneWay(ValidateMethod(method), request, codec, streams, metadata, ct, parentDeadline);
 
         private ValueTask InvokeOneWay<TRequest, TStreams>(PreparedClientMethodFacts facts, in TRequest request,
-            IRpcCodec<TRequest> codec, in TStreams streams, SharpLinkMetadata? metadata, CancellationToken ct)
+            IRpcCodec<TRequest> codec, in TStreams streams, SharpLinkMetadata? metadata, CancellationToken ct, SharpLinkParentDeadline parentDeadline)
             where TStreams : struct, IRpcClientStreamWriter
         {
             ct.ThrowIfCancellationRequested();
@@ -722,8 +722,8 @@ internal sealed partial class SharpLinkClient
             var prepared = CaptureSiteForCall(method, RpcMethodKind.OneWay);
             return _registration.Module is { } module
                 ? SharpLinkModuleRpcChannel.InvokeOneWayWithModule(_client, module, method, request, codec, streams,
-                    metadata ?? _metadata, ct, prepared, facts.MetricIdentity)
-                : _client.InvokeOneWay(method, request, codec, streams, metadata ?? _metadata, ct, prepared, facts.MetricIdentity);
+                    metadata ?? _metadata, ct, prepared, facts.MetricIdentity, parent: in parentDeadline)
+                : _client.InvokeOneWay(method, request, codec, streams, metadata ?? _metadata, ct, prepared, facts.MetricIdentity, parent: in parentDeadline);
         }
 
         private PreparedBindingSite CaptureSiteForCall(RpcMethodDescriptor method, RpcMethodKind kind)
@@ -736,12 +736,12 @@ internal sealed partial class SharpLinkClient
 
         ValueTask<TResponse> IRpcContractChannel.InvokeClientStreamingAsync<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
             in TRequest request, IRpcCodec<TRequest> codec, IRpcCodec<TResponse> responseCodec, in TStreams streams,
-            SharpLinkMetadata? metadata, CancellationToken ct)
-            => InvokeClientStream(ValidateMethod(method), request, codec, responseCodec, streams, metadata, ct);
+            SharpLinkMetadata? metadata, CancellationToken ct, SharpLinkParentDeadline parentDeadline)
+            => InvokeClientStream(ValidateMethod(method), request, codec, responseCodec, streams, metadata, ct, parentDeadline);
 
         private ValueTask<TResponse> InvokeClientStream<TRequest, TResponse, TStreams>(PreparedClientMethodFacts facts,
             in TRequest request, IRpcCodec<TRequest> codec, IRpcCodec<TResponse> responseCodec, in TStreams streams,
-            SharpLinkMetadata? metadata, CancellationToken ct)
+            SharpLinkMetadata? metadata, CancellationToken ct, SharpLinkParentDeadline parentDeadline)
             where TStreams : struct, IRpcClientStreamWriter
         {
             ct.ThrowIfCancellationRequested();
@@ -749,40 +749,40 @@ internal sealed partial class SharpLinkClient
             var prepared = CaptureSiteForCall(method, RpcMethodKind.ClientStreaming);
             return _registration.Module is { } module
                 ? SharpLinkModuleRpcChannel.InvokeClientStreamingWithModule(_client, module, method, request, codec,
-                    responseCodec, streams, metadata ?? _metadata, ct, prepared, facts.MetricIdentity)
+                    responseCodec, streams, metadata ?? _metadata, ct, prepared, facts.MetricIdentity, parent: in parentDeadline)
                 : _client.InvokeClientStreaming(method, request, codec, responseCodec, streams, metadata ?? _metadata,
-                    ct, prepared, null, facts.MetricIdentity);
+                    ct, prepared, null, facts.MetricIdentity, parent: in parentDeadline);
         }
 
         IAsyncEnumerable<TResponse> IRpcContractChannel.InvokeServerStreamingAsync<TRequest, TResponse>(RpcMethodDescriptor method,
             in TRequest request, IRpcCodec<TRequest> codec, IRpcCodec<TResponse> responseCodec,
-            SharpLinkMetadata? metadata, CancellationToken ct)
-            => InvokeServerStream(ValidateMethod(method), request, codec, responseCodec, metadata, ct);
+            SharpLinkMetadata? metadata, CancellationToken ct, SharpLinkParentDeadline parentDeadline)
+            => InvokeServerStream(ValidateMethod(method), request, codec, responseCodec, metadata, ct, parentDeadline);
 
         private IAsyncEnumerable<TResponse> InvokeServerStream<TRequest, TResponse>(PreparedClientMethodFacts facts,
             in TRequest request, IRpcCodec<TRequest> codec, IRpcCodec<TResponse> responseCodec,
-            SharpLinkMetadata? metadata, CancellationToken ct)
+            SharpLinkMetadata? metadata, CancellationToken ct, SharpLinkParentDeadline parentDeadline)
         {
             var method = facts.Descriptor;
             var prepared = CaptureSiteForCall(method, RpcMethodKind.ServerStreaming);
             return SharpLinkModuleRpcChannel.InvokeServerStreamingDeferred(_client, _registration.Module, method, request,
-                codec, responseCodec, metadata ?? _metadata, ct, prepared, facts.MetricIdentity);
+                codec, responseCodec, metadata ?? _metadata, ct, prepared, facts.MetricIdentity, parent: in parentDeadline);
         }
 
         IAsyncEnumerable<TResponse> IRpcContractChannel.InvokeDuplexStreamingAsync<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
             in TRequest request, IRpcCodec<TRequest> codec, IRpcCodec<TResponse> responseCodec, in TStreams streams,
-            SharpLinkMetadata? metadata, CancellationToken ct)
-            => InvokeDuplex(ValidateMethod(method), request, codec, responseCodec, streams, metadata, ct);
+            SharpLinkMetadata? metadata, CancellationToken ct, SharpLinkParentDeadline parentDeadline)
+            => InvokeDuplex(ValidateMethod(method), request, codec, responseCodec, streams, metadata, ct, parentDeadline);
 
         private IAsyncEnumerable<TResponse> InvokeDuplex<TRequest, TResponse, TStreams>(PreparedClientMethodFacts facts,
             in TRequest request, IRpcCodec<TRequest> codec, IRpcCodec<TResponse> responseCodec, in TStreams streams,
-            SharpLinkMetadata? metadata, CancellationToken ct)
+            SharpLinkMetadata? metadata, CancellationToken ct, SharpLinkParentDeadline parentDeadline)
             where TStreams : struct, IRpcClientStreamWriter
         {
             var method = facts.Descriptor;
             var prepared = CaptureSiteForCall(method, RpcMethodKind.DuplexStreaming);
             return SharpLinkModuleRpcChannel.InvokeDuplexStreamingDeferred(_client, _registration.Module, method, request,
-                codec, responseCodec, streams, metadata ?? _metadata, ct, prepared, facts.MetricIdentity);
+                codec, responseCodec, streams, metadata ?? _metadata, ct, prepared, facts.MetricIdentity, parent: in parentDeadline);
         }
     }
     internal sealed class PreparedContractSite<T> : PreparedContractSite where T : IService

@@ -213,7 +213,7 @@ public sealed partial class ServiceLifetimeIntegrationTests
             {
                 Ensure(exception.Code == SharpLinkErrorCode.FailedPrecondition, "the lease failure was mapped");
                 var mapped = await mapper.Observed.Task.WaitAsync(guard.Token);
-                Ensure(ReferenceEquals(handler, mapped.Ambient) && mapped.Error is AggregateException aggregate &&
+                Ensure(mapped.Context.RequestId == requestId && mapped.Context.Call.Equals(handler.Call) && mapped.Error is AggregateException aggregate &&
                     aggregate.InnerExceptions is [{ Message: "gated handler failed" }, { Message: "gated disposal failed" }],
                     "failure mapping sees the original context and handler-then-cleanup error order");
             }
@@ -223,8 +223,7 @@ public sealed partial class ServiceLifetimeIntegrationTests
                 "each invocation disposes exactly once and the same session recovers");
         }
 
-        Ensure(await log.ScopeExited(requestId).WaitAsync(guard.Token) is null,
-            "the outer request log scope is released outside the response call context");
+        await log.ScopeExited(requestId).WaitAsync(guard.Token);
         await WaitUntilAsync(() => server.ActiveCallCountForDiagnostics == 0 && connection.ActiveCalls == 0 &&
             connection.PreparedBindings.Snapshot().Users == 0 && !connection.CallCancellations.TryGetValue(requestId, out _));
         if (disconnect)
@@ -307,23 +306,23 @@ public sealed partial class ServiceLifetimeIntegrationTests
 
     private sealed class LeaseTailExceptionMapper : IRpcExceptionMapper
     {
-        internal TaskCompletionSource<(Exception Error, SharpLinkCallContextSnapshot? Ambient)> Observed { get; } =
+        internal TaskCompletionSource<(Exception Error, SharpLinkServerInvocationContext Context)> Observed { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public SharpLinkException Map(Exception error, SharpLinkServerInvocationContext context)
         {
-            Observed.TrySetResult((error, SharpLinkCallContext.Current));
+            Observed.TrySetResult((error, context));
             return new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "lease tail failed");
         }
     }
 
     private sealed class LeaseTailScopeLogger : ILoggerFactory, ILogger
     {
-        private readonly ConcurrentDictionary<long, TaskCompletionSource<SharpLinkCallContextSnapshot?>> _scopes = new();
+        private readonly ConcurrentDictionary<long, TaskCompletionSource> _scopes = new();
 
-        internal Task<SharpLinkCallContextSnapshot?> ScopeExited(long requestId) => Signal(requestId).Task;
+        internal Task ScopeExited(long requestId) => Signal(requestId).Task;
 
-        private TaskCompletionSource<SharpLinkCallContextSnapshot?> Signal(long requestId)
+        private TaskCompletionSource Signal(long requestId)
             => _scopes.GetOrAdd(requestId, static _ => new(TaskCreationOptions.RunContinuationsAsynchronously));
 
         public ILogger CreateLogger(string categoryName) => this;
@@ -345,9 +344,9 @@ public sealed partial class ServiceLifetimeIntegrationTests
             return null;
         }
 
-        private sealed class RequestScope(TaskCompletionSource<SharpLinkCallContextSnapshot?> signal) : IDisposable
+        private sealed class RequestScope(TaskCompletionSource signal) : IDisposable
         {
-            public void Dispose() => signal.SetResult(SharpLinkCallContext.Current);
+            public void Dispose() => signal.SetResult();
         }
     }
 
@@ -599,11 +598,11 @@ public interface ICallLifetimeProbe : IService
     ValueTask<int> GetInstanceIdAsync();
 
     [NonCancellable]
-    ValueTask<int> GetGatedInstanceIdAsync();
+    ValueTask<int> GetGatedInstanceIdAsync(SharpLinkCallContextSnapshot? context = null);
 
-    ValueTask<int> GetCooperativeGatedInstanceIdAsync(CancellationToken token);
+    ValueTask<int> GetCooperativeGatedInstanceIdAsync(CancellationToken token, SharpLinkCallContextSnapshot? context = null);
 
-    ValueTask AcknowledgeAsync(CancellationToken token = default);
+    ValueTask AcknowledgeAsync(CancellationToken token = default, SharpLinkCallContextSnapshot? context = null);
 
     [NonCancellable]
     IAsyncEnumerable<int> StreamInstanceIdAsync();
@@ -649,23 +648,23 @@ public sealed class CallLifetimeProbe : ICallLifetimeProbe, IAsyncDisposable
 
     public ValueTask<int> GetInstanceIdAsync() => ValueTask.FromResult(_id);
 
-    public ValueTask<int> GetGatedInstanceIdAsync() => RunGatedAsync(default);
+    public ValueTask<int> GetGatedInstanceIdAsync(SharpLinkCallContextSnapshot? context = null) => RunGatedAsync(default, context);
 
-    public ValueTask<int> GetCooperativeGatedInstanceIdAsync(CancellationToken token) => RunGatedAsync(token);
+    public ValueTask<int> GetCooperativeGatedInstanceIdAsync(CancellationToken token, SharpLinkCallContextSnapshot? context = null) => RunGatedAsync(token, context);
 
-    public async ValueTask AcknowledgeAsync(CancellationToken token = default)
-        => _ = await RunGatedAsync(token, failInHandler: false).ConfigureAwait(false);
+    public async ValueTask AcknowledgeAsync(CancellationToken token = default, SharpLinkCallContextSnapshot? context = null)
+        => _ = await RunGatedAsync(token, context, failInHandler: false).ConfigureAwait(false);
 
-    private async ValueTask<int> RunGatedAsync(CancellationToken token, bool failInHandler = true)
+    private async ValueTask<int> RunGatedAsync(CancellationToken token, SharpLinkCallContextSnapshot? supplied, bool failInHandler = true)
     {
         var tail = _tail = Interlocked.Exchange(ref _armedTail, null)
             ?? throw new InvalidOperationException("No gated call was requested.");
-        var context = SharpLinkCallContext.Current ?? throw new InvalidOperationException("No ambient call context.");
+        var context = tail.Context = supplied ?? throw new InvalidOperationException("No explicit call context.");
         tail.HandlerToken = token;
         tail.HandlerEntered.TrySetResult(context);
         if (!tail.SynchronousHandler)
             await tail.ReleaseHandler.Task.ConfigureAwait(false);
-        if (!ReferenceEquals(context, SharpLinkCallContext.Current))
+        if (!ReferenceEquals(context, tail.Context))
             throw new InvalidOperationException("The handler lost its call context.");
         if (failInHandler && tail.Fault)
             throw new InvalidOperationException("gated handler failed");
@@ -689,10 +688,10 @@ public sealed class CallLifetimeProbe : ICallLifetimeProbe, IAsyncDisposable
 
     private static async ValueTask DisposeGatedAsync(LeaseTail tail)
     {
-        var context = SharpLinkCallContext.Current ?? throw new InvalidOperationException("No cleanup call context.");
+        var context = tail.Context ?? throw new InvalidOperationException("No cleanup call context.");
         tail.DisposalEntered.TrySetResult(context);
         await tail.ReleaseDisposal.Task.ConfigureAwait(false);
-        if (!ReferenceEquals(context, SharpLinkCallContext.Current))
+        if (!ReferenceEquals(context, tail.Context))
             throw new InvalidOperationException("Cleanup lost its call context.");
         Interlocked.Increment(ref _disposed);
         if (tail.Fault)
@@ -703,6 +702,7 @@ public sealed class CallLifetimeProbe : ICallLifetimeProbe, IAsyncDisposable
     {
         internal bool Fault { get; } = fault;
         internal bool SynchronousHandler { get; } = synchronousHandler;
+        internal SharpLinkCallContextSnapshot? Context { get; set; }
         internal CancellationToken HandlerToken { get; set; }
         internal TaskCompletionSource<SharpLinkCallContextSnapshot> HandlerEntered { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);

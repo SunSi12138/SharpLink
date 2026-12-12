@@ -262,7 +262,6 @@ internal sealed partial class SharpLinkServer
                         callState.CaptureLease(requestId).TerminalOwner);
                 }
 
-                using var callContextScope = SharpLinkCallContext.Push(callContext);
                 var invokeTask = InvokeServiceAsync(
                     connection,
                     session,

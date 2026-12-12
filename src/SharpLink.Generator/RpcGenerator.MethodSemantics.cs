@@ -8,20 +8,42 @@ public partial class RpcGenerator
     private static bool IsCallContextParameter(IParameterSymbol parameter)
         => parameter.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat) is
             "global::SharpLink.Abstractions.SharpLinkCallContextSnapshot" or
-            "global::SharpLink.Abstractions.SharpLinkCallContextValue";
+            "global::SharpLink.Abstractions.SharpLinkCallContextValue" or
+            "global::SharpLink.Abstractions.SharpLinkParentDeadline";
 
     private static bool IsControlParameter(IParameterSymbol parameter)
         => IsCancellationTokenParameter(parameter) || IsCallContextParameter(parameter);
 
     private static bool HasValidCallContextParameter(IMethodSymbol method)
-        => method.Parameters.All(p => !IsCallContextParameter(p) ||
-            p.Ordinal == method.Parameters.Length - 1 && p.HasExplicitDefaultValue && p.ExplicitDefaultValue is null);
+    {
+        // Optional outgoing deadline precedes the optional server-only injection.
+        var next = method.Parameters.Length - 1;
+        var sawDeadline = false;
+        var sawInjection = false;
+        for (var i = next; i >= 0; i--)
+        {
+            var p = method.Parameters[i];
+            if (!IsCallContextParameter(p))
+                continue;
+            if (i != next-- || !p.HasExplicitDefaultValue || p.ExplicitDefaultValue is not null)
+                return false;
+            if (p.Type.Name == "SharpLinkParentDeadline")
+            {
+                if (sawDeadline) return false;
+                sawDeadline = true;
+            }
+            else
+            {
+                if (sawInjection || sawDeadline) return false;
+                sawInjection = true;
+            }
+        }
+        return true;
+    }
 
     private static bool HasValidControlParameterOrder(IMethodSymbol method)
         => !method.Parameters.Any(IsCancellationTokenParameter) ||
-           IsCancellationTokenParameter(method.Parameters[method.Parameters.Length - 1]) ||
-           method.Parameters.Length >= 2 && IsCallContextParameter(method.Parameters[method.Parameters.Length - 1]) &&
-           IsCancellationTokenParameter(method.Parameters[method.Parameters.Length - 2]);
+           IsCancellationTokenParameter(method.Parameters.Last(p => !IsCallContextParameter(p)));
 
     private static bool InheritsIService(INamedTypeSymbol symbol)
         => symbol.AllInterfaces.Any(IsIService);

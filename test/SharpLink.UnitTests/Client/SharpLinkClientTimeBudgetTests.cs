@@ -56,11 +56,7 @@ public class SharpLinkClientTimeBudgetTests
         var childTimeProvider = new ManualTimeProvider();
         var parentDeadline = RpcDeadline.Create(TimeSpan.FromSeconds(6), parentTimeProvider);
         parentTimeProvider.Advance(TimeSpan.FromSeconds(2));
-        using var scope = SharpLinkCallContext.Push(new SharpLinkCallContextSnapshot(
-            "parent",
-            null,
-            parentDeadline,
-            parentTimeProvider));
+        var parent = new SharpLinkParentDeadline(parentDeadline, parentTimeProvider);
 
         var transport = new TestClientTransportFactory();
         await using var client = ClientBuilderTestHelper.Build(
@@ -82,7 +78,7 @@ public class SharpLinkClientTimeBudgetTests
             channel.RuntimeContext.Codecs.GetCodec<int>(),
             metadata: null,
             cancellationToken: default,
-            prepared).AsTask();
+            prepared, in parent).AsTask();
         var sent = await transport.Connection.WaitForSentFrame(ProtocolV2FrameType.Request);
 
         Ensure(ReadTimeBudget(sent) == TimeSpan.FromSeconds(4),
@@ -96,26 +92,24 @@ public class SharpLinkClientTimeBudgetTests
     [Arguments(false, false)]
     [Arguments(true, true)]
     [Arguments(false, true)]
-    public async Task ExplicitParentUsesEarliestCapAndRejectsExpiredParent(bool sharedClock, bool earlierAmbient)
+    public async Task ExplicitParentUsesEarliestCapAndRejectsExpiredParent(bool sharedClock, bool earlierMethod)
     {
         var childClock = new ManualTimeProvider();
         var parentClock = sharedClock ? childClock : new ManualTimeProvider();
         var parent = new SharpLinkCallContextValue("parent", null, null,
-            RpcDeadline.Create(TimeSpan.FromSeconds(6), parentClock), parentClock);
+            RpcDeadline.Create(TimeSpan.FromSeconds(6), parentClock), parentClock).ParentDeadline;
         parentClock.Advance(TimeSpan.FromSeconds(2));
-        using var scope = SharpLinkCallContext.Push(new SharpLinkCallContextSnapshot("ambient", null,
-            RpcDeadline.Create(TimeSpan.FromSeconds(earlierAmbient ? 1 : 20), childClock), childClock));
         await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory(), b =>
         {
             b.UseTimeProvider(childClock);
             b.UseRequestTimeout(TimeSpan.FromSeconds(30));
         });
         var owner = (SharpLinkClient)client;
-        var method = MethodWithTimeout(TimeSpan.FromSeconds(60));
+        var method = MethodWithTimeout(TimeSpan.FromSeconds(earlierMethod ? 1 : 60));
         var interceptors = owner.CaptureInterceptorGenerationForInvocation();
         var control = owner.ResolveCallControlForInvocation(method, null, true, interceptors, in parent);
-        Ensure(control.Deadline.GetRemaining(childClock) == TimeSpan.FromSeconds(earlierAmbient ? 1 : 4),
-            "the explicit cap must limit the child without overwriting a shorter ambient cap");
+        Ensure(control.Deadline.GetRemaining(childClock) == TimeSpan.FromSeconds(earlierMethod ? 1 : 4),
+            "the explicit cap must limit the child without overwriting a shorter method cap");
 
         parentClock.Advance(TimeSpan.FromSeconds(5));
         try
@@ -132,11 +126,7 @@ public class SharpLinkClientTimeBudgetTests
         var timeProvider = new HandoffTimeProvider();
         var parentDeadline = RpcDeadline.Create(TimeSpan.FromSeconds(6), timeProvider);
         timeProvider.Advance(TimeSpan.FromSeconds(2));
-        using var scope = SharpLinkCallContext.Push(new SharpLinkCallContextSnapshot(
-            "parent",
-            null,
-            parentDeadline,
-            timeProvider));
+        var parent = new SharpLinkParentDeadline(parentDeadline, timeProvider);
 
         var transport = new TestClientTransportFactory();
         await using var client = ClientBuilderTestHelper.Build(
@@ -163,7 +153,7 @@ public class SharpLinkClientTimeBudgetTests
             channel.RuntimeContext.Codecs.GetCodec<int>(),
             metadata: null,
             cancellationToken: default,
-            prepared).AsTask();
+            prepared, in parent).AsTask();
         var sent = await transport.Connection.WaitForSentFrame(ProtocolV2FrameType.Request);
 
         Ensure(ReadTimeBudget(sent) == TimeSpan.FromSeconds(1),
@@ -178,11 +168,7 @@ public class SharpLinkClientTimeBudgetTests
         var timeProvider = new HandoffTimeProvider();
         var parentDeadline = RpcDeadline.Create(TimeSpan.FromSeconds(6), timeProvider);
         timeProvider.Advance(TimeSpan.FromSeconds(2));
-        using var scope = SharpLinkCallContext.Push(new SharpLinkCallContextSnapshot(
-            "parent",
-            null,
-            parentDeadline,
-            timeProvider));
+        var parent = new SharpLinkParentDeadline(parentDeadline, timeProvider);
 
         var transport = new TestClientTransportFactory();
         await using var client = ClientBuilderTestHelper.Build(
@@ -209,7 +195,7 @@ public class SharpLinkClientTimeBudgetTests
             channel.RuntimeContext.Codecs.GetCodec<int>(),
             metadata: null,
             cancellationToken: default,
-            prepared).AsTask();
+            prepared, in parent).AsTask();
         var sent = await transport.Connection.WaitForSentFrame(ProtocolV2FrameType.Request);
 
         Ensure(ReadTimeBudget(sent) == TimeSpan.FromSeconds(1),

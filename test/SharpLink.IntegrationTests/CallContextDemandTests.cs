@@ -27,14 +27,14 @@ public sealed class CallContextDemandTests
         implementation.Child = service;
 
         var ordinary = await service.PlainAsync(17);
-        Require(ordinary == (intercepted || customMapper ? 18 : 17), "configured middleware keeps the ambient context for Plain");
+        Require(ordinary == 17, "middleware must not change the payload of a context-free method");
         var budget = await service.ParentAsync().AsTask().WaitAsync(guard.Token);
         Require(budget is > 0 and <= 5000,
             $"the child requested 60 seconds but must inherit its parent's 5-second cap; got {budget} ms");
         Require(implementation.ParentSnapshot is { } parent && implementation.ChildSnapshot is { } child &&
                 !ReferenceEquals(parent, child) && !string.IsNullOrEmpty(parent.SessionId),
             "nested calls must have separate snapshots that remain readable after return");
-        Require(SharpLinkCallContext.Current is null, "no server context flows back to the caller");
+        Require(await service.ChildAsync() > 5000, "default parent must leave the child independent");
 
         if (customMapper)
         {
@@ -51,7 +51,7 @@ public sealed class CallContextDemandTests
         var calls = implementation.ChildCalls;
         try
         {
-            await service.ChildAsync(new SharpLinkCallContextSnapshot("caller", null));
+            await service.ChildAsync(context: new SharpLinkCallContextSnapshot("caller", null));
             throw new InvalidOperationException("the proxy accepted a client-supplied server context");
         }
         catch (ArgumentException error) when (error.ParamName == "context") { }
@@ -67,7 +67,7 @@ public sealed class CallContextDemandTests
     {
         public SharpLinkException Map(Exception error, SharpLinkServerInvocationContext context)
         {
-            Require(error is InvalidOperationException && SharpLinkCallContext.Current?.SessionId == context.SessionId,
+            Require(error is InvalidOperationException && context.Call.SessionId is not null && context.Call.SessionId == context.SessionId,
                 "the custom mapper must run inside the failing asynchronous call's scope");
             return new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "mapped-in-scope");
         }
@@ -77,9 +77,10 @@ public sealed class CallContextDemandTests
     {
         public async ValueTask InvokeAsync(SharpLinkServerInvocationContext context, SharpLinkServerInvocationDelegate next)
         {
-            Require(ReferenceEquals(SharpLinkCallContext.Current, context), "middleware owns the current snapshot");
+            var call = context.Call;
+            Require(call.SessionId is not null, "middleware receives server facts");
             await next(context);
-            Require(ReferenceEquals(SharpLinkCallContext.Current, context), "middleware scope restored after next");
+            Require(call.SessionId == context.Call.SessionId, "middleware retains its invocation after next");
         }
     }
 }
@@ -94,7 +95,7 @@ public interface ICallContextDemandService : IService
     [NonCancellable, Sdk.Timeout(5)]
     ValueTask<int> ParentAsync(SharpLinkCallContextSnapshot? context = null);
     [NonCancellable, Sdk.Timeout(60)]
-    ValueTask<int> ChildAsync(SharpLinkCallContextSnapshot? context = null);
+    ValueTask<int> ChildAsync(SharpLinkParentDeadline parent = default, SharpLinkCallContextSnapshot? context = null);
 }
 
 [RpcService]
@@ -105,7 +106,7 @@ public sealed class CallContextDemandService : ICallContextDemandService
     internal int ChildCalls;
 
     public ValueTask<int> PlainAsync(int value)
-        => ValueTask.FromResult(SharpLinkCallContext.Current is null ? value : value + 1);
+        => ValueTask.FromResult(value);
 
     public async ValueTask<int> FailAsync()
     {
@@ -117,19 +118,21 @@ public sealed class CallContextDemandService : ICallContextDemandService
     {
         ParentSnapshot = context;
         await Task.Yield();
-        if (context is null || !ReferenceEquals(context, SharpLinkCallContext.Current))
+        if (context?.Call.SessionId is null)
             throw new InvalidOperationException("parent context missing after suspension");
-        var remaining = await Child.ChildAsync();
-        if (!ReferenceEquals(context, SharpLinkCallContext.Current))
-            throw new InvalidOperationException("nested call did not restore the parent's scope");
+        var remaining = await Child.ChildAsync(context.Call.ParentDeadline);
+        if (!ReferenceEquals(context, ParentSnapshot))
+            throw new InvalidOperationException("nested call overwrote the parent snapshot");
         return remaining;
     }
 
-    public ValueTask<int> ChildAsync(SharpLinkCallContextSnapshot? context = null)
+    public ValueTask<int> ChildAsync(SharpLinkParentDeadline parent = default, SharpLinkCallContextSnapshot? context = null)
     {
+        if (!parent.Equals(default(SharpLinkParentDeadline)))
+            throw new InvalidOperationException("client control reached the server");
         ChildCalls++;
         ChildSnapshot = context;
-        if (context is null || !ReferenceEquals(context, SharpLinkCallContext.Current))
+        if (context?.Call.SessionId is null)
             throw new InvalidOperationException("wrong child snapshot");
         // The receiver's monotonic deadline is intentionally not a public wall-clock API.
         var deadline = typeof(SharpLinkCallContextSnapshot)

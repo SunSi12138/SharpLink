@@ -20,6 +20,20 @@ public readonly struct SharpLinkCallContextValue
     /// <summary>Gets the immutable metadata for this request, when present.</summary>
     public SharpLinkMetadata? Metadata { get; }
 
+    /// <summary>Only the remaining lifetime, for an explicitly nested outgoing RPC.</summary>
+    public SharpLinkParentDeadline ParentDeadline => new(Deadline, Clock);
+
+    internal RpcDeadline Deadline { get; }
+    internal TimeProvider? Clock { get; }
+}
+
+/// <summary>An optional local parent deadline. It never carries identity, metadata or a cancellation token.</summary>
+/// <remarks>Pass <see cref="SharpLinkCallContextValue.ParentDeadline"/> to a child RPC. The default is independent.</remarks>
+public readonly struct SharpLinkParentDeadline
+{
+    internal SharpLinkParentDeadline(RpcDeadline deadline, TimeProvider? clock)
+        => (Deadline, Clock) = (deadline, clock);
+
     internal RpcDeadline Deadline { get; }
     internal TimeProvider? Clock { get; }
 }

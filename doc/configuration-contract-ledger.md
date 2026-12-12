@@ -147,7 +147,7 @@
 | 在线能力接口 | `ISharpLinkClientInterceptorReplacementControl`、`ISharpLinkServerInterceptorReplacementControl` |
 
 - 保留旧链的替换能力和 typed registry 的独立注册／排序操作；不把 Builder `Add*` 与 online replace 或 flow/item hook 混为一项。既有调用不在 await 后切换链，互操作与迁移以 [#1254](https://github.com/SunSi12138/SharpLink/pull/1254)、[生命周期与调用快照](configuration-lifetimes.md#三逻辑调用及物理尝试) 和 [旧链 Result](control-plane-results.md#live-replacement-of-the-original-interceptor-chain) 为准。`SharpLinkTypedInterceptorRegistryExtensions` 与 registry 操作归这里，不计入 20 个以 `Control` 结尾的接口。
-- 保留 `SharpLinkCallContextValue`、可留存快照和 `Current`。`RpcProxyOptions` 的 `BalancePreparedEndpoints` 不让未准备的新连接自动进入已有调用候选；`Metadata` 不成为握手身份。调用/生成选项已在 [公开语义](public-rpc-semantics.md) 和 [拓扑与准备](resilience.md#连接成功与拓扑就绪) 分界。Context 逃逸或 ambient 优化另由 [#1258](https://github.com/SunSi12138/SharpLink/issues/1258) 裁决，此处不重做或宣称端到端零分配。
+- 保留 `SharpLinkCallContextValue` 和可留存快照，移除 `Current`，嵌套调用按需显式传父期限。`RpcProxyOptions` 的 `BalancePreparedEndpoints` 不让未准备的新连接自动进入已有调用候选；`Metadata` 不成为握手身份。调用/生成选项已在 [公开语义](public-rpc-semantics.md) 和 [拓扑与准备](resilience.md#连接成功与拓扑就绪) 分界。上下文迁移见[显式调用上下文与子调用](calls-and-streaming.md#显式调用上下文与子调用)，此处不宣称端到端零分配。
 
 ## f10: 日志、Telemetry detail、支持快照
 
@@ -165,7 +165,7 @@
 ## 尚待裁决与验收
 
 - **F03 外部 factory 与平台结果**：框架只承诺配置回调/所有权阶段和向 OS 提交相应设置，不承诺任意外部 factory 的副作用、具体内核有效缓冲或吞吐。不同平台最终采用的值没有本台账新增实测；只在冻结候选的现有实包或平台回归范围内引用证据。
-- **F01/F06/F08/F09/F10 专项边界**：池/驻留及未来公开预算归 [#1213](https://github.com/SunSi12138/SharpLink/issues/1213)；安全默认与输入约束归 [#1215](https://github.com/SunSi12138/SharpLink/issues/1215)；Call Context/ambient 归 [#1258](https://github.com/SunSi12138/SharpLink/issues/1258)。配置现行合同不依赖为这些议题新增 API。F10 的 exporter/完整 feature 组合仍由发布验收承接。
+- **F01/F06/F08/F09/F10 专项边界**：池/驻留及未来公开预算归 [#1213](https://github.com/SunSi12138/SharpLink/issues/1213)；安全默认与输入约束归 [#1215](https://github.com/SunSi12138/SharpLink/issues/1215)；显式调用上下文迁移记录见 [#1258](https://github.com/SunSi12138/SharpLink/issues/1258)。F10 的 exporter/完整 feature 组合仍由发布验收承接。
 - **v2.0.3 迁移和实包**：优先使用现有 [迁移文档](migration.md) 与 [API 裁决表](3.0-api-decision-ledger.md)，只在确有成员或调用差异时更新；不要用 dev 中间版本当正式边界。最终 [#805](https://github.com/SunSi12138/SharpLink/issues/805) 的实包外部编译/生成器与迁移审核、[正式 Release Gate](https://github.com/SunSi12138/SharpLink/issues/1194) 的冻结 SHA/运行证据不能由本文静态复核、已有 PR CI 或局部探针替代。
 - **供 #1194 接续**：功能组合可引用 F01–F10 并记录实际显式选项、Resolved/Profile 默认、对应 owner/生效点及真实功能 witness。这里不建立、运行或缩减功能/性能/分配矩阵，不新增运行时默认或门禁。
 - 阶段完成时在 [#1212](https://github.com/SunSi12138/SharpLink/issues/1212) 记录合入 SHA、保留边界、补证和延期归属，并回填 [#1194](https://github.com/SunSi12138/SharpLink/issues/1194)、[#805](https://github.com/SunSi12138/SharpLink/issues/805)、[#1200](https://github.com/SunSi12138/SharpLink/issues/1200)。台账本身不是关单或发布授权。

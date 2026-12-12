@@ -43,7 +43,7 @@ public partial class RpcGenerator
             if (!HasValidCallContextParameter(method) || HasContextOverloadCollision(symbol, method))
             {
                 list.Add(new InvalidRpcMethodModel(InvalidRpcMethodKind.ContractMember, method.Name,
-                    "a server-injected call context must be the last parameter, use its default value, and not distinguish overloads on the wire",
+                    "optional controls must follow the payload in order: cancellation, parent deadline, server context; use default placeholders for deadline and context and do not distinguish overloads by them",
                     method.Locations.FirstOrDefault()));
             }
             if (HasByReferenceSignature(method))

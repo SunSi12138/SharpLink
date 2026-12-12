@@ -11,14 +11,14 @@ public sealed class CallContextValueTests
     [Arguments(true, true)]
     public async Task ExplicitValueSurvivesSuspensionAndCapsPreparedChild(bool middleware, bool queued)
     {
-        var service = new ValueFactsService { ExpectAmbient = middleware };
+        var service = new ValueFactsService();
         var builder = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .UseAuthenticator(SharpLinkAuthenticator.CreateServer(static (_, _) => ValueTask.FromResult(
                 SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("local-test")))))
             .RequireAuthentication().ReplaceService<IValueFactsService>(service);
         await using var workers = queued ? new WorkerQueueInterceptor() : null;
         if (workers is not null) builder.AddInterceptor(workers);
-        if (middleware) builder.AddInterceptor(new AmbientObserver());
+        if (middleware) builder.AddInterceptor(new InvocationObserver());
 
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -121,7 +121,7 @@ public sealed class CallContextValueTests
         if (await active.WaitAsync(guard.Token) != 42 || await deferred.WaitAsync(guard.Token) != "waiter" ||
             service.Saved.Metadata?[0].Value != "holder" || service.LastRead.SessionId != service.Saved.SessionId ||
             kernel.QueuedCalls != 0 ||
-            Volatile.Read(ref service.ReadCalls) != 1 || SharpLinkCallContext.Current is not null)
+            Volatile.Read(ref service.ReadCalls) != 1)
             throw new InvalidOperationException("queued explicit value crossed request/session boundaries or did not drain");
     }
 
@@ -152,11 +152,11 @@ public sealed class CallContextValueTests
             {
                 try
                 {
-                    if (SharpLinkCallContext.Current is not null)
-                        throw new InvalidOperationException("worker unexpectedly started with a request scope");
+                    var call = work.Context.Call;
+                    if (call.SessionId is null) throw new InvalidOperationException("missing worker call");
                     await work.Next(work.Context);
-                    if (SharpLinkCallContext.Current is not null)
-                        throw new InvalidOperationException("middleware scope escaped onto the worker");
+                    if (work.Context.Call.SessionId != call.SessionId || work.Context.Call.Metadata != call.Metadata)
+                        throw new InvalidOperationException("worker call changed while invoking next");
                     work.Done.SetResult();
                 }
                 catch (Exception error)
@@ -173,11 +173,11 @@ public sealed class CallContextValueTests
         }
     }
 
-    private sealed class AmbientObserver : ISharpLinkServerInterceptor
+    private sealed class InvocationObserver : ISharpLinkServerInterceptor
     {
         public ValueTask InvokeAsync(SharpLinkServerInvocationContext invocation, SharpLinkServerInvocationDelegate next)
-            => ReferenceEquals(SharpLinkCallContext.Current, invocation) ? next(invocation) :
-                throw new InvalidOperationException("interceptor lost its ambient invocation");
+            => invocation.Call.Authentication?.Subject == "local-test" ? next(invocation) :
+                throw new InvalidOperationException("interceptor lost its explicit invocation");
     }
 }
 
@@ -195,7 +195,6 @@ public interface IValueFactsService : IService
 [RpcService]
 public sealed class ValueFactsService : IValueFactsService
 {
-    internal bool ExpectAmbient;
     internal Func<SharpLinkCallContextValue, ValueTask<int>> InvokeChild = null!;
     internal readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -204,9 +203,8 @@ public sealed class ValueFactsService : IValueFactsService
 
     private void Check(in SharpLinkCallContextValue context)
     {
-        if (context.SessionId is null || context.Authentication?.Subject != "local-test" ||
-            (SharpLinkCallContext.Current is not null) != ExpectAmbient)
-            throw new InvalidOperationException("wrong call facts or ambient mode");
+        if (context.SessionId is null || context.Authentication?.Subject != "local-test")
+            throw new InvalidOperationException("wrong explicit call facts");
     }
 
     public ValueTask<string> ReadAsync(SharpLinkCallContextValue context = default)

@@ -32,6 +32,11 @@ public class SharpLinkCallContextSnapshot
         Metadata = metadata;
     }
 
+    /// <summary>Copies only immutable invocation facts, without retaining middleware or the invocation owner.</summary>
+    /// <remarks>A locally constructed data snapshot has no server provenance and returns the unbound default.</remarks>
+    public SharpLinkCallContextValue Call => DeadlineTimeProvider is { } clock
+        ? new(SessionId, Authentication, Metadata, LocalRpcDeadline, clock) : default;
+
     internal RpcDeadline LocalRpcDeadline { get; }
     internal TimeProvider? DeadlineTimeProvider { get; }
 

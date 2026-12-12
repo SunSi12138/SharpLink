@@ -35,7 +35,7 @@ public class GeneratedServerPreCreditTests
         var pumps = new Task[pumpCount];
         var clock = TimeProvider.System;
         var deadline = RpcDeadline.Create(TimeSpan.FromMinutes(1), clock);
-        using (SharpLinkCallContext.Push(new SharpLinkCallContextSnapshot(session.Id, null, deadline, clock)))
+        var callContext = new SharpLinkCallContextSnapshot(session.Id, null, deadline, clock);
         {
             // Timed sends turn the pending ValueTask into the physical receipt.
             for (var index = 0; index < pumps.Length; index++)
@@ -47,7 +47,7 @@ public class GeneratedServerPreCreditTests
                     codec,
                     new RpcMethodDescriptor(100, 200, RpcMethodKind.ServerStreaming, true, false, false, null)
                     { SupportsCancellation = true },
-                    CancellationToken.None).AsTask();
+                    CancellationToken.None, callContext).AsTask();
             }
         }
 

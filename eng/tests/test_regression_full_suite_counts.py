@@ -8,9 +8,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNNERS = (
-    ("send-credit-lease-race", 2477, 8),
-    ("generated-stream-snapshot-regression", 2469, 2),
-    ("send-credit-terminal-regression", 2469, 1),
+    ("send-credit-lease-race", 2478, 8),
+    ("generated-stream-snapshot-regression", 2470, 2),
+    ("send-credit-terminal-regression", 2470, 1),
 )
 
 

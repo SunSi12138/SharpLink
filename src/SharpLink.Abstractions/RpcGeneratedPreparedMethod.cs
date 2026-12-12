@@ -4,7 +4,7 @@ namespace SharpLink.Abstractions;
 public readonly record struct RpcGeneratedPreparedMethod(
     RpcMethodDescriptor Descriptor, RpcGeneratedMethodExecutor Execute)
 {
-    /// <summary>The generated Unary body accepts an explicit entry deadline and requires no ambient snapshot.</summary>
+    /// <summary>The generated Unary body accepts an explicit entry deadline and requires no allocated snapshot.</summary>
     public bool CanOmitCallContext { get; init; }
     /// <summary>The generated body reads immutable invocation facts by value.</summary>
     public bool UsesCallContextValue { get; init; }
@@ -17,20 +17,27 @@ public delegate ValueTask RpcGeneratedMethodExecutor(object service, IRpcGenerat
     in RpcMethodDescriptor method, long requestId, ReadOnlySequence<byte> arguments, IBufferWriter<byte>? output,
     CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline = default);
 
-/// <summary>Checks the receiver's frozen deadline at generated user-code entry when no ambient context is installed.</summary>
+/// <summary>Checks the receiver's frozen deadline at generated user-code entry independent of the calling thread.</summary>
 public readonly struct RpcGeneratedEntryDeadline
 {
     private readonly SharpLinkCallContextValue _value;
+
+    /// <summary>Explicit call snapshot for snapshot injection and streaming execution, when required.</summary>
+    public SharpLinkCallContextSnapshot? Snapshot { get; }
     internal RpcGeneratedUnaryInterceptors? TypedInterceptors { get; }
 
     internal RpcGeneratedEntryDeadline(RpcDeadline deadline, TimeProvider clock)
         : this(new SharpLinkCallContextValue(null, null, null, deadline, clock)) { }
 
-    internal RpcGeneratedEntryDeadline(in SharpLinkCallContextValue value, RpcGeneratedUnaryInterceptors? interceptors = null)
-        => (_value, TypedInterceptors) = (value, interceptors);
+    internal RpcGeneratedEntryDeadline(in SharpLinkCallContextValue value, RpcGeneratedUnaryInterceptors? interceptors = null,
+        SharpLinkCallContextSnapshot? snapshot = null)
+        => (_value, TypedInterceptors, Snapshot) = (value, interceptors, snapshot);
+
+    internal RpcGeneratedEntryDeadline(SharpLinkCallContextSnapshot snapshot, RpcGeneratedUnaryInterceptors? interceptors)
+        : this(snapshot.Call, interceptors, snapshot) { }
 
     internal RpcGeneratedEntryDeadline WithTypedInterceptors(RpcGeneratedUnaryInterceptors? interceptors)
-        => new(in _value, interceptors);
+        => new(in _value, interceptors, Snapshot);
 
     /// <summary>Whether this invocation captured an instance-wide typed interceptor chain.</summary>
     public bool HasTypedInterceptors => TypedInterceptors is not null;
@@ -66,7 +73,7 @@ public readonly struct RpcGeneratedEntryDeadline
         var source = await pending.ConfigureAwait(false) ??
             throw new SharpLinkException(SharpLinkErrorCode.Internal, "An intercepted RPC output stream was null.");
         var stream = InterceptResponseMessages(source, in method, cancellationToken);
-        await bridge.PumpOutboundStreamAsync(requestId, 0, stream, codec, method, cancellationToken).ConfigureAwait(false);
+        await bridge.PumpOutboundStreamAsync(requestId, 0, stream, codec, method, cancellationToken, Snapshot).ConfigureAwait(false);
     }
 
     internal SharpLinkAuthenticationContext? Authentication => _value.Authentication;
@@ -76,10 +83,7 @@ public readonly struct RpcGeneratedEntryDeadline
     {
         if (_value.SessionId is not null)
             return _value;
-        var snapshot = SharpLinkCallContext.Current ??
-            throw new InvalidOperationException("The server did not supply a call context.");
-        return new SharpLinkCallContextValue(snapshot.SessionId, snapshot.Authentication, snapshot.Metadata,
-            snapshot.LocalRpcDeadline, snapshot.DeadlineTimeProvider);
+        throw new InvalidOperationException("The server did not supply a call context.");
     }
 
     /// <summary>Throws DeadlineExceeded if decoding consumed the remaining request budget.</summary>

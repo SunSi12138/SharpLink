@@ -5,7 +5,8 @@ internal sealed partial class SharpLinkClient
     internal ValueTask InvokeOneWay<TRequest, TStreams>(RpcMethodDescriptor method,
         in TRequest request, IRpcCodec<TRequest> requestCodec, in TStreams streams, SharpLinkMetadata? metadata,
         CancellationToken cancellationToken, PreparedBindingSite prepared, RpcMetricIdentity? metricIdentity = null,
-        SharpLinkClientStreamModuleLeaseOwner? typedLifetime = null, TypedInterceptorSelection typedSelection = default)
+        SharpLinkClientStreamModuleLeaseOwner? typedLifetime = null, TypedInterceptorSelection typedSelection = default,
+        in SharpLinkParentDeadline parent = default)
         where TStreams : struct, IRpcClientStreamWriter
     {
         ArgumentNullException.ThrowIfNull(requestCodec);
@@ -13,7 +14,7 @@ internal sealed partial class SharpLinkClient
         RequirePreparedRpcShape(method);
         var interceptors = CaptureInterceptorGenerationForInvocation();
         var control = ResolveCallControlForInvocation(
-            method, metadata, includeClientDefault: false, interceptors, metricIdentity: metricIdentity,
+            method, metadata, includeClientDefault: false, interceptors, in parent, metricIdentity,
             typedSelection: typedSelection) with
         { PreparedSite = prepared, InputLifetime = typedLifetime };
         Interlocked.Increment(ref _activeLogicalInvocations);
@@ -47,7 +48,8 @@ internal sealed partial class SharpLinkClient
         in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec, in TStreams streams,
         SharpLinkMetadata? metadata, CancellationToken cancellationToken, PreparedBindingSite prepared,
         SharpLinkClientStreamModuleLeaseOwner? producerLifetime, RpcMetricIdentity? metricIdentity = null,
-        TypedInterceptorSelection typedSelection = default)
+        TypedInterceptorSelection typedSelection = default,
+        in SharpLinkParentDeadline parent = default)
         where TStreams : struct, IRpcClientStreamWriter
     {
         ArgumentNullException.ThrowIfNull(requestCodec);
@@ -56,7 +58,7 @@ internal sealed partial class SharpLinkClient
         RequirePreparedRpcShape(method);
         var interceptors = CaptureInterceptorGenerationForInvocation();
         var control = ResolveCallControlForInvocation(
-            method, metadata, includeClientDefault: false, interceptors, metricIdentity: metricIdentity,
+            method, metadata, includeClientDefault: false, interceptors, in parent, metricIdentity,
             typedSelection: typedSelection) with
         { PreparedSite = prepared, InputLifetime = producerLifetime };
         Interlocked.Increment(ref _activeLogicalInvocations);

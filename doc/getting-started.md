@@ -67,7 +67,7 @@ await server.WaitForShutdownAsync();
 
 `CreateProxy` 只在本地创建代理；连接 Ready 后，`PrepareAsync` 校验远端契约并绑定。准备的超时独立于下方的业务请求超时。实际双进程示例见 [Quick Start 客户端](../samples/QuickStart.Client/Program.cs)。
 
-每个 Client 都必须在 Build 前显式选择请求超时策略：`UseRequestTimeout()` 使用推荐的 30 秒 Unary fallback，`UseRequestTimeout(timeout)` 使用自定义 fallback，`DisableRequestTimeout()` 则明确关闭 Client-wide fallback。没有选择策略时 Build 会失败；方法 `[Timeout]` 和继承的父调用 `TimeBudget` 仍按各自规则生效。
+每个 Client 都必须在 Build 前显式选择请求超时策略：`UseRequestTimeout()` 使用推荐的 30 秒 Unary fallback，`UseRequestTimeout(timeout)` 使用自定义 fallback，`DisableRequestTimeout()` 则明确关闭 Client-wide fallback。没有选择策略时 Build 会失败；方法 `[Timeout]` 和显式传入的父期限 仍按各自规则生效。
 
 Client 和 Server 都是异步可释放对象。Server 使用 `StartAsync / WaitForShutdownAsync / StopAsync` 作为唯一 public lifecycle：`StartAsync` 成功后 Server 自己持有 accept/background runtime，`WaitForShutdownAsync` 只观察真正终止，应用信号通过 `StopAsync` 显式触发排空。不要用进程退出替代资源收口。
 

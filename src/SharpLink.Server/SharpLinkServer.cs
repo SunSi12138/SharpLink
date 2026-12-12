@@ -201,8 +201,7 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
         if (interceptors.Count == 0)
         {
             if (canOmit && _exceptionMapper is DefaultRpcExceptionMapper &&
-                (readsValue || metadata is null && connection.AuthenticationContext is null) &&
-                SharpLinkCallContext.Current is null)
+                (readsValue || metadata is null && connection.AuthenticationContext is null))
                 return null;
             return connection.GetCallContextSnapshot(deadline, metadata);
         }

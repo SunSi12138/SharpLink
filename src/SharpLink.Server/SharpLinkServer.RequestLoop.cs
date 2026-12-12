@@ -445,8 +445,7 @@ internal sealed partial class SharpLinkServer
         int oneWayInputCount,
         bool detachResponse)
     {
-        var requestScope = BeginDispatchRequestLogScope(_logger, requestId,
-            probeAmbient: detachResponse && (flags & ProtocolV2FrameFlags.HasReturn) != 0, out var hasRequestLogAmbient);
+        var requestScope = BeginRequestLogScope(_logger, requestId);
         ServerPreparedBindings.Use bindingUse = default;
         try
         {
@@ -476,7 +475,7 @@ internal sealed partial class SharpLinkServer
             }
 
             ValueTask dispatchTask;
-            var handoff = new DetachedResponseHandoff(detachResponse, hasRequestLogAmbient);
+            var handoff = new DetachedResponseHandoff(detachResponse);
             try
             {
                 var request = ReadRequestEnvelope(connection.Session, payload, flags);

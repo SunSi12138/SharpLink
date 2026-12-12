@@ -45,14 +45,14 @@ Server 在握手及新 RPC 进入服务时检查到期时间（UTC）。已过�
 
 ## 服务端授权
 
-服务实现或 Server Interceptor 可使用：
+服务实现接收 `SharpLinkCallContextValue call = default`，Server Interceptor 从 `context.Call` 取值。显式传入该值：
 
-- `SharpLinkAuthorization.GetRequiredAuthentication()`
-- `RequireActiveToken()`
-- `RequireScope("orders.read")`
-- `RequireTenant("tenant-a")`
+- `SharpLinkAuthorization.GetRequiredAuthentication(in call)`
+- `RequireActiveToken(in call)`
+- `RequireScope(in call, "orders.read")`
+- `RequireTenant(in call, "tenant-a")`
 
-没有身份时返回 `AuthenticationRejected`，`RequireActiveToken()` 发现过期时返回 `AuthenticationExpired`，scope 或 tenant 不符时返回 `AuthorizationDenied`。单独调用 `RequireScope()` 或 `RequireTenant()` 不检查凭据到期或撤销状态。授权应在业务副作用前完成；需要即时撤销或逐消息授权的应用必须实现自己的策略。`demo/Security` 同时证明 token、subject、tenant、scope 和 expiry 检查。
+没有身份时返回 `AuthenticationRejected`，`RequireActiveToken(in call)` 发现过期时返回 `AuthenticationExpired`，scope 或 tenant 不符时返回 `AuthorizationDenied`。单独调用 `RequireScope()` 或 `RequireTenant()` 不检查凭据到期或撤销状态。授权应在业务副作用前完成；需要即时撤销或逐消息授权的应用必须实现自己的策略。`demo/Security` 同时证明 token、subject、tenant、scope 和 expiry 检查。
 
 ## TLS
 

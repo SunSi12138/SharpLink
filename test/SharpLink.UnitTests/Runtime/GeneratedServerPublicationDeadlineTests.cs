@@ -34,11 +34,7 @@ public class GeneratedServerPublicationDeadlineTests
         var stream = new ThrowingCancellationStream();
         Exception? failure = null;
 
-        using (SharpLinkCallContext.Push(new SharpLinkCallContextSnapshot(
-                   session.Id,
-                   authentication: null,
-                   deadline,
-                   timeProvider)))
+        var context = new SharpLinkCallContextSnapshot(session.Id, null, deadline, timeProvider);
         {
             var pump = new RpcSessionGeneratedServerBridge(session).PumpOutboundStreamAsync(
                 74,
@@ -47,7 +43,7 @@ public class GeneratedServerPublicationDeadlineTests
                 new AdvancingIntCodec(timeProvider),
                 new RpcMethodDescriptor(101, 202, RpcMethodKind.ServerStreaming, true, false, false, null)
                 { SupportsCancellation = true },
-                CancellationToken.None).AsTask();
+                CancellationToken.None, context).AsTask();
 
             timeProvider.Advance(TimeSpan.FromSeconds(1));
             try
@@ -83,11 +79,7 @@ public class GeneratedServerPublicationDeadlineTests
         var codec = codecFactory(timeProvider);
         Exception? failure = null;
 
-        using (SharpLinkCallContext.Push(new SharpLinkCallContextSnapshot(
-                   session.Id,
-                   authentication: null,
-                   deadline,
-                   timeProvider)))
+        var context = new SharpLinkCallContextSnapshot(session.Id, null, deadline, timeProvider);
         {
             try
             {
@@ -98,7 +90,7 @@ public class GeneratedServerPublicationDeadlineTests
                     codec,
                     new RpcMethodDescriptor(101, 202, RpcMethodKind.ServerStreaming, true, false, false, null)
                     { SupportsCancellation = true },
-                    CancellationToken.None);
+                    CancellationToken.None, context);
             }
             catch (Exception exception)
             {

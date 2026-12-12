@@ -52,8 +52,7 @@ public sealed partial class ServiceLifetimeIntegrationTests
             tail.ReleaseDisposal.TrySetResult();
         }
 
-        Ensure(await log.ScopeExited(requestId).WaitAsync(guard.Token) is null,
-            "the detached log scope is not released inside the call context");
+        await log.ScopeExited(requestId).WaitAsync(guard.Token);
         await WaitUntilAsync(() => connection.ActiveCalls == 0 && connection.PreparedBindings.Snapshot().Users == 0 &&
             !connection.CallCancellations.TryGetValue(requestId, out _));
         Ensure(await service.GetInstanceIdAsync().AsTask().WaitAsync(guard.Token) == 2 &&
