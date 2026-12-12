@@ -47,6 +47,7 @@ internal sealed partial class RpcSession
 
         public SendPump(
             PipeWriter output,
+            bool namedPipe,
             RpcSessionFlushPolicyState flushPolicyState,
             int maxQueuedBytes,
             TimeProvider timeProvider,
@@ -70,7 +71,7 @@ internal sealed partial class RpcSession
 
             _progressQueue = CreateFrameQueue();
             _normalQueue = CreateFrameQueue();
-            _pumpLifetime = RunAsync();
+            _pumpLifetime = RunAsync(namedPipe);
         }
 
         private static int ComputeProgressReserveBytes(int maxQueuedBytes)
@@ -182,9 +183,10 @@ internal sealed partial class RpcSession
             }
         }
 
-        private async Task RunAsync()
+        private async Task RunAsync(bool namedPipe)
         {
             var pending = new List<OwnedFrame>(32);
+            var pipeFlush = namedPipe ? new NamedPipeFlush(this, pending) : null;
             Exception terminalException = CreateTransportClosedException();
             Exception? flushCleanupFailure = null;
             var bytesAccumulated = 0;
@@ -338,7 +340,7 @@ internal sealed partial class RpcSession
                             continue;
                     }
 
-                    await FlushAndReleaseAsync(pending).ConfigureAwait(false);
+                    await (pipeFlush is null ? FlushAndReleaseAsync(pending) : pipeFlush.Begin()).ConfigureAwait(false);
                     bytesAccumulated = 0;
                     batchStartTimestamp = 0;
                 }

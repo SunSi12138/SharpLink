@@ -34,6 +34,8 @@ internal class StreamTransportConnection : ITransportConnection, IQuiescentPumpF
     public PipeWriter Output { get; }
     public EndPoint? LocalEndPoint { get; }
     public EndPoint? RemoteEndPoint { get; }
+    internal bool IsWindowsNamedPipe => OperatingSystem.IsWindows() &&
+        (_stream.GetType() == typeof(NamedPipeClientStream) || _stream.GetType() == typeof(NamedPipeServerStream));
     internal bool IsPlainTcp => _stream is System.Net.Sockets.NetworkStream &&
         LocalEndPoint is System.Net.IPEndPoint && RemoteEndPoint is System.Net.IPEndPoint;
 
