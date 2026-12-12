@@ -10,7 +10,7 @@ using System.Text.Json;
 
 namespace SharpLink.CodecCompatibility;
 
-internal static class Program
+internal static partial class Program
 {
     private const string BuiltinRawCategory = "builtin-semantic-raw";
     private const string DesktopLinuxX64PlatformTag = "linux-x64-hosted-desktop-coreclr-net10";
@@ -75,12 +75,6 @@ internal static class Program
         .Select(static fixture => fixture.Id)
         .ToHashSet(StringComparer.Ordinal);
 
-    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
-    {
-        WriteIndented = true,
-        IncludeFields = true
-    };
-
     private static int Main(string[] args)
     {
         try
@@ -113,7 +107,7 @@ internal static class Program
 
     private static int Describe()
     {
-        Console.WriteLine(JsonSerializer.Serialize(CreateRuntimeManifest(), JsonOptions));
+        Console.WriteLine(JsonSerializer.Serialize(CreateRuntimeManifest(), DesktopJsonContext.Default.RuntimeManifest));
         return 0;
     }
 
@@ -181,6 +175,8 @@ internal static class Program
                 throw new InvalidOperationException($"Unsupported producer schemaVersion {producer.SchemaVersion} in {manifestFile}.");
 
             ValidateSameCommit(producer, consumer, manifestFile);
+            if (producer.ExecutionEnvironment == "hosted-desktop" && producer.RuntimeFamily is "CoreCLR" or "NativeAOT")
+                DesktopRuntimePair.Validate(producer);
             ValidateProducerCases(producer, manifestFile, skipBuiltinRaw);
 
             var producerRoot = Path.GetDirectoryName(manifestFile) ?? throw new InvalidOperationException($"Cannot resolve producer root for {manifestFile}.");
@@ -278,7 +274,11 @@ internal static class Program
         switch (profile)
         {
             case SummaryProfileDesktop:
-                ValidateGuaranteedDesktopIdentitySet(reports);
+                ValidateDesktopIdentitySet(reports, GuaranteedDesktopPlatformTags);
+                break;
+            case "runtime-pair":
+                ValidateDesktopIdentitySet(reports, DesktopRuntimePair.ExpectedTags(reports[0].Consumer));
+                DesktopRuntimePair.ValidateCorpus(sharpLinkCommit, results);
                 break;
             case SummaryProfileMobile:
                 ValidateDocumentedMobileEdgeGraph(reports);
@@ -288,7 +288,7 @@ internal static class Program
                 break;
             default:
                 throw new InvalidOperationException(
-                    $"Unknown summary profile '{profile}'. Expected {SummaryProfileDesktop}, {SummaryProfileMobile}, or {SummaryProfileAndroidArm64Device}.");
+                    $"Unknown summary profile '{profile}'. Expected {SummaryProfileDesktop}, runtime-pair, {SummaryProfileMobile}, or {SummaryProfileAndroidArm64Device}.");
         }
 
         results = results
@@ -324,7 +324,7 @@ internal static class Program
                 : RuntimeInformation.IsOSPlatform(OSPlatform.Linux)
                     ? "linux"
                     : "unknown";
-        var runtimeFamily = Type.GetType("Mono.Runtime") is null ? "CoreCLR" : "Mono";
+        var runtimeFamily = DesktopRuntimePair.RuntimeFamily;
         var compilationMode = !RuntimeFeature.IsDynamicCodeSupported
             ? "AOT"
             : RuntimeFeature.IsDynamicCodeCompiled
@@ -339,9 +339,10 @@ internal static class Program
             SharpLinkCommit = Environment.GetEnvironmentVariable("SHARPLINK_COMMIT")
                 ?? Environment.GetEnvironmentVariable("GITHUB_SHA")
                 ?? "unknown",
-            TargetFramework = "net10.0",
+            TargetFramework = DesktopRuntimePair.Framework,
             FrameworkDescription = RuntimeInformation.FrameworkDescription,
             RuntimeFamily = runtimeFamily,
+            RuntimeFamilySource = runtimeFamily == "NativeAOT" ? "build-runtime-selection" : "runtime-reflection",
             RuntimeVersion = Environment.Version.ToString(),
             SdkVersion = Environment.GetEnvironmentVariable("SHARPLINK_SDK_VERSION") ?? "unknown",
             RuntimeIdentifier = RuntimeInformation.RuntimeIdentifier,
@@ -353,7 +354,7 @@ internal static class Program
             PointerSize = IntPtr.Size,
             IsLittleEndian = BitConverter.IsLittleEndian,
             CompilationMode = compilationMode,
-            PlatformTag = $"{os}-{processArchitecture}-{executionEnvironment}-{runtimeFamily.ToLowerInvariant()}-net10"
+            PlatformTag = $"{os}-{processArchitecture}-{executionEnvironment}-{runtimeFamily.ToLowerInvariant()}-{DesktopRuntimePair.FrameworkTag}"
         };
     }
 
@@ -384,54 +385,6 @@ internal static class Program
         }
 
         return distinct[0];
-    }
-
-    private static void ValidateGuaranteedDesktopIdentitySet(IReadOnlyList<VerificationReport> reports)
-    {
-        if (reports.Count != GuaranteedDesktopPlatformTags.Length)
-        {
-            throw new InvalidOperationException(
-                $"Guaranteed desktop summary requires exactly {GuaranteedDesktopPlatformTags.Length} consumer reports, found {reports.Count}.");
-        }
-
-        AssertExactIdentitySet(
-            reports.Select(static report => report.Consumer.PlatformTag),
-            GuaranteedDesktopPlatformTags,
-            "desktop consumer identities");
-
-        var expectedFixtureIds = GetExpectedFixtureIds();
-        foreach (var report in reports)
-        {
-            ValidateConsumerPlatformTagConsistency(report.Consumer, $"desktop consumer {report.Consumer.PlatformTag}");
-            if (!string.Equals(report.Consumer.ExecutionEnvironment, "hosted-desktop", StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException(
-                    $"Desktop consumer {report.Consumer.PlatformTag} must report executionEnvironment=hosted-desktop, observed {report.Consumer.ExecutionEnvironment}.");
-            }
-
-            AssertExactIdentitySet(
-                report.Results.Select(static result => result.Consumer),
-                [report.Consumer.PlatformTag],
-                $"result consumer identities for {report.Consumer.PlatformTag}");
-            AssertExactIdentitySet(
-                report.Results.Select(static result => result.Producer),
-                GuaranteedDesktopPlatformTags,
-                $"producer identities for {report.Consumer.PlatformTag}");
-            AssertExactResultKeySet(
-                report,
-                GuaranteedDesktopPlatformTags,
-                expectedFixtureIds,
-                $"desktop result keys for {report.Consumer.PlatformTag}");
-            ValidateStrictResultSemantics(
-                report,
-                allowPortableRawRepresentation: false,
-                $"desktop result semantics for {report.Consumer.PlatformTag}");
-        }
-
-        AssertAggregateResultCount(
-            reports,
-            GuaranteedDesktopPlatformTags.Length * GuaranteedDesktopPlatformTags.Length * expectedFixtureIds.Length,
-            "Guaranteed desktop");
     }
 
     private static void ValidateDocumentedMobileEdgeGraph(IReadOnlyList<VerificationReport> reports)
@@ -770,8 +723,8 @@ internal static class Program
                 $"BLOCKER fixture={result.Fixture} producer={result.Producer} consumer={result.Consumer} " +
                 $"producerSize={result.ProducerSize} consumerSize={result.ConsumerSize} " +
                 $"producerPointer={result.ProducerPointerSize} consumerPointer={result.ConsumerPointerSize} " +
-                $"producerOffsets={JsonSerializer.Serialize(result.ProducerFieldOffsets, JsonOptions)} " +
-                $"consumerOffsets={JsonSerializer.Serialize(result.ConsumerFieldOffsets, JsonOptions)} " +
+                $"producerOffsets={JsonSerializer.Serialize(result.ProducerFieldOffsets, DesktopJsonContext.Default.DictionaryStringInt32)} " +
+                $"consumerOffsets={JsonSerializer.Serialize(result.ConsumerFieldOffsets, DesktopJsonContext.Default.DictionaryStringInt32)} " +
                 $"producerHash={result.ProducerWireHash} localHash={result.ConsumerLocalWireHash} " +
                 $"cross={FormatResult(result.CrossDeserializeResult)} logical={FormatResult(result.LogicalEquality)} " +
                 $"segmentedCross={FormatResult(result.SegmentedCrossDeserializeResult)} segmentedLogical={FormatResult(result.SegmentedLogicalEquality)} " +
@@ -786,7 +739,7 @@ internal static class Program
 
     private static T ReadJson<T>(string path)
     {
-        var value = JsonSerializer.Deserialize<T>(File.ReadAllText(path), JsonOptions);
+        var value = (T?)JsonSerializer.Deserialize(File.ReadAllText(path), typeof(T), DesktopJsonContext.Default);
         return value ?? throw new InvalidOperationException($"Failed to deserialize {path} as {typeof(T).Name}.");
     }
 
@@ -795,7 +748,7 @@ internal static class Program
         var directory = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(directory))
             Directory.CreateDirectory(directory);
-        File.WriteAllText(path, JsonSerializer.Serialize(value, JsonOptions), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        File.WriteAllText(path, JsonSerializer.Serialize(value, typeof(T), DesktopJsonContext.Default), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
     }
 
     private static string GetRequiredOption(string[] args, string name)
@@ -827,6 +780,6 @@ internal static class Program
         Console.Error.WriteLine("  SharpLink.CodecCompatibility produce --output <dir>");
         Console.Error.WriteLine("  SharpLink.CodecCompatibility verify --input <producer-root> --output <verification.json>");
         Console.Error.WriteLine("  SharpLink.CodecCompatibility self --output <dir>");
-        Console.Error.WriteLine("  SharpLink.CodecCompatibility summarize --input <verification-root> --output <dir> --profile <desktop|mobile|android-arm64-device>");
+        Console.Error.WriteLine("  SharpLink.CodecCompatibility summarize --input <verification-root> --output <dir> --profile <desktop|runtime-pair|mobile|android-arm64-device>");
     }
 }

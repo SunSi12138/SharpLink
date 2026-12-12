@@ -173,6 +173,10 @@ internal sealed class Fixture<T> : IFixture where T : struct
 
     private static string Describe(T value)
     {
+#if SHARPLINK_DESKTOP_AOT
+        // Diagnostics only. Verify always compares the actual typed values.
+        return value.ToString() ?? typeof(T).Name;
+#else
         try
         {
             return JsonSerializer.Serialize(value, DescribeOptions);
@@ -181,6 +185,7 @@ internal sealed class Fixture<T> : IFixture where T : struct
         {
             return value.ToString() ?? typeof(T).Name;
         }
+#endif
     }
 
     private static string Hash(ReadOnlySpan<byte> bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
@@ -228,12 +233,12 @@ internal static class FixtureRegistry
     {
         return
         [
-            Poison("ByteInt32", [nameof(ByteInt32.A), nameof(ByteInt32.B)], static (ref ByteInt32 value) =>
+            Poison("ByteInt32", [(nameof(ByteInt32.A), sizeof(byte)), (nameof(ByteInt32.B), sizeof(int))], static (ref ByteInt32 value) =>
             {
                 value.A = 0x12;
                 value.B = 0x34567890;
             }),
-            Poison("Int64Byte", [nameof(Int64Byte.A), nameof(Int64Byte.B)], static (ref Int64Byte value) =>
+            Poison("Int64Byte", [(nameof(Int64Byte.A), sizeof(long)), (nameof(Int64Byte.B), sizeof(byte))], static (ref Int64Byte value) =>
             {
                 value.A = 0x0102030405060708;
                 value.B = 0x5A;
@@ -361,7 +366,7 @@ internal static class FixtureRegistry
         H = value.H + offset
     };
 
-    private static PaddingPoisonResult Poison<T>(string fixture, string[] fieldNames, RefMutator<T> mutate) where T : struct
+    private static PaddingPoisonResult Poison<T>(string fixture, (string Name, int Size)[] fields, RefMutator<T> mutate) where T : struct
     {
         var size = Unsafe.SizeOf<T>();
         var sourceA = new byte[size];
@@ -381,7 +386,7 @@ internal static class FixtureRegistry
         if (wireA.Length != wireB.Length)
             differing.Add(Math.Min(wireA.Length, wireB.Length));
 
-        var padding = FindPaddingOffsets<T>(fieldNames);
+        var padding = FindPaddingOffsets<T>(fields);
         return new PaddingPoisonResult
         {
             Fixture = fixture,
@@ -405,14 +410,12 @@ internal static class FixtureRegistry
         return writer.WrittenSpan.ToArray();
     }
 
-    private static List<int> FindPaddingOffsets<T>(string[] fieldNames) where T : struct
+    private static List<int> FindPaddingOffsets<T>((string Name, int Size)[] fields) where T : struct
     {
         var occupied = new bool[Unsafe.SizeOf<T>()];
-        foreach (var fieldName in fieldNames)
+        foreach (var (fieldName, fieldSize) in fields)
         {
-            var field = typeof(T).GetField(fieldName) ?? throw new InvalidOperationException($"Missing field {typeof(T).Name}.{fieldName}.");
             var offset = Marshal.OffsetOf<T>(fieldName).ToInt32();
-            var fieldSize = Marshal.SizeOf(field.FieldType);
             for (var index = offset; index < Math.Min(offset + fieldSize, occupied.Length); index++)
                 occupied[index] = true;
         }
