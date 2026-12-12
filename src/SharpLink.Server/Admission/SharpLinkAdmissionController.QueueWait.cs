@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Threading.RateLimiting;
 
@@ -10,6 +11,9 @@ internal sealed partial class SharpLinkAdmissionController
         CancellationToken caller)
         => WaitForAdmissionCoreAsync(new AdmissionQueueWait(this, request, failedSlot, retainedBytes, caller), deadline);
 
+    // Dispatch consumes the decision once. Only pool its suspended frame;
+    // retire the queue charge and cancellation links in finally, before publication.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private static async ValueTask<AdmissionDecision> WaitForAdmissionCoreAsync(
         AdmissionQueueWait wait, RpcDeadline deadline)
     {
