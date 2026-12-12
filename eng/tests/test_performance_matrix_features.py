@@ -558,8 +558,6 @@ class FeatureMatrixTests(unittest.TestCase):
 
     def test_call_di_requires_real_owners_disposal_and_original_session(self):
         name = "tcp-unary-call-di-async-dispose"
-        skipped = feature_matrix.make_plan(Namespace(mode="allocation", feature_profile=[name]))
-        self.assertEqual("not-run", skipped["profiles"][0]["state"])
         entry = feature_matrix.make_plan(Namespace(mode="performance", feature_profile=[name]))["profiles"][0]
         counts = ("handlerEntered", "handlerPending", "handlerPublished", "handlerConsumed", "serviceCreated",
                   "serviceDisposePending", "serviceDisposed", "scopeCreated", "scopeDisposePending", "scopeDisposed",
@@ -587,6 +585,46 @@ class FeatureMatrixTests(unittest.TestCase):
                            ("frequency", 0), ("elapsedTicks", 0), ("cpuTicks", -1), ("latencyTicks", [12] * 511)):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 feature_matrix.validate_raw(entry, {**raw, key: value})
+
+    def test_call_di_allocation_keeps_lease_controls_and_checks_each_owner(self):
+        name = "tcp-unary-call-di-async-dispose"
+        entry = feature_matrix.make_plan(Namespace(mode="allocation", feature_profile=[name]))["profiles"][0]
+        counts = ("handlerEntered", "handlerPending", "handlerPublished", "handlerConsumed", "serviceCreated",
+                  "serviceDisposePending", "serviceDisposed", "scopeCreated", "scopeDisposePending", "scopeDisposed",
+                  "completed", "distinctOwners")
+        rows = []
+        for i, (kind, n) in enumerate(entry["windows"]):
+            start = i * 10_000
+            rows.append(dict(kind=kind, count=n, start=start, logical=start + n,
+                             drained=start + {"empty": 9, "host": 2 * n, "tcp": 4 * n}[kind],
+                             sameSessionDrained=True, lifecycleWitness=dict.fromkeys(counts, n)))
+        raw = dict(schemaVersion=1, featureProfile=name, mode="allocation", configuration="Release",
+                   runtimePatch="10.0.15", jit=True, runtimeProfile="Balanced", concurrency=1,
+                   shape="prepared-generated-unary-int32-int32-to-int32", transport="tcp-loopback-same-process",
+                   accounting="client-server-process-total", physicalSession="00000000-0000-0000-0000-000000000218",
+                   warmupPerArm=64, hostBoundary="registered-call-awaiting-lease-without-transport-or-dispatch",
+                   sameSessionDrained=True, sameSessionReused=True, activation=dict(serviceHeld=True, scopeHeld=True),
+                   samples=rows)
+        receipt = feature_matrix.validate_raw(entry, raw)
+        self.assertFalse(receipt["controlSubtraction"])
+        self.assertEqual(9, receipt["windows"][0]["drainedBytes"])
+        self.assertEqual(2, receipt["windows"][1]["bytesPerHostCall"])
+        self.assertNotIn("bytesPerLogicalRpc", receipt["windows"][1])
+        self.assertEqual(4, receipt["windows"][2]["bytesPerLogicalRpc"])
+        for mutate in (lambda x: x["samples"].pop(), lambda x: x["samples"].reverse(),
+                       lambda x: x["samples"][2].update(logical=0), lambda x: x.update(cpuTicks=1),
+                       lambda x: x["samples"][0].update(sameSessionDrained=False),
+                       lambda x: x.update(sameSessionReused=False), lambda x: x.update(hostBoundary="fake")):
+            bad = deepcopy(raw)
+            mutate(bad)
+            with self.assertRaises(ValueError):
+                feature_matrix.validate_raw(entry, bad)
+        for row in rows[:3]:
+            for key in counts:
+                row["lifecycleWitness"][key] += 1
+                with self.subTest(kind=row["kind"], key=key), self.assertRaises(ValueError):
+                    feature_matrix.validate_raw(entry, raw)
+                row["lifecycleWitness"][key] -= 1
 
     def test_metadata_zstd_requires_delivery_and_per_window_codec_counts(self):
         for case in ("metadata-zstd-below-threshold", "metadata-zstd-compressed"):
