@@ -295,6 +295,28 @@ For an **untimed** adapter check, use the Release benchmark DLL with
 `--rpc-feature-unary-split witness <profile> <new-json-path>` and either ID above.
 It exercises four calls after two warmups. A witness cannot be replayed as a timed report.
 
+#### Recovered split: server logging scope evidence (untimed)
+
+Use the same Release .NET 10 benchmark DLL and recovered profile. Run each mode
+once with a new output path. These are functional checks, **not** new matrix
+profiles, allocation samples, working-set reports or timing inputs.
+
+~~~sh
+retry=tcp-unary-idempotent-retry-deadline-typed-meter-recovered-split
+dotnet "$dll" --rpc-feature-unary-split log-scope-off "$retry" "$out/scope-off.json"
+dotnet "$dll" --rpc-feature-unary-split log-scope-on "$retry" "$out/scope-on.json"
+~~~
+
+Both modes install the same server logging provider. Two markers outside the
+business window prove it is live even when scope capture is disabled. After two
+warmups, require four successes, four failed first attempts and eight physical
+server entries. With capture enabled, all eight request scopes must be distinct,
+nested under the original session scope and disposed; with capture disabled
+the request and session scope counts must be zero. No client scope is required.
+Keep the original typed response, retry, Meter, drain and reuse checks. Verify
+session scope disposal after server shutdown before writing count-only results.
+The observer never formats application logs or exports identifiers or fingerprints.
+
 ### TCP ACK and single input (allocation only)
 
 ~~~sh
