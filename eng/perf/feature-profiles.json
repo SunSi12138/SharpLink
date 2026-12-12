@@ -311,6 +311,18 @@
       ],
       "adapter": "named-credit512"
     },
+    "tcp-unary-idempotent-off-split": {
+      "families": [],
+      "adapter": "unary-split"
+    },
+    "tcp-unary-idempotent-retry-deadline-typed-meter-recovered-split": {
+      "families": [
+        "F05",
+        "F09",
+        "F10"
+      ],
+      "adapter": "unary-split"
+    },
     "tcp-unary-admission-retry-deadline-first": {
       "families": [
         "F05",

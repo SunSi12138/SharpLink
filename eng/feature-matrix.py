@@ -148,6 +148,22 @@ def make_plan(args):
                 (("control", 0, 0), ("fixed-flow", 0, 16), ("steady-item", 128, 16), ("steady-item", 1024, 16),
                  ("control", 0, 0), ("fixed-flow", 0, 16), ("steady-item", 1024, 16), ("steady-item", 128, 16))
                 if args.mode == "allocation" else (("timed-stream", 1024, 128),))]
+        elif config["adapter"] == "unary-split":
+            case = name.removeprefix("tcp-unary-").removesuffix("-split")
+            require(case in ("idempotent-off", COMBINED + "-recovered") and name == f"tcp-unary-{case}-split" and
+                    families == MATCHED_UNARY[case], "wrong split Unary profile")
+            if args.mode != "performance":
+                entry.update(state="not-run", reason="Split Unary profiles collect timing only.")
+            else:
+                recovered = case == COMBINED + "-recovered"
+                entry.update(state="planned", adapter=config["adapter"], case=case,
+                             transport="tcp-loopback-two-process", shape="prepared-generated-unary-int32-to-int32",
+                             runtime="net10.0-jit", performanceProfile="Balanced", concurrency=1,
+                             accounting="client-server-separate-processes", rawReport=f"{name}/raw.json",
+                             operations=1024, warmupOperations=512,
+                             witness=dict(method="RetryAsync(int)", attemptsPerKey=2 if recovered else 1,
+                                          typedSides=["client", "server"] if recovered else [],
+                                          positiveDeadline=recovered, meter=recovered))
         elif config["adapter"] == "admission-retry":
             prefix = "tcp-unary-admission-retry-deadline-"
             require(name in (prefix + "first", prefix + "recovered") and families == ["F05", "F06"],
@@ -344,6 +360,8 @@ def validate_raw(entry, report):
         return validate_oneway(entry, report)
     if entry.get("adapter") == "named-credit512":
         return validate_named_credit(entry, report)
+    if entry.get("adapter") == "unary-split":
+        return validate_unary_split(entry, report)
     if entry.get("adapter") == "unary-controls":
         return validate_unary_controls(entry, report)
     if entry.get("adapter") == "call-lifetime":
@@ -633,6 +651,86 @@ def validate_retry_outcome(row, logical, successful, retried):
             expect(meter[side], field, successful)
         for field in ("failedUnavailable", "unavailableDuration"):
             expect(meter[side], field, started - successful, optional=True)
+
+
+def split_unary_metrics(client, server, count, attempts, latencies):
+    def whole(value, minimum=0):
+        return type(value) is int and minimum <= value < 2 ** 63
+
+    measurements = {"logicalCompleted": count, "physicalAttempts": attempts}
+    for role, side in (("client", client), ("server", server)):
+        frequency, elapsed, cpu = side["frequency"], side["elapsedTicks"], side["cpuTicks"]
+        require(whole(frequency, 1) and whole(elapsed, 1) and whole(cpu), f"invalid {role} clock or CPU")
+        measurements[role] = {
+            "cpuTicksObserved": cpu > 0,
+            "cpuMicrosecondsPerLogicalRpc": cpu / (10 * count) if cpu else None,
+            "cpuMicrosecondsPerAttempt": cpu / (10 * attempts) if cpu else None,
+            "elapsedSeconds": elapsed / frequency,
+        }
+    require(isinstance(latencies, list) and len(latencies) == count and all(whole(tick) for tick in latencies)
+            and sum(latencies) <= client["elapsedTicks"], "invalid c1 logical response latencies")
+    # CPU ticks always use TimeSpan's 100 ns unit. The two clocks and drain
+    # boundaries are independent, so sum only the two observed CPU costs.
+    total = client["cpuTicks"] + server["cpuTicks"] if client["cpuTicks"] and server["cpuTicks"] else None
+    measurements["sumCpuMicrosecondsPerLogicalRpc"] = total / (10 * count) if total else None
+    measurements["sumCpuMicrosecondsPerAttempt"] = total / (10 * attempts) if total else None
+    ordered = sorted(latencies)
+    measurements["logicalRpcPerSecond"] = count * client["frequency"] / client["elapsedTicks"]
+    measurements["serverAttemptsPerSecond"] = attempts * server["frequency"] / server["elapsedTicks"]
+    measurements["latencyMicroseconds"] = {
+        label: ordered[(count * rank + 999) // 1000 - 1] * 1_000_000 / client["frequency"]
+        for label, rank in (("p50", 500), ("p95", 950), ("p99", 990), ("p999", 999))
+    }
+    return measurements
+
+
+def validate_unary_split(entry, report):
+    def confirm(source, key, expected):
+        require(type(source.get(key)) is type(expected) and source[key] == expected,
+                f"wrong split Unary field: {key}")
+
+    witness = entry["witness"]
+    for key, expected in dict(schemaVersion=1, mode="performance", configuration="Release", jit=True,
+                              runtimeProfile=entry["performanceProfile"], sameSessionReused=True,
+                              method=witness["method"]).items():
+        confirm(report, key, expected)
+    for key in ("featureProfile", "transport", "shape", "concurrency", "accounting", "warmupOperations"):
+        confirm(report, key, entry[key])
+    require(isinstance(report["runtimePatch"], str) and re.fullmatch(r"10\.\d+\.\d+", report["runtimePatch"]) and
+            report["serverRuntimePatch"] == report["runtimePatch"] and
+            all(type(report[k]) is int and report[k] > 0 for k in ("clientPid", "serverPid")) and
+            report["clientPid"] != report["serverPid"], "invalid split Unary process identity")
+    session = report["physicalSession"]
+    require(isinstance(session, str) and UUID(session).int != 0 and session == report["serverPhysicalSession"],
+            "split Unary peers require a common original session")
+    count = entry["operations"]
+    attempts = count * witness["attemptsPerKey"]
+    unavailable = attempts - count
+    for k, v in dict(logicalCompleted=count, verifiedKeys=count, attempts=attempts, unavailable=unavailable,
+                     clientDrained=True, serverDrained=True).items():
+        confirm(report, k, v)
+    for role in ("client", "server"):
+        confirm(report, role + "TypedHits", count if role in witness["typedSides"] else 0)
+        remaining = report[role + "CanaryDeadlineTicks"]
+        require(type(remaining) is int and 0 < remaining <= 50_000_000 if witness["positiveDeadline"] else remaining is None,
+                f"{role}: did not observe split Unary deadline policy")
+        receipt = report[role]["meterReceipt"]
+        confirm(receipt, "attempts", attempts if witness["meter"] and role == "client" else 0)
+        confirm(receipt, "unexpected", 0)
+        retries = unavailable if role == "client" else 0
+        if retries or "retries" in receipt:
+            confirm(receipt, "retries", retries)
+        for side in ("client", "server"):
+            completed = count if role == side and witness["meter"] else 0
+            failed = unavailable if role == side == "server" else 0
+            for key in ("started", "activeAdded", "activeRemoved"):
+                confirm(receipt[side], key, completed + failed)
+            for key in ("completed", "duration"):
+                confirm(receipt[side], key, completed)
+            for key in ("failedUnavailable", "unavailableDuration"):
+                if failed or key in receipt[side]:
+                    confirm(receipt[side], key, failed)
+    return split_unary_metrics(report["client"], report["server"], count, attempts, report["latencyTicks"])
 
 
 def validate_unary_controls(entry, report):
@@ -976,6 +1074,8 @@ def run(args, plan):
             command = common + ["--rpc-feature-named-credit", entry["mode"], name, str(raw)]
         elif entry["adapter"] == "unary-controls":
             command = common + ["--rpc-feature-unary-controls", entry["mode"], name, str(raw)]
+        elif entry["adapter"] == "unary-split":
+            command = common + ["--rpc-feature-unary-split", entry["mode"], name, str(raw)]
         elif entry["adapter"] == "admission-retry":
             command = common + ["--rpc-feature-admission-retry", entry["mode"], name, str(raw)]
         elif entry["adapter"] == "call-lifetime":

@@ -240,6 +240,34 @@ window. Timing and CPU end at logical completion; physical drain is checked sepa
 CPU is a **combined process** measurement. Exhaustion stays allocation-only: no successful
 calls exist for the latency denominator.
 
+### Matched Unary across separate processes
+
+~~~sh
+SHARPLINK_MATRIX_PLAN_ONLY=1 python3 eng/feature-matrix.py --mode performance \
+  --feature-profile tcp-unary-idempotent-off-split \
+  --feature-profile tcp-unary-idempotent-retry-deadline-typed-meter-recovered-split
+~~~
+
+Both profiles call the generated `RetryAsync(int)` over TCP at c1 in distinct
+client and server processes. They do not reinterpret the existing process-total
+samples. One successful request per key requires one server entry with all controls
+off or two with immediate recovery (one Unavailable response, an active deadline,
+typed responses and Meter). Check each key and actual server entries independently
+of client retry decisions. Both ends must drain and reuse the original connection.
+
+Client elapsed and response latencies end at logical completion. Server timing
+uses the server's own frequency and includes physical drain. CPU ticks are 100 ns
+process totals for the corresponding window; a zero reading means insufficient
+resolution, not free execution. The CPU sum combines costs from those two distinct
+windows per logical completion or per server attempt; it is unavailable if either
+side returned zero ticks. No cross-process timestamp subtraction is valid.
+The client reports nearest-rank P50/P95/P99/P99.9 over 1,024 logical calls after
+512 warmups. This is a short smoke sample, not a stable tail or release verdict.
+
+For an **untimed** adapter check, use the Release benchmark DLL with
+`--rpc-feature-unary-split witness <profile> <new-json-path>` and either ID above.
+It exercises four calls after two warmups. A witness cannot be replayed as a timed report.
+
 ### TCP ACK and single input (allocation only)
 
 ~~~sh
