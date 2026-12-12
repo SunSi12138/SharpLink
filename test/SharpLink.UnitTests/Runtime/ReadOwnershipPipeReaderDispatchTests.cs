@@ -245,6 +245,34 @@ public class ReadOwnershipPipeReaderDispatchTests
             "the negative control must pass the unchanged 10-second timeout to the real callback wait");
     }
 
+    [Test]
+    [TUnit.Core.Timeout(QueuedWorkloadParentTimeoutMilliseconds)]
+    public async Task QueuedWorkerTimeoutAfterProgressShouldRetainItsIdentity(CancellationToken cancellationToken)
+    {
+        var expected = new TimeoutException("worker timed out after one callback");
+        var diagnostics = new QueuedRegistrationDiagnostics();
+        var control = new QueuedRegistrationControl { TimeoutAfterFirstIteration = expected };
+        TimeoutException? observed = null;
+        try
+        {
+            await RunQueuedRegistration(false, false, diagnostics, control, cancellationToken);
+        }
+        catch (TimeoutException error)
+        {
+            observed = error;
+        }
+
+        Ensure(ReferenceEquals(observed, expected) && ReferenceEquals(diagnostics.WorkerError, expected) &&
+            ReferenceEquals(diagnostics.OuterError, expected),
+            "the workload guard must not replace the worker's own timeout");
+        Ensure(diagnostics.CompletedIterations == 1 && diagnostics.CallbacksObserved == 1 &&
+            diagnostics.AdvanceCountObserved == 1,
+            "the worker must fail after exactly one consumed read");
+        Ensure(diagnostics.WorkerTerminal == 2 && diagnostics.WorkerExited != 0 &&
+            diagnostics.JoinReturned >= diagnostics.WorkerExited,
+            "the failed worker must be joined before the timeout is observed by the caller");
+    }
+
     private static async Task RunQueuedRegistration(bool late, bool useSchedulingContext,
         QueuedRegistrationDiagnostics diagnostics, QueuedRegistrationControl? control = null,
         CancellationToken cancellationToken = default)
@@ -433,11 +461,14 @@ public class ReadOwnershipPipeReaderDispatchTests
         private readonly TaskCompletionSource _heldCallbackFinished =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _publicationHeld;
+        internal TimeoutException? TimeoutAfterFirstIteration { get; init; }
         internal int ProgressPauses { get; private set; }
         internal bool HeldCallbackDrained { get; private set; }
 
         internal void BeforeIteration(int iteration, QueuedRegistrationDiagnostics diagnostics)
         {
+            if (iteration == 1 && TimeoutAfterFirstIteration is { } timeout)
+                throw timeout;
             if (!delayProgress || (iteration != 1 && iteration != 5_501))
                 return;
             Ensure(Task.CurrentId is null && !Thread.CurrentThread.IsThreadPoolThread &&
