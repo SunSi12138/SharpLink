@@ -47,6 +47,46 @@ class FeatureMatrixTests(unittest.TestCase):
             self.assertEqual([["timed-stream", 1024, 128]], stream["windows"])
             self.assertFalse(output.exists())
 
+    def test_oneway_split_allocation_witness_and_negative_controls(self):
+        profiles = ["tcp-unary-plain", "tcp-oneway-plain"]
+        unary, entry = feature_matrix.make_plan(Namespace(mode="allocation", feature_profile=profiles))["profiles"]
+        self.assertEqual(profiles, [unary["featureProfile"], entry["featureProfile"]])
+        self.assertNotEqual(unary["rawReport"], entry["rawReport"])
+        timed = feature_matrix.make_plan(Namespace(mode="performance", feature_profile=profiles))["profiles"]
+        self.assertEqual(["planned", "not-run"], [item["state"] for item in timed])
+        session = "00000000-0000-0000-0000-000000000119"
+        report = dict(schemaVersion=1, featureProfile=profiles[1], mode="allocation",
+                      transport="tcp-loopback-two-process", shape="generated-oneway-int32-int32",
+                      runtimeProfile="Balanced", clientIssuers=1, configuration="Release",
+                      runtimePatch="10.0.15", jit=True, clientPid=1, serverPid=2,
+                      physicalSession=session, serverPhysicalSession=session, windows=[])
+        for i, (kind, n) in enumerate(entry["windows"]):
+            start = i * 10000
+            def side(rate):
+                return dict(startAllocatedBytes=start, logicalAllocatedBytes=start + n * rate,
+                            drainedAllocatedBytes=start + n * rate + 1)
+            report["windows"].append(dict(id=i, kind=kind, localAccepted=n, remoteReceived=n, remoteCompleted=n,
+                                          sameSessionDrained=True, client=side(2), server=side(5)))
+        result = feature_matrix.validate_raw(entry, report)["windows"]
+        self.assertEqual(6, len(result))
+        self.assertNotIn("drainedBytesPerRpc", result[0]["client"])
+        self.assertEqual(2, result[1]["client"]["logicalBytesPerRpc"])
+        self.assertEqual(5 + 1 / 128, result[1]["server"]["drainedBytesPerRpc"])
+        for parent, key, value in (((), "serverPid", 1), ((), "serverPhysicalSession", "other"),
+                                   ((), "windows", report["windows"][:-1]),
+                                   (("windows", 2), "id", 1), (("windows", 2), "kind", "control"),
+                                   (("windows", 2), "localAccepted", 127), (("windows", 2), "remoteReceived", 129),
+                                   (("windows", 2), "remoteCompleted", 127), (("windows", 2), "sameSessionDrained", False),
+                                   (("windows", 2, "server"), "startAllocatedBytes", 0),
+                                   (("windows", 2, "client"), "drainedAllocatedBytes", 0)):
+            bad = deepcopy(report)
+            target = bad
+            for part in parent:
+                target = target[part]
+            target[key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                feature_matrix.validate_raw(entry, bad)
+
     def test_bad_selections_and_existing_attempt_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "attempt"
