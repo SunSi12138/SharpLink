@@ -13,6 +13,22 @@ window, and fences the same connection with a normal-priority HealthCheck. Credi
 must return while the mapper is still held. The existing two-second drain test
 keeps its original timeout and assertions.
 
+## Credit before serialization
+
+When the generated path obtains an exact size, acquire flow
+credit for `max(1, encodedBytes)` before renting the item frame writer. Serialize
+once with any sizing snapshot, verify the actual size, then publish the frame.
+Cancellation before credit must neither charge nor serialize. If serialization,
+a size mismatch, cancellation or send failure prevents publication after the
+charge, return unsent credit exactly once. A codec that cannot provide an exact
+size serializes first under a separate [local admission budget](limits-and-tuning.md).
+That budget is not a cap on all waiting writers. Neither it nor stream credit
+replaces the send pump’s byte-capacity limit.
+
+See [frame and refund tests](../test/SharpLink.UnitTests/Runtime/SendStreamChunkKnownSizeTests.cs),
+[backpressure tests](../test/SharpLink.UnitTests/Runtime/GeneratedServerBridgeTests.cs)
+and the [original ordering decision](https://github.com/SunSi12138/SharpLink/blob/99cc82c8f797c556029bdaf5e35ad50b1a81b97d/doc/issue-166-send-credit-go-nogo.md).
+
 ## Transport-only terminal handling
 
 - The business/user-code terminal gate remains closed.
@@ -31,13 +47,11 @@ keeps its original timeout and assertions.
 
 ## Scope and validation
 
-This change does not alter public APIs, generated Stub contracts, generated ABI
-identity/version, wire frames, method-fact resolution or outbound method snapshots.
-It is independent of the MethodShape performance proposal in PR #754.
+Terminal receive accounting does not require a change to the public API,
+generated ABI, wire format or outbound method snapshots.
 
 Tests cover exact raw/compressed credit totals, buffered-byte release, absent and
 live routes, invalid lengths, terminal transitions during decode and decode
 failure, duplicate/late data, route replacement and stale pooled generations.
-The focused before/after test and full repository validation must run against the
-standalone branch before acceptance; prior PR #754 results are reference evidence,
-not a substitute for validating this extraction.
+The [queued OneWay integration test](../test/SharpLink.IntegrationTests/IntegrationBehaviorTests.TerminalStreamCredit.cs)
+checks that credit returns before the blocked exception mapper is released.

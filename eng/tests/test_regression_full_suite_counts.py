@@ -38,7 +38,7 @@ class ExactRegressionSuiteCensusTests(unittest.TestCase):
 
     def test_hosting_current_full_census_is_declared_and_exact(self):
         runner = load_runner("hosting-registration-regression")
-        count = 2462
+        count = 2470
         self.assertEqual(runner.FULL_COUNT, count)
         self.assertEqual(runner.inspect(summary(count), count, 0, ())["total"], count)
         for text in (summary(count - 1), summary(count + 1), summary(count, failed=1),

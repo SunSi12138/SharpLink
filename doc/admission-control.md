@@ -148,6 +148,12 @@ queue bound shrink 不驱逐旧 waiter：例如当前已经有 80 个 waiter，`
 
 OneWay 默认不排队，超限即丢弃并记录 `sharplink.admission.oneway.dropped`；设置 `QueueOneWayCalls` 后才允许等待。该值也是 program snapshot：已经在 N 下排队的 OneWay 不会因 N+1 改为 `false` 被丢弃，而 N+1 的新 OneWay 会立即采用新值。Two-way queue 行为不受该开关影响。
 
+### 排队期间替换服务
+
+排队请求恢复时只能使用原来选中的注册，不能拿旧的取消令牌和流形状去调用新服务。静态注册保留强引用；动态注册只保留弱身份，排队不等于取得模块租约。进入用户代码前仍须通过原绑定和模块的检查。若取消、到期或接入拒绝已先决定结果，保留该结果。否则，接入获准后发现原绑定已退役或无法取得时，有响应的调用返回 `Unavailable`，OneWay 不发送响应。未退役的注册被手动释放时，获取服务仍保留 `ObjectDisposedException` 原有的对象名和消息。新请求可以选择兼容的新注册。
+
+排队分支仍须释放保留的载荷、许可和流信用。参见[排队期间替换和取消](../test/SharpLink.IntegrationTests/RuntimeAssemblyIntegrationTests.QueuedSelection.cs)、[压缩载荷跨代测试](../test/SharpLink.IntegrationTests/RuntimeAssemblyIntegrationTests.QueuedCompression.cs)、[注册退役测试](../test/SharpLink.UnitTests/Server/ServiceRegistrationTests.RetirementClassification.cs)、[派发路径一致性检查](../eng/tests/test_admitted_dispatch_parity.py)、[配对采集方法](../eng/queued-registration-probes/README.md)与[原始验证记录](https://github.com/SunSi12138/SharpLink/blob/99cc82c8f797c556029bdaf5e35ad50b1a81b97d/doc/queued-registration-validation.md)。
+
 ## Stop 与 ResourceGovernor
 
 普通的 `DisableAdmissionControl` 或 `UpdateAdmissionControl` 都不是 Server Stop。它们只切换 Admission publication，不触发 `StopAccepting`，也不取消或等待旧 generation。一旦 Server 进入 Draining、Stopped 或 Faulted，Admission control plane 就封口；之后的 Enable/Update/Disable 不再发布 program，并按同一生命周期 writer 顺序线性化。Stop 会终止仍排队的 Admission waiter，并在 generation 用户退出后回收 current/retired rule state、partition namespace/entry state 及其 rate timer；timer callback 不会继续访问已 dispose 的 state。
