@@ -474,6 +474,69 @@ class FeatureMatrixTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     feature_matrix.validate_raw(entry, raw)
 
+    def test_split_unary_rejects_wrong_attempts_clocks_meter_and_missing_drain(self):
+        names = ["tcp-unary-idempotent-off-split",
+                 "tcp-unary-idempotent-retry-deadline-typed-meter-recovered-split"]
+        alloc = feature_matrix.make_plan(Namespace(mode="allocation", feature_profile=names))
+        self.assertEqual(["not-run", "not-run"], [cell["state"] for cell in alloc["profiles"]])
+        for index, cell in enumerate(feature_matrix.make_plan(Namespace(mode="performance", feature_profile=names))["profiles"]):
+            n = 1024
+            retry = n * index
+            attempts = n + retry
+            session = "00000000-0000-0000-0000-000000000119"
+            raw = dict(schemaVersion=1, mode="performance", featureProfile=names[index], configuration="Release",
+                       runtimePatch="10.0.16", serverRuntimePatch="10.0.16", jit=True,
+                       runtimeProfile="Balanced", method="RetryAsync(int)",
+                       concurrency=1, shape=cell["shape"], accounting=cell["accounting"], transport=cell["transport"],
+                       clientPid=2, serverPid=3, physicalSession=session, serverPhysicalSession=session,
+                       warmupOperations=512, logicalCompleted=n, verifiedKeys=n, attempts=attempts,
+                       unavailable=retry, clientTypedHits=retry, serverTypedHits=retry, sameSessionReused=True,
+                       clientDrained=True, serverDrained=True, clientCanaryDeadlineTicks=50 if index else None,
+                       serverCanaryDeadlineTicks=40 if index else None, latencyTicks=[1] * n)
+            for role, frequency, elapsed in (("client", n, n), ("server", 4 * n, 8 * n)):
+                local = role == "client"
+                receipt = dict(attempts=2 * retry if local else 0, retries=retry if local else 0, unexpected=0)
+                for side in ("client", "server"):
+                    count = retry if side == role else 0
+                    failures = count if side == "server" else 0
+                    receipt[side] = dict(started=count + failures, activeAdded=count + failures, activeRemoved=count + failures,
+                                         completed=count, duration=count, failedUnavailable=failures,
+                                         unavailableDuration=failures)
+                raw[role] = dict(frequency=frequency, elapsedTicks=elapsed, cpuTicks=10 * n if local else 0,
+                                 meterReceipt=receipt)
+            result = feature_matrix.validate_raw(cell, raw)
+            self.assertEqual(n, result["logicalRpcPerSecond"])
+            self.assertEqual(attempts / 2, result["serverAttemptsPerSecond"])
+            self.assertEqual(1, result["client"]["cpuMicrosecondsPerLogicalRpc"])
+            self.assertIsNone(result["server"]["cpuMicrosecondsPerLogicalRpc"])
+            self.assertEqual(1 / (1 + index), result["client"]["cpuMicrosecondsPerAttempt"])
+            self.assertEqual(1_000_000 / n, result["latencyMicroseconds"]["p999"])
+            self.assertIsNone(result["sumCpuMicrosecondsPerLogicalRpc"])
+            self.assertIsNone(result["sumCpuMicrosecondsPerAttempt"])
+            observed = deepcopy(raw)
+            observed["server"]["cpuTicks"] = 20 * n
+            costs = feature_matrix.validate_raw(cell, observed)
+            self.assertEqual(3, costs["sumCpuMicrosecondsPerLogicalRpc"])
+            self.assertEqual(3 / (1 + index), costs["sumCpuMicrosecondsPerAttempt"])
+            observed["client"]["cpuTicks"] = 0
+            self.assertIsNone(feature_matrix.validate_raw(cell, observed)["sumCpuMicrosecondsPerAttempt"])
+            for mutate in (lambda r: r.update(clientPid=3), lambda r: r.update(serverPhysicalSession=""),
+                           lambda r: r.update(serverRuntimePatch="10.0.15"),
+                           lambda r: r.update(clientDrained=False), lambda r: r.update(serverDrained=False),
+                           lambda r: r.update(sameSessionReused=False), lambda r: r.update(mode="witness"),
+                           lambda r: r.update(attempts=attempts + 1), lambda r: r.update(verifiedKeys=n - 1),
+                           lambda r: r.update(unavailable=retry + 1), lambda r: r.update(clientTypedHits=retry + 1),
+                           lambda r: r.update(serverCanaryDeadlineTicks=0), lambda r: r.update(latencyTicks=[2] * n),
+                           lambda r: r["server"]["meterReceipt"]["client"].update(started=1),
+                           lambda r: r["client"]["meterReceipt"].update(attempts=1),
+                           lambda r: r["server"]["meterReceipt"]["server"].update(failedUnavailable=1),
+                           lambda r: r["client"]["meterReceipt"].update(retries=1),
+                           lambda r: r["server"].update(frequency=0), lambda r: r["client"].update(cpuTicks=False)):
+                bad = deepcopy(raw)
+                mutate(bad)
+                with self.subTest(cell=names[index]), self.assertRaises(ValueError):
+                    feature_matrix.validate_raw(cell, bad)
+
     def test_named_timing_requires_controlled_calls_and_separate_terminal(self):
         names = ["tcp-named-stream-credit512-deadline", "tcp-named-stream-credit512-cancel"]
         alloc = feature_matrix.make_plan(Namespace(mode="allocation", feature_profile=names))
