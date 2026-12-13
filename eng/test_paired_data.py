@@ -58,6 +58,50 @@ for key,bad in dict(Failure=1,MeasurementDurationSeconds=19.5,OperationsComplete
                     SendQueueBackpressureRetries=1,Qps=0,P99Us=float('nan'),P999Us=1,
                     Evidence={'CpuMilliseconds':float('inf')},RecorderVersion='bad',FormalComparable=False).items():
     rejects(lambda:valid(d|dict(Results=[d['Results'][0]|{key:bad}]),x,4))
+from paired_data import memory, enough, oom_guard, SPARE
+assert select('jit','tcp','4','canary60')==select('jit','tcp','4','follow60')[:2]
+for rt,pool,order in [('jit','1','BA'),('jit','4','AB'),('aot','1','AB'),('aot','4','BA')]:
+    case=select(rt,'tcp',pool,'follow60')
+    assert case==[r for r in select(rt,'tcp',pool,'full') if r['op']=='oneway']
+    assert [r['order'] for r in case[::2]]==[order,order[::-1],order]
+    for r in case:
+        assert (r['concurrency'],r['payload'])==(1,0)
+        d=sample(r)
+        rejects(lambda:valid(d,r,4,60000000))
+        d['Configuration']['MaximumRecordedOperations']=60000000
+        rejects(lambda:valid(d,r,4,60000000))
+        d['Results'][0]['MaximumSampleCapacity']=60000000
+        valid(d,r,4,60000000)
+        rejects(lambda:valid(d,r,4))
+        for n in (60000000,60000001):
+            z=d['Results'][0]
+            z.update(Success=n,OperationsCompleted=n,OperationsStartedDuringMeasurement=n,
+                     SampleCount=n,Qps=n/z['MeasurementDurationSeconds'])
+            if n==60000000:
+                valid(d,r,4,60000000)
+            else:
+                rejects(lambda:valid(d,r,4,60000000))
+rejects(lambda:select('jit','tcp','1','canary60'))
+rejects(lambda:select('aot','tcp','4','canary60'))
+rejects(lambda:select('jit','sharedmemory','4','follow60'))
+base='/sys/fs/cgroup/job'
+limits=dict(mode='v2',values={base+'/memory.max':str(SPARE+10)},unavailable={})
+data={'/proc/meminfo':'MemAvailable:    4000000 kB',base+'/memory.events':'oom 1\noom_kill 0',
+      base+'/memory.current':'10'}
+data['/proc/meminfo']='MemAvailable: 3145727 kB'
+rejects(lambda:enough(memory(limits,data.__getitem__)))
+data['/proc/meminfo']='MemAvailable: 4000000 kB'
+m=memory(limits,data.__getitem__)
+enough(m)
+assert m['rootLimit']=='unknown'
+data[base+'/memory.current']='11'
+rejects(lambda:enough(memory(limits,data.__getitem__)))
+data[base+'/memory.events']='oom 2\noom_kill 1'
+rejects(lambda:oom_guard(m,memory(limits,data.__getitem__)))
+rejects(lambda:memory(limits|dict(values={}),data.__getitem__))
+rejects(lambda:memory(limits|dict(unavailable={'hidden':'PermissionError'}),data.__getitem__))
+rejects(lambda:memory(limits|dict(mode='v1'),data.__getitem__))
+print('OneWay 60M plan, paired order, symmetric caps, spare memory and OOM controls passed')
 with tempfile.TemporaryDirectory() as tmp:
     log=Path(tmp)/'partial.log'
     child='import subprocess,sys,time; p=subprocess.Popen([sys.executable,"-c","import time; time.sleep(30)"]); print(p.pid,file=sys.stderr,flush=True); time.sleep(30)'
@@ -72,4 +116,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not stat.exists()
     r=run_stage([sys.executable,'-c','print(42)'],os.environ.copy(),Path(tmp)/'ok.log',timeout=2)
     assert r['exit']==0 and not r['timeout']
+    r=run_stage([sys.executable,'-c','import time;time.sleep(4)'],os.environ.copy(),
+                Path(tmp)/'rss.log',timeout=3,rss_limit_kib=1)
+    assert r['rssStop'] and not r['timeout'] and r['exit']<0
 print('480 synthetic receipts, 120 AB + 120 BA, 4 canary arms, rejection and process group controls passed')
