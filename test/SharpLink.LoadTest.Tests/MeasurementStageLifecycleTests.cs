@@ -6,6 +6,51 @@ namespace SharpLink.LoadTest.Tests;
 public class MeasurementStageLifecycleTests
 {
     [Test]
+    public async Task EarlyTimerWakesShouldNotCloseIssuanceBeforeTheMonotonicMinimum()
+    {
+        foreach (var seconds in new[] { 5, 20 })
+        {
+            var minimum = TimeSpan.FromSeconds(seconds);
+            var elapsed = TimeSpan.Zero;
+            var waits = new List<int>();
+            await MeasurementStageLifecycle.WaitForMinimumAsync(42, minimum,
+                start => start == 42 ? elapsed : throw new Exception("start timestamp changed"),
+                milliseconds =>
+                {
+                    waits.Add(milliseconds);
+                    elapsed = waits.Count switch
+                    {
+                        1 => minimum - TimeSpan.FromTicks(6393),
+                        2 => minimum - TimeSpan.FromTicks(1),
+                        3 => minimum,
+                        _ => throw new Exception("waited past the boundary")
+                    };
+                    return Task.CompletedTask;
+                });
+
+            Ensure(elapsed == minimum && waits is [var first, 1, 1] && first == seconds * 1000,
+                "early wakes must recheck elapsed and round fractional milliseconds up");
+        }
+    }
+
+    [Test]
+    public async Task AlreadyElapsedTimeShouldNotBeAddedAgain()
+    {
+        var elapsed = TimeSpan.FromTicks(12345);
+        var minimum = TimeSpan.FromMilliseconds(3);
+        var waits = new List<int>();
+        await MeasurementStageLifecycle.WaitForMinimumAsync(0, minimum, _ => elapsed, milliseconds =>
+        {
+            waits.Add(milliseconds);
+            elapsed += TimeSpan.FromMilliseconds(milliseconds);
+            return Task.CompletedTask;
+        });
+        Ensure(waits is [2] && elapsed > minimum, "wait only the remaining time and keep actual overshoot");
+        await MeasurementStageLifecycle.WaitForMinimumAsync(0, minimum, _ => elapsed,
+            _ => throw new Exception("an expired window must return immediately"));
+    }
+
+    [Test]
     public async Task MeasurementShouldStartOnlyAfterEveryWorkerIsReady()
     {
         var lifecycle = new MeasurementStageLifecycle(workerCount: 3);

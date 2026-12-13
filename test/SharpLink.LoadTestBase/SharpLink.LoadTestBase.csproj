@@ -4,6 +4,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="SharpLink.LoadTest.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\..\src\SharpLink.Abstractions\SharpLink.Abstractions.csproj" />
     <ProjectReference Include="..\..\src\SharpLink.Runtime\SharpLink.Runtime.csproj" />
     <ProjectReference Include="..\..\src\SharpLink.Client\SharpLink.Client.csproj" />

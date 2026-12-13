@@ -231,8 +231,7 @@ public static class Program
                 {
                     await proxy.PrepareAsync(s_prepareTimeout);
                     Console.WriteLine($"[Warmup] op={operation} c={concurrency} for {options.WarmupSeconds}s");
-                    var warmupStarted = Stopwatch.GetTimestamp();
-                    _ = await ExecuteStageAsync(
+                    var warmup = await ExecuteStageAsync(
                         proxy.Service,
                         operation,
                         options,
@@ -240,7 +239,7 @@ public static class Program
                         0,
                         concurrency,
                         isWarmup: true);
-                    warmupDurationSeconds = Stopwatch.GetElapsedTime(warmupStarted).TotalSeconds;
+                    warmupDurationSeconds = warmup.MeasurementDurationSeconds;
                 }
 
                 // Include newly Ready Sessions at the boundary, never inside a timed worker.
@@ -400,7 +399,7 @@ public static class Program
         await lifecycle.AllWorkersReady.ConfigureAwait(false);
         var evidenceBefore = s_evidenceCollector!.Capture();
         var measurementStarted = lifecycle.StartMeasurement();
-        var measurementDelay = Task.Delay(TimeSpan.FromSeconds(durationSeconds));
+        var measurementDelay = MeasurementStageLifecycle.WaitForMinimumAsync(measurementStarted, durationSeconds);
         var firstWorkerFinished = Task.WhenAny(workers);
         var boundary = await Task.WhenAny(measurementDelay, firstWorkerFinished).ConfigureAwait(false);
         var measurementStopped = lifecycle.StopStartingNewOperations();
