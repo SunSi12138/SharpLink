@@ -104,7 +104,7 @@ def digest(path):
 def select(rt,tr,pool,scope):
     plan=list(rows(rt,tr,pool))
     if scope=='canary':
-        check((rt,tr,pool)==('jit','tcp','1'),'canary allowlist')
+        check((rt,tr,pool) in (('jit','tcp','1'),('aot','sharedmemory','4')),'canary allowlist')
         return [x for x in plan if x['round']==1 and (x['op']=='duplex' or (x['op']=='empty' and x['concurrency']==1))]
     check(scope=='full','scope')
     return plan
@@ -229,8 +229,8 @@ def main(rt,tr,pool,scope):
     out=P('evidence').absolute()
     out.mkdir()
     save(out/'plan.json',plan)
-    save(P('global.json'),{'sdk':{'version':'10.0.102','rollForward':'disable'}})
-    check(output('dotnet','--version')=='10.0.102','SDK')
+    save(P('global.json'),{'sdk':{'version':'11.0.101','rollForward':'disable'}})
+    check(output('dotnet','--version')=='11.0.101','SDK')
     affinity=sorted(os.sched_getaffinity(0))
     cpu=affinity[:min(4,len(affinity))]
     os.sched_setaffinity(0,cpu)
@@ -241,20 +241,17 @@ def main(rt,tr,pool,scope):
               actualAffinity=sorted(os.sched_getaffinity(0)),facilities=facilities(),
               workflow=digest(P('diagnostic/.github/workflows/performance-evidence.yml')),driver=digest(P(__file__)),pins=pins)
     save(out/'host.json',meta)
-    bins={}
+    import paired_packages as pkg
+    save(out/'study.json',dict(archive=pkg.GATE,source='49055789300/16651587448',
+         packagePins=pkg.PINS,comparison='Per-version stock workload source with package references. Whole stack.',
+         helper=digest(P(pkg.__file__)),probeSource=digest(P(pkg.__file__).with_name('PairedWitness.cs'))))
     for arm,(sha,tree) in pins.items():
         check(output('git','-C',arm,'rev-parse','HEAD','HEAD^{tree}').splitlines()==[sha,tree],'identity')
         check(not output('git','-C',arm,'status','--porcelain'),'dirty')
-        for project in ('SharpLink.LoadTest','SharpLink.StreamLoadTest'):
-            target=P('payload',arm,project).absolute()
-            with (out/f'{arm}-{project}.build').open('x') as f:
-                sp.run(['dotnet','publish',f'{arm}/test/{project}/{project}.csproj','-c','Release','-f','net10.0','-r','linux-x64',
-                        '--self-contained','true','-p:RuntimeFrameworkVersion=10.0.16','-p:PublishAot='+str(rt=='aot').lower(),
-                        '--disable-build-servers','-o',target],stdout=f,stderr=sp.STDOUT,check=True)
-            exe=target/project
-            check(exe.is_file() and (target/(project+'.dll')).exists()==(rt=='jit'),'runtime payload')
-            bins[arm,project]=exe
-            save(out/f'{arm}-{project}.hashes.json',{f.name:digest(f) for f in target.iterdir() if f.is_file()})
+    probe,runtime=pkg.witness(out)
+    bins={}
+    for arm,(sha,tree) in pins.items():
+        bins.update(pkg.build(arm,sha,out,rt,probe,runtime))
         check(not output('git','-C',arm,'status','--porcelain'),'checkout changed')
     buildElapsed=time.monotonic()-started
     entries=[]

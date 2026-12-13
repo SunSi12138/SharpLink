@@ -1,0 +1,22 @@
+{
+  "A": {
+    "SharpLink.Abstractions": "596e40b616e619a83303d108e66ebe3828d16be720e95dfc061ca76027517464",
+    "SharpLink.Client": "e347fb97f20e213dcf4fda3b1ad44fa08566ac982da1f11a7801b074e34d616f",
+    "SharpLink.Compression.Zstd": "256223caefb3aadaa4114b2c4b84785e239d1c8feb82bcd3eadd723138975591",
+    "SharpLink.Hosting": "12263e92f6c92496fcf8fd4014ac8a7534bedfdc4539667034df4d92f8cdc970",
+    "SharpLink.Runtime": "f891f2567ecca71d84be5f888eba72872a76aeaf9626e0314bb99a57c097468a",
+    "SharpLink.Sdk": "e33ee8702f3f0b4e9475cd3ac06f89dcb835aabbe2c1ca1d6ea9fa47736f4f81",
+    "SharpLink.Serializer.SharpPack": "d8aee3165675e16468a1aecf367419538cd3d430ded9e7e51b25864f50c0d454",
+    "SharpLink.Server": "0d818ba7bf74d66f55edd25a693882ced26097b293105a587d6c34debb5135dc"
+  },
+  "B": {
+    "SharpLink.Abstractions": "52d00407bc7e62e7521eec2d37d9f6c0402c08c91c2afd05de56391cb254f3dc",
+    "SharpLink.Client": "8fa91d576d4006e1bb90e29bcaf97567cc1bf72d029ab3327859c81d2611b66f",
+    "SharpLink.Compression.Zstd": "9bcfc93e29f8ef1191d6c1eebdea61a7cf2d51bda8b997d4a61756637bcd6ef6",
+    "SharpLink.Hosting": "f4f31208486384956d64d43d2636fdb7c68f4a49fac4c4cf21a9542f5f29325d",
+    "SharpLink.Runtime": "9ecfe25563110c8a3dd149677bdba76166ba4f77ddb7deaa5a59f95a9a10b090",
+    "SharpLink.Sdk": "51cc0c3cf813ed957821dec982f633c83b26d22272c60758e44db16cfd1f054d",
+    "SharpLink.Serializer.SharpPack": "3185fba74b7727c2253b9a62ea214b2a8dc1555825e144f9cec88bca0a774918",
+    "SharpLink.Server": "b171ac2f5696a6cf7c6abeec761e810fc5bf94c9193b078850c1b8cd45b8583b"
+  }
+}

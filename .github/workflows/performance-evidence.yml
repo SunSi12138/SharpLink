@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       scope:
-        description: Run a real JIT TCP canary before any full matrix
+        description: Run JIT TCP and AOT SHM canaries before the full matrix
         type: choice
         options: [canary, full]
         required: true
@@ -15,10 +15,37 @@ on:
 permissions:
   contents: read
 jobs:
+  fetch:
+    if: github.repository == 'SunSi12138/SharpLink' && github.ref == 'refs/heads/diagnostic/paired-203-300' && github.sha == inputs.reviewed_sha && github.workflow_sha == github.sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - name: Fetch only the approved Gate archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/SunSi12138/SharpLink/actions/artifacts/16651587448/zip > candidate.zip
+          echo 'dced073ff09db75a375d0faa3095bd5f53b6fb88eb36b30f83205d2d335af0bd  candidate.zip' | sha256sum -c -
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: gate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: candidate.zip
+          retention-days: 1
+          if-no-files-found: error
   canary:
+    needs: fetch
     if: github.repository == 'SunSi12138/SharpLink' && github.ref == 'refs/heads/diagnostic/paired-203-300' && github.sha == inputs.reviewed_sha && github.workflow_sha == github.sha
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runtime: jit, transport: tcp, pool: 1}
+          - {runtime: aot, transport: sharedmemory, pool: 4}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -37,13 +64,28 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
         with:
-          dotnet-version: '10.0.102'
-      - name: Collect both versions sequentially
-        run: python3 diagnostic/eng/paired_data.py jit tcp 1 canary
+          dotnet-version: |
+            10.0.116
+            11.0.101
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/paired-dotnet
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: gate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: sealed
+      - name: Verify sealed archive and offline controls
+        run: |
+          set -euo pipefail
+          echo 'dced073ff09db75a375d0faa3095bd5f53b6fb88eb36b30f83205d2d335af0bd  sealed/candidate.zip' | sha256sum -c -
+          python3 -B diagnostic/eng/test_paired_data.py
+          python3 -B diagnostic/eng/test_paired_cgroup.py
+          python3 -B diagnostic/eng/test_paired_packages.py
+      - name: Collect same-runner package pairs
+        run: python3 -B diagnostic/eng/paired_data.py ${{ matrix.runtime }} ${{ matrix.transport }} ${{ matrix.pool }} canary
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: paired-${{ github.sha }}-canary-${{ github.run_attempt }}
+          name: paired-${{ github.sha }}-canary-${{ matrix.runtime }}-${{ matrix.transport }}-${{ matrix.pool }}-${{ github.run_attempt }}
           path: evidence/
           if-no-files-found: error
   paired:
@@ -76,12 +118,27 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
         with:
-          dotnet-version: '10.0.102'
-      - name: Collect both versions sequentially
-        run: python3 diagnostic/eng/paired_data.py ${{ matrix.runtime }} ${{ matrix.transport }} ${{ matrix.pool }} full
+          dotnet-version: |
+            10.0.116
+            11.0.101
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/paired-dotnet
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: gate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: sealed
+      - name: Verify sealed archive and offline controls
+        run: |
+          set -euo pipefail
+          echo 'dced073ff09db75a375d0faa3095bd5f53b6fb88eb36b30f83205d2d335af0bd  sealed/candidate.zip' | sha256sum -c -
+          python3 -B diagnostic/eng/test_paired_data.py
+          python3 -B diagnostic/eng/test_paired_cgroup.py
+          python3 -B diagnostic/eng/test_paired_packages.py
+      - name: Collect same-runner package pairs
+        run: python3 -B diagnostic/eng/paired_data.py ${{ matrix.runtime }} ${{ matrix.transport }} ${{ matrix.pool }} full
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: paired-${{ github.sha }}-${{ matrix.runtime }}-${{ matrix.transport }}-${{ matrix.pool }}-${{ github.run_attempt }}
+          name: paired-${{ github.sha }}-full-${{ matrix.runtime }}-${{ matrix.transport }}-${{ matrix.pool }}-${{ github.run_attempt }}
           path: evidence/
           if-no-files-found: error
