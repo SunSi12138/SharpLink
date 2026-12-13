@@ -1,47 +1,49 @@
-name: Performance Matrix Smoke
-
+name: Diagnostic paired SharpLink data
 on:
   workflow_dispatch:
     inputs:
-      repetitions:
-        description: Independent smoke repetitions
+      reviewed_sha:
+        description: Independently reviewed diagnostic commit
         required: true
-        default: '1'
-
+        type: string
 permissions:
   contents: read
-
 jobs:
-  performance-smoke:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      SHARPLINK_MATRIX_TIER: smoke
-      SHARPLINK_MATRIX_REPETITIONS: ${{ inputs.repetitions }}
-      SHARPLINK_MATRIX_OUTPUT: ${{ github.workspace }}/artifacts/performance/smoke/${{ github.sha }}
+  paired:
+    if: github.repository == 'SunSi12138/SharpLink' && github.ref == 'refs/heads/diagnostic/paired-203-300' && github.sha == inputs.reviewed_sha && github.workflow_sha == github.sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        runtime: [jit, aot]
+        transport: [tcp, sharedmemory]
+        pool: [1, 4]
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Setup .NET CI environment
-        uses: ./.github/actions/setup-dotnet
-
-      - name: Record environment
-        shell: bash
-        run: |
-          mkdir -p artifacts/performance/smoke/${{ github.sha }}
-          dotnet --info > artifacts/performance/smoke/${{ github.sha }}/dotnet-info.txt
-          uname -a > artifacts/performance/smoke/${{ github.sha }}/uname.txt
-          lscpu > artifacts/performance/smoke/${{ github.sha }}/cpu.txt
-
-      - name: Run correctness-oriented performance smoke
-        run: ./eng/run-performance-matrix.sh
-
-      - name: Upload raw smoke evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          name: sharplink-performance-smoke-${{ github.sha }}
-          path: artifacts/performance/smoke/${{ github.sha }}
+          ref: ${{ github.sha }}
+          path: diagnostic
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4f9295ffb37ce68985051c11bfd9afc0e23166f3
+          path: A
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 9b081c916e062c252767a556a8eda52b38ed8913
+          path: B
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          dotnet-version: '10.0.102'
+      - name: Collect both versions sequentially
+        run: python3 diagnostic/eng/paired_data.py ${{ matrix.runtime }} ${{ matrix.transport }} ${{ matrix.pool }}
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: paired-${{ github.sha }}-${{ matrix.runtime }}-${{ matrix.transport }}-${{ matrix.pool }}-${{ github.run_attempt }}
+          path: evidence/
           if-no-files-found: error
-          retention-days: 30
