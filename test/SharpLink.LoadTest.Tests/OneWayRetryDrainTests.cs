@@ -8,6 +8,23 @@ public class OneWayRetryDrainTests
     private static readonly TimeSpan TestGuard = TimeSpan.FromSeconds(5);
 
     [Test]
+    public void PressureCountShouldIsolateStagesAndDistinguishMixedReasonsWithinOneErrorCode()
+    {
+        var warmup = new WorkerFailureRecorder();
+        warmup.Record(QueuePressure());
+        var measured = new WorkerFailureRecorder();
+        Ensure(measured.SendQueueCapacityFailures == 0, "warmup must not leak into the measurement");
+        measured.Record(QueuePressure());
+        measured.Record(new SharpLinkException(
+            SharpLinkErrorCode.ResourceExhausted, "RPC call capacity exhausted (active_call_capacity)."));
+        Ensure(measured.Top(3) == "SharpLinkException[ResourceExhausted]:2" &&
+               measured.SendQueueCapacityFailures == 1, "same-code mixed failures must not qualify as pure pressure");
+        measured.Record(new SharpLinkException(SharpLinkErrorCode.Unavailable, QueuePressure().Message));
+        measured.Record(new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "unexpected (send_queue_capacity)."));
+        Ensure(measured.SendQueueCapacityFailures == 1, "wrong code or incidental text cannot establish pressure");
+    }
+
+    [Test]
     public async Task StartedOneWayShouldRetryQueuePressureAfterMeasurementStopsAndRecordOneSuccess()
         => await RetryStoppedOperationAsync(additionalFailures: 0);
 
@@ -50,6 +67,7 @@ public class OneWayRetryDrainTests
             "raw mode must not enter a retry after measurement stops");
         Ensure(fixture.Recorder.Complete().Count == 0,
             "a raw failed send has no fabricated successful latency sample");
+        Ensure(fixture.Failures.SendQueueCapacityFailures == 1, "one terminal pressure refusal is counted");
         Ensure(!string.IsNullOrEmpty(fixture.Failures.Top(3)),
             "raw failure remains visible in the real worker failure recorder");
     }
@@ -126,6 +144,7 @@ public class OneWayRetryDrainTests
             "all send attempts remain one started/completed logical operation");
         Ensure(outcome.Success == 1 && outcome.Failure == 0,
             "measurement Stop is not a synthetic send failure");
+        Ensure(fixture.Failures.SendQueueCapacityFailures == 0, "successful retries do not count as refusals");
         Ensure(outcome.SendQueueBackpressureRetries == 1 + additionalFailures,
             "every real queue-pressure retry is retained");
         Ensure(fixture.Service.Calls == 2 + additionalFailures,

@@ -677,6 +677,13 @@ public static class Program
             failures.Top(3),
             evidence);
 
+        if (!isWarmup && operation == "oneway" && !options.MaxSendQueueBytes.HasValue)
+        {
+            var capacity = failures.SendQueueCapacityFailures;
+            Console.WriteLine(FormattableString.Invariant(
+                $"[OneWayPressure] c={concurrency} send_queue_capacity={capacity} other={failure - capacity}"));
+        }
+
         if (!isWarmup)
             metrics.UpdateStage(result);
 
