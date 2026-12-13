@@ -24,6 +24,7 @@ namespace SharpLink.ChaosTests;
 internal sealed class ChaosOptions
 {
     internal TimeSpan Duration { get; private init; } = TimeSpan.FromSeconds(120);
+    internal bool RequireFullWorkload { get; private init; }
     internal int Concurrency { get; private init; } = 32;
     internal TimeSpan RestartInterval { get; private init; } = TimeSpan.FromSeconds(5);
     internal TimeSpan CheckpointInterval { get; private init; } = TimeSpan.FromSeconds(30);
@@ -74,6 +75,7 @@ internal sealed class ChaosOptions
         return new ChaosOptions
         {
             Duration = duration,
+            RequireFullWorkload = ParseBoolean(values, "require-full-workload", fallback: false),
             Concurrency = concurrency,
             RestartInterval = TimeSpan.FromSeconds(restartSeconds),
             CheckpointInterval = checkpointInterval,

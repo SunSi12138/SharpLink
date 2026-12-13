@@ -40,7 +40,14 @@ internal sealed partial class SharpLinkAdmissionController
         }
         finally
         {
-            wait.Release();
+            if (wait.QueueReleaseForTests is { } probe)
+            {
+                try { await probe(false).ConfigureAwait(false); }
+                finally { wait.Release(); }
+                await probe(true).ConfigureAwait(false);
+            }
+            else
+                wait.Release();
         }
     }
 
@@ -135,6 +142,7 @@ internal sealed partial class SharpLinkAdmissionController
         private RpcDeadline _waitDeadline;
         private bool _deadlineLimitsWait;
 
+        internal readonly Func<bool, Task>? QueueReleaseForTests => owner._kernel.QueueReleaseForTests;
         internal readonly bool IsArmed => _waitCancellation is not null;
         internal bool HasBoundLogicalPermit { get; private set; }
 

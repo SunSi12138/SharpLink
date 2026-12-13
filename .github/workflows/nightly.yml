@@ -277,6 +277,7 @@ jobs:
     timeout-minutes: ${{ inputs.release_soak_1h && 90 || 30 }}
     env:
       SHARPLINK_SOAK_DURATION: ${{ inputs.release_soak_1h && '60m' || '10m' }}
+      SHARPLINK_SOAK_REQUIRE_FULL_WORKLOAD: ${{ inputs.release_soak_1h && 'true' || 'false' }}
       SHARPLINK_SOAK_TRANSPORT: ${{ matrix.transport }}
     steps:
       - name: Checkout
