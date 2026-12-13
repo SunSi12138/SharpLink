@@ -24,8 +24,23 @@ internal sealed class FailureRecorder
     private readonly ConcurrentDictionary<string, long> _counts = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _firstDetails = new(StringComparer.Ordinal);
 
+    private long _sendQueueCapacityFailures;
+
+    public long SendQueueCapacityFailures => Interlocked.Read(ref _sendQueueCapacityFailures);
+
     public void Record(Exception ex)
     {
+        // Count only terminal worker failures. Retry attempts never reach this recorder.
+        const string prefix = "Session send queue exceeded its ";
+        const string suffix = "-byte limit (send_queue_capacity).";
+        if (ex is SharpLinkException { Code: SharpLinkErrorCode.ResourceExhausted, Message: var message } &&
+            message.StartsWith(prefix, StringComparison.Ordinal) && message.EndsWith(suffix, StringComparison.Ordinal) &&
+            int.TryParse(message.AsSpan(prefix.Length, message.Length - prefix.Length - suffix.Length),
+                NumberStyles.None, CultureInfo.InvariantCulture, out var limit) && limit > 0)
+        {
+            Interlocked.Increment(ref _sendQueueCapacityFailures);
+        }
+
         var key = ex is SharpLinkException sharpLink
             ? $"{nameof(SharpLinkException)}[{sharpLink.Code}]"
             : ex.GetType().Name;

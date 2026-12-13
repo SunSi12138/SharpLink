@@ -64,6 +64,27 @@ public sealed class MeasurementStageLifecycle
         return started;
     }
 
+    public static Task WaitForMinimumAsync(long started, int durationSeconds)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(durationSeconds);
+        return WaitForMinimumAsync(started, TimeSpan.FromSeconds(durationSeconds), Stopwatch.GetElapsedTime, Task.Delay);
+    }
+
+    internal static async Task WaitForMinimumAsync(
+        long started, TimeSpan minimum, Func<long, TimeSpan> elapsed, Func<int, Task> delay)
+    {
+        // A timer wake is only a hint. Keep issuance open until the same clock used by the report reaches the boundary.
+        while (true)
+        {
+            var remaining = minimum - elapsed(started);
+            if (remaining <= TimeSpan.Zero)
+                return;
+
+            var milliseconds = (int)Math.Min(int.MaxValue, Math.Ceiling(remaining.TotalMilliseconds));
+            await delay(milliseconds).ConfigureAwait(false);
+        }
+    }
+
     public long StopStartingNewOperations()
     {
         if (Interlocked.CompareExchange(ref _state, 2, 1) != 1)
