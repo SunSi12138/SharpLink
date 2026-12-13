@@ -1,5 +1,5 @@
 """Diagnostic data only. No cross-job ratios or performance thresholds."""
-import hashlib, json, os, subprocess as sp, sys, time
+import math, signal, platform, hashlib, json, os, subprocess as sp, sys, time
 from pathlib import Path as P
 from itertools import product
 pins = {'A': ('4f9295ffb37ce68985051c11bfd9afc0e23166f3','20502eb7f809c5301c43121aaa12ddc1a0926139'),
@@ -16,18 +16,84 @@ def rows(rt,tr,pool):
             order = 'AB' if (i+r+(rt=='jit')+(tr=='tcp')+(pool=='1'))%2==0 else 'BA'
             for arm in order:
                 yield dict(op=op,payload=p,concurrency=c,round=r+1,order=order,arm=arm,runtime=rt,transport=tr,pool=pool)
-def valid(d,x):
+def finite(v,field):
+    check(type(v) in (int,float) and math.isfinite(v) and v>=0,field)
+    return v
+def exact(v,e,field):
+    check(type(v)==type(e) and v==e,field)
+def valid(d,x,processors):
+    stream=x['op']=='duplex'
+    exact(d['SchemaVersion'],1,'schema')
+    exact(d['Workload'],'SharpLink.StreamLoadTest' if stream else 'SharpLink.LoadTest','workload')
     check(d['SourceCommit']==pins[x['arm']][0] and d['Runtime']=='.NET 10.0.16','source/runtime')
-    z,=d['Results']
+    check('ubuntu' in d['OperatingSystem'].lower() or 'linux' in d['OperatingSystem'].lower(),'Linux report')
+    check(d['OsArchitecture']==d['ProcessArchitecture']=='X64' and d['ServerGc'] is False,'arch/GC')
+    exact(d['ProcessorCount'],processors,'processors')
+    check(isinstance(d['Results'],list) and len(d['Results'])==1,'single stage')
+    z=d['Results'][0]
     cfg=d['Configuration']
-    check(z['Operation']==x['op'] and z['Concurrency']==x['concurrency']==z['WorkerCount'],'shape')
-    check(cfg['Transport']=={'tcp':0,'sharedmemory':4}[x['transport']] and cfg['PerformanceProfile']==0 and cfg['Mode']==0 and cfg['MaxSendQueueBytes']==67108864,'transport or settings')
-    check(cfg['MinConnections']==1 and cfg['MaxConnections']==int(x['pool']) and
-          cfg['StreamSize' if x['op']=='duplex' else 'PayloadSize']==x['payload'],'config')
-    check(z['Failure']==0 and z['Success']>0 and z['Success']==z['OperationsCompleted']==z['OperationsStartedDuringMeasurement']==z['SampleCount'],'terminal')
-    check(not any(z.get(k,0) for k in ['Cancelled','ValidationFailure','TailObserverFailure','SendQueueBackpressureRetries']),'error or retries')
-    check(z['MeasurementDurationSeconds']>=20 and z['WarmupDurationSeconds']>=5,'short window')
+    config=dict(Mode=0,Transport={'tcp':0,'sharedmemory':4}[x['transport']],PerformanceProfile=0,
+                Operation=x['op'],ConcurrencyConfig=[x['concurrency']],MinConnections=1,MaxConnections=int(x['pool']),
+                MaxSendQueueBytes=67108864,RecordingMode=1,MaximumRecordedOperations=30000000,
+                WarmupSeconds=5,DurationSeconds=20)
+    config['StreamSize' if stream else 'PayloadSize']=x['payload']
+    for key,value in config.items():
+        exact(cfg[key],value,key)
+    exact(cfg['ConcurrencyConfig'][0],x['concurrency'],'config concurrency')
+    for key,value in dict(Operation=x['op'],Concurrency=x['concurrency'],WorkerCount=x['concurrency'],
+                          MaximumSampleCapacity=30000000,RecorderMode='formal',RecorderVersion='worker-local-shared-capacity-v4',
+                          FormalComparable=True,Failure=0).items():
+        exact(z[key],value,key)
+    n=z['Success']
+    check(type(n)==int and 0<n<=30000000,'sample capacity')
+    for key in ('OperationsCompleted','OperationsStartedDuringMeasurement','SampleCount'):
+        exact(z[key],n,key)
+    for key in ('Cancelled','ValidationFailure','TailObserverFailure'):
+        if key in z or (key=='TailObserverFailure')!=stream:
+            exact(z[key],0,key)
+    retries=z.get('SendQueueBackpressureRetries',0) if stream else z['SendQueueBackpressureRetries']
+    check(type(retries)==int and retries>=0 and (x['op']=='oneway' or retries==0),'retries')
+    check(finite(z['ErrorRatePercent'],'errors')==0,'errors')
+    elapsed=finite(z['MeasurementDurationSeconds'],'elapsed')
+    warm=finite(z['WarmupDurationSeconds'],'warmup')
+    # Data completeness only. Allow at most 50 ms timer undershoot, never pad the denominator.
+    check(elapsed>=19.95 and warm>=4.95,'materially short stage')
+    finite(z['DrainDurationSeconds'],'drain')
+    finite(z['Evidence']['CpuMilliseconds'],'stage CPU')
+    check(math.isclose(finite(z['Qps'],'QPS'),n/elapsed,rel_tol=1e-8),'QPS inconsistent')
+    times=[finite(z[k],k) for k in ['MinUs','P50Us','P95Us','P99Us','P999Us','MaxUs']]
+    check(times==sorted(times) and times[0]<=finite(z['AvgUs'],'average')<=times[-1],'latency order')
     return z
+
+def run_stage(args,env,log,timeout=100):
+    # Dedicated Linux process group. Keep combined output even on timeout or cancellation.
+    start=time.monotonic()
+    with log.open('xb') as f:
+        p=sp.Popen(args,cwd=P(args[0]).parent,env=env,stdout=f,stderr=sp.STDOUT,start_new_session=True)
+        timed_out=False
+        try:
+            while True:
+                pid,status,u=os.wait4(p.pid,os.WNOHANG)
+                if pid:
+                    break
+                remaining=timeout-(time.monotonic()-start)
+                if remaining<=0:
+                    timed_out=True
+                    os.killpg(p.pid,signal.SIGKILL)
+                    _,status,u=os.wait4(p.pid,0)
+                    break
+                time.sleep(min(.05,remaining))
+            p.returncode=os.waitstatus_to_exitcode(status)
+        finally:
+            try:
+                os.killpg(p.pid,signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            if p.returncode is None:
+                p.wait()
+        return dict(exit=p.returncode,timeout=timed_out,wall=time.monotonic()-start,
+                    processCpuSeconds=u.ru_utime+u.ru_stime,rssKiB=u.ru_maxrss)
+
 def save(path,obj):
     with path.open('x') as f:
         json.dump(obj,f,indent=2)
@@ -35,8 +101,20 @@ def output(*args):
     return sp.check_output(args,text=True).strip()
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
-def main(rt,tr,pool):
+def select(rt,tr,pool,scope):
     plan=list(rows(rt,tr,pool))
+    if scope=='canary':
+        check((rt,tr,pool)==('jit','tcp','1'),'canary allowlist')
+        return [x for x in plan if x['round']==1 and (x['op']=='duplex' or (x['op']=='empty' and x['concurrency']==1))]
+    check(scope=='full','scope')
+    return plan
+
+def main(rt,tr,pool,scope):
+    plan=select(rt,tr,pool,scope)
+    check(sys.platform=='linux' and platform.machine()=='x86_64','host')
+    def stop(signum,frame):
+        raise SystemExit(128+signum)
+    signal.signal(signal.SIGTERM,stop)
     out=P('evidence').absolute()
     out.mkdir()
     save(out/'plan.json',plan)
@@ -74,23 +152,28 @@ def main(rt,tr,pool):
         raw=out/f'{idx:03}.json'
         args=[str(exe),'--mode','local','--transport',tr,'--operation',x['op'],'--stream-size' if stream else '--payload-size',
               str(x['payload']),'--concurrency',str(x['concurrency']),'--profile','balanced','--min-connections','1',
-              '--max-connections',pool,'--max-send-queue-bytes','67108864','--warmup','5','--duration','20',
+              '--max-connections',pool,'--max-send-queue-bytes','67108864','--recording','formal','--warmup','5','--duration','20',
               '--maximum-recorded-operations','30000000','--json-output',str(raw)]
         if not stream:
             args+=['--metrics-port','0']
-        t=time.monotonic()
-        with raw.with_suffix('.log').open('xb') as f:
-            p=sp.Popen(args,cwd=exe.parent,env=dict(os.environ,SHARPLINK_COMMIT=pins[arm][0]),stdout=f,stderr=sp.STDOUT)
-            _,status,u=os.wait4(p.pid,0)
-            p.returncode=os.waitstatus_to_exitcode(status)
-        receipt=dict(x,argv=args,exit=p.returncode,wall=time.monotonic()-t,processCpuSeconds=u.ru_utime+u.ru_stime,
-                     rssKiB=u.ru_maxrss,usable=False,rawHash=digest(raw) if raw.exists() else None)
+        receipt=dict(x,argv=args,usable=False)
         try:
-            check(p.returncode==0,'process')
-            z=valid(json.loads(raw.read_bytes()),x)
+            receipt.update(run_stage(args,dict(os.environ,SHARPLINK_COMMIT=pins[arm][0]),raw.with_suffix('.log')))
+            receipt.update(rawHash=digest(raw) if raw.exists() else None)
+            check(not receipt['timeout'],'wall timeout')
+            check(receipt['exit']==0,'process')
+            data=json.loads(raw.read_bytes())
+            z,=data['Results']
+            receipt.update(actualSeconds=z['MeasurementDurationSeconds'],actualWarmup=z['WarmupDurationSeconds'],
+                           retryCount=z.get('SendQueueBackpressureRetries',0),failures=z['Failure'])
+            z=valid(data,x,len(cpu))
+            receipt.update(timerUnderrun=z['MeasurementDurationSeconds']<20 or z['WarmupDurationSeconds']<5,
+                           p999Sufficient=z['SampleCount']>=100000,
+                           boundary='local accept including retries' if x['op']=='oneway' else 'end-to-end',
+                           comparison='End-to-end only. Connection selection and duplex implementations may differ.')
             receipt.update(usable=True,stageThroughDrainCpuUsPerOp=z['Evidence']['CpuMilliseconds']*1000/z['Success'],
                            metrics={k:z[k] for k in ['Qps','P50Us','P95Us','P99Us','P999Us','Success','Failure','MeasurementDurationSeconds','DrainDurationSeconds']})
-        except (ValueError,KeyError,TypeError,OSError) as error:
+        except (ValueError,KeyError,TypeError,OSError,AttributeError,IndexError,OverflowError) as error:
             receipt.update(usable=False,reason=str(error))
         save(raw.with_suffix('.receipt.json'),receipt)
         entries.append(receipt)
@@ -105,5 +188,7 @@ def main(rt,tr,pool):
                 pair[key]=[left,right,right/left if left and right is not None else None]
         comparisons.append(pair)
     save(out/'pairs.json',comparisons)
+    if scope=='canary':
+        check(len(comparisons)==2 and all(v['bothUsable'] for v in comparisons),'canary missing usable pair')
 if __name__=='__main__':
     main(*sys.argv[1:])

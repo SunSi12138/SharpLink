@@ -2,6 +2,12 @@ name: Diagnostic paired SharpLink data
 on:
   workflow_dispatch:
     inputs:
+      scope:
+        description: Run a real JIT TCP canary before any full matrix
+        type: choice
+        options: [canary, full]
+        required: true
+        default: canary
       reviewed_sha:
         description: Independently reviewed diagnostic commit
         required: true
@@ -9,8 +15,40 @@ on:
 permissions:
   contents: read
 jobs:
-  paired:
+  canary:
     if: github.repository == 'SunSi12138/SharpLink' && github.ref == 'refs/heads/diagnostic/paired-203-300' && github.sha == inputs.reviewed_sha && github.workflow_sha == github.sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: diagnostic
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4f9295ffb37ce68985051c11bfd9afc0e23166f3
+          path: A
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 9b081c916e062c252767a556a8eda52b38ed8913
+          path: B
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          dotnet-version: '10.0.102'
+      - name: Collect both versions sequentially
+        run: python3 diagnostic/eng/paired_data.py jit tcp 1 canary
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: paired-${{ github.sha }}-canary-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
+  paired:
+    needs: canary
+    if: inputs.scope == 'full' && needs.canary.result == 'success' && github.repository == 'SunSi12138/SharpLink' && github.ref == 'refs/heads/diagnostic/paired-203-300' && github.sha == inputs.reviewed_sha && github.workflow_sha == github.sha
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     strategy:
@@ -40,7 +78,7 @@ jobs:
         with:
           dotnet-version: '10.0.102'
       - name: Collect both versions sequentially
-        run: python3 diagnostic/eng/paired_data.py ${{ matrix.runtime }} ${{ matrix.transport }} ${{ matrix.pool }}
+        run: python3 diagnostic/eng/paired_data.py ${{ matrix.runtime }} ${{ matrix.transport }} ${{ matrix.pool }} full
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
