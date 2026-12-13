@@ -44,7 +44,7 @@ public interface ILoadTestService : IService
     [NonCancellable]
     ValueTask<int> GetHoldPeakActiveCallsAsync();
     [NonCancellable]
-    ValueTask<string> GetSessionIdAsync();
+    ValueTask<string> GetSessionIdAsync(SharpLinkCallContextSnapshot? callContext = null);
 }
 
 [RpcService]
@@ -81,8 +81,8 @@ public class LoadTestService : ILoadTestService
     public ValueTask<int> GetHoldPeakActiveCallsAsync()
         => ValueTask.FromResult(_holdProbe.PeakActiveCalls);
 
-    public ValueTask<string> GetSessionIdAsync()
+    public ValueTask<string> GetSessionIdAsync(SharpLinkCallContextSnapshot? callContext = null)
         => ValueTask.FromResult(
-            SharpLinkCallContext.Current?.SessionId ??
+            callContext?.SessionId ??
             throw new InvalidOperationException("The current RPC call has no server session identity."));
 }

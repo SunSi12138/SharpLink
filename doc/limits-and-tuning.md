@@ -1,6 +1,6 @@
 # 限制与调优
 
-先用默认值建立基线，再改一个维度。所有 Builder option 在 `Build()` 时复制和验证，之后修改原对象不会影响已构建实例。
+先用默认值建立基线，再改一个维度。Builder 的配置值在 Compile/Build 时复制和验证；修改原配置对象不会影响已构建实例。应用提供的 provider、logger、clock 和回调对象不做深克隆。各配置的所有者和生效点见[配置捕获和发布](configuration-lifetimes.md)。
 
 ## Protocol 默认值
 
@@ -51,9 +51,15 @@ aggregateSerializedPayload <= max(B, F) + W * F
 
 本地 budget 可以小于或大于 connection window。小于合法 max-frame payload 时，单个合法 oversized item 仍允许作为 sole owner 临时借用预算，避免永久等待；同时 waiter 数由 configured budget、negotiated max-frame payload 和 concurrent-stream limit 内部推导并保持有界。不要为了放宽本地 pre-credit memory admission 去扩大 wire receive window，也不要为了收紧 wire flow control 被迫压低本地 budget。
 
-Connection window 不得小于 stream window。窗口过小会增加 WindowUpdate 和等待，过大会放大每连接在途内存。Send queue 是硬字节边界，满时调用失败而不是无限增长。
+Connection window 不得小于 stream window。窗口过小会增加 WindowUpdate 和等待，过大会放大每连接在途内存。
 
-`MaxConcurrentCallsPerConnection` 与 `MaxConcurrentCallsPerServer` 是相互独立的硬边界：调用必须同时取得连接槽位和服务器槽位。两者合法范围均为 `1..1,048,576`，在 `Build()` 时验证并复制；已构建的 Client/Server 不受随后修改原 option 的影响。服务器级默认值固定为 65,536，不再根据逻辑 CPU 数量变化，因此异步等待型调用可以按容量证据显式调高，同时仍保留有界保护。
+`MaxSendQueueBytes` 约束**每个 Session 已取得发送额度的编码帧字节数**，包含帧头，从预留计到 flush 或排空归还。部分额度留给 `WindowUpdate` 等协议进度帧；例如 Balanced 默认 8 MiB 中预留 16 KiB。普通请求的发送额度不足时，返回 `ResourceExhausted`（`send_queue_capacity`）。有些发送路径会等待额度，例如服务端响应；等待期间已编码的帧仍占用自己的缓冲区，但不计入这项额度。调低队列值时，要同时看等待响应的数量、缓冲区实际容量以及连接和服务器的调用上限，不能把这项配置当作发送总内存上限。
+
+发送占用归零时，可接纳一个超过额度的协议进度帧；配置低于 32 KiB、不再划出协议预留时，普通帧也有这一单帧例外。帧仍受协议大小上限约束。
+
+`MaxConcurrentCallsPerConnection` 与 `MaxConcurrentCallsPerServer` 是相互独立的硬边界：调用必须同时取得连接槽位和服务器槽位。两者合法范围均为 `1..1,048,576`，初始值在 `Build()` 时验证并复制；已构建的 Client/Server 不受随后修改原 option 的影响。服务器级默认值固定为 65,536，不再根据逻辑 CPU 数量变化，因此异步等待型调用可以按容量证据显式调高，同时仍保留有界保护。
+
+运行中可通过 [`TryUpdateCallCapacity(perConnection, perServer)`](control-plane-results.md#live-active-rpc-capacity) [成对发布新的 Server 活跃 RPC 上限](https://github.com/SunSi12138/SharpLink/blob/495535fe2404d0f9811923f5fc4c44eacb7d19cc/src/SharpLink.Server/SharpLinkServer.RuntimeCallCapacity.cs#L5-L21)。同一条已建立连接上的后续调用也按新上限取得槽位，不需要重连。缩容不会中断已获准的调用；任一适用上限已达到或超过时拒绝新调用，随着旧调用完成，两项用量都低于各自上限后，同一连接可继续接纳。见[同一连接 1→3→1 的定向用例](https://github.com/SunSi12138/SharpLink/blob/495535fe2404d0f9811923f5fc4c44eacb7d19cc/test/SharpLink.UnitTests/Server/ServerCallCapacityRuntimeUpdateTests.cs#L61-L98)。
 
 提高调用上限会同时放大调用状态、请求 payload、Service scope、拦截器状态、pending request 与 send queue 的最坏内存占用。生产调优应逐级验证 `MaxPendingRequestsPerConnection`、每连接调用上限、服务器调用上限、admission 和 send queue，而不是一次性全部调到硬上限。
 
@@ -66,30 +72,36 @@ Connection window 不得小于 stream window。窗口过小会增加 WindowUpdat
 - `pending_request_capacity`
 - `send_queue_capacity`
 
-wire error code 仍为 `ResourceExhausted`；一个单字节有界 discriminator 位于可截断文本之前，新客户端据此恢复自身 metric 与 Activity tag，同时仍兼容识别旧消息中的稳定原因。容量拒绝不会关闭健康连接，释放槽位后同一连接可以继续调用。
+RPC 容量拒绝返回 `ResourceExhausted`；可带该 Code 作用域内的 `ushort DetailCode`。Client 按已知 detail 记录 metric 与 Activity 原因，未指定（`0`）或未知值记为 `unspecified`，不猜测 `Message`。容量拒绝不会关闭健康连接，释放槽位后同一连接可以继续调用。见[错误细节](error-details.md)。
 
 ## Session 配置生命周期与运行时更新
 
-**Dynamic configuration 不等于 active-session renegotiation。** 当前 Session/wire-sensitive 配置在构建或 handshake 时进入一个稳定 owner；已经建立的 Session 不会因为控制面更新而逐字段切换协议、容量或身份状态。
+**Dynamic configuration 不等于 active-session renegotiation。** 当前 Session/wire-sensitive 配置在构建或 handshake 时进入一个稳定 owner；已经建立的 Session 不会因为控制面更新而逐字段切换协议、协商容量或身份状态。
 
 | 配置 | owner / capture 点 | effective lifetime | runtime update | 对现有连接 / Session | 对未来连接 / Session |
 |---|---|---|---|---|---|
-| Protocol / frame limits | frozen RuntimeContext；handshake 后为 `NegotiatedSessionOptions` | Session | 当前无通用 desired-session publication；语义为 **new-session only** | 不变，不做 active renegotiation | 若未来加入 publication，只允许新 Session 捕获新 generation |
-| Negotiated flow-control window limits | handshake -> `NegotiatedSessionOptions` / `StreamFlowController` | Session | **new-session only** | configured/negotiated window 不变；正常 credit consume/return/`WINDOW_UPDATE` 继续演化 | 新 Session 才可使用不同初始/协商窗口 |
+| `MaxFramePayloadBytes` | Build 固定 hard ceiling；Server 在物理 Accept 时捕获 desired generation；handshake 后为 `NegotiatedSessionOptions` | Session | Server 支持 [`TryPublishDesiredSessionAsync`](session-refresh.md)；范围为 1 KiB 到 Build 时的上限 | 不原地重协商；`RollingRefresh` 可为具备能力的连接建立替代 Session，旧连接已接纳的操作继续 | `FutureOnly` 和 `RollingRefresh` 都使之后 Accept 的连接捕获新 generation |
+| 其余 Protocol 限额、transport/发送结构选项 | frozen RuntimeContext、transport 或 Session 构造 | Build / Session | 不在当前 desired publication 范围内 | 不变 | 在同一运行实例上不因 desired frame 更新而变化 |
+| Negotiated flow-control window limits | handshake -> `NegotiatedSessionOptions` / `StreamFlowController` | Session | 无当前热更新入口 | configured/negotiated window 不变；正常 credit consume/return/`WINDOW_UPDATE` 继续演化 | 新 Session 按其构建值及对端能力协商，不随 desired frame 上限更新 |
 | `MaxPendingRequestsPerConnection` | `ClientConnection` 构造 `PendingRequestTable` | physical Client connection | construction only | 不 live-resize active table | 新 physical connection 使用其构造快照 |
-| `MaxConcurrentStreamsPerConnection` | `RpcSession` / `StreamManager` / flow-controller construction | Session | **new-session only** | 不 live-resize | 新 Session 使用新结构容量（若未来有 publication） |
-| Compression Provider / `WireProfile` | frozen provider bindings；handshake -> negotiated `CompressionBinding` | Session | build / **new-session only** | negotiated binding 不变 | 新 Session 可协商新的 provider/profile set（若未来有 publication） |
-| Authentication / handshake-sensitive identity | authenticator at handshake；成功 identity 存入 connection state | Connection / Session | **new-session only** | 不替换 established identity/security context | 新 handshake 可获得新的 credential/context |
-| `MaxConcurrentConnections` | `ServerConnectionAdmission` stable counter/lease domain + immutable target pair | Server admission lifetime | `ISharpLinkServer.UpdateConnectionAdmission(...)` | shrink 不 force-close 已 admitted connection | 后续 Accept acquisition 立即按新 target 判定 |
-| `MaxConcurrentHandshakes` | 同一个 `ServerConnectionAdmission` handshake counter/lease domain | Server admission lifetime | `ISharpLinkServer.UpdateConnectionAdmission(...)` | shrink 不 cancel 已运行 handshake | 后续 handshake acquisition 立即按新 target 判定 |
+| `MaxConcurrentStreamsPerConnection` | `RpcSession` / `StreamManager` / flow-controller construction | Session | Build-only | 不 live-resize | 新 Session 使用其构建快照 |
+| Compression Provider / `WireProfile` | frozen provider bindings；handshake -> negotiated `CompressionBinding` | Session | provider 配置 Build-only；本地发送策略独立 | negotiated binding 不变 | 新 Session 从各自已构建的能力协商，不读取运行时新增 provider |
+| Authentication / handshake-sensitive identity | authenticator at handshake；成功 identity 存入 connection state | Connection / Session | desired frame 发布不修改认证配置 | 不替换 established identity/security context | 由新 handshake 决定新连接的 identity/context |
+| `MaxConcurrentConnections` | `ServerConnectionAdmission` stable counter/lease domain + immutable target pair | Server admission lifetime | `TryUpdateConnectionAdmission(...)` | shrink 不 force-close 已 admitted connection | 后续 Accept acquisition 立即按新 target 判定 |
+| `MaxConcurrentHandshakes` | 同一个 `ServerConnectionAdmission` handshake counter/lease domain | Server admission lifetime | `TryUpdateConnectionAdmission(...)` | shrink 不 cancel 已运行 handshake | 后续 handshake acquisition 立即按新 target 判定 |
+| `MaxConcurrentCallsPerConnection` / `MaxConcurrentCallsPerServer` | Server 活跃 RPC 准入；后续调用取得槽位时读取当前目标 | Server 调用准入 | `TryUpdateCallCapacity(...)` | 同一连接立即按新目标判定后续调用；不取消已获准调用或重协商 | 后续新连接的调用也按当前目标获取槽位 |
 
-“New-session only”描述的是**正确生命周期边界**，不是声称当前已经存在通用 Session 配置热更新 API。当前大部分这些设置实际仍是 build-only/frozen composition；如果以后需要 running Client/Server 发布 desired Session configuration，必须一次发布并在一次 physical connection/session creation 开始时捕获一个完整 immutable generation，不能把 `SharpLinkRuntimeContext` 改成逐字段可变对象。
+当前 Server 的 desired-session 配置**只包含 `MaxFramePayloadBytes`**，不是通用 Session 热更新。已 Accept 但尚未完成握手的连接也使用原先捕获的配置。见[滚动刷新](session-refresh.md)中 FutureOnly、替代连接和旧工作排空的边界。
 
-连接 admission 是例外，因为它位于 Session Ready 之前。`UpdateConnectionAdmission(...)` 每次构造并验证一份完整的 `SharpLinkConnectionAdmissionOptions` candidate，再原子发布 connection/handshake target pair；现有 `ServerConnectionAdmission` counters 与 leases 不会被替换。提高 target 会给未来 acquisition 增加容量；降低 target 只阻止新的非法 acquisition，直到自然 cleanup 使当前 usage 低于新 target。
+连接 admission 是独立的控制面，和 Session 协商无关。[`TryUpdateConnectionAdmission(...)`](control-plane-results.md#live-connection-and-handshake-admission) 对支持该能力的实现构造、验证并原子发布完整 connection/handshake target pair。已有 counters 和 leases 不变；之后的连接或握手 lease 获取分别按最新目标判断。旧 `UpdateConnectionAdmission(...)` 是同一操作的 throwing 扩展，不是接口成员。
 
 每次 runtime update 都按 `SharpLinkConnectionAdmissionOptions` 的安全默认和 #250 语义构造**完整 desired pair**：未显式设置 handshake bound 时仍使用 64 并在 connection bound 更低时 clamp；显式 `MaxConcurrentHandshakes = 0` 仍表示没有独立 handshake bound（effective bound 跟随 connection bound）。如果要保留一个非默认 handshake target，update callback 中应同时重新指定它。
 
 本地 compression send threshold/allow policy 是另一个 next-message runtime subsystem，不会替换 negotiated Provider/`WireProfile`。同样，flow-control 的 credit consume/return/`WINDOW_UPDATE` 是 active protocol state evolution，不是 negotiated window configuration 热更新。
+
+## 请求超时不是全局上限
+
+`UseRequestTimeout` / `TryUpdateRequestTimeout` 是 Client 默认 **fallback**，不是所有方法的 ceiling。构建 Client 前须[显式选择](https://github.com/SunSi12138/SharpLink/blob/8d6f4c7746db337c931378b8f25c4a0fa2c0b004/src/SharpLink.Client/SharpClientBuilder.cs#L556) `UseRequestTimeout()`（推荐 30 秒）、`UseRequestTimeout(timeout)` 或 `DisableRequestTimeout()`。例如明确将 fallback 设为 2 秒，配置为 9 秒的方法仍用 9 秒；无参 `[Timeout]` 则使用 2 秒。有效的父调用 deadline 可以进一步缩短两者；已经开始的逻辑调用不会因发布新默认而重设时间。见[方法 timeout 优先级用例](https://github.com/SunSi12138/SharpLink/blob/8d6f4c7746db337c931378b8f25c4a0fa2c0b004/test/SharpLink.UnitTests/Client/SharpLinkClientRuntimeRequestTimeoutTests.cs#L80)和[逻辑调用边界](configuration-lifetimes.md#三逻辑调用及物理尝试)。
 
 ## Profile
 
@@ -101,7 +113,7 @@ Profile 为相关资源提供默认值；显式配置优先。`MaxPreCreditSeria
 
 ## 连接与 topology
 
-- 单 endpoint pool：1–64 connections，默认 1/1。
+- 固定单 endpoint pool：连接数范围 1–64；默认最小/最大为 1/1。若选择 `Throughput` 且未显式调用 `UseConnectionPool`，最小仍为 1，最大为 `min(Environment.ProcessorCount, 4)`。显式连接池配置优先。见[构建逻辑](https://github.com/SunSi12138/SharpLink/blob/6614a65e4c36796c1bc72f56d7a9410a592dccd6/src/SharpLink.Client/SharpClientBuilder.cs#L756-L770)与[现有测试](https://github.com/SunSi12138/SharpLink/blob/6614a65e4c36796c1bc72f56d7a9410a592dccd6/test/SharpLink.UnitTests/Client/SharpClientBuilderTests.cs#L210-L255)。
 - 静态/动态 cluster：最多 64 endpoints。
 - `MaxConnectionsPerEndpoint <= MaxConnections`。
 - retiring connection 有独立预算，避免 generation churn 占满 Ready budget。
@@ -109,13 +121,28 @@ Profile 为相关资源提供默认值；显式配置优先。`MaxPreCreditSeria
 
 ## Buffer 与 state store
 
-Writer pool 默认 initial 1 KiB、最多 512 个 idle writer、最大保留 64 KiB；配置的最坏保留预算不得超过 64 MiB。大 payload writer 不回池。
+每个 runtime context 的 writer 池默认初始容量为 1 KiB，最多保留 512 个空闲 writer。归还时按底层数组的实际长度判断，而不是按本次写入的字节数：超过 `MaxRetainedCapacityBytes`（默认 64 KiB）的数组会交回 `ArrayPool<byte>.Shared`。池有空位时仍可保留 writer 对象，下次租用时再按该次租约所需的初始容量取数组。
+
+默认情况下，一个 context 的空闲 writer 最多持有 512 × 64 KiB = 32 MiB 的数组容量。自定义配置须满足 `MaxPooledWriters × MaxRetainedCapacityBytes ≤ 64 MiB`。该预算不包括活跃 writer、对象开销或共享数组池保留的内存，也不是进程 RSS 上限。
 
 State store 默认 32 stripes、每 stripe initial 8；stripe 必须是最大 1024 的 2 次幂，总 initial entry 不超过 1,048,576。提高 stripe 只在真实争用证据下进行。
+
+关于连接建表、codec/类型池、共享数组及发布驻留验证，见[容量、驻留与内存归属](resource-capacity-and-retention.md#30-容量裁决与发布验收)。
 
 ## Compression
 
 默认无 provider，即完全禁用。启用后默认阈值：payload 1024 B、至少节省 64 B、至少节省 5%。最多 16 个 profile；token 为 1–64 个可见 ASCII 字节且 case-sensitive。
+
+Server 的 `SharpLinkFlowControlOptions` 还定义了四项在 Build 时固定、按整个 Server 实例计量的独立上限：
+
+| 配置 | 默认 | 约束与计量范围 |
+| --- | --- | --- |
+| `MaxConcurrentDecodesPerServer` | 32 | `1..1,048,576`；同时执行的压缩解码数 |
+| `MaxRetainedCompressedBytesPerServer` | 64 MiB | 正 `long` 字节数；离开读取循环后，为等待或执行延后解码而保留的压缩请求 |
+| `MaxDecodedBytesInFlightPerServer` | 64 MiB | 正 `long` 字节数；在途请求仍持有的已解码载荷 |
+| `MaxPreAdmissionStreamBytesPerServer` | 64 MiB | 正 `long` 字节数；等待 Server admission 时实际保留的客户端流帧，包括未压缩流帧 |
+
+这些都是本地资源预算，不参与会话协商，也不替代帧长、流量窗口、发送队列或 admission 排队上限。它们不包含其他缓冲、对象开销或内存池已保留容量，因此不是总内存（RSS）上限。
 
 ## SharedMemory
 

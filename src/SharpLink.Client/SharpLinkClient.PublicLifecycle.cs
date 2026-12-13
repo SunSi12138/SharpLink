@@ -10,10 +10,10 @@ internal sealed partial class SharpLinkClient
     {
         get
         {
-            var connectionState = State;
-            if (connectionState == SharpLinkConnectionState.Draining)
+            var connectionState = DialPhase;
+            if (connectionState == ClientDialPhase.Draining)
                 return SharpLinkClientLifecycleState.Draining;
-            if (connectionState == SharpLinkConnectionState.Stopped)
+            if (connectionState == ClientDialPhase.Stopped)
                 return SharpLinkClientLifecycleState.Stopped;
             return (SharpLinkClientLifecycleState)Volatile.Read(ref _lifecycleState);
         }
@@ -24,15 +24,17 @@ internal sealed partial class SharpLinkClient
             ? SharpLinkReadinessState.Ready
             : SharpLinkReadinessState.NotReady;
 
-    public SharpLinkClusterState ClusterState => State switch
+    public SharpLinkClusterState ClusterState => ToClusterState(DialPhase);
+
+    internal static SharpLinkClusterState ToClusterState(ClientDialPhase phase) => phase switch
     {
-        SharpLinkConnectionState.Created => SharpLinkClusterState.Inactive,
-        SharpLinkConnectionState.Connecting => SharpLinkClusterState.Connecting,
-        SharpLinkConnectionState.Ready => SharpLinkClusterState.Ready,
-        SharpLinkConnectionState.Draining => SharpLinkClusterState.Draining,
-        SharpLinkConnectionState.Reconnecting => SharpLinkClusterState.Reconnecting,
-        SharpLinkConnectionState.Stopped => SharpLinkClusterState.Stopped,
-        SharpLinkConnectionState.Faulted => SharpLinkClusterState.Unavailable,
+        ClientDialPhase.Created => SharpLinkClusterState.Inactive,
+        ClientDialPhase.Connecting => SharpLinkClusterState.Connecting,
+        ClientDialPhase.Ready => SharpLinkClusterState.Ready,
+        ClientDialPhase.Draining => SharpLinkClusterState.Draining,
+        ClientDialPhase.Reconnecting => SharpLinkClusterState.Reconnecting,
+        ClientDialPhase.Stopped => SharpLinkClusterState.Stopped,
+        ClientDialPhase.Faulted => SharpLinkClusterState.Unavailable,
         _ => SharpLinkClusterState.Unavailable
     };
 
@@ -103,9 +105,10 @@ internal sealed partial class SharpLinkClient
         var delay = CaptureReconnectPolicy().Policy.InitialDelay;
         while (!_shutdownCts.IsCancellationRequested)
         {
+            CredentialAttempt? origin = null;
             try
             {
-                await ConnectAsync(_shutdownCts.Token).ConfigureAwait(false);
+                await ConnectCoreAsync(_shutdownCts.Token, out origin).ConfigureAwait(false);
                 return;
             }
             catch (OperationCanceledException) when (_shutdownCts.IsCancellationRequested)
@@ -114,16 +117,16 @@ internal sealed partial class SharpLinkClient
             }
             catch (Exception exception)
             {
-                LogClientConnectionAttemptFailed(
+                LogDialFailure(
                     _logger,
                     nameof(RunInitialConnectivitySupervisorAsync),
-                    exception);
+                    exception, origin);
                 if (!_shutdownCts.IsCancellationRequested)
                 {
                     _ = Interlocked.CompareExchange(
                         ref _state,
-                        (int)SharpLinkConnectionState.Reconnecting,
-                        (int)SharpLinkConnectionState.Faulted);
+                        (int)ClientDialPhase.Reconnecting,
+                        (int)ClientDialPhase.Faulted);
                 }
             }
 

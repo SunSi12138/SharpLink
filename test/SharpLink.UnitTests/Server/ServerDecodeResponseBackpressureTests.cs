@@ -75,7 +75,7 @@ public class ServerDecodeResponseBackpressureTests
             71L,
             callCancellations,
             connection,
-            permit
+            new ServerDispatchPermit(permit)
         ])!;
         Ensure(!responseRelease.IsCompleted && server.ActiveCallCountForDiagnostics == 1 && connection.ActiveCalls == 1,
             "pending response must retain call capacity");
@@ -186,7 +186,7 @@ public class ServerDecodeResponseBackpressureTests
                 72L,
                 callCancellations,
                 connection,
-                permit
+                new ServerDispatchPermit(permit)
             ]);
             dispatchTeardownOwned = true;
 

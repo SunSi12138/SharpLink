@@ -7,10 +7,15 @@ internal sealed partial class SharpLinkClient
     /// PendingCall remains the exactly-once terminal owner; this observer only projects that terminal
     /// result into retry/admission reporting without maintaining a second completion state machine.
     /// </summary>
-    private sealed class AttemptOutcomeState : IPendingCallCompletionObserver
+    private class AttemptOutcomeState : IPendingCallCompletionObserver, IBuiltinWireRetryObserver
     {
+        // Ordinary Report already treats any nonzero lease as owned, and any nonzero
+        // response state as observed. The two special states only belong to a selected
+        // nonfinal built-in Retry attempt and are reset by the normal attempt lifecycle.
+        private const int WireRetryArmed = 2;
+        private const int WireRetryReported = 2;
         private readonly SharpLinkClient _client;
-        private readonly RpcMethodDescriptor _method;
+        private RpcMethodDescriptor _method;
         private long _attemptStarted;
         private long _endpointStarted;
         private int _responseObserved;
@@ -20,9 +25,13 @@ internal sealed partial class SharpLinkClient
         private int _hasAdmissionLease;
         private TimeSpan? _retryAfter;
 
-        public AttemptOutcomeState(SharpLinkClient client, RpcMethodDescriptor method)
+        public AttemptOutcomeState(SharpLinkClient client, RpcMethodDescriptor method) : this(client)
+            => Initialize(method);
+
+        protected AttemptOutcomeState(SharpLinkClient client) => _client = client;
+
+        protected void Initialize(RpcMethodDescriptor method)
         {
-            _client = client;
             _method = method;
             _attemptStarted = _client._runtimeContext.TimeProvider.GetTimestamp();
             SharpLinkTelemetry.RecordClientAttempt();
@@ -38,13 +47,29 @@ internal sealed partial class SharpLinkClient
                 throw new InvalidOperationException("Cannot reset an attempt outcome while its admission lease is still active.");
 
             _attemptStarted = _client._runtimeContext.TimeProvider.GetTimestamp();
+            ClearAttempt();
+            SharpLinkTelemetry.RecordClientAttempt();
+        }
+
+        protected bool TryClearForReuse()
+        {
+            if (Volatile.Read(ref _hasAdmissionLease) != 0)
+                return false;
+
+            _method = default;
+            _attemptStarted = 0;
+            ClearAttempt();
+            return true;
+        }
+
+        private void ClearAttempt()
+        {
             Volatile.Write(ref _endpointStarted, 0);
             Volatile.Write(ref _responseObserved, 0);
             _admissionEndpoint = default;
             _admissionPolicy = null;
             _admissionToken = 0;
             _retryAfter = null;
-            SharpLinkTelemetry.RecordClientAttempt();
         }
 
         public bool TryAcquire(in SharpLinkEndpointCandidate endpoint)
@@ -112,6 +137,25 @@ internal sealed partial class SharpLinkClient
             CompleteWithoutPending(reason, exception);
         }
 
+        // Called by Retry after the final connection/admission selection but before
+        // the pending entry is published. This does not turn a denied lease into a live one.
+        public void ArmBuiltinWireRetry()
+            => _ = Interlocked.CompareExchange(ref _hasAdmissionLease, WireRetryArmed, 1);
+
+        bool IBuiltinWireRetryObserver.WireRetryIsArmed
+            => Volatile.Read(ref _hasAdmissionLease) == WireRetryArmed;
+
+        void IBuiltinWireRetryObserver.MarkReportedWireRetry()
+            => Volatile.Write(ref _responseObserved, WireRetryReported);
+
+        public bool TryConsumeBuiltinWireRetry()
+        {
+            if (Volatile.Read(ref _responseObserved) != WireRetryReported)
+                return false;
+            Volatile.Write(ref _responseObserved, 1);
+            return true;
+        }
+
         public void OnResponseObserved() => Volatile.Write(ref _responseObserved, 1);
 
         public void OnPendingCallCompleted(in PendingCallCompletion completion)
@@ -121,11 +165,11 @@ internal sealed partial class SharpLinkClient
             Report(completion.Reason, completion.Exception);
         }
 
-        public SharpLinkRetryContext CreateRetryContext(int attempt, Exception exception)
+        public SharpLinkRetryContext CreateRetryContext(int attempt, SharpLinkErrorCode? errorCode)
             => new(
                 _method,
                 attempt,
-                GetErrorCode(exception),
+                errorCode,
                 Volatile.Read(ref _responseObserved) != 0,
                 _client._runtimeContext.TimeProvider.GetElapsedTime(_attemptStarted));
 

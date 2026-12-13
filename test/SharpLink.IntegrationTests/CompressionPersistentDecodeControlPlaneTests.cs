@@ -14,7 +14,7 @@ public class CompressionPersistentDecodeControlPlaneTests
             new TestCompressionProvider(), initiallyReleased: true);
         await using var harness = await PersistentDecodeHarness.CreateAsync(serverProvider);
         await WaitUntilAsync(() => harness.DecodeWorkerCount > 0, "persistent decode workers started");
-        var service = harness.Client.Get<IPersistentDecodeControlPlaneService>();
+        var service = await harness.Client.PrepareTestServiceAsync<IPersistentDecodeControlPlaneService>();
 
         using var smallCancellation = new CancellationTokenSource();
         var small = Enumerable.Repeat((byte)0x31, SmallPayloadBytes).ToArray();
@@ -44,8 +44,8 @@ public class CompressionPersistentDecodeControlPlaneTests
         await using var harness = await PersistentDecodeHarness.CreateAsync(serverProvider);
         await WaitUntilAsync(() => harness.DecodeWorkerCount > 0, "persistent decode workers started");
         using var cancellation = new CancellationTokenSource();
-        var call = harness.Client.Get<IPersistentDecodeControlPlaneService>()
-            .MeasureAsync(CreateLargePayload(0x41), cancellation.Token)
+        var service = await harness.Client.PrepareTestServiceAsync<IPersistentDecodeControlPlaneService>();
+        var call = service.MeasureAsync(CreateLargePayload(0x41), cancellation.Token)
             .AsTask();
 
         try
@@ -74,7 +74,7 @@ public class CompressionPersistentDecodeControlPlaneTests
         await using var harness = await PersistentDecodeHarness.CreateAsync(serverProvider);
         await WaitUntilAsync(() => harness.DecodeWorkerCount > 0, "persistent decode workers started");
         var workerCount = harness.DecodeWorkerCount;
-        var service = harness.Client.Get<IPersistentDecodeControlPlaneService>();
+        var service = await harness.Client.PrepareTestServiceAsync<IPersistentDecodeControlPlaneService>();
         var blockerCancellations = Enumerable.Range(0, workerCount)
             .Select(static _ => new CancellationTokenSource())
             .ToArray();
@@ -142,8 +142,8 @@ public class CompressionPersistentDecodeControlPlaneTests
         await using var harness = await PersistentDecodeHarness.CreateAsync(serverProvider);
         await WaitUntilAsync(() => harness.DecodeWorkerCount > 0, "persistent decode workers started");
         using var cancellation = new CancellationTokenSource();
-        var call = harness.Client.Get<IPersistentDecodeControlPlaneService>()
-            .MeasureAsync(CreateLargePayload(0x71), cancellation.Token)
+        var service = await harness.Client.PrepareTestServiceAsync<IPersistentDecodeControlPlaneService>();
+        var call = service.MeasureAsync(CreateLargePayload(0x71), cancellation.Token)
             .AsTask();
 
         try
@@ -172,8 +172,8 @@ public class CompressionPersistentDecodeControlPlaneTests
         await using var harness = await PersistentDecodeHarness.CreateAsync(serverProvider);
         await WaitUntilAsync(() => harness.DecodeWorkerCount > 0, "persistent decode workers started");
         using var cancellation = new CancellationTokenSource();
-        var call = harness.Client.Get<IPersistentDecodeControlPlaneService>()
-            .MeasureAsync(CreateLargePayload(0x72), cancellation.Token)
+        var service = await harness.Client.PrepareTestServiceAsync<IPersistentDecodeControlPlaneService>();
+        var call = service.MeasureAsync(CreateLargePayload(0x72), cancellation.Token)
             .AsTask();
 
         try
@@ -389,7 +389,7 @@ public class CompressionPersistentDecodeControlPlaneTests
                     options.FlowControl.MaxDecodedBytesInFlightPerServer = 128L * 1024 * 1024;
                     options.Compression.Providers.Add(serverProvider);
                 })
-                .UseTcp(0, IPAddress.Loopback.ToString());
+                .UseTcp(0, IPAddress.Loopback);
             var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
             var server = serverBuilder.Build();
             var serverTask = Task.Run(async () =>

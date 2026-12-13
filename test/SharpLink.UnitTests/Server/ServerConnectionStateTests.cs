@@ -1,6 +1,8 @@
 using System.IO.Pipelines;
 using System.Threading;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using SharpLink.Sdk;
 using SharpLink.Server;
 
@@ -40,6 +42,8 @@ public class ServerConnectionStateTests
         Ensure(deadlineContext.LocalRpcDeadline.HasValue &&
                deadlineContext.LocalRpcDeadline.Timestamp == deadline.Timestamp,
             "deadline call context");
+        VerifyExplicitCallIsolation(callContext, deadlineContext);
+        VerifyRequestLogScope();
 
         var metadata = new SharpLinkMetadata();
         var metadataContext = state.GetCallContextSnapshot(default, metadata);
@@ -63,6 +67,241 @@ public class ServerConnectionStateTests
         Ensure(state.AuthenticationContext is null, "closed connection must release authentication context");
         Ensure(state.DefaultCallContext is null, "closed connection must release default call context");
         Ensure(disconnectCount == 1, "session should disconnect exactly once");
+    }
+
+    private static void VerifyRequestLogScope()
+    {
+        const long requestId = 71;
+        var disabled = SharpLinkServerBuilder.ResolveServerLogger(NullLoggerFactory.Instance);
+        Ensure(ReferenceEquals(disabled, NullLogger<SharpLinkServer>.Instance),
+            "the default factory must resolve to the no-capture logger sentinel");
+        using (var scope = SharpLinkServer.BeginRequestLogScope(disabled, requestId))
+            Ensure(scope is not null, "the default logger still supplies its non-null no-op scope");
+
+        foreach (var captureScopes in new[] { false, true })
+        {
+            var logger = new LoggerScopeProbe(captureScopes);
+            using var scope = SharpLinkServer.BeginRequestLogScope(logger, requestId);
+
+            Ensure(CountRequestLogScope(logger.Scopes, requestId) == (captureScopes ? 1 : 0),
+                "the configured logger must keep exactly the intended request ID");
+        }
+
+        using var factory = new ReimplementedNullLoggerFactory();
+        var resolved = SharpLinkServerBuilder.ResolveServerLogger(factory);
+        Ensure(factory.CreateLoggerCalls == 1,
+            "the configured NullLoggerFactory subtype must receive the ILoggerFactory.CreateLogger call");
+        using var derivedScope = SharpLinkServer.BeginRequestLogScope(resolved, requestId);
+        Ensure(derivedScope is not null && CountRequestLogScope(factory.Logger.Scopes, requestId) == 1,
+            "the configured NullLoggerFactory subtype must expose the original request scope");
+    }
+
+    private static int CountRequestLogScope(IExternalScopeProvider scopes, long requestId)
+    {
+        var count = 0;
+        scopes.ForEachScope((entry, _) =>
+        {
+            if (entry is IReadOnlyList<KeyValuePair<string, object?>> { Count: > 0 } tags &&
+                tags[0] is { Key: "RequestId", Value: long id } && id == requestId)
+                count++;
+        }, 0);
+        return count;
+    }
+
+    private sealed class ReimplementedNullLoggerFactory : NullLoggerFactory, ILoggerFactory
+    {
+        internal LoggerScopeProbe Logger { get; } = new(captureScopes: true);
+        internal int CreateLoggerCalls { get; private set; }
+
+        ILogger ILoggerFactory.CreateLogger(string categoryName)
+        {
+            CreateLoggerCalls++;
+            return Logger;
+        }
+    }
+
+    private sealed class LoggerScopeProbe(bool captureScopes) : ILogger
+    {
+        internal LoggerExternalScopeProvider Scopes { get; } = new();
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull
+            => captureScopes ? Scopes.Push(state) : NullLogger.Instance.BeginScope(state);
+
+        public bool IsEnabled(LogLevel logLevel) => false;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        { }
+    }
+
+    private static void VerifyExplicitCallIsolation(
+        SharpLinkCallContextSnapshot outer, SharpLinkCallContextSnapshot inner)
+    {
+        var initial = ExecutionContext.Capture()!;
+        var transitions = 0;
+        var marker = new AsyncLocal<string?>(change =>
+        {
+            if (change.ThreadContextChanged)
+                transitions++;
+        });
+
+        try
+        {
+            marker.Value = "request";
+            var parent = ExecutionContext.Capture();
+            var value = inner.Call;
+            Ensure(value.SessionId == inner.SessionId && value.Deadline.HasValue &&
+                   !outer.Call.Deadline.HasValue && outer.Call.SessionId == outer.SessionId,
+                "explicit calls must retain their distinct deadlines without installing a scope");
+            Ensure(ReferenceEquals(ExecutionContext.Capture(), parent) && marker.Value == "request" && transitions == 0,
+                "obtaining call facts cannot alter logging scope or execution context");
+            using (ExecutionContext.SuppressFlow())
+                Ensure(ExecutionContext.IsFlowSuppressed() && inner.Call.SessionId == inner.SessionId,
+                    "explicit access never requires execution context flow");
+        }
+        finally
+        {
+            ExecutionContext.Restore(initial);
+        }
+    }
+
+    [Test]
+    public async Task CloseShouldReleaseIdleGrantsAndKeepEachBorrowReturnable()
+    {
+        var state = CreateState(static () => { });
+        Ensure(state.MarkReady(null), "connection ready");
+        var bindings = state.PreparedBindings;
+        await using var active = CreateConnectionRegistration(new ThrowingService("never activated"));
+        await using var idle = CreateConnectionRegistration(new ThrowingService("never activated"));
+        await using var invalidating = CreateConnectionRegistration(new ThrowingService("never activated"));
+        Ensure(bindings.TryInstall(active, out var activeId), "install the active grant");
+        Ensure(bindings.TryInstall(idle, out var idleId), "install another independent idle grant");
+        Ensure(bindings.TryInstall(invalidating, out _), "install a different registration");
+        Ensure(bindings.Seal(invalidating.VersionTarget), "an invalidation is pending before closure");
+        Ensure(bindings.TryBorrow(activeId, out _, out var use), "borrow the original slot");
+        using (use)
+        {
+            Ensure(use.CanPrepareDispatch() && bindings.Snapshot() == (2, 0, 1), "one exact borrowed grant is active");
+            await state.CloseAsync();
+            Ensure(bindings.Snapshot() == (0, 1, 1) && !use.CanPrepareDispatch() &&
+                   !use.TryEnterExecution(isStream: false, out _, out _) &&
+                   !bindings.TryResolve(idleId, out _) && !bindings.TryInstall(idle, out _) &&
+                   bindings.TakeInvalidated(new long[ContractBindingWire.BindingLimit]) == 0,
+                "close drops idle grants and pending notices without forgetting the exact physical borrower");
+        }
+        Ensure(bindings.Snapshot() == (0, 0, 0), "the last original borrow can return normally");
+    }
+
+    [Test]
+    public async Task BindingGroupCutClosesOldStartsAndKeepsTheirSlotsUntilReturn()
+    {
+        var table = new ServerPreparedBindings();
+        await using var group = CreateConnectionRegistration(new ThrowingService("never activated"));
+        await using var sibling = CreateConnectionRegistration(new ThrowingService("never activated"));
+        Ensure(table.TryInstall(group, out var first), "install the first group member");
+        Ensure(table.TryInstall(group, out var second), "install the second group member");
+        Ensure(table.TryInstall(sibling, out var other), "install the unrelated member");
+        Ensure(table.TryBorrow(first, out _, out var firstUse), "capture the first exact slot");
+        using (firstUse)
+        {
+            Ensure(table.TryBorrow(second, out _, out var secondUse), "capture the second exact slot");
+            using (secondUse)
+            {
+                Ensure(firstUse.CanPrepareDispatch() && secondUse.CanPrepareDispatch(),
+                    "both original routes pass preparation before the cut");
+                Ensure(table.Seal(group.VersionTarget), "the group has pending invalidations");
+                Ensure(!firstUse.CanPrepareDispatch() && !secondUse.CanPrepareDispatch() &&
+                       !firstUse.TryEnterExecution(isStream: false, out _, out _) &&
+                       !secondUse.TryEnterExecution(isStream: true, out _, out _) && table.Snapshot() == (1, 2, 2),
+                    "the cut denies both new starts but keeps both physical owners until they return");
+                Ensure(table.TryResolve(other, out var current) && ReferenceEquals(current, sibling),
+                    "the cut does not close the unrelated binding");
+            }
+        }
+
+        Ensure(table.Snapshot() == (1, 0, 0), "both old slots are reclaimable only after return");
+        Ensure(table.TryInstall(sibling, out var replacement) && ContractBindingWire.SlotIndex(replacement) == ContractBindingWire.SlotIndex(first) &&
+               replacement != first && !table.TryResolve(first, out _), "slot reuse does not reopen the previous incarnation");
+        Ensure(table.TryBorrow(replacement, out _, out var nextUse), "capture the new incarnation");
+        using (nextUse)
+        {
+            Ensure(nextUse.TryEnterExecution(isStream: false, out var selected, out var lease) &&
+                   ReferenceEquals(selected, sibling) && !lease.IsAcquired,
+                "the new static incarnation can start without a dynamic module lease");
+            table.Release(replacement);
+            Ensure(!nextUse.CanPrepareDispatch() && !nextUse.TryEnterExecution(isStream: false, out _, out _),
+                "single-binding release prevents subsequent preparation and execution claims");
+        }
+    }
+
+    [Test]
+    public async Task BindingTableGrowthPreservesRetiringBorrowAndPendingNotice()
+    {
+        var table = new ServerPreparedBindings();
+        await using var retiring = CreateConnectionRegistration(new ThrowingService("never activated"));
+        await using var live = CreateConnectionRegistration(new ThrowingService("never activated"));
+        Ensure(table.TryInstall(retiring, out var original), "install the initial grant");
+        Ensure(table.TryBorrow(original, out _, out var borrow), "hold the old grant through table growth");
+        long last = 0;
+        using (borrow)
+        {
+            Ensure(table.Seal(retiring.VersionTarget), "retirement records a notice while the borrower is active");
+            for (var index = 1; index < ContractBindingWire.BindingLimit; index++)
+            {
+                Ensure(table.TryInstall(live, out var binding) && ContractBindingWire.SlotIndex(binding) == index &&
+                       table.TryResolve(binding, out var current) && ReferenceEquals(current, live),
+                    "growing the table must retain published indices and exact service selection");
+                last = binding;
+            }
+
+            Ensure(!borrow.CanPrepareDispatch() && !borrow.TryEnterExecution(isStream: false, out _, out _) &&
+                   table.Snapshot() == (ContractBindingWire.BindingLimit - 1, 1, 1) &&
+                   !table.TryInstall(live, out _), "an old physical borrower still occupies one of the 64 slots");
+            var notices = new long[ContractBindingWire.BindingLimit];
+            Ensure(table.TakeInvalidated(notices) == 1 && notices[0] == original && table.TakeInvalidated(notices) == 0,
+                "growth preserves the queued notice for the exact original token");
+        }
+
+        Ensure(table.TryInstall(live, out var replacement) &&
+               ContractBindingWire.SlotIndex(replacement) == ContractBindingWire.SlotIndex(original) && replacement != original &&
+               !table.TryResolve(original, out _) && table.IsRetired(original),
+            "only physical return enables reuse at the next incarnation");
+        Ensure(table.TryBorrow(last, out _, out var lastUse), "borrow the last protocol slot after growth");
+        using (lastUse)
+        {
+            Ensure(lastUse.CanPrepareDispatch(), "the last protocol slot retains its independent open state");
+            table.Release(last);
+            Ensure(!lastUse.CanPrepareDispatch() && table.TryResolve(replacement, out _),
+                "retiring the last slot leaves the first slot open");
+        }
+        table.Close();
+        Ensure(table.Snapshot() == (0, 0, 0), "close reclaims all grown slots");
+    }
+
+    [Test]
+    public async Task OpenBorrowAdmitsOriginalStaticRegistrationAfterTableGrowth()
+    {
+        var table = new ServerPreparedBindings();
+        await using var first = CreateConnectionRegistration(new ThrowingService("never activated"));
+        await using var sibling = CreateConnectionRegistration(new ThrowingService("never activated"));
+        Ensure(table.TryInstall(first, out var original), "publish the original static binding");
+        Ensure(table.TryBorrow(original, out _, out var borrow), "borrow it before table growth");
+        using (borrow)
+        {
+            for (var index = 1; index < ContractBindingWire.BindingLimit; index++)
+                Ensure(table.TryInstall(sibling, out _), "fill the table through every growth step");
+
+            Ensure(borrow.TryEnterExecution(isStream: false, out var selected, out var lease) &&
+                   ReferenceEquals(selected, first) && !lease.IsAcquired,
+                "the physical borrow still admits its original static service, without a dynamic lease");
+            table.Release(original);
+            Ensure(!borrow.TryEnterExecution(isStream: false, out _, out _) && !table.TryInstall(sibling, out _),
+                "release closes admission but the physical borrow still pins the full table");
+        }
+
+        Ensure(table.TryInstall(sibling, out var next) && next != original &&
+               ContractBindingWire.SlotIndex(next) == ContractBindingWire.SlotIndex(original),
+            "return frees the old slot for a new incarnation");
     }
 
     [Test]
@@ -381,17 +620,11 @@ public class ServerConnectionStateTests
     private sealed class StubMarker : IRpcStub
     {
         public long InterfaceHash => 1;
-        public ValueTask InvokeNoReturnAsync(object service, IRpcGeneratedServerBridge bridge, long methodHash,
-            long requestId, ReadOnlySequence<byte> args) => ValueTask.CompletedTask;
-        public ValueTask InvokeNoReturnCancellableAsync(object service, IRpcGeneratedServerBridge bridge, long methodHash,
-            long requestId, ReadOnlySequence<byte> args, CancellationToken cancellationToken)
-            => ValueTask.CompletedTask;
-        public ValueTask InvokeAsync(object service, IRpcGeneratedServerBridge bridge, long methodHash,
-            long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte> output)
-            => ValueTask.CompletedTask;
-        public ValueTask InvokeCancellableAsync(object service, IRpcGeneratedServerBridge bridge, long methodHash,
-            long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte> output,
-            CancellationToken cancellationToken) => ValueTask.CompletedTask;
+        public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
+        {
+            method = default;
+            return false;
+        }
     }
 
     private static void Ensure(bool condition, string message)

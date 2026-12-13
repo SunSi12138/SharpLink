@@ -345,7 +345,7 @@ public class ServerLifecycleOwnershipCharacterizationTests
             BindingFlags.Instance | BindingFlags.NonPublic)
             ?? throw new Exception("cannot find connection registry");
         var registry = (ServerConnectionRegistry)field.GetValue(server)!;
-        return registry.IsRetired(connection);
+        return Array.Exists(registry.SnapshotOwned(), owned => ReferenceEquals(owned, connection));
     }
 
     private static ServiceRegistration CreateConnectionRegistration(
@@ -452,41 +452,11 @@ public class ServerLifecycleOwnershipCharacterizationTests
     {
         public long InterfaceHash => 1;
 
-        public ValueTask InvokeNoReturnAsync(
-            object service,
-            IRpcGeneratedServerBridge bridge,
-            long methodHash,
-            long requestId,
-            ReadOnlySequence<byte> args)
-            => ValueTask.CompletedTask;
-
-        public ValueTask InvokeNoReturnCancellableAsync(
-            object service,
-            IRpcGeneratedServerBridge bridge,
-            long methodHash,
-            long requestId,
-            ReadOnlySequence<byte> args,
-            CancellationToken cancellationToken)
-            => ValueTask.CompletedTask;
-
-        public ValueTask InvokeAsync(
-            object service,
-            IRpcGeneratedServerBridge bridge,
-            long methodHash,
-            long requestId,
-            ReadOnlySequence<byte> args,
-            IBufferWriter<byte> output)
-            => ValueTask.CompletedTask;
-
-        public ValueTask InvokeCancellableAsync(
-            object service,
-            IRpcGeneratedServerBridge bridge,
-            long methodHash,
-            long requestId,
-            ReadOnlySequence<byte> args,
-            IBufferWriter<byte> output,
-            CancellationToken cancellationToken)
-            => ValueTask.CompletedTask;
+        public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
+        {
+            method = default;
+            return false;
+        }
     }
 
     private static void Ensure(bool condition, string message)

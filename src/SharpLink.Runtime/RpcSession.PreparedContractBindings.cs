@@ -1,0 +1,342 @@
+namespace SharpLink.Runtime;
+
+internal sealed partial class RpcSession
+{
+    internal static readonly TimeSpan ContractBindingTimeout = TimeSpan.FromSeconds(5);
+    private readonly Lock _preparedBindingGate = new();
+    private readonly Dictionary<long, PreparedContractRoute> _preparedBindings = [];
+    private uint[]? _preparedBindingRetiredThrough;
+    private bool _preparedBindingReleasePending;
+    private PendingContractBind? _pendingContractBind;
+    private TaskCompletionSource? _bindingControlSettled;
+    private ulong _lastContractBindOperation;
+    private VersionSessionAuthority _versionSessionAuthority;
+
+    internal long CapturePreparedBinding(long contractId) => CapturePreparedRoute(contractId).Token;
+
+    internal int PreparedBindingCount
+    {
+        get { lock (_preparedBindingGate) return _preparedBindings.Count; }
+    }
+
+    internal ulong ContractBindOperationForDiagnostics
+    {
+        get { lock (_preparedBindingGate) return _lastContractBindOperation; }
+    }
+
+    internal bool HasPreparedBinding(long contractId, long bindingId)
+    {
+        lock (_preparedBindingGate)
+            return _preparedBindings.TryGetValue(contractId, out var route) && route.Token == bindingId;
+    }
+
+    internal PreparedContractRoute CapturePreparedRoute(long contractId)
+    {
+        lock (_preparedBindingGate)
+            return _preparedBindings.TryGetValue(contractId, out var route) ? route :
+                throw new SharpLinkException(SharpLinkErrorCode.Unavailable,
+                    "No prepared private binding on the selected physical Session.");
+    }
+
+    internal async Task<ContractBindAck> PrepareContractBindingAsync(ContractBind bind, CancellationToken cancellationToken,
+        VersionCoordinationChange? resuming = null)
+    {
+        EnsureContractBindingReady(RpcSessionRole.Client);
+        cancellationToken.ThrowIfCancellationRequested();
+        var pending = new PendingContractBind(bind);
+        ulong operation;
+        lock (_preparedBindingGate)
+        {
+            if (resuming is { } change)
+            {
+                if (!_versionSourceFrozen || _versionCandidate != change || bind.Contract != change.Contract ||
+                    bind.Expected != change.Target || bind.Hash != change.Hash)
+                    throw InvalidContractBindingFrame("A coordinated Bind requires the exact frozen transition.");
+            }
+            else if (_versionCandidate is { } candidate && candidate.Contract == bind.Contract)
+            {
+                throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The contract is awaiting its coordinated activation.");
+            }
+            else if (_versionSourceFrozen)
+            {
+                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
+                    "Version activation owns the Session's binding control.");
+            }
+            if (_pendingContractBind is not null || _preparedBindingReleasePending)
+                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "A private Bind is already pending.");
+            operation = checked(++_lastContractBindOperation);
+            _pendingContractBind = pending;
+        }
+
+        using var timer = new CancellationTokenSource(ContractBindingTimeout, RuntimeContext.TimeProvider);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(LifetimeToken, timer.Token, cancellationToken);
+        var ct = timeout.Token;
+        try
+        {
+            await SendContractBindAsync(operation, bind, ct).ConfigureAwait(false);
+            var ack = await pending.Completion.Task.WaitAsync(ct).ConfigureAwait(false);
+            PreparedContractRoute? prior = null;
+            Task? drained = null;
+            lock (_preparedBindingGate)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (_versionSessionAuthority != default && _versionSessionAuthority != ack.Authority)
+                    throw InvalidContractBindingFrame("Private Bind did not come from the same Session authority.");
+                _versionSessionAuthority = ack.Authority;
+                if (ack.Status == ContractBindStatus.Bound)
+                {
+                    // Registry cut can reach the peer before the original BindAck.
+                    if (IsPreparedBindingRetired(ack.BindingId))
+                        return ack with { Status = ContractBindStatus.Superseded, BindingId = 0, Target = default };
+                    var incarnation = ContractBindingWire.Incarnation(ack.BindingId);
+                    if (incarnation > 1)
+                    {
+                        // Reuse itself confirms prior incarnations are closed,
+                        // even if the lightweight notice is still in flight.
+                        MarkPreparedBindingRetiredThrough(ContractBindingWire.SlotIndex(ack.BindingId), incarnation - 1);
+                        RetirePreparedRoutes();
+                    }
+                    var next = new PreparedContractRoute(this, ack);
+                    if (_preparedBindings.TryGetValue(ack.Contract, out prior))
+                        drained = prior.Retire();
+                    _preparedBindings[ack.Contract] = next;
+                }
+            }
+            if (drained is not null)
+            {
+                await drained.WaitAsync(ct).ConfigureAwait(false);
+                await SendContractBindingReleaseAsync(prior!.Token, ct).ConfigureAwait(false);
+            }
+            return ack;
+        }
+        catch (Exception error)
+        {
+            // A send or timeout with ambiguous publication cannot leave an
+            // unbounded waiter/slot behind. Retire this physical Session.
+            NotifyDisconnected(error);
+            throw;
+        }
+        finally
+        {
+            lock (_preparedBindingGate)
+            {
+                _pendingContractBind = null;
+                SignalBindingControlSettled();
+            }
+        }
+    }
+
+    internal async Task<bool> ReleasePreparedBindingAsync(long contract, CancellationToken cancellationToken,
+        long? exactBindingId = null)
+    {
+        EnsureContractBindingReady(RpcSessionRole.Client);
+        cancellationToken.ThrowIfCancellationRequested();
+        // An owned rollback also allows one bounded activation to settle. An
+        // ordinary Release still never waits behind another local control.
+        var timeout = exactBindingId.HasValue ? VersionApprovalScheduler.ControlTimeout + ContractBindingTimeout : ContractBindingTimeout;
+        using var timer = new CancellationTokenSource(timeout, RuntimeContext.TimeProvider);
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(LifetimeToken, timer.Token, cancellationToken);
+        PreparedContractRoute route;
+        Task drained;
+        while (true)
+        {
+            Task settled;
+            lock (_preparedBindingGate)
+            {
+                budget.Token.ThrowIfCancellationRequested();
+                // Reconciliation may only detach the route installed by its own operation.
+                if (exactBindingId is { } expected &&
+                    (!_preparedBindings.TryGetValue(contract, out var current) || current.Token != expected))
+                    return false;
+                if (!_versionSourceFrozen && _pendingContractBind is null && !_preparedBindingReleasePending)
+                {
+                    if (!_preparedBindings.Remove(contract, out route!))
+                        return false;
+                    drained = route.Retire();
+                    _preparedBindingReleasePending = true;
+                    break;
+                }
+                if (!exactBindingId.HasValue)
+                    throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
+                        "A private binding control is already pending.");
+                settled = (_bindingControlSettled ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+            }
+            // Recheck the exact grant and the current control owner after wake-up:
+            // another ordinary Bind may have started when activation finished.
+            await settled.WaitAsync(budget.Token).ConfigureAwait(false);
+        }
+
+        try
+        {
+            await drained.WaitAsync(budget.Token).ConfigureAwait(false);
+            await SendContractBindingReleaseAsync(route.Token, budget.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception error)
+        {
+            NotifyDisconnected(error);
+            throw;
+        }
+        finally
+        {
+            lock (_preparedBindingGate)
+            {
+                _preparedBindingReleasePending = false;
+                SignalBindingControlSettled();
+            }
+        }
+    }
+
+    // Caller owns _preparedBindingGate; continuations must never run inside it.
+    private void SignalBindingControlSettled()
+    {
+        var settled = _bindingControlSettled;
+        _bindingControlSettled = null;
+        settled?.TrySetResult();
+    }
+
+    internal bool TryEnqueuePreparedRequest(PreparedContractRoute route, IRpcByteBufferWriter writer,
+        bool observeEmission, CancellationToken ct, IRequestEmissionFailureObserver? observer,
+        out ValueTask emission, out Exception? rejection, bool useInputHeadReceipt = false,
+        IFrameFlushCompletion? directCompletion = null)
+    {
+        if (!route.TryEnter(this))
+        {
+            RuntimeContext.Buffers.Return(writer);
+            emission = default;
+            rejection = new SharpLinkException(SharpLinkErrorCode.Unavailable, "This private binding is retired.");
+            return false;
+        }
+        try
+        {
+            return TryEnqueuePreparedFrame(writer, observeEmission, ct, observer, out emission, out rejection,
+                useInputHeadReceipt, directCompletion);
+        }
+        finally { route.Leave(); }
+    }
+
+    internal void OnContractBindAck(ulong operation, ReadOnlySequence<byte> payload)
+    {
+        EnsureContractBindingReady(RpcSessionRole.Client);
+        var ack = ContractBindingWire.ReadAck(payload);
+        lock (_preparedBindingGate)
+        {
+            if (_pendingContractBind is not { } pending || _lastContractBindOperation != operation ||
+                pending.Bind.Contract != ack.Contract || pending.Bind.Hash != ack.Hash ||
+                (ack.Status == ContractBindStatus.Bound && pending.Bind.Expected != default &&
+                 ack.Target != pending.Bind.Expected) || !pending.Completion.TrySetResult(ack))
+                throw InvalidContractBindingFrame("Private Bind acknowledgement does not match its outstanding operation.");
+        }
+    }
+
+    internal void OnPreparedBindingInvalidated(ReadOnlySequence<byte> payload)
+    {
+        EnsureBindingRetirementPhase(RpcSessionRole.Client);
+        Span<long> tokens = stackalloc long[ContractBindingWire.BindingLimit];
+        var count = ContractBindingWire.ReadInvalidated(payload, tokens);
+        lock (_preparedBindingGate)
+        {
+            foreach (var token in tokens[..count])
+                MarkPreparedBindingRetiredThrough(ContractBindingWire.SlotIndex(token), ContractBindingWire.Incarnation(token));
+            RetirePreparedRoutes();
+        }
+    }
+
+    private void MarkPreparedBindingRetiredThrough(int slot, uint incarnation)
+    {
+        var retired = _preparedBindingRetiredThrough ??= new uint[ContractBindingWire.BindingLimit];
+        retired[slot] = Math.Max(retired[slot], incarnation);
+    }
+
+    private void RetirePreparedRoutes()
+    {
+        // Dictionary removal does not invalidate enumeration. Closing the
+        // append gate never joins old calls or blocks the receive loop.
+        foreach (var (contract, route) in _preparedBindings)
+        {
+            if (IsPreparedBindingRetired(route.Token))
+            {
+                _ = route.Retire();
+                _preparedBindings.Remove(contract);
+            }
+        }
+    }
+
+    private bool IsPreparedBindingRetired(long token) =>
+        _preparedBindingRetiredThrough is { } retired &&
+        ContractBindingWire.Incarnation(token) <= retired[ContractBindingWire.SlotIndex(token)];
+
+    internal ValueTask SendBindingInvalidationsAsync(ReadOnlyMemory<long> tokens, CancellationToken ct)
+    {
+        EnsureBindingRetirementPhase(RpcSessionRole.Server);
+        return SendContractBindingControlAsync(ContractBindingWire.Invalidated, 0, default, default, ct, retired: tokens);
+    }
+
+    private void EnsureBindingRetirementPhase(RpcSessionRole role)
+    {
+        if (Role != role || ProtocolPhase is not (RpcSessionProtocolPhase.Ready or RpcSessionProtocolPhase.Draining) ||
+            NegotiatedOptions?.ProtocolMinorVersion != ContractBindingWire.Minor)
+            throw InvalidContractBindingFrame("Private retirement requires a compatible physical Session.");
+    }
+
+    internal ValueTask SendContractBindAckAsync(ulong operation, ContractBindAck ack, CancellationToken ct)
+    {
+        EnsureContractBindingReady(RpcSessionRole.Server);
+        return SendContractBindingControlAsync(ContractBindingWire.BindAck, operation, default, ack, ct);
+    }
+
+    private ValueTask SendContractBindAsync(ulong operation, ContractBind bind, CancellationToken ct)
+        => SendContractBindingControlAsync(ContractBindingWire.Bind, operation, bind, default, ct);
+
+    private ValueTask SendContractBindingReleaseAsync(long token, CancellationToken ct)
+        => SendContractBindingControlAsync(ContractBindingWire.Release, 0, default, default, ct, token);
+
+    private ValueTask SendContractBindingControlAsync(ProtocolV2FrameType type, ulong operation,
+        ContractBind bind, ContractBindAck ack, CancellationToken ct, long retiredToken = 0,
+        ReadOnlyMemory<long> retired = default)
+    {
+        var writer = RentFrameWriter();
+        var ownsWriter = true;
+        try
+        {
+            using (writer.BeginPacketScope(type, ProtocolV2FrameFlags.None, operation))
+            {
+                if (type == ContractBindingWire.Bind)
+                    ContractBindingWire.WriteBind(writer, bind);
+                else if (type == ContractBindingWire.Release)
+                    ContractBindingWire.WriteRelease(writer, retiredToken);
+                else if (type == ContractBindingWire.Invalidated)
+                    ContractBindingWire.WriteInvalidated(writer, retired.Span);
+                else
+                    ContractBindingWire.WriteAck(writer, ack);
+            }
+            ownsWriter = false;
+            // Hand the packet to the existing FIFO/flush owner. Return its
+            // actual flush completion directly rather than resuming two
+            // forwarding async frames before the control operation can proceed.
+            return SendPacketAsync(writer, waitForCapacity: true, forceFlush: true, ct);
+        }
+        finally
+        {
+            if (ownsWriter)
+                RuntimeContext.Buffers.Return(writer);
+        }
+    }
+
+    internal void EnsureContractBindingReady(RpcSessionRole role)
+    {
+        if (Role != role || ProtocolPhase != RpcSessionProtocolPhase.Ready ||
+            NegotiatedOptions?.ProtocolMinorVersion != ContractBindingWire.Minor)
+            throw InvalidContractBindingFrame("Private Bind requires a compatible Ready physical Session.");
+    }
+
+    internal static SharpLinkException InvalidContractBindingFrame(string reason) =>
+        new SharpLinkProtocolViolationException(ProtocolViolationReason.ProtocolState, reason);
+
+    private sealed class PendingContractBind(ContractBind bind)
+    {
+        internal ContractBind Bind { get; } = bind;
+        internal TaskCompletionSource<ContractBindAck> Completion { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+}

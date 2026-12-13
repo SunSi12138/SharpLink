@@ -98,15 +98,33 @@ public static class ProtocolV2FrameParser
                 $"Frame payload length {payloadLength} exceeds the {limitKind} maximum of {maxFramePayloadBytes} bytes.");
         }
 
-        var type = ParseType(typeRaw);
-        var flags = ParseFlags(flagsRaw);
+        var type = (ProtocolV2FrameType)typeRaw;
+        var flags = (ProtocolV2FrameFlags)flagsRaw;
         var requestId = unchecked((ulong)requestIdBits);
-        ValidateHeader(type, flags, requestId);
+        // These two fully classified headers need no control-frame dispatch. All
+        // other headers still go through the original validation before waiting for payload.
+        const ProtocolV2FrameFlags optional =
+            ProtocolV2FrameFlags.HasTimeBudget | ProtocolV2FrameFlags.Cancellable;
+        var plainRequest = type == ProtocolV2FrameType.Request &&
+                           (flags & ~optional) == ProtocolV2FrameFlags.HasReturn;
+        var plainRpc = requestId != 0 && (plainRequest ||
+            (type == ProtocolV2FrameType.Response && flags == ProtocolV2FrameFlags.None));
+        if (!plainRpc)
+        {
+            type = ParseType(typeRaw);
+            flags = ParseFlags(flagsRaw);
+            ValidateHeader(type, flags, requestId);
+            if (ContractBindingWire.IsBindingFrame(type))
+                ContractBindingWire.ValidateLength(type, payloadLength);
+        }
         if (buffer.Length - ProtocolV2Constants.HeaderBytes < payloadLength)
             return false;
 
         payload = buffer.Slice(ProtocolV2Constants.HeaderBytes, payloadLength);
-        ValidatePayloadShape(type, flags, payload, limits);
+        if (!plainRpc)
+            ValidatePayloadShape(type, flags, payload, limits);
+        else if (plainRequest)
+            ValidateRequestPayload(payload, flags, limits.MaxMetadataBytes);
         header = new ProtocolV2FrameHeader(type, flags, requestId);
         buffer = buffer.Slice(ProtocolV2Constants.HeaderBytes + payloadLength);
         return true;
@@ -131,6 +149,16 @@ public static class ProtocolV2FrameParser
         (byte)ProtocolV2FrameType.ResponseCompressionPreferenceUpdate => ProtocolV2FrameType.ResponseCompressionPreferenceUpdate,
         (byte)ProtocolV2FrameType.ResponseCompressionPreferenceAck => ProtocolV2FrameType.ResponseCompressionPreferenceAck,
         (byte)ProtocolV2FrameType.SessionRefreshRequested => ProtocolV2FrameType.SessionRefreshRequested,
+        (byte)ContractBindingWire.Bind => ContractBindingWire.Bind,
+        (byte)ContractBindingWire.BindAck => ContractBindingWire.BindAck,
+        (byte)ContractBindingWire.Release => ContractBindingWire.Release,
+        (byte)ContractBindingWire.Invalidated => ContractBindingWire.Invalidated,
+        (byte)ContractBindingWire.OneWayInputRequest => ContractBindingWire.OneWayInputRequest,
+        (byte)ContractBindingWire.Coordination => ContractBindingWire.Coordination,
+        (byte)ContractBindingWire.InventoryQuery => ContractBindingWire.InventoryQuery,
+        (byte)ContractBindingWire.InventoryReply => ContractBindingWire.InventoryReply,
+        (byte)ContractBindingWire.TargetDeclaration => ContractBindingWire.TargetDeclaration,
+        (byte)ContractBindingWire.TargetDeclarationReply => ContractBindingWire.TargetDeclarationReply,
         _ => throw Violation($"Unknown Protocol v2 frame type {value}.")
     };
 
@@ -155,7 +183,7 @@ public static class ProtocolV2FrameParser
             ProtocolV2FrameType.ContractManifest or
             ProtocolV2FrameType.ResponseCompressionPreferenceUpdate or
             ProtocolV2FrameType.ResponseCompressionPreferenceAck or
-            ProtocolV2FrameType.SessionRefreshRequested;
+            ProtocolV2FrameType.SessionRefreshRequested or ContractBindingWire.Release or ContractBindingWire.Invalidated;
         if (controlFrame && requestId != 0)
             throw Violation($"Connection-control frame {type} must use request ID 0.");
         if (!controlFrame && requestId == 0)
@@ -173,6 +201,11 @@ public static class ProtocolV2FrameParser
                                            ProtocolV2FrameFlags.Cancellable |
                                            ProtocolV2FrameFlags.OneWay |
                                            ProtocolV2FrameFlags.HasReturn,
+            ContractBindingWire.OneWayInputRequest => ProtocolV2FrameFlags.HasTimeBudget |
+                                             ProtocolV2FrameFlags.HasMetadata |
+                                             ProtocolV2FrameFlags.Compressed |
+                                             ProtocolV2FrameFlags.Cancellable |
+                                             ProtocolV2FrameFlags.OneWay,
             ProtocolV2FrameType.Response => ProtocolV2FrameFlags.Error |
                                             ProtocolV2FrameFlags.Truncated |
                                             ProtocolV2FrameFlags.Compressed,
@@ -204,6 +237,8 @@ public static class ProtocolV2FrameParser
         {
             throw Violation("One-way requests cannot request a return payload.");
         }
+        if (type == ContractBindingWire.OneWayInputRequest && (flags & ProtocolV2FrameFlags.OneWay) == 0)
+            throw Violation("A private OneWay input frame must use the OneWay flag.");
     }
 
     private static void ValidatePayloadShape(
@@ -236,6 +271,10 @@ public static class ProtocolV2FrameParser
                 break;
             case ProtocolV2FrameType.Request:
                 ValidateRequestPayload(payload, flags, limits.MaxMetadataBytes);
+                break;
+            case ContractBindingWire.OneWayInputRequest:
+                _ = ContractBindingWire.ReadOneWayInputCount(payload);
+                ValidateRequestPayload(payload.Slice(1), flags, limits.MaxMetadataBytes);
                 break;
             case ProtocolV2FrameType.Response:
                 if ((flags & ProtocolV2FrameFlags.Error) != 0)
@@ -306,6 +345,15 @@ public static class ProtocolV2FrameParser
                 break;
             case ProtocolV2FrameType.SessionRefreshRequested:
                 _ = ProtocolV2PayloadCodec.ReadSessionRefreshRequested(payload);
+                break;
+            case ContractBindingWire.Bind:
+                _ = ContractBindingWire.ReadBind(payload);
+                break;
+            case ContractBindingWire.BindAck:
+                _ = ContractBindingWire.ReadAck(payload);
+                break;
+            case ContractBindingWire.Release:
+                _ = ContractBindingWire.ReadRelease(payload);
                 break;
         }
     }

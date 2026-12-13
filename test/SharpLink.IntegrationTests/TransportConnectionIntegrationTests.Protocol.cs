@@ -3,20 +3,20 @@ namespace SharpLink.IntegrationTests;
 public partial class TransportConnectionIntegrationTests
 {
     [Test]
-    public async Task TcpServerShouldProcessRequestCoalescedWithHandshake()
+    public async Task TcpServerShouldProcessHealthCheckCoalescedWithHandshake()
     {
         using var serverCts = new CancellationTokenSource();
         var serverBuilder = SharpLinkServerBuilder.Create()
-            .UseTcp(0, IPAddress.Loopback.ToString())
-            ;
+            .UseTcp(0, IPAddress.Loopback);
         var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
         var server = serverBuilder.Build();
         var serverTask = server.RunUntilStoppedAsync(serverCts.Token).AsTask();
 
         try
         {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-            await socket.ConnectAsync(IPAddress.Loopback, port);
+            await socket.ConnectAsync(IPAddress.Loopback, port, timeout.Token);
             await using var stream = new NetworkStream(socket, ownsSocket: false);
 
             using var frames = new PooledByteBufferWriter();
@@ -45,18 +45,16 @@ public partial class TransportConnectionIntegrationTests
                 1);
             ProtocolV2FrameWriter.EndFrame(frames, healthToken);
 
-            // One write makes the server handshake and first request share the same pipe read.
-            await stream.WriteAsync(frames.WrittenMemory);
-            await stream.FlushAsync();
+            // Coalesce legal control traffic without assuming TCP read boundaries or an RPC binding.
+            await stream.WriteAsync(frames.WrittenMemory, timeout.Token);
 
             var received = new byte[4096];
             var receivedCount = 0;
             var consumedCount = 0;
             var responseCount = 0;
-            using var readCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
             while (responseCount < 2)
             {
-                var bytesRead = await stream.ReadAsync(received.AsMemory(receivedCount), readCts.Token);
+                var bytesRead = await stream.ReadAsync(received.AsMemory(receivedCount), timeout.Token);
                 Ensure(bytesRead > 0, "server should return both coalesced-frame responses");
                 receivedCount += bytesRead;
                 var sequence = new ReadOnlySequence<byte>(
@@ -68,11 +66,16 @@ public partial class TransportConnectionIntegrationTests
                            out var payload))
                 {
                     if (responseCount == 0)
-                        Ensure(header.Type == ProtocolV2FrameType.HandshakeResponse, "handshake response order");
+                    {
+                        Ensure(header.Type == ProtocolV2FrameType.HandshakeResponse &&
+                               header.RequestId == 0 && header.Flags == ProtocolV2FrameFlags.None,
+                            "the successful handshake response must precede the health response");
+                    }
                     else
                     {
-                        Ensure(header.Type == ProtocolV2FrameType.HealthResponse, "coalesced health response type");
-                        Ensure(header.RequestId == 1, "coalesced health response request ID");
+                        Ensure(responseCount == 1 && header.Type == ProtocolV2FrameType.HealthResponse &&
+                               header.RequestId == 1 && header.Flags == ProtocolV2FrameFlags.None,
+                            "the coalesced health response must match the single request");
                         Ensure(
                             ProtocolV2PayloadCodec.ReadHealthResponse(payload).Status == SharpLinkHealthStatus.Ready,
                             "coalesced health response status");
@@ -91,62 +94,57 @@ public partial class TransportConnectionIntegrationTests
     }
 
     [Test]
-    public async Task TcpServerShouldRejectLegacyProtocolMinorBeforeRpcTraffic()
+    [NotInParallel]
+    [Arguments((ushort)2)]
+    [Arguments((ushort)3)]
+    [Arguments((ushort)4)]
+    public async Task TcpShouldRejectOlderMinorAndDispatchOnlyAfterPrepare(ushort legacyMinor)
     {
+        const string authToken = "prepared-test-client";
+        var authCalls = 0;
+        PreparedTcpDispatchProbe.Reset();
         using var serverCts = new CancellationTokenSource();
         var serverBuilder = SharpLinkServerBuilder.Create()
-            .UseTcp(0, IPAddress.Loopback.ToString());
+            .UseTcp(0, IPAddress.Loopback)
+            .UseAuthenticator(CreateServerAuthenticator(message =>
+            {
+                Interlocked.Increment(ref authCalls);
+                return message == authToken
+                    ? SharpLinkAuthenticationResult.Success
+                    : SharpLinkAuthenticationResult.Reject();
+            }))
+            .RequireAuthentication();
         var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
         var server = serverBuilder.Build();
         var serverTask = server.RunUntilStoppedAsync(serverCts.Token).AsTask();
-
         try
         {
-            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-            await socket.ConnectAsync(IPAddress.Loopback, port);
-            await using var stream = new NetworkStream(socket, ownsSocket: false);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await VerifyRejectedHandshakeAsync(port, legacyMinor, authToken, timeout.Token);
+            Ensure(Volatile.Read(ref authCalls) == 0 && PreparedTcpDispatchProbe.InvocationCount == 0,
+                "an incompatible offer must close before authentication or dispatch");
 
-            using var frame = new PooledByteBufferWriter();
-            var limits = new SharpLinkProtocolOptions();
-            var token = ProtocolV2FrameWriter.BeginFrame(
-                frame,
-                ProtocolV2FrameType.HandshakeRequest,
-                ProtocolV2FrameFlags.None,
-                0);
-            ProtocolV2PayloadCodec.WriteHandshakeRequest(
-                frame,
-                new ProtocolV2HandshakeRequest(
-                    checked((ushort)(ProtocolV2Constants.MinimumCompatibleMinorVersion - 1)),
-                    ProtocolV2Capabilities.None,
-                    ProtocolV2Capabilities.None,
-                    SharpLinkProtocolOptions.DefaultMaxFramePayloadBytes,
-                    1024 * 1024,
-                    16 * 1024 * 1024,
-                    ReadOnlyMemory<byte>.Empty),
-                limits);
-            ProtocolV2FrameWriter.EndFrame(frame, token);
-            await stream.WriteAsync(frame.WrittenMemory);
-            await stream.FlushAsync();
+            await using var client = SharpClientBuilder.Create()
+                .UseRequestTimeout(TimeSpan.FromSeconds(2))
+                .UseTcp(IPAddress.Loopback.ToString(), port)
+                .UseAuthenticator(CreateClientAuthenticator(authToken))
+                .Build();
+            await client.ConnectAsync(timeout.Token);
+            Ensure(client.ClusterState == SharpLinkClusterState.Ready && Volatile.Read(ref authCalls) == 1,
+                "a generated current-version client must connect with the same authentication token");
 
-            var received = new byte[4096];
-            using var readCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-            var count = await stream.ReadAsync(received, readCts.Token);
-            Ensure(count > 0, "legacy peer should receive an explicit handshake rejection");
-            var sequence = new ReadOnlySequence<byte>(received.AsMemory(0, count));
-            Ensure(ProtocolV2FrameParser.TryReadFrame(
-                ref sequence,
-                limits,
-                out var header,
-                out var payload),
-                "legacy handshake rejection frame");
-            Ensure(header.Type == ProtocolV2FrameType.HandshakeResponse, "legacy handshake response type");
-            Ensure((header.Flags & ProtocolV2FrameFlags.Error) != 0, "legacy handshake must be rejected");
-            var error = ProtocolV2PayloadCodec.ReadError(
-                payload,
-                header.Flags,
-                limits.MaxErrorMessageBytes);
-            Ensure(error.Code == SharpLinkErrorCode.Unimplemented,
-                "pre-TimeBudget protocol minor should be rejected as incompatible");
+            var proxy = client.CreateProxy<IPreparedTcpDispatchProbe>();
+            async Task TouchBeforePrepareAsync() => _ = await proxy.Service.TouchAsync();
+            await EnsureThrowsSharpLink(
+                TouchBeforePrepareAsync(), "unprepared TCP proxy", SharpLinkErrorCode.Unavailable);
+            Ensure(PreparedTcpDispatchProbe.InvocationCount == 0,
+                "a connected proxy must not dispatch before preparation");
+
+            await proxy.PrepareAsync(TimeSpan.FromSeconds(2), timeout.Token);
+            var result = await proxy.Service.TouchAsync().AsTask().WaitAsync(timeout.Token);
+            Ensure(result == 1 && PreparedTcpDispatchProbe.InvocationCount == 1 &&
+                   Volatile.Read(ref authCalls) == 1,
+                "the same prepared proxy must dispatch exactly once without reconnecting");
         }
         finally
         {
@@ -154,6 +152,43 @@ public partial class TransportConnectionIntegrationTests
             await server.DisposeAsync();
             await serverTask.WaitAsync(TimeSpan.FromSeconds(2));
         }
+    }
+
+    private static async Task VerifyRejectedHandshakeAsync(
+        int port, ushort minor, string authToken, CancellationToken ct)
+    {
+        using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        await socket.ConnectAsync(IPAddress.Loopback, port, ct);
+        await using var stream = new NetworkStream(socket, ownsSocket: false);
+        using var frame = new PooledByteBufferWriter();
+        var limits = new SharpLinkProtocolOptions();
+        var token = ProtocolV2FrameWriter.BeginFrame(
+            frame, ProtocolV2FrameType.HandshakeRequest, ProtocolV2FrameFlags.None, 0);
+        ProtocolV2PayloadCodec.WriteHandshakeRequest(
+            frame,
+            new ProtocolV2HandshakeRequest(
+                minor, ProtocolV2Capabilities.None, ProtocolV2Capabilities.None,
+                SharpLinkProtocolOptions.DefaultMaxFramePayloadBytes,
+                1024 * 1024, 16 * 1024 * 1024, System.Text.Encoding.UTF8.GetBytes(authToken)),
+            limits);
+        ProtocolV2FrameWriter.EndFrame(frame, token);
+        await stream.WriteAsync(frame.WrittenMemory, ct);
+
+        var headerBytes = new byte[ProtocolV2Constants.HeaderBytes];
+        await stream.ReadExactlyAsync(headerBytes, ct);
+        var length = BinaryPrimitives.ReadInt32LittleEndian(headerBytes.AsSpan(1));
+        Ensure(length >= 0 && length <= limits.MaxFramePayloadBytes, "handshake response length");
+        var bytes = new byte[headerBytes.Length + length];
+        headerBytes.CopyTo(bytes, 0);
+        await stream.ReadExactlyAsync(bytes.AsMemory(headerBytes.Length), ct);
+        var sequence = new ReadOnlySequence<byte>(bytes);
+        Ensure(ProtocolV2FrameParser.TryReadFrame(ref sequence, limits, out var header, out var payload) &&
+               sequence.IsEmpty && header.Type == ProtocolV2FrameType.HandshakeResponse &&
+               header.RequestId == 0 && (header.Flags & ProtocolV2FrameFlags.Error) != 0,
+            "the previous minor must receive a handshake error");
+        var error = ProtocolV2PayloadCodec.ReadError(payload, header.Flags, limits.MaxErrorMessageBytes);
+        Ensure(error.Code == SharpLinkErrorCode.Unimplemented, "incompatible wire minor error code");
+        Ensure(await stream.ReadAsync(headerBytes.AsMemory(0, 1), ct) == 0, "rejected connection must close");
     }
 
     [Test]
@@ -382,7 +417,7 @@ public partial class TransportConnectionIntegrationTests
     {
         using var serverCts = new CancellationTokenSource();
         var serverBuilder = SharpLinkServerBuilder.Create()
-            .UseTcp(0, IPAddress.Loopback.ToString())
+            .UseTcp(0, IPAddress.Loopback)
 
             .UseProtocol(static options => options.HandshakeTimeout = TimeSpan.FromMilliseconds(120));
         var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
@@ -463,7 +498,7 @@ public partial class TransportConnectionIntegrationTests
     {
         using var serverCts = new CancellationTokenSource();
         var serverBuilder = SharpLinkServerBuilder.Create()
-            .UseTcp(0, IPAddress.Loopback.ToString())
+            .UseTcp(0, IPAddress.Loopback)
             ;
         var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
         var server = serverBuilder.Build();
@@ -534,77 +569,72 @@ public partial class TransportConnectionIntegrationTests
     }
 
     [Test]
-    public async Task TcpOversizedFrameShouldFailPendingUnaryAndStreamWithSameProtocolViolation()
+    public async Task TcpTerminalProtocolFailureShouldReachPendingUnaryAndOutputStream()
     {
-        const int maxFramePayloadBytes = SharpLinkProtocolOptions.MinMaxFramePayloadBytes;
-        var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-
-        var fakeServerTask = Task.Run(async () =>
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = budget.Token;
+        var unaryStarted = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStream = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var serverBuilder = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback);
+        serverBuilder.ReplaceService<IConnectionBehaviorService>(new ConnectionBehaviorService
         {
-            using var socket = await listener.AcceptSocketAsync();
-            await using var stream = new NetworkStream(socket, ownsSocket: true);
-
-            var handshake = new PooledByteBufferWriter();
-            var handshakeToken = ProtocolV2FrameWriter.BeginFrame(
-                handshake,
-                ProtocolV2FrameType.HandshakeResponse,
-                ProtocolV2FrameFlags.None,
-                0);
-            ProtocolV2PayloadCodec.WriteHandshakeResponse(handshake, new ProtocolV2HandshakeResponse(
-                ProtocolV2Constants.MinorVersion,
-                ProtocolV2Capabilities.ContractManifest,
-                maxFramePayloadBytes,
-                1024 * 1024,
-                16 * 1024 * 1024));
-            ContractManifestTestHelper.EndHandshakeAndWriteManifest(handshake, handshakeToken, typeof(ITestService));
-            await stream.WriteAsync(handshake.WrittenMemory);
-            await stream.FlushAsync();
-
-            await Task.Delay(150);
-
-            var maliciousHeader = new byte[ProtocolV2Constants.HeaderBytes];
-            maliciousHeader[0] = ProtocolV2Constants.Magic;
-            BinaryPrimitives.WriteInt32LittleEndian(
-                maliciousHeader.AsSpan(1, sizeof(int)),
-                maxFramePayloadBytes + 1);
-            maliciousHeader[5] = (byte)ProtocolV2FrameType.Response;
-            BinaryPrimitives.WriteUInt64LittleEndian(maliciousHeader.AsSpan(7, sizeof(ulong)), 1);
-            await stream.WriteAsync(maliciousHeader);
-            await stream.FlushAsync();
+            SlowUnaryStarted = unaryStarted,
+            ContinueSlowRange = releaseStream.Task,
         });
-
-        var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
+        await using var server = serverBuilder.Build();
+        await server.StartAsync(ct);
+        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), port)
-
-            .UseProtocol(static options => options.MaxFramePayloadBytes = maxFramePayloadBytes)
-            .UseHeartbeat(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30))
             .Build();
+        await client.ConnectAsync(ct);
+        var service = await client.PrepareTestServiceAsync<IConnectionBehaviorService>();
+        var ready = (ClientConnection[])typeof(SharpLinkClient).GetField("_readyConnections",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(client)!;
+        var session = ready.Single().Session;
 
+        await using var output = service.SlowRangeAsync(count: 2, delayMs: 0, CancellationToken.None)
+            .GetAsyncEnumerator();
         try
         {
-            await client.ConnectAsync();
-            Ensure(client.State == SharpLinkConnectionState.Ready, "fake server handshake");
-            var svc = client.Get<ITestService>();
+            var unary = service.SlowAsync(delayMs: 10_000, ct).AsTask();
+            await unaryStarted.Task.WaitAsync(ct);
+            Ensure(await output.MoveNextAsync().AsTask().WaitAsync(ct) && output.Current == 0,
+                "the prepared output stream must already be active");
+            var next = output.MoveNextAsync().AsTask();
+            Ensure(!unary.IsCompleted && !next.IsCompleted, "both operations must still be in flight");
 
-            var unaryTask = svc.SlowAddAsync(1, 2, CancellationToken.None).AsTask();
-            var streamTask = CollectAsync(
-                svc.SlowDownloadAsync(100, 200, CancellationToken.None),
-                CancellationToken.None);
+            // Parser size checks are covered independently: exercise the same
+            // terminal error fan-out on a real prepared connection, without a fake peer.
+            var cause = new SharpLinkProtocolViolationException(ProtocolViolationReason.MalformedFrame,
+                "The session reported a protocol failure.");
+            session.NotifyDisconnected(cause);
 
-            var unaryError = await CaptureSharpLinkException(unaryTask, "oversized frame unary");
-            var streamError = await CaptureSharpLinkException(streamTask, "oversized frame stream");
-
-            Ensure(unaryError.Code == SharpLinkErrorCode.ProtocolViolation, "unary protocol violation");
-            Ensure(streamError.Code == SharpLinkErrorCode.ProtocolViolation, "stream protocol violation");
-            Ensure(ReferenceEquals(unaryError, streamError), "pending operations should receive the first failure instance");
+            var unaryError = await CaptureSharpLinkException(unary, "protocol failure on unary");
+            var streamError = await CaptureSharpLinkException(next, "protocol failure on output stream");
+            Ensure(ReferenceEquals(cause, unaryError) && ReferenceEquals(cause, streamError),
+                "both pending operations must see the exact terminal failure");
         }
         finally
         {
-            await client.DisposeAsync();
-            listener.Stop();
-            await Task.WhenAny(fakeServerTask, Task.Delay(1000, CancellationToken.None));
+            releaseStream.TrySetResult();
         }
     }
+
+}
+
+[RpcContract]
+public interface IPreparedTcpDispatchProbe : IService
+{
+    [NonCancellable]
+    ValueTask<int> TouchAsync();
+}
+
+[RpcService]
+public sealed class PreparedTcpDispatchProbe : IPreparedTcpDispatchProbe
+{
+    private static int s_invocationCount;
+    internal static int InvocationCount => Volatile.Read(ref s_invocationCount);
+    internal static void Reset() => Interlocked.Exchange(ref s_invocationCount, 0);
+    public ValueTask<int> TouchAsync() => ValueTask.FromResult(Interlocked.Increment(ref s_invocationCount));
 }

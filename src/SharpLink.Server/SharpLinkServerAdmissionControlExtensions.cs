@@ -14,17 +14,7 @@ public static class SharpLinkServerAdmissionControlExtensions
     public static void EnableAdmissionControl(
         this ISharpLinkServer server,
         Action<SharpLinkAdmissionControlOptions> configure)
-    {
-        ArgumentNullException.ThrowIfNull(server);
-        ArgumentNullException.ThrowIfNull(configure);
-        if (server is not ISharpLinkAdmissionRuntimeControl runtimeControl)
-        {
-            throw new NotSupportedException(
-                "This ISharpLinkServer implementation does not support runtime admission control.");
-        }
-
-        runtimeControl.EnableAdmissionControl(configure);
-    }
+        => ThrowIfRejected(server.TryEnableAdmissionControl(configure));
 
     /// <summary>
     /// Atomically replaces the complete enabled admission configuration for requests that capture
@@ -42,17 +32,7 @@ public static class SharpLinkServerAdmissionControlExtensions
     public static void UpdateAdmissionControl(
         this ISharpLinkServer server,
         Action<SharpLinkAdmissionControlOptions> configure)
-    {
-        ArgumentNullException.ThrowIfNull(server);
-        ArgumentNullException.ThrowIfNull(configure);
-        if (server is not ISharpLinkAdmissionRuntimeControl runtimeControl)
-        {
-            throw new NotSupportedException(
-                "This ISharpLinkServer implementation does not support runtime admission control.");
-        }
-
-        runtimeControl.UpdateAdmissionControl(configure);
-    }
+        => ThrowIfRejected(server.TryUpdateAdmissionControl(configure));
 
     /// <summary>
     /// Atomically disables admission control for requests that capture admission after this call returns.
@@ -63,23 +43,18 @@ public static class SharpLinkServerAdmissionControlExtensions
     /// <exception cref="InvalidOperationException">The server is stopping.</exception>
     /// <exception cref="NotSupportedException">The server implementation does not support runtime admission control.</exception>
     public static void DisableAdmissionControl(this ISharpLinkServer server)
+        => ThrowIfRejected(server.TryDisableAdmissionControl());
+
+    private static void ThrowIfRejected(SharpLinkRuntimeConfigurationUpdateResult result)
     {
-        ArgumentNullException.ThrowIfNull(server);
-        if (server is not ISharpLinkAdmissionRuntimeControl runtimeControl)
+        if (result.Succeeded)
+            return;
+        if (result.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation)
         {
             throw new NotSupportedException(
                 "This ISharpLinkServer implementation does not support runtime admission control.");
         }
 
-        runtimeControl.DisableAdmissionControl();
+        throw new InvalidOperationException(result.Message ?? "Admission control publication was rejected.");
     }
-}
-
-internal interface ISharpLinkAdmissionRuntimeControl
-{
-    void EnableAdmissionControl(Action<SharpLinkAdmissionControlOptions> configure);
-
-    void UpdateAdmissionControl(Action<SharpLinkAdmissionControlOptions> configure);
-
-    void DisableAdmissionControl();
 }

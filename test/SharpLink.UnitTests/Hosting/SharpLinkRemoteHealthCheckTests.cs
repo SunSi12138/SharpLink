@@ -91,9 +91,8 @@ public class SharpLinkRemoteHealthCheckTests
         }
     }
 
-    private sealed class FixedHealthClient(SharpLinkHealthCheckResult result) : ISharpLinkClient
+    private sealed class FixedHealthClient(SharpLinkHealthCheckResult result) : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient
     {
-        public SharpLinkConnectionState State => SharpLinkConnectionState.Ready;
 
         public ValueTask ConnectAsync(CancellationToken cancellationToken = default)
             => ValueTask.CompletedTask;
@@ -109,9 +108,6 @@ public class SharpLinkRemoteHealthCheckTests
         }
 
         public T Get<T>() where T : IService
-            => throw new NotSupportedException();
-
-        public T GetWithMetadata<T>(SharpLinkMetadata metadata) where T : IService
             => throw new NotSupportedException();
 
         public SharpLinkAssemblyRegistrationResult RegisterAssembly(Assembly assembly)

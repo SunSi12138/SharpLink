@@ -14,6 +14,7 @@ internal sealed partial class SharpLinkClient
         private readonly Func<SharpLinkEndpointSnapshot, Task<bool>> _applySnapshotAsync;
         private readonly Action _updateClientReadiness;
         private Task? _connectTask;
+        private CredentialAttempt? _initialCredential;
         private Task? _resolverTask;
         private Task? _stopTask;
         private int _stopping;
@@ -46,9 +47,11 @@ internal sealed partial class SharpLinkClient
             CancellationToken cancellationToken,
             Func<int> getReadyConnectionCount,
             Func<bool> hasCurrentTopology,
-            Func<CancellationToken, Task> startAsync,
-            Func<Task> waitForRecoveryAsync)
+            Func<CancellationToken, CredentialAttempt?, Task> startAsync,
+            Func<Task> waitForRecoveryAsync,
+            out CredentialAttempt? credential)
         {
+            credential = null;
             ArgumentNullException.ThrowIfNull(getReadyConnectionCount);
             ArgumentNullException.ThrowIfNull(hasCurrentTopology);
             ArgumentNullException.ThrowIfNull(startAsync);
@@ -65,11 +68,13 @@ internal sealed partial class SharpLinkClient
                 if (getReadyConnectionCount() != 0)
                     return ValueTask.CompletedTask;
 
-                _client.TransitionTo(SharpLinkConnectionState.Connecting);
+                _client.TransitionTo(ClientDialPhase.Connecting);
                 if (_connectTask is null ||
                     ((_connectTask.IsFaulted || _connectTask.IsCanceled) && _resolverTask is null))
                 {
-                    _connectTask = startAsync(_client._shutdownCts.Token);
+                    var origin = _client.BeginCredentialAttempt();
+                    var initial = startAsync(_client._shutdownCts.Token, origin);
+                    (_connectTask, _initialCredential) = (initial, origin);
                     TrackTask(
                         _connectTask,
                         "DynamicClusterInitialConnect",
@@ -78,13 +83,13 @@ internal sealed partial class SharpLinkClient
                 else if (_connectTask.IsFaulted || _connectTask.IsCanceled ||
                          (_connectTask.IsCompletedSuccessfully && hasCurrentTopology()))
                 {
-                    _connectTask = waitForRecoveryAsync();
+                    (_connectTask, _initialCredential) = (waitForRecoveryAsync(), null);
                     TrackTask(
                         _connectTask,
                         "DynamicClusterRecoveryWait",
                         TaskObservationMode.ExternallyObserved);
                 }
-                task = _connectTask;
+                (task, credential) = (_connectTask, _initialCredential);
             }
 
             return cancellationToken.CanBeCanceled

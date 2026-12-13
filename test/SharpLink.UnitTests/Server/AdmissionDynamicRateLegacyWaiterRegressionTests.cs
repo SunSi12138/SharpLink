@@ -58,6 +58,198 @@ public sealed class AdmissionDynamicRateLegacyWaiterRegressionTests
 
         Ensure(source.IsReclaimed && kernel.RateStateCount == 1,
             "retired source state must reclaim after the retained old-generation use ends");
+        await VerifyTimerFaultsAfterDetachAsync();
+        await VerifySuccessorRearmFaultAfterGrantAsync();
+        await VerifyPublishRearmFaultAfterGrantAsync();
+    }
+
+    private static async Task VerifyTimerFaultsAfterDetachAsync()
+    {
+        var window = TimeSpan.FromSeconds(10);
+        Action<SharpLinkAdmissionRuleOptions>[] policies =
+        [
+            rule => rule.UseFixedWindow(rate => { rate.PermitLimit = 1; rate.Window = window; }),
+            rule => rule.UseTokenBucket(rate =>
+            {
+                rate.TokenLimit = 1;
+                rate.TokensPerPeriod = 1;
+                rate.ReplenishmentPeriod = window;
+            }),
+            rule => rule.UseSlidingWindow(rate =>
+            {
+                rate.PermitLimit = 1;
+                rate.Window = window;
+                rate.SegmentsPerWindow = 2;
+            })
+        ];
+
+        foreach (var configure in policies)
+            foreach (var phase in new[] { "cancel", "grant", "dispose" })
+            {
+                var clock = new RateFaultClock();
+                var rule = new SharpLinkAdmissionRuleOptions();
+                configure(rule);
+                using var limiter = AdmissionRateState.Create(rule, clock);
+                using (var initial = limiter.AttemptAcquire(1))
+                    Ensure(initial.IsAcquired, "the original window must be exhausted");
+                using var caller = new CancellationTokenSource();
+                var waiter = limiter.AcquireAsync(1, caller.Token);
+                Ensure(!waiter.IsCompleted && limiter.WaitingCount == 1, "the rate waiter must really be linked");
+
+                clock.FailNext = phase == "dispose" ? TimerFault.Dispose : TimerFault.Change;
+                Action trigger = phase switch
+                {
+                    "cancel" => caller.Cancel,
+                    "grant" => () => clock.Advance(window),
+                    _ => limiter.Dispose
+                };
+                VerifyOriginalTimerFault(clock, trigger);
+                Ensure(limiter.WaitingCount == 0 && waiter.IsCompleted,
+                    $"the {phase} receipt must complete even if timer cleanup failed after detachment");
+
+                if (phase == "cancel")
+                {
+                    try
+                    {
+                        using var unexpected = await waiter;
+                        throw new InvalidOperationException("a canceled waiter must throw");
+                    }
+                    catch (OperationCanceledException error) when (error.CancellationToken == caller.Token) { }
+                }
+                else
+                {
+                    using var result = await waiter;
+                    Ensure(result.IsAcquired == (phase == "grant"), "keep the outcome selected before the timer fault");
+                }
+            }
+    }
+
+    private static async Task VerifySuccessorRearmFaultAfterGrantAsync()
+    {
+        var clock = new RateFaultClock();
+        var window = TimeSpan.FromSeconds(10);
+        var rule = new SharpLinkAdmissionRuleOptions();
+        rule.UseTokenBucket(rate =>
+        {
+            rate.TokenLimit = 1;
+            rate.TokensPerPeriod = 1;
+            rate.ReplenishmentPeriod = window;
+        });
+        using var old = AdmissionRateState.Create(rule, clock);
+        using (var initial = old.AttemptAcquire(1))
+            Ensure(initial.IsAcquired, "consume quota in the real source generation");
+        var oldest = old.AcquireAsync(1);
+        using var successor = AdmissionRateState.Create(rule, clock, old);
+        old.CommitTransitionTo(successor);
+        var newer = successor.AcquireAsync(1);
+        Ensure(old.WaitingCount == 1 && successor.WaitingCount == 1 && clock.Created == 2,
+            "old and new waits must be owned by different timers in one rate lineage");
+
+        clock.FailTimer = 2;
+        clock.FailNext = TimerFault.Change;
+        VerifyOriginalTimerFault(clock, () => clock.Advance(window));
+        Ensure(old.WaitingCount == 0 && oldest.IsCompletedSuccessfully && successor.WaitingCount == 1 &&
+            !newer.IsCompleted && successor.TransitionDebtForDiagnostics == 1,
+            "the successor rearm fault must retain the propagated debt and publish only the already charged old grant");
+        using (var granted = await oldest)
+            Ensure(granted.IsAcquired, "retain the charge and publish the original grant");
+
+        clock.Advance(TimeSpan.Zero);
+        Ensure(!newer.IsCompleted, "the old grant's propagated debt must still block the successor in this window");
+        clock.Advance(window);
+        using var next = await newer.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(next.IsAcquired && successor.WaitingCount == 0, "the healthy successor timer can admit the preserved waiter");
+    }
+
+    private static async Task VerifyPublishRearmFaultAfterGrantAsync()
+    {
+        var clock = new RateFaultClock();
+        var sourceRule = new SharpLinkAdmissionRuleOptions();
+        sourceRule.UseFixedWindow(rate => rate.PermitLimit = 1);
+        using var source = AdmissionRateState.Create(sourceRule, clock);
+        using (var first = source.AttemptAcquire(1))
+            Ensure(first.IsAcquired, "source counter starts full");
+        var wait = source.AcquireAsync(1);
+
+        var targetRule = new SharpLinkAdmissionRuleOptions();
+        targetRule.UseFixedWindow(rate => rate.PermitLimit = 2);
+        using var target = AdmissionRateState.Create(targetRule, clock, source);
+        source.CommitTransitionTo(target);
+        clock.FailNext = TimerFault.Change;
+        VerifyOriginalTimerFault(clock, target.OnPublished);
+        Ensure(wait.IsCompletedSuccessfully && source.WaitingCount == 0 &&
+            target.FixedWindowForTests!.ConsumedForTests == 2,
+            "the published larger FixedWindow limit must keep the grant it already charged before rearm failed");
+        using var lease = await wait;
+        Ensure(lease.IsAcquired, "the policy publication path must deliver the detached grant");
+    }
+
+    private static void VerifyOriginalTimerFault(RateFaultClock clock, Action trigger)
+    {
+        Exception? observed = null;
+        try
+        {
+            trigger();
+        }
+        catch (Exception error)
+        {
+            observed = error is AggregateException callbacks && callbacks.Flatten().InnerExceptions is [var timerFault]
+                ? timerFault
+                : error;
+        }
+        Ensure(ReferenceEquals(observed, clock.Failure), "the original timer fault must be preserved");
+    }
+
+    private enum TimerFault
+    {
+        None,
+        Change,
+        Dispose
+    }
+
+    private sealed class RateFaultClock : TimeProvider
+    {
+        private readonly ManualTimeProvider _clock = new();
+        internal Exception Failure { get; } = new InvalidOperationException("injected failure after rate waiter detachment");
+        internal TimerFault FailNext;
+        internal int FailTimer;
+        internal int Created { get; private set; }
+        public override DateTimeOffset GetUtcNow() => _clock.GetUtcNow();
+        public override long TimestampFrequency => _clock.TimestampFrequency;
+        public override long GetTimestamp() => _clock.GetTimestamp();
+        internal void Advance(TimeSpan amount) => _clock.Advance(amount);
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+            => new FaultTimer(this, ++Created, _clock.CreateTimer(callback, state, dueTime, period));
+
+        private void ThrowIfSelected(int id, TimerFault failure)
+        {
+            if (FailNext != failure || (FailTimer != 0 && FailTimer != id))
+                return;
+            FailNext = TimerFault.None;
+            throw Failure;
+        }
+
+        private sealed class FaultTimer(RateFaultClock clock, int id, ITimer inner) : ITimer
+        {
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                clock.ThrowIfSelected(id, TimerFault.Change);
+                return inner.Change(dueTime, period);
+            }
+
+            public void Dispose()
+            {
+                inner.Dispose();
+                clock.ThrowIfSelected(id, TimerFault.Dispose);
+            }
+
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return ValueTask.CompletedTask;
+            }
+        }
     }
 
     private static AdmissionProgram CreateProgram(

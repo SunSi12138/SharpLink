@@ -31,8 +31,10 @@ var client = DemoTcp.CreateClient(port, builder => builder.UseAuthenticator(
 
 try
 {
-    await DemoTcp.EnsureConnectedAsync(client, app.Token);
-    var identity = await client.Get<ISecureService>().WhoAmIAsync(app.Token);
+    var proxy = client.CreateProxy<ISecureService>();
+    await client.ConnectAsync(app.Token);
+    await proxy.PrepareAsync(TimeSpan.FromSeconds(5), app.Token);
+    var identity = await proxy.Service.WhoAmIAsync(app.Token);
     Console.WriteLine(identity);
 }
 finally
@@ -43,18 +45,18 @@ finally
 [RpcContract]
 public interface ISecureService : IService
 {
-    ValueTask<string> WhoAmIAsync(CancellationToken cancellationToken);
+    ValueTask<string> WhoAmIAsync(CancellationToken cancellationToken, SharpLinkCallContextValue callContext = default);
 }
 
 [RpcService]
 public sealed class SecureService : ISecureService
 {
-    public ValueTask<string> WhoAmIAsync(CancellationToken cancellationToken)
+    public ValueTask<string> WhoAmIAsync(CancellationToken cancellationToken, SharpLinkCallContextValue callContext = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var identity = SharpLinkAuthorization.RequireActiveToken();
-        SharpLinkAuthorization.RequireScope("demo.read");
-        SharpLinkAuthorization.RequireTenant("demo-tenant");
+        var identity = SharpLinkAuthorization.RequireActiveToken(in callContext);
+        SharpLinkAuthorization.RequireScope(in callContext, "demo.read");
+        SharpLinkAuthorization.RequireTenant(in callContext, "demo-tenant");
         return ValueTask.FromResult($"authenticated subject={identity.Subject}, tenant={identity.TenantId}");
     }
 }

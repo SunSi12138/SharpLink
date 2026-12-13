@@ -21,7 +21,7 @@ namespace SharpLink.Benchmarks;
 /// <para>
 /// The "channel" is modelled as a non-inlinable method that returns the same
 /// <see cref="ValueTask{TResult}"/> shape the generated proxy receives from
-/// <see cref="IRpcChannel.InvokeUnaryAsync{TRequest,TResponse}"/>. Four source shapes are compared:
+/// <see cref="IRpcContractChannel.InvokeUnaryAsync{TRequest,TResponse}"/>. Four source shapes are compared:
 /// a synchronously-completed <c>ValueTask&lt;int&gt;</c>, a completed pooled
 /// <see cref="IValueTaskSource{TResult}"/>, a genuinely suspended
 /// <see cref="IValueTaskSource{TResult}"/> (completes on another thread), and the no-result
@@ -29,8 +29,8 @@ namespace SharpLink.Benchmarks;
 /// </para>
 /// <para>
 /// Scope: this measures the <b>traditional async lowering</b> that ships in the .NET 10 SDK.
-/// The runtime-async comparison axis of issue #159 cannot be populated until a runtime-async
-/// feature ships, so it is intentionally absent here (re-run this same matrix once one does).
+/// Runtime Async is available as an explicit opt-in in the .NET 11 GA SDK; this .NET 10
+/// project does not enable it. Compare separately with the pinned toolchain in eng/net11/global.json.
 /// </para>
 /// </summary>
 [MemoryDiagnoser]

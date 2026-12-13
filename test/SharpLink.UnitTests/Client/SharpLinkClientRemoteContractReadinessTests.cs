@@ -20,10 +20,10 @@ public sealed class SharpLinkClientRemoteContractReadinessTests : SharpLinkMulti
         await client.WaitForRemoteContractAsync(OrdersContractId, MatchingHash)
             .AsTask().WaitAsync(RaceCoordinationTimeout);
 
-        Ensure(client.State == SharpLinkConnectionState.Ready && transport.ConnectCount == 1,
+        Ensure(client.ClusterState == SharpLinkClusterState.Ready && transport.ConnectCount == 1,
             "remote contract readiness must join initial connectivity without requiring a separate Connect");
-        Ensure(client.Get<IOrdersContract>() is OrdersProxy,
-            "the observed exact handshake identity must permit synchronous contract acquisition");
+        Ensure(client.CreateProxy<IOrdersContract>().Service is OrdersProxy,
+            "observing the exact handshake hash must preserve local contract ownership");
     }
 
     [Test]
@@ -42,19 +42,21 @@ public sealed class SharpLinkClientRemoteContractReadinessTests : SharpLinkMulti
     }
 
     [Test]
-    public async Task MissingReadyContractShouldWaitForLaterManifestBeforeGet()
+    public async Task MissingReadyContractShouldWaitForLaterManifestWithoutBlockingLocalFactory()
     {
         var transport = new TestClientTransportFactory(contractManifest: []);
         await using var client = CreateBuilder().UseTransport(transport).Build();
         await client.ConnectAsync();
 
+        var proxy = client.CreateProxy<IOrdersContract>();
+        var service = proxy.Service;
         var waiter = client.WaitForRemoteContractAsync(OrdersContractId, MatchingHash).AsTask();
         Ensure(!waiter.IsCompleted, "Ready transport alone must not satisfy missing remote identity");
         await PublishAndFenceAsync(transport.Connection, 1, [new(OrdersContractId, MatchingHash)]);
         await waiter.WaitAsync(RaceCoordinationTimeout);
 
-        Ensure(client.Get<IOrdersContract>() is OrdersProxy,
-            "later registration visibility must permit Get on the original data connection");
+        Ensure(service is OrdersProxy && ReferenceEquals(service, proxy.Service),
+            "local proxy creation and lifetime must be independent of the later remote registration");
         Ensure(transport.ConnectCount == 1, "manifest propagation must preserve the existing connection");
     }
 
@@ -70,7 +72,7 @@ public sealed class SharpLinkClientRemoteContractReadinessTests : SharpLinkMulti
 
         Ensure(failure is SharpLinkException { Code: SharpLinkErrorCode.FailedPrecondition },
             "an advertised incompatible hash must fail closed instead of being treated as propagation delay");
-        Ensure(client.State == SharpLinkConnectionState.Ready && transport.ConnectCount == 1,
+        Ensure(client.ClusterState == SharpLinkClusterState.Ready && transport.ConnectCount == 1,
             "a failed identity observation must leave transport ownership and connectivity unchanged");
     }
 
@@ -104,7 +106,7 @@ public sealed class SharpLinkClientRemoteContractReadinessTests : SharpLinkMulti
         Ensure(failure is OperationCanceledException canceledException &&
                canceledException.CancellationToken == cancellation.Token,
             "caller cancellation must retain its token and cancel only that observation");
-        Ensure(!surviving.IsCompleted && client.State == SharpLinkConnectionState.Ready,
+        Ensure(!surviving.IsCompleted && client.ClusterState == SharpLinkClusterState.Ready,
             "a peer observation and Ready connection must survive cancellation");
         await PublishAndFenceAsync(transport.Connection, 1, [new(OrdersContractId, MatchingHash)]);
         await surviving.WaitAsync(RaceCoordinationTimeout);
@@ -157,8 +159,8 @@ public sealed class SharpLinkClientRemoteContractReadinessTests : SharpLinkMulti
         Ensure(!waiter.IsCompleted, "one matching endpoint must not hide another Ready endpoint's missing identity");
         await PublishAndFenceAsync(missing.Connection, 1, [new(OrdersContractId, MatchingHash)]);
         await waiter.WaitAsync(RaceCoordinationTimeout);
-        Ensure(client.Get<IOrdersContract>() is OrdersProxy,
-            "all Ready endpoint identities must agree before synchronous acquisition is accepted");
+        Ensure(client.CreateProxy<IOrdersContract>().Service is OrdersProxy,
+            "the completed cohort observation must preserve the original local registration");
     }
 
     [Test]
@@ -180,19 +182,20 @@ public sealed class SharpLinkClientRemoteContractReadinessTests : SharpLinkMulti
     }
 
     [Test]
-    public async Task ACompletedObservationShouldNotPromiseLaterGetSurvivesUnregister()
+    public async Task ACompletedObservationShouldNotPromiseLaterPrepareSurvivesUnregister()
     {
         var transport = new TestClientTransportFactory();
         await using var client = CreateBuilder().UseTransport(transport).Build();
         await client.WaitForRemoteContractAsync(OrdersContractId, MatchingHash);
         await PublishAndFenceAsync(transport.Connection, 1, []);
 
-        Exception? failure = null;
-        try { _ = client.Get<IOrdersContract>(); }
-        catch (SharpLinkException exception) { failure = exception; }
+        var proxy = client.CreateProxy<IOrdersContract>();
+        Ensure(proxy.Service is OrdersProxy,
+            "remote unregister must not erase the issuer's local generated registration");
+        var failure = await CaptureExceptionAsync(proxy.PrepareAsync(TimeSpan.FromSeconds(2)).AsTask());
 
         Ensure(failure is SharpLinkException { Code: SharpLinkErrorCode.FailedPrecondition },
-            "readiness is an observation rather than an identity lease; later Get must still reject unregister");
+            "readiness is an observation, not an identity lease; later Prepare must still reject unregister");
     }
 
     [Test]
@@ -210,9 +213,9 @@ public sealed class SharpLinkClientRemoteContractReadinessTests : SharpLinkMulti
         transport.ReleaseReconnect();
         await waiter.WaitAsync(RaceCoordinationTimeout);
 
-        Ensure(transport.ConnectCount == 2 && client.State == SharpLinkConnectionState.Ready,
+        Ensure(transport.ConnectCount == 2 && client.ClusterState == SharpLinkClusterState.Ready,
             "the same observation must survive reconnect and accept the new session's generation zero manifest");
-        Ensure(client.Get<IOrdersContract>() is OrdersProxy,
+        Ensure(client.WaitForRemoteContractAsync(OrdersContractId, MatchingHash).IsCompletedSuccessfully,
             "retired session generation nine must not suppress the new session's matching initial manifest");
     }
 
@@ -250,7 +253,8 @@ public sealed class SharpLinkClientRemoteContractReadinessTests : SharpLinkMulti
         await PublishAndFenceAsync(transport.Connection, 1, [new(OrdersContractId, MatchingHash)]);
         await waiter.WaitAsync(RaceCoordinationTimeout);
 
-        Ensure(client.Get<IOrdersContract>() is OrdersProxy && transport.ConnectCount == 1,
+        Ensure(client.WaitForRemoteContractAsync(OrdersContractId, MatchingHash).IsCompletedSuccessfully &&
+               transport.ConnectCount == 1,
             "the target hash must unblock replacement observation on the original connection");
     }
 
@@ -340,8 +344,9 @@ public sealed class SharpLinkClientRemoteContractReadinessTests : SharpLinkMulti
         Ensure(!waiter.IsCompleted, "the selected child's known previous identity must remain pending");
         await PublishAndFenceAsync(transport.Connection, 1, [new(OrdersContractId, MatchingHash)]);
         await waiter.WaitAsync(RaceCoordinationTimeout);
-        Ensure(client.Get<IOrdersContract>() is OrdersProxy,
-            "the scoped replacement barrier must preserve existing route and acquisition semantics");
+        Ensure(client.CreateProxy<IOrdersContract>().Service is OrdersProxy orders &&
+               ReferenceEquals(orders.Channel.RuntimeContext, GetChildClient(client, "orders").RuntimeContext),
+            "observing the new hash must preserve the selected child's published local route");
     }
 
     [Test]
@@ -359,10 +364,11 @@ public sealed class SharpLinkClientRemoteContractReadinessTests : SharpLinkMulti
         await client.WaitForRemoteContractAsync("orders", OrdersContractId, MatchingHash)
             .AsTask().WaitAsync(RaceCoordinationTimeout);
 
-        Ensure(client.GetClusterState("unrelated") != SharpLinkConnectionState.Ready,
+        Ensure(client.GetClusterRuntimeState("unrelated") != SharpLinkClusterState.Ready,
             "a selected cluster's exact identity must not depend on unrelated cluster connectivity");
-        Ensure(client.Get<IOrdersContract>() is OrdersProxy,
-            "the unchanged route must acquire the matching selected child's proxy");
+        Ensure(client.CreateProxy<IOrdersContract>().Service is OrdersProxy orders &&
+               ReferenceEquals(orders.Channel.RuntimeContext, GetChildClient(client, "orders").RuntimeContext),
+            "the unchanged route must capture the matching selected child");
     }
 
     [Test]

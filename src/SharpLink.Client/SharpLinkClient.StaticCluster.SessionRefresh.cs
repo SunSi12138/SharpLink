@@ -96,7 +96,7 @@ internal sealed partial class SharpLinkClient
                         }
                         if (_sessionRefreshDebt.Count == 0)
                         {
-                            Volatile.Read(ref _client._beforeSessionRefreshWorkerReleaseTestHook)?.Invoke();
+                            _client._beforeSessionRefreshWorkerReleaseTestHook?.Invoke();
                             ReleaseSessionRefreshWorkerLocked(owner);
                             return;
                         }
@@ -108,10 +108,11 @@ internal sealed partial class SharpLinkClient
                         continue;
                     }
 
+                    var origin = _client.BeginCredentialAttempt();
                     try
                     {
                         await Task.Delay(Random.Shared.Next(10, 76), _client._shutdownCts.Token).ConfigureAwait(false);
-                        var completed = await ReplaceSessionAsync(source, endpoint, processedRequest, _client._shutdownCts.Token)
+                        var completed = await ReplaceSessionAsync(source, endpoint, processedRequest, _client._shutdownCts.Token, origin)
                             .ConfigureAwait(false);
                         if (completed)
                         {
@@ -129,10 +130,10 @@ internal sealed partial class SharpLinkClient
                     }
                     catch (Exception exception)
                     {
-                        LogClientConnectionAttemptFailed(
+                        LogDialFailure(
                             _client._logger,
                             nameof(RunSessionRefreshRolloutAsync),
-                            exception);
+                            exception, origin);
                     }
 
                     await DelayRefreshRetryAsync().ConfigureAwait(false);
@@ -177,7 +178,7 @@ internal sealed partial class SharpLinkClient
             ClientConnection source,
             StaticClientRuntimeEndpointState endpoint,
             ProtocolV2SessionRefreshRequested processedRequest,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken, CredentialAttempt? credential)
         {
             lock (_gate)
             {
@@ -215,7 +216,7 @@ internal sealed partial class SharpLinkClient
                         _client._rpcSessionFlushOptions,
                         _client._requestCompressionPolicy));
                 transport = null;
-                await _client.CompleteHandshakeAsync(session, attemptCts.Token, cancellationToken).ConfigureAwait(false);
+                await _client.CompleteHandshakeAsync(session, attemptCts.Token, cancellationToken, credential).ConfigureAwait(false);
 
                 failureStage = SharpLinkConnectionFailureStage.Readiness;
                 if (_client._beforeReadyPublicationTestHook is not null)
@@ -298,7 +299,7 @@ internal sealed partial class SharpLinkClient
                                     _sessionRefreshDebt, source, publishedReplacement, processedRequest);
                                 PublishReadySnapshotLocked();
                                 endpoint.MarkReadyTimestamp(_client._runtimeContext.TimeProvider.GetTimestamp());
-                                Volatile.Read(ref _client._afterSessionRefreshEligibilitySwapTestHook)?.Invoke();
+                                _client._afterSessionRefreshEligibilitySwapTestHook?.Invoke();
                                 published = true;
                             }
                         }

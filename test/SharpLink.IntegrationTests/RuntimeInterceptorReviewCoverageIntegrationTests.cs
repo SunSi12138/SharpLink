@@ -7,14 +7,14 @@ public class RuntimeInterceptorReviewCoverageIntegrationTests
     [Test]
     public async Task StreamReturningClientCallsShouldCaptureGenerationBeforeEnumeration()
     {
-        await using var harness = await ReviewCoverageHarness.CreateAsync();
+        await using var harness = await InterceptorHarness.CreateAsync();
         var log = new ConcurrentQueue<string>();
         var a = new TraceClientInterceptor("A", log);
         var b = new TraceClientInterceptor("B", log);
 
-        harness.Client.ReplaceInterceptors([a]);
+        harness.Client.TryReplaceInterceptors([a]).RequirePublished();
         var oldServerStream = harness.Service.OptionalNullStreamAsync();
-        harness.Client.ReplaceInterceptors([b]);
+        harness.Client.TryReplaceInterceptors([b]).RequirePublished();
         await DrainOptionalNullStreamAsync(oldServerStream);
         EnsureSequence(log, "A");
 
@@ -24,9 +24,9 @@ public class RuntimeInterceptorReviewCoverageIntegrationTests
         EnsureSequence(log, "B");
 
         Clear(log);
-        harness.Client.ReplaceInterceptors([a]);
+        harness.Client.TryReplaceInterceptors([a]).RequirePublished();
         var oldDuplexStream = harness.Service.FailDuplexAsync(SingleValue(), CancellationToken.None);
-        harness.Client.ReplaceInterceptors([b]);
+        harness.Client.TryReplaceInterceptors([b]).RequirePublished();
         await DrainFailingDuplexAsync(oldDuplexStream);
         EnsureSequence(log, "A");
 
@@ -39,7 +39,7 @@ public class RuntimeInterceptorReviewCoverageIntegrationTests
     [Test]
     public async Task ClientReplacementRacingStopShouldCompleteWithoutDeadlockAndRejectAfterStop()
     {
-        await using var harness = await ReviewCoverageHarness.CreateAsync();
+        await using var harness = await InterceptorHarness.CreateAsync();
         var replacementEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var releaseReplacement = new ManualResetEventSlim();
         SetPrivateField(
@@ -51,8 +51,8 @@ public class RuntimeInterceptorReviewCoverageIntegrationTests
                 releaseReplacement.Wait();
             }));
 
-        var replacementTask = Task.Run(() => Capture(() =>
-            harness.Client.ReplaceInterceptors([new PassThroughClientInterceptor()])));
+        var replacementTask = Task.Run(() =>
+            harness.Client.TryReplaceInterceptors([new PassThroughClientInterceptor()]));
         await replacementEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
 
         var stopStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -73,19 +73,19 @@ public class RuntimeInterceptorReviewCoverageIntegrationTests
             releaseReplacement.Set();
         }
 
-        var replacementFailure = await replacementTask.WaitAsync(TimeSpan.FromSeconds(3));
-        Ensure(replacementFailure is null,
+        var replacement = await replacementTask.WaitAsync(TimeSpan.FromSeconds(3));
+        Ensure(replacement.Succeeded,
             "client replacement that already owns the lifecycle gate must complete before stop admission");
         await stopTask.WaitAsync(TimeSpan.FromSeconds(5));
-        Ensure(Capture(() => harness.Client.ReplaceInterceptors([new PassThroughClientInterceptor()]))
-                is InvalidOperationException,
+        Ensure(harness.Client.TryReplaceInterceptors([new PassThroughClientInterceptor()]).FailureCode ==
+               SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
             "client replacement must reject after stop admission closes");
     }
 
     [Test]
     public async Task ServerReplacementRacingStopShouldCompleteWithoutDeadlockAndRejectAfterStop()
     {
-        await using var harness = await ReviewCoverageHarness.CreateAsync();
+        await using var harness = await InterceptorHarness.CreateAsync();
         var replacementEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var releaseReplacement = new ManualResetEventSlim();
         SetPrivateField(
@@ -97,8 +97,8 @@ public class RuntimeInterceptorReviewCoverageIntegrationTests
                 releaseReplacement.Wait();
             }));
 
-        var replacementTask = Task.Run(() => Capture(() =>
-            harness.Server.ReplaceInterceptors([new PassThroughServerInterceptor()])));
+        var replacementTask = Task.Run(() =>
+            harness.Server.TryReplaceInterceptors([new PassThroughServerInterceptor()]));
         await replacementEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
 
         var stopStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -119,34 +119,34 @@ public class RuntimeInterceptorReviewCoverageIntegrationTests
             releaseReplacement.Set();
         }
 
-        var replacementFailure = await replacementTask.WaitAsync(TimeSpan.FromSeconds(3));
-        Ensure(replacementFailure is null,
+        var replacement = await replacementTask.WaitAsync(TimeSpan.FromSeconds(3));
+        Ensure(replacement.Succeeded,
             "server replacement that already owns the lifecycle gate must complete before stop admission");
         await stopTask.WaitAsync(TimeSpan.FromSeconds(5));
-        Ensure(Capture(() => harness.Server.ReplaceInterceptors([new PassThroughServerInterceptor()]))
-                is InvalidOperationException,
+        Ensure(harness.Server.TryReplaceInterceptors([new PassThroughServerInterceptor()]).FailureCode ==
+               SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
             "server replacement must reject after stop admission closes");
     }
 
     [Test]
     public async Task ConcurrentClientReplacementsShouldNeverMixPublishedGenerations()
     {
-        await using var harness = await ReviewCoverageHarness.CreateAsync();
+        await using var harness = await InterceptorHarness.CreateAsync();
         var traces = new ConcurrentDictionary<SharpLinkClientInvocationContext, ConcurrentQueue<string>>();
         var a = new CorrelatedClientInterceptor("A", traces);
         var b = new CorrelatedClientInterceptor("B", traces);
         var c = new CorrelatedClientInterceptor("C", traces);
         var d = new CorrelatedClientInterceptor("D", traces);
-        harness.Client.ReplaceInterceptors([a, b]);
+        harness.Client.TryReplaceInterceptors([a, b]).RequirePublished();
 
         var nextRequest = 0;
         var updater = Task.Run(() =>
         {
             for (var index = 0; index < 1000; index++)
             {
-                harness.Client.ReplaceInterceptors((index & 1) == 0
+                harness.Client.TryReplaceInterceptors((index & 1) == 0
                     ? [a, b]
-                    : [c, d]);
+                    : [c, d]).RequirePublished();
             }
         });
 
@@ -174,22 +174,22 @@ public class RuntimeInterceptorReviewCoverageIntegrationTests
     [Test]
     public async Task ConcurrentServerReplacementsShouldNeverMixPublishedGenerations()
     {
-        await using var harness = await ReviewCoverageHarness.CreateAsync();
+        await using var harness = await InterceptorHarness.CreateAsync();
         var traces = new ConcurrentDictionary<SharpLinkServerInvocationContext, ConcurrentQueue<string>>();
         var a = new CorrelatedServerInterceptor("A", traces);
         var b = new CorrelatedServerInterceptor("B", traces);
         var c = new CorrelatedServerInterceptor("C", traces);
         var d = new CorrelatedServerInterceptor("D", traces);
-        harness.Server.ReplaceInterceptors([a, b]);
+        harness.Server.TryReplaceInterceptors([a, b]).RequirePublished();
 
         var nextRequest = 0;
         var updater = Task.Run(() =>
         {
             for (var index = 0; index < 1000; index++)
             {
-                harness.Server.ReplaceInterceptors((index & 1) == 0
+                harness.Server.TryReplaceInterceptors((index & 1) == 0
                     ? [a, b]
-                    : [c, d]);
+                    : [c, d]).RequirePublished();
             }
         });
 
@@ -272,19 +272,6 @@ public class RuntimeInterceptorReviewCoverageIntegrationTests
         field.SetValue(target, value);
     }
 
-    private static Exception? Capture(Action action)
-    {
-        try
-        {
-            action();
-            return null;
-        }
-        catch (Exception exception)
-        {
-            return exception;
-        }
-    }
-
     private static async Task<Exception?> CaptureAsync(Task task)
     {
         try
@@ -358,55 +345,5 @@ public class RuntimeInterceptorReviewCoverageIntegrationTests
             SharpLinkServerInvocationContext context,
             SharpLinkServerInvocationDelegate next)
             => next(context);
-    }
-
-    private sealed class ReviewCoverageHarness : IAsyncDisposable
-    {
-        private readonly CancellationTokenSource _serverCts;
-        private readonly Task _serverTask;
-
-        public ISharpLinkServer Server { get; }
-        public ISharpLinkClient Client { get; }
-        public IInterceptorTestService Service { get; }
-
-        private ReviewCoverageHarness(
-            CancellationTokenSource serverCts,
-            Task serverTask,
-            ISharpLinkServer server,
-            ISharpLinkClient client)
-        {
-            _serverCts = serverCts;
-            _serverTask = serverTask;
-            Server = server;
-            Client = client;
-            Service = client.Get<IInterceptorTestService>();
-        }
-
-        public static async Task<ReviewCoverageHarness> CreateAsync()
-        {
-            var cts = new CancellationTokenSource();
-            var serverBuilder = SharpLinkServerBuilder.Create()
-                .UseTcp(0, IPAddress.Loopback.ToString())
-                .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2));
-            var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
-            var server = serverBuilder.Build();
-            var serverTask = Task.Run(() => server.RunUntilStoppedAsync(cts.Token).AsTask(), CancellationToken.None);
-
-            var client = SharpClientBuilder.Create().DisableRequestTimeout()
-                .UseTcp(IPAddress.Loopback.ToString(), port)
-                .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2))
-                .Build();
-            await client.ConnectAsync(cts.Token);
-            return new ReviewCoverageHarness(cts, serverTask, server, client);
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            await Client.DisposeAsync();
-            await _serverCts.CancelAsync();
-            await Server.DisposeAsync();
-            await Task.WhenAny(_serverTask, Task.Delay(1000, CancellationToken.None));
-            _serverCts.Dispose();
-        }
     }
 }

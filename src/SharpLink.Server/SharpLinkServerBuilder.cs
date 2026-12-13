@@ -1,7 +1,7 @@
 namespace SharpLink.Server;
 
 /// <summary>Configures transports, services, security, limits, and runtime behavior for a SharpLink server.</summary>
-public partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
+public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
 {
     private const string ConsumedBuilderMessage = "This SharpLink builder has already been consumed.";
 
@@ -124,7 +124,7 @@ public partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
         return this;
     }
 
-    /// <summary>Adds an interceptor to the initial server pipeline in registration order. After Build, use <see cref="ISharpLinkServer.ReplaceInterceptors"/> for runtime replacement.</summary>
+    /// <summary>Adds an interceptor to the initial server pipeline in registration order. After Build, use <c>TryReplaceInterceptors</c> and inspect the result for runtime replacement.</summary>
     public SharpLinkServerBuilder AddInterceptor(ISharpLinkServerInterceptor interceptor)
     {
         Configure(() =>
@@ -150,14 +150,6 @@ public partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
     public SharpLinkServerBuilder EnableDetailedErrors(bool enabled = true)
     {
         Configure(() => _includeExceptionDetails = enabled);
-        return this;
-    }
-
-    /// <summary>Sets a fallback codec resolver scoped to servers built by this builder.</summary>
-    /// <param name="codecResolver">Returns a codec for a requested type, or <see langword="null"/> when unresolved.</param>
-    public SharpLinkServerBuilder UseSerializer(Func<Type, IRpcCodec?>? codecResolver)
-    {
-        Configure(() => _runtimeContextBuilder.UseCodecResolver(codecResolver));
         return this;
     }
 
@@ -262,16 +254,6 @@ public partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
         return this;
     }
 
-    /// <summary>Sets an application-owned logger factory only when none was explicitly configured.</summary>
-    public void UseLoggerFactoryIfUnset(ILoggerFactory loggerFactory)
-    {
-        Configure(() =>
-        {
-            ArgumentNullException.ThrowIfNull(loggerFactory);
-            _loggerFactory ??= loggerFactory;
-        });
-    }
-
     /// <summary>Configures the heartbeat inspection interval and peer-inactivity timeout.</summary>
     public SharpLinkServerBuilder UseHeartbeat(TimeSpan checkInterval, TimeSpan timeout)
     {
@@ -332,6 +314,7 @@ public partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
     }
 
     /// <summary>Uses an application-owned provider for service dependencies and per-call scopes.</summary>
+    /// <remarks>In hosted mode this explicit provider takes precedence over the Host provider.</remarks>
     public SharpLinkServerBuilder UseServiceProvider(IServiceProvider serviceProvider)
     {
         Configure(() =>
@@ -412,11 +395,18 @@ public partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
     /// <inheritdoc />
     public ISharpLinkServer Build() => Materialize(CompileForBuild());
 
-    private ServerBuildPlan CompileForBuild()
+    // Hosting observes the same frozen listener as the build, before ownership transfer or rollback.
+    internal ISharpLinkServer BuildWithTransportCapture(Action<IServerTransportListener?> captureTransport)
+        => Materialize(CompileForBuildCore(captureTransport));
+
+    private ServerBuildPlan CompileForBuild() => CompileForBuildCore(null);
+
+    private ServerBuildPlan CompileForBuildCore(Action<IServerTransportListener?>? captureTransport)
     {
         BeginBuild();
         try
         {
+            captureTransport?.Invoke(_transport);
             var plan = CompilePlan();
             lock (_configurationGate)
                 _pendingResources = plan.Resources;
@@ -468,7 +458,8 @@ public partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
             _serviceProvider,
             _admissionControlOptions?.CloneValidated(),
             _connectionAdmissionOptions?.CloneValidated() ??
-                new SharpLinkConnectionAdmissionOptions().CloneValidated());
+                new SharpLinkConnectionAdmissionOptions().CloneValidated())
+        { UnaryInterceptors = [.. _unaryInterceptors] };
     }
 
     private void ValidateTransportSecurity(IServerTransportListener transport)
@@ -570,7 +561,7 @@ public partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
             }
 
             var services = registrationsByContract.ToFrozenDictionary();
-            var logger = plan.LoggerFactory.CreateLogger<SharpLinkServer>();
+            var logger = ResolveServerLogger(plan.LoggerFactory);
             var connectionAdmission = new ServerConnectionAdmission(
                 plan.ConnectionAdmissionOptions.MaxConcurrentConnections,
                 plan.ConnectionAdmissionOptions.MaxConcurrentHandshakes);
@@ -594,7 +585,8 @@ public partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
                 admissionController,
                 connectionAdmission,
                 ServerShutdownPlan.Default,
-                SharpLinkServer.CreateFrameworkTaskSupervisor(logger));
+                SharpLinkServer.CreateFrameworkTaskSupervisor(logger))
+            { UnaryInterceptors = plan.UnaryInterceptors };
             var server = new SharpLinkServer(composition);
             transaction.Commit();
             plan.Resources.MarkTransferred();
@@ -616,6 +608,11 @@ public partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
             throw new System.Diagnostics.UnreachableException();
         }
     }
+
+    internal static ILogger<SharpLinkServer> ResolveServerLogger(ILoggerFactory factory)
+        => ReferenceEquals(factory, NullLoggerFactory.Instance)
+            ? NullLogger<SharpLinkServer>.Instance
+            : factory.CreateLogger<SharpLinkServer>();
 
     private static ServerServiceRegistrationPlanEntry[] CompileServicePlan(
         IReadOnlyList<ISharpLinkGeneratedAssemblyManifest> manifests,

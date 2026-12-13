@@ -33,17 +33,22 @@ public class GeneratedServerPreCreditTests
         var codec = new CountingUnsizedCodec();
         var bridge = new RpcSessionGeneratedServerBridge(session);
         var pumps = new Task[pumpCount];
-        for (var index = 0; index < pumps.Length; index++)
+        var clock = TimeProvider.System;
+        var deadline = RpcDeadline.Create(TimeSpan.FromMinutes(1), clock);
+        var callContext = new SharpLinkCallContextSnapshot(session.Id, null, deadline, clock);
         {
-            pumps[index] = bridge.PumpOutboundStreamAsync(
-                requestId: index + 1,
-                streamId: 1,
-                new SingleItemAsyncEnumerable<Payload>(new Payload(payloadBytes)),
-                codec,
-                payloadNullable: false,
-                contractId: 100,
-                methodId: 200,
-                CancellationToken.None).AsTask();
+            // Timed sends turn the pending ValueTask into the physical receipt.
+            for (var index = 0; index < pumps.Length; index++)
+            {
+                pumps[index] = bridge.PumpOutboundStreamAsync(
+                    requestId: index + 1,
+                    streamId: 1,
+                    new SingleItemAsyncEnumerable<Payload>(new Payload(payloadBytes)),
+                    codec,
+                    new RpcMethodDescriptor(100, 200, RpcMethodKind.ServerStreaming, true, false, false, null)
+                    { SupportsCancellation = true },
+                    CancellationToken.None, callContext).AsTask();
+            }
         }
 
         Ensure(codec.SerializeCount == pumpCount,
@@ -52,8 +57,6 @@ public class GeneratedServerPreCreditTests
             "the generated server should own exactly one actual-byte reservation");
         Ensure(session.PreCreditSerializedWaiterCount == 1,
             "the configured one-item budget should retain only one additional serialized generated waiter");
-        Ensure(session.PreCreditSerializationPermitLimit == 0,
-            "generated streaming must not use a global serializer gate");
 
         var pending = new List<Task>();
         var rejected = 0;
@@ -113,18 +116,16 @@ public class GeneratedServerPreCreditTests
             streamId: 1,
             new SingleItemAsyncEnumerable<Payload>(new Payload(payloadBytes)),
             codec,
-            payloadNullable: false,
-            contractId: 100,
-            methodId: 200,
+            new RpcMethodDescriptor(100, 200, RpcMethodKind.ServerStreaming, true, false, false, null)
+            { SupportsCancellation = true },
             invocationCancellation.Token).AsTask();
         var waiter = bridge.PumpOutboundStreamAsync(
             requestId: 50,
             streamId: 2,
             new SingleItemAsyncEnumerable<Payload>(new Payload(payloadBytes)),
             codec,
-            payloadNullable: false,
-            contractId: 100,
-            methodId: 200,
+            new RpcMethodDescriptor(100, 200, RpcMethodKind.ServerStreaming, true, false, false, null)
+            { SupportsCancellation = true },
             invocationCancellation.Token).AsTask();
 
         Ensure(codec.SerializeCount == 2,

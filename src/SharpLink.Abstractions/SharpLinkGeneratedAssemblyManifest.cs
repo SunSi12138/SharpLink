@@ -73,12 +73,20 @@ public sealed class SharpLinkGeneratedAssemblyManifestAttribute : Attribute
 /// <summary>Describes one generated RPC method for compatibility and conflict validation.</summary>
 public sealed record SharpLinkGeneratedMethodDescriptor(
     string Name,
-    long MethodId,
-    RpcMethodKind Kind,
-    bool SupportsCancellation,
     string RequestSchema,
     string ResponseSchema,
-    string Fingerprint);
+    string Fingerprint,
+    RpcMethodDescriptor Invocation)
+{
+    /// <summary>Gets the generated method identifier from the invocation facts.</summary>
+    public long MethodId => Invocation.MethodId;
+
+    /// <summary>Gets the RPC shape from the invocation facts.</summary>
+    public RpcMethodKind Kind => Invocation.Kind;
+
+    /// <summary>Gets the cancellation capability from the invocation facts.</summary>
+    public bool SupportsCancellation => Invocation.SupportsCancellation;
+}
 
 /// <summary>Describes the contract-owned generated artifacts in one assembly.</summary>
 public sealed record SharpLinkGeneratedContractDescriptor(
@@ -87,7 +95,7 @@ public sealed record SharpLinkGeneratedContractDescriptor(
     long ContractId,
     string Fingerprint,
     IReadOnlyList<SharpLinkGeneratedMethodDescriptor> Methods,
-    Func<IRpcChannel, IRpcCodecProvider, object> ProxyFactory,
+    Func<IRpcContractChannel, IRpcCodecProvider, object> ProxyFactory,
     Func<IRpcCodecProvider, IRpcStub> StubFactory);
 
 /// <summary>Describes one service-owned generated activator.</summary>
@@ -153,14 +161,14 @@ public interface ISharpLinkGeneratedAssemblyManifest
 public static class SharpLinkGeneratedManifestVersions
 {
     /// <summary>
-    /// The current generated manifest API version. SharpLink 2.0 performs one Generated ABI bump
-    /// from the published 1.1.1 baseline (API 3) to API 4. Intermediate development-only ABI
-    /// numbers are not compatibility boundaries; regenerate all generated artifacts with the 2.0 SDK.
+    /// This study generated API requires a contract-scoped receiver and owner-local UnsafeBlit factories. Regenerate every
+    /// generated assembly with the matching SDK and exact ABI identity; the API number alone
+    /// does not identify compatible development branches.
     /// </summary>
-    public const int Api = 4;
+    public const int Api = 5;
 
-    /// <summary>Exact discriminator for the 2.0/API4 generated proxy/runtime ABI.</summary>
-    public const string AbiIdentity = "sharplink-2.0-api4-rpcchannel-codec-provider-v1";
+    /// <summary>Exact discriminator for the #999 study generated receiver ABI.</summary>
+    public const string AbiIdentity = "sharplink-3.0-api5-prepared-contract-v1";
 
     /// <summary>The unchanged SharpLink wire protocol version.</summary>
     public const int Protocol = 2;

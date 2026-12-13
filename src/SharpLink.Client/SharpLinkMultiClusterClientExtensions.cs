@@ -2,7 +2,13 @@ using System.Runtime.ExceptionServices;
 
 namespace SharpLink.Client;
 
-/// <summary>Adds runtime lifecycle operations to a SharpLink multi-cluster client.</summary>
+/// <summary>Adds runtime mutation operations to a SharpLink multi-cluster client.</summary>
+/// <remarks>
+/// These operations validate arguments and observe pre-cancellation before looking up
+/// <see cref="ISharpLinkMultiClusterMutationControl"/>. They report
+/// <see cref="SharpLinkClusterMutationFailureCode.UnsupportedByImplementation"/> without configuring
+/// a child when the runtime does not implement the capability.
+/// </remarks>
 public static class SharpLinkMultiClusterClientExtensions
 {
     /// <summary>Builds and atomically adds a cluster slot to the local coordinator.</summary>
@@ -26,8 +32,8 @@ public static class SharpLinkMultiClusterClientExtensions
             configure,
             configureSlot,
             cancellationToken,
-            GlobalCatalogManifestSource.Instance,
-            GlobalCatalogClusterRouteSource.Instance);
+            manifestSource: null,
+            routeSource: null);
 
     internal static ValueTask<SharpLinkClusterAddResult> AddClusterAsync(
         this ISharpLinkMultiClusterClient client,
@@ -37,14 +43,11 @@ public static class SharpLinkMultiClusterClientExtensions
         CancellationToken cancellationToken,
         IGeneratedManifestSource manifestSource,
         IGeneratedClusterRouteSource routeSource)
-        => AddClusterCoreAsync(
-            client,
-            cluster,
-            configure,
-            configureSlot,
-            cancellationToken,
-            manifestSource,
-            routeSource);
+    {
+        ArgumentNullException.ThrowIfNull(manifestSource);
+        ArgumentNullException.ThrowIfNull(routeSource);
+        return AddClusterCoreAsync(client, cluster, configure, configureSlot, cancellationToken, manifestSource, routeSource);
+    }
 
     private static async ValueTask<SharpLinkClusterAddResult> AddClusterCoreAsync(
         ISharpLinkMultiClusterClient client,
@@ -52,30 +55,30 @@ public static class SharpLinkMultiClusterClientExtensions
         Action<SharpClientBuilder> configure,
         Action<SharpLinkMultiClusterSlotOptions>? configureSlot,
         CancellationToken cancellationToken,
-        IGeneratedManifestSource manifestSource,
-        IGeneratedClusterRouteSource routeSource)
+        IGeneratedManifestSource? manifestSource,
+        IGeneratedClusterRouteSource? routeSource)
     {
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(configure);
-        ArgumentNullException.ThrowIfNull(manifestSource);
-        ArgumentNullException.ThrowIfNull(routeSource);
+        ValidateClusterKey(cluster);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (client is not ISharpLinkMultiClusterMutationControl control)
+            return SharpLinkClusterAddResult.Failure(SharpLinkClusterMutationFailureCode.UnsupportedByImplementation,
+                UnsupportedMutationMessage);
+
         var builder = SharpClientBuilder.Create();
         try
         {
-            var control = GetLifecycleControl(client);
             control.ConfigureChildBuilder(builder);
             configure(builder);
             var slotOptions = new SharpLinkMultiClusterSlotOptions();
             configureSlot?.Invoke(slotOptions);
-            var result = await control.AddClusterAsync(
-                cluster,
-                builder,
-                slotOptions.AllowDynamicContracts,
-                cancellationToken,
-                manifestSource,
-                routeSource).ConfigureAwait(false);
-            if (!result.Succeeded)
-                builder.DisposeUnbuiltResources();
+            var operation = manifestSource is null
+                ? control.AddClusterAsync(cluster, builder, slotOptions.AllowDynamicContracts, cancellationToken)
+                : ((SharpLinkMultiClusterClient)client).AddClusterWithDiscoveryAsync(
+                    cluster, builder, slotOptions.AllowDynamicContracts, cancellationToken, manifestSource, routeSource!);
+            var result = await operation.ConfigureAwait(false);
+            builder.DisposeUnbuiltResources();
             return result;
         }
         catch (Exception exception)
@@ -107,11 +110,16 @@ public static class SharpLinkMultiClusterClientExtensions
     {
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(configure);
+        ValidateClusterKey(cluster);
         ArgumentOutOfRangeException.ThrowIfLessThan(gracefulTimeout, TimeSpan.Zero);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (client is not ISharpLinkMultiClusterMutationControl control)
+            return SharpLinkClusterReplacementResult.Failure(
+                SharpLinkClusterMutationFailureCode.UnsupportedByImplementation, UnsupportedMutationMessage);
+
         var builder = SharpClientBuilder.Create();
         try
         {
-            var control = GetLifecycleControl(client);
             control.ConfigureChildBuilder(builder);
             configure(builder);
             var result = await control.ReplaceClusterAsync(
@@ -119,8 +127,7 @@ public static class SharpLinkMultiClusterClientExtensions
                 builder,
                 gracefulTimeout,
                 cancellationToken).ConfigureAwait(false);
-            if (!result.Succeeded)
-                builder.DisposeUnbuiltResources();
+            builder.DisposeUnbuiltResources();
             return result;
         }
         catch (Exception exception)
@@ -145,18 +152,23 @@ public static class SharpLinkMultiClusterClientExtensions
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(client);
+        ValidateClusterKey(cluster);
         ArgumentOutOfRangeException.ThrowIfLessThan(gracefulTimeout, TimeSpan.Zero);
-        return GetLifecycleControl(client).RemoveClusterAsync(
-            cluster,
-            gracefulTimeout,
-            cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        return client is ISharpLinkMultiClusterMutationControl control
+            ? control.RemoveClusterAsync(cluster, gracefulTimeout, cancellationToken)
+            : ValueTask.FromResult(SharpLinkClusterRemovalResult.Failure(
+                SharpLinkClusterMutationFailureCode.UnsupportedByImplementation, UnsupportedMutationMessage));
     }
 
-    private static ISharpLinkMultiClusterLifecycleControl GetLifecycleControl(
-        ISharpLinkMultiClusterClient client)
-        => client as ISharpLinkMultiClusterLifecycleControl ??
-           throw new NotSupportedException(
-               "This ISharpLinkMultiClusterClient implementation does not support runtime cluster lifecycle operations.");
+    private const string UnsupportedMutationMessage =
+        "This ISharpLinkMultiClusterClient implementation does not support runtime cluster slot mutations.";
+
+    private static void ValidateClusterKey(SharpLinkClusterKey cluster)
+    {
+        if (!SharpLinkClusterKey.IsValid(cluster.Value))
+            throw new ArgumentException("A valid non-default SharpLinkClusterKey is required.", nameof(cluster));
+    }
 
     [System.Diagnostics.CodeAnalysis.DoesNotReturn]
     private static void RethrowAfterBuilderCleanup(Exception exception, SharpClientBuilder builder)
@@ -173,28 +185,4 @@ public static class SharpLinkMultiClusterClientExtensions
         ExceptionDispatchInfo.Capture(exception).Throw();
         throw new UnreachableException();
     }
-}
-
-internal interface ISharpLinkMultiClusterLifecycleControl
-{
-    void ConfigureChildBuilder(SharpClientBuilder builder);
-
-    ValueTask<SharpLinkClusterAddResult> AddClusterAsync(
-        SharpLinkClusterKey cluster,
-        SharpClientBuilder builder,
-        bool allowDynamicContracts,
-        CancellationToken cancellationToken,
-        IGeneratedManifestSource manifestSource,
-        IGeneratedClusterRouteSource routeSource);
-
-    ValueTask<SharpLinkClusterReplacementResult> ReplaceClusterAsync(
-        SharpLinkClusterKey cluster,
-        SharpClientBuilder builder,
-        TimeSpan gracefulTimeout,
-        CancellationToken cancellationToken);
-
-    ValueTask<SharpLinkClusterRemovalResult> RemoveClusterAsync(
-        SharpLinkClusterKey cluster,
-        TimeSpan gracefulTimeout,
-        CancellationToken cancellationToken);
 }

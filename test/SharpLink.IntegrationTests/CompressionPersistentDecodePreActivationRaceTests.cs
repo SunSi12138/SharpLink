@@ -16,8 +16,8 @@ public class CompressionPersistentDecodePreActivationRaceTests
 
         using var cancellation = new CancellationTokenSource();
         var payload = Enumerable.Repeat((byte)0x5a, LargePayloadBytes).ToArray();
-        var call = harness.Client.Get<IPersistentDecodeReviewService>()
-            .MeasureAsync(payload, cancellation.Token)
+        var service = await harness.Client.PrepareTestServiceAsync<IPersistentDecodeReviewService>();
+        var call = service.MeasureAsync(payload, cancellation.Token)
             .AsTask();
 
         try
@@ -205,7 +205,7 @@ public class CompressionPersistentDecodePreActivationRaceTests
                     options.FlowControl.MaxDecodedBytesInFlightPerServer = 16L * 1024 * 1024;
                     options.Compression.Providers.Add(provider);
                 })
-                .UseTcp(0, IPAddress.Loopback.ToString());
+                .UseTcp(0, IPAddress.Loopback);
             var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
             var server = serverBuilder.Build();
             var serverTask = Task.Run(async () =>

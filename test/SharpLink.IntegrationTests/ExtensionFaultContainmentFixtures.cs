@@ -16,6 +16,7 @@ internal sealed class ExtensionFaultHarness : IAsyncDisposable
         Task serverTask,
         CancellationTokenSource serverCancellation,
         ISharpLinkClient client,
+        IExtensionFaultService service,
         ServiceProvider? serviceProvider,
         string initialSessionId)
     {
@@ -23,12 +24,13 @@ internal sealed class ExtensionFaultHarness : IAsyncDisposable
         _serverTask = serverTask;
         _serverCancellation = serverCancellation;
         Client = client;
+        Service = service;
         _serviceProvider = serviceProvider;
         InitialSessionId = initialSessionId;
     }
 
     internal ISharpLinkClient Client { get; }
-    internal IExtensionFaultService Service => Client.Get<IExtensionFaultService>();
+    internal IExtensionFaultService Service { get; }
     internal ISharpLinkServer Server => _server;
     internal string InitialSessionId { get; }
 
@@ -38,7 +40,7 @@ internal sealed class ExtensionFaultHarness : IAsyncDisposable
         var cancellation = new CancellationTokenSource();
         ServiceProvider? provider = null;
         var serverBuilder = SharpLinkServerBuilder.Create()
-            .UseTcp(0, IPAddress.Loopback.ToString())
+            .UseTcp(0, IPAddress.Loopback)
             .UseHeartbeat(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(10));
 
         if (options.ServiceFactory is null)
@@ -98,13 +100,12 @@ internal sealed class ExtensionFaultHarness : IAsyncDisposable
         try
         {
             await client.ConnectAsync(cancellation.Token).ConfigureAwait(false);
+            var service = await client.PrepareTestServiceAsync<IExtensionFaultService>().ConfigureAwait(false);
             var initialSessionId = options.SkipInitialSessionProbe
                 ? string.Empty
-                : await client.Get<IExtensionFaultService>()
-                    .GetSessionIdAsync()
-                    .ConfigureAwait(false);
+                : await service.GetSessionIdAsync().ConfigureAwait(false);
             return new ExtensionFaultHarness(
-                server, serverTask, cancellation, client, provider, initialSessionId);
+                server, serverTask, cancellation, client, service, provider, initialSessionId);
         }
         catch
         {
@@ -190,7 +191,7 @@ public interface IExtensionFaultService : IService
     ValueTask<int> FailOnceAsync();
 
     [NonCancellable]
-    ValueTask<string> GetSessionIdAsync();
+    ValueTask<string> GetSessionIdAsync(SharpLinkCallContextSnapshot? callContext = null);
 
     [NonCancellable]
     ValueTask<int> ConsumeClientSerializeFaultAsync(ClientSerializeFaultPayload value);
@@ -248,11 +249,11 @@ public sealed class ExtensionFaultService : IExtensionFaultService, IAsyncDispos
             : ValueTask.FromResult(42);
     }
 
-    public ValueTask<string> GetSessionIdAsync()
+    public ValueTask<string> GetSessionIdAsync(SharpLinkCallContextSnapshot? callContext = null)
     {
         Interlocked.Increment(ref _invocations);
         return ValueTask.FromResult(
-            SharpLinkCallContext.Current?.SessionId ?? "missing-session");
+            callContext?.SessionId ?? "missing-session");
     }
 
     public ValueTask<int> ConsumeClientSerializeFaultAsync(ClientSerializeFaultPayload value)

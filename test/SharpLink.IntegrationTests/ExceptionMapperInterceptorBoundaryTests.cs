@@ -8,7 +8,7 @@ public class ExceptionMapperInterceptorBoundaryTests
         var interceptor = new TranslatingServerInterceptor();
         var mapper = new RecordingExceptionMapper();
         await using var harness = await Harness.CreateAsync(interceptor, mapper);
-        var service = harness.Client.Get<IExceptionMappingBoundaryService>();
+        var service = await harness.Client.PrepareTestServiceAsync<IExceptionMappingBoundaryService>();
 
         var unary = await CaptureSharpLinkException(service.FailUnaryAsync().AsTask());
         Ensure(unary is { Code: SharpLinkErrorCode.FailedPrecondition, Message: "interceptor-domain" },
@@ -172,7 +172,7 @@ public class ExceptionMapperInterceptorBoundaryTests
         {
             var cts = new CancellationTokenSource();
             var serverBuilder = SharpLinkServerBuilder.Create()
-                .UseTcp(0, IPAddress.Loopback.ToString())
+                .UseTcp(0, IPAddress.Loopback)
                 .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2));
             serverBuilder.AddInterceptor(interceptor);
             serverBuilder.UseExceptionMapper(mapper);

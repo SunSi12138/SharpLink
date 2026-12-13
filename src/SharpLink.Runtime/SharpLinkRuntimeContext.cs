@@ -1,5 +1,7 @@
 using System.Linq;
 
+using Microsoft.Extensions.Logging;
+
 namespace SharpLink.Runtime;
 
 /// <summary>Immutable, instance-scoped runtime services for one SharpLink client or server.</summary>
@@ -9,21 +11,26 @@ public sealed class SharpLinkRuntimeContext : IRpcRuntimeContext, IRpcContractCo
     private readonly Lock _registrationGate = new();
     private readonly HashSet<RpcGeneratedManifestRegistration> _manifestRegistrations = [];
     private readonly Dictionary<System.Reflection.Assembly, List<ManifestCodecProviderEntry>> _manifestCodecProviders = [];
+    // Adoption, publication and starting a module drain invalidate a candidate.
+    // Completed unrelated manifest cleanup alone does not.
+    private long _publicationRevision;
     private int _disposed;
+    private VersionApprovalScheduler? _versionApprovals;
+    private readonly Lock _versionObservationGate = new();
+    private VersionObservationQueue? _versionObservations;
+    private bool _versionObservationsSealed;
 
     internal SharpLinkRuntimeContext(
         SharpLinkRuntimeOptions options,
         RuntimeConcurrencyOptions concurrency,
         BufferWriterPoolOptions bufferPool,
         TimeProvider timeProvider,
-        Func<Type, IRpcCodec?>? resolver,
-        IReadOnlyDictionary<Type, IRpcCodec> codecs,
         IReadOnlyList<ISharpLinkGeneratedAssemblyManifest> generatedManifests)
     {
         TimeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
         _options = options.CloneValidated();
         Concurrency = concurrency.CloneValidated();
-        Codecs = new RpcCodecProvider(resolver, codecs);
+        Codecs = new RpcCodecProvider();
         var generatedRegistrations = new Dictionary<Type, RpcGeneratedCodecRegistration>();
         var prepared = new List<RpcGeneratedManifestRegistration>(generatedManifests.Count);
         try
@@ -98,6 +105,39 @@ public sealed class SharpLinkRuntimeContext : IRpcRuntimeContext, IRpcContractCo
     IRpcBufferWriterPool IRpcRuntimeContext.Buffers => Buffers;
     internal RuntimeConcurrencyOptions Concurrency { get; }
 
+    // An endpoint owns application work even when a physical Session is replaced.
+    internal VersionApprovalScheduler VersionApprovals
+        => LazyInitializer.EnsureInitialized(ref _versionApprovals, static () => new());
+
+    internal VersionObservationQueue ConfigureVersionObserverCore(
+        Func<VersionNotice, CancellationToken, ValueTask> callback, ILogger logger)
+    {
+        ArgumentNullException.ThrowIfNull(callback);
+        lock (_versionObservationGate)
+        {
+            ObjectDisposedException.ThrowIf(_versionObservationsSealed, this);
+            if (_versionObservations is not null)
+                throw new InvalidOperationException("The endpoint already owns a version observer.");
+            var queue = new VersionObservationQueue(callback, TimeProvider, logger);
+            Volatile.Write(ref _versionObservations, queue);
+            return queue;
+        }
+    }
+
+    internal void PublishVersionNotice(VersionNotice notice)
+        => Volatile.Read(ref _versionObservations)?.TryPublish(notice);
+
+    internal void SealVersionObservations()
+    {
+        lock (_versionObservationGate)
+        {
+            _versionObservationsSealed = true;
+            var queue = _versionObservations;
+            Volatile.Write(ref _versionObservations, null);
+            queue?.Seal();
+        }
+    }
+
     /// <summary>
     /// Gets the application-owned time source used for monotonic runtime scheduling.
     /// SharpLink never disposes this instance.
@@ -145,15 +185,51 @@ public sealed class SharpLinkRuntimeContext : IRpcRuntimeContext, IRpcContractCo
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         RpcGeneratedManifestRegistration[] manifests;
+        long revision;
         lock (_registrationGate)
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             manifests = [.. _manifestRegistrations];
+            revision = _publicationRevision;
         }
+        // Metadata is application code. It may finish retirement or reenter registration;
+        // never hold the context gate while invoking it or trust its original candidate afterward.
         ValidateReferencedCodecDependencies(manifests, registrations);
         if (pendingRegistration is not null)
             ValidateReferencedCodecDependencies([pendingRegistration], registrations);
-        ((RpcCodecProvider)Codecs).PublishGeneratedRegistrations(registrations);
+        lock (_registrationGate)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            if (revision != _publicationRevision)
+                throw new RpcCodecPublicationChangedException();
+            foreach (var registration in registrations.Values)
+                registration.Owner.ThrowIfPublicationRetired();
+            pendingRegistration?.ThrowIfPublicationRetired();
+            ((RpcCodecProvider)Codecs).PublishGeneratedRegistrations(registrations);
+            _publicationRevision++;
+        }
+    }
+
+    internal bool TryPublishGeneratedCodecs(
+        IReadOnlyDictionary<Type, RpcGeneratedCodecRegistration> registrations,
+        RpcGeneratedManifestRegistration? pendingRegistration = null)
+    {
+        try
+        {
+            PublishGeneratedCodecs(registrations, pendingRegistration);
+            return true;
+        }
+        catch (RpcCodecPublicationChangedException)
+        {
+            // Registry owners rebuild through their existing generation/retry loop.
+            return false;
+        }
+    }
+
+    internal void InvalidateGeneratedCodecPublication()
+    {
+        lock (_registrationGate)
+            _publicationRevision++;
     }
 
     private static void ValidateReferencedCodecDependencies(
@@ -206,15 +282,17 @@ public sealed class SharpLinkRuntimeContext : IRpcRuntimeContext, IRpcContractCo
         lock (_registrationGate)
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            registration.ThrowIfPublicationRetired();
             if (!_manifestRegistrations.Add(registration))
                 return;
             var provider = RpcGeneratedCodecResolver.GetProvider(registration);
-            if (!_manifestCodecProviders.TryGetValue(registration.Manifest.OwnerAssembly, out var providers))
+            if (!_manifestCodecProviders.TryGetValue(registration.OwnerAssembly, out var providers))
             {
                 providers = [];
-                _manifestCodecProviders.Add(registration.Manifest.OwnerAssembly, providers);
+                _manifestCodecProviders.Add(registration.OwnerAssembly, providers);
             }
             providers.Add(new ManifestCodecProviderEntry(registration, provider));
+            _publicationRevision++;
         }
     }
 
@@ -264,11 +342,12 @@ public sealed class SharpLinkRuntimeContext : IRpcRuntimeContext, IRpcContractCo
 
     internal void ReleaseGeneratedManifest(RpcGeneratedManifestRegistration registration)
     {
-        ((RpcCodecProvider)Codecs).RemoveResolvedCodecs(registration);
         lock (_registrationGate)
         {
+            // Close candidate publication before cleanup can yield or run Adapter callbacks.
+            registration.BeginRetirement();
             _manifestRegistrations.Remove(registration);
-            if (_manifestCodecProviders.TryGetValue(registration.Manifest.OwnerAssembly, out var providers))
+            if (_manifestCodecProviders.TryGetValue(registration.OwnerAssembly, out var providers))
             {
                 for (var index = providers.Count - 1; index >= 0; index--)
                 {
@@ -276,9 +355,10 @@ public sealed class SharpLinkRuntimeContext : IRpcRuntimeContext, IRpcContractCo
                         providers.RemoveAt(index);
                 }
                 if (providers.Count == 0)
-                    _manifestCodecProviders.Remove(registration.Manifest.OwnerAssembly);
+                    _manifestCodecProviders.Remove(registration.OwnerAssembly);
             }
         }
+        ((RpcCodecProvider)Codecs).RemoveResolvedCodecs(registration);
         registration.Dispose();
     }
 
@@ -287,10 +367,13 @@ public sealed class SharpLinkRuntimeContext : IRpcRuntimeContext, IRpcContractCo
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
+        SealVersionObservations();
         RpcGeneratedManifestRegistration[] registrations;
         lock (_registrationGate)
         {
             registrations = [.. _manifestRegistrations];
+            foreach (var registration in registrations)
+                registration.BeginRetirement();
             _manifestRegistrations.Clear();
             _manifestCodecProviders.Clear();
         }
@@ -313,16 +396,17 @@ public sealed class SharpLinkRuntimeContext : IRpcRuntimeContext, IRpcContractCo
         IRpcCodecProvider Provider);
 }
 
+internal sealed class RpcCodecPublicationChangedException()
+    : InvalidOperationException("The generated Codec catalog changed during publication validation.");
+
 /// <summary>Builds and validates an immutable <see cref="SharpLinkRuntimeContext"/>.</summary>
 public sealed class SharpLinkRuntimeContextBuilder
 {
     private readonly SharpLinkRuntimeOptions _options = new();
     private readonly RuntimeConcurrencyOptions _concurrency = new();
     private readonly BufferWriterPoolOptions _bufferPool = new();
-    private readonly Dictionary<Type, IRpcCodec> _codecs = [];
     private IGeneratedManifestSource _generatedManifestSource = GlobalCatalogManifestSource.Instance;
     private TimeProvider _timeProvider = TimeProvider.System;
-    private Func<Type, IRpcCodec?>? _resolver;
 
     /// <summary>Configures runtime and protocol limits.</summary>
     public SharpLinkRuntimeContextBuilder Configure(Action<SharpLinkRuntimeOptions> configure)
@@ -348,13 +432,6 @@ public sealed class SharpLinkRuntimeContextBuilder
         return this;
     }
 
-    /// <summary>Sets the optional fallback codec resolver for this context.</summary>
-    public SharpLinkRuntimeContextBuilder UseCodecResolver(Func<Type, IRpcCodec?>? resolver)
-    {
-        _resolver = resolver;
-        return this;
-    }
-
     /// <summary>
     /// Uses an application-owned time source for contexts built by this builder.
     /// The context stores the reference but never disposes it.
@@ -375,28 +452,16 @@ public sealed class SharpLinkRuntimeContextBuilder
         return this;
     }
 
-    /// <summary>Registers an explicit codec in this context.</summary>
-    public SharpLinkRuntimeContextBuilder AddCodec<T>(IRpcCodec<T> codec)
-    {
-        ArgumentNullException.ThrowIfNull(codec);
-        if (BuiltinRpcCodecs.TryGet(typeof(T), out _))
-        {
-            throw new InvalidOperationException(
-                $"The built-in codec for '{typeof(T).FullName}' is immutable and cannot be replaced.");
-        }
-        if (!_codecs.TryAdd(typeof(T), codec))
-            throw new InvalidOperationException($"A codec for '{typeof(T)}' is already registered in this context builder.");
-        return this;
-    }
-
     /// <summary>Validates and freezes a new context.</summary>
     public SharpLinkRuntimeContext Build()
         => MaterializeStandalone(Compile());
 
     internal SharpLinkRuntimeContext Build(bool includeGeneratedAssemblyCatalog)
         => MaterializeStandalone(Compile(includeGeneratedAssemblyCatalog
-            ? GlobalCatalogManifestSource.Instance
-            : FixedGeneratedManifestSource.Empty));
+            ? _generatedManifestSource
+            : ReferenceEquals(_generatedManifestSource, GlobalCatalogManifestSource.Instance)
+                ? FixedGeneratedManifestSource.Empty
+                : _generatedManifestSource));
 
     internal SharpLinkRuntimeContext Build(IReadOnlyList<ISharpLinkGeneratedAssemblyManifest> generatedManifests)
         => MaterializeStandalone(Compile(new FixedGeneratedManifestSource(generatedManifests)));
@@ -420,8 +485,6 @@ public sealed class SharpLinkRuntimeContextBuilder
             concurrency,
             bufferPool,
             _timeProvider,
-            _resolver,
-            new Dictionary<Type, IRpcCodec>(_codecs),
             generatedManifests);
     }
 

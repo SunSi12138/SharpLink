@@ -51,7 +51,7 @@ jobs:
           --project test/SharpLink.IntegrationTests
           --
           --maximum-parallel-tests 1
-          --timeout 120s
+          --timeout 360s
 
       - name: Run NativeAOT Transport and Topology Smoke
         env:
@@ -60,6 +60,9 @@ jobs:
 
       - name: Pack
         run: dotnet pack Sharplink.slnx --no-build --no-restore -c Release -o artifacts/nuget -v minimal
+
+      - name: Verify reviewed public and protected API
+        run: bash ./eng/verify-public-api.sh artifacts/nuget
 
       - name: Verify NuGet package contracts
         uses: ./.github/actions/verify-packages

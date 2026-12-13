@@ -30,7 +30,7 @@ public interface IServerStubCodecService : SharpLink.Sdk.IService
             .Single(static text => text.Contains("private sealed class __Stub_", StringComparison.Ordinal));
         var constructorStart = stub.IndexOf("internal __Stub_", StringComparison.Ordinal);
         var constructorEnd = stub.IndexOf(
-            "public bool SupportsCancellation",
+            "public bool TryPrepareMethod",
             constructorStart,
             StringComparison.Ordinal);
         Ensure(constructorStart > 0 && constructorEnd > constructorStart,
@@ -72,7 +72,7 @@ public interface IValidatedValueService : SharpLink.Sdk.IService
         var generated = string.Join("\n", RunGeneratorAndGetSources(source));
         Ensure(CountOccurrences(generated, "marker_enabled is not (0 or 1)") == 2,
             "proxy and stub request decoders must reject non-canonical Boolean markers");
-        Ensure(generated.Contains("value.enabled ? (byte)1 : (byte)0", StringComparison.Ordinal),
+        Ensure(generated.Contains("value.Enabled ? (byte)1 : (byte)0", StringComparison.Ordinal),
             "the request encoder must canonicalize Boolean values");
         foreach (var type in new[]
                  {
@@ -331,7 +331,9 @@ public interface ICompatibleControlNamesContract : SharpLink.Sdk.IService, IFirs
 {
 }
 """);
-        EnsureDoesNotHaveRule(controlParameterNames, "SHARPLINK057");
+        // Identical framework control semantics do not resolve C# member lookup:
+        // the two independent parent declarations remain ambiguous on the child.
+        EnsureRuleCount(controlParameterNames, "SHARPLINK057", 1);
         return Task.CompletedTask;
     }
 

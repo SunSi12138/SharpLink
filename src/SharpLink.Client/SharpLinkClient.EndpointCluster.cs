@@ -16,12 +16,17 @@ internal sealed partial class SharpLinkClient
         SupportTopologyCapture CaptureSupportTopology(
             SharpLinkClientSupportSnapshotOptions options,
             long? failureEndpointKey);
-        ValueTask ConnectAsync(CancellationToken cancellationToken);
+        ValueTask ConnectAsync(CancellationToken cancellationToken, out CredentialAttempt? credential);
         void BeginStop();
-        ClientConnection GetReadyConnection(
+        // A null result is permitted only when the Retry caller explicitly accepts a
+        // policy-only denial and no candidate acquired a lease or reserved a connection.
+        ClientConnection? GetReadyConnection(
             RpcMethodDescriptor? method,
-            EndpointRetrySelectionState? retrySelection,
-            AttemptOutcomeState? attemptOutcome);
+            scoped Span<EndpointRetrySelectionState> retrySelection,
+            AttemptOutcomeState? attemptOutcome,
+            bool reserveCall = true,
+            PreparedBindingSite? prepared = null,
+            bool deferAdmissionDenial = false);
         bool TryGetEndpointCandidate(ClientConnection connection, out SharpLinkEndpointCandidate candidate);
         void HandleConnectionFailure(ClientConnection connection, Exception exception);
         void MarkConnectionDraining(ClientConnection connection);
@@ -34,13 +39,16 @@ internal sealed partial class SharpLinkClient
         ValueTask DisposeResourcesAsync();
     }
 
-    /// <summary>Keeps the zero-allocation per-logical-call endpoint exclusion mask for retry attempts.</summary>
-    private sealed class EndpointRetrySelectionState
+    private static SharpLinkException CreateUnadmittedClusterException()
+        => new(SharpLinkErrorCode.Unavailable, "No SharpLink endpoint connection is ready.");
+
+    /// <summary>Keeps the endpoint exclusion mask in the logical retry loop across attempts.</summary>
+    private struct EndpointRetrySelectionState
     {
         private object? _snapshot;
         private ulong _excludedMask;
 
-        public ulong GetExcludedMask(object snapshot, int count)
+        public ulong GetExcludedMask(object snapshot, int count, ulong unavailable = 0)
         {
             if (!ReferenceEquals(_snapshot, snapshot))
             {
@@ -48,7 +56,7 @@ internal sealed partial class SharpLinkClient
                 _excludedMask = 0;
             }
             var availableMask = count == 64 ? ulong.MaxValue : (1UL << count) - 1;
-            if ((_excludedMask & availableMask) == availableMask)
+            if (((_excludedMask | unavailable) & availableMask) == availableMask)
                 _excludedMask = 0;
             return _excludedMask;
         }

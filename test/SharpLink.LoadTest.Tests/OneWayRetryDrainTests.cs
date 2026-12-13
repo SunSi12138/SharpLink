@@ -294,7 +294,7 @@ public class OneWayRetryDrainTests
         public ValueTask HoldAsync(int generation, int expectedAcceptedCalls, int holdDurationMilliseconds) => throw UnexpectedRpc();
         public ValueTask<int> GetHoldActiveCallsAsync() => throw UnexpectedRpc();
         public ValueTask<int> GetHoldPeakActiveCallsAsync() => throw UnexpectedRpc();
-        public ValueTask<string> GetSessionIdAsync() => throw UnexpectedRpc();
+        public ValueTask<string> GetSessionIdAsync(SharpLink.Abstractions.SharpLinkCallContextSnapshot? callContext = null) => throw UnexpectedRpc();
 
         private static Exception UnexpectedRpc() => new InvalidOperationException("Unexpected RPC in the OneWay worker test.");
     }

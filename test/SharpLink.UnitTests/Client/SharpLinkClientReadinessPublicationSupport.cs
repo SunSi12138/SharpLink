@@ -16,7 +16,7 @@ internal static class SharpLinkClientReadinessPublicationSupport
 
     internal static void AssertStressSnapshot(SharpLinkClientReadinessSnapshot snapshot)
     {
-        SharpLinkClientReadinessSharedSupport.Ensure(snapshot.State == SharpLinkConnectionState.Created,
+        SharpLinkClientReadinessSharedSupport.Ensure(snapshot.ClusterState == SharpLinkClusterState.Inactive,
             "fact-only stress publication must preserve the client lifecycle state");
         SharpLinkClientReadinessSharedSupport.Ensure(snapshot.ActiveEndpoints == 1 && snapshot.TargetReadyEndpoints == 1,
             "stress publication must preserve fixed-topology configuration");

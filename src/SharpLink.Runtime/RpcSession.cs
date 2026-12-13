@@ -44,6 +44,7 @@ internal sealed partial class RpcSession
     private readonly ITransportConnection _transport;
     internal EndPoint? LocalEndPoint => _transport.LocalEndPoint;
     internal EndPoint? RemoteEndPoint => _transport.RemoteEndPoint;
+    internal bool IsPlainTcp => _transport is StreamTransportConnection { IsPlainTcp: true };
     private SessionTerminal? _terminal;
     private int _cleanupStarted;
     private int _stopped;
@@ -106,16 +107,28 @@ internal sealed partial class RpcSession
     internal IRpcByteBufferWriter RentFrameWriter()
         => RuntimeContext.Buffers.Rent(checked(ProtocolV2Constants.HeaderBytes + NegotiatedMaxFramePayloadBytes));
 
+    private IRpcByteBufferWriter RentSizedStreamItemFrameWriter(int encodedBytes)
+    {
+        var maxPayload = NegotiatedMaxFramePayloadBytes;
+        var maxWritten = checked(ProtocolV2Constants.HeaderBytes + maxPayload + 4);
+        // Leave invalid codec predictions on the original validation/error path.
+        return (uint)encodedBytes <= maxPayload - sizeof(ushort)
+            ? RuntimeContext.Buffers.RentForKnownFrame(maxWritten,
+                ProtocolV2Constants.HeaderBytes + sizeof(ushort) + encodedBytes + 4)
+            : RuntimeContext.Buffers.Rent(maxWritten);
+    }
+
     internal ValueTask AcquireStreamSendCreditAsync(
         long requestId,
         ushort streamId,
         int encodedBytes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allowSizedCreditSlot = false)
     {
         var controller = Volatile.Read(ref _protocolState).FlowController;
         return controller is null
             ? ValueTask.CompletedTask
-            : controller.AcquireSendCreditAsync(requestId, streamId, encodedBytes, cancellationToken);
+            : controller.AcquireSendCreditAsync(requestId, streamId, encodedBytes, cancellationToken, allowSizedCreditSlot);
     }
 
     internal void ReturnUnsentStreamCredit(long requestId, ushort streamId, int encodedBytes)
@@ -136,8 +149,19 @@ internal sealed partial class RpcSession
     internal void AbortSendStreams(long requestId, Exception exception)
         => Volatile.Read(ref _protocolState).FlowController?.AbortSendStreams(requestId, exception);
 
+    internal void AbortSendStreams(long requestId, ProtocolV2CancelReason cancelReason)
+        => Volatile.Read(ref _protocolState).FlowController?.AbortSendStreams(requestId, cancelReason);
+
     private void AcceptReceivedStreamBytes(long requestId, ushort streamId, int encodedBytes)
         => Volatile.Read(ref _protocolState).FlowController?.AcceptReceived(requestId, streamId, encodedBytes);
+
+    internal void RefundDiscardedStreamData(long requestId, ushort streamId, int encodedBytes)
+    {
+        if (Volatile.Read(ref _protocolState).FlowController is not { } controller)
+            return;
+        controller.ValidateDiscardedReceive(requestId, streamId, encodedBytes);
+        TrySendWindowUpdate(requestId, streamId, encodedBytes);
+    }
 
     private void OnStreamBytesConsumed(long requestId, ushort streamId, int encodedBytes)
     {
@@ -337,17 +361,28 @@ internal sealed partial class RpcSession
             throw GetTerminalException();
     }
 
+    /// <summary>
+    /// Captures pending capacity-waiting send producers for a cold maintenance boundary.
+    /// The caller must first seal ingress and physically drain every other producer,
+    /// including control and terminal callbacks. This does not seal future sends,
+    /// wait for transport flush, or replace a subsequent normal-FIFO fence.
+    /// </summary>
+    internal Task CaptureBackpressuredSendDrain()
+        => Volatile.Read(ref _pump)?.CaptureBackpressuredSendDrain() ?? Task.CompletedTask;
+
     private static OwnedFrame CreateFrame(
         IRpcByteBufferWriter packet,
         bool forceFlush,
         TaskCompletionSource<bool>? flushCompletion,
-        IRequestEmissionFailureObserver? failureObserver = null)
+        IRequestEmissionFailureObserver? failureObserver = null,
+        InputHeadEmission? inputHead = null)
         => new(
             packet,
             forceFlush,
             flushCompletion,
             IsProtocolProgressFrame(packet.WrittenSpan),
-            failureObserver);
+            failureObserver,
+            inputHead);
 
     private static void ObserveAbandonedFlushCompletion(Task flushCompletion)
         => _ = ObserveAbandonedFlushCompletionAsync(flushCompletion);
@@ -511,10 +546,19 @@ internal sealed partial class RpcSession
         => Fault(exception ?? new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "Transport closed."));
 
     private void Fault(Exception exception)
+        => Fault(exception, SessionTerminalState.Faulted);
+
+    // A quiescent pump failure can originate in write/flush, copy, time-provider or
+    // owner cleanup. Every output await has terminated when its terminal catch reports.
+    // Read-side/other session faults cannot certify release of an in-flight writer.
+    private void FaultAfterSendPumpFailure(Exception exception)
+        => Fault(exception, SessionTerminalState.QuiescentPumpFault);
+
+    private void Fault(Exception exception, SessionTerminalState state)
     {
         var structured = exception as SharpLinkException ??
             new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "Transport closed.", exception);
-        var terminal = new SessionTerminal(SessionTerminalState.Faulted, structured);
+        var terminal = new SessionTerminal(state, structured);
         if (Interlocked.CompareExchange(ref _terminal, terminal, null) is not null)
             return;
 
@@ -673,6 +717,13 @@ internal sealed partial class RpcSession
         => Volatile.Read(ref _terminal)?.Exception ??
            new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "Session is closed.");
 
+    // A read loop cancelled by a pump fault can report a generic disconnect before the
+    // OnDisconnected callback runs. Pending completion must retain the already-published cause.
+    internal Exception? PublishedFailure
+        => Volatile.Read(ref _terminal) is { State: SessionTerminalState.Faulted or SessionTerminalState.QuiescentPumpFault } terminal
+            ? terminal.Exception
+            : null;
+
     private void ReturnBuffer(IRpcByteBufferWriter writer)
         => RuntimeContext.Buffers.Return(writer);
 
@@ -685,7 +736,11 @@ internal sealed partial class RpcSession
 
             try
             {
-                _transportDisposeTask = _transport.DisposeAsync().AsTask();
+                var terminal = Volatile.Read(ref _terminal);
+                _transportDisposeTask = terminal is { State: SessionTerminalState.QuiescentPumpFault } &&
+                    _transport is IQuiescentPumpFaultDisposal faultedOutput
+                    ? faultedOutput.DisposeAfterPumpFaultAsync(terminal.Exception).AsTask()
+                    : _transport.DisposeAsync().AsTask();
             }
             catch (Exception ex)
             {
@@ -719,6 +774,7 @@ internal sealed partial class RpcSession
     private enum SessionTerminalState
     {
         Faulted,
+        QuiescentPumpFault,
         Stopping
     }
 

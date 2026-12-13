@@ -4,22 +4,15 @@ namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkMultiClusterClient
 {
-    ValueTask<SharpLinkClusterAddResult> ISharpLinkMultiClusterLifecycleControl.AddClusterAsync(
+    ValueTask<SharpLinkClusterAddResult> ISharpLinkMultiClusterMutationControl.AddClusterAsync(
         SharpLinkClusterKey cluster,
         SharpClientBuilder builder,
         bool allowDynamicContracts,
-        CancellationToken cancellationToken,
-        IGeneratedManifestSource manifestSource,
-        IGeneratedClusterRouteSource routeSource)
-        => AddClusterCoreAsync(
-            cluster,
-            builder,
-            allowDynamicContracts,
-            cancellationToken,
-            manifestSource,
-            routeSource);
+        CancellationToken cancellationToken)
+        => AddClusterWithDiscoveryAsync(cluster, builder, allowDynamicContracts, cancellationToken,
+            GlobalCatalogManifestSource.Instance, GlobalCatalogClusterRouteSource.Instance);
 
-    private async ValueTask<SharpLinkClusterAddResult> AddClusterCoreAsync(
+    internal async ValueTask<SharpLinkClusterAddResult> AddClusterWithDiscoveryAsync(
         SharpLinkClusterKey cluster,
         SharpClientBuilder builder,
         bool allowDynamicContracts,
@@ -226,7 +219,7 @@ internal sealed partial class SharpLinkMultiClusterClient
         }
     }
 
-    async ValueTask<SharpLinkClusterReplacementResult> ISharpLinkMultiClusterLifecycleControl.ReplaceClusterAsync(
+    async ValueTask<SharpLinkClusterReplacementResult> ISharpLinkMultiClusterMutationControl.ReplaceClusterAsync(
         SharpLinkClusterKey cluster,
         SharpClientBuilder builder,
         TimeSpan gracefulTimeout,
@@ -435,7 +428,7 @@ internal sealed partial class SharpLinkMultiClusterClient
         }
     }
 
-    async ValueTask<SharpLinkClusterRemovalResult> ISharpLinkMultiClusterLifecycleControl.RemoveClusterAsync(
+    async ValueTask<SharpLinkClusterRemovalResult> ISharpLinkMultiClusterMutationControl.RemoveClusterAsync(
         SharpLinkClusterKey cluster,
         TimeSpan gracefulTimeout,
         CancellationToken cancellationToken)

@@ -105,6 +105,36 @@ public class NegotiatedSessionOptionsTests
     }
 
     [Test]
+    public async Task ManualDeferralPolicyOnEarlierSessionShouldLeaveAutomaticAvailable()
+    {
+        var input = new Pipe();
+        var output = new Pipe();
+        await using var session = RpcSessionTestFixture.CreateSessionOverTestTransport(
+            "pre-deferral-policy", input.Reader, output.Writer, RpcSessionTestFixture.ClientOptions(),
+            completeHandshake: false);
+        Ensure(session.TryCompleteHandshake(
+            CreateOptions(ContractBindingWire.CoordinationCapability | ContractBindingWire.OfferAdmissionCapability, 4096)),
+            "a valid prior coordination session can become Ready");
+
+        var decisions = 0;
+        var failure = CaptureSharpLinkException(() =>
+        {
+            using var _ = session.EnterVersionCoordination(VersionCoordinationPolicy.Manual, WireVersionInitiator.Client,
+                (_, _) =>
+                {
+                    decisions++;
+                    return ValueTask.FromResult(SharpLinkVersionDecision.Defer);
+                }, requirePolicyDeferral: true);
+        });
+        Ensure(failure.Code == SharpLinkErrorCode.FailedPrecondition && decisions == 0 &&
+               session.ProtocolPhase == RpcSessionProtocolPhase.Ready,
+            "the missing capability rejects only the new Manual operation, before selection or callback");
+        using var automatic = session.EnterVersionCoordination(VersionCoordinationPolicy.Automatic, WireVersionInitiator.Client,
+            manualDecision: null, requirePolicyDeferral: true);
+        Ensure(automatic.Mode == VersionCoordinationPolicy.Automatic, "the earlier Session still supports Automatic");
+    }
+
+    [Test]
     public async Task InvalidHandshakeOptionsShouldFaultWithoutPublishingReady()
     {
         using var context = new SharpLinkRuntimeContextBuilder()
@@ -370,7 +400,7 @@ public class NegotiatedSessionOptionsTests
             output.Writer,
             RpcSessionTestFixture.ClientOptions());
         var firstDispatcher = new CompletionRecordingDispatcher();
-        session.StreamManager.Register(71, firstDispatcher);
+        session.StreamManager.Register(71, 0, firstDispatcher);
 
         // Create a real pump before stopping so the invariant must verify its stop request.
         session.SendPacket(CreateFrame(session, ProtocolV2FrameType.Response));
@@ -391,7 +421,7 @@ public class NegotiatedSessionOptionsTests
             "stopping must complete an already-registered receive stream with the terminal reason");
 
         var lateDispatcher = new CompletionRecordingDispatcher();
-        manager.Register(72, lateDispatcher);
+        manager.Register(72, 0, lateDispatcher);
         Ensure(lateDispatcher.CompleteCount == 1 && manager.ActiveStreamCount == 0,
             "a late stream registration must observe the published terminal state without incrementing accounting");
         var rejection = CaptureSharpLinkException(() =>

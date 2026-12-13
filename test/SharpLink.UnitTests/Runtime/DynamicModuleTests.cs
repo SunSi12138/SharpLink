@@ -198,16 +198,11 @@ public class DynamicModuleTests
             typeof(DynamicModuleTests).Assembly,
             manifest,
             registration);
-        var channel = new SharpLinkModuleRpcChannel(client, module);
 
         var provider = new ManualTimeProvider();
         var deadline = RpcDeadline.Create(TimeSpan.FromSeconds(1), provider);
         provider.AdvanceWithoutRunningTimers(TimeSpan.FromSeconds(2));
-        using var parent = SharpLinkCallContext.Push(new SharpLinkCallContextSnapshot(
-            "parent",
-            null,
-            deadline,
-            provider));
+        var parent = new SharpLinkParentDeadline(deadline, provider);
 
         var method = new RpcMethodDescriptor(
             ContractId: 1,
@@ -221,13 +216,16 @@ public class DynamicModuleTests
         SharpLinkException? failure = null;
         try
         {
-            _ = channel.InvokeServerStreamingAsync(
+            _ = SharpLinkModuleRpcChannel.InvokeServerStreamingDeferred(
+                client,
+                module,
                 method,
                 in request,
                 RpcEmptyRequestCodec.Instance,
-                channel.RuntimeContext.Codecs.GetCodec<int>(),
+                client.RuntimeContext.Codecs.GetCodec<int>(),
                 metadata: null,
-                cancellationToken: default);
+                cancellationToken: default,
+                prepared: SharpLinkClient.PreparedBindingSite.Unprepared, parent: in parent);
         }
         catch (SharpLinkException exception)
         {

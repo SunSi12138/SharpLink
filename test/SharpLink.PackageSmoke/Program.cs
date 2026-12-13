@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Runtime.CompilerServices;
 using System.Diagnostics;
 using System.IO.Pipelines;
 using System.Net;
@@ -14,6 +15,7 @@ using SharpPack;
 [assembly: SharpLinkClusterContractAssembly(
     "runtime",
     typeof(SharpLink.PackageSmoke.IPackageSmokeService))]
+
 
 namespace SharpLink.PackageSmoke;
 
@@ -42,6 +44,75 @@ public sealed partial class PackageSmokeEnvelope
     public List<int> Values { get; set; } = [];
 }
 
+/// <summary>
+/// Package-smoke peer declaration service. It validates declarations across an epoch change and returns server declarations.
+/// </summary>
+[RpcService]
+public sealed class PackageSmokeGenerationControl : ISharpLinkGenerationControl
+{
+    private int _queries;
+
+    public ValueTask<SharpLinkGenerationInventory> GetInventoryAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return ValueTask.FromResult(CreateServerInventory(restarted: Interlocked.Increment(ref _queries) > 1));
+    }
+
+    public async IAsyncEnumerable<SharpLinkGenerationInventory> SynchronizeAsync(
+        IAsyncEnumerable<SharpLinkGenerationInventory> clientInventories,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        var observedClients = 0;
+        await foreach (var clientInventory in clientInventories.WithCancellation(cancellationToken))
+        {
+            var restarted = observedClients > 0;
+            if (observedClients >= 2 ||
+                clientInventory.EndpointEpoch != (restarted ? "package-smoke-client-restarted" : "package-smoke-client-epoch") ||
+                clientInventory.Revision != (restarted ? 0 : 7) ||
+                clientInventory.Generations.Length != 1 ||
+                clientInventory.Generations[0].Descriptor.Identity.CapabilityId != "package-smoke-client")
+            {
+                throw new InvalidOperationException("Package smoke server received an unexpected client generation declaration.");
+            }
+
+            observedClients++;
+            yield return CreateServerInventory(restarted);
+        }
+
+        if (observedClients != 2)
+            throw new InvalidOperationException("Package smoke server did not receive both client generation epochs.");
+        // Remain subscribed until the caller cancels/disposes the declaration stream.
+        await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+    }
+
+    private static SharpLinkGenerationInventory CreateServerInventory(bool restarted) =>
+        new()
+        {
+            EndpointEpoch = restarted ? "package-smoke-server-restarted" : "package-smoke-server-epoch",
+            Revision = restarted ? 0 : 1,
+            Generations =
+            [
+                new SharpLinkGenerationSnapshot
+                {
+                    Descriptor = new SharpLinkGenerationDescriptor
+                    {
+                        Identity = new SharpLinkGenerationIdentity
+                        {
+                            CapabilityId = "package-smoke-server",
+                            GenerationId = "g1"
+                        },
+                        WireIdentity = "wire-v1",
+                        GeneratedAbiIdentity = "abi-v1",
+                        ArtifactHash = "sha256:package-smoke-server",
+                        ArtifactReference = "package-smoke://server/g1",
+                        CompatibilityMetadata = "compatible"
+                    },
+                    State = SharpLinkGenerationState.Active
+                }
+            ]
+        };
+}
+
 [RpcService]
 public sealed class PackageSmokeService : IPackageSmokeService
 {
@@ -55,7 +126,7 @@ public static class Program
 {
     private struct PackageSmokeStandaloneBlit
     {
-        public int Value;
+        public int Value { get; set; }
     }
 
     private static readonly string[] RuntimeRawDispatcherTypeNames =
@@ -71,9 +142,12 @@ public static class Program
 
     public static async Task Main()
     {
+        ExternalApiBoundaryProbe.Run();
+        GenerationControlSerializationProbe.Run();
         AssertEnginePublicApiBoundary();
-        AssertStandaloneUnsafeBlitFallback();
+        AssertStandaloneUnsafeBlitRequiresRegistration();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await PackagedHostingExtensionSmoke.RunAsync(timeout.Token);
         await RunTransportSmokeAsync(useSharedMemory: false, timeout.Token);
         await RunTransportSmokeAsync(useSharedMemory: true, timeout.Token);
         await RunStaticEndpointSmokeAsync(timeout.Token);
@@ -81,23 +155,23 @@ public static class Program
     }
 
     private static void ConfigureZstd(SharpLinkRuntimeOptions options)
-    {        options.Compression.Providers.Add(new SharpLinkZstdCompressionProvider());
+    {
+        options.Compression.Providers.Add(new SharpLinkZstdCompressionProvider());
     }
 
-    private static void AssertStandaloneUnsafeBlitFallback()
+    private static void AssertStandaloneUnsafeBlitRequiresRegistration()
     {
-        if (SharpLinkGeneratedUnsafeBlitCatalog.TryGet(typeof(PackageSmokeStandaloneBlit), out _))
-            throw new InvalidOperationException("Standalone UnsafeBlit fallback unexpectedly has generated ABI metadata.");
-
         using var context = new SharpLinkRuntimeContextBuilder().Build();
-        var codec = context.Codecs.GetCodec<PackageSmokeStandaloneBlit>();
-        var writer = new ArrayBufferWriter<byte>();
-        var expected = new PackageSmokeStandaloneBlit { Value = 42 };
-        codec.Serialize(in expected, writer);
-        var payload = new ReadOnlySequence<byte>(writer.WrittenMemory);
-        var actual = codec.Deserialize(in payload);
-        if (actual.Value != expected.Value)
-            throw new InvalidOperationException("Untrimmed packaged UnsafeBlit reflection fallback failed.");
+        try
+        {
+            _ = context.Codecs.GetCodec<PackageSmokeStandaloneBlit>();
+        }
+        catch (PlatformNotSupportedException exception)
+            when (exception.Message.Contains("source-generated ABI metadata", StringComparison.Ordinal))
+        {
+            return;
+        }
+        throw new InvalidOperationException("Untrimmed packaged consumer must reject an unregistered unmanaged type.");
     }
 
     private static async Task RunTransportSmokeAsync(
@@ -111,7 +185,7 @@ public static class Program
         if (useSharedMemory)
             serverBuilder.UseSharedMemory(sharedMemoryName);
         else
-            serverBuilder.UseTcp(0, IPAddress.Loopback.ToString());
+            serverBuilder.UseTcp(0, IPAddress.Loopback);
 
         var localEndPoint = serverBuilder.Transport!.LocalEndPoint as IPEndPoint;
         if (!useSharedMemory && localEndPoint is null)
@@ -140,10 +214,72 @@ public static class Program
                 expectedActiveEndpoints: 1,
                 expectedTargetReadyEndpoints: 1);
 
-            var proxy = client.Get<IPackageSmokeService>();
+            var rpc = ExternalPreparedClient.Create<IPackageSmokeService>(client);
+            await rpc.PrepareAsync(TimeSpan.FromSeconds(5), cancellationToken);
+            var proxy = rpc.Service;
             var result = await proxy.AddAsync(20, 22);
             if (result != 42)
                 throw new InvalidOperationException($"Package smoke returned {result} instead of 42.");
+
+            var discovery = client.CreateProxy<ISharpLinkGenerationControl>();
+            await discovery.PrepareAsync(TimeSpan.FromSeconds(5), cancellationToken);
+            var generationControl = discovery.Service;
+            var peerInventory = await generationControl.GetInventoryAsync(cancellationToken);
+            if (peerInventory.EndpointEpoch != "package-smoke-server-epoch" ||
+                peerInventory.Revision != 1 ||
+                peerInventory.Generations.Length != 1 ||
+                peerInventory.Generations[0].Descriptor.Identity.CapabilityId != "package-smoke-server" ||
+                peerInventory.Generations[0].State != SharpLinkGenerationState.Active)
+            {
+                throw new InvalidOperationException(
+                    "Generation-control peer inventory RPC did not expose the expected local declaration.");
+            }
+
+            var restartedInventory = await generationControl.GetInventoryAsync(cancellationToken);
+            if (restartedInventory.EndpointEpoch != "package-smoke-server-restarted" || restartedInventory.Revision != 0)
+                throw new InvalidOperationException("Generation query lost a new epoch with a lower revision.");
+
+            using var syncCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            await using var sync = generationControl
+                .SynchronizeAsync(CreateClientGenerationInventories(syncCancellation.Token), syncCancellation.Token)
+                .GetAsyncEnumerator(syncCancellation.Token);
+            if (!await sync.MoveNextAsync() ||
+                sync.Current.EndpointEpoch != "package-smoke-server-epoch" ||
+                sync.Current.Revision != 1 ||
+                sync.Current.Generations.Length != 1 ||
+                sync.Current.Generations[0].Descriptor.Identity.CapabilityId != "package-smoke-server")
+            {
+                throw new InvalidOperationException(
+                    "Generation-control duplex synchronization did not exchange endpoint declarations.");
+            }
+
+            if (!await sync.MoveNextAsync() ||
+                sync.Current.EndpointEpoch != "package-smoke-server-restarted" || sync.Current.Revision != 0)
+                throw new InvalidOperationException("Generation duplex lost a new epoch with a lower revision.");
+
+            var waitingForNextDeclaration = sync.MoveNextAsync().AsTask();
+            syncCancellation.Cancel();
+            try
+            {
+                await waitingForNextDeclaration.WaitAsync(cancellationToken);
+                throw new InvalidOperationException("Cancelled generation synchronization did not terminate with cancellation.");
+            }
+            catch (OperationCanceledException) when (syncCancellation.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+            }
+
+            using var cancelledQuery = new CancellationTokenSource();
+            cancelledQuery.Cancel();
+            try
+            {
+                await generationControl.GetInventoryAsync(cancelledQuery.Token);
+                throw new InvalidOperationException("Generation inventory query ignored its cancelled token.");
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+            }
+
+            Console.WriteLine($"GENERATION_CONTROL_RPC_PASS transport={(useSharedMemory ? "SharedMemory" : "TCP")} epochs=query+duplex cancellation=query+duplex");
 
             var expected = new PackageSmokeEnvelope
             {
@@ -169,6 +305,57 @@ public static class Program
         }
     }
 
+    private static IAsyncEnumerable<SharpLinkGenerationInventory> CreateClientGenerationInventories(
+        CancellationToken cancellationToken)
+        => new ClientGenerationInventories(cancellationToken);
+
+    private sealed class ClientGenerationInventories(CancellationToken caller)
+        : IAsyncEnumerable<SharpLinkGenerationInventory>
+    {
+        public IAsyncEnumerator<SharpLinkGenerationInventory> GetAsyncEnumerator(CancellationToken producer = default)
+            => ReadAsync(producer);
+
+        private async IAsyncEnumerator<SharpLinkGenerationInventory> ReadAsync(CancellationToken producer)
+        {
+            using var link = CancellationTokenSource.CreateLinkedTokenSource(caller, producer);
+            var cancellationToken = link.Token;
+            await Task.Yield();
+            cancellationToken.ThrowIfCancellationRequested();
+            var initial = new SharpLinkGenerationInventory
+            {
+                EndpointEpoch = "package-smoke-client-epoch",
+                Revision = 7,
+                Generations =
+                [
+                    new SharpLinkGenerationSnapshot
+                    {
+                        Descriptor = new SharpLinkGenerationDescriptor
+                        {
+                            Identity = new SharpLinkGenerationIdentity
+                            {
+                                CapabilityId = "package-smoke-client",
+                                GenerationId = "g7"
+                            },
+                            WireIdentity = "wire-v1",
+                            GeneratedAbiIdentity = "abi-v1",
+                            ArtifactHash = "sha256:package-smoke-client",
+                            ArtifactReference = "package-smoke://client/g7",
+                            CompatibilityMetadata = "compatible"
+                        },
+                        State = SharpLinkGenerationState.Active
+                    }
+                ]
+            };
+            yield return initial;
+            yield return new SharpLinkGenerationInventory
+            {
+                EndpointEpoch = "package-smoke-client-restarted",
+                Revision = 0,
+                Generations = initial.Generations
+            };
+        }
+    }
+
     private static async Task RunRuntimeMultiClusterSmokeAsync(
         int port,
         CancellationToken cancellationToken)
@@ -189,7 +376,9 @@ public static class Program
         if (!add.Succeeded || add.FailureCode != SharpLinkClusterMutationFailureCode.None)
             throw new InvalidOperationException("Runtime multi-cluster Add structured result package smoke failed.");
         await client.WaitForReadyAsync("runtime", cancellationToken);
-        if (await client.Get<IPackageSmokeService>().AddAsync(20, 22) != 42)
+        var original = client.CreateProxy<IPackageSmokeService>();
+        await original.PrepareAsync(TimeSpan.FromSeconds(5), cancellationToken);
+        if (await original.Service.AddAsync(20, 22) != 42)
             throw new InvalidOperationException("Runtime multi-cluster Add package smoke failed.");
 
         var replacement = await client.ReplaceClusterAsync(
@@ -205,7 +394,9 @@ public static class Program
         {
             throw new InvalidOperationException("Runtime multi-cluster Replace structured result package smoke failed.");
         }
-        if (await client.Get<IPackageSmokeService>().AddAsync(19, 23) != 42)
+        var replacementProxy = client.CreateProxy<IPackageSmokeService>();
+        await replacementProxy.PrepareAsync(TimeSpan.FromSeconds(5), cancellationToken);
+        if (await replacementProxy.Service.AddAsync(19, 23) != 42)
             throw new InvalidOperationException("Runtime multi-cluster Replace package smoke failed.");
 
         var removal = await client.RemoveClusterAsync(
@@ -225,10 +416,10 @@ public static class Program
     {
         var firstBuilder = SharpLinkServerBuilder.Create()
             .UseAdmissionControl(options => options.Global.UseConcurrency(64))
-            .UseTcp(0, IPAddress.Loopback.ToString());
+            .UseTcp(0, IPAddress.Loopback);
         var secondBuilder = SharpLinkServerBuilder.Create()
             .UseAdmissionControl(options => options.Global.UseConcurrency(64))
-            .UseTcp(0, IPAddress.Loopback.ToString());
+            .UseTcp(0, IPAddress.Loopback);
         var firstPort = ((IPEndPoint)firstBuilder.Transport!.LocalEndPoint!).Port;
         var secondPort = ((IPEndPoint)secondBuilder.Transport!.LocalEndPoint!).Port;
         var firstServer = firstBuilder.Build();
@@ -275,7 +466,9 @@ public static class Program
                 client.GetReadinessSnapshot(),
                 expectedActiveEndpoints: 2,
                 expectedTargetReadyEndpoints: 2);
-            if (await client.Get<IPackageSmokeService>().AddAsync(20, 22) != 42)
+            var staticProxy = client.CreateProxy<IPackageSmokeService>(new RpcProxyOptions { BalancePreparedEndpoints = true });
+            await staticProxy.PrepareAsync(TimeSpan.FromSeconds(5), cancellationToken);
+            if (await staticProxy.Service.AddAsync(20, 22) != 42)
                 throw new InvalidOperationException("Static endpoint package smoke returned an unexpected result.");
 
             await using var dynamicClient = SharpClientBuilder.Create().DisableRequestTimeout()
@@ -295,7 +488,9 @@ public static class Program
                 dynamicClient.GetReadinessSnapshot(),
                 expectedActiveEndpoints: 2,
                 expectedTargetReadyEndpoints: 2);
-            if (await dynamicClient.Get<IPackageSmokeService>().AddAsync(20, 22) != 42)
+            var dynamicProxy = dynamicClient.CreateProxy<IPackageSmokeService>(new RpcProxyOptions { BalancePreparedEndpoints = true });
+            await dynamicProxy.PrepareAsync(TimeSpan.FromSeconds(5), cancellationToken);
+            if (await dynamicProxy.Service.AddAsync(20, 22) != 42)
                 throw new InvalidOperationException("Dynamic endpoint package smoke returned an unexpected result.");
         }
         finally
@@ -314,7 +509,7 @@ public static class Program
         int expectedTargetReadyEndpoints)
     {
         if (!snapshot.MeetsTarget ||
-            snapshot.State != SharpLinkConnectionState.Ready ||
+            snapshot.ClusterState != SharpLinkClusterState.Ready ||
             snapshot.ActiveEndpoints != expectedActiveEndpoints ||
             snapshot.ReadyEndpoints != expectedActiveEndpoints ||
             snapshot.ReadyConnections < snapshot.ReadyEndpoints ||

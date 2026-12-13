@@ -23,7 +23,22 @@ public sealed class SharpLinkCircuitBreakerOptions : ISharpLinkCircuitBreakerOpt
 
     internal static SharpLinkCircuitBreakerOptions CopyValidated(ISharpLinkCircuitBreakerOptions options)
     {
+        var snapshot = CaptureValidated(options);
+        return new SharpLinkCircuitBreakerOptions
+        {
+            MinimumThroughput = snapshot.MinimumThroughput,
+            FailureRatio = snapshot.FailureRatio,
+            SamplingDuration = snapshot.SamplingDuration,
+            BreakDuration = snapshot.BreakDuration,
+            HalfOpenMaxCalls = snapshot.HalfOpenMaxCalls
+        };
+    }
+
+    internal static FrozenOptions CaptureValidated(ISharpLinkCircuitBreakerOptions options)
+    {
         ArgumentNullException.ThrowIfNull(options);
+        if (options is FrozenOptions snapshot)
+            return snapshot;
 
         var minimumThroughput = options.MinimumThroughput;
         var failureRatio = options.FailureRatio;
@@ -42,13 +57,13 @@ public sealed class SharpLinkCircuitBreakerOptions : ISharpLinkCircuitBreakerOpt
         if (halfOpenMaxCalls <= 0)
             throw new ArgumentOutOfRangeException(nameof(options), "HalfOpenMaxCalls must be positive.");
 
-        return new SharpLinkCircuitBreakerOptions
-        {
-            MinimumThroughput = minimumThroughput,
-            FailureRatio = failureRatio,
-            SamplingDuration = samplingDuration,
-            BreakDuration = breakDuration,
-            HalfOpenMaxCalls = halfOpenMaxCalls
-        };
+        return new FrozenOptions(minimumThroughput, failureRatio, samplingDuration, breakDuration, halfOpenMaxCalls);
     }
+
+    internal readonly record struct FrozenOptions(
+        int MinimumThroughput,
+        double FailureRatio,
+        TimeSpan SamplingDuration,
+        TimeSpan BreakDuration,
+        int HalfOpenMaxCalls) : ISharpLinkCircuitBreakerOptions;
 }

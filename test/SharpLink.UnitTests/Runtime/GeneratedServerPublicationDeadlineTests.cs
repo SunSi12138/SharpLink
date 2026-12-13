@@ -34,21 +34,16 @@ public class GeneratedServerPublicationDeadlineTests
         var stream = new ThrowingCancellationStream();
         Exception? failure = null;
 
-        using (SharpLinkCallContext.Push(new SharpLinkCallContextSnapshot(
-                   session.Id,
-                   authentication: null,
-                   deadline,
-                   timeProvider)))
+        var context = new SharpLinkCallContextSnapshot(session.Id, null, deadline, timeProvider);
         {
             var pump = new RpcSessionGeneratedServerBridge(session).PumpOutboundStreamAsync(
                 74,
                 0,
                 stream,
                 new AdvancingIntCodec(timeProvider),
-                payloadNullable: false,
-                contractId: 101,
-                methodId: 202,
-                CancellationToken.None).AsTask();
+                new RpcMethodDescriptor(101, 202, RpcMethodKind.ServerStreaming, true, false, false, null)
+                { SupportsCancellation = true },
+                CancellationToken.None, context).AsTask();
 
             timeProvider.Advance(TimeSpan.FromSeconds(1));
             try
@@ -84,11 +79,7 @@ public class GeneratedServerPublicationDeadlineTests
         var codec = codecFactory(timeProvider);
         Exception? failure = null;
 
-        using (SharpLinkCallContext.Push(new SharpLinkCallContextSnapshot(
-                   session.Id,
-                   authentication: null,
-                   deadline,
-                   timeProvider)))
+        var context = new SharpLinkCallContextSnapshot(session.Id, null, deadline, timeProvider);
         {
             try
             {
@@ -97,10 +88,9 @@ public class GeneratedServerPublicationDeadlineTests
                     0,
                     SingleValue(7),
                     codec,
-                    payloadNullable: false,
-                    contractId: 101,
-                    methodId: 202,
-                    CancellationToken.None);
+                    new RpcMethodDescriptor(101, 202, RpcMethodKind.ServerStreaming, true, false, false, null)
+                    { SupportsCancellation = true },
+                    CancellationToken.None, context);
             }
             catch (Exception exception)
             {

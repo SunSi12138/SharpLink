@@ -6,7 +6,7 @@ inputs:
     required: false
     default: artifacts/perf/allocation-gate
   negative-control:
-    description: Run the injected-allocation negative control and require it to fail.
+    description: Require the injected-allocation run to report a real median budget breach.
     required: false
     default: 'false'
 runs:
@@ -52,15 +52,4 @@ runs:
       shell: bash
       env:
         SHARPLINK_ALLOCATION_OUTPUT: ${{ inputs.artifact-directory }}/negative-control.json
-      run: |
-        set +e
-        ./eng/run-allocation-gate.sh \
-          --filter rpc-add-sharedmemory-c1 \
-          --inject-bytes-per-operation 512
-        status=$?
-        set -e
-        if [[ $status -eq 0 ]]; then
-          echo "::error::Injected allocation negative control unexpectedly passed."
-          exit 1
-        fi
-        echo "Injected allocation was rejected as expected."
+      run: bash ./eng/run-allocation-negative-control.sh

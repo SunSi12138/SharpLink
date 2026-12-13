@@ -24,7 +24,7 @@ public sealed class DynamicClusterLifecycleRaceTests
             var secondStop = client.StopAsync().AsTask();
             await Task.WhenAll(firstStop, secondStop).WaitAsync(TimeSpan.FromSeconds(3));
 
-            Ensure(((SharpLinkClient)client).State == SharpLinkConnectionState.Stopped,
+            Ensure(client.ClusterState == SharpLinkClusterState.Stopped,
                 "concurrent stop calls must converge on the stopped state");
             Ensure(factory.ConnectCount == 2,
                 "stop must cancel the active reconnect without scheduling another dial");

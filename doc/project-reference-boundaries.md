@@ -10,6 +10,7 @@ The policy applies to production projects discovered under `src/`. The current r
 
 - `SharpLink.Abstractions`
 - `SharpLink.Runtime`
+- `SharpLink.Compression.Zstd`
 - `SharpLink.Client`
 - `SharpLink.Server`
 - `SharpLink.Hosting`
@@ -19,7 +20,7 @@ The policy applies to production projects discovered under `src/`. The current r
 
 The registered set is exact, not merely a list of projects that happen to be checked. A future guard must enumerate every `.csproj` matching `scope.production_project_glob` under `scope.production_root`, normalize the repository-relative paths, and require that discovered set to equal the paths in `projects`. An unregistered production project is therefore a policy violation even before its references are evaluated.
 
-This policy does not define `PackageReference` semantics, package dependency closure, test-project topology, or sample/demo topology. Test-originating `ProjectReference` policy was deliberately split from #371 and is tracked in #431. Production projects must not reference projects under `test/`, `samples/`, or other non-canonical project roots.
+This policy does not define `PackageReference` semantics, package dependency closure, test-project topology, or sample/demo topology. See [NuGet package and consumer boundaries](nuget-package-boundaries.md) for the measured package dependency closure and shipped assets. Test-originating `ProjectReference` policy was deliberately split from #371 and is tracked in #431. Production projects must not reference projects under `test/`, `samples/`, or other non-canonical project roots.
 
 ## Canonical graph
 
@@ -28,6 +29,7 @@ An arrow means "the project on the left may reference the project on the right".
 ```mermaid
 graph LR
     Runtime[SharpLink.Runtime] --> Abstractions[SharpLink.Abstractions]
+    Compression[SharpLink.Compression.Zstd] --> Runtime
     Client[SharpLink.Client] --> Runtime
     Client --> Abstractions
     Server[SharpLink.Server] --> Runtime
@@ -41,7 +43,7 @@ graph LR
     Hosting -. temporary exception #337 umbrella .-> Server
 ```
 
-`SharpLink.Abstractions` and `SharpLink.Generator` have no permitted production assembly references. The `Sdk -> Generator` edge is not a runtime/assembly dependency: it must remain an analyzer-only `ProjectReference` with the mode semantics specified below.
+`SharpLink.Abstractions` and `SharpLink.Generator` have no permitted production assembly references. The `Sdk -> Generator` edge is not a runtime/assembly dependency: it must remain an analyzer-only `ProjectReference` edge with the mode semantics specified below.
 
 ## Reference mode semantics
 
@@ -90,6 +92,7 @@ A forbidden reference introduced through an imported `.props` or `.targets` file
 | From | To | Mode | Conditions |
 | --- | --- | --- | --- |
 | `SharpLink.Runtime` | `SharpLink.Abstractions` | assembly | assembly mode semantics |
+| `SharpLink.Compression.Zstd` | `SharpLink.Runtime` | assembly | assembly mode semantics |
 | `SharpLink.Client` | `SharpLink.Runtime` | assembly | assembly mode semantics |
 | `SharpLink.Client` | `SharpLink.Abstractions` | assembly | assembly mode semantics |
 | `SharpLink.Server` | `SharpLink.Runtime` | assembly | assembly mode semantics |
@@ -109,7 +112,7 @@ Because the policy is default-deny, an edge does not need a separate blacklist e
 - `Client -> Server` and `Server -> Client`.
 - `Client -> Hosting`, `Server -> Hosting`, `Runtime -> Client/Server/Hosting`, or `Abstractions ->` any other SharpLink production project.
 - `Serializer.* -> Runtime/Client/Server/Hosting/Sdk/Generator`.
-- production assembly references from or into `SharpLink.Generator`; the only permitted generator edge is `Sdk -> Generator` in analyzer-only mode.
+- production assembly references from or into `SharpLink.Generator`; the only permitted generator edge is `Sdk -> Generator`, in analyzer-only mode.
 - production references to projects under `test/`, `samples/`, demo roots, or any project not named in the policy.
 - any newly-added production `ProjectReference` declaration that is not an exact match for an `allowed_references` entry or an explicit `temporary_exceptions` entry, regardless of its `Condition`.
 - any allowed `from`/`to` pair whose MSBuild metadata does not satisfy the edge's declared `mode`.
@@ -139,6 +142,7 @@ The policy was checked against the production project files on `dev` while defin
 | --- | --- |
 | `SharpLink.Abstractions` | none |
 | `SharpLink.Runtime` | `SharpLink.Abstractions` |
+| `SharpLink.Compression.Zstd` | `SharpLink.Runtime` |
 | `SharpLink.Client` | `SharpLink.Runtime`, `SharpLink.Abstractions` |
 | `SharpLink.Server` | `SharpLink.Runtime`, `SharpLink.Abstractions` |
 | `SharpLink.Hosting` | `SharpLink.Client`, `SharpLink.Server`, `SharpLink.Runtime`, `SharpLink.Abstractions` |
@@ -146,7 +150,7 @@ The policy was checked against the production project files on `dev` while defin
 | `SharpLink.Sdk` | `SharpLink.Abstractions`, `SharpLink.Generator` (analyzer-only; conditioned on `PublishAot != true`) |
 | `SharpLink.Serializer.SharpPack` | `SharpLink.Abstractions` |
 
-Every current production edge is therefore either an allowed edge or one of the two explicit Hosting exceptions. The current set of production `.csproj` files under `src/` also matches the eight paths registered in the YAML. The repository currently has no repository-imported production `ProjectReference` that changes this inventory, but imported declarations and conditions remain in scope for future enforcement.
+Every current production edge is therefore either an allowed edge or one of the two explicit Hosting exceptions. The current set of production `.csproj` files under `src/` also matches the ten paths registered in the YAML. The repository currently has no repository-imported production `ProjectReference` that changes this inventory, but imported declarations and conditions remain in scope for future enforcement.
 
 ## Mechanical interpretation
 

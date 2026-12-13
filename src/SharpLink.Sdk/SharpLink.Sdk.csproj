@@ -1,4 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\SharpLink.Generator\SharpLink.Generator.AnalyzerDependencies.props" />
+
   <ItemGroup>
     <ProjectReference Include="..\SharpLink.Abstractions\SharpLink.Abstractions.csproj" />
     <ProjectReference Include="..\SharpLink.Generator\SharpLink.Generator.csproj"
@@ -10,11 +12,21 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
-    <None Include="..\SharpLink.Generator\bin\$(Configuration)\netstandard2.0\SharpLink.Generator.dll"
+    <None Include="..\SharpLink.Generator\bin\$(Configuration)\netstandard2.0\SharpLink.Generator.dll;@(_SharpLinkAnalyzerDependencyName->'..\SharpLink.Generator\bin\$(Configuration)\netstandard2.0\%(Identity).dll')"
           Pack="true"
           PackagePath="analyzers/dotnet/cs"
           Visible="false" />
-    <None Update="buildTransitive\SharpLink.Sdk.targets"
+    <None Include="@(_SharpLinkAnalyzerNoticePackage->'..\SharpLink.Generator\bin\$(Configuration)\netstandard2.0\analyzer-notices\%(Identity)-THIRD-PARTY-NOTICES.TXT')"
+          Pack="true"
+          PackagePath="notices/SharpLink.Generator/"
+          Visible="false" />
+    <None Remove="notices\SharpLink.Generator\MIT-LICENSE.TXT" />
+    <None Include="notices\SharpLink.Generator\MIT-LICENSE.TXT"
+          Pack="true"
+          PackagePath="notices/SharpLink.Generator/MIT-LICENSE.TXT"
+          Visible="false" />
+    <None Remove="buildTransitive\SharpLink.Sdk.targets" />
+    <None Include="buildTransitive\SharpLink.Sdk.targets"
           Pack="true"
           PackagePath="build\SharpLink.Sdk.targets;buildTransitive\SharpLink.Sdk.targets"
           Visible="false" />

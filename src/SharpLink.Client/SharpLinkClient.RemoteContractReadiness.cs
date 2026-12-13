@@ -50,8 +50,8 @@ internal sealed partial class SharpLinkClient
             cancellationToken.ThrowIfCancellationRequested();
             if (Volatile.Read(ref _stopStarted) != 0)
                 throw CreateConnectionClosedException("Client stopped before remote contract readiness was observed.");
-            var readiness = GetReadinessSnapshot();
-            ThrowIfReadinessWaitCannotContinue(readiness.State);
+            var publication = Volatile.Read(ref _readinessPublication);
+            ThrowIfReadinessWaitCannotContinue(publication.Phase);
             var readyConnections = 0;
             var missing = false;
             var bindings = Volatile.Read(ref _remoteContractManifestSnapshot);
@@ -81,8 +81,8 @@ internal sealed partial class SharpLinkClient
                 }
             }
 
-            if (!missing && readyConnections > 0 && readiness.State == SharpLinkConnectionState.Ready &&
-                readyConnections >= readiness.ReadyConnections)
+            if (!missing && readyConnections > 0 && publication.Phase == ClientDialPhase.Ready &&
+                readyConnections >= publication.Facts.ReadyConnections)
                 return;
             await changed.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
         }

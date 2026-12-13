@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Collections.Concurrent;
+using System.Diagnostics.Tracing;
 using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks.Sources;
@@ -10,6 +11,8 @@ namespace SharpLink.UnitTests.Runtime;
 public class ReadOwnershipPipeReaderLifetimeTests
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(5);
+    private const string AllocationProbeVariable = "SHARPLINK_READ_OWNERSHIP_ALLOCATION_PROBE";
+    private const string AllocationDiagnosticVariable = "SHARPLINK_READ_ALLOCATION_DIAGNOSTIC";
 
     [Test]
     [Arguments(false, false)]
@@ -419,18 +422,18 @@ public class ReadOwnershipPipeReaderLifetimeTests
     }
 
     [Test]
-    public void SuccessfulSuspensionsShouldNotAllocateAfterWarmup()
+    [NotInParallel]
+    [Timeout(90_000)]
+    public Task SuccessfulSuspensionsShouldNotAllocateAfterWarmup(CancellationToken cancellationToken)
+        => RunAllocationCase(nameof(SuccessfulSuspensionsShouldNotAllocateAfterWarmup), VerifySuccessfulSuspensions, cancellationToken);
+
+    private static void VerifySuccessfulSuspensions()
     {
         // A single reader, warm same-thread cache, and one outstanding box. This exact zero is
         // a controlled allocation regression, not a promise for bursts or cross-thread reads.
         var fake = new AllocationFreePipeReader();
         var reader = new ReadOwnershipPipeReader(fake);
-        for (var i = 0; i < 1_000; i++)
-            Round();
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var i = 0; i < 10_000; i++)
-            Round();
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        var allocated = MeasureWarmSuspensionsWithoutCollection(Round);
         Ensure(allocated == 0, $"successful suspended read/release must allocate 0 bytes, got {allocated}");
 
         void Round()
@@ -460,7 +463,12 @@ public class ReadOwnershipPipeReaderLifetimeTests
     }
 
     [Test]
-    public void RegisteredConsumerSuspensionsShouldNotAllocateAfterWarmup()
+    [NotInParallel]
+    [Timeout(90_000)]
+    public Task RegisteredConsumerSuspensionsShouldNotAllocateAfterWarmup(CancellationToken cancellationToken)
+        => RunAllocationCase(nameof(RegisteredConsumerSuspensionsShouldNotAllocateAfterWarmup), VerifyRegisteredSuspensions, cancellationToken);
+
+    private static void VerifyRegisteredSuspensions()
     {
         // Only this warm single-thread fixture with a cached callback is required to allocate
         // zero. Late queued registration and multiple simultaneously rented boxes may allocate.
@@ -474,12 +482,7 @@ public class ReadOwnershipPipeReaderLifetimeTests
             reader.AdvanceTo(result.Buffer.End);
             consumed++;
         };
-        for (var i = 0; i < 1_000; i++)
-            Round();
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var i = 0; i < 10_000; i++)
-            Round();
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        var allocated = MeasureWarmSuspensionsWithoutCollection(Round);
         Ensure(consumed == 11_000, "every pending read must invoke its registered consumer exactly once");
         Ensure(allocated == 0, $"suspended reads with a cached consumer must allocate 0 bytes, got {allocated}");
 
@@ -491,6 +494,141 @@ public class ReadOwnershipPipeReaderLifetimeTests
             fake.Publish();
         }
     }
+
+    private static Task RunAllocationCase(string scenario, Action measure, CancellationToken cancellationToken)
+    {
+        var receipt = $"READ_OWNERSHIP_ALLOCATION_ZERO|case={scenario}|runtime={Environment.Version}|concurrentGC=false";
+        var childScenario = Environment.GetEnvironmentVariable(AllocationProbeVariable);
+        if (childScenario is not null)
+        {
+            Ensure(childScenario == scenario, "the allocation child must execute only its selected test");
+            Ensure(GC.GetConfigurationVariables().TryGetValue("ConcurrentGC", out var concurrent) && concurrent is false,
+                "the allocation child must use non-concurrent GC");
+            measure();
+            ReadOwnershipProbeProcess.WriteLine(receipt);
+            return Task.CompletedTask;
+        }
+
+        // Explicit diagnostic mode keeps the measurement and EventPipe markers in
+        // the process the existing phase-attribution tools are collecting.
+        if (Environment.GetEnvironmentVariable(AllocationDiagnosticVariable) == "1")
+        {
+            measure();
+            return Task.CompletedTask;
+        }
+
+        return ReadOwnershipProbeProcess.RequireAsync($"/*/*/ReadOwnershipPipeReaderLifetimeTests/{scenario}",
+            AllocationProbeVariable, scenario, receipt, failureMarker: null, cancellationToken,
+            isolateAllocationCounter: true);
+    }
+
+    // These two NotInParallel fixtures are controlled same-thread allocation
+    // tests, not end-to-end GC-enabled performance evidence. A Gen2 count
+    // check alone does not establish that all collection activity is absent.
+    // Reserve once, fail closed if the region cannot be entered or is broken,
+    // and never retry/select a zero or subtract a counter offset.
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static long MeasureWarmSuspensionsWithoutCollection(Action round)
+    {
+        var diagnostic = Environment.GetEnvironmentVariable(AllocationDiagnosticVariable) == "1";
+        var markers = diagnostic ? ReadAllocationDiagnostic.Log : null;
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+        GC.WaitForPendingFinalizers();
+        Ensure(GC.TryStartNoGCRegion(32L * 1024 * 1024),
+            "the controlled allocation fixture must acquire a no-GC region");
+
+        long allocated;
+        long positiveBytes;
+        try
+        {
+            for (var i = 0; i < 1_000; i++)
+                round();
+
+            // Optional evidence only. Preserve the normal measured operation
+            // count, original counter, exact-zero assertion and no-GC contract.
+            // The no-RPC control and marker allocations are outside that window.
+            long idleThread = 0, idleProcess = 0, processBefore = 0, processAfter = 0;
+            if (markers is not null)
+            {
+                markers.Boundary("idle-start", 0, 0);
+                var idleProcessBefore = GC.GetTotalAllocatedBytes(precise: true);
+                var idleBefore = GC.GetAllocatedBytesForCurrentThread();
+                for (var i = 0; i < 10_000; i++)
+                    GC.KeepAlive(round);
+                idleThread = GC.GetAllocatedBytesForCurrentThread() - idleBefore;
+                idleProcess = GC.GetTotalAllocatedBytes(precise: true) - idleProcessBefore;
+                markers.Boundary("idle-end", idleThread, idleProcess);
+                markers.Boundary("read-start", 0, 0);
+                processBefore = GC.GetTotalAllocatedBytes(precise: true);
+            }
+
+            var gen0 = GC.CollectionCount(0);
+            var gen1 = GC.CollectionCount(1);
+            var gen2 = GC.CollectionCount(2);
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            for (var i = 0; i < 10_000; i++)
+                round();
+            allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            if (markers is not null)
+            {
+                processAfter = GC.GetTotalAllocatedBytes(precise: true);
+                markers.Boundary("read-end", allocated, processAfter - processBefore);
+            }
+
+            // Separate positive control, after the unchanged raw window.
+            // A reservation must not conceal actual managed allocations.
+            var positiveBefore = GC.GetAllocatedBytesForCurrentThread();
+            var positive = AllocateSuspensionControl();
+            positiveBytes = GC.GetAllocatedBytesForCurrentThread() - positiveBefore;
+            GC.KeepAlive(positive);
+            if (markers is not null)
+            {
+                // Large calibration outside both exact read and positive
+                // windows ensures EventPipe can witness a real allocation.
+                markers.Boundary("calibration-start", 0, 0);
+                var calibrationProcessBefore = GC.GetTotalAllocatedBytes(precise: true);
+                var calibrationBefore = GC.GetAllocatedBytesForCurrentThread();
+                GC.KeepAlive(AllocateTraceCalibration());
+                var calibration = GC.GetAllocatedBytesForCurrentThread() - calibrationBefore;
+                var calibrationProcess = GC.GetTotalAllocatedBytes(precise: true) - calibrationProcessBefore;
+                markers.Boundary("calibration-end", calibration, calibrationProcess);
+                Console.WriteLine($"READ_ALLOC_DIAG tid={Environment.CurrentManagedThreadId} " +
+                    $"readThread={allocated} readProcess={processAfter - processBefore} " +
+                    $"idleThread={idleThread} idleProcess={idleProcess} positive={positiveBytes} " +
+                    $"calibration={calibration} calibrationProcess={calibrationProcess}");
+                Ensure(calibration >= 256 * 1024 && calibrationProcess >= 256 * 1024,
+                    "both diagnostic counters must observe the independent calibration allocation");
+            }
+
+            Ensure(GC.CollectionCount(0) == gen0 && GC.CollectionCount(1) == gen1 &&
+                GC.CollectionCount(2) == gen2, "the allocation window must be collection-free");
+        }
+        finally
+        {
+            // EndNoGCRegion also fails if an explicit collection or exhaustion
+            // terminated the reservation. Never accept a disturbed receipt.
+            GC.EndNoGCRegion();
+        }
+
+        Ensure(positiveBytes >= 128, "the independent injected allocation must be visible");
+        return allocated;
+    }
+
+    [EventSource(Name = "SharpLink-ReadAllocationDiagnostic")]
+    private sealed class ReadAllocationDiagnostic : EventSource
+    {
+        internal static readonly ReadAllocationDiagnostic Log = new();
+
+        [Event(1)]
+        public void Boundary(string phase, long threadBytes, long processBytes)
+            => WriteEvent(1, phase, threadBytes, processBytes);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static byte[] AllocateSuspensionControl() => new byte[128];
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static byte[] AllocateTraceCalibration() => new byte[256 * 1024];
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static (ReadOwnershipPipeReader Reader, WeakReference Payload) CompleteSuccess(bool inline, bool synchronousReads)

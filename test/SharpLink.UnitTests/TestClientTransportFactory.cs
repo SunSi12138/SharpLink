@@ -5,6 +5,7 @@ using System.Linq;
 using System.Net;
 using System.Threading;
 using System.Threading.Channels;
+using SharpLink.Client;
 
 namespace SharpLink.UnitTests;
 
@@ -69,6 +70,7 @@ internal sealed class TestTransportConnection : ITransportConnection
     public PipeWriter Output => _output;
     public EndPoint? LocalEndPoint => null;
     public EndPoint? RemoteEndPoint => null;
+    internal Task OutputCompletion => _observeOutputTask;
 
     internal void RunOnNextOutputBufferRequest(Action callback)
         => _output.RunOnNextBufferRequest(callback);
@@ -128,6 +130,43 @@ internal sealed class TestTransportConnection : ITransportConnection
             unchecked((ulong)requestId),
             payload,
             cancellationToken);
+    }
+
+    internal Task InjectInt32ServerStreamItemAsync(ulong requestId, int value)
+    {
+        var payload = new byte[sizeof(ushort) + sizeof(int)];
+        BinaryPrimitives.WriteInt32LittleEndian(payload.AsSpan(sizeof(ushort)), value);
+        return InjectFrameAsync(ProtocolV2FrameType.StreamData, ProtocolV2FrameFlags.None, requestId, payload);
+    }
+
+    internal async Task<SharpLinkClient.PreparedBindingSite> PrepareInvocationRouteAsync(
+        ClientConnection connection, long contractId)
+        => new(await BindInvocationRouteAsync(connection, contractId));
+
+    internal async Task<SharpLinkClient.PreparedRoute> BindInvocationRouteAsync(
+        ClientConnection connection, long contractId, int bindingSlot = 0)
+    {
+        var session = connection.Session;
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var request = new ContractBind(contractId, new RpcHash128(1, 1), default);
+        var preparing = session.PrepareContractBindingAsync(request, guard.Token);
+        var sent = await WaitForSentFrame(ContractBindingWire.Bind).WaitAsync(guard.Token);
+        if (ContractBindingWire.ReadBind(new ReadOnlySequence<byte>(sent.Payload)) != request)
+            throw new InvalidOperationException("The fixture observed a different setup Bind.");
+
+        var ack = new ContractBindAck(ContractBindStatus.Bound, contractId, request.Hash,
+            new VersionSessionAuthority(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()),
+            ContractBindingWire.BindingId(bindingSlot, 1), new VersionTarget(Guid.NewGuid(), 1));
+        using var payload = new PooledByteBufferWriter();
+        ContractBindingWire.WriteAck(payload, ack);
+        await InjectFrameAsync(ContractBindingWire.BindAck, ProtocolV2FrameFlags.None, sent.Header.RequestId,
+            payload.WrittenMemory, guard.Token);
+        var confirmed = await preparing;
+        var route = session.CapturePreparedRoute(contractId);
+        if (confirmed != ack || route.Token != ack.BindingId)
+            throw new InvalidOperationException("The fixture did not establish its ordinary bound route.");
+        await session.FlushSendQueueAsync(guard.Token);
+        return new SharpLinkClient.PreparedRoute(connection, route, confirmed);
     }
 
     public async Task InjectFrameAsync(

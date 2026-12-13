@@ -14,8 +14,8 @@ public class CompressionPersistentDecodeFairLifecycleTests
         await using var harness = await LifecycleHarness.CreateAsync(provider);
         await WaitUntilAsync(() => harness.DecodeWorkerCount == 1, "single fair decode worker started");
 
-        var serviceA = harness.ClientA.Get<IPersistentDecodeReviewService>();
-        var serviceB = harness.ClientB.Get<IPersistentDecodeReviewService>();
+        var serviceA = await harness.ClientA.PrepareTestServiceAsync<IPersistentDecodeReviewService>();
+        var serviceB = await harness.ClientB.PrepareTestServiceAsync<IPersistentDecodeReviewService>();
         using var cancellation = new CancellationTokenSource();
         var a1 = serviceA.MeasureAsync(CreateLargePayload(0x61), cancellation.Token).AsTask();
         await provider.WaitForStartedCountAsync(1);
@@ -57,8 +57,8 @@ public class CompressionPersistentDecodeFairLifecycleTests
         await using var harness = await LifecycleHarness.CreateAsync(provider);
         await WaitUntilAsync(() => harness.DecodeWorkerCount == 1, "single fair decode worker started");
 
-        var serviceA = harness.ClientA.Get<IPersistentDecodeReviewService>();
-        var serviceB = harness.ClientB.Get<IPersistentDecodeReviewService>();
+        var serviceA = await harness.ClientA.PrepareTestServiceAsync<IPersistentDecodeReviewService>();
+        var serviceB = await harness.ClientB.PrepareTestServiceAsync<IPersistentDecodeReviewService>();
         using var cancellation = new CancellationTokenSource();
         var a1 = serviceA.MeasureAsync(CreateLargePayload(0x71), cancellation.Token).AsTask();
         await provider.WaitForStartedCountAsync(1);
@@ -197,7 +197,7 @@ public class CompressionPersistentDecodeFairLifecycleTests
                     options.FlowControl.MaxDecodedBytesInFlightPerServer = 32L * 1024 * 1024;
                     options.Compression.Providers.Add(serverProvider);
                 })
-                .UseTcp(0, IPAddress.Loopback.ToString());
+                .UseTcp(0, IPAddress.Loopback);
             var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
             var server = serverBuilder.Build();
             var serverTask = RunServerAsync(server, serverCts.Token);

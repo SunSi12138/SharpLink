@@ -7,7 +7,23 @@
 - NuGet 包版本由 `VersionPrefix` 和可选的 `VersionSuffix` 组成。稳定版不设置后缀；预发布版本可使用例如 `rc7` 的后缀。
 - `AssemblyVersion` 与 `FileVersion` 始终使用四段纯数字；预发布后缀只进入包版本和 `InformationalVersion`。
 - 冻结前更新 `CHANGELOG.md`、包引用示例和迁移说明。公开 API、Protocol v2、生成代码、契约 Manifest 或默认行为的变化必须明确标注兼容性。
-- `2.0.0` 发布后保留其公开 API 包作为后续 `PackageValidationBaselineVersion`；不在补丁版本中进行破坏性 API 或 wire 变更。
+- `2.0.0` 公开 API 基线是 2.x 历史基线；3.0 是破坏性 major 升级，不以保持 2.0.3 API/二进制兼容为门禁。发布包 API 对照用于审阅和迁移证据，不代表无破坏变更承诺。补丁版本仍不得进行破坏性 API 或 wire 变更。
+- 3.0 的 Generated ABI 为 API 5 / 精确 identity `sharplink-3.0-api5-prepared-contract-v1`，网络为 Protocol v2 minor/floor 5/5；两条版本轴分别验收。以 2.0.3 为唯一正式基线，未发布的草案不占用版本号。清理旧生成物，用相同的 SDK 重新生成并一并更换客户端、服务端和插件。
+- `eng/verify-protocol-v2-cross-version.sh` 保留历史路径，但实际验收同一批当前 NuGet 包的双进程互操作，不是真实 2.0.3 ↔ 3.0 矩阵。必须保留当前包成功路径及不兼容 minor、required capability、ABI identity、契约 hash 的拒绝测试；不自行扩大跨 major 成功互操作承诺。测试存在或文档列出范围不等于最终候选已经通过。
+- 另用 [实包边界验收](../test/fixtures/protocol-v2-cross-version/README.md) 的 `eng/verify-package-pairs.py` 逐批校验两套独立本地包：两组同版成功、两组混版在连接阶段拒绝、旧生成物被新运行时拒绝。发布前对冻结批次原始包及其清单预检，不新增 RC 签名前置要求；NuGet 仓库签名会改变包字节，发布后用独立清单复核，不能复用发布前哈希。
+- Release Gate 的 `pack` 任务还使用同批 NuGet 包，在 Linux JIT 的两个独立进程之间执行一次真实热换代。新旧服务实现分开构建；同一物理连接上，原代理恢复后调用新实现，已开始的请求由旧实现完成。应用释放 R1 后，检查其程序集及可收集加载上下文已经回收，新实现和无关 RPC 仍可调用。运行证据在 `packaged-coordination` 工件中；此项是功能门禁，不计入换代延迟或 NativeAOT 动态加载验收。
+
+## 复核同批构建出处
+
+先核对 Release Gate 的运行编号、尝试次数、冻结提交和工件摘要。下载同次成功的 `nuget-packages` 与 `packed-assembly-origin-<SHA>`，分别解出包目录和 `pack-origin.zip`，再将后者解压到空目录。内含编译时的 17 份原始 DLL（保留 `src/.../bin/Release` 路径）、16 个包文件的 `packages.sha256` 及 `provenance.json`。不要把包内 DLL 解到构建目录，也不要重新编译产品替代原件。
+
+在同一提交只构建核对工具后执行以下命令，输出目录须为新路径。实包 ALC 检查也用同一包目录，不另打包。
+
+```bash
+dotnet build eng/SharpLink.PublicApi/SharpLink.PublicApi.csproj -c Release
+python3 eng/verify-public-api.py "$packages" --audit-hashes "$origin/packages.sha256" \
+  --commit "$sha" --build-root "$origin" --output "$audit"
+```
 
 ## 本地冻结门禁
 
@@ -18,9 +34,42 @@
 3. 打包全部八个 NuGet 包并确认：版本一致、依赖版本正确、仓库提交正确、主程序集具有 XML 文档、符号包具有 portable PDB、SDK 包具有 Generator。
 4. 使用空 NuGet 缓存执行 `SharpLink.PackageSmoke`，避免项目引用或开发机缓存掩盖缺包。
 5. 在支持的平台执行独立进程 SharedMemory NativeAOT smoke；其余平台由 Release Gate 矩阵完成。
-6. 在 GitHub Actions 上启动 10 分钟 release soak（TCP / SharedMemory 并行）；本地不运行长稳。2026-10-03 发布负责人明确要求约 10 分钟：release soak 默认由 5 小时改为 10 分钟，同次发布验收的 Generated ABI Dynamic-module Churn 由 2 小时改为 10 分钟；日常定时 ABI 长稳仍为 2 小时。release soak 检查点由每 30 分钟改为每 2 分钟，以覆盖缩短后的窗口；并发、重启间隔、故障注入、恢复与资源归零检查保持。最终报告必须记录实际时长与精确 SHA；ABI 每轮完整执行，末轮可能使实际时长超过 10 分钟，额外时间取决于完整末轮。缩短观察窗口不代表已验证 5 小时稳定性。发布前等待当前必需长稳正常结束并通过，已经观察到的非注入错误、崩溃、恢复超时或资源泄漏仍须先处理。2.0.0 当时获批的 5 小时异步验收例外只属于该历史版本，不自动沿用到后续发布。
-7. 在同一精确提交执行 [最终性能矩阵](performance.md)，保存原始 JSON 和环境快照，只把可复现汇总写入仓库。
+   - 发布门禁还直接运行以实际包发布的 NativeAOT 消费者：三个桌面平台验证 TCP，Linux 加验 SharedMemory。两端清单必须与同一条认证连接的本地注册一致；静态代理须在正常拒绝动态注册后继续可用。运行记录保留在各平台的 `packaged-trim` 工件中。
+6. 3.0 正式长稳只在 GitHub Actions 托管 Linux 上运行。对同一冻结 SHA 手动运行 [Nightly Regression](../.github/workflows/nightly.yml)，同时设置 `release_soak: true` 和 `release_soak_1h: true`，核对三份工件中的提交和实际时长：
+   - TCP 和 SharedMemory 并行各跑 60 分钟，每 2 分钟记录检查点。核对 `release-soak-60m-<transport>-<sha>` 中 `release-60m-<transport>.json` 的 `Commit`、`DurationSeconds`（3600）、`ActualElapsedSeconds`、`IsFinal`、`Status` 和 `ExitCode`；检查滚动重启、恢复和资源归零，不能以中途检查点代替最终报告。
+   - 并行的 `generated-abi-dynamic-module-soak` 以 3600 秒为目标，每轮完整执行。核对 `summary.txt` 中的 `commit`、`duration_seconds`（至少 3600）及 `rounds`（至少一轮）。
+   - Nightly 还会启动常规性能烟测和分配趋势，单独报告，不把它们当作下面的完整性能验收。[Release Gate](../.github/workflows/release-gate.yml) 的 120 秒 SharedMemory 烟测也不能抵销这两项长稳。
+
+   两个开关默认均关闭。只打开 `release_soak` 时仍为 10 分钟（ABI 600 秒），不替代 3.0 正式长稳；只打开 `release_soak_1h` 不生效，仍与日常定时任务一样运行两小时常规长稳。发布前等待三项全部通过；非注入错误、崩溃、恢复超时或资源泄漏须先处理。2.0.0 的异步验收例外不沿用。
+7. 在同一精确提交执行下述 [3.0 完整性能验证](#30-完整性能验证)，保存原始 JSON 和环境快照，只把可复现汇总写入仓库。[历史成绩页](performance.md) 不能代替当前候选的验证。
 8. 执行传递依赖漏洞和弃用扫描；高危漏洞或运行时可达的中危漏洞必须在发布前解决。
+
+### 3.0 完整性能验证
+
+[功能组合 smoke](../eng/perf/README.md#功能组合首批可执行-smoke) 与下面的正式性能矩阵、分配门独立；不能作为冻结候选的完整组合验收。
+
+实际执行入口是 [`eng/run-performance-matrix.sh`](../eng/run-performance-matrix.sh)。其默认 tier 为 `smoke`、默认 runtime 为 `jit`，不能省略配置后把结果称为完整 JIT/NativeAOT 矩阵。完整候选在支持的平台使用：
+
+```bash
+performance_root="$PWD/artifacts/performance/3.0/$(git rev-parse HEAD)"
+mkdir -p "$performance_root"
+performance_attempt="$(mktemp -d "$performance_root/attempt.XXXXXX")"
+SHARPLINK_MATRIX_TIER=full \
+SHARPLINK_MATRIX_RUNTIMES=jit,aot \
+SHARPLINK_MATRIX_REPETITIONS=5 \
+SHARPLINK_MATRIX_OUTPUT="$performance_attempt" \
+bash eng/run-performance-matrix.sh
+```
+
+每次尝试均创建新的 attempt 目录，分片也使用各自独立的新目录。脚本会删除同名旧报告并复用 AOT 输出，不能通过复用旧路径补跑来覆盖先前失败或样本。
+
+`full` 当前包含五种传输（Windows 默认排除 UDS）、三种 profile、六种 Unary payload、五轮重复及 pool 1/1、1/4（AnonymousPipe 仅 1/1）。默认并发为 1/8/32/128/256/512，64 KiB payload 降至 1/8/32/128、1 MiB 降至 1/8/32；固定队列 OneWay 为 c1，多生产者背压单列且仅在 JIT 执行。另有 yield/delay 和 `streams --operation all --stream-size 256`。预热 5 秒、测量 20 秒；以脚本的实际参数和报告内容为准，报告文件数不等于测试 cell 数。
+
+可按传输、profile、runtime、workload 分片执行，但须在运行前记录完整预期覆盖表，保留每个分片的配置和失败结果，并核对合并后的缺失、重复、跳过及平台限制。降低重复数、缩小 payload/并发或只运行 smoke 不能作为完整矩阵交付。[Performance Matrix Smoke 工作流](../.github/workflows/performance-evidence.yml) 是正确性导向的短验证，不是正式完整性能验收。
+
+每份证据绑定干净 source SHA、实际 DLL/NativeAOT 可执行文件哈希、SDK/runtime、OS/架构/CPU及全部 workload 参数。版本对照应预先固定 baseline/candidate 和判据，在相同机器、配置与负载下交替执行，保留全部样本；环境或工具版本不匹配的实验不得重标成发布证据。现有 allocation、采样准确性与扰动门槛独立保留，不因完整矩阵运行成功而视作已通过；统计上未发现显著差异也不等于已证明等价。
+
+OneWay 矩阵记录的是有界本地发送接受，不是接收端业务完成；需要接收端吞吐结论时必须另有业务完成计数和排空证据。#732 方法事实、#775 冷维护等具体改动还需各自的生命周期、生成代码尺寸和匹配性能证据，不能用通用矩阵替代。下述 2.0.3 有限例外不适用于 3.0；本节描述执行与证据要求，不宣称当前 3.0 候选已通过。
 
 ### 仅限 2.0.3 的性能验收例外
 

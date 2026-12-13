@@ -1,11 +1,18 @@
 namespace SharpLink.Client;
 
-internal sealed partial class SharpLinkClient
+internal sealed partial class SharpLinkClient :
+    ISharpLinkClientInterceptorReplacementControl,
+    ISharpLinkTypedInterceptorRegistryProvider
 {
     // Test-only handshake used to order lifecycle races without relying on lock waiter fairness.
     private Action? _replacementStateGateEnteredForTesting = null;
 
-    public void ReplaceInterceptors(IEnumerable<ISharpLinkClientInterceptor> interceptors)
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientInterceptorReplacementControl.TryReplaceInterceptors(
+        IEnumerable<ISharpLinkClientInterceptor> interceptors)
+        => TryReplaceInterceptorsCore(interceptors);
+
+    private SharpLinkRuntimeConfigurationUpdateResult TryReplaceInterceptorsCore(
+        IEnumerable<ISharpLinkClientInterceptor> interceptors)
     {
         var candidate = ClientInterceptorGeneration.Create(CreateInterceptorSnapshot(interceptors));
         lock (_stateGate)
@@ -13,17 +20,20 @@ internal sealed partial class SharpLinkClient
             Volatile.Read(ref _replacementStateGateEnteredForTesting)?.Invoke();
             lock (_readinessGate)
             {
-                var state = State;
+                var state = DialPhase;
+                var lifecycle = LifecycleState;
+                // An explicitly failed first dial did not start the local lifecycle. Keep the original
+                // replacement boundary there; a Running client's transient reconnect fault is different.
                 if (Volatile.Read(ref _stopStarted) != 0 ||
-                    state is SharpLinkConnectionState.Draining or
-                        SharpLinkConnectionState.Stopped or
-                        SharpLinkConnectionState.Faulted)
+                    lifecycle is SharpLinkClientLifecycleState.Draining or
+                        SharpLinkClientLifecycleState.Stopped or SharpLinkClientLifecycleState.Faulted ||
+                    (lifecycle == SharpLinkClientLifecycleState.Created && state == ClientDialPhase.Faulted))
                 {
-                    throw new InvalidOperationException(
-                        $"Client state '{state}' does not accept runtime interceptor replacement.");
+                    return LifecycleClosed($"Client state '{state}' does not accept runtime interceptor replacement.");
                 }
 
                 Volatile.Write(ref _clientInterceptorGeneration, candidate);
+                return SharpLinkRuntimeConfigurationUpdateResult.Success();
             }
         }
     }

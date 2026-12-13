@@ -23,14 +23,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-GENERATOR="$ROOT/src/SharpLink.Generator/bin/Release/netstandard2.0/SharpLink.Generator.dll"
-if [[ ! -f "$GENERATOR" ]]; then
-  dotnet build "$ROOT/src/SharpLink.Generator/SharpLink.Generator.csproj" \
-    -c Release \
-    /p:PublishTrimmed=false \
-    /p:TrimMode=partial \
-    -v minimal
-fi
+# Build the analyzer and its current private dependency set, even if an earlier
+# run left the main analyzer DLL behind.
+dotnet build "$ROOT/src/SharpLink.Generator/SharpLink.Generator.csproj" \
+  -c Release \
+  /p:PublishTrimmed=false \
+  /p:TrimMode=partial \
+  -v minimal
 
 mkdir -p "$WORK"
 
@@ -71,21 +70,8 @@ public static class Program
 
     public static void Main()
     {
-        if (!SharpLinkGeneratedUnsafeBlitCatalog.TryGet(
-                typeof(GeneratedTrimPayload),
-                out var requirement))
-        {
-            throw new InvalidOperationException(
-                "ProjectReference trim smoke did not receive generated UnsafeBlit ABI metadata.");
-        }
-
-        if (requirement.NativePointerWidth != IntPtr.Size)
-        {
-            throw new InvalidOperationException(
-                $"Generated UnsafeBlit ABI pointer width {requirement.NativePointerWidth} " +
-                $"does not match runtime width {IntPtr.Size}.");
-        }
-
+        // The generated owner-local factory carries and validates the ABI requirement.
+        // No process-global Type catalog is needed by generated consumers.
         using var context = new SharpLinkRuntimeContextBuilder().Build();
         var codec = context.Codecs.GetCodec<GeneratedTrimPayload>();
 
@@ -146,10 +132,12 @@ run_trim_mode() {
     <IsPackable>false</IsPackable>
   </PropertyGroup>
 
+  <Import Project="../../../../src/SharpLink.Generator/SharpLink.Generator.AnalyzerDependencies.props" />
+
   <ItemGroup>
     <ProjectReference Include="../../../../src/SharpLink.Abstractions/SharpLink.Abstractions.csproj" />
     <ProjectReference Include="../../../../src/SharpLink.Runtime/SharpLink.Runtime.csproj" />
-    <Analyzer Include="../../../../src/SharpLink.Generator/bin/Release/netstandard2.0/SharpLink.Generator.dll" />
+    <Analyzer Include="../../../../src/SharpLink.Generator/bin/Release/netstandard2.0/SharpLink.Generator.dll;@(_SharpLinkAnalyzerDependencyName->'../../../../src/SharpLink.Generator/bin/Release/netstandard2.0/%(Identity).dll')" />
   </ItemGroup>
 </Project>
 XML
@@ -173,6 +161,7 @@ XML
 }
 
 run_trim_mode full
+run_trim_mode partial
 
 trap - EXIT
 rm -rf "$OUTPUT"

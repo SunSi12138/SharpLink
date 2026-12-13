@@ -5,7 +5,7 @@ namespace SharpLink.Generator;
 /// compile-time contract diagnostics.
 /// </summary>
 [Generator]
-public partial class RpcGenerator : IIncrementalGenerator
+public sealed partial class RpcGenerator : IIncrementalGenerator
 {
     private static readonly CultureInfo InvariantCulture = CultureInfo.InvariantCulture;
     private static readonly SymbolDisplayFormat FullyQualifiedNullableFormat =
@@ -41,7 +41,7 @@ public partial class RpcGenerator : IIncrementalGenerator
 
         var services = context.SyntaxProvider.ForAttributeWithMetadataName(
                 RpcServiceAttributeMetadataName,
-                static (node, _) => node is ClassDeclarationSyntax,
+                static (node, _) => node is ClassDeclarationSyntax or RecordDeclarationSyntax,
                 static (attributeContext, ct) => GetServiceModelOrNull(attributeContext, ct))
             .Where(m => m != null);
         var unions = context.SyntaxProvider.ForAttributeWithMetadataName(
@@ -51,7 +51,7 @@ public partial class RpcGenerator : IIncrementalGenerator
             .Where(static model => model is not null);
         var serviceDiagnostics = context.SyntaxProvider.ForAttributeWithMetadataName(
                 RpcServiceAttributeMetadataName,
-                static (node, _) => node is ClassDeclarationSyntax,
+                static (node, _) => node is ClassDeclarationSyntax or RecordDeclarationSyntax,
                 static (attributeContext, ct) => GetRpcServiceDiagnosticOrNull(attributeContext, ct))
             .Where(static diagnostic => diagnostic is not null);
         var staticRouteConflicts = context.CompilationProvider.Select(static (compilation, ct) =>
@@ -119,6 +119,8 @@ public partial class RpcGenerator : IIncrementalGenerator
                     InvalidRpcMethodKind.ContractMember => UnsupportedContractMemberRule,
                     InvalidRpcMethodKind.OnewayReturn => InvalidOnewayReturnRule,
                     InvalidRpcMethodKind.InheritedSignatureConflict => ConflictingInheritedRpcSignatureRule,
+                    InvalidRpcMethodKind.UnaryRequestProjection => InvalidUnaryRequestProjectionRule,
+                    InvalidRpcMethodKind.WireOverloadCollision => ConflictingWireOverloadsRule,
                     _ => InvalidReturnTypeRule
                 };
                 var diagnostic = Diagnostic.Create(
@@ -323,12 +325,6 @@ public partial class RpcGenerator : IIncrementalGenerator
                     SourceText.From(GenerateCodecs(result.Codecs, result.ContractCodecs, result.DtoAnalysis), Encoding.UTF8));
             }
 
-            if (!result.UnsafeBlitRequirements.IsDefaultOrEmpty)
-            {
-                spc.AddSource(
-                    "SharpLink.GeneratedUnsafeBlitRequirements.g.cs",
-                    SourceText.From(GenerateUnsafeBlitRequirements(result.UnsafeBlitRequirements), Encoding.UTF8));
-            }
         });
 
         context.RegisterSourceOutput(sharpPackIntegration, static (spc, result) =>

@@ -31,7 +31,7 @@ public sealed class SharpLinkMultiClusterMutationConcurrencyTests : SharpLinkMul
             "Connecting rejection must release the unbuilt candidate resources");
         await client.StopAsync();
         await EnsureThrows<OperationCanceledException>(async () => await connecting);
-        Ensure(client.State == SharpLinkMultiClusterState.Stopped,
+        Ensure(client.LifecycleState == SharpLinkClientLifecycleState.Stopped,
             "the rejected mutation must not interfere with coordinator shutdown");
     }
 
@@ -86,8 +86,8 @@ public sealed class SharpLinkMultiClusterMutationConcurrencyTests : SharpLinkMul
             child => child.UseTransport(new TestClientTransportFactory()),
             slot => slot.AllowDynamicContracts = true);
 
-        Ensure(client.GetClusterState("first") == SharpLinkConnectionState.Created &&
-               client.GetClusterState("second") == SharpLinkConnectionState.Created,
+        Ensure(client.GetClusterRuntimeState("first") == SharpLinkClusterState.Inactive &&
+               client.GetClusterRuntimeState("second") == SharpLinkClusterState.Inactive,
             "application logger failures must not change mutation results or strand the semaphore");
     }
 
@@ -151,11 +151,11 @@ public sealed class SharpLinkMultiClusterMutationConcurrencyTests : SharpLinkMul
     }
 
     [Test]
-    [Arguments(SharpLinkMultiClusterState.Draining)]
-    [Arguments(SharpLinkMultiClusterState.Stopped)]
-    [Arguments(SharpLinkMultiClusterState.Faulted)]
+    [Arguments((int)CoordinatorConnectionPhase.Draining)]
+    [Arguments((int)CoordinatorConnectionPhase.Stopped)]
+    [Arguments((int)CoordinatorConnectionPhase.Faulted)]
     public async Task TerminalCoordinatorStateShouldRejectRuntimeMutation(
-        SharpLinkMultiClusterState terminalState)
+        int terminalState)
     {
         var rejectedTransport = new ControlledMutationTransportFactory();
         await using var client = CreateDynamicBuilder()
@@ -164,7 +164,7 @@ public sealed class SharpLinkMultiClusterMutationConcurrencyTests : SharpLinkMul
             .Build();
         typeof(SharpLinkMultiClusterClient)
             .GetField("_state", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .SetValue(client, (int)terminalState);
+            .SetValue(client, terminalState);
 
         var result = await AddClusterWithFixedDiscoveryAsync(client,
             "candidate",
@@ -208,7 +208,7 @@ public sealed class SharpLinkMultiClusterMutationConcurrencyTests : SharpLinkMul
             "pre-publication cancellation must stop and dispose the started candidate runtime");
         await EnsureThrows<ArgumentException>(() =>
         {
-            _ = client.GetClusterState("candidate");
+            _ = client.GetClusterRuntimeState("candidate");
             return Task.CompletedTask;
         });
         Ensure(client.GetClusterReadiness("bootstrap") == SharpLinkReadinessState.Ready,
@@ -241,7 +241,7 @@ public sealed class SharpLinkMultiClusterMutationConcurrencyTests : SharpLinkMul
             "the prepared Created candidate must be disposed without connecting");
         await EnsureThrows<ArgumentException>(() =>
         {
-            _ = client.GetClusterState("candidate");
+            _ = client.GetClusterRuntimeState("candidate");
             return Task.CompletedTask;
         });
     }
@@ -272,7 +272,7 @@ public sealed class SharpLinkMultiClusterMutationConcurrencyTests : SharpLinkMul
         Ensure(candidateTransport.ConnectCount == 0 && candidateTransport.DisposeCount == 1,
             "the cancelled replacement candidate must be disposed without connecting");
         Ensure(oldTransport.DisposeCount == 0 &&
-               client.GetClusterState("dynamic") == SharpLinkConnectionState.Created,
+               client.GetClusterRuntimeState("dynamic") == SharpLinkClusterState.Inactive,
             "replacement cancellation must keep the old slot published and owned by the coordinator");
     }
 }

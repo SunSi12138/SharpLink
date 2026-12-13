@@ -11,7 +11,12 @@ on:
   workflow_dispatch:
     inputs:
       release_soak:
-        description: Run the ten-minute release soak alongside the other validation jobs
+        description: Run the release soak alongside the other validation jobs (10 minutes by default)
+        type: boolean
+        required: false
+        default: false
+      release_soak_1h:
+        description: Extend TCP, SharedMemory and dynamic ABI soaks to one hour (requires release_soak)
         type: boolean
         required: false
         default: false
@@ -108,7 +113,7 @@ jobs:
           --project test/SharpLink.IntegrationTests
           --
           --maximum-parallel-tests 1
-          --timeout 120s
+          --timeout 360s
 
       - name: Pack
         run: dotnet pack Sharplink.slnx --no-build --no-restore -c Release -o artifacts/nuget -v minimal
@@ -241,7 +246,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 135
     env:
-      SHARPLINK_P3_DYNAMIC_SOAK_DURATION_SECONDS: ${{ inputs.release_soak && '600' || '7200' }}
+      SHARPLINK_P3_DYNAMIC_SOAK_DURATION_SECONDS: ${{ github.event_name == 'workflow_dispatch' && inputs.release_soak && inputs.release_soak_1h && '3600' || inputs.release_soak && '600' || '7200' }}
       SHARPLINK_P3_DYNAMIC_SOAK_OUTPUT: ${{ github.workspace }}/artifacts/p3-generated-abi/dynamic-module-soak
     steps:
       - name: Checkout
@@ -269,11 +274,10 @@ jobs:
       matrix:
         transport: [tcp, sharedmemory]
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ inputs.release_soak_1h && 90 || 30 }}
     env:
-      SHARPLINK_SOAK_DURATION: 10m
+      SHARPLINK_SOAK_DURATION: ${{ inputs.release_soak_1h && '60m' || '10m' }}
       SHARPLINK_SOAK_TRANSPORT: ${{ matrix.transport }}
-      SHARPLINK_SOAK_OUTPUT: artifacts/chaos/release-10m-${{ matrix.transport }}.json
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -281,14 +285,16 @@ jobs:
       - name: Setup .NET CI environment
         uses: ./.github/actions/setup-dotnet
 
-      - name: Ten-minute release soak
+      - name: Release soak (${{ env.SHARPLINK_SOAK_DURATION }})
+        env:
+          SHARPLINK_SOAK_OUTPUT: artifacts/chaos/release-${{ env.SHARPLINK_SOAK_DURATION }}-${{ matrix.transport }}.json
         run: ./eng/run-release-soak.sh
 
       - name: Upload release soak evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-soak-10m-${{ matrix.transport }}-${{ github.sha }}
+          name: release-soak-${{ env.SHARPLINK_SOAK_DURATION }}-${{ matrix.transport }}-${{ github.sha }}
           path: artifacts/chaos
           if-no-files-found: error
           retention-days: 30

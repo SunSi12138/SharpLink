@@ -9,6 +9,7 @@ public static class SharpLinkServerConnectionAdmissionExtensions
     /// keep their current lifecycle and are never closed or cancelled solely because a target
     /// was reduced.
     /// </summary>
+    /// <remarks>Compatibility adapter. Use the typed Try update for expected runtime rejection.</remarks>
     /// <param name="server">The server whose pre-session admission targets are updated.</param>
     /// <param name="configure">
     /// Builds the complete desired connection-admission configuration before publication.
@@ -21,19 +22,11 @@ public static class SharpLinkServerConnectionAdmissionExtensions
         this ISharpLinkServer server,
         Action<SharpLinkConnectionAdmissionOptions> configure)
     {
-        ArgumentNullException.ThrowIfNull(server);
-        ArgumentNullException.ThrowIfNull(configure);
-        if (server is not ISharpLinkConnectionAdmissionRuntimeControl runtimeControl)
-        {
-            throw new NotSupportedException(
-                "This ISharpLinkServer implementation does not support runtime connection admission.");
-        }
-
-        runtimeControl.UpdateConnectionAdmission(configure);
+        var result = SharpLinkServerRuntimeConfigurationExtensions.TryUpdateConnectionAdmission(server, configure);
+        if (result.Succeeded)
+            return;
+        if (result.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation)
+            throw new NotSupportedException(result.Message);
+        throw new InvalidOperationException(result.Message ?? "Connection admission publication was rejected.");
     }
-}
-
-internal interface ISharpLinkConnectionAdmissionRuntimeControl
-{
-    void UpdateConnectionAdmission(Action<SharpLinkConnectionAdmissionOptions> configure);
 }

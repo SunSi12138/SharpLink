@@ -1,147 +1,216 @@
+using System.Runtime.CompilerServices;
+
 namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
 {
     private ValueTask InvokeServiceAsync(
-        ServiceRegistration registration,
         ServerConnectionState connection,
         RpcSession session,
-        long methodId,
+        PreparedMethodFacts facts,
+        ServerPreparedBindings.Use binding,
+        ServerCallCancellationState? callState,
         long requestId,
         ReadOnlySequence<byte> arguments,
         IRpcByteBufferWriter? output,
         CancellationToken cancellationToken,
-        SharpLinkCallContextSnapshot context)
+        SharpLinkCallContextSnapshot? context,
+        RpcDeadline deadline = default, SharpLinkMetadata? metadata = null)
+        => InvokeServiceWithResponseHandoffAsync(connection, session, facts, binding, callState, requestId,
+            arguments, output, cancellationToken, context, out _, allowMetricsHandoff: false, deadline, metadata);
+
+    private ValueTask InvokeServiceWithResponseHandoffAsync(
+        ServerConnectionState connection,
+        RpcSession session,
+        PreparedMethodFacts facts,
+        ServerPreparedBindings.Use binding,
+        ServerCallCancellationState? callState,
+        long requestId,
+        ReadOnlySequence<byte> arguments,
+        IRpcByteBufferWriter? output,
+        CancellationToken cancellationToken,
+        SharpLinkCallContextSnapshot? context,
+        out ServiceInvocationHandoff handoff,
+        bool allowMetricsHandoff,
+        RpcDeadline deadline = default, SharpLinkMetadata? metadata = null,
+        bool allowScopedContinuation = false, bool allowRuntimeScopedContinuation = false)
     {
-        if (registration.TryGetStaticSingleton(
-                connection.GeneratedBridge,
-                requestId,
-                out var singleton))
+        handoff = default;
+        var methodDescriptor = facts.Descriptor;
+        var authentication = context is null ? connection.AuthenticationContext : context.Authentication;
+        if (authentication?.IsExpired() == true)
         {
-            return InvokeServiceTrackedAsync(
-                registration.Stub,
-                singleton,
-                session,
-                connection.GeneratedBridge,
-                methodId,
-                requestId,
-                arguments,
-                output,
-                cancellationToken,
-                context);
+            // A valid connection can outlive its credential. A request already
+            // expired here must not resolve a service factory or create a scope.
+            var error = CreateExpiredAuthenticationError();
+            var rejectedTelemetry = StartServerTelemetryCall(
+                methodDescriptor, requestId, binding.GetMetricIdentity(facts.ExecutorSlot));
+            rejectedTelemetry.Complete(error);
+            return ValueTask.FromException(error);
         }
 
-        var isStream = false;
-        var hasRequestStreams = false;
-        RpcMethodDescriptor? methodDescriptor = null;
-        if (registration.HasModule)
+        var oneWayInput = methodDescriptor.Kind == RpcMethodKind.OneWay && methodDescriptor.HasClientStreams;
+        var isStream = oneWayInput || methodDescriptor.Kind is RpcMethodKind.ClientStreaming or
+            RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming;
+        if (!binding.TryEnterExecution(isStream, out var registration, out var executionLease))
         {
-            var descriptor = GetMethodDescriptor(registration.Stub, methodId);
-            methodDescriptor = descriptor;
-            isStream = descriptor.Kind is RpcMethodKind.ClientStreaming or
-                RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming;
-            hasRequestStreams = descriptor.Kind is RpcMethodKind.ClientStreaming or
-                RpcMethodKind.DuplexStreaming;
+            var error = PreparedBindingRetiredError();
+            var rejectedTelemetry = StartServerTelemetryCall(
+                methodDescriptor, requestId, binding.GetMetricIdentity(facts.ExecutorSlot));
+            rejectedTelemetry.Complete(error);
+            return ValueTask.FromException(error);
+        }
+        if (executionLease.IsAcquired)
+        {
+            if (callState is null)
+            {
+                executionLease.Dispose();
+                throw new InvalidOperationException("A dynamic call needs a physical owner.");
+            }
+            callState.AttachExecutionLease(executionLease);
         }
 
-        SharpLinkDynamicModuleLease dynamicSingletonLease = default;
+        var invocationMethod = CaptureTypedInvocation(in facts, registration, out var execute);
+        if (registration.TryGetStaticSingleton(connection.GeneratedBridge, requestId, out var singleton, context))
+            return InvokeServiceTrackedAsync(execute, singleton, session, connection.GeneratedBridge,
+                requestId, arguments, output, cancellationToken, context, invocationMethod, out handoff.DeferredMetrics,
+                allowMetricsHandoff && output is not null && methodDescriptor.Kind == RpcMethodKind.Unary &&
+                    context is not SharpLinkServerInvocationContext,
+                context is not null ? default : facts.UsesCallContextValue || invocationMethod.TypedInterceptors is not null
+                    ? new RpcGeneratedEntryDeadline(new SharpLinkCallContextValue(session.Id, authentication,
+                        metadata, deadline, _runtimeContext.TimeProvider))
+                    : new RpcGeneratedEntryDeadline(deadline, _runtimeContext.TimeProvider));
+
+        ArgumentNullException.ThrowIfNull(context);
+        // Two-way typed inputs are finished at the invocation boundary for both
+        // static and dynamic services. OneWay retains its existing physical join.
+        var hasRequestStreams = registration.HasModule && oneWayInput;
+        var inputDrain = registration.HasModule && oneWayInput
+            ? session.StreamManager.CaptureInputStreamDrain(requestId, methodDescriptor.ClientStreamCount)
+            : default;
+
         try
         {
-            if (registration.TryAcquireDynamicSingleton(
-                    isStream,
+            if (registration.TryGetAdmittedDynamicSingleton(
                     connection.GeneratedBridge,
                     requestId,
-                    out var dynamicSingleton,
-                    out dynamicSingletonLease))
+                    out var dynamicSingleton, context))
             {
                 var invocation = InvokeServiceTrackedAsync(
-                    registration.Stub,
+                    execute,
                     dynamicSingleton,
                     session,
                     connection.GeneratedBridge,
-                    methodId,
                     requestId,
                     arguments,
                     output,
                     cancellationToken,
                     context,
-                    methodDescriptor);
-                return CompleteDynamicSingletonInvocationAsync(
-                    invocation,
-                    dynamicSingletonLease,
-                    session,
-                    requestId,
-                    hasRequestStreams);
+                    invocationMethod, out _);
+                if (!inputDrain.IsEmpty)
+                    return CompleteDynamicOneWayInputAsync(invocation, default, inputDrain);
+                return hasRequestStreams ? CompleteDynamicInputAsync(invocation, session, requestId) : invocation;
             }
         }
         catch (Exception exception)
         {
-            var failedTelemetry = StartServerTelemetryCall(
-                methodDescriptor ?? GetMethodDescriptor(registration.Stub, methodId), requestId);
+            var failedTelemetry = StartServerTelemetryCall(methodDescriptor, requestId, invocationMethod.MetricIdentity);
             failedTelemetry.Complete(exception);
-            return CompleteDynamicSingletonInvocationAsync(
-                ValueTask.FromException(exception),
-                dynamicSingletonLease,
-                session,
-                requestId,
-                hasRequestStreams);
+            var failed = ValueTask.FromException(exception);
+            if (!inputDrain.IsEmpty)
+                return CompleteDynamicOneWayInputAsync(failed, default, inputDrain);
+            return hasRequestStreams ? CompleteDynamicInputAsync(failed, session, requestId) : failed;
         }
 
         ValueTask<ServiceLease> acquisition;
         try
         {
-            acquisition = registration.AcquireAsync(
+            acquisition = registration.AcquireAdmittedServiceAsync(
                 connection,
-                isStream,
                 connection.GeneratedBridge,
-                requestId);
+                requestId,
+                moduleLease: default, callContext: context); // Owned by the call, not by the service activation.
         }
         catch (Exception exception)
         {
-            var failedTelemetry = StartServerTelemetryCall(
-                methodDescriptor ?? GetMethodDescriptor(registration.Stub, methodId), requestId);
+            var failedTelemetry = StartServerTelemetryCall(methodDescriptor, requestId, invocationMethod.MetricIdentity);
             failedTelemetry.Complete(exception);
             throw;
         }
 
         if (!acquisition.IsCompletedSuccessfully)
         {
+            if (!acquisition.IsCompleted && methodDescriptor.HasClientStreams && !oneWayInput)
+            {
+                try
+                {
+                    ReservePreInvocationRequestStreams(connection, methodDescriptor.ClientStreamCount,
+                        requestId, cancellationToken);
+                }
+                catch (Exception exception)
+                {
+                    // Acquisition is already live. Keep the original execution owner until
+                    // it has either failed or handed back the unused service lease.
+                    return DisposeUnusedAcquisitionAsync(acquisition, exception);
+                }
+            }
             return InvokeServiceAfterAcquisitionAsync(
                 acquisition,
-                registration.Stub,
+                execute,
                 session,
                 connection.GeneratedBridge,
-                methodId,
                 requestId,
                 arguments,
                 output,
                 cancellationToken,
                 context,
                 hasRequestStreams,
-                methodDescriptor);
+                invocationMethod,
+                inputDrain);
+        }
+
+        var lease = acquisition.Result;
+        if ((allowScopedContinuation || allowRuntimeScopedContinuation) &&
+            registration.Lifetime == SharpLinkServiceLifetime.Call && lease.RequiresDisposal &&
+            !hasRequestStreams && inputDrain.IsEmpty && !ExecutionContext.IsFlowSuppressed() &&
+            !registration.ContractType.IsCollectible && !lease.Service.GetType().IsCollectible)
+        {
+            var runtimeScope = registration.HasModule;
+            if (runtimeScope
+                ? allowRuntimeScopedContinuation && invocationMethod.TypedInterceptors is null &&
+                  callState is not null && executionLease.IsAcquired &&
+                  registration.Module is { Assembly.IsCollectible: false }
+                : allowScopedContinuation)
+            {
+                var started = StartScopedCallWithLeaseAsync(execute, lease, session, connection.GeneratedBridge,
+                    requestId, arguments, output, cancellationToken, context, invocationMethod).GetAwaiter().GetResult();
+                handoff.DeferredServiceScope = started.Scope;
+                var hasScopeTail = started.Scope.Context is not null || !started.Invocation.IsCompleted;
+                handoff.HasStaticCallScope = !runtimeScope && hasScopeTail;
+                handoff.HasRuntimeCallScope = runtimeScope && hasScopeTail;
+                return started.Invocation;
+            }
         }
 
         return InvokeAcquiredServiceAsync(
-            registration.Stub,
-            acquisition.Result,
+            execute,
+            lease,
             session,
             connection.GeneratedBridge,
-            methodId,
             requestId,
             arguments,
             output,
             cancellationToken,
             context,
             hasRequestStreams,
-            methodDescriptor);
+            invocationMethod,
+            inputDrain);
     }
 
-    private static async ValueTask CompleteDynamicSingletonInvocationAsync(
+    private static async ValueTask CompleteDynamicInputAsync(
         ValueTask invocation,
-        SharpLinkDynamicModuleLease moduleLease,
         RpcSession session,
-        long requestId,
-        bool hasRequestStreams)
+        long requestId)
     {
         Exception? terminalException = null;
         try
@@ -155,17 +224,8 @@ internal sealed partial class SharpLinkServer
 
         try
         {
-            await CompleteDynamicRequestStreamsAsync(session, requestId, hasRequestStreams)
+            await CompleteDynamicRequestStreamsAsync(session, requestId, hasRequestStreams: true)
                 .ConfigureAwait(false);
-        }
-        catch (Exception exception)
-        {
-            terminalException = CombineTerminalExceptions(terminalException, exception);
-        }
-
-        try
-        {
-            moduleLease.Dispose();
         }
         catch (Exception exception)
         {
@@ -176,64 +236,19 @@ internal sealed partial class SharpLinkServer
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(terminalException).Throw();
     }
 
-    private ValueTask InvokeAcquiredServiceAsync(
-        IRpcStub stub,
-        ServiceLease lease,
-        RpcSession session,
-        IRpcGeneratedServerBridge generatedBridge,
-        long methodId,
-        long requestId,
-        ReadOnlySequence<byte> arguments,
-        IRpcByteBufferWriter? output,
-        CancellationToken cancellationToken,
-        SharpLinkCallContextSnapshot context,
-        bool hasRequestStreams,
-        RpcMethodDescriptor? methodDescriptor)
-    {
-        if (!lease.RequiresDisposal)
-        {
-            return InvokeServiceTrackedAsync(
-                stub,
-                lease.Service,
-                session,
-                generatedBridge,
-                methodId,
-                requestId,
-                arguments,
-                output,
-                cancellationToken,
-                context,
-                methodDescriptor);
-        }
-
-        return InvokeServiceWithLeaseAsync(
-            stub,
-            lease,
-            session,
-            generatedBridge,
-            methodId,
-            requestId,
-            arguments,
-            output,
-            cancellationToken,
-            context,
-            hasRequestStreams,
-            methodDescriptor);
-    }
-
     private async ValueTask InvokeServiceAfterAcquisitionAsync(
         ValueTask<ServiceLease> acquisition,
-        IRpcStub stub,
+        RpcGeneratedMethodExecutor execute,
         RpcSession session,
         IRpcGeneratedServerBridge generatedBridge,
-        long methodId,
         long requestId,
         ReadOnlySequence<byte> arguments,
         IRpcByteBufferWriter? output,
         CancellationToken cancellationToken,
         SharpLinkCallContextSnapshot context,
         bool hasRequestStreams,
-        RpcMethodDescriptor? methodDescriptor)
+        InvocationMethod method,
+        StreamManager.InputStreamDrain inputDrain)
     {
         ServiceLease lease;
         try
@@ -242,60 +257,81 @@ internal sealed partial class SharpLinkServer
         }
         catch (Exception exception)
         {
-            var failedTelemetry = StartServerTelemetryCall(
-                methodDescriptor ?? GetMethodDescriptor(stub, methodId), requestId);
+            var failedTelemetry = StartServerTelemetryCall(method.Descriptor, requestId, method.MetricIdentity);
             failedTelemetry.Complete(exception);
             throw;
         }
 
         await InvokeAcquiredServiceAsync(
-            stub,
+            execute,
             lease,
             session,
             generatedBridge,
-            methodId,
             requestId,
             arguments,
             output,
             cancellationToken,
             context,
             hasRequestStreams,
-            methodDescriptor).ConfigureAwait(false);
+            method,
+            inputDrain).ConfigureAwait(false);
     }
 
     private ValueTask InvokeServiceTrackedAsync(
-        IRpcStub stub,
+        RpcGeneratedMethodExecutor execute,
         object service,
         RpcSession session,
         IRpcGeneratedServerBridge generatedBridge,
-        long methodId,
         long requestId,
         ReadOnlySequence<byte> arguments,
         IRpcByteBufferWriter? output,
         CancellationToken cancellationToken,
-        SharpLinkCallContextSnapshot context,
-        RpcMethodDescriptor? methodDescriptor = null)
+        SharpLinkCallContextSnapshot? context,
+        InvocationMethod method,
+        out SharpLinkTelemetry.CallScope deferredMetrics,
+        bool allowMetricsHandoff = false,
+        in RpcGeneratedEntryDeadline entryDeadline = default)
     {
-        var telemetry = StartServerTelemetryCall(
-            methodDescriptor ?? GetMethodDescriptor(stub, methodId), requestId);
+        deferredMetrics = default;
+        var methodDescriptor = method.Descriptor;
+        var telemetry = StartServerTelemetryCall(method.Descriptor, requestId, method.MetricIdentity);
         try
         {
-            var invocation = InvokeServiceCoreAsync(
-                stub,
-                service,
-                session,
-                generatedBridge,
-                methodId,
-                requestId,
-                arguments,
-                output,
-                cancellationToken,
-                context);
+            var inputOwner = methodDescriptor.Kind is RpcMethodKind.ClientStreaming or RpcMethodKind.DuplexStreaming
+                ? (ServerGeneratedBridge)generatedBridge
+                : null;
+            ValueTask invocation;
+            try
+            {
+                var invocationEntry = context is null
+                    ? entryDeadline.WithTypedInterceptors(method.TypedInterceptors)
+                    : new RpcGeneratedEntryDeadline(context, method.TypedInterceptors);
+                invocation = InvokeServiceCoreAsync(execute, service, session, generatedBridge,
+                    requestId, arguments, output, cancellationToken, context, methodDescriptor, in invocationEntry);
+            }
+            catch (Exception exception) when (inputOwner is not null)
+            {
+                invocation = ValueTask.FromException(exception);
+            }
+            if (inputOwner is not null)
+                invocation = FinishGeneratedInputInvocationAsync(invocation, inputOwner, requestId);
             if (!telemetry.IsEnabled)
                 return invocation;
             if (invocation.IsCompletedSuccessfully)
             {
                 telemetry.Complete();
+                return invocation;
+            }
+            // The static payload owner observes GetResult and closes telemetry before response
+            // arbitration. Only the original, unmodified ambient can carry a sampled Activity.
+            // A custom clock can run user code before the response owner captures that ambient.
+            if (allowMetricsHandoff &&
+                (!telemetry.HasActivity ||
+                    (context is null && method.TypedInterceptors is null && telemetry.HasCurrentFullActivity &&
+                        ReferenceEquals(_runtimeContext.TimeProvider, TimeProvider.System) &&
+                        !invocation.IsCompleted && !ExecutionContext.IsFlowSuppressed())))
+            {
+                deferredMetrics = telemetry;
                 return invocation;
             }
             return ObserveServerCallAsync(invocation, telemetry);
@@ -307,35 +343,45 @@ internal sealed partial class SharpLinkServer
         }
     }
 
+    private static async ValueTask FinishGeneratedInputInvocationAsync(
+        ValueTask invocation, ServerGeneratedBridge inputOwner, long requestId)
+    {
+        Exception? failure = null;
+        try { await invocation.ConfigureAwait(false); }
+        catch (Exception exception) { failure = exception; }
+        try { await inputOwner.FinishGeneratedInputsAsync(requestId).ConfigureAwait(false); }
+        catch (Exception exception) { failure = CombineTerminalExceptions(failure, exception); }
+        if (failure is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+    }
+
     private async ValueTask InvokeServiceWithLeaseAsync(
-        IRpcStub stub,
+        RpcGeneratedMethodExecutor execute,
         ServiceLease lease,
         RpcSession session,
         IRpcGeneratedServerBridge generatedBridge,
-        long methodId,
         long requestId,
         ReadOnlySequence<byte> arguments,
         IRpcByteBufferWriter? output,
         CancellationToken cancellationToken,
         SharpLinkCallContextSnapshot context,
         bool hasRequestStreams,
-        RpcMethodDescriptor? methodDescriptor)
+        InvocationMethod method)
     {
         Exception? terminalException = null;
         try
         {
             await InvokeServiceTrackedAsync(
-                stub,
+                execute,
                 lease.Service,
                 session,
                 generatedBridge,
-                methodId,
                 requestId,
                 arguments,
                 output,
                 cancellationToken,
                 context,
-                methodDescriptor).ConfigureAwait(false);
+                method, out _).ConfigureAwait(false);
         }
         catch (Exception exception)
         {
@@ -354,7 +400,7 @@ internal sealed partial class SharpLinkServer
 
         try
         {
-            await lease.DisposeAsync().ConfigureAwait(false);
+            await lease.DisposeForAwaitingCallAsync().ConfigureAwait(false);
         }
         catch (Exception exception)
         {
@@ -384,59 +430,60 @@ internal sealed partial class SharpLinkServer
     }
 
     private ValueTask InvokeServiceCoreAsync(
-        IRpcStub stub,
+        RpcGeneratedMethodExecutor execute,
         object service,
         RpcSession session,
         IRpcGeneratedServerBridge generatedBridge,
-        long methodId,
         long requestId,
         ReadOnlySequence<byte> arguments,
         IRpcByteBufferWriter? output,
         CancellationToken cancellationToken,
-        SharpLinkCallContextSnapshot context)
+        SharpLinkCallContextSnapshot? context,
+        in RpcMethodDescriptor method,
+        in RpcGeneratedEntryDeadline entryDeadline)
     {
-        if (context.Authentication?.IsExpired() == true)
-        {
-            return ValueTask.FromException(new SharpLinkException(
-                SharpLinkErrorCode.AuthenticationExpired,
-                "Authentication token has expired."));
-        }
+        // The credential can also expire while service acquisition awaits.
+        if ((context is null ? entryDeadline.Authentication : context.Authentication)?.IsExpired() == true)
+            return ValueTask.FromException(CreateExpiredAuthenticationError());
         var interceptors = (context as SharpLinkServerInvocationContext)?.InterceptorGeneration as ServerInterceptorGeneration;
         if (interceptors is null || interceptors.Count == 0)
         {
-            return output is null
-                ? stub.InvokeNoReturnCancellableAsync(
-                    service, generatedBridge, methodId, requestId, arguments, cancellationToken)
-                : stub.InvokeCancellableAsync(
-                    service, generatedBridge, methodId, requestId, arguments, output, cancellationToken);
+            return execute(service, generatedBridge, in method, requestId, arguments, output, cancellationToken, in entryDeadline);
         }
 
-        return InvokeInterceptedWithOwnedArgumentsAsync(
+        var launch = StartInterceptedWithOwnedArguments(
             interceptors,
-            stub,
+            execute,
             service,
             session,
             generatedBridge,
-            methodId,
             requestId,
             arguments,
             output,
             cancellationToken,
-            (SharpLinkServerInvocationContext)context);
+            (SharpLinkServerInvocationContext)context!,
+            entryDeadline.TypedInterceptors);
+
+        // Validation and copying can fail before there is an invocation to observe.
+        return launch.IsCompletedSuccessfully ? launch.Result : new ValueTask(launch.AsTask());
     }
 
-    private async ValueTask InvokeInterceptedWithOwnedArgumentsAsync(
+    private static SharpLinkException CreateExpiredAuthenticationError()
+        => new(SharpLinkErrorCode.AuthenticationExpired, "Authentication token has expired.");
+
+    // Keep the original synchronous ExecutionContext boundary without capturing dispatch inputs in the pending tail.
+#pragma warning disable CS1998 // This launch must finish synchronously.
+    private async ValueTask<ValueTask> StartInterceptedWithOwnedArguments(
         ServerInterceptorGeneration interceptors,
-        IRpcStub stub,
+        RpcGeneratedMethodExecutor execute,
         object service,
         RpcSession session,
         IRpcGeneratedServerBridge generatedBridge,
-        long methodId,
         long requestId,
         ReadOnlySequence<byte> arguments,
         IRpcByteBufferWriter? output,
         CancellationToken cancellationToken,
-        SharpLinkServerInvocationContext context)
+        SharpLinkServerInvocationContext context, RpcGeneratedUnaryInterceptors? typedInterceptors)
     {
         var length = checked((int)arguments.Length);
         var maxArgumentsBytes = session.NegotiatedMaxFramePayloadBytes;
@@ -447,62 +494,79 @@ internal sealed partial class SharpLinkServer
                 $"RPC arguments exceed the negotiated {maxArgumentsBytes}-byte frame limit.");
         }
 
-        if (length == 0)
-        {
-            await InvokeComposedServerInterceptorsAsync(
-                interceptors,
-                stub,
-                service,
-                generatedBridge,
-                methodId,
-                requestId,
-                ReadOnlySequence<byte>.Empty,
-                output,
-                cancellationToken,
-                context).ConfigureAwait(false);
-            return;
-        }
-
-        var rented = ArrayPool<byte>.Shared.Rent(length);
+        byte[]? rented = null;
         try
         {
-            arguments.CopyTo(rented);
-            var ownedArguments = new ReadOnlySequence<byte>(rented.AsMemory(0, length));
-            await InvokeComposedServerInterceptorsAsync(
+            var ownedArguments = ReadOnlySequence<byte>.Empty;
+            if (length != 0)
+            {
+                rented = ArrayPool<byte>.Shared.Rent(length);
+                arguments.CopyTo(rented);
+                ownedArguments = new ReadOnlySequence<byte>(rented.AsMemory(0, length));
+            }
+
+            var invocation = InvokeComposedServerInterceptorsAsync(
                 interceptors,
-                stub,
+                execute,
                 service,
                 generatedBridge,
-                methodId,
                 requestId,
                 ownedArguments,
                 output,
                 cancellationToken,
-                context).ConfigureAwait(false);
+                context,
+                typedInterceptors);
+
+            if (invocation.IsCompletedSuccessfully)
+            {
+                invocation.GetAwaiter().GetResult();
+                return default;
+            }
+
+            // The tail now owns both the observation and the buffer, even if it finished during handoff.
+            var tail = CompleteInterceptedArgumentsAsync(invocation, rented);
+            rented = null;
+            return tail;
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(rented, clearArray: true);
+            if (rented is not null)
+                ArrayPool<byte>.Shared.Return(rented, clearArray: true);
+        }
+    }
+#pragma warning restore CS1998
+
+    private static async ValueTask CompleteInterceptedArgumentsAsync(ValueTask invocation, byte[]? rented)
+    {
+        try
+        {
+            await invocation.ConfigureAwait(false);
+        }
+        finally
+        {
+            if (rented is not null)
+                ArrayPool<byte>.Shared.Return(rented, clearArray: true);
         }
     }
 
+    // The launcher consumes success inline; all other results have a single, unpooled observing tail.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask InvokeComposedServerInterceptorsAsync(
         ServerInterceptorGeneration interceptors,
-        IRpcStub stub,
+        RpcGeneratedMethodExecutor execute,
         object service,
         IRpcGeneratedServerBridge generatedBridge,
-        long methodId,
         long requestId,
         ReadOnlySequence<byte> arguments,
         IRpcByteBufferWriter? output,
         CancellationToken cancellationToken,
-        SharpLinkServerInvocationContext context)
+        SharpLinkServerInvocationContext context, RpcGeneratedUnaryInterceptors? typedInterceptors)
     {
         var timeProvider = _runtimeContext.TimeProvider;
-        context.InterceptorStub = stub;
+        context.InterceptorExecutor = execute;
+        context.InterceptorTypedInterceptors = typedInterceptors;
         context.InterceptorService = service;
         context.InterceptorGeneratedBridge = generatedBridge;
-        context.InterceptorMethodId = methodId;
         context.InterceptorArguments = arguments;
         context.InterceptorOutput = output;
         context.InterceptorTimeProvider = timeProvider;
@@ -528,7 +592,8 @@ internal sealed partial class SharpLinkServer
         finally
         {
             context.Elapsed = timeProvider.GetElapsedTime(context.InterceptorStarted);
-            context.InterceptorStub = null;
+            context.InterceptorExecutor = null;
+            context.InterceptorTypedInterceptors = null;
             context.InterceptorService = null;
             context.InterceptorGeneratedBridge = null;
             context.InterceptorArguments = default;
@@ -536,6 +601,24 @@ internal sealed partial class SharpLinkServer
             context.InterceptorTimeProvider = null;
         }
     }
+
+    // The old observer had its own async ExecutionContext boundary. Keep that isolation
+    // when completing a transferred scope: synchronous application Meter callbacks must
+    // not change the context used by response dispatch or exception mapping.
+    internal static void CompleteDeferredServerMetrics(ref SharpLinkTelemetry.CallScope telemetry, Exception? exception = null)
+    {
+        if (!telemetry.IsEnabled)
+            return;
+        var scope = telemetry;
+        telemetry = default;
+        CompleteDeferredServerMetricsInContext(scope, exception).GetAwaiter().GetResult();
+    }
+
+#pragma warning disable CS1998 // Synchronous async entry restores ExecutionContext on exit.
+    private static async ValueTask CompleteDeferredServerMetricsInContext(
+        SharpLinkTelemetry.CallScope telemetry, Exception? exception)
+        => telemetry.Complete(exception);
+#pragma warning restore CS1998
 
     private static async ValueTask ObserveServerCallAsync(
         ValueTask invocation,
@@ -557,15 +640,14 @@ internal sealed partial class SharpLinkServer
         Exception exception,
         SharpLinkCallContextSnapshot callContext,
         RpcSession session,
-        IRpcStub stub,
-        long methodId,
+        RpcMethodDescriptor method,
         long requestId,
         CancellationToken cancellationToken)
     {
         var invocationContext = callContext as SharpLinkServerInvocationContext ??
             CreateServerInvocationContext(
                 session,
-                GetMethodDescriptor(stub, methodId),
+                method,
                 requestId,
                 callContext.Authentication,
                 callContext.LocalRpcDeadline,
@@ -602,12 +684,10 @@ internal sealed partial class SharpLinkServer
         StripedLongMap<ServerCallCancellationState> callCancellations,
         RpcSession session,
         long requestId,
-        long contractId,
-        long methodId,
-        Exception exception)
+        RpcMethodDescriptor method,
+        Exception exception, SharpLinkCallContextSnapshot? callContext)
     {
-        if (exception is OperationCanceledException &&
-            callCancellations.TryCapture(
+        if (exception is OperationCanceledException && callCancellations.TryCapture(
                 requestId,
                 static (capturedRequestId, state) => state.CaptureLease(capturedRequestId),
                 out var callLease) &&
@@ -615,9 +695,7 @@ internal sealed partial class SharpLinkServer
         {
             try
             {
-                exception = MapServerCancellationException(
-                    callLease.State,
-                    callLease.State.Deadline);
+                exception = MapServerCancellationException(callLease.State, callLease.State.Deadline);
             }
             finally
             {
@@ -625,17 +703,15 @@ internal sealed partial class SharpLinkServer
             }
         }
 
-        if (SharpLinkCallContext.Current is SharpLinkServerInvocationContext context)
+        if (callContext is SharpLinkServerInvocationContext context)
             return MapServiceException(exception, context);
-        if (SharpLinkCallContext.Current is { } callContext &&
-            Volatile.Read(ref _services).TryGetValue(contractId, out var serviceInfo))
+        if (callContext is not null)
         {
             return MapServiceException(
                 exception,
                 callContext,
                 session,
-                serviceInfo.Stub,
-                methodId,
+                method,
                 requestId,
                 CancellationToken.None);
         }

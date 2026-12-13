@@ -1,6 +1,6 @@
 namespace SharpLink.Server;
 
-internal sealed partial class SharpLinkServer
+internal sealed partial class SharpLinkServer : ISharpLinkServerDesiredSessionControl
 {
     private static readonly TimeSpan SessionRefreshEnqueueTimeout = TimeSpan.FromSeconds(1);
     private readonly Lock _desiredSessionGate = new();
@@ -16,6 +16,12 @@ internal sealed partial class SharpLinkServer
     internal Func<SharpLinkServerDesiredSessionSnapshot, CancellationToken, ValueTask>? _desiredSessionRolloutTestHook;
 
     public SharpLinkServerDesiredSessionSnapshot DesiredSession => CaptureDesiredSession();
+
+    ValueTask<SharpLinkServerDesiredSessionPublicationResult> ISharpLinkServerDesiredSessionControl.TryPublishDesiredSessionAsync(
+        SharpLinkServerDesiredSessionConfiguration configuration,
+        SharpLinkSessionRolloutMode rolloutMode,
+        CancellationToken cancellationToken)
+        => TryPublishDesiredSessionCoreAsync(configuration, rolloutMode, cancellationToken);
 
     public async ValueTask<SharpLinkServerDesiredSessionSnapshot> PublishDesiredSessionAsync(
         SharpLinkServerDesiredSessionConfiguration configuration,
@@ -298,7 +304,7 @@ internal sealed partial class SharpLinkServer
         }
     }
 
-    private bool TryCreateRollingSessionRefreshRequest(
+    internal bool TryCreateRollingSessionRefreshRequest(
         SharpLinkServerDesiredSessionSnapshot pinned,
         out ProtocolV2SessionRefreshRequested request)
     {
@@ -319,9 +325,4 @@ internal sealed partial class SharpLinkServer
             return true;
         }
     }
-
-    internal bool TryCreateRollingSessionRefreshRequestForTesting(
-        SharpLinkServerDesiredSessionSnapshot pinned,
-        out ProtocolV2SessionRefreshRequested request)
-        => TryCreateRollingSessionRefreshRequest(pinned, out request);
 }

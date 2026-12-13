@@ -9,7 +9,7 @@ internal enum ServerConnectionLifecycleState : byte
 }
 
 /// <summary>Owns all mutable server state associated with one physical RPC connection.</summary>
-internal sealed class ServerConnectionState
+internal sealed partial class ServerConnectionState
 {
     private readonly CancellationTokenSource _connectionCancellation;
     private readonly CancellationToken _connectionToken;
@@ -43,8 +43,9 @@ internal sealed class ServerConnectionState
 #if DEBUG
         , Action? afterLocalCallAdmission = null
 #endif
-        )
+        , ServerCallAdmission? plainRequestPermitAdmission = null)
     {
+        _plainRequestPermitAdmission = plainRequestPermitAdmission;
         Session = session ?? throw new ArgumentNullException(nameof(session));
         GeneratedBridge = generatedBridge ?? throw new ArgumentNullException(nameof(generatedBridge));
         CallCancellations = callCancellations ?? throw new ArgumentNullException(nameof(callCancellations));
@@ -61,6 +62,8 @@ internal sealed class ServerConnectionState
     }
 
     internal RpcSession Session { get; }
+    internal Guid VersionSessionIdentity { get; } = Guid.NewGuid();
+    internal ServerPreparedBindings PreparedBindings { get; } = new();
 
     internal IRpcGeneratedServerBridge GeneratedBridge { get; }
 
@@ -145,7 +148,7 @@ internal sealed class ServerConnectionState
 
     internal bool MarkReady(SharpLinkAuthenticationContext? authenticationContext)
     {
-        var defaultCallContext = new SharpLinkCallContextSnapshot(Session.Id, authenticationContext);
+        var defaultCallContext = new SharpLinkCallContextSnapshot(Session.Id, authenticationContext, default, _timeProvider);
         Volatile.Write(ref _authenticationContext, authenticationContext);
         Volatile.Write(ref _defaultCallContext, defaultCallContext);
         if (Interlocked.CompareExchange(
@@ -220,7 +223,7 @@ internal sealed class ServerConnectionState
         ServiceRegistration registration,
         SharpLinkDynamicModuleLease moduleLease,
         IRpcGeneratedServerBridge? generatedBridge,
-        long requestId)
+        long requestId, SharpLinkCallContextSnapshot? callContext = null)
     {
         if (LifecycleState != ServerConnectionLifecycleState.Ready)
         {
@@ -232,7 +235,7 @@ internal sealed class ServerConnectionState
         if (_services.TryGetValue(registration, out var existing))
             return AwaitConnectionServiceAsync(registration, existing, moduleLease);
 
-        var candidate = new ConnectionServiceEntry(registration, generatedBridge, requestId);
+        var candidate = new ConnectionServiceEntry(registration, generatedBridge, requestId, callContext);
         var selected = _services.GetOrAdd(registration, candidate);
         return AwaitConnectionServiceAsync(registration, selected, moduleLease);
     }
@@ -370,6 +373,10 @@ internal sealed class ServerConnectionState
         if (Volatile.Read(ref _sessionLoopState) == 1)
             await _sessionLoopCompleted.Task.ConfigureAwait(false);
 
+        // The receive loop cannot publish another grant. Drop idle binding references
+        // now, even when a retired connection still owns an unrelated physical call.
+        PreparedBindings.Close();
+
         try
         {
             await Session.DisposeAsync().ConfigureAwait(false);
@@ -448,9 +455,9 @@ internal sealed class ServerConnectionState
         internal ConnectionServiceEntry(
             ServiceRegistration registration,
             IRpcGeneratedServerBridge? generatedBridge,
-            long requestId)
+            long requestId, SharpLinkCallContextSnapshot? callContext)
             => _instance = new Lazy<Task<ConnectionServiceInstance>>(
-                () => registration.CreateConnectionServiceAsync(generatedBridge, requestId).AsTask(),
+                () => registration.CreateConnectionServiceAsync(generatedBridge, requestId, callContext).AsTask(),
                 LazyThreadSafetyMode.ExecutionAndPublication);
 
         internal Task<ConnectionServiceInstance> GetServiceAsync() => _instance.Value;

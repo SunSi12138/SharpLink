@@ -4,7 +4,18 @@ namespace SharpLink.Server;
 
 internal interface IAdmissionRateWaiterOwner
 {
-    void CancelRateWaiter(AdmissionRateWaiter waiter);
+    void CancelRateWaiter(IAdmissionRateWaiter waiter);
+}
+
+internal interface IAdmissionRateWaiter
+{
+    IAdmissionRateWaiter? Previous { get; set; }
+    IAdmissionRateWaiter? Next { get; set; }
+    bool IsQueued { get; set; }
+    ValueTask<RateLimitLease> RegisterAndGetReceipt();
+    void CompleteGranted();
+    void CompleteCanceled();
+    void CompleteFailed();
 }
 
 /// <summary>
@@ -13,14 +24,14 @@ internal interface IAdmissionRateWaiterOwner
 /// </summary>
 internal struct AdmissionRateWaitQueue
 {
-    private AdmissionRateWaiter? _head;
-    private AdmissionRateWaiter? _tail;
+    private IAdmissionRateWaiter? _head;
+    private IAdmissionRateWaiter? _tail;
     private int _count;
 
     internal readonly int Count => _count;
     internal readonly bool IsEmpty => _head is null;
 
-    internal void Enqueue(AdmissionRateWaiter waiter)
+    internal void Enqueue(IAdmissionRateWaiter waiter)
     {
         waiter.IsQueued = true;
         waiter.Previous = _tail;
@@ -32,7 +43,7 @@ internal struct AdmissionRateWaitQueue
         _count++;
     }
 
-    internal AdmissionRateWaiter Dequeue()
+    internal IAdmissionRateWaiter Dequeue()
     {
         var waiter = _head ??
             throw new InvalidOperationException("Admission rate waiter queue was unexpectedly empty.");
@@ -49,7 +60,7 @@ internal struct AdmissionRateWaitQueue
         return waiter;
     }
 
-    internal bool Remove(AdmissionRateWaiter waiter)
+    internal bool Remove(IAdmissionRateWaiter waiter)
     {
         if (!waiter.IsQueued)
             return false;
@@ -70,7 +81,7 @@ internal struct AdmissionRateWaitQueue
         return true;
     }
 
-    internal AdmissionRateWaiter? DetachAll()
+    internal IAdmissionRateWaiter? DetachAll()
     {
         var head = _head;
         _head = null;
@@ -84,7 +95,7 @@ internal struct AdmissionRateWaitQueue
         return head;
     }
 
-    internal static void CompleteGranted(AdmissionRateWaiter? waiter)
+    internal static void CompleteGranted(IAdmissionRateWaiter? waiter)
     {
         while (waiter is not null)
         {
@@ -95,7 +106,7 @@ internal struct AdmissionRateWaitQueue
         }
     }
 
-    internal static void CompleteFailed(AdmissionRateWaiter? waiter)
+    internal static void CompleteFailed(IAdmissionRateWaiter? waiter)
     {
         while (waiter is not null)
         {
@@ -110,34 +121,36 @@ internal struct AdmissionRateWaitQueue
 internal sealed class AdmissionRateWaiter(
     IAdmissionRateWaiterOwner owner,
     CancellationToken cancellationToken)
-    : TaskCompletionSource<RateLimitLease>(TaskCreationOptions.RunContinuationsAsynchronously)
+    : TaskCompletionSource<RateLimitLease>(TaskCreationOptions.RunContinuationsAsynchronously), IAdmissionRateWaiter
 {
     private CancellationTokenRegistration _registration;
     private int _completed;
 
-    internal IAdmissionRateWaiterOwner Owner { get; } = owner;
-    internal CancellationToken CancellationToken { get; } = cancellationToken;
-    internal AdmissionRateWaiter? Previous { get; set; }
-    internal AdmissionRateWaiter? Next { get; set; }
-    internal bool IsQueued { get; set; }
+    private IAdmissionRateWaiterOwner Owner { get; } = owner;
+    private CancellationToken CancellationToken { get; } = cancellationToken;
+    public IAdmissionRateWaiter? Previous { get; set; }
+    public IAdmissionRateWaiter? Next { get; set; }
+    public bool IsQueued { get; set; }
 
-    internal void RegisterCancellation()
+    public ValueTask<RateLimitLease> RegisterAndGetReceipt()
     {
-        if (!CancellationToken.CanBeCanceled)
-            return;
-        var registration = CancellationToken.UnsafeRegister(
-            static state =>
-            {
-                var waiter = (AdmissionRateWaiter)state!;
-                waiter.Owner.CancelRateWaiter(waiter);
-            },
-            this);
-        _registration = registration;
-        if (Volatile.Read(ref _completed) != 0)
-            registration.Dispose();
+        if (CancellationToken.CanBeCanceled)
+        {
+            var registration = CancellationToken.UnsafeRegister(
+                static state =>
+                {
+                    var waiter = (AdmissionRateWaiter)state!;
+                    waiter.Owner.CancelRateWaiter(waiter);
+                },
+                this);
+            _registration = registration;
+            if (Volatile.Read(ref _completed) != 0)
+                registration.Dispose();
+        }
+        return new ValueTask<RateLimitLease>(Task);
     }
 
-    internal void CompleteGranted()
+    public void CompleteGranted()
     {
         if (Interlocked.Exchange(ref _completed, 1) != 0)
             return;
@@ -145,7 +158,7 @@ internal sealed class AdmissionRateWaiter(
         TrySetResult(AdmissionRateLeases.Acquired);
     }
 
-    internal void CompleteCanceled()
+    public void CompleteCanceled()
     {
         if (Interlocked.Exchange(ref _completed, 1) != 0)
             return;
@@ -153,7 +166,7 @@ internal sealed class AdmissionRateWaiter(
         TrySetCanceled(CancellationToken);
     }
 
-    internal void CompleteFailed()
+    public void CompleteFailed()
     {
         if (Interlocked.Exchange(ref _completed, 1) != 0)
             return;

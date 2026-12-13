@@ -1,6 +1,6 @@
 namespace SharpLink.Generator;
 
-internal record RpcServiceModel(
+internal sealed record RpcServiceModel(
     string ServiceName,
     string ServiceNamespace,
     string ServiceFullName,
@@ -10,9 +10,9 @@ internal record RpcServiceModel(
     EquatableArray<string> AssemblyDependencies,
     Location? Location);
 
-internal record RpcConstructorParameterModel(string Name, string TypeName);
+internal sealed record RpcConstructorParameterModel(string Name, string TypeName);
 
-internal record RpcInterfaceModel(
+internal sealed record RpcInterfaceModel(
     string Name,
     string Namespace,
     string FullName,
@@ -22,7 +22,7 @@ internal record RpcInterfaceModel(
     EquatableArray<string> AssemblyDependencies,
     Location? Location);
 
-internal record RpcMethodModel(
+internal sealed record RpcMethodModel(
     string Name,
     string ReturnType,
     string DisplayReturnType,
@@ -48,12 +48,21 @@ internal record RpcMethodModel(
     string? StreamItemEnumUnderlyingType,
     Location? Location)
 {
+    internal UnaryRequestProjectionModel? UnaryRequest { get; init; }
+
     internal bool ReturnsValueTask => ReturnType.StartsWith(
         "global::System.Threading.Tasks.ValueTask",
         StringComparison.Ordinal);
 }
 
-internal record RpcParameterModel(
+internal sealed record UnaryRequestProjectionModel(
+    string TypeName,
+    string? AutomaticName,
+    bool EmitDeclaration,
+    EquatableArray<string> Members,
+    EquatableArray<int> ConstructorOrder);
+
+internal sealed record RpcParameterModel(
     string Name,
     string Type,
     string DisplayType,
@@ -65,9 +74,15 @@ internal record RpcParameterModel(
     bool IsNullableReference,
     bool PayloadNullable,
     bool IsCancellationToken,
+    bool IsCallContext,
     string? EnumUnderlyingType,
     string? StreamItemEnumUnderlyingType,
-    Location? Location);
+    Location? Location)
+{
+    internal bool IsParentDeadline => IsCallContext && Type == "global::SharpLink.Abstractions.SharpLinkParentDeadline";
+    internal bool IsCallContextValue => IsCallContext && Type == "global::SharpLink.Abstractions.SharpLinkCallContextValue";
+    internal bool IsControl => IsCancellationToken || IsCallContext;
+}
 
 internal readonly record struct InvalidRpcMethodModel(
     InvalidRpcMethodKind Kind,
@@ -82,7 +97,9 @@ internal enum InvalidRpcMethodKind
     Static,
     ContractMember,
     OnewayReturn,
-    InheritedSignatureConflict
+    InheritedSignatureConflict,
+    UnaryRequestProjection,
+    WireOverloadCollision
 }
 internal readonly record struct InvalidCancellationTokenMethodModel(string MethodName, Location? Location);
 internal readonly record struct InvalidControlParameterOrderModel(string MethodName, Location? Location);
@@ -126,7 +143,8 @@ internal readonly record struct StaticRouteConflictModel(
 internal readonly record struct ReferencedManifestBootstrapModel(
     string AssemblyIdentity,
     string ManifestTypeName,
-    bool HasRegisterMethod);
+    bool HasRegisterMethod,
+    string? ExternAlias);
 
 internal sealed record RpcUnionModel(
     string TypeName,
@@ -158,7 +176,8 @@ internal enum GeneratedCodecKind
     ReadOnlyMemory,
     ImmutableArray,
     Nullable,
-    Custom
+    Custom,
+    UnsafeBlit
 }
 
 internal enum GeneratedMemberKind
@@ -207,6 +226,7 @@ internal sealed record GeneratedCodecModel(
     ImmutableArray<string> AssemblyDependencies,
     Location? Location)
 {
+    public GeneratedUnsafeBlitRequirementModel? UnsafeBlitRequirement { get; init; }
     public bool ElementIsString { get; init; }
     public bool CustomCodecSupportsConcreteDispatch { get; init; }
     public ulong CodecHashHigh { get; init; }

@@ -3,6 +3,12 @@ using DemoBase;
 using SharpLink.Abstractions;
 using SharpLink.Sdk;
 
+if (args is ["--verify-single-none"])
+{
+    await SingleNoneVerification.RunAsync();
+    return;
+}
+
 var activityNames = new List<string>();
 using var listener = new ActivityListener
 {
@@ -23,8 +29,10 @@ var client = DemoTcp.CreateClient(port, builder => builder.AddInterceptor(client
 
 try
 {
-    await DemoTcp.EnsureConnectedAsync(client, app.Token);
-    var value = await client.Get<IObservedService>().AddAsync(20, 22, app.Token);
+    var proxy = client.CreateProxy<IObservedService>();
+    await client.ConnectAsync(app.Token);
+    await proxy.PrepareAsync(TimeSpan.FromSeconds(5), app.Token);
+    var value = await proxy.Service.AddAsync(20, 22, app.Token);
     Console.WriteLine($"result={value}, client={clientInterceptor.LastStatus}, server={serverInterceptor.LastStatus}");
     Console.WriteLine(string.Join(Environment.NewLine, activityNames));
     if (value != 42 || activityNames.Count < 2)

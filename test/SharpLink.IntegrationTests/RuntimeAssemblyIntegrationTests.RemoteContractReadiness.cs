@@ -33,7 +33,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         await using var control = SharpClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), harness.Port).Build();
         await control.ConnectAsync();
-        var controlProxy = control.Get<IManifestReadinessControl>();
+        var controlHandle = control.CreateProxy<IManifestReadinessControl>();
+        await controlHandle.PrepareAsync(TimeSpan.FromSeconds(5));
+        var controlProxy = controlHandle.Service;
+        var dataSession = NStudyClientSession((SharpLinkClient)harness.Client);
+        Ensure(!ReferenceEquals(dataSession, NStudyClientSession((SharpLinkClient)control)),
+            "control and data are independent physical Sessions");
         var broadcastStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseBroadcast = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         ((SharpLinkServer)harness.Server).ContractManifestPublishBarrierForTesting = () =>
@@ -57,12 +62,17 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var wait = harness.Client.WaitForRemoteContractAsync(
                 contractId, module.Manifest.RpcAssemblyHash, previousHash, timeout.Token).AsTask();
             Ensure(!wait.IsCompleted, "only the explicitly declared previous hash may wait for replacement propagation");
+            var proxy = CreatePreparedGeneratedProxy(harness.Client, replacement.ContractType);
+            await EnsureManifestGatesPreparationAsync(proxy, dataSession, timeout.Token);
             releaseBroadcast.TrySetResult();
             await wait;
-            var proxy = GetProxy(harness.Client, replacement.ContractType);
-            Ensure(await InvokeValueTaskAsync<int>(proxy, replacement.ContractType,
+            await proxy.PrepareAsync(timeout.Token);
+            Ensure(await InvokeValueTaskAsync<int>(proxy.Service, replacement.ContractType,
                 "UnaryAsync", 6, timeout.Token) == 7,
                 "the new generated proxy calls the replaced service over the original data connection");
+            Ensure(ReferenceEquals(dataSession, NStudyClientSession((SharpLinkClient)harness.Client)) &&
+                   dataSession.ContractBindOperationForDiagnostics == 1,
+                "release permits one actual Bind on the same data Session");
         }
         finally
         {
@@ -93,7 +103,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         await using var control = SharpClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), harness.Port).Build();
         await control.ConnectAsync();
-        var controlProxy = control.Get<IManifestReadinessControl>();
+        var controlHandle = control.CreateProxy<IManifestReadinessControl>();
+        await controlHandle.PrepareAsync(TimeSpan.FromSeconds(5));
+        var controlProxy = controlHandle.Service;
+        var dataSession = NStudyClientSession((SharpLinkClient)harness.Client);
+        Ensure(!ReferenceEquals(dataSession, NStudyClientSession((SharpLinkClient)control)),
+            "control and data are independent physical Sessions");
         var broadcastStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseBroadcast = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         ((SharpLinkServer)harness.Server).ContractManifestPublishBarrierForTesting = () =>
@@ -114,27 +129,95 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var wait = harness.Client.WaitForRemoteContractAsync(
                 contractId, module.Manifest.RpcAssemblyHash, timeout.Token).AsTask();
             Ensure(!wait.IsCompleted, "ordinary Ready and registration success do not complete the contract barrier");
-            try
-            {
-                _ = GetProxy(harness.Client, plugin.ContractType);
-                throw new Exception("Get must fail while the remote manifest is still missing");
-            }
-            catch (System.Reflection.TargetInvocationException exception)
-                when (exception.InnerException is SharpLinkException { Code: SharpLinkErrorCode.FailedPrecondition })
-            {
-            }
+            var proxy = CreatePreparedGeneratedProxy(harness.Client, plugin.ContractType);
+            await EnsureManifestGatesPreparationAsync(proxy, dataSession, timeout.Token);
             releaseBroadcast.TrySetResult();
             await wait;
-            var proxy = GetProxy(harness.Client, plugin.ContractType);
-            Ensure(await InvokeValueTaskAsync<int>(proxy, plugin.ContractType,
+            await proxy.PrepareAsync(timeout.Token);
+            Ensure(await InvokeValueTaskAsync<int>(proxy.Service, plugin.ContractType,
                     "UnaryAsync", 4, timeout.Token) == 5,
                 "the public barrier permits a real TCP call without polling or reconnect");
+            Ensure(ReferenceEquals(dataSession, NStudyClientSession((SharpLinkClient)harness.Client)) &&
+                   dataSession.ContractBindOperationForDiagnostics == 1,
+                "control success did not prepare the data Session; its own readiness enabled its first Bind");
         }
         finally
         {
             releaseBroadcast.TrySetResult();
             ((SharpLinkServer)harness.Server).ContractManifestPublishBarrierForTesting = null;
         }
+    }
+
+    [Test]
+    [NotInParallel]
+    public async Task SelectedManifestBroadcastShouldNotFaultGracefulShutdown()
+    {
+        using var plugin = PluginBundle.Load("manifest-broadcast-drain");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishAcceptedCall = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var control = new ManifestReadinessControl
+        {
+            Operation = _ =>
+            {
+                entered.TrySetResult();
+                return new ValueTask<int>(finishAcceptedCall.Task);
+            }
+        };
+        await using var harness = await DynamicHarness.CreateAsync(control: control);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        var proxy = harness.Client.CreateProxy<IManifestReadinessControl>();
+        await proxy.PrepareAsync(TimeSpan.FromSeconds(5), timeout.Token);
+        var server = (SharpLinkServer)harness.Server;
+        var peer = NStudyServerConnection(server);
+        var accepted = proxy.Service.ChangeAsync(1, CancellationToken.None).AsTask();
+
+        var selected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseBroadcast = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.ContractManifestSendBarrierForTesting = () =>
+        {
+            selected.TrySetResult();
+            return releaseBroadcast.Task;
+        };
+        try
+        {
+            await entered.Task.WaitAsync(timeout.Token);
+            Ensure(server.RegisterAssembly(plugin.ContractAssembly).Succeeded, "the added contract registers");
+            Ensure(server.RegisterAssembly(plugin.ServiceAssembly).Succeeded, "the added service schedules its manifest");
+            await selected.Task.WaitAsync(timeout.Token);
+            var stop = server.StopAsync(TimeSpan.FromSeconds(10)).AsTask();
+            await WaitForNStudyAsync(() => peer.Session.IsDraining && harness.Client.GetReadinessSnapshot() is
+            { ClusterState: SharpLinkClusterState.Reconnecting, ReadyConnections: 0 }, timeout.Token);
+            Ensure(!accepted.IsCompleted, "the accepted call holds the original Session in graceful drain");
+            releaseBroadcast.TrySetResult();
+            await WaitForNStudyAsync(() => server.FrameworkTaskSnapshotForDiagnostics.Operations.All(
+                static operation => operation.Operation != "ContractManifestPublish"), timeout.Token);
+            Ensure(peer.Session.IsDraining, "the stale update must not close the draining Session");
+            finishAcceptedCall.TrySetResult(42);
+            Ensure(await accepted.WaitAsync(timeout.Token) == 42, "the accepted call still completes on that Session");
+            await stop.WaitAsync(timeout.Token);
+        }
+        finally
+        {
+            server.ContractManifestSendBarrierForTesting = null;
+            releaseBroadcast.TrySetResult();
+            finishAcceptedCall.TrySetResult(42);
+        }
+    }
+
+    private static async Task EnsureManifestGatesPreparationAsync(
+        PreparedGeneratedProxy proxy, RpcSession session, CancellationToken ct)
+    {
+        try
+        {
+            await proxy.PrepareAsync(ct);
+            throw new InvalidOperationException("Local proxy creation must not authorize preparation without this Session's compatible manifest.");
+        }
+        catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.FailedPrecondition)
+        {
+        }
+
+        Ensure(session.ContractBindOperationForDiagnostics == 0 && session.PreparedBindingCount == 0,
+            "the compatible data manifest is checked before Bind");
     }
 }
 

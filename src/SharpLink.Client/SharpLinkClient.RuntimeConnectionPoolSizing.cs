@@ -2,7 +2,7 @@ using System.Runtime.CompilerServices;
 
 namespace SharpLink.Client;
 
-internal sealed partial class SharpLinkClient : ISharpLinkConnectionPoolSizingRuntime
+internal sealed partial class SharpLinkClient : ISharpLinkClientConnectionPoolSizingControl
 {
     private ulong _connectionPoolSizingGeneration;
     private Task? _connectionPoolSizingReconcileTask;
@@ -31,21 +31,35 @@ internal sealed partial class SharpLinkClient : ISharpLinkConnectionPoolSizingRu
         }
     }
 
-    public void UpdateFixedConnectionPoolSizing(int minConnections, int maxConnections)
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientConnectionPoolSizingControl.TryUpdateFixedConnectionPoolSizing(
+        int minConnections,
+        int maxConnections)
+        => TryUpdateFixedConnectionPoolSizingCore(minConnections, maxConnections);
+
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientConnectionPoolSizingControl.TryUpdateClusterConnectionPoolSizing(
+        int maxConnections,
+        int maxConnectionsPerEndpoint)
+        => TryUpdateClusterConnectionPoolSizingCore(maxConnections, maxConnectionsPerEndpoint);
+
+    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateFixedConnectionPoolSizingCore(
+        int minConnections,
+        int maxConnections)
     {
         SharpLinkConnectionPoolSizingExtensions.ValidateFixed(minConnections, maxConnections);
         lock (_stateGate)
         {
-            EnsureConnectionPoolSizingPublicationAllowed();
+            var state = DialPhase;
+            if (IsRuntimeConfigurationPublicationClosed(state))
+                return LifecycleClosed($"Connection-pool sizing cannot be updated while the client is {state}.");
             if (_cluster is not null)
             {
-                throw new InvalidOperationException(
-                    "The active Client uses an endpoint cluster. Use UpdateClusterConnectionPoolSizing instead.");
+                return ModeConflict(
+                    "The active Client uses an endpoint cluster. Use TryUpdateClusterConnectionPoolSizing instead.");
             }
             if (_connectionPoolOptions.MinConnections == minConnections &&
                 _connectionPoolOptions.MaxConnections == maxConnections)
             {
-                return;
+                return SharpLinkRuntimeConfigurationUpdateResult.Success();
             }
 
             AdvanceConnectionPoolSizingGenerationLocked();
@@ -55,18 +69,23 @@ internal sealed partial class SharpLinkClient : ISharpLinkConnectionPoolSizingRu
         if (ReadyConnectionCount < minConnections)
             EnsureReconnectLoop();
         ScheduleConnectionPoolSizingReconciliation();
+        return SharpLinkRuntimeConfigurationUpdateResult.Success();
     }
 
-    public void UpdateClusterConnectionPoolSizing(int maxConnections, int maxConnectionsPerEndpoint)
+    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateClusterConnectionPoolSizingCore(
+        int maxConnections,
+        int maxConnectionsPerEndpoint)
     {
         SharpLinkConnectionPoolSizingExtensions.ValidateCluster(maxConnections, maxConnectionsPerEndpoint);
         lock (_stateGate)
         {
-            EnsureConnectionPoolSizingPublicationAllowed();
+            var state = DialPhase;
+            if (IsRuntimeConfigurationPublicationClosed(state))
+                return LifecycleClosed($"Connection-pool sizing cannot be updated while the client is {state}.");
             if (_cluster is null)
             {
-                throw new InvalidOperationException(
-                    "The active Client uses a fixed endpoint pool. Use UpdateFixedConnectionPoolSizing instead.");
+                return ModeConflict(
+                    "The active Client uses a fixed endpoint pool. Use TryUpdateFixedConnectionPoolSizing instead.");
             }
             if (maxConnections < _maximumReadinessWaitThreshold)
             {
@@ -79,7 +98,7 @@ internal sealed partial class SharpLinkClient : ISharpLinkConnectionPoolSizingRu
             if (options.MaxConnections == maxConnections &&
                 options.MaxConnectionsPerEndpoint == maxConnectionsPerEndpoint)
             {
-                return;
+                return SharpLinkRuntimeConfigurationUpdateResult.Success();
             }
 
             AdvanceConnectionPoolSizingGenerationLocked();
@@ -87,19 +106,7 @@ internal sealed partial class SharpLinkClient : ISharpLinkConnectionPoolSizingRu
         }
 
         ScheduleConnectionPoolSizingReconciliation();
-    }
-
-    private void EnsureConnectionPoolSizingPublicationAllowed()
-    {
-        var state = State;
-        if (Volatile.Read(ref _stopStarted) != 0 ||
-            state is SharpLinkConnectionState.Draining or
-                SharpLinkConnectionState.Stopped or
-                SharpLinkConnectionState.Faulted)
-        {
-            throw new InvalidOperationException(
-                $"Connection-pool sizing cannot be updated while the client is {state}.");
-        }
+        return SharpLinkRuntimeConfigurationUpdateResult.Success();
     }
 
     private void AdvanceConnectionPoolSizingGenerationLocked()

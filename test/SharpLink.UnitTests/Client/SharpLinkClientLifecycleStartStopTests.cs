@@ -22,7 +22,10 @@ public sealed class SharpLinkClientLifecycleStartStopTests
         await Task.WhenAll(connects);
 
         Ensure(transport.ConnectCount == 1, "concurrent calls should share one transport attempt");
-        Ensure(client.State == SharpLinkConnectionState.Ready, "client state should be ready");
+        Ensure(client.ClusterState == SharpLinkClusterState.Ready &&
+               client.LifecycleState == SharpLinkClientLifecycleState.Created &&
+               client.Readiness == SharpLinkReadinessState.NotReady,
+            "explicit connect makes the cluster reachable without starting local readiness");
         await client.ConnectAsync();
         Ensure(transport.ConnectCount == 1, "repeated ready connect should complete without new loops");
     }
@@ -45,7 +48,7 @@ public sealed class SharpLinkClientLifecycleStartStopTests
 
         transport.ReleaseConnect();
         await survivingWaiter.WaitAsync(TimeSpan.FromSeconds(2));
-        Ensure(client.State == SharpLinkConnectionState.Ready,
+        Ensure(client.ClusterState == SharpLinkClusterState.Ready,
             "the shared fixed connect should still publish a ready connection");
     }
 
@@ -107,13 +110,18 @@ public sealed class SharpLinkClientLifecycleStartStopTests
         });
         try
         {
-            await callbackStarted.Task;
-            Ensure(stopReturned.Task.IsCompleted,
-                "an async StopAsync call must return before a blocking cancellation callback finishes");
+            await callbackStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // The callback may publish its start on another thread before the
+            // StopAsync caller publishes its return. Wait for that publication
+            // while the callback remains blocked, not for either worker to win
+            // a scheduling race. A synchronously blocking StopAsync still fails.
+            var stop = await stopReturned.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(!releaseCallback.IsSet && !stop.IsCompleted,
+                "StopAsync must return without waiting for the blocked shutdown callback");
 
             releaseCallback.Set();
             await invocation.WaitAsync(TimeSpan.FromSeconds(2));
-            await (await stopReturned.Task).WaitAsync(TimeSpan.FromSeconds(2));
+            await stop.WaitAsync(TimeSpan.FromSeconds(2));
         }
         finally
         {
@@ -206,7 +214,7 @@ public sealed class SharpLinkClientLifecycleStartStopTests
         Ensure(ContainsException(failure, static exception =>
                 exception is InvalidOperationException { Message: "ready connection cleanup failed" }),
             "initial pool rollback must retain the ready connection cleanup failure");
-        Ensure(client.State == SharpLinkConnectionState.Faulted,
+        Ensure(client.ClusterState == SharpLinkClusterState.Unavailable,
             "cleanup failure must not strand the client in Connecting state");
 
         try
@@ -228,7 +236,7 @@ public sealed class SharpLinkClientLifecycleStartStopTests
         await Task.WhenAll(
             client.StopAsync().AsTask(),
             client.StopAsync().AsTask());
-        Ensure(client.State == SharpLinkConnectionState.Stopped, "stopped state");
+        Ensure(client.ClusterState == SharpLinkClusterState.Stopped, "stopped state");
 
         try
         {

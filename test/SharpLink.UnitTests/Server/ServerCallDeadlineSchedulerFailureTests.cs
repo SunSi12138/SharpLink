@@ -70,6 +70,9 @@ public class ServerCallDeadlineSchedulerFailureTests
 
         Cleanup(calls, first);
         Cleanup(calls, second);
+
+        // Also verify re-arming when Change itself fails, before any scan can run.
+        VerifyTimerChangeFailures();
     }
 
     [Test]
@@ -105,6 +108,138 @@ public class ServerCallDeadlineSchedulerFailureTests
             "each isolated exact-deadline scan should perform one bounded snapshot rent");
         Ensure(!pool.SawLiveLeaseOnReturn,
             "100k repeated scans must not return any snapshot retaining a live lease reference");
+    }
+
+    private static void VerifyTimerChangeFailures()
+    {
+        VerifyFailedArm(failures: 1, earlierReentrantCall: false);
+        VerifyFailedArm(failures: 2, earlierReentrantCall: false);
+        VerifyFailedArm(failures: 1, earlierReentrantCall: true);
+
+        var time = new FailingClock { Failures = 1 };
+        var calls = new StripedLongMap<ServerCallCancellationState>(new RuntimeConcurrencyOptions());
+        using var scheduler = new ServerCallDeadlineScheduler(calls, maxCalls: 8, time);
+        var state = CreateState(24, TimeSpan.FromSeconds(1), time.Clock);
+        time.DuringFailure = scheduler.Dispose;
+        calls.Set(state.RequestId, state);
+        try
+        {
+            scheduler.Register(state);
+            throw new Exception("dispose hid the original failure");
+        }
+        catch (InvalidOperationException e) when (ReferenceEquals(e, time.Original)) { }
+        finally { Cleanup(calls, state); }
+        Ensure(time.Changes == 1 && time.Clock.ActiveTimerCount == 0, "do not arm after dispose");
+    }
+
+    private static void VerifyFailedArm(int failures, bool earlierReentrantCall)
+    {
+        var time = new FailingClock();
+        var calls = new StripedLongMap<ServerCallCancellationState>(new RuntimeConcurrencyOptions());
+        using var scheduler = new ServerCallDeadlineScheduler(calls, maxCalls: 8, time);
+        var failed = CreateState(20, TimeSpan.FromSeconds(1), time.Clock);
+        var delay = TimeSpan.FromMilliseconds(earlierReentrantCall ? 500 : 2000);
+        var live = CreateState(21, delay, time.Clock);
+        var later = CreateState(22, TimeSpan.FromSeconds(4), time.Clock);
+        var previous = CreateState(23, TimeSpan.FromSeconds(10), time.Clock);
+        try
+        {
+            if (failures == 2)
+            {
+                calls.Set(previous.RequestId, previous);
+                scheduler.Register(previous);
+            }
+
+            time.Changes = 0;
+            time.Failures = failures;
+            time.WriteAfterReentry = earlierReentrantCall;
+            time.DuringFailure = () =>
+            {
+                calls.Set(live.RequestId, live);
+                scheduler.Register(live);
+            };
+            calls.Set(failed.RequestId, failed);
+            try
+            {
+                scheduler.Register(failed);
+                throw new Exception("tracking failure was lost");
+            }
+            catch (InvalidOperationException e) when (ReferenceEquals(e, time.Original)) { }
+            Ensure(calls.TryRemove(failed.RequestId, failed), "remove only the failed owner");
+            Ensure(time.Changes == (earlierReentrantCall ? 3 : 2), "one recovery plus any earlier registration");
+
+            if (failures == 2)
+            {
+                // The old 10s timer cannot cover the 2s call which joined the failed arm.
+                calls.Set(later.RequestId, later);
+                time.DuringSuccess = () => scheduler.Register(later);
+                scheduler.Register(later);
+                Ensure(time.DuringSuccess is null, "the recovery should exercise reentrant registration");
+                Ensure(time.Changes == 3, "later registration must retry a failed arm");
+            }
+
+            time.Clock.Advance(delay - TimeSpan.FromTicks(1));
+            Ensure(live.Reason == ServerCallCancellationReason.None, "a shared bound must not expire the call early");
+            time.Clock.Advance(TimeSpan.FromTicks(1));
+            Ensure(live.Reason == ServerCallCancellationReason.DeadlineExceeded, "the surviving call must expire on time");
+            if (failures == 2)
+            {
+                time.Clock.Advance(TimeSpan.FromSeconds(2));
+                Ensure(later.Reason == ServerCallCancellationReason.DeadlineExceeded, "retry trigger lost its own deadline");
+                time.Clock.Advance(TimeSpan.FromSeconds(6));
+                Ensure(previous.Reason == ServerCallCancellationReason.DeadlineExceeded, "original timer's call was lost");
+            }
+        }
+        finally
+        {
+            Cleanup(calls, failed);
+            Cleanup(calls, live);
+            Cleanup(calls, later);
+            Cleanup(calls, previous);
+        }
+    }
+
+    private sealed class FailingClock : TimeProvider
+    {
+        internal ManualTimeProvider Clock { get; } = new();
+        internal InvalidOperationException Original { get; } = new("first arm failure");
+        internal Action? DuringFailure;
+        internal Action? DuringSuccess;
+        internal bool WriteAfterReentry;
+        internal int Changes;
+        internal int Failures;
+
+        public override long TimestampFrequency => Clock.TimestampFrequency;
+        public override long GetTimestamp() => Clock.GetTimestamp();
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+            => new FailingTimer(this, Clock.CreateTimer(callback, state, dueTime, period));
+
+        private sealed class FailingTimer(FailingClock owner, ITimer inner) : ITimer
+        {
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                owner.Changes++;
+                if (owner.Failures == 0)
+                {
+                    var onSuccess = owner.DuringSuccess;
+                    owner.DuringSuccess = null;
+                    onSuccess?.Invoke();
+                    return inner.Change(dueTime, period);
+                }
+
+                owner.Failures--;
+                var hook = owner.DuringFailure;
+                owner.DuringFailure = null;
+                hook?.Invoke();
+                if (owner.WriteAfterReentry)
+                    inner.Change(dueTime, period); // Simulate overwriting a newer successful Change before failing.
+                throw hook is not null ? owner.Original : new InvalidOperationException("second arm failure");
+            }
+
+            public void Dispose() => inner.Dispose();
+            public ValueTask DisposeAsync() => inner.DisposeAsync();
+        }
     }
 
     private static ServerCallCancellationState CreateState(

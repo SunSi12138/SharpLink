@@ -1,5 +1,3 @@
-using System.Linq;
-
 namespace SharpLink.UnitTests;
 
 public class SdkTypeForwardingTests
@@ -29,24 +27,21 @@ public class SdkTypeForwardingTests
     ];
 
     [Test]
-    public void SdkAssemblyShouldForwardEveryPublishedContractTypeToAbstractions()
+    public void SdkMustNotForwardAndContractTypesMustRemainInAbstractions()
     {
         var sdkAssembly = System.Reflection.Assembly.Load("SharpLink.Sdk");
-        var forwardedTypes = sdkAssembly.GetForwardedTypes()
-            .ToDictionary(type => type.FullName!, StringComparer.Ordinal);
-
-        Ensure(forwardedTypes.Count == PublishedContractTypes.Length,
-            "SDK should expose exactly the published contract types as forwarders");
+        var abstractions = typeof(SharpLink.Sdk.IService).Assembly;
+        Ensure(abstractions.GetName().Name == "SharpLink.Abstractions",
+            "Contract types must remain defined by Abstractions.");
+        Ensure(sdkAssembly.GetForwardedTypes().Length == 0,
+            "3.0 retires the legacy SDK assembly identity for contract types.");
 
         foreach (var typeName in PublishedContractTypes)
         {
-            if (!forwardedTypes.TryGetValue(typeName, out var forwardedType))
-            {
-                throw new InvalidOperationException($"SDK should forward {typeName}");
-            }
-
-            Ensure(forwardedType.Assembly.GetName().Name == "SharpLink.Abstractions",
-                $"{typeName} should resolve from SharpLink.Abstractions");
+            Ensure(abstractions.GetType(typeName, throwOnError: false)?.Assembly == abstractions,
+                $"{typeName} must still be defined by SharpLink.Abstractions.");
+            Ensure(sdkAssembly.GetType(typeName, throwOnError: false) is null,
+                $"{typeName} must no longer resolve by its legacy SDK assembly identity.");
         }
     }
 

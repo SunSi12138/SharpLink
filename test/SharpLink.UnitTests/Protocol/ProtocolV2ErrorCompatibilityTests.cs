@@ -3,19 +3,26 @@ namespace SharpLink.UnitTests.Protocol;
 public class ProtocolV2ErrorCompatibilityTests
 {
     [Test]
-    public async Task StructuredErrorShapeShouldRejectPublishedMinorThreePeers()
+    [Arguments((ushort)2)]
+    [Arguments((ushort)3)]
+    [Arguments((ushort)4)]
+    public async Task PreparedProfileShouldRejectEarlierWireMinors(ushort legacyMinor)
     {
-        Ensure(ProtocolV2Constants.MinorVersion == 4, "2.0 increments the published minor 3 once");
+        // 2.0.3 used minor 4; prepared bindings require a new grammar.
+        const ushort preparedProfileMinor = 5;
+        Ensure(ProtocolV2Constants.MinorVersion == preparedProfileMinor,
+            "this test must run on the exact prepared wire generation under rehearsal");
         Ensure(
-            ProtocolV2Constants.MinimumCompatibleMinorVersion == 4,
-            "published minor-3 peers must be rejected before decoding the structured error shape");
+            ProtocolV2Constants.MinimumCompatibleMinorVersion == preparedProfileMinor,
+            "the profile must reject older wire grammars before structured error decoding");
 
-        var policy = ProtocolV2Negotiator.CreateImplementedPolicy(
+        var policy = ProtocolV2NegotiationPolicy.Create(
+            ProtocolV2Constants.MinorVersion,
+            ProtocolV2Negotiator.AlwaysImplementedCapabilities,
             4 * 1024 * 1024,
             1024 * 1024,
             16 * 1024 * 1024,
             Array.Empty<SharpLinkCompressionProviderBinding>());
-        var legacyMinor = checked((ushort)(ProtocolV2Constants.MinimumCompatibleMinorVersion - 1));
         var legacyOffer = new ProtocolV2HandshakeRequest(
             legacyMinor,
             ProtocolV2Capabilities.None,

@@ -1,0 +1,371 @@
+{
+  "schemaVersion": 1,
+  "configurationFamilies": {
+    "F01": "runtime-profile-pools",
+    "F02": "protocol-wire-credit",
+    "F03": "transport-local-queues",
+    "F04": "topology-connections",
+    "F05": "deadline-retry-resilience",
+    "F06": "server-admission",
+    "F07": "codec-compression",
+    "F08": "hosting-service-lifetime",
+    "F09": "interception-context",
+    "F10": "observability"
+  },
+  "profiles": {
+    "tcp-oneway-plain": {
+      "families": [],
+      "adapter": "oneway"
+    },
+    "tcp-unary-plain": {
+      "families": [],
+      "adapter": "prepared-unary",
+      "meter": "off"
+    },
+    "tcp-unary-meter": {
+      "families": [
+        "F10"
+      ],
+      "adapter": "prepared-unary",
+      "meter": "on"
+    },
+    "tcp-named-stream-credit512": {
+      "families": [
+        "F02"
+      ],
+      "adapter": "named-credit512"
+    },
+    "tcp-unary-typed": {
+      "families": [
+        "F09"
+      ],
+      "adapter": "unary-controls",
+      "case": "typed"
+    },
+    "tcp-unary-typed-deadline": {
+      "families": [
+        "F05",
+        "F09"
+      ],
+      "adapter": "unary-controls",
+      "case": "typed-deadline"
+    },
+    "tcp-unary-retry-first": {
+      "families": [
+        "F05"
+      ],
+      "adapter": "unary-controls",
+      "case": "retry-first"
+    },
+    "tcp-unary-retry-once": {
+      "families": [
+        "F05"
+      ],
+      "adapter": "unary-controls",
+      "case": "retry-once"
+    },
+    "tcp-unary-admission-immediate": {
+      "families": [
+        "F06"
+      ],
+      "adapter": "admission-compression",
+      "case": "admission-immediate"
+    },
+    "tcp-unary-admission-queued": {
+      "families": [
+        "F06"
+      ],
+      "adapter": "admission-compression",
+      "case": "admission-queued"
+    },
+    "tcp-unary-admission-queue-full": {
+      "families": [
+        "F06"
+      ],
+      "adapter": "admission-compression",
+      "case": "admission-queue-full"
+    },
+    "tcp-unary-zstd-below-threshold": {
+      "families": [
+        "F07"
+      ],
+      "adapter": "admission-compression",
+      "case": "zstd-below-threshold"
+    },
+    "tcp-unary-zstd-compressed": {
+      "families": [
+        "F07"
+      ],
+      "adapter": "admission-compression",
+      "case": "zstd-compressed"
+    },
+    "tcp-unary-idempotent-off": {
+      "families": [],
+      "adapter": "unary-controls",
+      "case": "idempotent-off"
+    },
+    "tcp-unary-idempotent-deadline": {
+      "families": [
+        "F05"
+      ],
+      "adapter": "unary-controls",
+      "case": "idempotent-deadline"
+    },
+    "tcp-unary-idempotent-retry-deadline-typed-meter": {
+      "families": [
+        "F05",
+        "F09",
+        "F10"
+      ],
+      "adapter": "unary-controls",
+      "case": "idempotent-retry-deadline-typed-meter"
+    },
+    "tcp-unary-idempotent-retry-deadline-typed-meter-recovered": {
+      "families": [
+        "F05",
+        "F09",
+        "F10"
+      ],
+      "adapter": "unary-controls",
+      "case": "idempotent-retry-deadline-typed-meter-recovered"
+    },
+    "tcp-unary-idempotent-retry-deadline-typed-meter-recovered-activity-none": {
+      "families": [
+        "F05",
+        "F09",
+        "F10"
+      ],
+      "adapter": "unary-controls",
+      "case": "idempotent-retry-deadline-typed-meter-recovered",
+      "activity": "none"
+    },
+    "tcp-unary-idempotent-retry-deadline-typed-meter-recovered-activity-propagation": {
+      "families": [
+        "F05",
+        "F09",
+        "F10"
+      ],
+      "adapter": "unary-controls",
+      "case": "idempotent-retry-deadline-typed-meter-recovered",
+      "activity": "propagation"
+    },
+    "tcp-unary-idempotent-retry-deadline-typed-meter-recovered-activity-all-data": {
+      "families": [
+        "F05",
+        "F09",
+        "F10"
+      ],
+      "adapter": "unary-controls",
+      "case": "idempotent-retry-deadline-typed-meter-recovered",
+      "activity": "all-data"
+    },
+    "tcp-unary-idempotent-retry-deadline-typed-meter-exhausted": {
+      "families": [
+        "F05",
+        "F09",
+        "F10"
+      ],
+      "adapter": "unary-controls",
+      "case": "idempotent-retry-deadline-typed-meter-exhausted"
+    },
+    "tcp-ack-plain": {
+      "families": [],
+      "adapter": "oneway"
+    },
+    "tcp-input-stream-credit512": {
+      "families": [
+        "F02"
+      ],
+      "adapter": "named-credit512"
+    },
+    "tcp-output-stream-credit512": {
+      "families": [
+        "F02"
+      ],
+      "adapter": "named-credit512"
+    },
+    "tcp-duplex-stream-credit512": {
+      "families": [
+        "F02"
+      ],
+      "adapter": "named-credit512"
+    },
+    "tcp-oneway-stream-credit512": {
+      "families": [
+        "F02"
+      ],
+      "adapter": "named-credit512"
+    },
+    "sharedmemory-unary-plain": {
+      "families": [
+        "F03"
+      ],
+      "adapter": "prepared-unary",
+      "transport": "sharedmemory",
+      "meter": "off"
+    },
+    "sharedmemory-unary-meter": {
+      "families": [
+        "F03",
+        "F10"
+      ],
+      "adapter": "prepared-unary",
+      "transport": "sharedmemory",
+      "meter": "on"
+    },
+    "namedpipe-unary-plain": {
+      "families": [
+        "F03"
+      ],
+      "adapter": "prepared-unary",
+      "transport": "namedpipe",
+      "meter": "off"
+    },
+    "namedpipe-unary-meter": {
+      "families": [
+        "F03",
+        "F10"
+      ],
+      "adapter": "prepared-unary",
+      "transport": "namedpipe",
+      "meter": "on"
+    },
+    "uds-unary-plain": {
+      "families": [
+        "F03"
+      ],
+      "adapter": "prepared-unary",
+      "transport": "uds",
+      "meter": "off"
+    },
+    "uds-unary-meter": {
+      "families": [
+        "F03",
+        "F10"
+      ],
+      "adapter": "prepared-unary",
+      "transport": "uds",
+      "meter": "on"
+    },
+    "tcp-typed-success-000": {
+      "families": [],
+      "adapter": "typed-allocation"
+    },
+    "tcp-typed-success-110": {
+      "families": [
+        "F09"
+      ],
+      "adapter": "typed-allocation"
+    },
+    "tcp-typed-success-001": {
+      "families": [
+        "F05"
+      ],
+      "adapter": "typed-allocation"
+    },
+    "tcp-typed-success-111": {
+      "families": [
+        "F05",
+        "F09"
+      ],
+      "adapter": "typed-allocation"
+    },
+    "tcp-typed-success-101": {
+      "families": [
+        "F05",
+        "F09"
+      ],
+      "adapter": "typed-allocation"
+    },
+    "tcp-typed-success-011": {
+      "families": [
+        "F05",
+        "F09"
+      ],
+      "adapter": "typed-allocation"
+    },
+    "tcp-typed-timeout": {
+      "families": [
+        "F05",
+        "F09"
+      ],
+      "adapter": "typed-allocation"
+    },
+    "tcp-typed-cancellable-success": {
+      "families": [
+        "F05",
+        "F09"
+      ],
+      "adapter": "typed-allocation"
+    },
+    "tcp-typed-cancel": {
+      "families": [
+        "F05",
+        "F09"
+      ],
+      "adapter": "typed-allocation"
+    },
+    "tcp-unary-metadata-zstd-below-threshold": {
+      "families": [
+        "F07",
+        "F09"
+      ],
+      "adapter": "admission-compression",
+      "case": "metadata-zstd-below-threshold"
+    },
+    "tcp-unary-metadata-zstd-compressed": {
+      "families": [
+        "F07",
+        "F09"
+      ],
+      "adapter": "admission-compression",
+      "case": "metadata-zstd-compressed"
+    },
+    "tcp-unary-call-di-async-dispose": {
+      "families": [
+        "F08"
+      ],
+      "adapter": "call-lifetime"
+    },
+    "tcp-named-stream-credit512-deadline": {
+      "families": [
+        "F02",
+        "F05"
+      ],
+      "adapter": "named-credit512"
+    },
+    "tcp-named-stream-credit512-cancel": {
+      "families": [
+        "F02",
+        "F05"
+      ],
+      "adapter": "named-credit512"
+    },
+    "tcp-unary-idempotent-off-split": {
+      "families": [],
+      "adapter": "unary-split"
+    },
+    "tcp-unary-idempotent-retry-deadline-typed-meter-recovered-split": {
+      "families": [
+        "F05",
+        "F09",
+        "F10"
+      ],
+      "adapter": "unary-split"
+    },
+    "tcp-unary-admission-retry-deadline-first": {
+      "families": [
+        "F05",
+        "F06"
+      ],
+      "adapter": "admission-retry"
+    },
+    "tcp-unary-admission-retry-deadline-recovered": {
+      "families": [
+        "F05",
+        "F06"
+      ],
+      "adapter": "admission-retry"
+    }
+  }
+}

@@ -1,4 +1,12 @@
+using System.Runtime.CompilerServices;
+
 namespace SharpLink.Server;
+
+internal abstract class ServerGeneratedInputOwner
+{
+    internal ServerGeneratedInputOwner? Next { get; set; }
+    internal abstract ValueTask CloseAsync();
+}
 
 /// <summary>
 /// Binds generated streaming operations to one Server connection. Runtime owns protocol pumping;
@@ -7,11 +15,26 @@ namespace SharpLink.Server;
 internal sealed class ServerGeneratedBridge(
     SharpLinkServer server,
     RpcSession session,
-    StripedLongMap<ServerCallCancellationState> callCancellations) : IRpcGeneratedServerBridge
+    StripedLongMap<ServerCallCancellationState> callCancellations) : IRpcGeneratedServerBridge, IRpcGeneratedUnaryServerBridge
 {
     private readonly RpcSessionGeneratedServerBridge _protocolBridge = new(session);
 
-    public void EnsureUserCodeEntry(long requestId)
+    // Older generated stubs query this property after legacy middleware. Once a
+    // chain has existed, these stubs must not skip a captured generation on disable.
+    public bool HasUnaryInterceptors => server.TypedInterceptors.EverEnabled;
+
+    public ValueTask<TResponse> InvokeUnary<TRequest, TResponse, TTerminal>(in RpcMethodDescriptor method, TRequest request,
+        CancellationToken cancellationToken, in RpcGeneratedEntryDeadline deadline,
+        TTerminal terminal)
+        where TTerminal : struct, IRpcGeneratedUnaryTerminal<TRequest, TResponse>
+    {
+        if (deadline.TypedInterceptors is not { } interceptors)
+            return terminal.InvokeAsync(request);
+        var context = new SharpLinkUnaryCallContext(method, deadline.GetCallContextValue(), cancellationToken);
+        return interceptors.InvokeAsync<TRequest, TResponse, TTerminal>(request, context, terminal);
+    }
+
+    public void EnsureUserCodeEntry(long requestId, SharpLinkCallContextSnapshot? callContext = null)
     {
         if (callCancellations.TryCapture(
                 requestId,
@@ -37,8 +60,8 @@ internal sealed class ServerGeneratedBridge(
         }
 
         // Timed non-cooperative calls intentionally may not allocate a call state. They still
-        // carry the frozen receiver deadline in the ambient invocation context.
-        if (SharpLinkCallContext.Current is { } context &&
+        // carry the frozen receiver deadline in the explicitly supplied snapshot.
+        if (callContext is { } context &&
             context.DeadlineTimeProvider is { } timeProvider &&
             context.LocalRpcDeadline.IsExpired(timeProvider))
         {
@@ -53,65 +76,83 @@ internal sealed class ServerGeneratedBridge(
         ushort streamId,
         IRpcCodec<T> codec,
         bool payloadNullable,
-        CancellationToken cancellationToken)
-        => new UserCodeEntryAsyncEnumerable<T>(
-            this,
-            requestId,
-            _protocolBridge.CreateInboundStream(
-                requestId,
-                streamId,
-                codec,
-                payloadNullable,
-                cancellationToken));
+        CancellationToken cancellationToken, SharpLinkCallContextSnapshot? callContext = null)
+    {
+        var input = new UserCodeEntryAsyncEnumerable<T>(this, requestId, callContext,
+            session.CreateGeneratedInboundStream(requestId, streamId, codec, payloadNullable, cancellationToken));
+        if (TryCaptureCall(requestId, out var callLease) && callLease.TryAcquire())
+        {
+            try { callLease.State.TrackGeneratedInput(input); }
+            finally { callLease.ReleaseUse(); }
+        }
+        return input;
+    }
 
-    public async ValueTask PumpOutboundStreamAsync<T>(
+    internal async ValueTask FinishGeneratedInputsAsync(long requestId)
+    {
+        Exception? failure = null;
+        if (TryCaptureCall(requestId, out var callLease) && callLease.TryAcquire())
+        {
+            try
+            {
+                for (var input = callLease.State.TakeGeneratedInputs(); input is not null;)
+                {
+                    var next = input.Next;
+                    input.Next = null;
+                    try { await input.CloseAsync().ConfigureAwait(false); }
+                    catch (Exception exception)
+                    {
+                        failure = failure is null ? exception : new AggregateException(failure, exception);
+                    }
+                    input = next;
+                }
+            }
+            finally { callLease.ReleaseUse(); }
+        }
+        await session.StreamManager.CompleteRequestStreamsAfterDispatchesAsync(requestId, failure)
+            .ConfigureAwait(false);
+        if (failure is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+    }
+
+    private bool TryCaptureCall(long requestId, out ServerCallCancellationLease lease)
+        => callCancellations.TryCapture(requestId, static (id, state) => state.CaptureLease(id), out lease);
+
+    private bool HasStaticOutputRegistration(long requestId)
+    {
+        if (!TryCaptureCall(requestId, out var lease) || !lease.TryAcquire())
+            return false;
+        try { return !lease.State.HasDynamicExecutionLease; }
+        finally { lease.ReleaseUse(); }
+    }
+
+    public ValueTask PumpOutboundStreamAsync<T>(
         long requestId,
         ushort streamId,
         IAsyncEnumerable<T> stream,
         IRpcCodec<T> codec,
-        bool payloadNullable,
-        long contractId,
-        long methodId,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            await _protocolBridge.PumpOutboundStreamAsync(
-                requestId,
-                streamId,
-                new UserCodeEntryAsyncEnumerable<T>(this, requestId, stream),
-                codec,
-                payloadNullable,
-                contractId,
-                methodId,
-                cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception exception) when (
-            exception is not OutOfMemoryException and not StackOverflowException)
-        {
-            // Once the framework call owner has selected a terminal, this pump has lost both
-            // user-code and wire-publication ownership. Do not run the application exception
-            // mapper and do not publish a second StreamComplete(Error); the selected call terminal
-            // is already responsible for the externally visible outcome. The local send-flow state
-            // still belongs to this pump and must be retired even though no wire terminal is sent.
-            if (GetSelectedTerminal(requestId) is { } selectedTerminal)
-            {
-                session.CompleteSendStream(requestId, streamId, selectedTerminal);
-                return;
-            }
+        RpcMethodDescriptor method,
+        CancellationToken cancellationToken, SharpLinkCallContextSnapshot? callContext = null)
+        => new OutputInvocation<T>(this, requestId, stream, callContext).PumpAsync(
+            streamId, codec, method, cancellationToken);
 
-            var protocolError = server.MapStreamServiceException(
-                callCancellations,
-                session,
-                requestId,
-                contractId,
-                methodId,
-                exception);
-            session.SendStreamErrorAsync(requestId, streamId, protocolError);
+    private void CompleteFailedOutput(
+        long requestId, ushort streamId, RpcMethodDescriptor method, Exception exception, SharpLinkCallContextSnapshot? callContext)
+    {
+        // A selected call terminal already owns the externally visible outcome. Close
+        // only local send flow here; the invocation still owns its physical output join.
+        if (GetSelectedTerminal(requestId, callContext) is { } selectedTerminal)
+        {
+            session.CompleteSendStream(requestId, streamId, selectedTerminal);
+            return;
         }
+
+        var protocolError = server.MapStreamServiceException(
+            callCancellations, session, requestId, method, exception, callContext);
+        session.SendStreamErrorAsync(requestId, streamId, protocolError);
     }
 
-    private SharpLinkException? GetSelectedTerminal(long requestId)
+    private SharpLinkException? GetSelectedTerminal(long requestId, SharpLinkCallContextSnapshot? callContext)
     {
         if (callCancellations.TryCapture(
                 requestId,
@@ -135,7 +176,7 @@ internal sealed class ServerGeneratedBridge(
             }
         }
 
-        if (SharpLinkCallContext.Current is { } context &&
+        if (callContext is { } context &&
             context.DeadlineTimeProvider is { } timeProvider &&
             context.LocalRpcDeadline.IsExpired(timeProvider))
         {
@@ -147,33 +188,92 @@ internal sealed class ServerGeneratedBridge(
     }
 
     private sealed class UserCodeEntryAsyncEnumerable<T>(
-        ServerGeneratedBridge bridge,
-        long requestId,
-        IAsyncEnumerable<T> stream) : IAsyncEnumerable<T>
+        ServerGeneratedBridge bridge, long requestId, SharpLinkCallContextSnapshot? callContext, PooledAsyncStreamDispatcher<T> stream)
+        : ServerGeneratedInputOwner, IAsyncEnumerable<T>
     {
+        private readonly long _lease = stream.CapturePhysicalLeaseGeneration();
+        internal override ValueTask CloseAsync() => stream.DisposeCapturedLeaseAsync(_lease);
+
         public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
         {
-            bridge.EnsureUserCodeEntry(requestId);
-            return new UserCodeEntryAsyncEnumerator(
-                bridge,
-                requestId,
-                stream.GetAsyncEnumerator(cancellationToken));
+            bridge.EnsureUserCodeEntry(requestId, callContext);
+            return new UserCodeEntryAsyncEnumerator<T>(bridge, requestId, callContext, stream.GetAsyncEnumerator(cancellationToken));
         }
+    }
 
-        private sealed class UserCodeEntryAsyncEnumerator(
-            ServerGeneratedBridge bridge,
-            long requestId,
-            IAsyncEnumerator<T> enumerator) : IAsyncEnumerator<T>
+    private abstract class OutputInvocationLifetime(ServerGeneratedBridge bridge, long requestId, object stream, SharpLinkCallContextSnapshot? callContext)
+        : IGeneratedOutputPhysicalLifetime
+    {
+        private object _streamOrTail = stream;
+        protected ServerGeneratedBridge Bridge { get; } = bridge;
+        protected SharpLinkCallContextSnapshot? CallContext { get; } = callContext;
+        protected long RequestId { get; } = requestId;
+        protected object Source => _streamOrTail;
+
+        public GeneratedOutputPhysicalTail GetPhysicalTail()
         {
-            public T Current => enumerator.Current;
-
-            public ValueTask<bool> MoveNextAsync()
-            {
-                bridge.EnsureUserCodeEntry(requestId);
-                return enumerator.MoveNextAsync();
-            }
-
-            public ValueTask DisposeAsync() => enumerator.DisposeAsync();
+            if (_streamOrTail is GeneratedOutputPhysicalTail existing)
+                return existing;
+            var tail = new GeneratedOutputPhysicalTail();
+            _streamOrTail = tail;
+            return tail;
         }
+
+        // This observer's state type must not close over a collectible application T.
+        // Its one caller consumes the internal ValueTask once after the physical join.
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        protected async ValueTask ObservePumpAsync(ValueTask pump, ushort streamId, RpcMethodDescriptor method)
+        {
+            try
+            {
+                await pump.ConfigureAwait(false);
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException and not StackOverflowException)
+            {
+                Bridge.CompleteFailedOutput(RequestId, streamId, method, exception, CallContext);
+            }
+            finally
+            {
+                // Retain the exact service/module lease, scope and invocation CTS until
+                // the original protocol work has physically exited.
+                if (_streamOrTail is GeneratedOutputPhysicalTail tail)
+                    await tail.JoinAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    private sealed class OutputInvocation<T>(
+        ServerGeneratedBridge bridge, long requestId, IAsyncEnumerable<T> stream, SharpLinkCallContextSnapshot? callContext)
+        : OutputInvocationLifetime(bridge, requestId, stream, callContext), IAsyncEnumerable<T>, IGeneratedOutputCreditRegistration
+    {
+        private bool? _staticCreditRegistration;
+
+        // One serialized output producer resolves the admitted generation at most once.
+        bool IGeneratedOutputCreditRegistration.IsStaticRegistration
+            => _staticCreditRegistration ??= Bridge.HasStaticOutputRegistration(RequestId);
+
+        internal ValueTask PumpAsync(
+            ushort streamId, IRpcCodec<T> codec, RpcMethodDescriptor method, CancellationToken cancellationToken)
+            => ObservePumpAsync(Bridge._protocolBridge.PumpOutboundStreamAsync(
+                RequestId, streamId, this, codec, method, cancellationToken, CallContext), streamId, method);
+
+        public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
+        {
+            Bridge.EnsureUserCodeEntry(RequestId, CallContext);
+            return new UserCodeEntryAsyncEnumerator<T>(Bridge, RequestId, CallContext,
+                ((IAsyncEnumerable<T>)Source).GetAsyncEnumerator(cancellationToken));
+        }
+    }
+
+    private sealed class UserCodeEntryAsyncEnumerator<T>(
+        ServerGeneratedBridge bridge, long requestId, SharpLinkCallContextSnapshot? callContext, IAsyncEnumerator<T> enumerator) : IAsyncEnumerator<T>
+    {
+        public T Current => enumerator.Current;
+        public ValueTask<bool> MoveNextAsync()
+        {
+            bridge.EnsureUserCodeEntry(requestId, callContext);
+            return enumerator.MoveNextAsync();
+        }
+        public ValueTask DisposeAsync() => enumerator.DisposeAsync();
     }
 }

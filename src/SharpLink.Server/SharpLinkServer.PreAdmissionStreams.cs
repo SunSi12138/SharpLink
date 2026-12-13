@@ -3,11 +3,22 @@ namespace SharpLink.Server;
 internal sealed partial class SharpLinkServer
 {
     private const int UnresolvedClientStreamCount = -1;
+    private const int MaxQueuedMetadataEntries = 4;
+    private const int MaxQueuedMetadataPrefixBytes = 128;
+
+    // Only pending, uncompressed calls without input streams can retain this
+    // bounded immutable snapshot. The byte charge still covers the whole frame.
+    private static SharpLinkMetadata? GetSmallQueuedMetadata(in ServerRequestEnvelope request, long payloadLength)
+        => request.Metadata is { Count: > 0 and <= MaxQueuedMetadataEntries } metadata &&
+           payloadLength - request.Arguments.Length <= MaxQueuedMetadataPrefixBytes
+            ? metadata
+            : null;
 
     private bool TryCopyAdmissionPayload(
         ReadOnlySequence<byte> payload,
         ProtocolV2FrameFlags flags,
-        out ServerRetainedAdmissionPayload? retainedPayload)
+        out ServerRetainedAdmissionPayload? retainedPayload,
+        SharpLinkMetadata? retainedMetadata = null)
     {
         retainedPayload = null;
         ServerRetainedCompressedPermit? retainedPermit = null;
@@ -21,13 +32,12 @@ internal sealed partial class SharpLinkServer
         IRpcByteBufferWriter? owner = null;
         try
         {
-            owner = _runtimeContext.Buffers.Rent(checked((int)payload.Length));
-            foreach (var segment in payload)
-                owner.Write(segment.Span);
-            retainedPayload = new ServerRetainedAdmissionPayload(
+            owner = CopyAdmissionPayload(payload);
+            retainedPayload = ServerRetainedAdmissionPayload.Create(
                 _runtimeContext.Buffers,
                 owner,
-                retainedPermit);
+                retainedPermit,
+                retainedMetadata);
             owner = null;
             retainedPermit = null;
             return true;
@@ -40,56 +50,71 @@ internal sealed partial class SharpLinkServer
         }
     }
 
+    private IRpcByteBufferWriter CopyAdmissionPayload(ReadOnlySequence<byte> payload)
+    {
+        var pool = _runtimeContext.Buffers;
+        var owner = pool.Rent(checked((int)payload.Length));
+        try
+        {
+            foreach (var segment in payload)
+                owner.Write(segment.Span);
+            return owner;
+        }
+        catch
+        {
+            pool.Return(owner);
+            throw;
+        }
+    }
+
     private void ReservePreAdmissionRequestStreams(
-        RpcSession session,
+        ServerConnectionState connection,
         long requestId,
         int clientStreamCount,
-        ServerCallCancellationState callState)
+        ServerCallCancellationState callState,
+        bool retainUntilLocalCompletion = false)
     {
         if (clientStreamCount == 0)
             return;
 
-        ReservePreAdmissionRequestStreamsCore(session, requestId, clientStreamCount, callState);
+        ReservePreAdmissionRequestStreamsCore(connection, requestId, clientStreamCount, callState, retainUntilLocalCompletion);
     }
 
     private void ReservePreAdmissionRequestStreamsCore(
-        RpcSession session,
+        ServerConnectionState connection,
         long requestId,
         int clientStreamCount,
-        ServerCallCancellationState callState)
+        ServerCallCancellationState callState,
+        bool retainUntilLocalCompletion)
     {
-        var streamManager = session.StreamManager;
+        var streamManager = connection.Session.StreamManager;
         var resourceGovernor = ResourceGovernor;
+        var cancellationToken = callState.InvocationToken;
+        var callLease = callState.CaptureLease(requestId);
         streamManager.ReservePreAdmissionStreams(
             requestId,
             clientStreamCount,
             _runtimeContext.Buffers,
             retainedBytes => resourceGovernor.TryReservePreAdmissionStreamBytes(retainedBytes),
             retainedBytes => resourceGovernor.ReleasePreAdmissionStreamBytes(retainedBytes),
-            () => callState.TryCancel(
-                ServerCallCancellationReason.PreAdmissionStreamResourceExhausted),
-            compressedPayload =>
+            () =>
             {
-                var decodedPayload = session.DecodeInboundPayload(
-                    ProtocolV2FrameType.StreamData,
-                    ProtocolV2FrameFlags.Compressed,
-                    compressedPayload,
-                    callState.InvocationToken,
-                    out var decodedOwner);
-                return new PreAdmissionDecodedPayload(
-                    decodedPayload.Slice(sizeof(ushort)),
-                    decodedOwner ?? throw new InvalidOperationException(
-                        "Compressed stream decoding did not return an owner."),
-                    _runtimeContext.Buffers);
-            });
+                if (!callLease.TryAcquire())
+                    return;
+                try { callLease.State.TryCancel(ServerCallCancellationReason.PreAdmissionStreamResourceExhausted); }
+                finally { callLease.ReleaseUse(); }
+            },
+            payload => DecodeDeferredInput(connection, requestId, payload, cancellationToken),
+            retainUntilLocalCompletion,
+            retainUntilLocalCompletion ? callLease.TerminalOwner : default);
     }
 
     private void ReservePreInvocationRequestStreams(
-        RpcSession session,
+        ServerConnectionState connection,
         int clientStreamCount,
         long requestId,
         CancellationToken cancellationToken,
-        bool retainUntilLocalCompletion = false)
+        StreamTerminalOwner retainedInputOwner = default)
     {
         if (clientStreamCount == 0)
             return;
@@ -97,31 +122,20 @@ internal sealed partial class SharpLinkServer
         // Keep captured callback state inside the streaming-only method. A lambda in
         // this scope would allocate its display class before the no-stream return.
         ReservePreInvocationRequestStreamsCore(
-            session, clientStreamCount, requestId, cancellationToken, retainUntilLocalCompletion);
+            connection, clientStreamCount, requestId, cancellationToken, retainedInputOwner);
     }
 
     private void ReservePreInvocationRequestStreamsCore(
-        RpcSession session,
+        ServerConnectionState connection,
         int clientStreamCount,
         long requestId,
         CancellationToken cancellationToken,
-        bool retainUntilLocalCompletion)
+        StreamTerminalOwner retainedInputOwner)
     {
+        var session = connection.Session;
         var streamManager = session.StreamManager;
-        Func<ReadOnlySequence<byte>, PreAdmissionDecodedPayload> decodeCompressed = compressedPayload =>
-        {
-            var decodedPayload = session.DecodeInboundPayload(
-                ProtocolV2FrameType.StreamData,
-                ProtocolV2FrameFlags.Compressed,
-                compressedPayload,
-                cancellationToken,
-                out var decodedOwner);
-            return new PreAdmissionDecodedPayload(
-                decodedPayload.Slice(sizeof(ushort)),
-                decodedOwner ?? throw new InvalidOperationException(
-                    "Compressed stream decoding did not return an owner."),
-                _runtimeContext.Buffers);
-        };
+        Func<ReadOnlySequence<byte>, PreAdmissionDecodedPayload> decodeCompressed =
+            payload => DecodeDeferredInput(connection, requestId, payload, cancellationToken);
 
         if (session.HasStreamFlowControl)
         {
@@ -136,7 +150,8 @@ internal sealed partial class SharpLinkServer
                 static _ => { },
                 static () => { },
                 decodeCompressed,
-                retainUntilLocalCompletion);
+                retainUntilLocalCompletion: retainedInputOwner.IsPresent,
+                retainedInputOwner: retainedInputOwner);
             return;
         }
 
@@ -164,8 +179,43 @@ internal sealed partial class SharpLinkServer
                             SharpLinkErrorCode.ResourceExhausted,
                             $"Deferred client-stream retention exceeded the {maxRetainedBytes}-byte limit without negotiated flow control.")),
                     decodeCompressed,
-                    retainUntilLocalCompletion,
-                    maxRetainedBytes));
+                    retainUntilLocalCompletion: retainedInputOwner.IsPresent,
+                    maxRetainedBytes: maxRetainedBytes,
+                    retainedInputOwner: retainedInputOwner));
+        }
+    }
+
+    // Raw items in a stable mailbox cannot reach this decoder until the typed
+    // invocation attaches. Provider execution can race the original terminal.
+    private static PreAdmissionDecodedPayload DecodeDeferredInput(
+        ServerConnectionState connection, long requestId, ReadOnlySequence<byte> payload, CancellationToken token)
+    {
+        var calls = connection.CallCancellations;
+        if (!TryAcceptInboundStreamProgress(calls, requestId, out var owned, out _) || !owned)
+            return default;
+
+        var session = connection.Session;
+        IRpcByteBufferWriter? owner = null;
+        try
+        {
+            var decoded = session.DecodeInboundPayload(
+                ProtocolV2FrameType.StreamData, ProtocolV2FrameFlags.Compressed, payload, token, out owner);
+            if (!TryAcceptInboundStreamProgress(calls, requestId, out owned, out _) || !owned)
+                return default;
+            var result = new PreAdmissionDecodedPayload(decoded.Slice(sizeof(ushort)),
+                owner ?? throw new InvalidOperationException("Compressed stream decode returned no owner."),
+                session.RuntimeContext.Buffers);
+            owner = null;
+            return result;
+        }
+        catch (OperationCanceledException) when (
+            !TryAcceptInboundStreamProgress(calls, requestId, out var stillOwned, out _) || !stillOwned)
+        {
+            return default;
+        }
+        finally
+        {
+            session.ReturnDecodedPayload(owner);
         }
     }
 
@@ -193,18 +243,23 @@ internal sealed partial class SharpLinkServer
             session.StreamManager.AbandonExistingRequestStreams(requestId, clientStreamCount);
     }
 
-    private int ResolveRawRequestClientStreamCount(ReadOnlySequence<byte> payload)
+    private static int ResolveRejectedOneWayInputCount(
+        ServerConnectionState connection, ReadOnlySequence<byte> payload, int declaredCount)
     {
+        if (declaredCount != 0)
+            return declaredCount;
         var reader = new SequenceReader<byte>(payload);
-        if (!reader.TryReadLittleEndian(out long contractId) ||
-            !reader.TryReadLittleEndian(out long methodId) ||
-            !Volatile.Read(ref _services).TryGetValue(contractId, out var registration) ||
-            !registration.Stub.TryGetMethodDescriptor(methodId, out var descriptor))
+        if (!reader.TryReadLittleEndian(out long bindingId) ||
+            !reader.TryReadLittleEndian(out long methodId))
         {
             return UnresolvedClientStreamCount;
         }
 
-        return descriptor.ClientStreamCount;
+        return connection.PreparedBindings.IsRetired(bindingId) ||
+            (connection.PreparedBindings.TryResolve(bindingId, out var registration) &&
+             registration.TryGetPreparedMethod(methodId, out var facts) &&
+             facts.Descriptor.Kind == RpcMethodKind.OneWay && !facts.Descriptor.HasClientStreams)
+            ? 0 : UnresolvedClientStreamCount;
     }
 
     private static void CompleteFailedRequestStreams(
@@ -227,7 +282,7 @@ internal sealed partial class SharpLinkServer
     }
 }
 
-internal sealed class ServerRetainedAdmissionPayload : IDisposable
+internal class ServerRetainedAdmissionPayload : IDisposable
 {
     private readonly SharpLinkBufferWriterPool _pool;
     private readonly IRpcByteBufferWriter _owner;
@@ -246,6 +301,18 @@ internal sealed class ServerRetainedAdmissionPayload : IDisposable
         _owner = owner;
         _retainedPermit = retainedPermit;
     }
+
+    internal static ServerRetainedAdmissionPayload Create(
+        SharpLinkBufferWriterPool pool,
+        IRpcByteBufferWriter owner,
+        ServerRetainedCompressedPermit? retainedPermit,
+        SharpLinkMetadata? retainedMetadata)
+        => retainedMetadata is null
+            ? new ServerRetainedAdmissionPayload(pool, owner, retainedPermit)
+            : new WithMetadata(pool, owner, retainedPermit, retainedMetadata);
+
+    internal SharpLinkMetadata? TakeMetadata()
+        => this is WithMetadata copy ? Interlocked.Exchange(ref copy.Metadata, null) : null;
 
     internal ReadOnlySequence<byte> Payload
     {
@@ -318,8 +385,19 @@ internal sealed class ServerRetainedAdmissionPayload : IDisposable
             ReleaseCore();
     }
 
+    private sealed class WithMetadata(
+        SharpLinkBufferWriterPool pool,
+        IRpcByteBufferWriter owner,
+        ServerRetainedCompressedPermit? retainedPermit,
+        SharpLinkMetadata metadata) : ServerRetainedAdmissionPayload(pool, owner, retainedPermit)
+    {
+        internal SharpLinkMetadata? Metadata = metadata;
+    }
+
     private void ReleaseCore()
     {
+        // A rejected or retired call never dispatched this snapshot.
+        _ = TakeMetadata();
         try
         {
             _pool.Return(_owner);

@@ -24,18 +24,20 @@ public class SharpLinkClientTimeBudgetTests
                 builder.UseRequestTimeout(TimeSpan.FromSeconds(30));
             });
         await client.ConnectAsync();
+        var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
 
         var method = MethodWithTimeout(TimeSpan.FromSeconds(120));
-        var channel = (IRpcChannel)client;
+        var channel = (SharpLinkClient)client;
         var request = default(RpcEmptyRequest);
 
-        var invocation = channel.InvokeUnaryAsync(
+        var invocation = channel.InvokeUnary(
             method,
             in request,
             RpcEmptyRequestCodec.Instance,
             channel.RuntimeContext.Codecs.GetCodec<int>(),
             metadata: null,
-            cancellationToken: default).AsTask();
+            cancellationToken: default,
+            prepared).AsTask();
         var sent = await transport.Connection.WaitForSentFrame(ProtocolV2FrameType.Request);
 
         Ensure((sent.Header.Flags & ProtocolV2FrameFlags.HasTimeBudget) != 0,
@@ -54,11 +56,7 @@ public class SharpLinkClientTimeBudgetTests
         var childTimeProvider = new ManualTimeProvider();
         var parentDeadline = RpcDeadline.Create(TimeSpan.FromSeconds(6), parentTimeProvider);
         parentTimeProvider.Advance(TimeSpan.FromSeconds(2));
-        using var scope = SharpLinkCallContext.Push(new SharpLinkCallContextSnapshot(
-            "parent",
-            null,
-            parentDeadline,
-            parentTimeProvider));
+        var parent = new SharpLinkParentDeadline(parentDeadline, parentTimeProvider);
 
         var transport = new TestClientTransportFactory();
         await using var client = ClientBuilderTestHelper.Build(
@@ -69,16 +67,18 @@ public class SharpLinkClientTimeBudgetTests
                 builder.UseRequestTimeout(TimeSpan.FromSeconds(30));
             });
         await client.ConnectAsync();
+        var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
 
-        var channel = (IRpcChannel)client;
+        var channel = (SharpLinkClient)client;
         var request = default(RpcEmptyRequest);
-        var invocation = channel.InvokeUnaryAsync(
+        var invocation = channel.InvokeUnary(
             MethodWithTimeout(TimeSpan.FromSeconds(120)),
             in request,
             RpcEmptyRequestCodec.Instance,
             channel.RuntimeContext.Codecs.GetCodec<int>(),
             metadata: null,
-            cancellationToken: default).AsTask();
+            cancellationToken: default,
+            prepared, in parent).AsTask();
         var sent = await transport.Connection.WaitForSentFrame(ProtocolV2FrameType.Request);
 
         Ensure(ReadTimeBudget(sent) == TimeSpan.FromSeconds(4),
@@ -88,16 +88,45 @@ public class SharpLinkClientTimeBudgetTests
     }
 
     [Test]
+    [Arguments(true, false)]
+    [Arguments(false, false)]
+    [Arguments(true, true)]
+    [Arguments(false, true)]
+    public async Task ExplicitParentUsesEarliestCapAndRejectsExpiredParent(bool sharedClock, bool earlierMethod)
+    {
+        var childClock = new ManualTimeProvider();
+        var parentClock = sharedClock ? childClock : new ManualTimeProvider();
+        var parent = new SharpLinkCallContextValue("parent", null, null,
+            RpcDeadline.Create(TimeSpan.FromSeconds(6), parentClock), parentClock).ParentDeadline;
+        parentClock.Advance(TimeSpan.FromSeconds(2));
+        await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory(), b =>
+        {
+            b.UseTimeProvider(childClock);
+            b.UseRequestTimeout(TimeSpan.FromSeconds(30));
+        });
+        var owner = (SharpLinkClient)client;
+        var method = MethodWithTimeout(TimeSpan.FromSeconds(earlierMethod ? 1 : 60));
+        var interceptors = owner.CaptureInterceptorGenerationForInvocation();
+        var control = owner.ResolveCallControlForInvocation(method, null, true, interceptors, in parent);
+        Ensure(control.Deadline.GetRemaining(childClock) == TimeSpan.FromSeconds(earlierMethod ? 1 : 4),
+            "the explicit cap must limit the child without overwriting a shorter method cap");
+
+        parentClock.Advance(TimeSpan.FromSeconds(5));
+        try
+        {
+            owner.ResolveCallControlForInvocation(method, null, true, interceptors, in parent);
+            throw new InvalidOperationException("expired parent was accepted at logical-call creation");
+        }
+        catch (SharpLinkException e) when (e.Code == SharpLinkErrorCode.DeadlineExceeded) { }
+    }
+
+    [Test]
     public async Task InheritedTimeBudgetHandoffDelayShouldNotBeDoubleCounted()
     {
         var timeProvider = new HandoffTimeProvider();
         var parentDeadline = RpcDeadline.Create(TimeSpan.FromSeconds(6), timeProvider);
         timeProvider.Advance(TimeSpan.FromSeconds(2));
-        using var scope = SharpLinkCallContext.Push(new SharpLinkCallContextSnapshot(
-            "parent",
-            null,
-            parentDeadline,
-            timeProvider));
+        var parent = new SharpLinkParentDeadline(parentDeadline, timeProvider);
 
         var transport = new TestClientTransportFactory();
         await using var client = ClientBuilderTestHelper.Build(
@@ -108,21 +137,23 @@ public class SharpLinkClientTimeBudgetTests
                 builder.UseRequestTimeout(TimeSpan.FromSeconds(30));
             });
         await client.ConnectAsync();
+        var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
 
         // ResolveCallControl first samples the local-policy anchor, then observes the shared parent
         // boundary. Advance the one shared monotonic clock on that second read: the parent is now
         // at t=5 with one second left. Preserving the original parent RpcDeadline must retain its
         // t=6 boundary rather than anchoring the remaining second back at logical entry.
         timeProvider.AdvanceOnTimestampRead(2, TimeSpan.FromSeconds(3));
-        var channel = (IRpcChannel)client;
+        var channel = (SharpLinkClient)client;
         var request = default(RpcEmptyRequest);
-        var invocation = channel.InvokeUnaryAsync(
+        var invocation = channel.InvokeUnary(
             MethodWithTimeout(TimeSpan.FromSeconds(120)),
             in request,
             RpcEmptyRequestCodec.Instance,
             channel.RuntimeContext.Codecs.GetCodec<int>(),
             metadata: null,
-            cancellationToken: default).AsTask();
+            cancellationToken: default,
+            prepared, in parent).AsTask();
         var sent = await transport.Connection.WaitForSentFrame(ProtocolV2FrameType.Request);
 
         Ensure(ReadTimeBudget(sent) == TimeSpan.FromSeconds(1),
@@ -137,11 +168,7 @@ public class SharpLinkClientTimeBudgetTests
         var timeProvider = new HandoffTimeProvider();
         var parentDeadline = RpcDeadline.Create(TimeSpan.FromSeconds(6), timeProvider);
         timeProvider.Advance(TimeSpan.FromSeconds(2));
-        using var scope = SharpLinkCallContext.Push(new SharpLinkCallContextSnapshot(
-            "parent",
-            null,
-            parentDeadline,
-            timeProvider));
+        var parent = new SharpLinkParentDeadline(parentDeadline, timeProvider);
 
         var transport = new TestClientTransportFactory();
         await using var client = ClientBuilderTestHelper.Build(
@@ -152,21 +179,23 @@ public class SharpLinkClientTimeBudgetTests
                 builder.UseRequestTimeout(TimeSpan.FromSeconds(30));
             });
         await client.ConnectAsync();
+        var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
 
         // The old projection sampled four seconds of parent lifetime at t=2 and could then be
         // descheduled before taking a fresh child anchor. Advancing on the third timestamp read
         // models that gap: re-anchoring four seconds at t=5 would incorrectly extend the parent
         // to t=9. A shared clock must preserve the original t=6 parent boundary and emit one second.
         timeProvider.AdvanceOnTimestampRead(3, TimeSpan.FromSeconds(3));
-        var channel = (IRpcChannel)client;
+        var channel = (SharpLinkClient)client;
         var request = default(RpcEmptyRequest);
-        var invocation = channel.InvokeUnaryAsync(
+        var invocation = channel.InvokeUnary(
             MethodWithTimeout(TimeSpan.FromSeconds(120)),
             in request,
             RpcEmptyRequestCodec.Instance,
             channel.RuntimeContext.Codecs.GetCodec<int>(),
             metadata: null,
-            cancellationToken: default).AsTask();
+            cancellationToken: default,
+            prepared, in parent).AsTask();
         var sent = await transport.Connection.WaitForSentFrame(ProtocolV2FrameType.Request);
 
         Ensure(ReadTimeBudget(sent) == TimeSpan.FromSeconds(1),
@@ -184,6 +213,7 @@ public class SharpLinkClientTimeBudgetTests
             transport,
             builder => builder.UseTimeProvider(timeProvider));
         await client.ConnectAsync();
+        var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
 
         var method = new RpcMethodDescriptor(
             ContractId: 1,
@@ -196,32 +226,32 @@ public class SharpLinkClientTimeBudgetTests
             ClientStreamCount: 1);
         var probe = new ProducerProbe();
         var streams = new ProbeClientStreams(probe);
-        var channel = (IRpcChannel)client;
+        var channel = (SharpLinkClient)client;
         var request = default(RpcEmptyRequest);
 
         // Drain all output associated with ConnectAsync before arming the one-shot writer hook.
-        // The ownership gate is unchanged: the producer still starts only after the owning
-        // Request finished emission. What changed is that emission no longer re-samples or
-        // arbitrates the TimeBudget, so the frame carries the remaining sampled at creation.
+        // Emission does not re-sample the TimeBudget. Starting the producer still checks
+        // the original pending deadline after publication.
         var connection = GetOnlyReadyConnection(client);
         await connection.Session.FlushSendQueueAsync();
         transport.Connection.RunOnNextOutputBufferRequest(
             () => timeProvider.AdvanceWithoutRunningTimers(TimeSpan.FromSeconds(5)));
-        var invocation = channel.InvokeClientStreamingAsync(
+        var invocation = channel.InvokeClientStreaming(
             method,
             in request,
             RpcEmptyRequestCodec.Instance,
             channel.RuntimeContext.Codecs.GetCodec<int>(),
             in streams,
             metadata: null,
-            cancellationToken: default).AsTask();
+            cancellationToken: default,
+            prepared,
+            producerLifetime: null).AsTask();
 
         var sent = await transport.Connection.WaitForSentFrame(ProtocolV2FrameType.Request);
         Ensure(ReadTimeBudget(sent) == TimeSpan.FromSeconds(5),
             "the wire TimeBudget must be the remaining sampled once when the frame is created");
-        await probe.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        Ensure(!invocation.IsCompleted,
-            "starting the client-stream producer must not complete the call on its own");
+        Ensure(!probe.Started.Task.IsCompleted,
+            "emitting the request after its deadline must not start the producer");
 
         // The pending deadline owns the terminal decision now that the send pump publishes
         // frames verbatim, so the elapsed budget fails the call and cancels the remote stream.
@@ -229,6 +259,7 @@ public class SharpLinkClientTimeBudgetTests
         var failure = await CaptureSharpLinkExceptionAsync(invocation);
         Ensure(failure.Code == SharpLinkErrorCode.DeadlineExceeded,
             "an emitted client-stream Request whose budget elapsed must fail through its pending deadline");
+        Ensure(!probe.Started.Task.IsCompleted, "the pending deadline must prevent producer start");
     }
 
     [Test]
@@ -249,7 +280,6 @@ public class SharpLinkClientTimeBudgetTests
             typeof(SharpLinkClientTimeBudgetTests).Assembly,
             manifest,
             registration);
-        var channel = new SharpLinkModuleRpcChannel(client, module);
         var method = new RpcMethodDescriptor(
             ContractId: 1,
             MethodId: 289,
@@ -260,13 +290,16 @@ public class SharpLinkClientTimeBudgetTests
             MethodTimeout: TimeSpan.FromSeconds(5));
         var request = default(RpcEmptyRequest);
 
-        var stream = channel.InvokeServerStreamingAsync(
+        var stream = SharpLinkModuleRpcChannel.InvokeServerStreamingDeferred(
+            client,
+            module,
             method,
             in request,
             RpcEmptyRequestCodec.Instance,
             client.RuntimeContext.Codecs.GetCodec<int>(),
             metadata: null,
-            cancellationToken: default);
+            cancellationToken: default,
+            prepared: SharpLinkClient.PreparedBindingSite.Unprepared);
 
         // The dynamic wrapper freezes the logical lifetime at proxy invocation. Let that lifetime
         // expire without running timers, then make the module drain before enumeration. The earlier
@@ -297,12 +330,13 @@ public class SharpLinkClientTimeBudgetTests
                 .UseTimeProvider(timeProvider)
                 .UseRequestTimeout(TimeSpan.FromSeconds(30)));
         await client.ConnectAsync();
+        var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
 
         // The benchmark probe declares neither [Timeout] nor a per-call deadline for its one-way and
         // streaming methods while the client runs with a 30 s default. Only the unary entry point
         // resolves that default, so only it may put a budget on the wire.
         var method = MethodWithoutTimeout(kind, 320 + (long)kind);
-        var channel = (IRpcChannel)client;
+        var channel = (SharpLinkClient)client;
         var request = default(RpcEmptyRequest);
         var noStreams = default(RpcNoClientStreams);
         var probe = new ProducerProbe();
@@ -317,13 +351,14 @@ public class SharpLinkClientTimeBudgetTests
         {
             case RpcMethodKind.Unary:
                 {
-                    var invocation = channel.InvokeUnaryAsync(
+                    var invocation = channel.InvokeUnary(
                         method,
                         in request,
                         RpcEmptyRequestCodec.Instance,
                         responseCodec,
                         metadata: null,
-                        cancellationToken: cancellation.Token);
+                        cancellationToken: cancellation.Token,
+                        prepared);
                     var sent = await transport.Connection.WaitForSentFrame(ProtocolV2FrameType.Request);
                     Ensure(HasTimeBudget(sent),
                         "the client default must reach a unary method that declares no [Timeout]");
@@ -335,13 +370,14 @@ public class SharpLinkClientTimeBudgetTests
                 }
             case RpcMethodKind.OneWay:
                 {
-                    var invocation = channel.InvokeOneWayAsync(
+                    var invocation = channel.InvokeOneWay(
                         method,
                         in request,
                         RpcEmptyRequestCodec.Instance,
                         in noStreams,
                         metadata: null,
-                        cancellationToken: default).AsTask();
+                        cancellationToken: default,
+                        prepared).AsTask();
                     var sent = await transport.Connection.WaitForSentFrame(ProtocolV2FrameType.Request);
                     Ensure(!HasTimeBudget(sent),
                         "the client default must not reach a plain OneWay benchmark method");
@@ -350,14 +386,15 @@ public class SharpLinkClientTimeBudgetTests
                 }
             case RpcMethodKind.ClientStreaming:
                 {
-                    var invocation = channel.InvokeClientStreamingAsync(
+                    var invocation = channel.InvokeClientStreaming(
                         method,
                         in request,
                         RpcEmptyRequestCodec.Instance,
                         responseCodec,
                         in producer,
                         metadata: null,
-                        cancellationToken: cancellation.Token).AsTask();
+                        cancellationToken: cancellation.Token,
+                        prepared, producerLifetime: null).AsTask();
                     var sent = await transport.Connection.WaitForSentFrame(ProtocolV2FrameType.Request);
                     Ensure(!HasTimeBudget(sent),
                         "the client default must not reach a client-streaming benchmark Request");
@@ -366,13 +403,15 @@ public class SharpLinkClientTimeBudgetTests
                 }
             case RpcMethodKind.ServerStreaming:
                 {
-                    await using var enumerator = channel.InvokeServerStreamingAsync(
+                    await using var enumerator = SharpLinkModuleRpcChannel.InvokeServerStreamingDeferred(
+                        channel, null,
                         method,
                         in request,
                         RpcEmptyRequestCodec.Instance,
                         responseCodec,
                         metadata: null,
-                        cancellationToken: cancellation.Token).GetAsyncEnumerator();
+                        cancellationToken: cancellation.Token,
+                        prepared).GetAsyncEnumerator();
                     var moveNext = enumerator.MoveNextAsync().AsTask();
                     var sent = await transport.Connection.WaitForSentFrame(ProtocolV2FrameType.Request);
                     Ensure(!HasTimeBudget(sent),
@@ -382,14 +421,16 @@ public class SharpLinkClientTimeBudgetTests
                 }
             default:
                 {
-                    await using var enumerator = channel.InvokeDuplexStreamingAsync(
+                    await using var enumerator = SharpLinkModuleRpcChannel.InvokeDuplexStreamingDeferred(
+                        channel, null,
                         method,
                         in request,
                         RpcEmptyRequestCodec.Instance,
                         responseCodec,
                         in producer,
                         metadata: null,
-                        cancellationToken: cancellation.Token).GetAsyncEnumerator();
+                        cancellationToken: cancellation.Token,
+                        prepared).GetAsyncEnumerator();
                     var moveNext = enumerator.MoveNextAsync().AsTask();
                     var sent = await transport.Connection.WaitForSentFrame(ProtocolV2FrameType.Request);
                     Ensure(!HasTimeBudget(sent),
@@ -411,39 +452,156 @@ public class SharpLinkClientTimeBudgetTests
                 .UseTimeProvider(timeProvider)
                 .UseRequestTimeout(TimeSpan.FromSeconds(30)));
         await client.ConnectAsync();
+        var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
 
         var method = MethodWithoutTimeout(RpcMethodKind.OneWay, 326);
-        var channel = (IRpcChannel)client;
+        var channel = (SharpLinkClient)client;
         var request = default(RpcEmptyRequest);
         var streams = default(RpcNoClientStreams);
 
         var connection = GetOnlyReadyConnection(client);
         await connection.Session.FlushSendQueueAsync();
         await DrainSentFramesAsync(transport);
+
         using var stall = new ManualResetEventSlim(initialState: false);
-        transport.Connection.RunOnNextOutputBufferRequest(() => stall.Wait(TimeSpan.FromSeconds(30)));
+        var emissionEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var frames = new List<TestSentFrame>();
+        var invocationAccepted = false;
+        var stallReleased = false;
+        var sendQueueFlushed = false;
+        var markerObserved = false;
 
-        var invocation = channel.InvokeOneWayAsync(
-            method,
-            in request,
-            RpcEmptyRequestCodec.Instance,
-            in streams,
-            metadata: null,
-            cancellationToken: default).AsTask();
+        // HealthCheck is a normal-queue frame, like Request and Cancel. Unlike Pong,
+        // its unique RequestId is a FIFO observation barrier across those frames,
+        // even when the send pump interleaves higher-priority protocol progress.
+        const long observationMarker = 0x326f6e6577617931L;
+        transport.Connection.RunOnNextOutputBufferRequest(() =>
+        {
+            emissionEntered.TrySetResult();
+            Ensure(stall.Wait(TimeSpan.FromSeconds(30)),
+                "the test must release the actual output-buffer emission");
+        });
 
-        // An untimed OneWay owns no lifetime, so it returns as soon as its frame is admitted rather
-        // than waiting for the transport write. What matters here is that letting the client default
-        // elapse neither fails the call nor produces the cancel a live deadline would publish.
-        await invocation.WaitAsync(TimeSpan.FromSeconds(5));
-        timeProvider.Advance(TimeSpan.FromSeconds(30));
+        try
+        {
+            var invocation = channel.InvokeOneWay(
+                method,
+                in request,
+                RpcEmptyRequestCodec.Instance,
+                in streams,
+                metadata: null,
+                cancellationToken: default,
+                prepared).AsTask();
 
-        stall.Set();
-        var frames = await ReadSentFramesAsync(transport, TimeSpan.FromMilliseconds(200));
-        Ensure(frames.Exists(static frame => frame.Header.Type == ProtocolV2FrameType.Request),
-            "an untimed OneWay must still publish its Request");
-        Ensure(frames.TrueForAll(static frame => frame.Header.Type is not ProtocolV2FrameType.Cancel),
-            "the client default must not turn an untimed OneWay into a deadline that cancels");
+            // Admission is not emission: the untimed OneWay must complete while its
+            // queued Request is actually blocked at the transport output boundary.
+            await emissionEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(!stall.IsSet, "the Request emission must still be stalled");
+            await invocation.WaitAsync(TimeSpan.FromSeconds(5));
+            invocationAccepted = true;
+
+            // No local OneWay deadline may be derived from the 30 s client fallback.
+            timeProvider.Advance(TimeSpan.FromSeconds(30));
+
+            stall.Set();
+            stallReleased = true;
+
+            // The normal-queue marker follows the Request and any Cancel queued by
+            // an incorrect default deadline. Flush commits output to the pipe;
+            // observing this exact HealthCheck proves normal-queue predecessors
+            // were observed too, even if progress Pong/Ping frames interleave.
+            connection.Session.SendHealthCheck(observationMarker);
+            await connection.Session.FlushSendQueueAsync()
+                .AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            sendQueueFlushed = true;
+            await ReadThroughHealthCheckMarkerAsync(transport, observationMarker, frames);
+            markerObserved = true;
+            var requests = frames.FindAll(static frame =>
+                frame.Header.Type == ProtocolV2FrameType.Request);
+            Ensure(requests.Count == 1 && requests[0].Header.RequestId != 0,
+                "an untimed OneWay must publish exactly one Request");
+            Ensure(!HasTimeBudget(requests[0]),
+                "an untimed OneWay Request must not inherit the client fallback TimeBudget");
+            Ensure(HasNoCancel(frames),
+                "the client default must not turn an untimed OneWay into a deadline that cancels");
+
+            // Negative control for the observer itself. Inject a synthetic Cancel on
+            // the normal queue, add a progress-queue Pong as an interleaving adversary,
+            // then a second normal-queue HealthCheck delimiter. Pong may be observed
+            // before OR after HealthCheck: only Cancel/HealthCheck are FIFO ordered.
+            const long controlMarker = observationMarker + 1;
+            connection.Session.SendCancelAsync(
+                unchecked((long)requests[0].Header.RequestId),
+                ProtocolV2CancelReason.Unspecified);
+            await connection.Session.SendPongWithBackpressureAsync(observationMarker)
+                .AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            connection.Session.SendHealthCheck(controlMarker);
+            await connection.Session.FlushSendQueueAsync()
+                .AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+            var controlFrames = new List<TestSentFrame>();
+            await ReadThroughHealthCheckMarkerAsync(transport, controlMarker, controlFrames);
+            Ensure(controlFrames.Exists(frame =>
+                    frame.Header.Type == ProtocolV2FrameType.Cancel &&
+                    frame.Header.RequestId == requests[0].Header.RequestId),
+                "normal-queue observation must detect the injected Cancel before its HealthCheck");
+            Ensure(!HasNoCancel(controlFrames),
+                "the very same no-Cancel assertion must reject a deliberately queued Cancel");
+        }
+        catch (Exception failure)
+        {
+            var observed = new List<string>(frames.Count);
+            foreach (var frame in frames)
+                observed.Add($"{frame.Header.Type}#{frame.Header.RequestId}");
+            throw new Exception(
+                "untimed OneWay emission observation failed: " +
+                $"emissionEntered={emissionEntered.Task.IsCompletedSuccessfully}, " +
+                $"invocationAccepted={invocationAccepted}, stallReleased={stallReleased}, " +
+                $"sendQueueFlushed={sendQueueFlushed}, markerObserved={markerObserved}, " +
+                $"frames=[{string.Join(", ", observed)}]",
+                failure);
+        }
+        finally
+        {
+            // Even failed phase/barrier assertions cannot leave the send-pump blocked
+            // until the callback's 30-second diagnostic ceiling expires.
+            stall.Set();
+        }
     }
+
+    /// <summary>
+    /// Waits until an exact normal-queue delimiter is parsed by the transport
+    /// observer. Progress frames may interleave; only a HealthCheck in the same
+    /// normal queue can close observation of the preceding Request/Cancel set.
+    /// </summary>
+    private static async Task ReadThroughHealthCheckMarkerAsync(
+        TestClientTransportFactory transport,
+        long markerRequestId,
+        List<TestSentFrame> frames)
+    {
+        for (var attempt = 0; attempt < 32; attempt++)
+        {
+            var next = await transport.Connection.TryReadNextSentFrameAsync(
+                TimeSpan.FromSeconds(5));
+            if (next is not { } frame)
+                break;
+            frames.Add(frame);
+            if (frame.Header.Type == ProtocolV2FrameType.HealthCheck &&
+                frame.Header.RequestId == unchecked((ulong)markerRequestId))
+                return;
+        }
+
+        var observed = new List<string>(frames.Count);
+        foreach (var frame in frames)
+            observed.Add($"{frame.Header.Type}#{frame.Header.RequestId}");
+        throw new Exception(
+            $"normal-queue HealthCheck marker {markerRequestId} not observed; " +
+            $"frames=[{string.Join(", ", observed)}]");
+    }
+
+    private static bool HasNoCancel(List<TestSentFrame> frames)
+        => frames.TrueForAll(static frame =>
+            frame.Header.Type is not ProtocolV2FrameType.Cancel);
 
     private static bool HasTimeBudget(TestSentFrame sent)
         => (sent.Header.Flags & ProtocolV2FrameFlags.HasTimeBudget) != 0;

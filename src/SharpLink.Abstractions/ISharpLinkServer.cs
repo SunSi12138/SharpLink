@@ -3,6 +3,13 @@ namespace SharpLink.Abstractions;
 /// <summary>Owns a SharpLink listener, its local runtime, and all sessions accepted from it.</summary>
 public interface ISharpLinkServer : ISharpLinkAssemblyRegistry, IAsyncDisposable
 {
+    /// <summary>Gets the typed interceptor registry for this Server instance.</summary>
+    /// <remarks>Use <c>TryGetTypedInterceptors</c> to discover capability before reading the registry.</remarks>
+    SharpLinkInterceptorRegistry TypedInterceptors
+        => this.TryGetTypedInterceptors(out var registry)
+            ? registry
+            : throw new NotSupportedException("This Server does not expose a typed interceptor registry.");
+
     /// <summary>Gets the lifecycle state of the local server runtime.</summary>
     SharpLinkServerLifecycleState LifecycleState { get; }
 
@@ -43,22 +50,6 @@ public interface ISharpLinkServer : ISharpLinkAssemblyRegistry, IAsyncDisposable
         return ValueTask.FromException<SharpLinkServerDesiredSessionSnapshot>(
             new NotSupportedException(
                 "This ISharpLinkServer implementation does not support desired-session publication."));
-    }
-
-    /// <summary>
-    /// Atomically replaces the server interceptor pipeline for service invocations that start after this call returns.
-    /// Calls already in progress retain the interceptor generation captured at their dispatch boundary.
-    /// </summary>
-    /// <param name="interceptors">The complete interceptor pipeline in execution order. The sequence is copied before publication.</param>
-    /// <exception cref="ArgumentNullException"><paramref name="interceptors"/> is null.</exception>
-    /// <exception cref="ArgumentException"><paramref name="interceptors"/> contains a null element.</exception>
-    /// <exception cref="InvalidOperationException">The server is draining, stopped, or faulted.</exception>
-    /// <exception cref="NotSupportedException">This implementation does not support runtime interceptor replacement.</exception>
-    void ReplaceInterceptors(IEnumerable<ISharpLinkServerInterceptor> interceptors)
-    {
-        ArgumentNullException.ThrowIfNull(interceptors);
-        throw new NotSupportedException(
-            "This ISharpLinkServer implementation does not support runtime interceptor replacement.");
     }
 
     /// <summary>

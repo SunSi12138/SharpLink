@@ -1,6 +1,6 @@
 namespace SharpLink.Client;
 
-internal sealed partial class SharpLinkClient
+internal sealed partial class SharpLinkClient : ISharpLinkClientCircuitBreakerControl
 {
     public SharpLinkCircuitBreakerPolicySnapshot GetCircuitBreakerPolicySnapshot()
     {
@@ -30,56 +30,12 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    public void UpdateCircuitBreaker(ISharpLinkCircuitBreakerOptions options)
-    {
-        var candidate = SharpLinkCircuitBreakerOptions.CopyValidated(options);
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientCircuitBreakerControl.TryUpdateCircuitBreaker(
+        ISharpLinkCircuitBreakerOptions options)
+        => TryUpdateCircuitBreakerCore(options);
 
-        lock (_stateGate)
-        {
-            EnsureEndpointAdmissionPublicationAllowed();
-            var current = _endpointAdmissionPolicy;
-            if (current is not null && current is not SharpLinkCircuitBreaker)
-            {
-                throw new InvalidOperationException(
-                    "The built-in circuit breaker and custom endpoint admission are mutually exclusive. Disable custom endpoint admission first.");
-            }
-
-            if (current is SharpLinkCircuitBreaker breaker)
-            {
-                var existing = breaker.CaptureConfiguration();
-                if (Matches(existing, candidate))
-                    return;
-                EnsureEndpointAdmissionGenerationAvailable();
-                breaker.UpdateConfiguration(candidate);
-                _endpointAdmissionPolicyGeneration++;
-                return;
-            }
-
-            EnsureEndpointAdmissionGenerationAvailable();
-            _endpointAdmissionPolicy = new SharpLinkCircuitBreaker(candidate, _runtimeContext.TimeProvider);
-            _endpointAdmissionPolicyGeneration++;
-        }
-    }
-
-    public void DisableCircuitBreaker()
-    {
-        lock (_stateGate)
-        {
-            EnsureEndpointAdmissionPublicationAllowed();
-            var current = _endpointAdmissionPolicy;
-            if (current is not null && current is not SharpLinkCircuitBreaker)
-            {
-                throw new InvalidOperationException(
-                    "Custom endpoint admission is active; it must be disabled through the custom endpoint admission runtime API.");
-            }
-            if (current is null)
-                return;
-
-            EnsureEndpointAdmissionGenerationAvailable();
-            _endpointAdmissionPolicy = null;
-            _endpointAdmissionPolicyGeneration++;
-        }
-    }
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientCircuitBreakerControl.TryDisableCircuitBreaker()
+        => TryDisableCircuitBreakerCore();
 
     private void EnsureEndpointAdmissionGenerationAvailable()
     {

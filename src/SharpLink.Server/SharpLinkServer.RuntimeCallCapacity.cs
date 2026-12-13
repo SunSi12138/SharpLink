@@ -1,8 +1,8 @@
 namespace SharpLink.Server;
 
-internal sealed partial class SharpLinkServer : ISharpLinkServerCallCapacityRuntimeControl
+internal sealed partial class SharpLinkServer : ISharpLinkServerCallCapacityControl
 {
-    void ISharpLinkServerCallCapacityRuntimeControl.UpdateCallCapacity(
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkServerCallCapacityControl.TryUpdateCallCapacity(
         int maxConcurrentCallsPerConnection,
         int maxConcurrentCallsPerServer)
     {
@@ -12,14 +12,12 @@ internal sealed partial class SharpLinkServer : ISharpLinkServerCallCapacityRunt
 
         lock (_stateGate)
         {
-            if (_lifecycle.HasStopStarted ||
-                CurrentState is ServerState.Draining or ServerState.Stopped or ServerState.Faulted)
-            {
-                throw new InvalidOperationException(
-                    "Call-capacity publication is sealed because the server is stopping.");
-            }
+            var state = CurrentState;
+            if (_lifecycle.HasStopStarted || IsRuntimeConfigurationPublicationClosed(state))
+                return LifecycleClosed("Call-capacity publication is sealed because the server is stopping.");
 
             _callAdmission.UpdateLimits(candidate);
+            return SharpLinkRuntimeConfigurationUpdateResult.Success();
         }
     }
 }

@@ -7,7 +7,7 @@ public class RuntimeInterceptorContinuationIntegrationTests
     [Test]
     public async Task ClientReplacementBeforeDownstreamNextAdvancesShouldRetainCapturedGeneration()
     {
-        await using var harness = await RuntimeInterceptorHarness.CreateAsync();
+        await using var harness = await InterceptorHarness.CreateAsync();
         var log = new ConcurrentQueue<string>();
         var a = new AwaitingClientInterceptor("A", log);
         var b = new GatedNextClientInterceptor("B", log);
@@ -15,7 +15,7 @@ public class RuntimeInterceptorContinuationIntegrationTests
         var x = new AwaitingClientInterceptor("X", log);
         var y = new AwaitingClientInterceptor("Y", log);
         var z = new AwaitingClientInterceptor("Z", log);
-        harness.Client.ReplaceInterceptors([a, b, c]);
+        harness.Client.TryReplaceInterceptors([a, b, c]).RequirePublished();
 
         var first = InvokeClientStreamingAsync(harness.Service, Task.CompletedTask);
         await b.Entered;
@@ -23,7 +23,7 @@ public class RuntimeInterceptorContinuationIntegrationTests
             "client-streaming invocation must remain pending before the delayed interceptor advances to next");
         EnsureSequence(log, "A:before", "B:before");
 
-        harness.Client.ReplaceInterceptors([x, y, z]);
+        harness.Client.TryReplaceInterceptors([x, y, z]).RequirePublished();
         b.Release();
         await first;
         await Task.WhenAll(a.Completed, b.Completed, c.Completed);
@@ -38,7 +38,7 @@ public class RuntimeInterceptorContinuationIntegrationTests
     [Test]
     public async Task ServerReplacementBeforeDownstreamNextAdvancesShouldRetainCapturedGeneration()
     {
-        await using var harness = await RuntimeInterceptorHarness.CreateAsync();
+        await using var harness = await InterceptorHarness.CreateAsync();
         var log = new ConcurrentQueue<string>();
         var a = new AwaitingServerInterceptor("A", log);
         var b = new GatedNextServerInterceptor("B", log);
@@ -46,7 +46,7 @@ public class RuntimeInterceptorContinuationIntegrationTests
         var x = new AwaitingServerInterceptor("X", log);
         var y = new AwaitingServerInterceptor("Y", log);
         var z = new AwaitingServerInterceptor("Z", log);
-        harness.Server.ReplaceInterceptors([a, b, c]);
+        harness.Server.TryReplaceInterceptors([a, b, c]).RequirePublished();
 
         var first = InvokeUnaryAsync(harness.Service);
         await b.Entered;
@@ -54,7 +54,7 @@ public class RuntimeInterceptorContinuationIntegrationTests
             "server unary invocation must remain pending before the delayed interceptor advances to next");
         EnsureSequence(log, "A:before", "B:before");
 
-        harness.Server.ReplaceInterceptors([x, y, z]);
+        harness.Server.TryReplaceInterceptors([x, y, z]).RequirePublished();
         b.Release();
         await first;
         await Task.WhenAll(a.Completed, b.Completed, c.Completed);
@@ -73,7 +73,7 @@ public class RuntimeInterceptorContinuationIntegrationTests
         var serverLog = new ConcurrentQueue<string>();
         var initialClient = new AwaitingClientInterceptor("client-build", clientLog);
         var initialServer = new AwaitingServerInterceptor("server-build", serverLog);
-        await using var harness = await RuntimeInterceptorHarness.CreateAsync(initialClient, initialServer);
+        await using var harness = await InterceptorHarness.CreateAsync(initialClient, initialServer);
 
         Ensure(await harness.Service.DescribeNumberAsync(1) == 2, "build-configured interceptor result");
         await Task.WhenAll(initialClient.Completed, initialServer.Completed).WaitAsync(TimeSpan.FromSeconds(3));
@@ -82,8 +82,8 @@ public class RuntimeInterceptorContinuationIntegrationTests
 
         Clear(clientLog);
         Clear(serverLog);
-        harness.Client.ReplaceInterceptors([]);
-        harness.Server.ReplaceInterceptors([]);
+        harness.Client.TryReplaceInterceptors([]).RequirePublished();
+        harness.Server.TryReplaceInterceptors([]).RequirePublished();
 
         Ensure(await harness.Service.DescribeNumberAsync(2) == 3, "disabled build generation result");
         Ensure(clientLog.IsEmpty, "empty runtime client snapshot must disable the Build interceptor generation");
@@ -243,64 +243,6 @@ public class RuntimeInterceptorContinuationIntegrationTests
                 log.Enqueue($"{id}:after");
                 _completed.TrySetResult();
             }
-        }
-    }
-
-    private sealed class RuntimeInterceptorHarness : IAsyncDisposable
-    {
-        private readonly CancellationTokenSource _serverCts;
-        private readonly Task _serverTask;
-
-        public ISharpLinkServer Server { get; }
-        public ISharpLinkClient Client { get; }
-        public IInterceptorTestService Service { get; }
-
-        private RuntimeInterceptorHarness(
-            CancellationTokenSource serverCts,
-            Task serverTask,
-            ISharpLinkServer server,
-            ISharpLinkClient client)
-        {
-            _serverCts = serverCts;
-            _serverTask = serverTask;
-            Server = server;
-            Client = client;
-            Service = client.Get<IInterceptorTestService>();
-        }
-
-        public static async Task<RuntimeInterceptorHarness> CreateAsync(
-            ISharpLinkClientInterceptor? clientInterceptor = null,
-            ISharpLinkServerInterceptor? serverInterceptor = null)
-        {
-            var cts = new CancellationTokenSource();
-            var serverBuilder = SharpLinkServerBuilder.Create()
-                .UseTcp(0, IPAddress.Loopback.ToString())
-                .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2));
-            if (serverInterceptor is not null)
-                serverBuilder.AddInterceptor(serverInterceptor);
-
-            var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
-            var server = serverBuilder.Build();
-            var serverTask = Task.Run(() => server.RunUntilStoppedAsync(cts.Token).AsTask(), CancellationToken.None);
-
-            var clientBuilder = SharpClientBuilder.Create().DisableRequestTimeout()
-                .UseTcp(IPAddress.Loopback.ToString(), port)
-                .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2));
-            if (clientInterceptor is not null)
-                clientBuilder.AddInterceptor(clientInterceptor);
-
-            var client = clientBuilder.Build();
-            await client.ConnectAsync(cts.Token);
-            return new RuntimeInterceptorHarness(cts, serverTask, server, client);
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            await Client.DisposeAsync();
-            await _serverCts.CancelAsync();
-            await Server.DisposeAsync();
-            await Task.WhenAny(_serverTask, Task.Delay(1000, CancellationToken.None));
-            _serverCts.Dispose();
         }
     }
 }

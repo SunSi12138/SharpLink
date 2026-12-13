@@ -17,4 +17,8 @@
     <PackageReference Include="SharpLink.Runtime" Version="$(SharpLinkPackageVersion)" />
     <PackageReference Include="SharpLink.Sdk" Version="$(SharpLinkPackageVersion)" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../SharpLink.PackageSmoke/GenerationControlSerializationProbe.cs" Link="GenerationControlSerializationProbe.cs" />
+    <Compile Include="../SharpLink.PackageSmoke/ApplicationGenerationInventory.cs" Link="ApplicationGenerationInventory.cs" />
+  </ItemGroup>
 </Project>

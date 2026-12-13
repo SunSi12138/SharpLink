@@ -8,11 +8,13 @@ internal sealed partial class SharpLinkServer
         ProtocolV2FrameFlags flags,
         ReadOnlySequence<byte> payload,
         ServerRequestEnvelope request,
-        ServiceRegistration serviceInfo,
+        CancellationToken moduleCancellation,
+        PreparedMethodFacts facts,
+        ServerPreparedBindings.Use binding,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         CancellationToken serverLoopToken,
         ServerCallCancellationState? admittedCallState,
-        ServerRequestPermit requestOwner,
+        ServerDispatchPermit requestOwner,
         ServerRetainedAdmissionPayload? retainedAdmissionPayload)
     {
         var session = connection.Session;
@@ -79,10 +81,16 @@ internal sealed partial class SharpLinkServer
                 requestId,
                 request.RpcDeadline,
                 serverLoopToken,
-                serviceInfo.ModuleCancellation,
+                moduleCancellation,
                 supportsCooperativeCancellation: true,
                 requestCancellationMap) ?? throw new InvalidOperationException(
                     "Persistent decode requires a pre-activation cancellation state.");
+
+            if (facts.Descriptor.HasClientStreams)
+            {
+                callState.SetEarlyInputStreamCount(facts.Descriptor.ClientStreamCount);
+                ReservePreAdmissionRequestStreams(connection, requestId, facts.Descriptor.ClientStreamCount, callState);
+            }
 
             var result = new PersistentDecodeResult();
             var workItem = new ServerDecodeWorkItem(cancellationToken =>
@@ -151,17 +159,21 @@ internal sealed partial class SharpLinkServer
                 requestId,
                 flags,
                 request,
-                serviceInfo,
+                moduleCancellation,
+                facts,
+                binding,
                 requestCancellationMap,
                 serverLoopToken,
                 callState,
                 requestOwner);
         }
-        catch
+        catch (Exception exception)
         {
             queuePermit?.Dispose();
             if (retainedPayload is not null)
                 ReleaseRetainedPayloadUse(retainedPayload, ref retainedUseOwned);
+            if (facts.Descriptor.HasClientStreams)
+                CompleteFailedRequestStreams(session, requestId, exception);
             ReleaseDispatchResources(
                 callState,
                 requestId,
@@ -172,7 +184,7 @@ internal sealed partial class SharpLinkServer
         }
     }
 
-    private async ValueTask AwaitPersistentDecodeAndContinueAsync(
+    private ValueTask AwaitPersistentDecodeAndContinueAsync(
         ValueTask decodeTask,
         ServerRetainedAdmissionPayload retainedPayload,
         PersistentDecodeResult result,
@@ -180,11 +192,39 @@ internal sealed partial class SharpLinkServer
         long requestId,
         ProtocolV2FrameFlags flags,
         ServerRequestEnvelope request,
-        ServiceRegistration serviceInfo,
+        CancellationToken moduleCancellation,
+        PreparedMethodFacts facts,
+        ServerPreparedBindings.Use binding,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         CancellationToken serverLoopToken,
         ServerCallCancellationState callState,
-        ServerRequestPermit requestOwner)
+        ServerDispatchPermit requestOwner)
+        => requestOwner.HeapOwner is { } heapOwner
+            ? AwaitPersistentDecodeAndContinueCoreAsync(
+                decodeTask, retainedPayload, result, connection,
+                requestId, flags, request, moduleCancellation,
+                facts, binding, requestCancellationMap, serverLoopToken, callState, heapOwner)
+            : AwaitPersistentDecodeAndContinueCoreAsync(
+                decodeTask, retainedPayload, result, connection,
+                requestId, flags, request, moduleCancellation,
+                facts, binding, requestCancellationMap, serverLoopToken, callState, requestOwner);
+
+    private async ValueTask AwaitPersistentDecodeAndContinueCoreAsync<TOwner>(
+        ValueTask decodeTask,
+        ServerRetainedAdmissionPayload retainedPayload,
+        PersistentDecodeResult result,
+        ServerConnectionState connection,
+        long requestId,
+        ProtocolV2FrameFlags flags,
+        ServerRequestEnvelope request,
+        CancellationToken moduleCancellation,
+        PreparedMethodFacts facts,
+        ServerPreparedBindings.Use binding,
+        StripedLongMap<ServerCallCancellationState> requestCancellationMap,
+        CancellationToken serverLoopToken,
+        ServerCallCancellationState callState,
+        TOwner requestOwner)
+        where TOwner : IDispatchPermitCarrier
     {
         var session = connection.Session;
         var retainedUseOwned = true;
@@ -208,7 +248,7 @@ internal sealed partial class SharpLinkServer
                     requestId,
                     requestCancellationMap,
                     connection,
-                    requestOwner).ConfigureAwait(false);
+                    requestOwner.AsDispatchPermit()).ConfigureAwait(false);
                 return;
             }
 
@@ -234,7 +274,7 @@ internal sealed partial class SharpLinkServer
                 requestId,
                 requestCancellationMap,
                 connection,
-                requestOwner).ConfigureAwait(false);
+                requestOwner.AsDispatchPermit()).ConfigureAwait(false);
             return;
         }
         catch (SharpLinkException exception) when (
@@ -254,7 +294,7 @@ internal sealed partial class SharpLinkServer
                 requestId,
                 requestCancellationMap,
                 connection,
-                requestOwner).ConfigureAwait(false);
+                requestOwner.AsDispatchPermit()).ConfigureAwait(false);
             return;
         }
         catch (OperationCanceledException exception)
@@ -273,7 +313,7 @@ internal sealed partial class SharpLinkServer
                 requestId,
                 requestCancellationMap,
                 connection,
-                requestOwner).ConfigureAwait(false);
+                requestOwner.AsDispatchPermit()).ConfigureAwait(false);
             return;
         }
         catch (Exception exception)
@@ -287,7 +327,7 @@ internal sealed partial class SharpLinkServer
                 requestId,
                 requestCancellationMap,
                 connection,
-                requestOwner);
+                requestOwner.AsDispatchPermit());
             throw;
         }
 
@@ -298,11 +338,13 @@ internal sealed partial class SharpLinkServer
             requestId,
             flags,
             request,
-            serviceInfo,
+            moduleCancellation,
+            facts,
+            binding,
             requestCancellationMap,
             serverLoopToken,
             callState,
-            requestOwner,
+            requestOwner.AsDispatchPermit(),
             decodedOwner).ConfigureAwait(false);
     }
 

@@ -19,6 +19,7 @@ internal sealed class ManualTimeProvider : TimeProvider
     private long _timestamp;
     private int _utcNowReadCount;
     private int _timestampReadCount;
+    private int _createdTimerCount;
 
     public ManualTimeProvider(DateTimeOffset? start = null)
     {
@@ -69,6 +70,11 @@ internal sealed class ManualTimeProvider : TimeProvider
             lock (_gate)
                 return _timers.Count;
         }
+    }
+
+    internal int CreatedTimerCount
+    {
+        get { lock (_gate) return _createdTimerCount; }
     }
 
     internal long EarliestTimerTimestamp
@@ -198,6 +204,7 @@ internal sealed class ManualTimeProvider : TimeProvider
                         TaskCreationOptions.RunContinuationsAsynchronously);
                 }
                 _timers.Add(timer);
+                _createdTimerCount++;
             }
 
             timer.PeriodTicks = periodTicks <= 0 ? long.MaxValue : periodTicks;

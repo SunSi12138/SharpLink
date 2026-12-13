@@ -255,7 +255,7 @@ public sealed class SharpLinkClientLifecycleReadinessDrainTests
         await InjectGoAwayAsync(drainingConnection);
         await WaitUntilAsync(() => transport.ConnectCount >= 3 && client.ReadyConnectionCount == 2);
 
-        Ensure(client.State == SharpLinkConnectionState.Ready, "another ready connection should keep the client ready");
+        Ensure(client.ClusterState == SharpLinkClusterState.Ready, "another ready connection should keep the client ready");
     }
 
     [Test]

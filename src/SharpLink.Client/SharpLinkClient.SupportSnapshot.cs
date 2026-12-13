@@ -5,7 +5,6 @@ namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkClient
 {
-    private const int SupportSnapshotSchemaVersion = 1;
     private ClientConnectionFailurePublication? _lastConnectionFailure;
 
     internal SharpLinkClientSupportSnapshot CaptureSupportSnapshot(
@@ -44,7 +43,7 @@ internal sealed partial class SharpLinkClient
             topologyCapture.FailureEndpointSafeId);
         var assemblyVersion = typeof(SharpLinkClient).Assembly.GetName().Version?.ToString() ?? "unknown";
         return new SharpLinkClientSupportSnapshot(
-            SupportSnapshotSchemaVersion,
+            SharpLinkClientSupportSnapshot.CurrentSchemaVersion,
             capturedAt,
             new SharpLinkSupportRuntimeSnapshot(
                 assemblyVersion,
@@ -171,7 +170,7 @@ internal sealed partial class SharpLinkClient
                 connections.ReadyConnections,
                 connections.ActiveConnections,
                 connections.RetiringConnections,
-                State == SharpLinkConnectionState.Connecting ? 1 : 0);
+                DialPhase == ClientDialPhase.Connecting ? 1 : 0);
             var topology = new SharpLinkSupportTopologySnapshot(
                 SharpLinkSupportTopologyKind.Fixed,
                 1,

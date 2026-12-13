@@ -5,6 +5,7 @@ using System.Reflection;
 using System.Threading;
 using SharpLink.Client;
 using SharpLink.UnitTests.Runtime;
+using static SharpLink.UnitTests.Client.SharpLinkClientLifecycleReconnectSupport;
 
 namespace SharpLink.UnitTests.Client;
 
@@ -43,9 +44,10 @@ public class ClientConnectionConsumerAbandonmentTests
             dispatcher,
             deadline: default,
             cancellationToken: CancellationToken.None);
-        session.StreamManager.Register(requestId, dispatcher);
+        session.StreamManager.Register(requestId, 0, dispatcher);
         await session.StreamManager.DispatchChunkAsync(
             requestId,
+            0,
             new ReadOnlySequence<byte>(new byte[] { 1 }));
 
         var remoteCompletion = LongRunningTestWorker.Run(
@@ -146,18 +148,19 @@ public class ClientConnectionConsumerAbandonmentTests
     public async Task ThrowingCancellationCompletionShouldEvictFatalConnectionBeforeReadinessWait()
     {
         var timeProvider = new ManualTimeProvider();
+        var reconnectDelay = TimeSpan.FromMilliseconds(100);
+        var clock = new TimerArmObservingTimeProvider(timeProvider, reconnectDelay);
         var transport = new ReadyThenBlockingTransportFactory();
         await using var client = ClientBuilderTestHelper.Build(transport, builder =>
         {
-            builder.UseTimeProvider(timeProvider);
+            builder.UseTimeProvider(clock);
             builder.UseHeartbeat(TimeSpan.FromHours(1), TimeSpan.FromHours(2));
-            builder.UseReconnectJitterForTesting(new FixedReconnectJitter(
-                TimeSpan.FromMilliseconds(100)));
+            builder.UseReconnectJitterForTesting(new FixedReconnectJitter(reconnectDelay));
         });
         await client.ConnectAsync();
         var connection = GetReadyConnections(client).Single();
         Ensure(client.GetReadinessSnapshot() == new SharpLinkClientReadinessSnapshot(
-                SharpLinkConnectionState.Ready,
+                SharpLinkClusterState.Ready,
                 ActiveEndpoints: 1,
                 ReadyEndpoints: 1,
                 ReadyConnections: 1,
@@ -175,9 +178,10 @@ public class ClientConnectionConsumerAbandonmentTests
             dispatcher,
             deadline: default,
             cancellationToken: CancellationToken.None);
-        connection.Session.StreamManager.Register(requestId, dispatcher);
+        connection.Session.StreamManager.Register(requestId, 0, dispatcher);
         connection.Session.StreamManager.Register(
             requestId + 1,
+            0,
             new ThrowingCompleteDispatcher(ownerCleanupFailure));
 
         var completionFailure = CaptureException(() => connection.PendingCalls.TryComplete(
@@ -188,7 +192,7 @@ public class ClientConnectionConsumerAbandonmentTests
 
         var disconnected = client.GetReadinessSnapshot();
         Ensure(disconnected == new SharpLinkClientReadinessSnapshot(
-                SharpLinkConnectionState.Reconnecting,
+                SharpLinkClusterState.Reconnecting,
                 ActiveEndpoints: 1,
                 ReadyEndpoints: 0,
                 ReadyConnections: 0,
@@ -202,6 +206,10 @@ public class ClientConnectionConsumerAbandonmentTests
 
         using var waiterCancellation = new CancellationTokenSource();
         var readiness = client.WaitForReadinessAsync(1, waiterCancellation.Token).AsTask();
+        await clock.ExpectedTimerArmed.WaitAsync(RaceCoordinationTimeout);
+        Ensure(!readiness.IsCompleted && !transport.LaterAttemptStarted.Task.IsCompleted,
+            "a readiness waiter must not bypass the reconnect delay");
+        timeProvider.Advance(reconnectDelay);
         await transport.LaterAttemptStarted.Task.WaitAsync(RaceCoordinationTimeout);
         Ensure(!readiness.IsCompleted &&
                client.ReadyConnectionCount == 0 &&
@@ -237,10 +245,11 @@ public class ClientConnectionConsumerAbandonmentTests
             dispatcher,
             deadline: default,
             cancellationToken: CancellationToken.None);
-        connection.Session.StreamManager.Register(requestId, dispatcher);
+        connection.Session.StreamManager.Register(requestId, 0, dispatcher);
 
         var dispatch = connection.Session.StreamManager.DispatchChunkAsync(
             requestId,
+            0,
             new ReadOnlySequence<byte>(new byte[] { 1 })).AsTask();
         await dispatcher.DispatchEntered.Task.WaitAsync(RaceCoordinationTimeout);
         Ensure(!dispatch.IsCompleted,
@@ -251,7 +260,7 @@ public class ClientConnectionConsumerAbandonmentTests
                 PendingCallCompletionReason.UserCancellation),
             "user cancellation must start the asynchronous drain path");
         await dispatcher.CompleteCalled.Task.WaitAsync(RaceCoordinationTimeout);
-        Ensure(client.GetReadinessSnapshot().State == SharpLinkConnectionState.Ready &&
+        Ensure(client.GetReadinessSnapshot().ClusterState == SharpLinkClusterState.Ready &&
                client.ReadyConnectionCount == 1 &&
                connection.State == ClientConnectionState.Ready,
             "the owner must remain published until the outstanding dispatch actually drains");
@@ -269,11 +278,11 @@ public class ClientConnectionConsumerAbandonmentTests
         await dispatcher.DrainFailureRaised.Task.WaitAsync(RaceCoordinationTimeout);
         var disconnected = await WaitForReadinessSnapshotAsync(
             client,
-            static snapshot => snapshot.State == SharpLinkConnectionState.Reconnecting &&
+            static snapshot => snapshot.ClusterState == SharpLinkClusterState.Reconnecting &&
                                snapshot.ReadyConnections == 0);
 
         Ensure(disconnected == new SharpLinkClientReadinessSnapshot(
-                SharpLinkConnectionState.Reconnecting,
+                SharpLinkClusterState.Reconnecting,
                 ActiveEndpoints: 1,
                 ReadyEndpoints: 0,
                 ReadyConnections: 0,

@@ -45,17 +45,18 @@ internal sealed class SharedMemoryPipeReader : PipeReader
             return;
 
         long consumedBytes;
+        bool examinedAll;
         try
         {
             consumedBytes = _currentBuffer.Slice(0, consumed).Length;
-            _ = _currentBuffer.Slice(0, examined).Length;
+            // Consuming a staging segment can clear or recycle the current sequence's start.
+            examinedAll = _currentBuffer.Slice(0, examined).Length == _currentBuffer.Length;
         }
         catch (ArgumentOutOfRangeException exception)
         {
             throw new InvalidOperationException("Consumed and examined positions must belong to the active shared-memory read buffer.", exception);
         }
 
-        var examinedBytes = _currentBuffer.Slice(0, examined).Length;
         if (Volatile.Read(ref _completed) != 0)
         {
             // Connection disposal can race the consumer's finally/AdvanceTo. The mapping
@@ -65,13 +66,9 @@ internal sealed class SharedMemoryPipeReader : PipeReader
         else if (_currentIsStaging)
         {
             _staging!.Consume(checked((int)consumedBytes));
-            _stagingExaminedAll = examinedBytes == _currentBuffer.Length && _staging.WrittenCount != 0;
+            _stagingExaminedAll = examinedAll && _staging.WrittenCount != 0;
             if (_staging.WrittenCount == 0)
-            {
-                _staging.Dispose();
-                _staging = null;
-                _stagingExaminedAll = false;
-            }
+                DisposeStaging();
         }
         else
         {
@@ -80,10 +77,10 @@ internal sealed class SharedMemoryPipeReader : PipeReader
             // Pipe consumers are allowed to examine an incomplete frame without consuming it.
             // Move that examined tail out of the bounded ring so a frame larger than the ring,
             // or a frame crossing an arbitrary wrap boundary, can continue arriving.
-            var shouldStage = remaining != 0 && examinedBytes == _currentBuffer.Length;
+            var shouldStage = remaining != 0 && examinedAll;
             if (shouldStage)
             {
-                _staging = new PooledReadBuffer(remaining);
+                _staging = PooledReadBuffer.Rent(remaining);
                 _staging.Append(_currentBuffer.Slice(consumed));
                 _stagingExaminedAll = true;
                 _readPosition = unchecked(readPosition + _currentRingLength);
@@ -163,6 +160,7 @@ internal sealed class SharedMemoryPipeReader : PipeReader
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public override async ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
     {
         if (Interlocked.CompareExchange(ref _readOperationPending, 1, 0) != 0)
@@ -201,7 +199,9 @@ internal sealed class SharedMemoryPipeReader : PipeReader
                 {
                     SharpLinkTelemetry.RecordSharedMemoryWait("reader");
                     _control.SignalDataWaiterArmed();
-                    await _control.WaitForDataAsync(cancellationToken).ConfigureAwait(false);
+                    using var registration = _control.ArmDataWait(cancellationToken);
+                    _ = await _control.WaitForDataPulseAsync().ConfigureAwait(false);
+                    _control.CheckWait(cancellationToken);
                 }
                 catch (SharpLinkException exception) when (
                     _control.IsClosed && exception.Code == SharpLinkErrorCode.ConnectionClosed)
@@ -224,12 +224,6 @@ internal sealed class SharedMemoryPipeReader : PipeReader
 
     private bool TryCreateReadResult(out ReadResult result)
     {
-        if (Volatile.Read(ref _completed) != 0)
-        {
-            result = new ReadResult(default, isCanceled: false, isCompleted: true);
-            return true;
-        }
-
         var readPosition = _readPosition;
         var writePosition = _cachedWritePosition;
         var available = _direction.GetAvailableBytes(writePosition, readPosition);
@@ -279,8 +273,14 @@ internal sealed class SharedMemoryPipeReader : PipeReader
         bool requireAdditionalStagingData,
         out ReadResult result)
     {
-        // Once an incomplete frame has been staged, ring bytes are continuations of
-        // that prefix and must never be surfaced as a standalone sequence.
+        // A close that saw no active read may recycle staging; check before borrowing it.
+        if (Volatile.Read(ref _completed) != 0)
+        {
+            result = new ReadResult(default, isCanceled: false, isCompleted: true);
+            return true;
+        }
+
+        // Ring bytes continue any staged frame; never surface them as a standalone sequence.
         if (_staging is not null && _staging.WrittenCount != 0)
             return TryCreateStagedReadResult(requireAdditionalStagingData, out result);
         return TryCreateReadResult(out result);
@@ -376,11 +376,7 @@ internal sealed class SharedMemoryPipeReader : PipeReader
     private bool TakePeerWriterArmed()
         => Interlocked.Exchange(ref _peerWriterArmed, 0) != 0;
 
-    private void SpinBriefly()
-    {
-        for (var index = 0; index < _spinCount; index++)
-            Thread.SpinWait(4);
-    }
+    private void SpinBriefly() => SharedMemorySpin.Wait(_spinCount);
 
     private Task WaitForReadActivityReleaseAsync()
     {
@@ -425,7 +421,8 @@ internal sealed class SharedMemoryPipeReader : PipeReader
 
     private void DisposeStaging()
     {
-        Interlocked.Exchange(ref _staging, null)?.Dispose();
+        // Return the detached epoch only. Another reader can now rent its empty head.
+        Interlocked.Exchange(ref _staging, null)?.Return();
         _stagingExaminedAll = false;
     }
 
@@ -448,22 +445,28 @@ internal sealed class SharedMemoryPipeReader : PipeReader
         public void SetNext(RingSequenceSegment next) => Next = next;
     }
 
-    private sealed class PooledReadBuffer : IDisposable
+    // The epoch owner doubles as its initial sequence segment. Consuming that
+    // segment returns its bytes immediately; only the empty owner stays attached.
+    private sealed class PooledReadBuffer : StagingSegment
     {
         private const int MaxRetainedSegments = 256;
-        private static readonly ConcurrentStack<StagingSegment> SegmentPool = [];
-        private static int s_retainedSegments;
+        private const int MaxRetainedHeads = 32;
+        private static readonly SharedMemorySegmentPool<StagingSegment> SegmentPool = new(MaxRetainedSegments);
+        private static readonly SharedMemorySegmentPool<PooledReadBuffer> HeadPool = new(MaxRetainedHeads);
 
-        private readonly int _minimumSegmentSize;
+        private int _minimumSegmentSize;
         private StagingSegment? _first;
         private StagingSegment? _last;
         private int _firstOffset;
         private int _writtenCount;
         private int _disposed;
 
-        public PooledReadBuffer(int initialCapacity)
+        internal static PooledReadBuffer Rent(int prefixSize)
         {
-            _minimumSegmentSize = Math.Max(256, initialCapacity);
+            var head = HeadPool.TryRent() ?? new PooledReadBuffer();
+            head._minimumSegmentSize = Math.Max(256, prefixSize);
+            Volatile.Write(ref head._disposed, 0);
+            return head;
         }
 
         public int WrittenCount => _writtenCount;
@@ -491,7 +494,7 @@ internal sealed class SharedMemoryPipeReader : PipeReader
             {
                 if (_last is null || _last.AvailableCapacity == 0)
                     AppendSegment(Math.Max(_minimumSegmentSize, remaining.Length));
-                var copied = _last!.Append(remaining);
+                var copied = _last!.CopyFrom(remaining);
                 _writtenCount = checked(_writtenCount + copied);
                 remaining = remaining[copied..];
             }
@@ -516,7 +519,7 @@ internal sealed class SharedMemoryPipeReader : PipeReader
                 var consumed = _first;
                 _first = consumed.NextSegment;
                 consumed.SetNext(null);
-                ReturnSegment(consumed);
+                ReleaseStagingBlock(consumed);
                 _firstOffset = 0;
             }
 
@@ -524,7 +527,7 @@ internal sealed class SharedMemoryPipeReader : PipeReader
                 _last = null;
         }
 
-        public void Dispose()
+        internal void Return()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0)
                 return;
@@ -533,85 +536,87 @@ internal sealed class SharedMemoryPipeReader : PipeReader
                 var segment = _first;
                 _first = segment.NextSegment;
                 segment.SetNext(null);
-                ReturnSegment(segment);
+                ReleaseStagingBlock(segment);
             }
             _last = null;
             _firstOffset = 0;
             _writtenCount = 0;
+            HeadPool.Return(this);
         }
 
         private void AppendSegment(int capacity)
         {
-            var runningIndex = _last is null
-                ? 0
-                : checked(_last.RunningIndex + _last.Memory.Length);
-            var segment = RentSegment(capacity, runningIndex);
             if (_last is null)
-                _first = segment;
-            else
-                _last.SetNext(segment);
+            {
+                Initialize(capacity, runningIndex: 0);
+                _first = _last = this;
+                return;
+            }
+
+            var segment = RentSegment(capacity, checked(_last.RunningIndex + _last.Memory.Length));
+            _last.SetNext(segment);
             _last = segment;
         }
 
         private static StagingSegment RentSegment(int capacity, long runningIndex)
         {
-            if (!SegmentPool.TryPop(out var segment))
-                segment = new StagingSegment();
-            else
-                Interlocked.Decrement(ref s_retainedSegments);
+            var segment = SegmentPool.TryRent() ?? new StagingSegment();
             segment.Initialize(capacity, runningIndex);
             return segment;
+        }
+
+        private void ReleaseStagingBlock(StagingSegment segment)
+        {
+            if (ReferenceEquals(segment, this))
+                Release();
+            else
+                ReturnSegment(segment);
         }
 
         private static void ReturnSegment(StagingSegment segment)
         {
             segment.Release();
-            if (Interlocked.Increment(ref s_retainedSegments) <= MaxRetainedSegments)
-            {
-                SegmentPool.Push(segment);
-                return;
-            }
-            Interlocked.Decrement(ref s_retainedSegments);
+            SegmentPool.Return(segment);
+        }
+    }
+
+    private class StagingSegment : ReadOnlySequenceSegment<byte>
+    {
+        private byte[] _buffer = Array.Empty<byte>();
+        private int _written;
+
+        public int AvailableCapacity => _buffer.Length - _written;
+        public StagingSegment? NextSegment => (StagingSegment?)Next;
+
+        public void Initialize(int capacity, long runningIndex)
+        {
+            _buffer = ArrayPool<byte>.Shared.Rent(capacity);
+            _written = 0;
+            Memory = default;
+            RunningIndex = runningIndex;
+            Next = null;
         }
 
-        private sealed class StagingSegment : ReadOnlySequenceSegment<byte>
+        public int CopyFrom(ReadOnlySpan<byte> source)
         {
-            private byte[] _buffer = Array.Empty<byte>();
-            private int _written;
+            var count = Math.Min(source.Length, AvailableCapacity);
+            source[..count].CopyTo(_buffer.AsSpan(_written));
+            _written += count;
+            Memory = _buffer.AsMemory(0, _written);
+            return count;
+        }
 
-            public int AvailableCapacity => _buffer.Length - _written;
-            public StagingSegment? NextSegment => (StagingSegment?)Next;
+        public void SetNext(StagingSegment? next) => Next = next;
 
-            public void Initialize(int capacity, long runningIndex)
-            {
-                _buffer = ArrayPool<byte>.Shared.Rent(capacity);
-                _written = 0;
-                Memory = default;
-                RunningIndex = runningIndex;
-                Next = null;
-            }
-
-            public int Append(ReadOnlySpan<byte> source)
-            {
-                var count = Math.Min(source.Length, AvailableCapacity);
-                source[..count].CopyTo(_buffer.AsSpan(_written));
-                _written += count;
-                Memory = _buffer.AsMemory(0, _written);
-                return count;
-            }
-
-            public void SetNext(StagingSegment? next) => Next = next;
-
-            public void Release()
-            {
-                var buffer = Interlocked.Exchange(ref _buffer, Array.Empty<byte>());
-                if (buffer.Length != 0)
-                    ArrayPool<byte>.Shared.Return(buffer);
-                _written = 0;
-                Memory = default;
-                RunningIndex = 0;
-                Next = null;
-            }
+        public void Release()
+        {
+            var buffer = Interlocked.Exchange(ref _buffer, Array.Empty<byte>());
+            if (buffer.Length != 0)
+                ArrayPool<byte>.Shared.Return(buffer);
+            _written = 0;
+            Memory = default;
+            RunningIndex = 0;
+            Next = null;
         }
     }
 }
@@ -626,6 +631,8 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
     private long _reservedWritePosition;
     private long _cachedReadPosition;
     private PooledSpillBuffer? _spill;
+    // Retain the owner across spills; the idle owner holds no rented segments.
+    private PooledSpillBuffer? _spillBuffer;
     private SpillReason _lastSpillReason;
     private int _lastMemoryLength;
     private BufferKind _lastBufferKind;
@@ -698,7 +705,7 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
 
         if (_spill is null)
         {
-            _spill = new PooledSpillBuffer();
+            _spill = _spillBuffer ??= new PooledSpillBuffer();
             _lastSpillReason = spillReason;
         }
         else
@@ -719,6 +726,9 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
         _control.PulseSpaceWaiter();
     }
 
+    // The shared-memory writer's ValueTask is consumed once. A real spill can
+    // suspend this outer frame even though the inner drain is already pooled.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public override async ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _completed) != 0, this);
@@ -761,6 +771,7 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
     {
         if (Interlocked.Exchange(ref _completed, 1) != 0)
             return;
+        _spillBuffer = null;
         _direction.CloseWriter();
         if (_direction.TakeReaderWaiting() | TakePeerReaderArmed())
             _control.SignalDataAvailable();
@@ -848,6 +859,8 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
         _lastMemoryLength = 0;
     }
 
+    // FlushAsync consumes this operation once while holding the writer's flush gate.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<bool> DrainSpillAsync(CancellationToken cancellationToken)
     {
         while (_spill is not null && _spill.WrittenCount != 0)
@@ -884,7 +897,9 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
                     try
                     {
                         _control.SignalSpaceWaiterArmed();
-                        await _control.WaitForSpaceAsync(cancellationToken).ConfigureAwait(false);
+                        using var registration = _control.ArmSpaceWait(cancellationToken);
+                        _ = await _control.WaitForSpacePulseAsync().ConfigureAwait(false);
+                        _control.CheckWait(cancellationToken);
                     }
                     finally
                     {
@@ -896,12 +911,11 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
             }
 
             var index = (int)(unchecked((ulong)_publishedWritePosition) & (uint)_direction.Mask);
-            var count = Math.Min(
-                Math.Min(free, _direction.Capacity - index),
-                _spill.FirstMemory.Length);
-            _spill.FirstMemory.Span[..count]
+            var source = _spill.GetFirstWrittenMemory();
+            var count = Math.Min(Math.Min(free, _direction.Capacity - index), source.Length);
+            source.Span[..count]
                 .CopyTo(_direction.Memory.Span.Slice(index, count));
-            _spill.Consume(count);
+            _spill.ConsumeFirst(count);
             _publishedWritePosition = unchecked(_publishedWritePosition + count);
             _reservedWritePosition = _publishedWritePosition;
             _direction.PublishWritePosition(_publishedWritePosition);
@@ -909,9 +923,9 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
                 _control.SignalDataAvailable();
         }
 
-        if (_spill is not null)
+        if (_spill is { } spill)
         {
-            _spill.Dispose();
+            spill.ReleaseSegments();
             _spill = null;
         }
         return true;
@@ -944,11 +958,7 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
     private bool TakePeerReaderArmed()
         => Interlocked.Exchange(ref _peerReaderArmed, 0) != 0;
 
-    private void SpinBriefly()
-    {
-        for (var index = 0; index < _spinCount; index++)
-            Thread.SpinWait(4);
-    }
+    private void SpinBriefly() => SharedMemorySpin.Wait(_spinCount);
 
     private long RefreshReadPosition()
     {
@@ -998,8 +1008,7 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
     private sealed class PooledSpillBuffer : IDisposable
     {
         private const int MaxRetainedSegments = 256;
-        private static readonly ConcurrentStack<SpillSegment> SegmentPool = [];
-        private static int s_retainedSegments;
+        private static readonly SharedMemorySegmentPool<SpillSegment> SegmentPool = new(MaxRetainedSegments);
 
         private SpillSegment? _first;
         private SpillSegment? _last;
@@ -1008,8 +1017,15 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
         private int _disposed;
 
         public int WrittenCount => _writtenCount;
-        public ReadOnlyMemory<byte> FirstMemory
-            => _first!.WrittenMemory[_firstOffset..];
+
+        // Called with bytes pending. A zero-byte Advance can leave an empty
+        // reservation in front of a later, larger one.
+        public ReadOnlyMemory<byte> GetFirstWrittenMemory()
+        {
+            while (_first!.WrittenCount == _firstOffset)
+                ReleaseFirst();
+            return _first.WrittenMemory[_firstOffset..];
+        }
 
         public Memory<byte> GetMemory(int sizeHint)
         {
@@ -1039,46 +1055,38 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
             _writtenCount = checked(_writtenCount + count);
         }
 
-        public void Consume(int count)
+        public void ConsumeFirst(int count)
         {
-            if (count < 0 || count > WrittenCount)
+            if ((uint)count > (uint)(_first!.WrittenCount - _firstOffset))
                 throw new ArgumentOutOfRangeException(nameof(count));
             _writtenCount -= count;
-            while (count != 0)
-            {
-                var available = _first!.WrittenCount - _firstOffset;
-                if (count < available)
-                {
-                    _firstOffset += count;
-                    return;
-                }
-
-                count -= available;
-                var consumed = _first;
-                _first = consumed.Next;
-                consumed.Next = null;
-                ReturnSegment(consumed);
-                _firstOffset = 0;
-            }
-
-            if (_first is null)
-                _last = null;
+            _firstOffset += count;
+            if (_firstOffset == _first.WrittenCount)
+                ReleaseFirst();
         }
 
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0)
-                return;
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                ReleaseSegments();
+        }
+
+        public void ReleaseSegments()
+        {
             while (_first is not null)
-            {
-                var segment = _first;
-                _first = segment.Next;
-                segment.Next = null;
-                ReturnSegment(segment);
-            }
-            _last = null;
-            _firstOffset = 0;
+                ReleaseFirst();
             _writtenCount = 0;
+        }
+
+        private void ReleaseFirst()
+        {
+            var first = _first!;
+            _first = first.Next;
+            if (_first is null)
+                _last = null;
+            first.Next = null;
+            _firstOffset = 0;
+            ReturnSegment(first);
         }
 
         private void AppendSegment(int capacity)
@@ -1093,10 +1101,7 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
 
         private static SpillSegment RentSegment(int capacity)
         {
-            if (!SegmentPool.TryPop(out var segment))
-                segment = new SpillSegment();
-            else
-                Interlocked.Decrement(ref s_retainedSegments);
+            var segment = SegmentPool.TryRent() ?? new SpillSegment();
             segment.Initialize(capacity);
             return segment;
         }
@@ -1104,12 +1109,7 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
         private static void ReturnSegment(SpillSegment segment)
         {
             segment.Release();
-            if (Interlocked.Increment(ref s_retainedSegments) <= MaxRetainedSegments)
-            {
-                SegmentPool.Push(segment);
-                return;
-            }
-            Interlocked.Decrement(ref s_retainedSegments);
+            SegmentPool.Return(segment);
         }
 
         private sealed class SpillSegment

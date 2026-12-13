@@ -25,28 +25,28 @@ internal sealed class CompressionSendPolicySnapshot
     internal static CompressionSendPolicySnapshot CreateValidated(SharpLinkCompressionSendPolicy policy)
     {
         ArgumentNullException.ThrowIfNull(policy);
-        return CreateValidated(
-            policy.Enabled,
-            policy.MinimumPayloadBytes,
-            policy.MinimumSavingsBytes,
-            policy.MinimumSavingsRatio);
+        var enabled = policy.Enabled;
+        var minimumPayloadBytes = policy.MinimumPayloadBytes;
+        var minimumSavingsBytes = policy.MinimumSavingsBytes;
+        var minimumSavingsRatio = policy.MinimumSavingsRatio;
+        ValidateValues(minimumPayloadBytes, minimumSavingsBytes, minimumSavingsRatio);
+        return new CompressionSendPolicySnapshot(
+            enabled, minimumPayloadBytes, minimumSavingsBytes, minimumSavingsRatio);
     }
 
-    private static CompressionSendPolicySnapshot CreateValidated(
-        bool enabled,
-        int minimumPayloadBytes,
-        int minimumSavingsBytes,
-        double minimumSavingsRatio)
+    internal static void Validate(SharpLinkCompressionSendPolicy policy)
+    {
+        ArgumentNullException.ThrowIfNull(policy);
+        ValidateValues(policy.MinimumPayloadBytes, policy.MinimumSavingsBytes, policy.MinimumSavingsRatio);
+    }
+
+    private static void ValidateValues(
+        int minimumPayloadBytes, int minimumSavingsBytes, double minimumSavingsRatio)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(minimumPayloadBytes);
         ArgumentOutOfRangeException.ThrowIfNegative(minimumSavingsBytes);
         if (double.IsNaN(minimumSavingsRatio) || minimumSavingsRatio is < 0 or > 1)
             throw new ArgumentOutOfRangeException(nameof(minimumSavingsRatio));
-        return new CompressionSendPolicySnapshot(
-            enabled,
-            minimumPayloadBytes,
-            minimumSavingsBytes,
-            minimumSavingsRatio);
     }
 
     internal bool IsBeneficial(int originalBytes, int compressedBytes)

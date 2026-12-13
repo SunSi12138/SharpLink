@@ -40,7 +40,7 @@ public static class Program
         if (useSharedMemory)
             serverBuilder.UseSharedMemory(sharedMemoryName);
         else
-            serverBuilder.UseTcp(0, IPAddress.Loopback.ToString());
+            serverBuilder.UseTcp(0, IPAddress.Loopback);
 
         var port = useSharedMemory
             ? 0
@@ -76,7 +76,9 @@ public static class Program
         try
         {
             await client.ConnectAsync(cancellationToken);
-            var service = client.Get<IPreCreditAotService>();
+            var proxy = client.CreateProxy<IPreCreditAotService>();
+            await proxy.PrepareAsync(TimeSpan.FromSeconds(5), cancellationToken);
+            var service = proxy.Service;
             var enumerator = service.StreamAsync(8).GetAsyncEnumerator(cancellationToken);
             var disposed = false;
             try

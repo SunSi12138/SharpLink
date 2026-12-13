@@ -1,0 +1,42 @@
+name: Client Stream Disposal Ordering
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - '.github/workflows/client-stream-disposal-regression.yml'
+      - 'eng/client-stream-disposal-regression/**'
+      - 'src/SharpLink.Client/ClientConnection.cs'
+      - 'test/SharpLink.UnitTests/Client/ClientStreamProducerDeadlineTests.cs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [old, current]
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '8'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Verify exact old red or current green
+        run: python3 eng/client-stream-disposal-regression/run.py --arm "${{ matrix.arm }}" --out "$RUNNER_TEMP/client-stream-disposal"
+      - name: Preserve every receipt
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: client-stream-disposal-${{ matrix.arm }}-${{ github.sha }}-attempt${{ github.run_attempt }}
+          path: ${{ runner.temp }}/client-stream-disposal/
+          if-no-files-found: error
+          retention-days: 30

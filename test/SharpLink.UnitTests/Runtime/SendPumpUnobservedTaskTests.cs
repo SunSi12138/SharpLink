@@ -12,7 +12,7 @@ namespace SharpLink.UnitTests.Runtime;
 /// <remarks>
 /// <para>
 /// The faulted teardown path throws <c>SharpLinkException("Transport output completed.")</c> from
-/// <c>SendPump.FlushAndReleaseAsync</c>. The send pump no longer owns retained channel-read tasks;
+/// <c>SendPump.FlushAndReleaseAsync</c> or <c>NamedPipeFlush.Finish</c>. The send pump no longer owns retained channel-read tasks;
 /// its timed wait is the reusable wake authority plus a generation-owned timer. Enqueuer flush
 /// waiters can still outlive caller observation, so teardown must not leave any faulted task
 /// unobserved.
@@ -20,7 +20,7 @@ namespace SharpLink.UnitTests.Runtime;
 /// <para>
 /// The assertions below subscribe to the process-wide unobserved-task event and force a finalizer
 /// drain; the subscription window is kept short and the counter filters on the flush-fault marker
-/// (message plus <c>FlushAndReleaseAsync</c> stack frame) so parallel tests in the same process
+/// (message plus a known pump flush stack frame) so parallel tests in the same process
 /// cannot cross-contaminate the count.
 /// </para>
 /// </remarks>
@@ -122,7 +122,7 @@ public class SendPumpUnobservedTaskTests
         }
     }
 
-    private static async Task<int> CountUnobservedFlushFaultsAsync()
+    internal static async Task<int> CountUnobservedFlushFaultsAsync()
     {
         var count = 0;
         var handler = new EventHandler<UnobservedTaskExceptionEventArgs>((_, eventArgs) =>
@@ -149,12 +149,14 @@ public class SendPumpUnobservedTaskTests
         }
     }
 
-    private static bool IsFlushFault(AggregateException aggregate)
+    internal static bool IsFlushFault(AggregateException aggregate)
     {
         foreach (var inner in aggregate.Flatten().InnerExceptions)
         {
             if (inner is SharpLinkException { Message: "Transport output completed." } &&
-                inner.StackTrace?.Contains("FlushAndReleaseAsync", StringComparison.Ordinal) == true)
+                inner.StackTrace is { } stack &&
+                (stack.Contains("FlushAndReleaseAsync", StringComparison.Ordinal) ||
+                 stack.Contains("NamedPipeFlush.Finish", StringComparison.Ordinal)))
             {
                 return true;
             }
