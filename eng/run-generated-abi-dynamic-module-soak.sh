@@ -23,7 +23,13 @@ dotnet run -c Release --no-build --no-restore --project "$PROJECT" -- \
 replacement_uid="$(jq -r '.tests[] | select(.type.methodName == "OneHundredClientReplacementsShouldLeaveOneReusableRegistration") | .uid' "$OUTPUT/tests.json")"
 route_drain_uid="$(jq -r '.tests[] | select(.type.methodName == "MultiClusterReplacementShouldPublishCoordinatorRoutesBeforeOldDrainAndAfterCallerCancellation") | .uid' "$OUTPUT/tests.json")"
 rejection_uid="$(jq -r '.tests[] | select(.type.methodName == "RejectedApi4DynamicRegistrationShouldReleaseItsCollectibleContext") | .uid' "$OUTPUT/tests.json")"
-framework_unload_uid="$(jq -r '.tests[] | select(.type.methodName == "CollectibleContextShouldUnloadAfterFrameworkReferencesAreReleased") | .uid' "$OUTPUT/tests.json")"
+mapfile -t framework_unload_uids < <(jq -r '
+  [.tests[] |
+   select(.type.methodName == "CollectibleContextShouldUnloadAfterFrameworkReferencesAreReleased") |
+   .uid] |
+  select(length == 2 and (unique | length) == 2) |
+  select(all(.[]; type == "string" and . != "null" and test("^[^[:space:][:cntrl:]]+$"))) |
+  .[]' "$OUTPUT/tests.json")
 mapfile -t stream_uids < <(jq -r '
   .tests[] |
   select(.type.methodName == "Api4DynamicStreamExitShouldReleaseItsCollectibleContext") |
@@ -31,7 +37,7 @@ mapfile -t stream_uids < <(jq -r '
 if [[ -z "$replacement_uid" || "$replacement_uid" == "null" ||
       -z "$route_drain_uid" || "$route_drain_uid" == "null" ||
       -z "$rejection_uid" || "$rejection_uid" == "null" ||
-      -z "$framework_unload_uid" || "$framework_unload_uid" == "null" ||
+      ${#framework_unload_uids[@]} -ne 2 ||
       ${#stream_uids[@]} -ne 5 ]]; then
   echo "Required generated ABI dynamic-module tests were not discovered." >&2
   exit 2
@@ -39,6 +45,7 @@ fi
 
 run_test() {
   local uid="$1"
+  printf 'round=%s uid=%s\n' "$((rounds + 1))" "$uid" >>"$OUTPUT/test.log"
   dotnet run -c Release --no-build --no-restore --project "$PROJECT" -- \
     --maximum-parallel-tests 1 --timeout 120s --filter-uid "$uid" \
     >>"$OUTPUT/test.log" 2>&1
@@ -55,7 +62,9 @@ while (( $(date +%s) < deadline_epoch )); do
     run_test "$stream_uid"
   done
   run_test "$rejection_uid"
-  run_test "$framework_unload_uid"
+  for framework_unload_uid in "${framework_unload_uids[@]}"; do
+    run_test "$framework_unload_uid"
+  done
   rounds=$((rounds + 1))
 done
 
@@ -70,12 +79,12 @@ printf 'commit=%s\nduration_seconds=%s\nrounds=%s\ntest_processes=%s\nclient_reg
   "$(git -C "$ROOT" rev-parse HEAD)" \
   "$elapsed_seconds" \
   "$rounds" \
-  "$((rounds * (4 + ${#stream_uids[@]})))" \
+  "$((rounds * (3 + ${#stream_uids[@]} + ${#framework_unload_uids[@]})))" \
   "$((rounds * 100))" \
   "$rounds" \
   "$((rounds * ${#stream_uids[@]}))" \
   'normal,cancellation-before-first,cancellation-mid-stream,consumer-break,service-exception' \
   "$rounds" \
-  "$rounds" \
+  "$((rounds * ${#framework_unload_uids[@]}))" \
   >"$OUTPUT/summary.txt"
 cat "$OUTPUT/summary.txt"
