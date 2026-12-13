@@ -65,7 +65,10 @@ public sealed class MeasurementStageLifecycle
     }
 
     public static Task WaitForMinimumAsync(long started, int durationSeconds)
-        => WaitForMinimumAsync(started, TimeSpan.FromSeconds(durationSeconds), Stopwatch.GetElapsedTime, Task.Delay);
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(durationSeconds);
+        return WaitForMinimumAsync(started, TimeSpan.FromSeconds(durationSeconds), Stopwatch.GetElapsedTime, Task.Delay);
+    }
 
     internal static async Task WaitForMinimumAsync(
         long started, TimeSpan minimum, Func<long, TimeSpan> elapsed, Func<int, Task> delay)

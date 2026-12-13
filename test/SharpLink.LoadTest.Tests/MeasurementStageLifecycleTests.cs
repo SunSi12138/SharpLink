@@ -6,6 +6,17 @@ namespace SharpLink.LoadTest.Tests;
 public class MeasurementStageLifecycleTests
 {
     [Test]
+    public void NegativeDurationShouldBeRejectedAndZeroShouldCompleteImmediately()
+    {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var failure = CaptureFailure(() => MeasurementStageLifecycle.WaitForMinimumAsync(started, -1));
+        Ensure(failure is ArgumentOutOfRangeException { ParamName: "durationSeconds" },
+            "a negative stage duration must throw synchronously");
+        Ensure(MeasurementStageLifecycle.WaitForMinimumAsync(started, 0).IsCompletedSuccessfully,
+            "zero duration must complete immediately");
+    }
+
+    [Test]
     public async Task EarlyTimerWakesShouldNotCloseIssuanceBeforeTheMonotonicMinimum()
     {
         foreach (var seconds in new[] { 5, 20 })
