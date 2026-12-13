@@ -15,6 +15,7 @@ public sealed partial class DynamicEndpointIntegrationTests
         var counter = new RuntimeSelectionConnectCounter();
         var sockets = SharpLinkTransportFactories.Sockets();
         await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+            .UseHeartbeatInterval(TimeSpan.FromMilliseconds(100))
             .UseEndpointResolver(
                 resolver,
                 endpoint => new RuntimeSelectionCountingTransportFactory(sockets(endpoint), counter))
