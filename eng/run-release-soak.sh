@@ -19,6 +19,7 @@ dotnet run -c Release --no-build \
   --project test/SharpLink.ChaosTests \
   -- \
   --duration "$DURATION" \
+  --require-full-workload "${SHARPLINK_SOAK_REQUIRE_FULL_WORKLOAD:-false}" \
   --transport "$TRANSPORT" \
   --shm-name "$SHM_NAME" \
   --concurrency "$CONCURRENCY" \
