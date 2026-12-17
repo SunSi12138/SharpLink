@@ -1,6 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <RootNamespace>SharpLink.Serializer.SharpPack</RootNamespace>
+    <!-- The adapter has no artifact exports. SharpPack.Generator 2.0's only outer-build
+         import injects _SharpPackOuterArtifactOwner, duplicating the same adapter and
+         Abstractions builds into the same DLLs. Keep all per-TFM imports and analyzers. -->
+    <ExcludeRestorePackageImports Condition="'$(TargetFramework)' == '' and '$(TargetFrameworks)' != ''
+        and '$(SharpPackGenerator_TypeScriptOutputDirectory)' == '' and '$(SharpPackGenerator_SerializationInfoOutputDirectory)' == ''">true</ExcludeRestorePackageImports>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\SharpLink.Abstractions\SharpLink.Abstractions.csproj" />
