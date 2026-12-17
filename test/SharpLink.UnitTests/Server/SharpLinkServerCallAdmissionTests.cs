@@ -15,6 +15,8 @@ namespace SharpLink.UnitTests.Server;
 
 public partial class SharpLinkServerInvocationTests
 {
+    // Keep both racing threads and all 192,000 trials, without unrelated test contention.
+    [NotInParallel]
     [Test]
     public async Task CallAdmissionShouldNotCrossTheServerDrainBoundary()
     {

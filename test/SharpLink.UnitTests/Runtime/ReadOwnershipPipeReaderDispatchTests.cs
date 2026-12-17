@@ -172,6 +172,8 @@ public class ReadOwnershipPipeReaderDispatchTests
         }
     }
 
+    // Isolate the 11,000 thread-pool handoffs from other stress probes on small runners.
+    [NotInParallel]
     [Test]
     [TUnit.Core.Timeout(QueuedWorkloadParentTimeoutMilliseconds)]
     [Arguments(false, false)]
@@ -183,6 +185,7 @@ public class ReadOwnershipPipeReaderDispatchTests
         => RunQueuedRegistration(late, useSchedulingContext, new QueuedRegistrationDiagnostics(),
             cancellationToken: cancellationToken);
 
+    [NotInParallel]
     [Test]
     [TUnit.Core.Timeout(QueuedWorkloadParentTimeoutMilliseconds)]
     public async Task QueuedWorkloadLifecycleShouldAllowDelayedProgress(CancellationToken cancellationToken)
