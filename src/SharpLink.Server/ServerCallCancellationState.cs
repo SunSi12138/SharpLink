@@ -58,6 +58,7 @@ internal sealed partial class ServerCallCancellationState : IDisposable
     private const int ShardCapacity = MaxRetained / ShardCount;
     private static readonly RetainedShard[] PoolShards =
         [new(), new(), new(), new(), new(), new(), new(), new()];
+    private static readonly object DecodedBytesClaimingSentinel = new();
     private static Action<ServerCallCancellationState>? s_beforeRequestActivationForTests;
     private static long s_nextStreamOwnerId;
 
@@ -79,7 +80,8 @@ internal sealed partial class ServerCallCancellationState : IDisposable
     private SharpLinkDynamicModuleLease _executionLease;
     private SharpLinkBufferWriterPool? _payloadPool;
     private IRpcByteBufferWriter? _payloadOwner;
-    private ServerDecodedBytesPermit? _decodedBytesPermit;
+    private object? _decodedBytesOwner;
+    private long _decodedBytes;
     private ServerGeneratedInputOwner? _generatedInputs;
     // Only the physical response dispatcher transfers, completes and clears this scope.
     // Cancellation callbacks and external leases never touch it.
@@ -196,7 +198,8 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         state._admissionPermit = null;
         state._payloadPool = null;
         state._payloadOwner = null;
-        state._decodedBytesPermit = null;
+        state._decodedBytesOwner = null;
+        state._decodedBytes = 0;
         state._disposeRequested = false;
         state._externalUsers = 0;
         state._detachedResponseGate = 0;
@@ -369,12 +372,21 @@ internal sealed partial class ServerCallCancellationState : IDisposable
     {
         ArgumentNullException.ThrowIfNull(decodedBytesPermit);
         if (Volatile.Read(ref _payloadOwner) is null)
-        {
-            throw new InvalidOperationException(
-                "Decoded-byte ownership cannot outlive a call without its physical decoded payload owner.");
-        }
-        if (Interlocked.CompareExchange(ref _decodedBytesPermit, decodedBytesPermit, null) is not null)
+            throw new InvalidOperationException("Decoded-byte ownership cannot outlive a call without its physical decoded payload owner.");
+        if (Interlocked.CompareExchange(ref _decodedBytesOwner, decodedBytesPermit, null) is not null)
             throw new InvalidOperationException("Decoded-byte ownership is already attached to this call.");
+    }
+
+    internal void AttachDecodedBytes(ServerResourceGovernor governor, long decodedBytes)
+    {
+        ArgumentNullException.ThrowIfNull(governor);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(decodedBytes);
+        if (Volatile.Read(ref _payloadOwner) is null)
+            throw new InvalidOperationException("Decoded-byte ownership cannot outlive a call without its physical decoded payload owner.");
+        if (Interlocked.CompareExchange(ref _decodedBytesOwner, DecodedBytesClaimingSentinel, null) is not null)
+            throw new InvalidOperationException("Decoded-byte ownership is already attached to this call.");
+        _decodedBytes = decodedBytes;
+        Volatile.Write(ref _decodedBytesOwner, governor);
     }
 
     internal ServerCallCancellationLease CaptureLease(long requestId)
@@ -726,19 +738,18 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         Interlocked.Exchange(ref _admissionProgramUse, null)?.ReleaseUse();
         var payloadOwner = Interlocked.Exchange(ref _payloadOwner, null);
         var payloadPool = Interlocked.Exchange(ref _payloadPool, null);
-        var decodedBytesPermit = Interlocked.Exchange(ref _decodedBytesPermit, null);
+        var decodedBytesOwner = Interlocked.Exchange(ref _decodedBytesOwner, null);
+        var decodedBytes = _decodedBytes;
+        _decodedBytes = 0;
         if (payloadOwner is not null)
         {
             (payloadPool ?? throw new InvalidOperationException("A retained payload has no owning pool."))
                 .Return(payloadOwner);
-            decodedBytesPermit?.Dispose();
+            ReleaseDecodedBytesOwner(decodedBytesOwner, decodedBytes);
         }
-        else if (decodedBytesPermit is not null)
+        else if (decodedBytesOwner is not null)
         {
-            // This should be unreachable because decoded-byte ownership is attached only after the
-            // corresponding physical owner. Release conservatively rather than leak accounting if
-            // an invariant violation reaches teardown.
-            decodedBytesPermit.Dispose();
+            ReleaseDecodedBytesOwner(decodedBytesOwner, decodedBytes);
         }
         System.Diagnostics.Debug.Assert(_deferredAdmissionCancellation is null);
         _deferredAdmissionCancellation = null;
@@ -753,5 +764,13 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         _abandonedRecorded = 0;
         _moduleDrainResponseClaimed = 0;
         _earlyInputStreamCount = 0;
+    }
+
+    private static void ReleaseDecodedBytesOwner(object? owner, long decodedBytes)
+    {
+        if (owner is ServerDecodedBytesPermit permit)
+            permit.Dispose();
+        else if (owner is ServerResourceGovernor governor)
+            governor.ReleaseDecodedBytes(decodedBytes);
     }
 }
