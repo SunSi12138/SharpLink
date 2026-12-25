@@ -15,7 +15,7 @@ internal sealed class SharedMemoryControlChannel : IAsyncDisposable
     private const int DataWaiterArmedBit = 8;
     private const int SpaceWaiterArmedBit = 16;
 
-    private readonly PipeStream _stream;
+    private readonly Stream _stream;
     private readonly object _outboundStateGate = new();
     private readonly SharedMemoryAsyncPulse _outboundWake = new();
     private readonly SharedMemoryAsyncPulse _dataAvailable = new();
@@ -35,7 +35,7 @@ internal sealed class SharedMemoryControlChannel : IAsyncDisposable
     private int _closed;
     private Task? _disposeTask;
 
-    public SharedMemoryControlChannel(PipeStream stream)
+    public SharedMemoryControlChannel(Stream stream)
     {
         _stream = stream ?? throw new ArgumentNullException(nameof(stream));
         _readerTask = RunReaderAsync();
@@ -135,7 +135,7 @@ internal sealed class SharedMemoryControlChannel : IAsyncDisposable
         {
             while (true)
             {
-                var read = await _stream.ReadAsync(signal).ConfigureAwait(false);
+                var read = await _stream.ReadAsync(signal.AsMemory()).ConfigureAwait(false);
                 if (read == 0)
                     break;
                 var received = signal[0];
@@ -195,7 +195,7 @@ internal sealed class SharedMemoryControlChannel : IAsyncDisposable
                     if ((pending & CloseBit) != 0)
                         _closeWriteStarted.TrySetResult();
                     signal[0] = (byte)pending;
-                    await _stream.WriteAsync(signal).ConfigureAwait(false);
+                    await _stream.WriteAsync(signal.AsMemory()).ConfigureAwait(false);
                     RecordWrittenNotifications(pending);
                     if ((pending & CloseBit) != 0)
                         return;
