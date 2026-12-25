@@ -78,9 +78,76 @@ public sealed class StaticOutputEnumerationTests
         }
     }
 
-    private static async Task RejectSecondEnumerator(IAsyncEnumerable<byte[]> stream, CancellationToken ct)
+    [Test]
+    [NotInParallel]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ExpiredDeadlineFirstMoveNextShouldReturnFaultedValueTaskWithoutSynchronousThrow(bool duplex)
     {
-        IAsyncEnumerator<byte[]> unexpected;
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = budget.Token;
+        var clock = new SharpLink.UnitTests.Runtime.ManualTimeProvider();
+        var serverBuilder = SharpLinkServerBuilder.Create();
+        serverBuilder.UseTcp(0, IPAddress.Loopback);
+        var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
+        var clientBuilder = SharpClientBuilder.Create()
+            .UseTcp(IPAddress.Loopback.ToString(), port)
+            .UseTimeProvider(clock)
+            .DisableRequestTimeout();
+
+        await using var server = serverBuilder.Build();
+        await using var client = clientBuilder.Build();
+        await server.StartAsync(ct);
+        await client.ConnectAsync(ct);
+        var proxy = client.CreateProxy<ICallShapeService>();
+        await proxy.PrepareAsync(TimeSpan.FromSeconds(5), ct);
+        var logical = (ISharpLinkClientDrainInspector)client;
+
+        var stream = duplex
+            ? proxy.Service.DuplexTimeoutNoPayloadAsync(EmptyInput())
+            : proxy.Service.ServerStreamTimeoutNoPayloadAsync();
+
+        // Advance the client clock past the method's captured timeout before starting enumeration.
+        clock.Advance(TimeSpan.FromMinutes(5));
+
+        await using var reader = stream.GetAsyncEnumerator(ct);
+        await RejectSecondEnumerator(stream, ct);
+
+        ValueTask<bool> firstMove;
+        try
+        {
+            firstMove = reader.MoveNextAsync();
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException(
+                $"First MoveNextAsync must return a faulted ValueTask instead of throwing synchronously ({ex.GetType().Name}).",
+                ex);
+        }
+
+        Ensure(firstMove.IsFaulted, "Expired deadline first MoveNextAsync must return a faulted ValueTask.");
+        var sawDeadlineExceeded = false;
+        try
+        {
+            await firstMove;
+        }
+        catch (SharpLinkException ex) when (ex.Code == SharpLinkErrorCode.DeadlineExceeded)
+        {
+            sawDeadlineExceeded = true;
+        }
+        Ensure(sawDeadlineExceeded, "Awaiting the faulted first MoveNextAsync must throw DeadlineExceeded.");
+        Ensure(logical.ActiveCallCount == 0, "Failed first MoveNextAsync must not leak logical call count.");
+
+        static async IAsyncEnumerable<int> EmptyInput()
+        {
+            await Task.Yield();
+            yield break;
+        }
+    }
+
+    private static async Task RejectSecondEnumerator<T>(IAsyncEnumerable<T> stream, CancellationToken ct)
+    {
+        IAsyncEnumerator<T> unexpected;
         try { unexpected = stream.GetAsyncEnumerator(ct); }
         catch (InvalidOperationException error) when (error.Message == "A logical RPC stream can only be enumerated once.")
         {

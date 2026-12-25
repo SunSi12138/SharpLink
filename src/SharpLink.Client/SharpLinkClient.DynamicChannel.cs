@@ -229,14 +229,37 @@ internal static class SharpLinkModuleRpcChannel
         public ValueTask<bool> MoveNextAsync()
         {
             if (_enumerator is { } enumerator)
-                return enumerator.MoveNextAsync();
+            {
+                try { return enumerator.MoveNextAsync(); }
+                catch (Exception exception) { return ValueTask.FromException<bool>(exception); }
+            }
 
-            SharpLinkClient.EnsureLogicalCallProgress(control);
-            var stream = inner.InvokeServerStreamingResolved(method, request, requestCodec, responseCodec,
-                interceptors, control, callCancellation, metricIdentity);
-            enumerator = stream.GetAsyncEnumerator(_enumerationCancellation);
-            _enumerator = enumerator;
-            return enumerator.MoveNextAsync();
+            if (SharpLinkTelemetry.ClientActivitySource.HasListeners())
+                return StartInitialMoveNextIsolated().Result;
+
+            return StartInitialMoveNextCore();
+        }
+
+#pragma warning disable CS1998 // Deliberately synchronous async-method entry boundary for ExecutionContext isolation.
+        private async ValueTask<ValueTask<bool>> StartInitialMoveNextIsolated()
+            => StartInitialMoveNextCore();
+#pragma warning restore CS1998
+
+        private ValueTask<bool> StartInitialMoveNextCore()
+        {
+            try
+            {
+                SharpLinkClient.EnsureLogicalCallProgress(control);
+                var stream = inner.InvokeServerStreamingResolved(method, request, requestCodec, responseCodec,
+                    interceptors, control, callCancellation, metricIdentity);
+                var enumerator = stream.GetAsyncEnumerator(_enumerationCancellation);
+                _enumerator = enumerator;
+                return enumerator.MoveNextAsync();
+            }
+            catch (Exception exception)
+            {
+                return ValueTask.FromException<bool>(exception);
+            }
         }
 
         public ValueTask DisposeAsync()
@@ -315,26 +338,51 @@ internal static class SharpLinkModuleRpcChannel
             var enumerator = _enumerator;
             if (enumerator is null)
             {
+                if (SharpLinkTelemetry.ClientActivitySource.HasListeners())
+                    return StartInitialMoveNextIsolated().Result;
+
+                return StartInitialMoveNextCore();
+            }
+
+            return MoveNextWithEnumerator(enumerator);
+        }
+
+#pragma warning disable CS1998 // Deliberately synchronous async-method entry boundary for ExecutionContext isolation.
+        private async ValueTask<ValueTask<bool>> StartInitialMoveNextIsolated()
+            => StartInitialMoveNextCore();
+#pragma warning restore CS1998
+
+        private ValueTask<bool> StartInitialMoveNextCore()
+        {
+            IAsyncEnumerator<TResponse> enumerator;
+            try
+            {
                 SharpLinkClient.EnsureLogicalCallProgress(control);
                 var stream = inner.BeginDuplexStreamingResolved(
                     method, request, requestCodec, responseCodec, streams, interceptors,
                     control, callCancellation, metricIdentity);
                 _ownsLogicalCall = true;
-                try
-                {
-                    enumerator = stream.GetAsyncEnumerator(_enumerationCancellation);
-                    _enumerator = enumerator;
-                }
-                catch
-                {
-                    ReleaseLogicalCall(ref _ownsLogicalCall);
-                    throw;
-                }
+                enumerator = stream.GetAsyncEnumerator(_enumerationCancellation);
+                _enumerator = enumerator;
+            }
+            catch (Exception exception)
+            {
+                ReleaseLogicalCall(ref _ownsLogicalCall);
+                return ValueTask.FromException<bool>(exception);
             }
 
+            return MoveNextWithEnumerator(enumerator);
+        }
+
+        private ValueTask<bool> MoveNextWithEnumerator(IAsyncEnumerator<TResponse> enumerator)
+        {
             ValueTask<bool> move;
             try { move = enumerator.MoveNextAsync(); }
-            catch { ReleaseLogicalCall(ref _ownsLogicalCall); throw; }
+            catch (Exception exception)
+            {
+                ReleaseLogicalCall(ref _ownsLogicalCall);
+                return ValueTask.FromException<bool>(exception);
+            }
             if (move.IsCompletedSuccessfully)
             {
                 var hasNext = move.Result;

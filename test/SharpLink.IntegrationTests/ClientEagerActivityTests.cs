@@ -141,6 +141,91 @@ public sealed class ClientEagerActivityTests
         telemetry.Verify(1, cancel ? SharpLinkErrorCode.Cancelled : null);
     }
 
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task PendingServerStreamingAndDuplexRemainSiblingsOfTheSameCaller(bool duplex)
+    {
+        var hold = new HoldClient();
+        await using var harness = await InterceptorHarness.CreateAsync(clientInterceptor: hold, requestTimeout: TimeSpan.FromSeconds(30));
+        using var parent = new Activity("caller").SetIdFormat(ActivityIdFormat.W3C).Start();
+        using var telemetry = new ClientCompletions(parent);
+
+        using var cts = new CancellationTokenSource();
+        var streamA = duplex
+            ? harness.Service.FailDuplexAsync(Values(), cts.Token)
+            : harness.Service.WaitStreamAsync(cts.Token);
+        var streamB = duplex
+            ? harness.Service.FailDuplexAsync(Values(), cts.Token)
+            : harness.Service.WaitStreamAsync(cts.Token);
+
+        await using var enumA = streamA.GetAsyncEnumerator(cts.Token);
+        await using var enumB = streamB.GetAsyncEnumerator(cts.Token);
+
+        Activity? childA = null;
+        var publishedDetach = false;
+        void ObserveChange(object? _, ActivityChangedEventArgs args)
+        {
+            if (ReferenceEquals(args.Previous, parent) && args.Current is { OperationName: "sharplink.rpc", Kind: ActivityKind.Client })
+                childA = args.Current;
+            else if (childA is not null && ReferenceEquals(args.Previous, childA))
+                publishedDetach = true;
+        }
+
+        ValueTask<bool> moveA;
+        Activity.CurrentChanged += ObserveChange;
+        try
+        {
+            moveA = enumA.MoveNextAsync();
+        }
+        finally
+        {
+            Activity.CurrentChanged -= ObserveChange;
+        }
+
+        Ensure(childA is not null && !publishedDetach,
+            "starting a pending stream MoveNextAsync must isolate ExecutionContext without publishing an extra detach");
+        Ensure(ReferenceEquals(Activity.Current, parent),
+            "starting first pending MoveNextAsync must preserve caller Activity.Current");
+        Ensure(!moveA.IsCompleted, "held stream must remain pending");
+
+        var moveB = enumB.MoveNextAsync();
+        Ensure(ReferenceEquals(Activity.Current, parent),
+            "starting a second sibling stream must preserve caller Activity.Current");
+        Ensure(!moveB.IsCompleted, "second held stream must remain pending");
+
+        cts.Cancel();
+        hold.Release.TrySetResult();
+
+        await ExpectCancellationOrErrorAsync(moveA);
+        await ExpectCancellationOrErrorAsync(moveB);
+        await enumA.DisposeAsync();
+        await enumB.DisposeAsync();
+
+        Ensure(ReferenceEquals(Activity.Current, parent),
+            "disposing streams must keep caller Activity.Current intact");
+        var stopped = telemetry.Stops.ToArray();
+        Ensure(stopped.Length == 2 &&
+               stopped[0].ParentId == parent.Id &&
+               stopped[1].ParentId == parent.Id &&
+               stopped[0].SpanId != stopped[1].SpanId,
+            "both sibling streams must be direct children of parent with distinct SpanIds");
+    }
+
+    private static async Task ExpectCancellationOrErrorAsync(ValueTask<bool> move)
+    {
+        try
+        {
+            _ = await move.AsTask().WaitAsync(Bound);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (SharpLinkException)
+        {
+        }
+    }
+
     private sealed class HoldClient : ISharpLinkClientInterceptor
     {
         internal readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);

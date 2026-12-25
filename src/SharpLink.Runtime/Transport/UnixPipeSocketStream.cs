@@ -30,6 +30,16 @@ internal sealed class UnixPipeSocketStream : Stream
         if (OperatingSystem.IsWindows())
             return pipe;
 
+        return WrapOrReturnCore(pipe, DuplicateNativeHandle, CloseNativeHandle);
+    }
+
+    internal static Stream WrapOrReturnCore(
+        PipeStream pipe,
+        Func<SafePipeHandle, (nint Handle, bool UseLibPrefix)> duplicateHandle,
+        Action<nint, bool> closeHandle)
+    {
+        ArgumentNullException.ThrowIfNull(pipe);
+
         SafePipeHandle pipeHandle;
         try
         {
@@ -43,7 +53,17 @@ internal sealed class UnixPipeSocketStream : Stream
         if (pipeHandle.IsInvalid || pipeHandle.IsClosed)
             return pipe;
 
-        var duplicatedFd = SystemNativeDup(pipeHandle);
+        nint duplicatedFd;
+        bool useLibPrefix;
+        try
+        {
+            (duplicatedFd, useLibPrefix) = duplicateHandle(pipeHandle);
+        }
+        catch (Exception ex) when (IsNativeDupUnavailable(ex))
+        {
+            return pipe;
+        }
+
         if (duplicatedFd < 0)
             return pipe;
 
@@ -66,8 +86,39 @@ internal sealed class UnixPipeSocketStream : Stream
             socket?.Dispose();
             socketHandle?.Dispose();
             if (duplicatedFd >= 0)
-                _ = SystemNativeClose(duplicatedFd);
+                closeHandle(duplicatedFd, useLibPrefix);
             return pipe;
+        }
+    }
+
+    private static bool IsNativeDupUnavailable(Exception exception)
+        => exception is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException;
+
+    private static (nint Handle, bool UseLibPrefix) DuplicateNativeHandle(SafePipeHandle pipeHandle)
+    {
+        // Linux single-file CoreCLR static-matches "libSystem.Native"; fall back to "System.Native"
+        // for runtimes that expose the unprefixed name.
+        try
+        {
+            return (LibSystemNativeDup(pipeHandle), true);
+        }
+        catch (Exception ex) when (IsNativeDupUnavailable(ex))
+        {
+            return (SystemNativeDup(pipeHandle), false);
+        }
+    }
+
+    private static void CloseNativeHandle(nint fd, bool useLibPrefix)
+    {
+        try
+        {
+            if (useLibPrefix)
+                _ = LibSystemNativeClose(fd);
+            else
+                _ = SystemNativeClose(fd);
+        }
+        catch (Exception ex) when (IsNativeDupUnavailable(ex))
+        {
         }
     }
 
@@ -180,6 +231,14 @@ internal sealed class UnixPipeSocketStream : Stream
         if (cleanupException is not null)
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(cleanupException).Throw();
     }
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("libSystem.Native", EntryPoint = "SystemNative_Dup", SetLastError = true)]
+    private static extern nint LibSystemNativeDup(SafeHandle oldFd);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("libSystem.Native", EntryPoint = "SystemNative_Close", SetLastError = true)]
+    private static extern int LibSystemNativeClose(nint fd);
 
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("System.Native", EntryPoint = "SystemNative_Dup", SetLastError = true)]
