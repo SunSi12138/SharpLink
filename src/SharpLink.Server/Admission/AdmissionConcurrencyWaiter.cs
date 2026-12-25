@@ -20,7 +20,11 @@ internal sealed partial class ResizableConcurrencyState
         }
     }
 
-    private IWaiter RentWaiterLocked(CancellationToken token, bool captureTargetVersion, bool forAdmission)
+    private IWaiter RentWaiterLocked(
+        CancellationToken token,
+        bool captureTargetVersion,
+        bool forAdmission,
+        bool useReservedSentinel = false)
     {
         IWaiter waiter;
         if (!forAdmission)
@@ -40,7 +44,7 @@ internal sealed partial class ResizableConcurrencyState
             waiter = new AdmissionWaiter(this);
         }
 
-        waiter.State.Begin(token, captureTargetVersion);
+        waiter.State.Begin(token, captureTargetVersion, useReservedSentinel);
         return waiter;
     }
 
@@ -104,11 +108,13 @@ internal sealed partial class ResizableConcurrencyState
         internal IWaiter? Next;
         internal bool IsQueued;
         internal bool CaptureTargetVersion;
+        internal bool UseReservedSentinel;
 
-        internal void Begin(CancellationToken token, bool captureTargetVersion)
+        internal void Begin(CancellationToken token, bool captureTargetVersion, bool useReservedSentinel)
         {
             CancellationToken = token;
             CaptureTargetVersion = captureTargetVersion;
+            UseReservedSentinel = useReservedSentinel;
             _registrationState = token.CanBeCanceled ? Pending : Installed;
         }
 

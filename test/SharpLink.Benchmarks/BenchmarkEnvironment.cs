@@ -150,6 +150,41 @@ internal sealed class BenchmarkEnvironment : IAsyncDisposable
         }
     }
 
+    public static async Task<BenchmarkEnvironment> CreateNamedPipeAsync(
+        Action<SharpLinkRuntimeOptions>? configureServerRuntime = null,
+        Action<SharpLinkRuntimeOptions>? configureClientRuntime = null)
+    {
+        var name = $"sharplink-allocation-np-{Guid.NewGuid():N}";
+        var localService = new BenchmarkRpcService();
+        var serverBuilder = SharpLinkServerBuilder.Create()
+            .UseNamedPipe(name)
+            .UseHeartbeat(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(10));
+        if (configureServerRuntime is not null)
+            serverBuilder.UseRuntime(configureServerRuntime);
+        serverBuilder.ReplaceService<IBenchmarkRpc>(localService);
+        var server = serverBuilder.Build();
+        var shutdown = new CancellationTokenSource();
+        var clientBuilder = SharpClientBuilder.Create()
+            .UseNamedPipe(name)
+            .UseHeartbeat(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(10));
+        clientBuilder.DisableRequestTimeout();
+        if (configureClientRuntime is not null)
+            clientBuilder.UseRuntime(configureClientRuntime);
+        var client = clientBuilder.Build();
+        try
+        {
+            await server.StartAsync(shutdown.Token).ConfigureAwait(false);
+            await client.ConnectAsync(shutdown.Token).ConfigureAwait(false);
+            var rpc = await PrepareServiceAsync<IBenchmarkRpc>(client, shutdown.Token).ConfigureAwait(false);
+            return new BenchmarkEnvironment(rpc, localService, shutdown, Task.CompletedTask, server, client);
+        }
+        catch
+        {
+            await DisposeFailedSetupAsync(client, server, shutdown, Task.CompletedTask).ConfigureAwait(false);
+            throw;
+        }
+    }
+
     internal ISharpLinkClient Client => _client;
     internal bool HasPendingServerRead => _serverReadProbe?.HasPendingRead ?? false;
     internal ISharpLinkServer Server => _server;

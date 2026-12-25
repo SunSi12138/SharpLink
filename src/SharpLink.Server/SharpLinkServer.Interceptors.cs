@@ -343,6 +343,7 @@ internal sealed partial class SharpLinkServer
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private static async ValueTask FinishGeneratedInputInvocationAsync(
         ValueTask invocation, ServerGeneratedBridge inputOwner, long requestId)
     {

@@ -362,6 +362,151 @@ public class SharedMemoryControlChannelTests
         await Assert.That(returnedBeforeWriterExited).IsFalse();
     }
 
+    [Test]
+    [NotInParallel]
+    public async Task ZeroSpinPingPongShouldWakeWithoutWaiterArmedSignals()
+    {
+        var waiterArmedRequests = 0L;
+        using var meterListener = new MeterListener();
+        meterListener.InstrumentPublished = static (instrument, listener) =>
+        {
+            if (instrument.Meter.Name == "SharpLink" &&
+                instrument.Name == "sharplink.shared_memory.notification.requests")
+            {
+                listener.EnableMeasurementEvents(instrument);
+            }
+        };
+        meterListener.SetMeasurementEventCallback<long>((_, measurement, tags, _) =>
+        {
+            foreach (var tag in tags)
+            {
+                if (tag.Key == "sharplink.shared_memory.notification_kind" &&
+                    tag.Value is "data-waiter-armed" or "space-waiter-armed")
+                {
+                    Interlocked.Add(ref waiterArmedRequests, measurement);
+                }
+            }
+        });
+        meterListener.Start();
+
+        var nonce = RandomNumberGenerator.GetBytes(SharedMemoryLayout.NonceBytes);
+        await using var mapping = SharedMemoryMapping.CreateServer(64 * 1024, nonce, out _);
+        var pipeName = $"sc{Guid.NewGuid():N}"[..20];
+        var serverPipe = new NamedPipeServerStream(
+            pipeName,
+            PipeDirection.InOut,
+            1,
+            PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        var clientPipe = new NamedPipeClientStream(
+            ".",
+            pipeName,
+            PipeDirection.InOut,
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+
+        var accept = serverPipe.WaitForConnectionAsync();
+        await clientPipe.ConnectAsync();
+        await accept;
+
+        var serverControl = new SharedMemoryControlChannel(UnixPipeSocketStream.WrapOrReturn(serverPipe));
+        var clientControl = new SharedMemoryControlChannel(UnixPipeSocketStream.WrapOrReturn(clientPipe));
+        var serverConnection = SharedMemoryTransportConnection.Create(mapping, serverControl, isClient: false, spinCount: 0);
+        var clientConnection = SharedMemoryTransportConnection.Create(mapping, clientControl, isClient: true, spinCount: 0);
+
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var serverLoop = Task.Run(async () =>
+            {
+                for (var round = 0; round < 200; round++)
+                {
+                    var result = await serverConnection.Input.ReadAsync(timeout.Token);
+                    var value = result.Buffer.FirstSpan[0];
+                    serverConnection.Input.AdvanceTo(result.Buffer.End);
+                    serverConnection.Output.GetSpan(1)[0] = unchecked((byte)(value + 1));
+                    serverConnection.Output.Advance(1);
+                    await serverConnection.Output.FlushAsync(timeout.Token);
+                }
+            }, timeout.Token);
+
+            for (var round = 0; round < 200; round++)
+            {
+                var expected = unchecked((byte)(round + 1));
+                clientConnection.Output.GetSpan(1)[0] = (byte)round;
+                clientConnection.Output.Advance(1);
+                await clientConnection.Output.FlushAsync(timeout.Token);
+                var reply = await clientConnection.Input.ReadAsync(timeout.Token);
+                var actual = reply.Buffer.FirstSpan[0];
+                clientConnection.Input.AdvanceTo(reply.Buffer.End);
+                await Assert.That(actual).IsEqualTo(expected);
+            }
+
+            await serverLoop;
+            await Assert.That(Volatile.Read(ref waiterArmedRequests)).IsEqualTo(0L);
+        }
+        finally
+        {
+            clientConnection.Output.Complete();
+            await clientConnection.Input.CompleteAsync();
+            serverConnection.Output.Complete();
+            await serverConnection.Input.CompleteAsync();
+            await clientControl.DisposeAsync();
+            await serverControl.DisposeAsync();
+        }
+    }
+
+    [Test]
+    public async Task UnixPipeSocketStreamShouldTransferDataAndDeliverEofOnDispose()
+    {
+        var pipeName = $"sc{Guid.NewGuid():N}"[..20];
+        var serverPipe = new NamedPipeServerStream(
+            pipeName,
+            PipeDirection.InOut,
+            1,
+            PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        var clientPipe = new NamedPipeClientStream(
+            ".",
+            pipeName,
+            PipeDirection.InOut,
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+
+        var accept = serverPipe.WaitForConnectionAsync();
+        await clientPipe.ConnectAsync();
+        await accept;
+
+        await using var serverStream = UnixPipeSocketStream.WrapOrReturn(serverPipe);
+        await using var clientStream = UnixPipeSocketStream.WrapOrReturn(clientPipe);
+
+        if (OperatingSystem.IsWindows())
+        {
+            await Assert.That(ReferenceEquals(serverStream, serverPipe)).IsTrue();
+            await Assert.That(ReferenceEquals(clientStream, clientPipe)).IsTrue();
+        }
+        else
+        {
+            await Assert.That(serverStream).IsTypeOf<UnixPipeSocketStream>();
+            await Assert.That(clientStream).IsTypeOf<UnixPipeSocketStream>();
+        }
+
+        var send = new byte[] { 0x11, 0x22, 0x33, 0x44 };
+        var recv = new byte[4];
+        var serverRead = serverStream.ReadExactlyAsync(recv.AsMemory()).AsTask();
+        await clientStream.WriteAsync(send.AsMemory()).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        await serverRead.WaitAsync(TimeSpan.FromSeconds(2));
+        await Assert.That(recv).IsEquivalentTo(send);
+
+        var echo = new byte[4];
+        var clientRead = clientStream.ReadExactlyAsync(echo.AsMemory()).AsTask();
+        await serverStream.WriteAsync(recv.AsMemory()).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        await clientRead.WaitAsync(TimeSpan.FromSeconds(2));
+        await Assert.That(echo).IsEquivalentTo(send);
+
+        await clientStream.DisposeAsync();
+        var eof = await serverStream.ReadAsync(recv.AsMemory()).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        await Assert.That(eof).IsEqualTo(0);
+    }
+
     private static async ValueTask ConsumeDataWaitAsync(
         SharedMemoryControlChannel control, CancellationToken cancellationToken)
     {

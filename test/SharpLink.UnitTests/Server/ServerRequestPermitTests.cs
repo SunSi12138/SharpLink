@@ -363,6 +363,125 @@ public class ServerRequestPermitTests
         }
     }
 
+    [Test]
+    public async Task DecodeDispatchPermitShouldReusePoolIgnoreStaleAliasesAndTransferDecodedBytesInline()
+    {
+        const int slots = 16;
+        await using var server = CreateDispatchPermitServer(slots + 1);
+        await using var session = CreateSession("decode-dispatch-slots");
+        var (connection, admission) = CreateDispatchPermitConnection(server, session, slots + 1);
+        var acquired = new List<ServerDispatchPermit>();
+        try
+        {
+            for (var index = 0; index < slots + 1; index++)
+            {
+                var result = admission.TryReserveDispatchCall(connection, mayDecode: true, reusePlainPermit: true, out var permit);
+                Ensure(result == ServerCallAdmissionResult.Acquired, "decode dispatch permit acquired");
+                Ensure(UsesPlainSlot(permit) && permit.IsReserved, "pooled decode permit starts reserved with positive generation");
+                acquired.Add(permit);
+            }
+
+            Ensure(admission.TryReserveDispatchCall(connection, mayDecode: true, reusePlainPermit: true, out _) ==
+                ServerCallAdmissionResult.PerConnectionCapacityExhausted,
+                "pooled decode permit must not change capacity limits");
+            Ensure(server.ActiveCallCountForDiagnostics == slots + 1 && connection.ActiveCalls == slots + 1,
+                "all decode permits counted");
+
+            var stale = acquired[0];
+            var ownerField = typeof(ServerDispatchPermit).GetField("_owner", BindingFlags.Instance | BindingFlags.NonPublic)
+                ?? throw new Exception("cannot find dispatch permit owner");
+            var firstOwner = ownerField.GetValue(stale);
+
+            Ensure(stale.TryAcquireDecodePermit(64, out var firstDecode) && firstDecode is not null,
+                "decode permit acquired from pooled dispatch permit");
+            Ensure(server.ActiveDecodeCountForDiagnostics == 1 && server.RetainedCompressedBytesForDiagnostics == 64,
+                "active decode and retained compressed bytes tracked");
+            Ensure(firstDecode!.TryReserveDecodedBytes(256), "decoded bytes reserved");
+            Ensure(server.DecodedBytesInFlightForDiagnostics == 256, "decoded bytes tracked");
+            firstDecode.CompleteDecode();
+            Ensure(server.ActiveDecodeCountForDiagnostics == 0 && server.RetainedCompressedBytesForDiagnostics == 0 &&
+                server.DecodedBytesInFlightForDiagnostics == 256,
+                "complete decode releases decode slot and retained bytes while keeping decoded bytes");
+
+            using var payloadPool = new SharpLinkBufferWriterPool(new BufferWriterPoolOptions());
+            var callState = ServerCallCancellationState.Rent(
+                requestId: 91L,
+                deadline: default,
+                timeProvider: TimeProvider.System,
+                connectionClosedToken: CancellationToken.None,
+                serverStoppingToken: CancellationToken.None,
+                supportsCooperativeCancellation: false);
+            try
+            {
+                callState.AttachPayloadOwner(payloadPool, payloadPool.Rent());
+                stale.TransferDecodedBytesTo(callState);
+                Ensure(firstDecode.DecodedBytesOwned == 0 && server.DecodedBytesInFlightForDiagnostics == 256,
+                    "decoded bytes transferred inline to call state without releasing budget early");
+                stale.Activate();
+                Ensure(stale.IsActive, "activated pooled decode permit");
+                stale.Dispose();
+                Ensure(server.DecodedBytesInFlightForDiagnostics == 256,
+                    "call state still owns decoded bytes after request permit disposal");
+            }
+            finally
+            {
+                callState.Dispose();
+            }
+
+            Ensure(server.DecodedBytesInFlightForDiagnostics == 0,
+                "disposing call state releases inline decoded bytes");
+
+            var reuseResult = admission.TryReserveDispatchCall(connection, mayDecode: true, reusePlainPermit: true, out var reused);
+            Ensure(reuseResult == ServerCallAdmissionResult.Acquired && UsesPlainSlot(reused) && reused.IsReserved,
+                "released pooled decode permit re-acquired");
+            acquired.Add(reused);
+            Ensure(ReferenceEquals(ownerField.GetValue(reused), firstOwner),
+                "released decode permit returned to pool and reused");
+            Ensure(reused.TryAcquireDecodePermit(32, out var reusedDecode) && ReferenceEquals(reusedDecode, firstDecode),
+                "reused decode permit reuses embedded ServerDecodePermit");
+            Ensure(server.ActiveDecodeCountForDiagnostics == 1 && server.RetainedCompressedBytesForDiagnostics == 32,
+                "reused decode permit tracks new decode budget");
+
+            Ensure(!stale.IsReserved && !stale.IsActive, "stale alias observes only its own generation");
+            Ensure(!stale.TryAcquireDecodePermit(16, out var denied) && denied is null,
+                "stale alias cannot acquire decode permit on newer generation");
+            stale.ReleaseDecodeResources();
+            Ensure(server.ActiveDecodeCountForDiagnostics == 1 && server.RetainedCompressedBytesForDiagnostics == 32,
+                "stale ReleaseDecodeResources cannot disturb newer generation");
+            stale.Dispose();
+            Ensure(reused.IsReserved && server.ActiveCallCountForDiagnostics == slots + 1,
+                "stale Dispose cannot release newer generation");
+            try
+            {
+                stale.Activate();
+                throw new Exception("stale activation must fail");
+            }
+            catch (ObjectDisposedException) { }
+
+            reusedDecode!.CompleteDecode();
+            reused.Activate();
+            Ensure(reused.IsActive, "newer generation still activates cleanly after stale alias probes");
+
+            await Task.WhenAll(acquired.Select(permit => Task.Run(() =>
+            {
+                permit.Dispose();
+                permit.Dispose();
+            })));
+            Ensure(server.ActiveCallCountForDiagnostics == 0 && connection.ActiveCalls == 0 &&
+                server.ActiveDecodeCountForDiagnostics == 0 && server.RetainedCompressedBytesForDiagnostics == 0 &&
+                server.DecodedBytesInFlightForDiagnostics == 0,
+                "all pooled decode permits and decode resources released exactly once");
+        }
+        finally
+        {
+            foreach (var permit in acquired)
+                permit.Dispose();
+            SetServerState(server, 3);
+            await connection.CloseAsync();
+            await connection.ServiceCleanupTask;
+        }
+    }
+
     private static SharpLinkServer CreateDispatchPermitServer(int capacity = 2)
         => (SharpLinkServer)SharpLinkServerBuilder.Create()
             .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)

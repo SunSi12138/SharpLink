@@ -198,7 +198,6 @@ internal sealed class SharedMemoryPipeReader : PipeReader
                 try
                 {
                     SharpLinkTelemetry.RecordSharedMemoryWait("reader");
-                    _control.SignalDataWaiterArmed();
                     using var registration = _control.ArmDataWait(cancellationToken);
                     _ = await _control.WaitForDataPulseAsync().ConfigureAwait(false);
                     _control.CheckWait(cancellationToken);
@@ -882,21 +881,23 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
             {
                 SpinBriefly();
                 readPosition = RefreshReadPosition();
-                free = _direction.Capacity -
-                    _direction.GetAvailableBytes(_publishedWritePosition, readPosition);
+                free = _direction.Capacity - _direction.GetAvailableBytes(_publishedWritePosition, readPosition);
             }
             if (free == 0)
             {
                 _direction.SetWriterWaiting();
                 readPosition = RefreshReadPosition();
-                free = _direction.Capacity -
-                    _direction.GetAvailableBytes(_publishedWritePosition, readPosition);
+                free = _direction.Capacity - _direction.GetAvailableBytes(_publishedWritePosition, readPosition);
                 if (free == 0)
                 {
-                    SharpLinkTelemetry.RecordSharedMemoryWait("writer");
                     try
                     {
-                        _control.SignalSpaceWaiterArmed();
+                        if (_direction.IsReaderClosed || _control.IsClosed)
+                        {
+                            _control.ThrowIfFaulted();
+                            throw new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "Shared-memory peer stopped reading.");
+                        }
+                        SharpLinkTelemetry.RecordSharedMemoryWait("writer");
                         using var registration = _control.ArmSpaceWait(cancellationToken);
                         _ = await _control.WaitForSpacePulseAsync().ConfigureAwait(false);
                         _control.CheckWait(cancellationToken);
@@ -913,8 +914,7 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
             var index = (int)(unchecked((ulong)_publishedWritePosition) & (uint)_direction.Mask);
             var source = _spill.GetFirstWrittenMemory();
             var count = Math.Min(Math.Min(free, _direction.Capacity - index), source.Length);
-            source.Span[..count]
-                .CopyTo(_direction.Memory.Span.Slice(index, count));
+            source.Span[..count].CopyTo(_direction.Memory.Span.Slice(index, count));
             _spill.ConsumeFirst(count);
             _publishedWritePosition = unchecked(_publishedWritePosition + count);
             _reservedWritePosition = _publishedWritePosition;

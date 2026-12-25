@@ -191,6 +191,7 @@ public class SendPumpNamedPipeTests
         var session = test.Session;
         var bytes = owners.Sum(x => x.WrittenCount);
         foreach (var frame in owners) session.SendPacket(frame);
+        await Until(() => !test.HasNormalFrames);
         session.BeginShutdown();
         await op.Registered.Task.WaitAsync(Limit);
         Check(op.Named && op.Flags == Flow && test.Writer.Bytes == bytes, "need three owners in named batch");
@@ -219,7 +220,9 @@ public class SendPumpNamedPipeTests
         private readonly Pipe _input = new();
         internal readonly RpcSession Session;
         internal readonly Writer Writer;
+        private readonly Func<bool> _hasNormalFrames;
         internal bool Disposed;
+        internal bool HasNormalFrames => _hasNormalFrames();
         internal Harness(Operation[] ops, Action<IRpcByteBufferWriter>? onReturn = null, bool timed = false, bool namedPipe = true)
         {
             Writer = new Writer(ops);
@@ -242,6 +245,8 @@ public class SendPumpNamedPipeTests
             var pump = Activator.CreateInstance(slot.FieldType, Writer, namedPipe, policy, 1024 * 1024,
                 TimeProvider.System, Session.LifetimeToken, giveBack, failed);
             slot.SetValue(Session, pump);
+            _hasNormalFrames = slot.FieldType.GetMethod("HasNormalFrames", flags)!
+                .CreateDelegate<Func<bool>>(pump);
         }
 
         public async ValueTask DisposeAsync()

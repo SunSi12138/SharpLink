@@ -2,6 +2,28 @@ namespace SharpLink.Runtime;
 
 internal sealed partial class StreamManager
 {
+    internal void ReserveUnboundedPreAdmissionStreams(
+        long requestId,
+        int streamCount,
+        SharpLinkBufferWriterPool buffers,
+        Func<ReadOnlySequence<byte>, PreAdmissionDecodedPayload>? decodeCompressed = null,
+        bool retainUntilLocalCompletion = false,
+        StreamTerminalOwner retainedInputOwner = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(streamCount);
+        for (var index = 1; index <= streamCount; index++)
+        {
+            Register(
+                requestId,
+                checked((ushort)index),
+                PreAdmissionStreamDispatcher.CreateUnbounded(
+                    buffers,
+                    decodeCompressed,
+                    retainUntilLocalCompletion,
+                    retainedInputOwner));
+        }
+    }
+
     internal void CompleteRequestStreams(long requestId, Exception? exception)
     {
         var entries = TakeRequestDrainEntries(requestId);

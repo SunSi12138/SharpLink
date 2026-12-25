@@ -297,7 +297,7 @@ internal sealed partial class SharpLinkServer
                 callState = EnsureTrackedCallState(
                     connection, callState, requestId, request.RpcDeadline,
                     serverLoopToken, moduleCancellation, requestCancellationMap);
-                return new ValueTask(AwaitOneWayDispatchAsync(
+                return AwaitOneWayDispatchAsync(
                     invokeTask,
                     callState,
                     requestId,
@@ -307,7 +307,7 @@ internal sealed partial class SharpLinkServer
                     session,
                     descriptor,
                     invokeToken,
-                    requestOwner));
+                    requestOwner);
             }
             catch (Exception ex)
             {

@@ -43,7 +43,7 @@ public sealed class NamedPipeClientTransportFactory : IClientTransportFactory
         try
         {
             await pipe.ConnectAsync(connectCts.Token).ConfigureAwait(false);
-            return new StreamTransportConnection(pipe);
+            return new StreamTransportConnection(UnixPipeSocketStream.WrapOrReturn(pipe));
         }
         catch
         {
@@ -130,7 +130,7 @@ public sealed class NamedPipeServerTransportListener : IServerTransportListener
             await pipe.WaitForConnectionAsync(acceptCts.Token).ConfigureAwait(false);
             RemovePending(pipe);
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-            return new StreamTransportConnection(pipe);
+            return new StreamTransportConnection(UnixPipeSocketStream.WrapOrReturn(pipe));
         }
         catch
         {
