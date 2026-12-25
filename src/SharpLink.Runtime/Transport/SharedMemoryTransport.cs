@@ -35,25 +35,28 @@ public sealed class SharedMemoryClientTransportFactory : IClientTransportFactory
             timeoutCts.Token,
             _disposeCts.Token);
 
-        var pipe = new NamedPipeClientStream(
+        NamedPipeClientStream? pipe = new(
             ".",
             _pipeName,
             PipeDirection.InOut,
             PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        Stream? controlStream = null;
         SharedMemoryMapping? mapping = null;
         var serverResponseReceived = false;
         try
         {
             await pipe.ConnectAsync(connectCts.Token).ConfigureAwait(false);
+            controlStream = UnixPipeSocketStream.WrapOrReturn(pipe);
+            pipe = null;
             var nonce = new byte[SharedMemoryLayout.NonceBytes];
             System.Security.Cryptography.RandomNumberGenerator.Fill(nonce);
             await SharedMemoryHandshake.WriteClientHelloAsync(
-                pipe,
+                controlStream,
                 resolved.CapacityPerDirectionBytes,
                 nonce,
                 connectCts.Token).ConfigureAwait(false);
             var response = await SharedMemoryHandshake.ReadServerResponseAsync(
-                pipe,
+                controlStream,
                 nonce,
                 connectCts.Token).ConfigureAwait(false);
             serverResponseReceived = true;
@@ -64,10 +67,10 @@ public sealed class SharedMemoryClientTransportFactory : IClientTransportFactory
                     "Shared-memory server selected a capacity larger than the client request.");
             }
             mapping = SharedMemoryMapping.OpenClient(response.Path, response.Capacity, nonce);
-            await SharedMemoryHandshake.WriteClientAckAsync(pipe, nonce, connectCts.Token).ConfigureAwait(false);
+            await SharedMemoryHandshake.WriteClientAckAsync(controlStream, nonce, connectCts.Token).ConfigureAwait(false);
 
-            var control = new SharedMemoryControlChannel(pipe);
-            pipe = null!;
+            var control = new SharedMemoryControlChannel(controlStream);
+            controlStream = null;
             var connection = SharedMemoryTransportConnection.Create(
                 mapping,
                 control,
@@ -103,7 +106,9 @@ public sealed class SharedMemoryClientTransportFactory : IClientTransportFactory
         {
             if (mapping is not null)
                 await mapping.DisposeAsync().ConfigureAwait(false);
-            if (pipe is not null)
+            if (controlStream is not null)
+                await controlStream.DisposeAsync().ConfigureAwait(false);
+            else if (pipe is not null)
                 await pipe.DisposeAsync().ConfigureAwait(false);
         }
     }
@@ -175,7 +180,7 @@ public sealed class SharedMemoryServerTransportListener : IServerTransportListen
         SharedMemoryResolvedOptions resolved,
         CancellationToken cancellationToken)
     {
-        var pipe = new NamedPipeServerStream(
+        NamedPipeServerStream? pipe = new(
             _pipeName,
             PipeDirection.InOut,
             NamedPipeServerStream.MaxAllowedServerInstances,
@@ -187,6 +192,7 @@ public sealed class SharedMemoryServerTransportListener : IServerTransportListen
             throw new ObjectDisposedException(nameof(SharedMemoryServerTransportListener));
         }
 
+        Stream? controlStream = null;
         SharedMemoryMapping? mapping = null;
         string? path = null;
         CancellationTokenSource? timeoutCts = null;
@@ -199,30 +205,32 @@ public sealed class SharedMemoryServerTransportListener : IServerTransportListen
             AcceptIterationStartedForTesting?.Invoke();
             await pipe.WaitForConnectionAsync(acceptCts.Token).ConfigureAwait(false);
             RemovePending(pipe);
+            controlStream = UnixPipeSocketStream.WrapOrReturn(pipe);
+            pipe = null;
             handshakeStage = HandshakeStage.ClientHello;
             timeoutCts = new CancellationTokenSource(resolved.HandshakeTimeout);
             using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(
                 cancellationToken,
                 timeoutCts.Token,
                 _disposeCts.Token);
-            var hello = await SharedMemoryHandshake.ReadClientHelloAsync(pipe, handshakeCts.Token).ConfigureAwait(false);
+            var hello = await SharedMemoryHandshake.ReadClientHelloAsync(controlStream, handshakeCts.Token).ConfigureAwait(false);
             var capacity = Math.Min(resolved.CapacityPerDirectionBytes, hello.Capacity);
             handshakeStage = HandshakeStage.CreatingMapping;
             mapping = SharedMemoryMapping.CreateServer(capacity, hello.Nonce, out path);
             handshakeStage = HandshakeStage.ServerResponse;
             await SharedMemoryHandshake.WriteServerResponseAsync(
-                pipe,
+                controlStream,
                 capacity,
                 path,
                 hello.Nonce,
                 handshakeCts.Token).ConfigureAwait(false);
             handshakeStage = HandshakeStage.ClientAck;
-            await SharedMemoryHandshake.ReadClientAckAsync(pipe, hello.Nonce, handshakeCts.Token).ConfigureAwait(false);
+            await SharedMemoryHandshake.ReadClientAckAsync(controlStream, hello.Nonce, handshakeCts.Token).ConfigureAwait(false);
             mapping.UnlinkAfterClientOpened();
 
             handshakeStage = HandshakeStage.Completed;
-            var control = new SharedMemoryControlChannel(pipe);
-            pipe = null!;
+            var control = new SharedMemoryControlChannel(controlStream);
+            controlStream = null;
             var connection = SharedMemoryTransportConnection.Create(
                 mapping,
                 control,
@@ -254,7 +262,9 @@ public sealed class SharedMemoryServerTransportListener : IServerTransportListen
             RemovePending(pipe);
             if (mapping is not null)
                 await mapping.DisposeAsync().ConfigureAwait(false);
-            if (pipe is not null)
+            if (controlStream is not null)
+                await controlStream.DisposeAsync().ConfigureAwait(false);
+            else if (pipe is not null)
                 await pipe.DisposeAsync().ConfigureAwait(false);
         }
     }
@@ -486,7 +496,7 @@ internal static class SharedMemoryHandshake
     private const int MaxPathBytes = 3072;
 
     public static async ValueTask WriteClientHelloAsync(
-        PipeStream stream,
+        Stream stream,
         int capacity,
         byte[] nonce,
         CancellationToken cancellationToken)
@@ -501,7 +511,7 @@ internal static class SharedMemoryHandshake
     }
 
     public static async ValueTask<SharedMemoryClientHello> ReadClientHelloAsync(
-        PipeStream stream,
+        Stream stream,
         CancellationToken cancellationToken)
     {
         var buffer = new byte[ClientHelloBytes];
@@ -526,7 +536,7 @@ internal static class SharedMemoryHandshake
     }
 
     public static async ValueTask WriteServerResponseAsync(
-        PipeStream stream,
+        Stream stream,
         int capacity,
         string path,
         byte[] nonce,
@@ -547,7 +557,7 @@ internal static class SharedMemoryHandshake
     }
 
     public static async ValueTask<SharedMemoryServerResponse> ReadServerResponseAsync(
-        PipeStream stream,
+        Stream stream,
         byte[] expectedNonce,
         CancellationToken cancellationToken)
     {
@@ -591,7 +601,7 @@ internal static class SharedMemoryHandshake
     }
 
     public static ValueTask WriteClientAckAsync(
-        PipeStream stream,
+        Stream stream,
         byte[] nonce,
         CancellationToken cancellationToken)
     {
@@ -600,7 +610,7 @@ internal static class SharedMemoryHandshake
     }
 
     public static async ValueTask ReadClientAckAsync(
-        PipeStream stream,
+        Stream stream,
         byte[] expectedNonce,
         CancellationToken cancellationToken)
     {
@@ -630,7 +640,7 @@ internal static class SharedMemoryHandshake
     }
 
     private static async ValueTask WriteAsync(
-        PipeStream stream,
+        Stream stream,
         ReadOnlyMemory<byte> buffer,
         CancellationToken cancellationToken)
     {
