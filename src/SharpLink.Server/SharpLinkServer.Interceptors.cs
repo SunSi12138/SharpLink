@@ -295,6 +295,12 @@ internal sealed partial class SharpLinkServer
         deferredMetrics = default;
         var methodDescriptor = method.Descriptor;
         var telemetry = StartServerTelemetryCall(method.Descriptor, requestId, method.MetricIdentity);
+        // When metrics handoff is allowed and no Activity needs immediate context-bound
+        // disposal, hand off the scope upfront so a synchronous handler exception unwinds
+        // straight to ContinueRpcDispatchCore without an intermediate catch/rethrow frame.
+        var deferMetricFailure = allowMetricsHandoff && telemetry.IsEnabled && !telemetry.HasActivity;
+        if (deferMetricFailure)
+            deferredMetrics = telemetry;
         try
         {
             var inputOwner = methodDescriptor.Kind is RpcMethodKind.ClientStreaming or RpcMethodKind.DuplexStreaming
@@ -319,8 +325,16 @@ internal sealed partial class SharpLinkServer
                 return invocation;
             if (invocation.IsCompletedSuccessfully)
             {
+                deferredMetrics = default;
                 telemetry.Complete();
                 return invocation;
+            }
+            if (invocation.IsCompleted)
+            {
+                invocation.GetAwaiter().GetResult();
+                deferredMetrics = default;
+                telemetry.Complete();
+                return ValueTask.CompletedTask;
             }
             // The static payload owner observes GetResult and closes telemetry before response
             // arbitration. Only the original, unmodified ambient can carry a sampled Activity.
@@ -334,9 +348,10 @@ internal sealed partial class SharpLinkServer
                 deferredMetrics = telemetry;
                 return invocation;
             }
+            deferredMetrics = default;
             return ObserveServerCallAsync(invocation, telemetry);
         }
-        catch (Exception exception)
+        catch (Exception exception) when (!deferMetricFailure)
         {
             telemetry.Complete(exception);
             throw;
@@ -635,6 +650,29 @@ internal sealed partial class SharpLinkServer
             telemetry.Complete(exception);
             throw;
         }
+    }
+
+    private SharpLinkException MapServiceException(
+        Exception exception,
+        SharpLinkCallContextSnapshot? callContext,
+        ServerConnectionState connection,
+        RpcDeadline deadline,
+        SharpLinkMetadata? metadata,
+        RpcSession session,
+        RpcMethodDescriptor method,
+        long requestId,
+        CancellationToken cancellationToken)
+    {
+        if (callContext is null && _exceptionMapper is DefaultRpcExceptionMapper defaultMapper)
+            return defaultMapper.MapWithoutContext(exception);
+
+        return MapServiceException(
+            exception,
+            callContext ?? connection.GetCallContextSnapshot(deadline, metadata),
+            session,
+            method,
+            requestId,
+            cancellationToken);
     }
 
     private SharpLinkException MapServiceException(

@@ -12,13 +12,14 @@ internal sealed partial class SharpLinkClient
         // Ordinary Report already treats any nonzero lease as owned, and any nonzero
         // response state as observed. The two special states only belong to a selected
         // nonfinal built-in Retry attempt and are reset by the normal attempt lifecycle.
-        private const int WireRetryArmed = 2;
+        private const int WireRetryArmed = 1;
         private const int WireRetryReported = 2;
         private readonly SharpLinkClient _client;
         private RpcMethodDescriptor _method;
         private long _attemptStarted;
         private long _endpointStarted;
         private int _responseObserved;
+        private int _builtinWireRetry;
         private SharpLinkEndpointCandidate _admissionEndpoint;
         private ISharpLinkEndpointAdmissionPolicy? _admissionPolicy;
         private long _admissionToken;
@@ -66,6 +67,7 @@ internal sealed partial class SharpLinkClient
         {
             Volatile.Write(ref _endpointStarted, 0);
             Volatile.Write(ref _responseObserved, 0);
+            Volatile.Write(ref _builtinWireRetry, 0);
             _admissionEndpoint = default;
             _admissionPolicy = null;
             _admissionToken = 0;
@@ -138,21 +140,28 @@ internal sealed partial class SharpLinkClient
         }
 
         // Called by Retry after the final connection/admission selection but before
-        // the pending entry is published. This does not turn a denied lease into a live one.
+        // the pending entry is published. When an endpoint admission policy is attached,
+        // arm only if this attempt actually owns a live lease.
         public void ArmBuiltinWireRetry()
-            => _ = Interlocked.CompareExchange(ref _hasAdmissionLease, WireRetryArmed, 1);
+        {
+            if (_admissionPolicy is null || Volatile.Read(ref _hasAdmissionLease) != 0)
+                Volatile.Write(ref _builtinWireRetry, WireRetryArmed);
+        }
 
         bool IBuiltinWireRetryObserver.WireRetryIsArmed
-            => Volatile.Read(ref _hasAdmissionLease) == WireRetryArmed;
+            => Volatile.Read(ref _builtinWireRetry) == WireRetryArmed;
+
+        bool IBuiltinWireRetryObserver.RequiresRemoteException
+            => _admissionPolicy is not null;
 
         void IBuiltinWireRetryObserver.MarkReportedWireRetry()
-            => Volatile.Write(ref _responseObserved, WireRetryReported);
+            => Volatile.Write(ref _builtinWireRetry, WireRetryReported);
 
         public bool TryConsumeBuiltinWireRetry()
         {
-            if (Volatile.Read(ref _responseObserved) != WireRetryReported)
+            if (Volatile.Read(ref _builtinWireRetry) != WireRetryReported)
                 return false;
-            Volatile.Write(ref _responseObserved, 1);
+            Volatile.Write(ref _builtinWireRetry, 0);
             return true;
         }
 

@@ -130,7 +130,7 @@ public partial class RpcGenerator
         }
         else
         {
-            sb.AppendLine("                    if (!__typedPending.IsCompletedSuccessfully)");
+            sb.AppendLine("                    if (!__typedPending.IsCompleted)");
             sb.AppendLine("                    {");
             if (CanPoolUnaryStubResult(method, concreteCodecTypes))
             {

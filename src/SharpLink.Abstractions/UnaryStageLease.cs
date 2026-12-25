@@ -150,7 +150,23 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
         }
         catch (Exception failure)
         {
-            return CompleteInline(stage, default!, failure);
+            if (stage > 0)
+            {
+                if (_stages![stage - 1].IsResponseOnly)
+                {
+                    CloseStage(stage);
+                    throw;
+                }
+                CloseStage(stage);
+                return ValueTask.FromException<TResponse>(failure);
+            }
+
+            if (CloseRootAndFindDrain(out _) is { } drain)
+                return FinishAfterDrainAsync(drain, default!, failure);
+            ReturnSlot();
+            if (!_detachedResults)
+                throw;
+            return ValueTask.FromException<TResponse>(failure);
         }
 
         if (completed)

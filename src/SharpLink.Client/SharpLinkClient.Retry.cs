@@ -103,6 +103,11 @@ internal sealed partial class SharpLinkClient
                 {
                     outcome = new AttemptOutcomeState(this, method);
                 }
+                else if (control.RetryGeneration!.Settings.MaxAttempts > 1 &&
+                    CanRetryByDefault(SharpLinkErrorCode.Unavailable))
+                {
+                    outcome = RentRetryAttemptOutcome(method);
+                }
                 else
                 {
                     SharpLinkTelemetry.RecordClientAttempt();
@@ -112,7 +117,7 @@ internal sealed partial class SharpLinkClient
                     attempt < control.RetryGeneration!.Settings.MaxAttempts &&
                     control.RetryGeneration!.Policy is null && !attemptScope.HasActivity &&
                     ReferenceEquals(_runtimeContext.TimeProvider, TimeProvider.System);
-                var deferAdmissionDenial = eligibleBuiltinDeferral &&
+                var deferAdmissionDenial = _endpointAdmissionPolicy is not null && eligibleBuiltinDeferral &&
                     (_cluster is null || control.SiteForDispatch.IsBalanced);
                 SharpLinkRetryDecision decision;
                 try
