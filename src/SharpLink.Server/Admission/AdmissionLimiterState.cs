@@ -61,6 +61,11 @@ internal sealed partial class ResizableConcurrencyState : RateLimiter
 
     internal bool IsOwnedBy(AdmissionStateKernel owner) => ReferenceEquals(_targetVersionOwner, owner);
 
+    internal AdmissionStateKernel OwnerKernel
+        => _targetVersionOwner ?? throw new InvalidOperationException("Admission concurrency state has no owning kernel.");
+
+    internal static RateLimitLease ReservedPermitSentinel => ReservedPermitLease.Instance;
+
     /// <summary>Deterministic test seam before an immediate acquisition inspects this state.</summary>
     internal Action? BeforeAttemptAcquireForTests { get; set; }
 
@@ -117,10 +122,11 @@ internal sealed partial class ResizableConcurrencyState : RateLimiter
 
     internal ValueTask<RateLimitLease> AcquireAsyncForAdmission(
         bool captureTargetVersion,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool useReservedSentinel = false)
     {
         if (!captureTargetVersion || _targetVersionOwner is null)
-            return AcquireAsyncUnversioned(cancellationToken, forAdmission: true);
+            return AcquireAsyncUnversioned(cancellationToken, forAdmission: true, useReservedSentinel);
         return AcquireAsyncVersioned(cancellationToken, forAdmission: true);
     }
 
@@ -181,7 +187,10 @@ internal sealed partial class ResizableConcurrencyState : RateLimiter
         }
     }
 
-    private ValueTask<RateLimitLease> AcquireAsyncUnversioned(CancellationToken cancellationToken, bool forAdmission)
+    private ValueTask<RateLimitLease> AcquireAsyncUnversioned(
+        CancellationToken cancellationToken,
+        bool forAdmission,
+        bool useReservedSentinel = false)
     {
         IWaiter waiter;
         lock (_gate)
@@ -193,10 +202,17 @@ internal sealed partial class ResizableConcurrencyState : RateLimiter
             {
                 _active++;
                 RefreshFastRejectStateLocked();
-                return ValueTask.FromResult<RateLimitLease>(new ConcurrencyLease(this));
+                RateLimitLease immediateLease = useReservedSentinel && _targetVersionOwner is not null
+                    ? ReservedPermitLease.Instance
+                    : new ConcurrencyLease(this);
+                return ValueTask.FromResult(immediateLease);
             }
 
-            waiter = RentWaiterLocked(cancellationToken, captureTargetVersion: false, forAdmission);
+            waiter = RentWaiterLocked(
+                cancellationToken,
+                captureTargetVersion: false,
+                forAdmission,
+                useReservedSentinel: useReservedSentinel && _targetVersionOwner is not null);
             EnqueueWaiterLocked(waiter);
         }
 
@@ -422,7 +438,9 @@ internal sealed partial class ResizableConcurrencyState : RateLimiter
             {
                 RateLimitLease lease = state.CaptureTargetVersion
                     ? new VersionedConcurrencyLease(this, targetVersion)
-                    : new ConcurrencyLease(this);
+                    : state.UseReservedSentinel
+                        ? ReservedPermitLease.Instance
+                        : new ConcurrencyLease(this);
                 granted.Publish(lease, mayRetain);
             }
             granted = next;
@@ -487,6 +505,21 @@ internal sealed partial class ResizableConcurrencyState : RateLimiter
 
         protected override void Dispose(bool disposing)
             => Interlocked.Exchange(ref _owner, null)?.ReleasePermit();
+    }
+
+    private sealed class ReservedPermitLease : RateLimitLease
+    {
+        internal static ReservedPermitLease Instance { get; } = new();
+
+        public override bool IsAcquired => true;
+
+        public override IEnumerable<string> MetadataNames => [];
+
+        public override bool TryGetMetadata(string metadataName, out object? metadata)
+        {
+            metadata = null;
+            return false;
+        }
     }
 
     private sealed class FailedLease : RateLimitLease
