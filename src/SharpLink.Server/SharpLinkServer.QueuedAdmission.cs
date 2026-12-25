@@ -51,6 +51,13 @@ internal sealed partial class SharpLinkServer
         }
     }
 
+    private static void ReleaseQueuedInput(ref AdmissionStateKernel? inputOwner)
+    {
+        var kernel = inputOwner;
+        inputOwner = null;
+        kernel?.EndQueuedInput();
+    }
+
     private async Task AwaitOneWayAdmissionAsync(
         ValueTask<AdmissionDecision> admissionTask,
         QueuedAdmissionPayload retainedPayload,
@@ -66,6 +73,8 @@ internal sealed partial class SharpLinkServer
         CancellationToken moduleCancellation)
     {
         var transferred = false;
+        var inputOwner = facts.Descriptor.ClientStreamCount == 0 ? null : admissionProgram.Kernel;
+        inputOwner?.BeginQueuedInput();
         try
         {
             AdmissionDecision decision;
@@ -97,18 +106,26 @@ internal sealed partial class SharpLinkServer
                 requestCancellationMap,
                 serverLoopToken,
                 admissionProgram,
-                callState, true, retainedPayload.Retained);
+                ref inputOwner, callState, true, retainedPayload.Retained);
             transferred = true;
+            ReleaseQueuedInput(ref inputOwner);
             if (!dispatchTask.IsCompletedSuccessfully)
                 await dispatchTask.ConfigureAwait(false);
         }
         finally
         {
-            retainedPayload.Release(_runtimeContext.Buffers);
-            if (!transferred)
+            try { retainedPayload.Release(_runtimeContext.Buffers); }
+            finally
             {
-                try { DrainRejectedOneWayStreams(connection.Session, requestId, facts.Descriptor.ClientStreamCount); }
-                finally { ReleaseAdmissionCallState(requestCancellationMap, requestId, callState); }
+                if (!transferred)
+                {
+                    try { DrainRejectedOneWayStreams(connection.Session, requestId, facts.Descriptor.ClientStreamCount); }
+                    finally
+                    {
+                        try { ReleaseAdmissionCallState(requestCancellationMap, requestId, callState); }
+                        finally { ReleaseQueuedInput(ref inputOwner); }
+                    }
+                }
             }
         }
     }
@@ -128,6 +145,8 @@ internal sealed partial class SharpLinkServer
         CancellationToken moduleCancellation)
     {
         var transferred = false;
+        var inputOwner = facts.Descriptor.ClientStreamCount == 0 ? null : admissionProgram.Kernel;
+        inputOwner?.BeginQueuedInput();
         try
         {
             AdmissionDecision decision;
@@ -170,8 +189,9 @@ internal sealed partial class SharpLinkServer
                 requestCancellationMap,
                 serverLoopToken,
                 admissionProgram,
-                callState, true, retainedPayload.Retained);
+                ref inputOwner, callState, true, retainedPayload.Retained);
             transferred = true;
+            ReleaseQueuedInput(ref inputOwner);
             if ((flags & ProtocolV2FrameFlags.Compressed) != 0)
                 retainedPayload.Retained!.Dispose();
             if (!TryConsumeCompletedDispatch(dispatchTask))
@@ -179,9 +199,15 @@ internal sealed partial class SharpLinkServer
         }
         finally
         {
-            retainedPayload.Release(_runtimeContext.Buffers);
-            if (!transferred)
-                ReleasePendingAdmissionState(connection.Session, requestCancellationMap, requestId, callState);
+            try { retainedPayload.Release(_runtimeContext.Buffers); }
+            finally
+            {
+                if (!transferred)
+                {
+                    try { ReleasePendingAdmissionState(connection.Session, requestCancellationMap, requestId, callState); }
+                    finally { ReleaseQueuedInput(ref inputOwner); }
+                }
+            }
         }
     }
 }

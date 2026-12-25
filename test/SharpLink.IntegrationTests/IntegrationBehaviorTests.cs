@@ -882,6 +882,9 @@ public interface ICompressionService : IService
     ValueTask NotifyStreamWithHeaderAsync(byte[] header, IAsyncEnumerable<byte[]> values);
 
     [NonCancellable]
+    ValueTask<int> UploadBytesWithHeaderAsync(byte[] header, IAsyncEnumerable<byte[]> values);
+
+    [NonCancellable]
     ValueTask<int> UploadBytesAsync(IAsyncEnumerable<byte[]> values);
 
     [NonCancellable]
@@ -892,12 +895,9 @@ public interface ICompressionService : IService
 }
 
 [RpcService]
-public sealed class CompressionService : ICompressionService
+public sealed partial class CompressionService : ICompressionService
 {
     private static TaskCompletionSource<int> s_oneWay = CreateOneWayCompletion();
-
-    internal static void ResetOneWay()
-        => Interlocked.Exchange(ref s_oneWay, CreateOneWayCompletion());
 
     internal static Task<int> WaitForOneWayAsync() => Volatile.Read(ref s_oneWay).Task;
 
@@ -907,24 +907,6 @@ public sealed class CompressionService : ICompressionService
     {
         Volatile.Read(ref s_oneWay).TrySetResult(value.Length);
         return ValueTask.CompletedTask;
-    }
-
-    public async ValueTask NotifyStreamBytesAsync(IAsyncEnumerable<byte[]> values)
-    {
-        var total = 0;
-        await foreach (var value in values)
-            total += value.Length;
-        Volatile.Read(ref s_oneWay).TrySetResult(total);
-    }
-
-    public async ValueTask NotifyStreamWithHeaderAsync(
-        byte[] header,
-        IAsyncEnumerable<byte[]> values)
-    {
-        var total = header.Length;
-        await foreach (var value in values)
-            total += value.Length;
-        Volatile.Read(ref s_oneWay).TrySetResult(total);
     }
 
     public async ValueTask<int> UploadBytesAsync(IAsyncEnumerable<byte[]> values)

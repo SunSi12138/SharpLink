@@ -345,7 +345,7 @@ public class CompressionCallCapacityAdmissionTests
         }
     }
 
-    private sealed class BlockingDecompressionProvider(
+    internal sealed class BlockingDecompressionProvider(
         ISharpLinkCompressionProvider inner,
         bool completeDecodeAfterCancellation)
         : ISharpLinkCompressionProvider

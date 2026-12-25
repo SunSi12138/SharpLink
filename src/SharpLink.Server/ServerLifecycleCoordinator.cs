@@ -425,7 +425,7 @@ internal sealed partial class SharpLinkServer
 
                 CancelForShutdown(_forceStopCts, "CallCancellation");
                 var closeSessionsTask = DisposeAllSessionsAsync();
-                var frameworkTasksTask = _server._frameworkTasks.DrainAsync();
+                var frameworkTasksTask = DrainFrameworkAndQueueAsync();
                 var frameworkCleanupTask = Task.WhenAll(
                     listenerDisposeTask,
                     goAwayTask,
@@ -506,6 +506,18 @@ internal sealed partial class SharpLinkServer
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(terminalFailure).Throw();
         }
 
+        private async Task DrainFrameworkAndQueueAsync()
+        {
+            // Read loops publish queued stream ownership before detaching dispatch.
+            // Join them first so a zero count cannot race a late publication.
+            try { await _server._frameworkTasks.DrainAsync().ConfigureAwait(false); }
+            finally
+            {
+                if (_server._admissionController is { } controller)
+                    await controller.Kernel.WaitForQueueCleanupAsync().ConfigureAwait(false);
+            }
+        }
+
         private async Task CleanupAfterRuntimeFailureAsync()
         {
             var timeProvider = _server._runtimeContext.TimeProvider;
@@ -539,7 +551,7 @@ internal sealed partial class SharpLinkServer
                 StartListenerDispose(_server._transportListener),
                 DisposeAllSessionsAsync(),
                 WaitForAcceptRuntimeShutdownAsync(),
-                _server._frameworkTasks.DrainAsync());
+                DrainFrameworkAndQueueAsync());
             var frameworkCleanupCompleted = false;
             try
             {

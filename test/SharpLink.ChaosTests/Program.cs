@@ -57,7 +57,8 @@ public static partial class Program
         var serverStops = new ConcurrentQueue<ChaosServerStopObservation>();
         var reportGate = new Lock();
         var phase = "Starting";
-        var soakStarted = Stopwatch.GetTimestamp();
+        var soakStarted = options.RequireFullWorkload ? 0L : Stopwatch.GetTimestamp();
+        long workloadStopped = 0;
         var startedMemory = 0L;
         long success = 0;
         var operationAttempts = new long[OperationNames.Length];
@@ -126,7 +127,8 @@ public static partial class Program
         var service = proxy.Service;
         phase = "Warmup";
         await WarmUpAsync(service, duration.Token).ConfigureAwait(false);
-        soakStarted = Stopwatch.GetTimestamp();
+        if (!options.RequireFullWorkload)
+            soakStarted = Stopwatch.GetTimestamp();
         var startedSample = CaptureResourceSample(0) with
         {
             UnobservedTaskExceptions = Volatile.Read(ref unobservedTaskExceptions)
@@ -135,7 +137,7 @@ public static partial class Program
         memorySamples.Enqueue(startedSample);
         phase = "Workload";
         TryWriteReport("Running", phase, null, failure: null, drain: null, isFinal: false);
-        var memorySampler = SampleRetainedMemoryAsync();
+        var memorySampler = options.RequireFullWorkload ? Task.CompletedTask : SampleRetainedMemoryAsync();
         var workers = new Task[options.Concurrency];
         for (var worker = 0; worker < workers.Length; worker++)
         {
@@ -151,8 +153,19 @@ public static partial class Program
                 RecordUnexpectedFailure);
         }
 
+        if (options.RequireFullWorkload)
+        {
+            // Keep the startup watchdog through warmup and worker launch. Rearming
+            // cannot undo an earlier cancellation. Timer slack is not a pass tolerance.
+            Volatile.Write(ref soakStarted, Stopwatch.GetTimestamp());
+            duration.CancelAfter(options.Duration + TimeSpan.FromMilliseconds(250));
+            memorySampler = SampleRetainedMemoryAsync();
+        }
+
         var restarter = RestartLoopAsync();
         await Task.WhenAll(workers).ConfigureAwait(false);
+        if (options.RequireFullWorkload)
+            Volatile.Write(ref workloadStopped, Stopwatch.GetTimestamp());
         await restarter.ConfigureAwait(false);
         await memorySampler.ConfigureAwait(false);
 
@@ -175,7 +188,7 @@ public static partial class Program
         var drain = await metrics.WaitForZeroAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
         if (options.InjectUnobservedTaskException)
             CreateUnobservedTaskExceptionForGateProbe();
-        var finalSample = CaptureResourceSample(Stopwatch.GetElapsedTime(soakStarted).TotalSeconds) with
+        var finalSample = CaptureResourceSample(Elapsed().TotalSeconds) with
         {
             UnobservedTaskExceptions = Volatile.Read(ref unobservedTaskExceptions)
         };
@@ -262,6 +275,14 @@ public static partial class Program
                 $"Last-six-hour retained memory growth was {lastSixHoursGrowthPercent.Value:F2}%.",
                 null);
         }
+        else if (options.RequireFullWorkload && Elapsed() < options.Duration)
+        {
+            exitCode = 3;
+            terminalFailure = new ChaosFailure(
+                "InsufficientWorkloadDuration",
+                $"Workers ran for {Elapsed():c}, required {options.Duration:c}.",
+                null);
+        }
 
         phase = exitCode == 0 ? "Completed" : "FailedGate";
         var finalReportWritten = TryWriteReport(
@@ -291,6 +312,15 @@ public static partial class Program
         foreach (var error in serverLogs.AllSnapshot())
             Console.WriteLine($"CHAOS_SERVER_ERROR {error}");
         return exitCode;
+
+        TimeSpan Elapsed()
+        {
+            var start = Volatile.Read(ref soakStarted);
+            if (start == 0)
+                return TimeSpan.Zero;
+            var end = Volatile.Read(ref workloadStopped);
+            return Stopwatch.GetElapsedTime(start, end == 0 ? Stopwatch.GetTimestamp() : end);
+        }
 
         async Task AwaitDiagnosticCaptureAsync()
         {
@@ -405,7 +435,7 @@ public static partial class Program
                 {
                     await Task.Delay(options.CheckpointInterval, duration.Token).ConfigureAwait(false);
                     var sample = CaptureResourceSample(
-                        Stopwatch.GetElapsedTime(soakStarted).TotalSeconds) with
+                        Elapsed().TotalSeconds) with
                     {
                         UnobservedTaskExceptions = Volatile.Read(ref unobservedTaskExceptions)
                     };
@@ -454,7 +484,7 @@ public static partial class Program
                 System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture.ToString(),
                 Environment.Version.ToString(),
                 options.Duration.TotalSeconds,
-                Stopwatch.GetElapsedTime(soakStarted).TotalSeconds,
+                Elapsed().TotalSeconds,
                 options.CheckpointInterval.TotalSeconds,
                 options.RestartInterval.TotalSeconds,
                 options.Concurrency,
@@ -852,6 +882,7 @@ public static partial class Program
         Console.WriteLine("SharpLink.ChaosTests options:");
         Console.WriteLine("  --duration 10m                  (supports s, m, h, d, or TimeSpan)");
         Console.WriteLine("  --duration-seconds 120");
+        Console.WriteLine("  --require-full-workload false   (measure workers only and reject short runs)");
         Console.WriteLine("  --transport tcp|sharedmemory");
         Console.WriteLine("  --shm-name sharplink-chaos");
         Console.WriteLine("  --concurrency 32");

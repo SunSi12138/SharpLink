@@ -4,6 +4,8 @@
 
 SharpLink 3.0 是破坏性 major 升级，不承诺与 2.0.3 的源代码、进程内二进制或跨版本 Client/Server 互操作兼容。同一进程内的 SharpLink 包须统一为匹配的 3.0 版本；删除旧 `bin/obj` 和缓存生成源码，重新生成、构建并部署全部契约、服务和插件程序集。原有 `Get` / `GetWithMetadata` 调用改用准备过的代理；相关输入流取消写法见 [3.0 调用与输入流迁移](rpc-channel-3.0-migration.md)。
 
+**分组切换与回滚**：将 2.x 和 3.0 的客户端、服务端分别部署在独立的路由组中，每组只连接同版本的对端。保留 2.x 组，验证 3.0 组后再逐步将新流量切过去，让旧组的在途调用和流自然排空。需要回滚时，将流量整组切回原来的 2.x 客户端和服务端，不要只回退一端或跨主版本混连。
+
 **从 2.x 迁移启动配置时，先改这四处：**
 
 - **Builder 子类**：`SharpClientBuilder`、`SharpLinkServerBuilder` 已是 `sealed`。把子类中的配置改成接收 Builder 的方法或扩展方法；需要持有状态时，用组合代替继承。Server 的扩展接口 `ISharpLinkServerBuilder` 保留。

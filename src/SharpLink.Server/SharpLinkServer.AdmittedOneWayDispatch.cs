@@ -15,6 +15,7 @@ internal sealed partial class SharpLinkServer
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         CancellationToken serverLoopToken,
         AdmissionProgram? admissionProgram,
+        ref AdmissionStateKernel? inputOwner,
         ServerCallCancellationState? admittedCallState = null,
         bool admissionGranted = false,
         ServerRetainedAdmissionPayload? retainedAdmissionPayload = null)
@@ -62,6 +63,8 @@ internal sealed partial class SharpLinkServer
                 return ValueTask.CompletedTask;
             }
 
+            // The reserved call owns the input before any external decoder can run.
+            ReleaseQueuedInput(ref inputOwner);
             IRpcByteBufferWriter? decodedRequestOwner = null;
             try
             {
