@@ -24,13 +24,9 @@ public class BufferWriterPoolTests
     public void ConcurrentReturnsMustNotPopulateDetachedQueueAfterDispose()
     {
         const int writerCount = 256;
-        var poolField = typeof(SharpLinkBufferWriterPool).GetField(
-            "_pool",
-            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
-            ?? throw new Exception("cannot inspect writer pool queue");
-        var detachedWriters = 0;
+        var leakedWriters = 0;
 
-        for (var iteration = 0; iteration < 500 && detachedWriters == 0; iteration++)
+        for (var iteration = 0; iteration < 500 && leakedWriters == 0; iteration++)
         {
             var pool = CreatePool(options =>
             {
@@ -41,8 +37,6 @@ public class BufferWriterPoolTests
             var writers = new IRpcByteBufferWriter[writerCount];
             for (var index = 0; index < writers.Length; index++)
                 writers[index] = pool.Rent();
-            var queue = (System.Collections.Concurrent.ConcurrentQueue<PooledByteBufferWriter>)
-                (poolField.GetValue(pool) ?? throw new Exception("writer pool queue disappeared before disposal"));
 
             Parallel.For(0, writerCount + 1, index =>
             {
@@ -52,14 +46,12 @@ public class BufferWriterPoolTests
                     pool.Return(writers[index < writerCount / 2 ? index : index - 1]);
             });
 
-            detachedWriters = queue.Count;
-            while (queue.TryDequeue(out var leaked))
-                leaked.ReleaseRetainedBuffer();
+            leakedWriters = pool.RetainedCountForTests;
             pool.Dispose();
         }
 
-        Ensure(detachedWriters == 0,
-            $"Dispose left {detachedWriters} writer(s) in a detached queue");
+        Ensure(leakedWriters == 0,
+            $"Dispose left {leakedWriters} writer(s) retained across shards");
     }
 
     [Test]

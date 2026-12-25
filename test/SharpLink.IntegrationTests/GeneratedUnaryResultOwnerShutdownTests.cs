@@ -100,9 +100,8 @@ public sealed partial class GeneratedUnaryResultOwnerTests
                 Require(ReadOwnerField(owner, name) is null, "returned generated owner cleared " + name);
             Require(Equals(ReadOwnerField(owner, "_task"), default(ValueTask<int>)),
                 "returned generated owner cleared its handler");
-            if (ReadOwnerField(buffers, "_pool") is System.Collections.IEnumerable queue)
-                Require(queue.Cast<object>().Count(x => ReferenceEquals(x, writer)) <= 1,
-                    "writer cannot appear twice in retention queue");
+            Require(buffers.CountRetainedCopiesForTests(writer) <= 1,
+                "writer cannot appear twice in retention queue");
             await connection.ServiceCleanupTask.WaitAsync(guard.Token);
             var bytes = new ReadOnlySequence<byte>(listener.Snapshot());
             while (ProtocolV2FrameParser.TryReadFrame(ref bytes, limits, out var header, out _))

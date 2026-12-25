@@ -103,9 +103,7 @@ public sealed class ClientSizedCreditWriterHandoffTests
         => (int)typeof(StreamFlowController).GetField("_chargedSizedCreditSlots", Private)!.GetValue(flow)!;
 
     private static int PoolCopies(SharpLinkBufferWriterPool pool, IRpcByteBufferWriter writer)
-        => ((ConcurrentQueue<PooledByteBufferWriter>)typeof(SharpLinkBufferWriterPool)
-                .GetField("_pool", Private)!.GetValue(pool)!)
-            .Count(candidate => ReferenceEquals(candidate, writer));
+        => pool.CountRetainedCopiesForTests(writer);
 
     private static void Require(bool condition, string message)
     {
