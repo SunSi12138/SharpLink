@@ -189,16 +189,30 @@ internal sealed class ServerGeneratedBridge(
 
     private sealed class UserCodeEntryAsyncEnumerable<T>(
         ServerGeneratedBridge bridge, long requestId, SharpLinkCallContextSnapshot? callContext, PooledAsyncStreamDispatcher<T> stream)
-        : ServerGeneratedInputOwner, IAsyncEnumerable<T>
+        : ServerGeneratedInputOwner, IAsyncEnumerable<T>, IAsyncEnumerator<T>
     {
         private readonly long _lease = stream.CapturePhysicalLeaseGeneration();
+        private IAsyncEnumerator<T>? _enumerator;
         internal override ValueTask CloseAsync() => stream.DisposeCapturedLeaseAsync(_lease);
 
         public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
         {
             bridge.EnsureUserCodeEntry(requestId, callContext);
-            return new UserCodeEntryAsyncEnumerator<T>(bridge, requestId, callContext, stream.GetAsyncEnumerator(cancellationToken));
+            var inner = stream.GetAsyncEnumerator(cancellationToken);
+            return Interlocked.CompareExchange(ref _enumerator, inner, null) is null
+                ? this
+                : new UserCodeEntryAsyncEnumerator<T>(bridge, requestId, callContext, inner);
         }
+
+        public T Current => _enumerator!.Current;
+
+        public ValueTask<bool> MoveNextAsync()
+        {
+            bridge.EnsureUserCodeEntry(requestId, callContext);
+            return _enumerator!.MoveNextAsync();
+        }
+
+        public ValueTask DisposeAsync() => _enumerator!.DisposeAsync();
     }
 
     private abstract class OutputInvocationLifetime(ServerGeneratedBridge bridge, long requestId, object stream, SharpLinkCallContextSnapshot? callContext)
@@ -244,9 +258,10 @@ internal sealed class ServerGeneratedBridge(
 
     private sealed class OutputInvocation<T>(
         ServerGeneratedBridge bridge, long requestId, IAsyncEnumerable<T> stream, SharpLinkCallContextSnapshot? callContext)
-        : OutputInvocationLifetime(bridge, requestId, stream, callContext), IAsyncEnumerable<T>, IGeneratedOutputCreditRegistration
+        : OutputInvocationLifetime(bridge, requestId, stream, callContext), IAsyncEnumerable<T>, IAsyncEnumerator<T>, IGeneratedOutputCreditRegistration
     {
         private bool? _staticCreditRegistration;
+        private IAsyncEnumerator<T>? _enumerator;
 
         // One serialized output producer resolves the admitted generation at most once.
         bool IGeneratedOutputCreditRegistration.IsStaticRegistration
@@ -260,9 +275,19 @@ internal sealed class ServerGeneratedBridge(
         public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
         {
             Bridge.EnsureUserCodeEntry(RequestId, CallContext);
-            return new UserCodeEntryAsyncEnumerator<T>(Bridge, RequestId, CallContext,
-                ((IAsyncEnumerable<T>)Source).GetAsyncEnumerator(cancellationToken));
+            _enumerator = ((IAsyncEnumerable<T>)Source).GetAsyncEnumerator(cancellationToken);
+            return this;
         }
+
+        public T Current => _enumerator!.Current;
+
+        public ValueTask<bool> MoveNextAsync()
+        {
+            Bridge.EnsureUserCodeEntry(RequestId, CallContext);
+            return _enumerator!.MoveNextAsync();
+        }
+
+        public ValueTask DisposeAsync() => _enumerator!.DisposeAsync();
     }
 
     private sealed class UserCodeEntryAsyncEnumerator<T>(
