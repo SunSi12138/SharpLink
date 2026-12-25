@@ -1,0 +1,155 @@
+using System.Threading;
+using SharpLink.Abstractions;
+using SharpLink.Runtime;
+using SharpLink.Server;
+
+namespace SharpLink.UnitTests.Server;
+
+public sealed partial class AdmissionControlTests
+{
+    [Test]
+    public async Task SystemAdmissionQueueCancellationReusesUncanceledInstancesAndDisposesCanceledOnes()
+    {
+        await using var kernel = new AdmissionStateKernel(TimeProvider.System);
+        using var callState = ServerCallCancellationState.Rent(
+            requestId: 1,
+            deadline: default,
+            timeProvider: TimeProvider.System,
+            connectionClosedToken: CancellationToken.None,
+            serverStoppingToken: CancellationToken.None,
+            supportsCooperativeCancellation: false);
+
+        var first = kernel.RentQueueCancellation();
+        first.Arm(TimeSpan.FromSeconds(5), CancellationToken.None, kernel.DrainingToken, callState);
+        Ensure(!first.IsCancellationRequested, "fresh queue cancellation should stay active while armed");
+        first.Release(kernel);
+
+        var second = kernel.RentQueueCancellation();
+        Ensure(ReferenceEquals(first, second), "uncanceled queue cancellation should return to the kernel pool");
+        second.Arm(TimeSpan.FromSeconds(5), CancellationToken.None, kernel.DrainingToken, callState);
+
+        Ensure(callState.TryCancel(ServerCallCancellationReason.RemoteCancel), "call cancellation should claim terminal state");
+        Ensure(second.IsCancellationRequested && second.IsDeferredCallerCanceled,
+            "canceling the deferred call state must cancel the armed queue wait");
+        second.Release(kernel);
+
+        var third = kernel.RentQueueCancellation();
+        Ensure(!ReferenceEquals(second, third), "canceled queue cancellation must dispose instead of returning to the pool");
+        third.Release(kernel);
+    }
+
+    [Test]
+    public async Task SingleSlotConcurrencyAdmissionBindsDirectlyToCallStateOnImmediateAndQueuedPaths()
+    {
+        var options = new SharpLinkAdmissionControlOptions
+        {
+            MaxQueuedCalls = 2,
+            MaxQueuedBytes = 1024,
+            MaxQueueDelay = TimeSpan.FromSeconds(5)
+        };
+        options.Global.UseConcurrency(1);
+        await using var controller = SharpLinkAdmissionController.Create(options, []);
+
+        var context = new AdmissionRequestContext(1, 2, RpcMethodKind.Unary, "conn-1", null, null, null);
+        using var holderState = ServerCallCancellationState.Rent(
+            requestId: 10,
+            deadline: default,
+            timeProvider: TimeProvider.System,
+            connectionClosedToken: CancellationToken.None,
+            serverStoppingToken: CancellationToken.None,
+            supportsCooperativeCancellation: false);
+        using var followerState = ServerCallCancellationState.Rent(
+            requestId: 11,
+            deadline: default,
+            timeProvider: TimeProvider.System,
+            connectionClosedToken: CancellationToken.None,
+            serverStoppingToken: CancellationToken.None,
+            supportsCooperativeCancellation: false);
+
+        var holderDecision = await controller.AcquireAsync(
+            context, retainedBytes: 16, allowQueue: true, deadline: default,
+            cancellationToken: holderState.InvocationToken, queuedPlainCall: holderState);
+        Ensure(holderDecision.IsAcquired && holderDecision.HasBoundLogicalPermit && holderDecision.Lease is null,
+            "immediate single-slot concurrency admission should bind directly without allocating AdmissionLease");
+        Ensure(controller.ActivePermits == 1 && controller.GlobalConcurrencyStateForTests!.ActiveCount == 1,
+            "immediate bound permit must own both logical and physical concurrency permits");
+
+        var followerTask = controller.AcquireAsync(
+            context, retainedBytes: 16, allowQueue: true, deadline: default,
+            cancellationToken: followerState.InvocationToken, queuedPlainCall: followerState);
+        Ensure(!followerTask.IsCompleted && controller.QueuedCalls == 1 && controller.QueuedBytes == 16,
+            "follower must enter the native concurrency queue");
+
+        holderState.Dispose();
+        var followerDecision = await followerTask;
+        Ensure(followerDecision.IsAcquired && followerDecision.HasBoundLogicalPermit && followerDecision.Lease is null,
+            "queued single-slot concurrency admission should bind directly without allocating AdmissionLease");
+        Ensure(controller.ActivePermits == 1 && controller.QueuedCalls == 0 && controller.QueuedBytes == 0,
+            "queued bound permit must take over the single concurrency permit and drain queue accounting");
+
+        followerState.Dispose();
+        Ensure(controller.ActivePermits == 0 && controller.GlobalConcurrencyStateForTests!.ActiveCount == 0,
+            "disposing the bound call state must release both logical and physical concurrency permits");
+    }
+
+    [Test]
+    public async Task DeferredPlainUnaryQueueCancellationPropagatesRemoteCancelWithoutInvocationToken()
+    {
+        var options = new SharpLinkAdmissionControlOptions
+        {
+            MaxQueuedCalls = 2,
+            MaxQueuedBytes = 1024,
+            MaxQueueDelay = TimeSpan.FromSeconds(5)
+        };
+        options.Global.UseConcurrency(1);
+        await using var controller = SharpLinkAdmissionController.Create(options, []);
+
+        var context = new AdmissionRequestContext(1, 2, RpcMethodKind.Unary, "conn-1", null, null, null);
+        using var holderState = ServerCallCancellationState.Rent(
+            requestId: 20,
+            deadline: default,
+            timeProvider: TimeProvider.System,
+            connectionClosedToken: CancellationToken.None,
+            serverStoppingToken: CancellationToken.None,
+            supportsCooperativeCancellation: false);
+        using var canceledFollower = ServerCallCancellationState.Rent(
+            requestId: 21,
+            deadline: default,
+            timeProvider: TimeProvider.System,
+            connectionClosedToken: CancellationToken.None,
+            serverStoppingToken: CancellationToken.None,
+            supportsCooperativeCancellation: false);
+
+        var holder = await controller.AcquireAsync(
+            context, retainedBytes: 16, allowQueue: true, deadline: default,
+            cancellationToken: holderState.InvocationToken, queuedPlainCall: holderState);
+        Ensure(holder.IsAcquired && holder.HasBoundLogicalPermit, "holder should acquire immediately");
+
+        var followerTask = controller.AcquireAsync(
+            context, retainedBytes: 16, allowQueue: true, deadline: default,
+            cancellationToken: canceledFollower.InvocationToken, queuedPlainCall: canceledFollower);
+        Ensure(!followerTask.IsCompleted && !canceledFollower.InvocationToken.CanBeCanceled,
+            "plain unary queued call should not allocate an invocation CancellationTokenSource");
+
+        Ensure(canceledFollower.TryCancel(ServerCallCancellationReason.RemoteCancel),
+            "remote cancel should transition the queued call state");
+
+        var sawCanceled = false;
+        try
+        {
+            _ = await followerTask;
+        }
+        catch (OperationCanceledException)
+        {
+            sawCanceled = true;
+        }
+
+        Ensure(sawCanceled, "deferred caller cancellation must surface as OperationCanceledException");
+        Ensure(controller.QueuedCalls == 0 && controller.QueuedBytes == 0 && controller.ActivePermits == 1,
+            "canceling the queued follower must release queue charges while keeping the holder active");
+
+        holderState.Dispose();
+        Ensure(controller.ActivePermits == 0 && controller.GlobalConcurrencyStateForTests!.ActiveCount == 0,
+            "disposing the holder must drain all permits");
+    }
+}

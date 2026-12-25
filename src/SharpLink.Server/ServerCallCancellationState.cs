@@ -64,6 +64,7 @@ internal sealed partial class ServerCallCancellationState : IDisposable
     private readonly Lock _lifetimeGate = new();
     private readonly Lock _terminalGate = new();
     private CancellationTokenSource? _invocationCancellation;
+    private SystemAdmissionQueueCancellation? _deferredAdmissionCancellation;
     private CancellationTokenRegistration _serverStoppingRegistration;
     private CancellationTokenRegistration _connectionClosedRegistration;
     private CancellationTokenRegistration _moduleDrainingRegistration;
@@ -112,6 +113,31 @@ internal sealed partial class ServerCallCancellationState : IDisposable
                 source.Cancel(); // No waiter can have registered yet.
             _invocationCancellation = source;
             return source.Token;
+        }
+    }
+
+    internal bool TryAttachDeferredAdmissionCancellation(SystemAdmissionQueueCancellation waitCancellation)
+    {
+        lock (_terminalGate)
+        {
+            if (Reason != ServerCallCancellationReason.None)
+                return false;
+
+            System.Diagnostics.Debug.Assert(_deferredAdmissionCancellation is null);
+            _deferredAdmissionCancellation = waitCancellation;
+            return true;
+        }
+    }
+
+    internal bool TryDetachDeferredAdmissionCancellation(SystemAdmissionQueueCancellation waitCancellation)
+    {
+        lock (_terminalGate)
+        {
+            if (!ReferenceEquals(_deferredAdmissionCancellation, waitCancellation))
+                return false;
+
+            _deferredAdmissionCancellation = null;
+            return true;
         }
     }
 
@@ -180,6 +206,7 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         state._invocationCancellation = supportsCooperativeCancellation
             ? new CancellationTokenSource()
             : null;
+        state._deferredAdmissionCancellation = null;
         if (moduleDrainingToken.CanBeCanceled)
         {
             state._moduleDrainingRegistration = moduleDrainingToken.UnsafeRegister(
@@ -270,20 +297,44 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         kernel.OnLeaseCreated();
     }
 
+    internal void BindConcurrencyAdmission(ResizableConcurrencyState concurrency)
+    {
+        AttachAdmissionPermit(concurrency);
+        concurrency.OwnerKernel.OnLeaseCreated();
+    }
+
     internal void ReleaseBoundLogicalAdmission()
     {
-        var kernel = Volatile.Read(ref _admissionPermit) as AdmissionStateKernel;
-        if (kernel is not null && ReferenceEquals(Interlocked.CompareExchange(ref _admissionPermit, null, kernel), kernel))
+        var permit = Volatile.Read(ref _admissionPermit);
+        if (permit is AdmissionStateKernel kernel &&
+            ReferenceEquals(Interlocked.CompareExchange(ref _admissionPermit, null, kernel), kernel))
+        {
             kernel.OnLeaseDisposed();
+        }
+        else if (permit is ResizableConcurrencyState concurrency &&
+            ReferenceEquals(Interlocked.CompareExchange(ref _admissionPermit, null, concurrency), concurrency))
+        {
+            try { concurrency.ReleaseReservedPermit(); }
+            finally { concurrency.OwnerKernel.OnLeaseDisposed(); }
+        }
     }
 
     private void ReleaseAdmissionPermit()
     {
         var permit = Interlocked.Exchange(ref _admissionPermit, null);
         if (permit is AdmissionLease lease)
+        {
             lease.Dispose();
+        }
+        else if (permit is ResizableConcurrencyState concurrency)
+        {
+            try { concurrency.ReleaseReservedPermit(); }
+            finally { concurrency.OwnerKernel.OnLeaseDisposed(); }
+        }
         else
+        {
             ((AdmissionStateKernel?)permit)?.OnLeaseDisposed();
+        }
     }
 
     // Dispatch transfers its one original execution lease. The call owner
@@ -440,6 +491,7 @@ internal sealed partial class ServerCallCancellationState : IDisposable
 
         var claimed = false;
         cancellationNotificationRequired = false;
+        SystemAdmissionQueueCancellation? deferredAdmissionCancellation = null;
         lock (_terminalGate)
         {
             var reason = proposedReason;
@@ -458,11 +510,17 @@ internal sealed partial class ServerCallCancellationState : IDisposable
             claimed = true;
             claimedReason = reason;
             if (reason != ServerCallCancellationReason.Completed)
+            {
                 cancellationNotificationRequired = _invocationCancellation is not null;
+                deferredAdmissionCancellation = _deferredAdmissionCancellation;
+                _deferredAdmissionCancellation = null;
+            }
         }
 
         if (claimedReason == ServerCallCancellationReason.Completed)
             return true;
+
+        deferredAdmissionCancellation?.CancelFromDeferredCaller();
 
         if (signalCancellation && cancellationNotificationRequired)
         {
@@ -682,6 +740,8 @@ internal sealed partial class ServerCallCancellationState : IDisposable
             // an invariant violation reaches teardown.
             decodedBytesPermit.Dispose();
         }
+        System.Diagnostics.Debug.Assert(_deferredAdmissionCancellation is null);
+        _deferredAdmissionCancellation = null;
         _invocationCancellation = null;
         _connectionClosedRegistration = default;
         _serverStoppingRegistration = default;

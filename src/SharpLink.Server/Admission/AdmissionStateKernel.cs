@@ -31,6 +31,8 @@ internal sealed partial class AdmissionStateKernel : IAsyncDisposable
     private bool _hasPublishedRateLineage;
     private bool _hasPublishedPartitionLineage;
     private AdmissionPartitionStateBinding? _publishedPartitionState;
+    private const int QueueCancellationSlots = 16;
+    private SystemAdmissionQueueCancellation?[]? _queueCancellations;
     private int _disposed;
 
     internal AdmissionStateKernel(TimeProvider timeProvider)
@@ -53,6 +55,55 @@ internal sealed partial class AdmissionStateKernel : IAsyncDisposable
     internal long QueuedBytes => Volatile.Read(ref _queuedBytes);
 
     internal int ActivePermits => Volatile.Read(ref _activePermits);
+
+    internal SystemAdmissionQueueCancellation RentQueueCancellation()
+    {
+        var cache = Volatile.Read(ref _queueCancellations);
+        if (cache is not null)
+        {
+            var first = Environment.CurrentManagedThreadId;
+            for (var i = 0; i < cache.Length; i++)
+            {
+                ref var slot = ref cache[(first + i) & (QueueCancellationSlots - 1)];
+                if (Volatile.Read(ref slot) is not null &&
+                    Interlocked.Exchange(ref slot, null) is { } cached)
+                {
+                    return cached;
+                }
+            }
+        }
+        return new SystemAdmissionQueueCancellation();
+    }
+
+    internal bool TryReturnQueueCancellation(SystemAdmissionQueueCancellation source)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            return false;
+
+        var cache = Volatile.Read(ref _queueCancellations);
+        if (cache is null)
+        {
+            var created = new SystemAdmissionQueueCancellation?[QueueCancellationSlots];
+            cache = Interlocked.CompareExchange(ref _queueCancellations, created, null) ?? created;
+        }
+
+        var first = Environment.CurrentManagedThreadId;
+        for (var i = 0; i < cache.Length; i++)
+        {
+            ref var slot = ref cache[(first + i) & (QueueCancellationSlots - 1)];
+            if (Volatile.Read(ref slot) is null &&
+                Interlocked.CompareExchange(ref slot, source, null) is null)
+            {
+                if (Volatile.Read(ref _disposed) != 0 &&
+                    ReferenceEquals(Interlocked.CompareExchange(ref slot, null, source), source))
+                {
+                    return false;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
 
     internal long ReadStableConcurrencyTargetVersion()
     {
@@ -619,6 +670,11 @@ internal sealed partial class AdmissionStateKernel : IAsyncDisposable
             _retiredPrograms.Clear();
         }
         DisposeStates(dispose);
+        if (Interlocked.Exchange(ref _queueCancellations, null) is { } queueCancellations)
+        {
+            for (var i = 0; i < queueCancellations.Length; i++)
+                Interlocked.Exchange(ref queueCancellations[i], null)?.Dispose();
+        }
         _draining.Dispose();
     }
 
