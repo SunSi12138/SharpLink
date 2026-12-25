@@ -20,8 +20,11 @@ internal sealed class ServerCallAdmission
     private readonly SharpLinkServer _server;
     private ServerCallCapacityLimits _limits;
     private ServerRequestPermit?[]? _decodeRequestPermits;
+    internal readonly CacheLinePad _padGlobalBefore = default;
     private int _globalActiveCalls;
+    internal readonly CacheLinePad _padPendingBefore = default;
     private int _pendingCallAdmissions;
+    internal readonly CacheLinePad _padPendingAfter = default;
 
     internal ServerCallAdmission(
         SharpLinkServer server,
@@ -252,6 +255,9 @@ internal sealed class ServerCallAdmission
         if (remaining == 0 && !_server.IsRunningForCallAdmission)
             _server.TrySignalCallsDrainedForCallAdmission(connection);
     }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Explicit, Size = 64)]
+    internal struct CacheLinePad;
 }
 
 /// <summary>

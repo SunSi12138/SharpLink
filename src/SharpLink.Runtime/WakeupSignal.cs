@@ -26,14 +26,19 @@ internal sealed partial class WakeupSignal : IValueTaskSource<bool>, IThreadPool
     private const long PumpSourceBit = 4;
     private const int GenerationShift = 3;
 
+    [StructLayout(LayoutKind.Explicit, Size = 64)]
+    internal struct CacheLinePad;
+
     private ManualResetValueTaskSourceCore<bool> _core;
     private readonly PumpSource _pump = new();
     private long _generation;
-    private long _state;
     private DeadlineArm? _deadline;
     private ImmediatePumpDeadline? _immediatePumpDeadline;
     private Action<object?>? _pumpContinuation;
     private object? _pumpContinuationState;
+    internal readonly CacheLinePad _padStateBefore = default;
+    private long _state;
+    internal readonly CacheLinePad _padStateAfter = default;
 
     internal WakeupSignal()
     {
@@ -153,12 +158,26 @@ internal sealed partial class WakeupSignal : IValueTaskSource<bool>, IThreadPool
         return new ValueTask<bool>(this, _core.Version);
     }
 
+    internal void SignalAfterQueued()
+    {
+        // Fast path for post-Channel.TryWrite producers: TryWrite already executed a full
+        // barrier, and ConsumeLatched always rechecks both queues before arming a wait.
+        // Skipping Interlocked.Or when already latched avoids contending on _state across
+        // concurrent producers while the pump is actively draining.
+        var s = Volatile.Read(ref _state);
+        if (s == Latched && BeforeLatchWrite is null)
+            return;
+        SignalSlow(s);
+    }
+
     internal void Signal()
+        => SignalSlow(Volatile.Read(ref _state));
+
+    private void SignalSlow(long s)
     {
         // Fast path: claim the live arm without touching the latch. Untimed arms never read
         // deadline ownership state after the claim, keeping the common idle/wake path identical
         // to the original zero-allocation signal protocol apart from the timed-bit test.
-        var s = Volatile.Read(ref _state);
         if (s > Latched &&
             Interlocked.CompareExchange(ref _state, Idle, s) == s)
         {

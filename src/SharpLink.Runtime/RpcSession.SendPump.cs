@@ -36,11 +36,16 @@ internal sealed partial class RpcSession
         // Usually the pump Task itself. A genuinely capacity-waiting operation
         // replaces this cold lifetime slot with its intrinsic queue, which
         // retains the same Task until all physical cleanup has finished.
+        [StructLayout(LayoutKind.Explicit, Size = 64)]
+        internal struct CacheLinePad;
+
         private object _pumpLifetime;
         private PendingEnqueueQueue? _capacityChanged;
-        private long _queuedBytes;
         private int _stopped;
         private int _faulted;
+        internal readonly CacheLinePad _padQueuedBefore = default;
+        private long _queuedBytes;
+        internal readonly CacheLinePad _padQueuedAfter = default;
 
         internal bool IsStopRequested => Volatile.Read(ref _stopped) != 0;
         internal bool HasPendingIdleWait => _wakeup.HasPendingIdleWait;
@@ -129,7 +134,7 @@ internal sealed partial class RpcSession
             var queue = frame.IsProtocolProgress ? _progressQueue : _normalQueue;
             if (queue.Writer.TryWrite(frame))
             {
-                _wakeup.Signal();
+                _wakeup.SignalAfterQueued();
                 return SendEnqueueResult.Accepted;
             }
 
@@ -170,7 +175,7 @@ internal sealed partial class RpcSession
                 if (Volatile.Read(ref _stopped) == 0 &&
                     (frame.IsProtocolProgress ? _progressQueue : _normalQueue).Writer.TryWrite(frame))
                 {
-                    _wakeup.Signal();
+                    _wakeup.SignalAfterQueued();
                     return ValueTask.FromResult(SendEnqueueResult.Accepted);
                 }
 
@@ -480,20 +485,61 @@ internal sealed partial class RpcSession
 
         private void ReleaseFlushedBatch(List<OwnedFrame> pending)
         {
+            var count = pending.Count;
             var index = 0;
-            try
+            long releasedBytes = 0;
+            var hasEmission = false;
+            for (; index < count; index++)
             {
-                for (; index < pending.Count; index++)
-                    CompleteReserved(pending[index], exception: null);
+                var frame = pending[index];
+                try
+                {
+                    _returnBuffer(frame.Owner);
+                }
+                catch (Exception error)
+                {
+                    // Settle all frames through index even when returning this owner throws.
+                    // Terminal drain owns only the untouched suffix.
+                    releasedBytes += frame.Length;
+                    hasEmission |= frame.HasEmissionObservation;
+                    ReleaseQueuedBytesBatch(releasedBytes);
+                    if (hasEmission)
+                    {
+                        for (var i = 0; i <= index; i++)
+                        {
+                            if (pending[i].HasEmissionObservation)
+                                pending[i].CompleteEmission(null);
+                        }
+                    }
+                    pending.RemoveRange(0, index + 1);
+                    throw new FlushCleanupException(error);
+                }
+
+                releasedBytes += frame.Length;
+                hasEmission |= frame.HasEmissionObservation;
             }
-            catch (Exception error)
+
+            ReleaseQueuedBytesBatch(releasedBytes);
+            if (hasEmission)
             {
-                // CompleteReserved settles the current reservation even if returning
-                // its owner throws. Terminal drain owns only the untouched suffix.
-                pending.RemoveRange(0, index + 1);
-                throw new FlushCleanupException(error);
+                for (var i = 0; i < count; i++)
+                {
+                    if (pending[i].HasEmissionObservation)
+                        pending[i].CompleteEmission(null);
+                }
             }
             pending.Clear();
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void ReleaseQueuedBytesBatch(long releasedBytes)
+        {
+            if (releasedBytes != 0)
+            {
+                Interlocked.Add(ref _queuedBytes, -releasedBytes);
+                SharpLinkTelemetry.AddSendQueueBytes(-releasedBytes);
+            }
+            PulseCapacityWaiters();
         }
 
         private sealed class FlushCleanupException(Exception failure) : Exception(null, failure)
