@@ -40,7 +40,7 @@ class ExactRegressionSuiteCensusTests(unittest.TestCase):
     def test_disposal_current_census_matches_linux_suites(self):
         runner = load_runner("client-stream-disposal-regression")
         self.assertEqual(runner.FULL_COUNT, LINUX_UNIT_COUNT)
-        self.assertEqual(runner.INTEGRATION_COUNT, 829)
+        self.assertEqual(runner.INTEGRATION_COUNT, 833)
 
     def test_hosting_current_full_census_is_declared_and_exact(self):
         runner = load_runner("hosting-registration-regression")

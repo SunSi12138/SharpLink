@@ -478,7 +478,7 @@ public sealed partial class DynamicEndpointIntegrationTests
             new SharpLinkEndpointSnapshot(1, [Endpoint("first", first.Port, "blue")]),
             new SharpLinkEndpointSnapshot(2, [Endpoint("recovered", recovered.Port, "green")]));
         await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
-
+            .UseHeartbeatInterval(TimeSpan.FromMilliseconds(100))
             .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
             .Build();
 

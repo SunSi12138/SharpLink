@@ -15,6 +15,7 @@ internal sealed partial class SharpLinkServer
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         CancellationToken serverLoopToken,
         AdmissionProgram? admissionProgram,
+        ref AdmissionStateKernel? inputOwner,
         ServerCallCancellationState? admittedCallState = null,
         bool admissionGranted = false,
         ServerRetainedAdmissionPayload? retainedAdmissionPayload = null)
@@ -76,6 +77,8 @@ internal sealed partial class SharpLinkServer
                 return SendCallReservationRejectionAsync(connection, requestId, admission);
             }
 
+            // The reserved call owns the input before either decode path can run.
+            ReleaseQueuedInput(ref inputOwner);
             if (isCompressed && ShouldUsePersistentDecode(flags, payload))
             {
                 return DispatchRpcWithPersistentDecodeAsync(

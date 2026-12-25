@@ -1,8 +1,6 @@
 # SharpLink
 
-<p align="center">
-  <img src="assets/sharplink-icon.png" alt="SharpLink 图标" width="128" height="128" />
-</p>
+![SharpLink 图标](https://raw.githubusercontent.com/SunSi12138/SharpLink/main/assets/sharplink-icon.png)
 
 [![PR Quick](https://github.com/SunSi12138/SharpLink/actions/workflows/pr-quick.yml/badge.svg)](https://github.com/SunSi12138/SharpLink/actions/workflows/pr-quick.yml)
 [![Nightly Regression](https://github.com/SunSi12138/SharpLink/actions/workflows/nightly.yml/badge.svg)](https://github.com/SunSi12138/SharpLink/actions/workflows/nightly.yml)
@@ -12,7 +10,12 @@ SharpLink 是一个面向 .NET 10 和 .NET 11 的高性能 RPC 框架。契约�
 
 ## 安装与 package map
 
-下面的示例面向尚未正式发布的 3.0 开发版，使用 `CreateProxy` / `PrepareAsync`。请在两端使用同一次构建的 SDK/runtime：仓库内用项目引用，独立项目用该构建的本地 NuGet feed，并将下方 `3.0.0` 换成实际包版本。使用 2.0.3 包请看 [2.0.3 示例](https://github.com/SunSi12138/SharpLink/blob/v2.0.3/README.md)；升级请看 [3.0 迁移指南](doc/migration.md)。按项目职责安装：
+以下示例使用 SharpLink `3.0.0` 的 `CreateProxy` 和 `PrepareAsync`。契约、客户端和服务端请使用同一版本的 SDK 和运行时。
+
+- **正式包**：`3.0.0` 正式发布后，可直接从 NuGet.org 安装，命令见下方 Quick Start。
+- **源码或候选包**：仓库内可使用项目引用；独立项目请配置同一次构建产物所在的本地 NuGet 源，并将命令中的 `3.0.0` 换成该批包的实际版本。
+
+仍在使用 2.0.3？请看 [2.0.3 示例](https://github.com/SunSi12138/SharpLink/blob/v2.0.3/README.md)。升级请看 [3.0 迁移指南](https://github.com/SunSi12138/SharpLink/blob/main/doc/migration.md)。
 
 | Project role | Install | Why |
 | --- | --- | --- |
@@ -202,7 +205,7 @@ README 只负责把第一次 RPC 跑通。完整语义以这些文档为准：
 - 日志、Activity 与 Meter：[`doc/observability.md`](doc/observability.md)
 - 多集群与动态模块：[`doc/dynamic-modules-and-multicluster.md`](doc/dynamic-modules-and-multicluster.md)
 - 资源限制与调优：[`doc/limits-and-tuning.md`](doc/limits-and-tuning.md)、[容量与驻留](doc/resource-capacity-and-retention.md)
-- 故障排查 / 迁移：[`doc/troubleshooting.md`](doc/troubleshooting.md)、[`doc/migration.md`](doc/migration.md)
+- 故障排查 / 迁移：[`doc/troubleshooting.md`](doc/troubleshooting.md)、[`doc/migration.md`](https://github.com/SunSi12138/SharpLink/blob/main/doc/migration.md)
 - 架构 / Protocol v2：[`doc/architecture.md`](doc/architecture.md)、[`doc/protocol-v2.md`](doc/protocol-v2.md)
 
 ## Developer / repository build
