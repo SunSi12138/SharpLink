@@ -134,21 +134,20 @@ internal sealed partial class SharpLinkServer
     {
         var session = connection.Session;
         var streamManager = session.StreamManager;
-        Func<ReadOnlySequence<byte>, PreAdmissionDecodedPayload> decodeCompressed =
-            payload => DecodeDeferredInput(connection, requestId, payload, cancellationToken);
+        Func<ReadOnlySequence<byte>, PreAdmissionDecodedPayload>? decodeCompressed =
+            session.CompressionProfile is null
+                ? null
+                : payload => DecodeDeferredInput(connection, requestId, payload, cancellationToken);
 
         if (session.HasStreamFlowControl)
         {
             // Negotiated receive credit is the byte bound. Reconfiguration changes only future
             // external accounting/decoder state; already-buffered owners keep their original
             // admission release callback until replay/discard releases them.
-            streamManager.ReservePreAdmissionStreams(
+            streamManager.ReserveUnboundedPreAdmissionStreams(
                 requestId,
                 clientStreamCount,
                 _runtimeContext.Buffers,
-                static _ => true,
-                static _ => { },
-                static () => { },
                 decodeCompressed,
                 retainUntilLocalCompletion: retainedInputOwner.IsPresent,
                 retainedInputOwner: retainedInputOwner);
