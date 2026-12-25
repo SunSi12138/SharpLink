@@ -156,7 +156,7 @@ public partial class SharpLinkRuntimeContextTests
         context.Buffers.Return(idle);
 
         context.Dispose();
-        var retainedAfterDispose = ReadPrivate<int>(context.Buffers, "_pooledCount");
+        var retainedAfterDispose = context.Buffers.RetainedCountForTests;
         Exception? rentFailure = null;
         try
         {

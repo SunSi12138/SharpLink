@@ -240,11 +240,7 @@ public sealed class SharpLinkClientOneWayLeaseTests
         internal void AssertReturnedOnce()
         {
             AssertResetOnce();
-            var pool = typeof(PendingRequestTable).GetNestedType("RpcOperationPool`1", BindingFlags.NonPublic)!
-                .MakeGenericType(typeof(RpcEmptyRequest));
-            var queue = (ConcurrentQueue<RpcRequestOperation<RpcEmptyRequest>>)pool.GetField(
-                "Queue", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
-            Ensure(queue.Count(candidate => ReferenceEquals(candidate, operation)) == 1,
+            Ensure(PendingRequestTable.CountRetainedOperationsForTests(operation) == 1,
                 "the consumed operation must be retained exactly once in its pool");
         }
 
