@@ -141,6 +141,11 @@ class AdmittedDispatchParityTests(unittest.TestCase):
                 self.assertEqual(wrapper.count('ref handoff'), 1)
                 self.assertNotIn('handoff.Enabled', wrapper)
 
+    def test_queued_admission_consumes_completed_pooled_dispatch(self):
+        queue = (SERVER / 'SharpLinkServer.QueuedAdmission.cs').read_text()
+        self.assertEqual(queue.count('if (!TryConsumeCompletedDispatch(dispatchTask))'), 2)
+        self.assertNotIn('if (!dispatchTask.IsCompletedSuccessfully)', queue)
+
 
 if __name__ == '__main__':
     unittest.main()

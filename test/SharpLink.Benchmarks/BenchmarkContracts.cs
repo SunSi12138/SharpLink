@@ -29,6 +29,10 @@ public interface IBenchmarkRpc : IService
     [NonCancellable]
     ValueTask PublishEventAsync(int code, long ticks, string tag);
 
+    [Oneway]
+    [NonCancellable]
+    ValueTask PublishNumericEventAsync(int code, long ticks);
+
     [NonCancellable]
     ValueTask<int> UploadNumbersAsync(IAsyncEnumerable<int> numbers);
     [NonCancellable]

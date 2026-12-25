@@ -573,6 +573,69 @@ public class ServerRequestPermitTests
         }
     }
 
+    [Test]
+    public void TryConsumeCompletedDispatchShouldConsumePooledCompletedSourceOnce()
+    {
+        var completedSource = new CountingVoidValueTaskSource();
+        completedSource.SetResult();
+        Ensure(SharpLinkServer.TryConsumeCompletedDispatch(completedSource.AsValueTask()),
+            "completed pooled ValueTask must be consumed synchronously");
+        Ensure(completedSource.GetResultCount == 1,
+            "completed pooled ValueTask must invoke GetResult exactly once");
+
+        Ensure(SharpLinkServer.TryConsumeCompletedDispatch(ValueTask.CompletedTask),
+            "default completed ValueTask must return true");
+
+        var pendingSource = new CountingVoidValueTaskSource();
+        Ensure(!SharpLinkServer.TryConsumeCompletedDispatch(pendingSource.AsValueTask()),
+            "pending ValueTask must return false so caller awaits it");
+        Ensure(pendingSource.GetResultCount == 0,
+            "pending ValueTask must not invoke GetResult");
+
+        var faultedSource = new CountingVoidValueTaskSource();
+        faultedSource.SetException(new InvalidOperationException("dispatch failed"));
+        Ensure(!SharpLinkServer.TryConsumeCompletedDispatch(faultedSource.AsValueTask()),
+            "faulted ValueTask must return false so caller awaits and observes the exception");
+        Ensure(faultedSource.GetResultCount == 0,
+            "faulted ValueTask must not be consumed by TryConsumeCompletedDispatch");
+        try
+        {
+            faultedSource.AsValueTask().GetAwaiter().GetResult();
+            throw new Exception("expected faulted dispatch exception");
+        }
+        catch (InvalidOperationException)
+        {
+        }
+        Ensure(faultedSource.GetResultCount == 1, "awaiting faulted source must consume it once");
+    }
+
+    private sealed class CountingVoidValueTaskSource : System.Threading.Tasks.Sources.IValueTaskSource
+    {
+        private System.Threading.Tasks.Sources.ManualResetValueTaskSourceCore<bool> _core;
+        private int _getResultCount;
+
+        internal int GetResultCount => Volatile.Read(ref _getResultCount);
+        internal void SetResult() => _core.SetResult(true);
+        internal void SetException(Exception error) => _core.SetException(error);
+        internal ValueTask AsValueTask() => new(this, _core.Version);
+
+        public void GetResult(short token)
+        {
+            Interlocked.Increment(ref _getResultCount);
+            _ = _core.GetResult(token);
+        }
+
+        public System.Threading.Tasks.Sources.ValueTaskSourceStatus GetStatus(short token)
+            => _core.GetStatus(token);
+
+        public void OnCompleted(
+            Action<object?> continuation,
+            object? state,
+            short token,
+            System.Threading.Tasks.Sources.ValueTaskSourceOnCompletedFlags flags)
+            => _core.OnCompleted(continuation, state, token, flags);
+    }
+
     private static SharpLinkServer CreateDispatchPermitServer(int capacity = 2)
         => (SharpLinkServer)SharpLinkServerBuilder.Create()
             .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)

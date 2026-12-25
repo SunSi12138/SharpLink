@@ -17,6 +17,11 @@
       "maxBytesPerOperation": 120,
       "maxSpreadBytesPerOperation": 10
     },
+    "rpc-oneway-numeric-sharedmemory-c1": {
+      "samples": 5,
+      "maxBytesPerOperation": 32,
+      "maxSpreadBytesPerOperation": 10
+    },
     "rpc-add-namedpipe-c1": {
       "samples": 5,
       "maxBytesPerOperation": 200,

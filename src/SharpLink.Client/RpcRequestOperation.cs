@@ -82,6 +82,11 @@ internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperatio
 
         _continuation = continuation;
         _continuationState = state;
+        if (_core.GetStatus(token) != ValueTaskSourceStatus.Pending)
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: true);
+            return;
+        }
         _core.RunContinuationsAsynchronously = false;
         _core.OnCompleted(QueueWorkItem, this, token, ValueTaskSourceOnCompletedFlags.None);
     }

@@ -109,7 +109,7 @@ internal sealed partial class SharpLinkServer
                 ref inputOwner, callState, true, retainedPayload.Retained);
             transferred = true;
             ReleaseQueuedInput(ref inputOwner);
-            if (!dispatchTask.IsCompletedSuccessfully)
+            if (!TryConsumeCompletedDispatch(dispatchTask))
                 await dispatchTask.ConfigureAwait(false);
         }
         finally

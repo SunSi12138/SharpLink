@@ -214,11 +214,13 @@ public sealed class SharpLinkClientRetryBehaviorTests
             var request = await WaitForBoundRequestAsync(transport, slot: 0);
             await InjectErrorAsync(transport, request, SharpLinkErrorCode.Unavailable);
             await policy.EvaluationStarted.WaitAsync(TimeSpan.FromSeconds(2));
-            if (delay != TimeSpan.MaxValue)
-            {
-                Ensure(SpinWait.SpinUntil(() => clock.EarliestTimerTimestamp == delay.Ticks,
-                    TimeSpan.FromSeconds(2)) && !invocation.IsCompleted, "single-slice delay is armed before stop");
-            }
+            Ensure(SpinWait.SpinUntil(() =>
+                    clock.ActiveTimerCount > 0 &&
+                    (delay == TimeSpan.MaxValue
+                        ? clock.EarliestTimerTimestamp is > 0 and < long.MaxValue
+                        : clock.EarliestTimerTimestamp == delay.Ticks),
+                TimeSpan.FromSeconds(2)) && !invocation.IsCompleted,
+                "retry backoff delay timer must be armed before stop");
 
             var stoppedAt = Stopwatch.GetTimestamp();
             var stop = client.StopAsync().AsTask();

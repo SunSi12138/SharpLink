@@ -45,6 +45,14 @@ public class BenchmarkRpcService : IBenchmarkRpc
         return ValueTask.CompletedTask;
     }
 
+    public ValueTask PublishNumericEventAsync(int code, long ticks)
+    {
+        _ = code;
+        _ = ticks;
+        Interlocked.Increment(ref _publishedCount);
+        return ValueTask.CompletedTask;
+    }
+
     public async ValueTask<int> UploadNumbersAsync(IAsyncEnumerable<int> numbers)
     {
         var sum = 0;

@@ -6,7 +6,8 @@ Issue #251 adds a hard managed-allocation regression gate for a small set of ste
 
 - `rpc-add-sharedmemory-c1`: tiny unary RPC, one in-flight worker.
 - `rpc-add-sharedmemory-c8`: the same RPC with eight concurrent workers on the steady-state client/session path.
-- `rpc-oneway-sharedmemory-c1`: tiny OneWay send path, with the receiver's current asynchronous read pending before each send.
+- `rpc-oneway-sharedmemory-c1`: end-to-end string-payload OneWay path (`PublishEventAsync(int, long, string)`, includes server-side string decode), with the receiver's current asynchronous read pending before each send.
+- `rpc-oneway-numeric-sharedmemory-c1`: pure-numeric OneWay transport/runtime path (`PublishNumericEventAsync(int, long)`, no payload string decode), with the receiver's current asynchronous read pending before each send.
 - `rpc-add-namedpipe-c1`: tiny unary RPC over NamedPipe, one in-flight worker.
 - `send-pump-idle-wake-balanced`: enqueue -> idle send-pump wake -> force-flush -> drain cycle.
 
