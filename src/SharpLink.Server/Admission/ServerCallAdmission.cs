@@ -438,6 +438,8 @@ internal sealed class ServerRequestPermit : IDisposable, IDispatchPermitCarrier
         }
     }
 
+    internal Action? BeforeDisposeDetachedDecodePermitForTests { get; set; }
+
     internal void ReleaseDecodeResources()
     {
         if (_resourceGate is null)
@@ -446,7 +448,6 @@ internal sealed class ServerRequestPermit : IDisposable, IDispatchPermitCarrier
                 throw new InvalidOperationException("Decode resources cannot be detached after call activation.");
             return;
         }
-        ServerDecodePermit? decodePermit;
         lock (_resourceGate)
         {
             var current = Volatile.Read(ref _state);
@@ -458,16 +459,14 @@ internal sealed class ServerRequestPermit : IDisposable, IDispatchPermitCarrier
             if (current is Releasing or Disposed)
                 return;
 
-            decodePermit = _decodePermit;
+            var decodePermit = _decodePermit;
             _decodePermit = null;
+            decodePermit?.Dispose();
         }
-
-        decodePermit?.Dispose();
     }
 
     internal void ReleaseDecodeResources(long expectedGeneration)
     {
-        ServerDecodePermit? decodePermit;
         lock (_resourceGate!)
         {
             if (_generation != expectedGeneration)
@@ -481,11 +480,11 @@ internal sealed class ServerRequestPermit : IDisposable, IDispatchPermitCarrier
             if (current is Releasing or Disposed)
                 return;
 
-            decodePermit = _decodePermit;
+            var decodePermit = _decodePermit;
             _decodePermit = null;
+            BeforeDisposeDetachedDecodePermitForTests?.Invoke();
+            decodePermit?.Dispose();
         }
-
-        decodePermit?.Dispose();
     }
 
     internal void TransferDecodedBytesTo(ServerCallCancellationState callState)
@@ -580,7 +579,6 @@ internal sealed class ServerRequestPermit : IDisposable, IDispatchPermitCarrier
     {
         var spinner = new SpinWait();
         ServerConnectionState? connection;
-        ServerDecodePermit? decodePermit;
         while (true)
         {
             lock (_resourceGate!)
@@ -593,10 +591,21 @@ internal sealed class ServerRequestPermit : IDisposable, IDispatchPermitCarrier
                 if (observed is not (Activating or Releasing))
                 {
                     Volatile.Write(ref _state, Releasing);
-                    decodePermit = _decodePermit;
+                    var decodePermit = _decodePermit;
                     _decodePermit = null;
                     connection = _connection;
                     _connection = null;
+                    try
+                    {
+                        decodePermit?.Dispose();
+                    }
+                    catch
+                    {
+                        Volatile.Write(ref _state, Disposed);
+                        if (connection is not null)
+                            _admission.ReleaseCall(connection);
+                        throw;
+                    }
                     break;
                 }
             }
@@ -607,16 +616,8 @@ internal sealed class ServerRequestPermit : IDisposable, IDispatchPermitCarrier
         var succeeded = false;
         try
         {
-            try
-            {
-                decodePermit?.Dispose();
-            }
-            finally
-            {
-                if (connection is not null)
-                    _admission.ReleaseCall(connection);
-            }
-
+            if (connection is not null)
+                _admission.ReleaseCall(connection);
             succeeded = true;
         }
         finally

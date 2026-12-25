@@ -482,6 +482,97 @@ public class ServerRequestPermitTests
         }
     }
 
+    [Test]
+    public async Task ReleaseDecodeResourcesShouldSerializeWithConcurrentDisposeBeforePoolReuse()
+    {
+        await using var server = CreateDispatchPermitServer(capacity: 2);
+        await using var session = CreateSession("decode-release-dispose-race");
+        var (connection, admission) = CreateDispatchPermitConnection(server, session, capacity: 2);
+        using var enteredDetach = new ManualResetEventSlim();
+        using var allowFinishDetach = new ManualResetEventSlim();
+        Task? releaseTask = null;
+        Task? disposeTask = null;
+        try
+        {
+            var resultA = admission.TryReserveDispatchCall(
+                connection, mayDecode: true, reusePlainPermit: true, out var permitA);
+            Ensure(resultA == ServerCallAdmissionResult.Acquired && UsesPlainSlot(permitA),
+                "Generation A pooled decode permit acquired");
+            Ensure(permitA.TryAcquireDecodePermit(64, out var decodeA) && decodeA is not null,
+                "Generation A decode permit acquired");
+            Ensure(decodeA!.TryReserveDecodedBytes(256), "Generation A decoded bytes reserved");
+
+            var ownerField = typeof(ServerDispatchPermit).GetField(
+                "_owner", BindingFlags.Instance | BindingFlags.NonPublic)
+                ?? throw new Exception("cannot find dispatch permit owner");
+            var rawPermit = (ServerRequestPermit)ownerField.GetValue(permitA)!;
+            rawPermit.BeforeDisposeDetachedDecodePermitForTests = () =>
+            {
+                enteredDetach.Set();
+                allowFinishDetach.Wait(TimeSpan.FromSeconds(5));
+            };
+
+            releaseTask = Task.Run(() => permitA.ReleaseDecodeResources());
+            Ensure(enteredDetach.Wait(TimeSpan.FromSeconds(5)),
+                "ReleaseDecodeResources must reach decode permit dispose point");
+
+            var disposeFinished = 0;
+            disposeTask = Task.Run(() =>
+            {
+                permitA.Dispose();
+                Volatile.Write(ref disposeFinished, 1);
+            });
+
+            // Brief wait to give Dispose a chance to attempt acquiring _resourceGate.
+            await Task.Delay(50);
+            Ensure(Volatile.Read(ref disposeFinished) == 0 && !disposeTask.IsCompleted,
+                "concurrent Dispose must not return or recycle permit while ReleaseDecodeResources is still disposing embedded decode permit");
+            Ensure(server.ActiveCallCountForDiagnostics == 1,
+                "Generation A must retain capacity until decode permit disposal completes");
+
+            allowFinishDetach.Set();
+            await Task.WhenAll(releaseTask, disposeTask).WaitAsync(TimeSpan.FromSeconds(5));
+            rawPermit.BeforeDisposeDetachedDecodePermitForTests = null;
+
+            Ensure(server.ActiveCallCountForDiagnostics == 0 &&
+                   server.ActiveDecodeCountForDiagnostics == 0 &&
+                   server.RetainedCompressedBytesForDiagnostics == 0 &&
+                   server.DecodedBytesInFlightForDiagnostics == 0,
+                "all Generation A resources must be released cleanly");
+
+            // Generation B must reuse the pooled permit and embedded ServerDecodePermit cleanly.
+            var resultB = admission.TryReserveDispatchCall(
+                connection, mayDecode: true, reusePlainPermit: true, out var permitB);
+            Ensure(resultB == ServerCallAdmissionResult.Acquired &&
+                   ReferenceEquals(ownerField.GetValue(permitB), rawPermit),
+                "Generation B should reuse the pooled permit");
+            Ensure(permitB.TryAcquireDecodePermit(48, out var decodeB) &&
+                   ReferenceEquals(decodeB, decodeA),
+                "Generation B should reuse the embedded ServerDecodePermit");
+            Ensure(decodeB!.TryReserveDecodedBytes(192), "Generation B decoded bytes reserved");
+            decodeB.CompleteDecode();
+            permitB.Activate();
+            permitB.Dispose();
+
+            Ensure(server.ActiveCallCountForDiagnostics == 0 &&
+                   server.ActiveDecodeCountForDiagnostics == 0 &&
+                   server.RetainedCompressedBytesForDiagnostics == 0 &&
+                   server.DecodedBytesInFlightForDiagnostics == 0,
+                "all Generation B resources must return to zero");
+        }
+        finally
+        {
+            allowFinishDetach.Set();
+            if (releaseTask is not null)
+                await releaseTask;
+            if (disposeTask is not null)
+                await disposeTask;
+            SetServerState(server, 3);
+            await connection.CloseAsync();
+            await connection.ServiceCleanupTask;
+        }
+    }
+
     private static SharpLinkServer CreateDispatchPermitServer(int capacity = 2)
         => (SharpLinkServer)SharpLinkServerBuilder.Create()
             .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)

@@ -91,6 +91,89 @@ public class PendingRequestTableDeadlineFinalArmRaceTests
             "a stale ten-second arm must be reconciled to the actual shared earliest deadline");
     }
 
+    [Test]
+    public async Task PostRegistrationCancellationMustNotCancelReusedPendingCall()
+    {
+        using var table = PendingRequestTableTestFixture.Create(capacity: 8);
+        using var enteredPostRegCancel = new ManualResetEventSlim();
+        using var allowPostRegCancel = new ManualResetEventSlim();
+        long observedIdA = 0;
+
+        table.BeforePostRegistrationCancelForTests = id =>
+        {
+            Volatile.Write(ref observedIdA, id);
+            enteredPostRegCancel.Set();
+            allowPostRegCancel.Wait(CoordinationTimeout);
+        };
+
+        using var canceledCts = new CancellationTokenSource();
+        canceledCts.Cancel();
+
+        Task<(RpcRequestOperation<int> Operation, long Id)>? rentATask = null;
+        try
+        {
+            rentATask = Task.Run(() =>
+            {
+                var op = table.Rent(
+                    Int32Codec.Instance,
+                    PendingCallKind.Unary,
+                    default,
+                    canceledCts.Token,
+                    out var id);
+                return (op, id);
+            });
+
+            Ensure(enteredPostRegCancel.Wait(CoordinationTimeout),
+                "Request A should reach the post-registration cancellation window");
+            var idA = Volatile.Read(ref observedIdA);
+            var callA = PendingRequestTableTestFixture.CaptureSinglePendingCall(table);
+
+            // Complete Request A on this thread so its PendingCall returns to this thread's pool shard.
+            var payloadA = new byte[4];
+            BinaryPrimitives.WriteInt32LittleEndian(payloadA, 42);
+            var seqA = new ReadOnlySequence<byte>(payloadA);
+            Ensure(table.Dispatch(idA, ref seqA),
+                "completing Request A before post-registration cancel should succeed");
+
+            // Rent Request B on the same thread to reuse the exact same PendingCall instance.
+            var operationB = table.Rent(
+                Int32Codec.Instance,
+                PendingCallKind.Unary,
+                default,
+                CancellationToken.None,
+                out var idB);
+            var callB = PendingRequestTableTestFixture.CaptureSinglePendingCall(table);
+            Ensure(ReferenceEquals(callA, callB),
+                "Request B should reuse the pooled PendingCall returned by Request A");
+            Ensure(idB != idA, "Request B must have a distinct request ID");
+
+            // Release Thread A's post-registration cancellation check; it must target idA, not call.Id (idB).
+            allowPostRegCancel.Set();
+            var (operationA, returnedIdA) = await rentATask.WaitAsync(CoordinationTimeout);
+            Ensure(returnedIdA == idA, "Request A should return its original ID");
+            Ensure(await operationA.AsValueTask().AsTask().WaitAsync(CoordinationTimeout) == 42,
+                "Request A should observe its completed response");
+
+            var taskB = operationB.AsValueTask().AsTask();
+            Ensure(!taskB.IsCompleted,
+                "Request A's post-registration cancel must not cancel Request B on the reused PendingCall");
+
+            var payloadB = new byte[4];
+            BinaryPrimitives.WriteInt32LittleEndian(payloadB, 99);
+            var seqB = new ReadOnlySequence<byte>(payloadB);
+            Ensure(table.Dispatch(idB, ref seqB),
+                "Request B must still be active in the table");
+            Ensure(await taskB.WaitAsync(CoordinationTimeout) == 99,
+                "Request B must receive its own response");
+        }
+        finally
+        {
+            allowPostRegCancel.Set();
+            if (rentATask is not null)
+                await rentATask.WaitAsync(CoordinationTimeout);
+        }
+    }
+
     private static async Task<Exception?> CaptureExceptionAsync(Task task)
     {
         try

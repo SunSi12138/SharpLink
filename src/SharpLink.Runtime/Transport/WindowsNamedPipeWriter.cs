@@ -11,6 +11,7 @@ namespace SharpLink.Runtime;
 internal sealed class WindowsNamedPipeWriter : PipeWriter
 {
     private const int DefaultBufferBytes = 16 * 1024;
+    private const int MaxRetainedBufferBytes = BufferWriterPoolOptions.MaximumRetainedCapacityBytes;
 
     private readonly Stream _stream;
     private readonly Lock _cancelGate = new();
@@ -38,6 +39,7 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
 
     public override bool CanGetUnflushedBytes => true;
     public override long UnflushedBytes => _buffered;
+    internal int RetainedBufferCapacityForTests => Volatile.Read(ref _buffer)?.Length ?? 0;
 
     public override Memory<byte> GetMemory(int sizeHint = 0)
     {
@@ -60,6 +62,10 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
         ReadOnlyMemory<byte> source,
         CancellationToken cancellationToken = default)
     {
+        if (_completed)
+            return new ValueTask<FlushResult>(new FlushResult(isCanceled: false, isCompleted: true));
+        if (cancellationToken.IsCancellationRequested)
+            return ValueTask.FromCanceled<FlushResult>(cancellationToken);
         if (!source.IsEmpty)
         {
             source.Span.CopyTo(GetSpan(source.Length));
@@ -109,7 +115,22 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
     }
 
     public override void Complete(Exception? exception = null)
-        => CompleteCore(waitForLoop: false);
+    {
+        try
+        {
+            if (exception is null && !_completed && _buffered > 0 && _buffer is { } buffer)
+            {
+                var count = _buffered;
+                _stream.Write(buffer, 0, count);
+                _buffered = 0;
+                ReleaseBufferIfOversized();
+            }
+        }
+        finally
+        {
+            CompleteCore(waitForLoop: false);
+        }
+    }
 
     public override async ValueTask CompleteAsync(Exception? exception = null)
     {
@@ -162,38 +183,46 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
 
     private async Task RunWriteLoopAsync()
     {
-        while (await _wake.WaitAsync().ConfigureAwait(false))
+        try
         {
-            var payload = _pendingPayload;
-            var callerToken = _pendingCallerToken;
-            var writeToken = _pendingWriteToken;
-            var slot = _pendingSlot;
-            _pendingPayload = default;
-            _pendingCallerToken = default;
-            _pendingWriteToken = default;
-            _pendingSlot = null;
-            if (slot is null)
-                continue;
+            while (await _wake.WaitAsync().ConfigureAwait(false))
+            {
+                var payload = _pendingPayload;
+                var callerToken = _pendingCallerToken;
+                var writeToken = _pendingWriteToken;
+                var slot = _pendingSlot;
+                _pendingPayload = default;
+                _pendingCallerToken = default;
+                _pendingWriteToken = default;
+                _pendingSlot = null;
+                if (slot is null)
+                    continue;
 
-            try
-            {
-                await _stream.WriteAsync(payload, writeToken).ConfigureAwait(false);
-                _buffered = 0;
-                slot.CompleteResult(new FlushResult(isCanceled: false, isCompleted: false));
+                try
+                {
+                    await _stream.WriteAsync(payload, writeToken).ConfigureAwait(false);
+                    _buffered = 0;
+                    ReleaseBufferIfOversized();
+                    slot.CompleteResult(new FlushResult(isCanceled: false, isCompleted: false));
+                }
+                catch (OperationCanceledException) when (!callerToken.IsCancellationRequested)
+                {
+                    TakeCancelRequested();
+                    slot.CompleteResult(new FlushResult(isCanceled: true, isCompleted: false));
+                }
+                catch (OperationCanceledException error) when (callerToken.IsCancellationRequested)
+                {
+                    slot.CompleteException(new OperationCanceledException(error.Message, error, callerToken));
+                }
+                catch (Exception error)
+                {
+                    slot.CompleteException(error);
+                }
             }
-            catch (OperationCanceledException) when (!callerToken.IsCancellationRequested)
-            {
-                TakeCancelRequested();
-                slot.CompleteResult(new FlushResult(isCanceled: true, isCompleted: false));
-            }
-            catch (OperationCanceledException error) when (callerToken.IsCancellationRequested)
-            {
-                slot.CompleteException(new OperationCanceledException(error.Message, error, callerToken));
-            }
-            catch (Exception error)
-            {
-                slot.CompleteException(error);
-            }
+        }
+        finally
+        {
+            ReturnBuffer();
         }
     }
 
@@ -271,6 +300,7 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
         {
             await _stream.WriteAsync(payload, writeToken).ConfigureAwait(false);
             _buffered = 0;
+            ReleaseBufferIfOversized();
             return new FlushResult(isCanceled: false, isCompleted: false);
         }
         catch (OperationCanceledException) when (!callerToken.IsCancellationRequested)
@@ -281,6 +311,18 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
         catch (OperationCanceledException error) when (callerToken.IsCancellationRequested)
         {
             throw new OperationCanceledException(error.Message, error, callerToken);
+        }
+    }
+
+    private void ReleaseBufferIfOversized()
+    {
+        if (_buffered != 0)
+            return;
+        var buffer = Volatile.Read(ref _buffer);
+        if (buffer is not null && buffer.Length > MaxRetainedBufferBytes &&
+            ReferenceEquals(Interlocked.CompareExchange(ref _buffer, null, buffer), buffer))
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 

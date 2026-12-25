@@ -243,8 +243,8 @@ internal sealed partial class RpcSession
 
     internal ValueTask FlushSendQueueAsync(CancellationToken ct = default)
     {
-        var marker = RuntimeContext.Buffers.Rent();
-        return SendPacketAsync(marker, waitForCapacity: true, forceFlush: true, ct, allowEmpty: true);
+        try { return SendPacketAsync(RuntimeContext.Buffers.Rent(), waitForCapacity: true, forceFlush: true, ct, allowEmpty: true); }
+        catch (Exception exception) { return ValueTask.FromException(exception); }
     }
 
     internal ValueTask SendPacketAsync(

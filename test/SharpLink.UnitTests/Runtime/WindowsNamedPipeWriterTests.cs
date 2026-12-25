@@ -90,6 +90,114 @@ public class WindowsNamedPipeWriterTests
         }
     }
 
+    [Test]
+    public async Task WriteAsyncWithPreCanceledTokenShouldNotBufferOrLeakPayload()
+    {
+        using var output = new MemoryStream();
+        var writer = new WindowsNamedPipeWriter(output);
+        try
+        {
+            using var canceled = new CancellationTokenSource();
+            canceled.Cancel();
+
+            var rejectedPayload = new byte[] { 0xDE, 0xAD, 0xBE, 0xEF };
+            var canceledWrite = writer.WriteAsync(rejectedPayload, canceled.Token);
+            await Assert.That(canceledWrite.IsCanceled).IsTrue();
+            await Assert.That(writer.UnflushedBytes).IsEqualTo(0L);
+
+            var validPayload = new byte[] { 0x11, 0x22, 0x33 };
+            var flush = await writer.WriteAsync(validPayload).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+            await Assert.That(flush.IsCanceled).IsFalse();
+            await Assert.That(flush.IsCompleted).IsFalse();
+            await Assert.That(writer.UnflushedBytes).IsEqualTo(0L);
+
+            await writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+            await Assert.That(output.ToArray().SequenceEqual(validPayload)).IsTrue();
+        }
+        finally
+        {
+            await writer.CompleteAsync();
+        }
+
+        // Also verify pre-canceled WriteAsync followed immediately by CompleteAsync writes empty stream.
+        using var emptyOutput = new MemoryStream();
+        var writer2 = new WindowsNamedPipeWriter(emptyOutput);
+        try
+        {
+            using var canceled = new CancellationTokenSource();
+            canceled.Cancel();
+            var canceledWrite = writer2.WriteAsync(new byte[] { 1, 2, 3, 4 }, canceled.Token);
+            await Assert.That(canceledWrite.IsCanceled).IsTrue();
+            await Assert.That(writer2.UnflushedBytes).IsEqualTo(0L);
+            await writer2.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+            await Assert.That(emptyOutput.Length).IsEqualTo(0L);
+        }
+        finally
+        {
+            await writer2.CompleteAsync();
+        }
+    }
+
+    [Test]
+    public async Task SynchronousCompleteShouldFlushBufferedTailOnSuccessAndDropOnException()
+    {
+        using var successOutput = new MemoryStream();
+        var successWriter = new WindowsNamedPipeWriter(successOutput);
+        var tail = new byte[] { 0x10, 0x20, 0x30, 0x40, 0x50 };
+        tail.AsSpan().CopyTo(successWriter.GetSpan(tail.Length));
+        successWriter.Advance(tail.Length);
+        await Assert.That(successWriter.UnflushedBytes).IsEqualTo(tail.Length);
+        successWriter.Complete();
+        await Assert.That(successOutput.ToArray().SequenceEqual(tail)).IsTrue();
+        await successWriter.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        await Assert.That(successWriter.RetainedBufferCapacityForTests).IsEqualTo(0);
+
+        using var failedOutput = new MemoryStream();
+        var failedWriter = new WindowsNamedPipeWriter(failedOutput);
+        tail.AsSpan().CopyTo(failedWriter.GetSpan(tail.Length));
+        failedWriter.Advance(tail.Length);
+        failedWriter.Complete(new IOException("abort tail"));
+        await failedWriter.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        await Assert.That(failedOutput.Length).IsEqualTo(0L);
+        await Assert.That(failedWriter.RetainedBufferCapacityForTests).IsEqualTo(0);
+    }
+
+    [Test]
+    public async Task WriterShouldReleaseOversizedBufferAfterFlushAndStayBounded()
+    {
+        using var output = new MemoryStream();
+        var writer = new WindowsNamedPipeWriter(output);
+        try
+        {
+            var largePayload = new byte[1024 * 1024];
+            for (var i = 0; i < largePayload.Length; i++)
+                largePayload[i] = (byte)(i & 0xFF);
+
+            var largeFlush = await writer.WriteAsync(largePayload).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            await Assert.That(largeFlush.IsCanceled).IsFalse();
+            await Assert.That(writer.UnflushedBytes).IsEqualTo(0L);
+            await Assert.That(writer.RetainedBufferCapacityForTests).IsEqualTo(0);
+
+            var smallPayload = new byte[] { 0xAA, 0xBB, 0xCC, 0xDD };
+            var smallFlush = await writer.WriteAsync(smallPayload).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+            await Assert.That(smallFlush.IsCanceled).IsFalse();
+            await Assert.That(writer.RetainedBufferCapacityForTests)
+                .IsLessThanOrEqualTo(BufferWriterPoolOptions.MaximumRetainedCapacityBytes);
+
+            await writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+            await Assert.That(writer.RetainedBufferCapacityForTests).IsEqualTo(0);
+
+            var written = output.ToArray();
+            await Assert.That(written.Length).IsEqualTo(largePayload.Length + smallPayload.Length);
+            await Assert.That(written.AsSpan(0, largePayload.Length).SequenceEqual(largePayload)).IsTrue();
+            await Assert.That(written.AsSpan(largePayload.Length).SequenceEqual(smallPayload)).IsTrue();
+        }
+        finally
+        {
+            await writer.CompleteAsync();
+        }
+    }
+
     private sealed class ControlledWriteStream : Stream
     {
         internal TaskCompletionSource WriteEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
