@@ -26,7 +26,9 @@ internal class StreamTransportConnection : ITransportConnection, IQuiescentPumpF
         Input = new ReadOwnershipPipeReader(PipeReader.Create(
             stream,
             new StreamPipeReaderOptions(bufferSize: ReadBufferBytes, leaveOpen: true)));
-        Output = PipeWriter.Create(stream, new StreamPipeWriterOptions(leaveOpen: true));
+        Output = IsWindowsNamedPipe
+            ? new WindowsNamedPipeWriter(stream)
+            : PipeWriter.Create(stream, new StreamPipeWriterOptions(leaveOpen: true));
     }
 
     public string Id { get; }
@@ -34,6 +36,8 @@ internal class StreamTransportConnection : ITransportConnection, IQuiescentPumpF
     public PipeWriter Output { get; }
     public EndPoint? LocalEndPoint { get; }
     public EndPoint? RemoteEndPoint { get; }
+    internal bool IsNamedPipe => _stream is NamedPipeClientStream or NamedPipeServerStream
+        or UnixPipeSocketStream { UnderlyingPipe: NamedPipeClientStream or NamedPipeServerStream };
     internal bool IsWindowsNamedPipe => OperatingSystem.IsWindows() &&
         (_stream.GetType() == typeof(NamedPipeClientStream) || _stream.GetType() == typeof(NamedPipeServerStream));
     internal bool IsPlainTcp => _stream is System.Net.Sockets.NetworkStream &&

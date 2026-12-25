@@ -1,8 +1,9 @@
 """Keep the deliberately separate queued dispatch resource skeletons in sync.
 
 Immediate dispatch retains its own preparation/admission guards. Both paths
-must perform identical resource work after reserving the server call. The
-immediate path records early input at pre-decode state creation. Both paths reuse
+share the same resource work except for the queued input transfer immediately
+after successful call reservation. The immediate path records early input at
+pre-decode state creation. Both paths reuse
 plain unary permits, but admission must still exclude detached response handoff.
 """
 from pathlib import Path
@@ -44,13 +45,38 @@ class AdmittedDispatchParityTests(unittest.TestCase):
         self.assertIn('TryCopyAdmissionPayload(payload, flags, out retainedPayload)',
                       method(detached, 'DispatchRpcWithPersistentDecodeAsync'))
 
+    def check_queued_input_transfer(self, immediate, admitted, skeleton, comment, next_line):
+        # Only queued dispatch owns this input. Transfer it at the successful
+        # reservation boundary before either inline or persistent decode.
+        self.assertNotIn('ReleaseQueuedInput', immediate)
+        self.assertEqual(admitted.count('ReleaseQueuedInput'), 1)
+        transfer = (f'            // {comment}\n'
+                    '            ReleaseQueuedInput(ref inputOwner);\n')
+        guard = '            if (admission != ServerCallAdmissionResult.Acquired)\n            {\n'
+        self.assertEqual(skeleton.count(guard), 1)
+        end = '\n            }\n\n'
+        offset = skeleton.index(end, skeleton.index(guard)) + len(end)
+        self.assertTrue(skeleton.startswith(transfer + '            ' + next_line + '\n', offset))
+        before, after = admitted.split(transfer)
+        for token in ('TryPrepareCompressedRequestDecode(', 'DecodeInboundPayload(',
+                      'ShouldUsePersistentDecode(', 'DispatchRpcWithPersistentDecodeAsync('):
+            self.assertNotIn(token, before)
+        self.assertIn('DecodeInboundPayload(', after)
+        return skeleton.replace(transfer, '', 1)
+
     def test_one_way_resource_skeleton(self):
         queued = (SERVER / 'SharpLinkServer.AdmittedOneWayDispatch.cs').read_text()
         self.assertIn('            const bool reusePlainPermit = false;\n'
                       '            var admission = _callAdmission.TryReserveDispatchCall(\n'
                       '                connection, mayDecode: isCompressed, reusePlainPermit, out var requestOwner);',
                       method(queued, 'DispatchAdmittedOneWayRpc'))
-        self.assert_pair('AdmissionDispatch', 'AdmittedOneWayDispatch', 'DispatchOneWayRpc')
+        immediate = (SERVER / 'SharpLinkServer.AdmissionDispatch.cs').read_text()
+        skeleton = self.check_queued_input_transfer(
+            method(immediate, 'DispatchOneWayRpc'), method(queued, 'DispatchAdmittedOneWayRpc'),
+            resource_skeleton(queued, 'DispatchAdmittedOneWayRpc'),
+            'The reserved call owns the input before any external decoder can run.',
+            'IRpcByteBufferWriter? decodedRequestOwner = null;')
+        self.assertEqual(resource_skeleton(immediate, 'DispatchOneWayRpc'), skeleton)
 
     def test_rpc_resource_skeleton(self):
         immediate = (SERVER / 'SharpLinkServer.InvocationDispatch.cs').read_text()
@@ -66,6 +92,10 @@ class AdmittedDispatchParityTests(unittest.TestCase):
         )
         inline = resource_skeleton(immediate, 'DispatchRpcCore', reservation)
         queued = resource_skeleton(admitted, 'DispatchAdmittedRpcAsync', reservation)
+        queued = self.check_queued_input_transfer(
+            entry, method(admitted, 'DispatchAdmittedRpcAsync'), queued,
+            'The reserved call owns the input before either decode path can run.',
+            'if (isCompressed && ShouldUsePersistentDecode(flags, payload))')
         self.assertNotIn('var requestOwner = new ServerDispatchPermit(', queued)
         early_input = ('                    if (facts.Descriptor.HasClientStreams)\n'
                        '                        admittedCallState.SetEarlyInputStreamCount(facts.Descriptor.ClientStreamCount);\n')
@@ -110,13 +140,6 @@ class AdmittedDispatchParityTests(unittest.TestCase):
                 self.assertEqual(wrapper.count('return ' + core + '('), 1)
                 self.assertEqual(wrapper.count('ref handoff'), 1)
                 self.assertNotIn('handoff.Enabled', wrapper)
-
-
-    def assert_pair(self, immediate_file, admitted_file, name):
-        immediate = (SERVER / f'SharpLinkServer.{immediate_file}.cs').read_text()
-        admitted = (SERVER / f'SharpLinkServer.{admitted_file}.cs').read_text()
-        self.assertEqual(resource_skeleton(immediate, name),
-                         resource_skeleton(admitted, name.replace('Dispatch', 'DispatchAdmitted', 1)))
 
 
 if __name__ == '__main__':

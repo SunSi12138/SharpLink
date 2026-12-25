@@ -13,9 +13,14 @@ internal interface IRpcOperation
 }
 
 
-internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperation
+internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperation, IThreadPoolWorkItem
 {
+    private static readonly Action<object?> QueueWorkItem = static owner =>
+        ThreadPool.UnsafeQueueUserWorkItem((RpcRequestOperation<T>)owner!, preferLocal: true);
+
     private ManualResetValueTaskSourceCore<T> _core;
+    private Action<object?>? _continuation;
+    private object? _continuationState;
     private IRpcCodec<T>? _codec;
     private T? _response;
     private bool _hasResponsePayload;
@@ -68,7 +73,29 @@ internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperatio
     }
     public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
     public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
-        => _core.OnCompleted(continuation, state, token, flags);
+    {
+        if (flags != ValueTaskSourceOnCompletedFlags.None || token != _core.Version || continuation is null)
+        {
+            _core.OnCompleted(continuation!, state, token, flags);
+            return;
+        }
+
+        _continuation = continuation;
+        _continuationState = state;
+        _core.RunContinuationsAsynchronously = false;
+        _core.OnCompleted(QueueWorkItem, this, token, ValueTaskSourceOnCompletedFlags.None);
+    }
+
+    void IThreadPoolWorkItem.Execute()
+    {
+        // Clear before invoking: the continuation may consume and return this
+        // operation to the pool synchronously.
+        var continuation = _continuation!;
+        var state = _continuationState;
+        _continuation = null;
+        _continuationState = null;
+        continuation(state);
+    }
 
     public Exception? TryDeserializeResponse(ref ReadOnlySequence<byte> payload)
     {
@@ -143,6 +170,9 @@ internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperatio
         _hasResponsePayload = false;
         _responseNullable = false;
         _logicalOwner = null;
+        _continuation = null;
+        _continuationState = null;
+        _core.RunContinuationsAsynchronously = true;
         // Clear the continuation and its state before this operation enters the
         // process-wide generic pool. A continuation can close over request types
         // from a collectible AssemblyLoadContext even when T itself is static.

@@ -401,8 +401,8 @@ internal sealed unsafe class SharedMemoryRingDirection
     public bool IsWriterWaiting => Volatile.Read(ref WriterWaiting) != 0;
     public void CloseWriter() => Volatile.Write(ref WriterClosed, 1);
     public void CloseReader() => Volatile.Write(ref ReaderClosed, 1);
-    public void SetReaderWaiting() => Volatile.Write(ref ReaderWaiting, 1);
-    public void SetWriterWaiting() => Volatile.Write(ref WriterWaiting, 1);
+    public void SetReaderWaiting() => Interlocked.Exchange(ref ReaderWaiting, 1);
+    public void SetWriterWaiting() => Interlocked.Exchange(ref WriterWaiting, 1);
     public void ClearReaderWaiting() => Volatile.Write(ref ReaderWaiting, 0);
     public void ClearWriterWaiting() => Volatile.Write(ref WriterWaiting, 0);
     public bool TakeReaderWaiting() => Interlocked.Exchange(ref ReaderWaiting, 0) != 0;

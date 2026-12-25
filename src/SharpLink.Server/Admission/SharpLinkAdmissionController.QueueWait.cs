@@ -8,18 +8,19 @@ internal sealed partial class SharpLinkAdmissionController
 {
     private ValueTask<AdmissionDecision> WaitForAdmissionAsync(
         AdmissionRequest request, AdmissionLimiterSlot failedSlot, int retainedBytes, RpcDeadline deadline,
-        CancellationToken caller)
-        => WaitForAdmissionCoreAsync(new AdmissionQueueWait(this, request, failedSlot, retainedBytes, caller), deadline);
+        CancellationToken caller, ServerCallCancellationState? deferredCaller = null)
+        => WaitForAdmissionCoreAsync(new AdmissionQueueWait(this, request, failedSlot, retainedBytes, caller),
+            deadline, !caller.CanBeCanceled ? deferredCaller : null);
 
     // Dispatch consumes the decision once. Only pool its suspended frame;
     // retire the queue charge and cancellation links in finally, before publication.
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private static async ValueTask<AdmissionDecision> WaitForAdmissionCoreAsync(
-        AdmissionQueueWait wait, RpcDeadline deadline)
+        AdmissionQueueWait wait, RpcDeadline deadline, ServerCallCancellationState? deferredCaller)
     {
         try
         {
-            wait.Arm(deadline);
+            wait.Arm(deadline, deferredCaller);
             while (true)
             {
                 RateLimitLease lease;
@@ -40,15 +41,22 @@ internal sealed partial class SharpLinkAdmissionController
         }
         finally
         {
-            wait.Release();
+            if (wait.QueueReleaseForTests is { } probe)
+            {
+                try { await probe(false).ConfigureAwait(false); }
+                finally { wait.Release(); }
+                await probe(true).ConfigureAwait(false);
+            }
+            else
+                wait.Release();
         }
     }
 
-    private ValueTask<AdmissionDecision> PublishSingleRateWait(
-        AdmissionRequest request, AdmissionLimiterSlot failedSlot, int retainedBytes, RpcDeadline deadline,
+    private ValueTask<AdmissionDecision> PublishSingleNativeWait(
+        AdmissionLimiterSlot failedSlot, int retainedBytes, RpcDeadline deadline,
         CancellationToken caller, ServerCallCancellationLease logicalOwner)
     {
-        var wait = new AdmissionQueueWait(this, request, failedSlot, retainedBytes, caller);
+        var wait = new AdmissionQueueWait(this, request: null, failedSlot, retainedBytes, caller);
         ValueTask<RateLimitLease> pending;
         try
         {
@@ -65,16 +73,17 @@ internal sealed partial class SharpLinkAdmissionController
         }
 
         if (pending.IsCompleted)
-            return ConsumeReadyAsValueTask(wait, pending);
+            return ConsumeReadyAsValueTask(wait, pending, logicalOwner: logicalOwner);
         return RentRateWaitPublisher().Start(wait, pending, logicalOwner);
     }
 
     private static async ValueTask<AdmissionDecision> ConsumeReadyAsValueTask(
-        AdmissionQueueWait wait, ValueTask<RateLimitLease> pending, Exception? startupFailure = null)
+        AdmissionQueueWait wait, ValueTask<RateLimitLease> pending, Exception? startupFailure = null,
+        ServerCallCancellationLease logicalOwner = default)
     {
         // Preserve the controller's faulted/canceled receipt for a synchronous outcome.
         await ValueTask.CompletedTask.ConfigureAwait(false);
-        return ConsumeReadyWait(wait, pending, startupFailure);
+        return ConsumeReadyWait(wait, pending, startupFailure, logicalOwner);
     }
 
     private static AdmissionDecision ConsumeReadyWait(
@@ -124,7 +133,7 @@ internal sealed partial class SharpLinkAdmissionController
     }
 
     private struct AdmissionQueueWait(
-        SharpLinkAdmissionController owner, AdmissionRequest request, AdmissionLimiterSlot failedSlot,
+        SharpLinkAdmissionController owner, AdmissionRequest? request, AdmissionLimiterSlot failedSlot,
         int retainedBytes, CancellationToken caller)
     {
         private AdmissionLimiterSlot _failedSlot = failedSlot;
@@ -135,8 +144,13 @@ internal sealed partial class SharpLinkAdmissionController
         private RpcDeadline _waitDeadline;
         private bool _deadlineLimitsWait;
 
+        internal readonly Func<bool, Task>? QueueReleaseForTests => owner._kernel.QueueReleaseForTests;
         internal readonly bool IsArmed => _waitCancellation is not null;
         internal bool HasBoundLogicalPermit { get; private set; }
+
+        private readonly bool IsCallerCanceled
+            => caller.IsCancellationRequested ||
+               (_waitCancellation is SystemAdmissionQueueCancellation systemWait && systemWait.IsDeferredCallerCanceled);
 
         internal void Arm(RpcDeadline deadline, ServerCallCancellationState? deferredCaller = null)
         {
@@ -146,16 +160,17 @@ internal sealed partial class SharpLinkAdmissionController
                 owner._maxQueueDelay, _started, owner._timeProvider.TimestampFrequency);
             _deadlineLimitsWait = deadline.HasValue && deadline.WouldExpireBeforeOrAt(owner._maxQueueDelay, owner._timeProvider);
             _waitDeadline = _deadlineLimitsWait ? deadline : queueDeadline;
-            if (deferredCaller is not null)
-                caller = deferredCaller.BeginDeferredAdmissionCancellation();
             var waitDelay = _waitDeadline.GetRemaining(owner._timeProvider);
             if (waitDelay > TimeSpan.Zero && ReferenceEquals(owner._timeProvider, TimeProvider.System))
             {
-                _waitCancellation = new SystemAdmissionQueueCancellation(
-                    waitDelay, caller, owner._kernel.DrainingToken);
+                var systemWait = owner._kernel.RentQueueCancellation();
+                systemWait.Arm(waitDelay, caller, owner._kernel.DrainingToken, deferredCaller);
+                _waitCancellation = systemWait;
                 return;
             }
 
+            if (deferredCaller is not null)
+                caller = deferredCaller.BeginDeferredAdmissionCancellation();
             _timeoutCancellation = waitDelay <= TimeSpan.Zero
                 ? new CancellationTokenSource()
                 : new CancellationTokenSource(waitDelay, owner._timeProvider);
@@ -167,21 +182,25 @@ internal sealed partial class SharpLinkAdmissionController
 
         internal readonly ValueTask<RateLimitLease> AcquireAsync()
             => _failedSlot.Limiter is ResizableConcurrencyState concurrency
-                ? concurrency.AcquireAsyncForAdmission(request.TracksConcurrencyTargetVersion, _waitCancellation!.Token)
+                ? concurrency.AcquireAsyncForAdmission(
+                    request?.TracksConcurrencyTargetVersion ?? false,
+                    _waitCancellation!.Token,
+                    useReservedSentinel: request is null && concurrency.IsOwnedBy(owner._kernel))
                 : _failedSlot.Limiter is AdmissionRateState rate
                     ? rate.AcquireAsyncForAdmission(_waitCancellation!.Token)
                     : _failedSlot.Limiter.AcquireAsync(1, _waitCancellation!.Token);
 
         internal readonly bool TryMapCancellation(OperationCanceledException exception, out AdmissionDecision decision)
         {
-            if (owner._kernel.IsDraining && !caller.IsCancellationRequested)
+            var callerCanceled = IsCallerCanceled;
+            if (owner._kernel.IsDraining && !callerCanceled)
             {
                 decision = _waitDeadline.IsExpired(owner._timeProvider)
                     ? RejectExpiredAdmissionWait(_failedSlot, _deadlineLimitsWait)
                     : AdmissionDecision.Reject("draining", SharpLinkErrorCode.Unavailable);
                 return true;
             }
-            if (caller.IsCancellationRequested)
+            if (callerCanceled)
             {
                 if (_waitDeadline.IsExpired(owner._timeProvider))
                 {
@@ -203,6 +222,14 @@ internal sealed partial class SharpLinkAdmissionController
             return false;
         }
 
+        private readonly void DisposeWaitedLease(RateLimitLease waitedLease)
+        {
+            if (ReferenceEquals(waitedLease, ResizableConcurrencyState.ReservedPermitSentinel))
+                ((ResizableConcurrencyState)_failedSlot.Limiter).ReleaseReservedPermit();
+            else
+                waitedLease.Dispose();
+        }
+
         internal bool TryComplete(
             RateLimitLease waitedLease, out AdmissionDecision decision, ServerCallCancellationLease logicalOwner = default)
         {
@@ -214,46 +241,98 @@ internal sealed partial class SharpLinkAdmissionController
             catch
             {
                 // The limiter has returned ownership, but the request has not taken it yet.
-                waitedLease.Dispose();
+                DisposeWaitedLease(waitedLease);
                 throw;
             }
 
             if (expired)
             {
-                waitedLease.Dispose();
+                DisposeWaitedLease(waitedLease);
                 decision = RejectExpiredAdmissionWait(_failedSlot, _deadlineLimitsWait);
                 return true;
             }
             if (owner._kernel.IsDraining)
             {
-                waitedLease.Dispose();
+                DisposeWaitedLease(waitedLease);
                 decision = AdmissionDecision.Reject("draining", SharpLinkErrorCode.Unavailable);
                 return true;
             }
-            if (caller.IsCancellationRequested)
+            if (IsCallerCanceled)
             {
-                waitedLease.Dispose();
+                DisposeWaitedLease(waitedLease);
                 caller.ThrowIfCancellationRequested();
+                throw new OperationCanceledException();
             }
             if (!waitedLease.IsAcquired)
             {
-                waitedLease.Dispose();
+                DisposeWaitedLease(waitedLease);
                 decision = AdmissionDecision.Reject(_failedSlot.Reason, _failedSlot.Scope);
                 return true;
             }
-            // Only the detached single-native-rate wait supplies a call owner.
-            // Its singleton grant has no physical lease to dispose; the rate
-            // debit has already happened. Other grants keep their existing lease.
-            if (ReferenceEquals(waitedLease, AdmissionRateLeases.Acquired) && logicalOwner.TryAcquire())
+
+            if (ReferenceEquals(waitedLease, ResizableConcurrencyState.ReservedPermitSentinel))
             {
+                var concurrency = (ResizableConcurrencyState)_failedSlot.Limiter;
+                if (logicalOwner.TryAcquire())
+                {
+                    try
+                    {
+                        logicalOwner.State.BindConcurrencyAdmission(concurrency);
+                        HasBoundLogicalPermit = true;
+                        decision = AdmissionDecision.AcceptBoundLogicalPermit();
+                        return true;
+                    }
+                    catch
+                    {
+                        concurrency.ReleaseReservedPermit();
+                        throw;
+                    }
+                    finally { logicalOwner.ReleaseUse(); }
+                }
+
                 try
                 {
-                    logicalOwner.State.BindLogicalAdmission(owner._kernel);
-                    HasBoundLogicalPermit = true;
-                    decision = AdmissionDecision.AcceptBoundLogicalPermit();
+                    _acceptedLease = new AdmissionLease(owner._kernel, concurrency, partition: null);
+                }
+                catch
+                {
+                    concurrency.ReleaseReservedPermit();
+                    throw;
+                }
+                decision = AdmissionDecision.Accept(_acceptedLease);
+                return true;
+            }
+
+            // Only the detached single-native wait supplies a call owner.
+            // Its singleton grant has no physical lease to dispose; the rate
+            // debit has already happened. Other grants keep their existing lease.
+            if (ReferenceEquals(waitedLease, AdmissionRateLeases.Acquired))
+            {
+                if (logicalOwner.TryAcquire())
+                {
+                    try
+                    {
+                        logicalOwner.State.BindLogicalAdmission(owner._kernel);
+                        HasBoundLogicalPermit = true;
+                        decision = AdmissionDecision.AcceptBoundLogicalPermit();
+                        return true;
+                    }
+                    finally { logicalOwner.ReleaseUse(); }
+                }
+
+                if (request is null)
+                {
+                    _acceptedLease = new AdmissionLease(owner._kernel, waitedLease, partition: null);
+                    decision = AdmissionDecision.Accept(_acceptedLease);
                     return true;
                 }
-                finally { logicalOwner.ReleaseUse(); }
+            }
+
+            if (request is null)
+            {
+                _acceptedLease = new AdmissionLease(owner._kernel, waitedLease, partition: null);
+                decision = AdmissionDecision.Accept(_acceptedLease);
+                return true;
             }
 
             if (request.TryAcquireUsing(
@@ -273,29 +352,38 @@ internal sealed partial class SharpLinkAdmissionController
             try
             {
                 using var timeoutToDispose = _timeoutCancellation;
-                using var waitToDispose = _waitCancellation;
                 try
                 {
-                    owner._kernel.ReleaseQueue(retainedBytes);
-                    if (_waitCancellation is not null)
-                    {
-                        TimeSpan elapsed;
-                        try
-                        {
-                            elapsed = owner._timeProvider.GetElapsedTime(_started);
-                        }
-                        catch (Exception exception) when (_acceptedLease is not null)
-                        {
-                            queueDurationClockFailure = exception;
-                            throw;
-                        }
-
-                        SharpLinkTelemetry.RecordAdmissionQueueDuration(elapsed);
-                    }
+                    if (_waitCancellation is SystemAdmissionQueueCancellation systemWait)
+                        systemWait.Release(owner._kernel);
+                    else
+                        _waitCancellation?.Dispose();
                 }
                 finally
                 {
-                    request.Dispose();
+                    try
+                    {
+                        owner._kernel.ReleaseQueue(retainedBytes);
+                        if (_waitCancellation is not null)
+                        {
+                            TimeSpan elapsed;
+                            try
+                            {
+                                elapsed = owner._timeProvider.GetElapsedTime(_started);
+                            }
+                            catch (Exception exception) when (_acceptedLease is not null)
+                            {
+                                queueDurationClockFailure = exception;
+                                throw;
+                            }
+
+                            SharpLinkTelemetry.RecordAdmissionQueueDuration(elapsed);
+                        }
+                    }
+                    finally
+                    {
+                        request?.Dispose();
+                    }
                 }
             }
             catch (Exception) when (_waitCancellation is null)

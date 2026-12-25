@@ -440,15 +440,27 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
             CreatePinnedPartitionRequest(context, partition);
         // A configured policy with no matching limiter still owns a logical permit until completion.
         if (request is null && singleRule is null)
+        {
+            if (queuedPlainCall is not null)
+            {
+                queuedPlainCall.BindLogicalAdmission(_kernel);
+                return ValueTask.FromResult(AdmissionDecision.AcceptBoundLogicalPermit());
+            }
             return ValueTask.FromResult(AdmissionDecision.Accept(
                 new AdmissionLease(_kernel, Array.Empty<RateLimitLease?>(), partition: null)));
+        }
 
         AdmissionLease? lease = null;
+        var boundPermit = false;
         if (!triedPartitionSlot && (request is null
             ? AdmissionSingleSlot.TryAcquire(_kernel, singleRule!.SingleSlot, null, null,
-                ref partition, out lease, out failedSlot)
+                ref partition, queuedPlainCall, out lease, out boundPermit, out failedSlot)
             : request.TryAcquire(_kernel, out lease, out failedSlot)))
-            return ValueTask.FromResult(AdmissionDecision.Accept(lease!));
+        {
+            return ValueTask.FromResult(boundPermit
+                ? AdmissionDecision.AcceptBoundLogicalPermit()
+                : AdmissionDecision.Accept(lease!));
+        }
 
         if (!allowQueue || !CanQueueCalls)
         {
@@ -456,27 +468,31 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
             return ValueTask.FromResult(AdmissionDecision.Reject(failedSlot.Reason, failedSlot.Scope));
         }
 
-        // Keep failure before queue accounting and borrow the immutable rule's descriptors.
-        request ??= singleRule!.CreateSingleUnpartitionedRequest();
         if (!_kernel.TryReserveQueue(retainedBytes, _maxQueuedCalls, _maxQueuedBytes, out var queueReason))
         {
-            request.Dispose();
+            request?.Dispose();
             return ValueTask.FromResult(queueReason == "draining"
                 ? AdmissionDecision.Reject(queueReason, SharpLinkErrorCode.Unavailable)
                 : AdmissionDecision.Reject(queueReason));
         }
-        if (queuedPlainCall is not null && partition is null && request.HasSingleSlot &&
-            failedSlot.Limiter is AdmissionRateState && ReferenceEquals(_timeProvider, TimeProvider.System))
+        if (queuedPlainCall is not null && partition is null && request is null && singleRule is not null &&
+            ReferenceEquals(_timeProvider, TimeProvider.System) &&
+            (failedSlot.Limiter is AdmissionRateState ||
+                (failedSlot.Limiter is ResizableConcurrencyState concurrency && concurrency.IsOwnedBy(_kernel))))
         {
-            return PublishSingleRateWait(request, failedSlot, retainedBytes, deadline, cancellationToken,
+            return PublishSingleNativeWait(failedSlot, retainedBytes, deadline, cancellationToken,
                 queuedPlainCall.CaptureLease(queuedPlainCall.RequestId));
         }
+
+        // Keep failure before queue accounting and borrow the immutable rule's descriptors.
+        request ??= singleRule!.CreateSingleUnpartitionedRequest();
         return WaitForAdmissionAsync(
             request,
             failedSlot,
             retainedBytes,
             deadline,
-            cancellationToken);
+            cancellationToken,
+            queuedPlainCall);
     }
 
     internal void StopAccepting() => _kernel.StopAccepting();
@@ -562,12 +578,9 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
     internal bool QueueOneWayCalls => _queueOneWayCalls;
     internal bool CanQueueCalls => _maxQueuedCalls != 0;
 
-    // With exactly one global native rate slot, every admitted queue charge uses
-    // PublishSingleRateWait when the original request loop supplies its plain owner.
-    internal bool CanDeferPlainUnaryQueueCancellation => CanQueueCalls &&
-        _partitions is null && _contracts.Count == 0 && _methods.Count == 0 &&
-        _global is { SlotCount: 1, RateState: not null } &&
-        ReferenceEquals(_timeProvider, TimeProvider.System);
+    // Plain unary calls without a user/wire cancellation token defer creating or
+    // attaching queue cancellation until they actually reserve a queue slot.
+    internal bool CanDeferPlainUnaryQueueCancellation => CanQueueCalls;
 
     public ValueTask DisposeAsync()
         => _ownsKernel ? _kernel.DisposeAsync() : ValueTask.CompletedTask;

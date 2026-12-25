@@ -1,8 +1,10 @@
+using System.Runtime.CompilerServices;
+
 namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
 {
-    private Task AwaitOneWayDispatchAsync(
+    private ValueTask AwaitOneWayDispatchAsync(
         ValueTask invokeTask,
         ServerCallCancellationState callState,
         long requestId,
@@ -23,7 +25,8 @@ internal sealed partial class SharpLinkServer
 
     // Keep heap-backed suspensions at one permit reference. Inline rentals
     // retain their connection and exact generation until the handler finishes.
-    private async Task AwaitOneWayDispatchCoreAsync<TOwner>(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask AwaitOneWayDispatchCoreAsync<TOwner>(
         ValueTask invokeTask,
         ServerCallCancellationState callState,
         long requestId,

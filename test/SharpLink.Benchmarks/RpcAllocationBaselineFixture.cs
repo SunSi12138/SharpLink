@@ -60,9 +60,7 @@ internal sealed class RpcAllocationBaselineFixture : IAsyncDisposable
         var transport = typeof(RpcSession).GetField("_transport", fields)?.GetValue(session);
         if (transport is SharedMemoryTransportConnection)
             return "sharedmemory";
-        if (transport is StreamTransportConnection &&
-            typeof(StreamTransportConnection).GetField("_stream", fields)?.GetValue(transport)
-                is NamedPipeClientStream or NamedPipeServerStream)
+        if (transport is StreamTransportConnection { IsNamedPipe: true })
             return "namedpipe";
         throw new InvalidOperationException("Unknown allocation transport.");
     }

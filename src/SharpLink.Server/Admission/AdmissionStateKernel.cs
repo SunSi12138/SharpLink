@@ -22,6 +22,7 @@ internal sealed partial class AdmissionStateKernel : IAsyncDisposable
     private TaskCompletionSource<bool>? _permitsDrainWaiter;
     private TaskCompletionSource<bool> _programsDrained = CompletedSignal();
     private int _queuedCalls;
+    private int _queuedInputOwners;
     private long _queuedBytes;
     private int _activePermits;
     private long _concurrencyTargetVersion;
@@ -497,6 +498,9 @@ internal sealed partial class AdmissionStateKernel : IAsyncDisposable
         return true;
     }
 
+    internal Func<bool, Task>? QueueReleaseForTests { get; set; }
+    internal Action? QueueDrainPendingForTests { get; set; }
+
     internal void ReleaseQueue(int retainedBytes)
     {
         TaskCompletionSource<bool>? drained = null;
@@ -507,14 +511,55 @@ internal sealed partial class AdmissionStateKernel : IAsyncDisposable
             _queuedBytes -= retainedBytes;
             if (_queuedBytes < 0)
                 throw new InvalidOperationException("Admission queued byte accounting underflowed.");
-            if (_queuedCalls == 0)
-            {
-                drained = _queueDrainWaiter;
-                _queueDrainWaiter = null;
-            }
+            drained = TakeQueueDrainWaiterLocked();
         }
         drained?.TrySetResult(true);
         SharpLinkTelemetry.AddAdmissionQueuedCalls(-1);
+    }
+
+    // A decision can release queue accounting before rejected inputs are cleaned up.
+    // Only queued stream requests hold this second ownership, never active handlers.
+    internal void BeginQueuedInput()
+    {
+        lock (_accountingGate)
+            _queuedInputOwners++;
+    }
+
+    internal void EndQueuedInput()
+    {
+        TaskCompletionSource<bool>? drained;
+        lock (_accountingGate)
+        {
+            if (--_queuedInputOwners < 0)
+                throw new InvalidOperationException("Queued input ownership underflowed.");
+            drained = TakeQueueDrainWaiterLocked();
+        }
+        drained?.TrySetResult(true);
+    }
+
+    private TaskCompletionSource<bool>? TakeQueueDrainWaiterLocked()
+    {
+        if (_queuedCalls != 0 || _queuedInputOwners != 0)
+            return null;
+        var waiter = _queueDrainWaiter;
+        _queueDrainWaiter = null;
+        return waiter;
+    }
+
+    private Task QueueDrainLocked()
+        => _queuedCalls == 0 && _queuedInputOwners == 0
+            ? Task.CompletedTask
+            : (_queueDrainWaiter ??= new TaskCompletionSource<bool>(
+                TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+
+    internal Task WaitForQueueCleanupAsync()
+    {
+        Task drain;
+        lock (_accountingGate)
+            drain = QueueDrainLocked();
+        if (!drain.IsCompleted)
+            QueueDrainPendingForTests?.Invoke();
+        return drain;
     }
 
     internal void OnLeaseCreated()
@@ -571,10 +616,7 @@ internal sealed partial class AdmissionStateKernel : IAsyncDisposable
             Task programsDrained;
             lock (_accountingGate)
             {
-                queueDrained = _queuedCalls == 0
-                    ? Task.CompletedTask
-                    : (_queueDrainWaiter ??= new TaskCompletionSource<bool>(
-                        TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+                queueDrained = QueueDrainLocked();
                 permitsDrained = _activePermits == 0
                     ? Task.CompletedTask
                     : (_permitsDrainWaiter ??= new TaskCompletionSource<bool>(
@@ -587,7 +629,7 @@ internal sealed partial class AdmissionStateKernel : IAsyncDisposable
 
             lock (_accountingGate)
             {
-                if (_queuedCalls != 0 || _activePermits != 0)
+                if (_queuedCalls != 0 || _queuedInputOwners != 0 || _activePermits != 0)
                     continue;
             }
             lock (_registryGate)
@@ -619,6 +661,11 @@ internal sealed partial class AdmissionStateKernel : IAsyncDisposable
             _retiredPrograms.Clear();
         }
         DisposeStates(dispose);
+        if (Interlocked.Exchange(ref _queueCancellations, null) is { } queueCancellations)
+        {
+            for (var i = 0; i < queueCancellations.Length; i++)
+                Interlocked.Exchange(ref queueCancellations[i], null)?.Dispose();
+        }
         _draining.Dispose();
     }
 

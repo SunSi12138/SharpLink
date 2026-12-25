@@ -78,8 +78,25 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Ensure(await InvokeValueTaskAsync<int>(
                 proxy.Service, plugin.ContractType, "UnaryAsync", 41, CancellationToken.None) == 42,
                 "post-retirement traffic uses R2 on the same connection");
-            await WaitUntilAsync(() => admission.Kernel.ActivePermits == 0);
-            EnsureClientAndServerCountersAreZero(harness, $"queued {shape} retirement");
+            var client = (SharpLinkClient)harness.Client;
+            (int Queued, int Permits, int Pending, int Calls, int Streams, int ServerCalls) snapshot = default;
+            try
+            {
+                await WaitUntilAsync(() =>
+                {
+                    snapshot = (admission.Kernel.QueuedCalls, admission.Kernel.ActivePermits,
+                        client.PendingCallCount, client.ActiveClientCallCount, client.ActiveClientStreamCount,
+                        ServerCallAdmissionDiagnostics.ActiveCallCount(harness.Server));
+                    return snapshot == (0, 0, 0, 0, 0, 0);
+                });
+            }
+            catch (TimeoutException exception)
+            {
+                throw new TimeoutException(
+                    $"Queued {shape} retirement (replace={replace}) did not drain within three seconds. " +
+                    $"queued={snapshot.Queued}, permits={snapshot.Permits}, pending={snapshot.Pending}, " +
+                    $"calls={snapshot.Calls}, streams={snapshot.Streams}, serverCalls={snapshot.ServerCalls}", exception);
+            }
         }
         finally
         {

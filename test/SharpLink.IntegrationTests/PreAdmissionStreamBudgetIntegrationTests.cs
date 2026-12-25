@@ -96,7 +96,17 @@ public class PreAdmissionStreamBudgetIntegrationTests
 
     [Test]
     [NotInParallel]
-    public async Task ForceStopShouldReleaseBufferedStreamBudgetBeforeExit()
+    public Task ForceStopShouldReleaseBufferedStreamBudgetBeforeExit()
+        => CheckForceStopAsync(null);
+
+    [Test]
+    [NotInParallel]
+    [Arguments(false)]
+    [Arguments(true)]
+    public Task ForceStopShouldJoinQueuedInputCleanup(bool afterQueueRelease)
+        => CheckForceStopAsync(afterQueueRelease);
+
+    private static async Task CheckForceStopAsync(bool? afterQueueRelease)
     {
         TestService.ResetBlockingAdd();
         CompressionService.ResetOneWay();
@@ -117,9 +127,40 @@ public class PreAdmissionStreamBudgetIntegrationTests
                       harness.AdmissionQueuedBytes > 0,
                 "buffered stream ownership exists before force stop");
 
-            await harness.StopServerAsync(TimeSpan.Zero).WaitAsync(TimeSpan.FromSeconds(5));
+            if (afterQueueRelease is bool after)
+            {
+                var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                harness.Kernel.QueueReleaseForTests = released =>
+                {
+                    if (released != after)
+                        return Task.CompletedTask;
+                    entered.TrySetResult();
+                    return release.Task;
+                };
+                harness.Kernel.QueueDrainPendingForTests = () => pending.TrySetResult();
+                var stop = harness.StopServerAsync(TimeSpan.Zero);
+                try
+                {
+                    await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    await Task.WhenAny(stop, pending.Task).WaitAsync(TimeSpan.FromSeconds(5));
+                    var snapshot = (harness.PreAdmissionStreamBytes, harness.AdmissionQueuedBytes,
+                        harness.Kernel.QueuedCalls, CompressionService.StreamEntered,
+                        producerRelease.Task.IsCompleted, release.Task.IsCompleted, harness.ActiveConnections);
+                    Ensure(!stop.IsCompleted && pending.Task.IsCompleted && !snapshot.Item4 && !snapshot.Item5 &&
+                           snapshot.Item3 == (after ? 0 : 1) && (after ? snapshot.Item2 == 0 : snapshot.Item2 > 0),
+                        $"Stop barrier afterRelease={after} status={stop.Status} " +
+                        $"pre,queuedBytes,queuedCalls,handler,producer,release,connections={snapshot}");
+                }
+                finally { release.TrySetResult(); }
+                await stop.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            else
+                await harness.StopServerAsync(TimeSpan.Zero).WaitAsync(TimeSpan.FromSeconds(5));
             Ensure(harness.PreAdmissionStreamBytes == 0 && harness.AdmissionQueuedBytes == 0 &&
-                   harness.Kernel.QueuedCalls == 0 && !CompressionService.WaitForOneWayAsync().IsCompleted,
+                   harness.Kernel.QueuedCalls == 0 && !CompressionService.StreamEntered &&
+                   !CompressionService.WaitForOneWayAsync().IsCompleted,
                 "force Stop returns the server budgets without starting the queued handler or waiting for the producer gate");
             producerRelease.TrySetResult();
             await ObserveTerminalAsync(active);
@@ -133,6 +174,62 @@ public class PreAdmissionStreamBudgetIntegrationTests
             if (queued is not null)
                 await ObserveTerminalAsync(queued);
         }
+    }
+
+    [Test]
+    [NotInParallel]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ForceStopShouldNotJoinQueuedStreamProviderAfterReservation(bool oneWay)
+    {
+        TestService.ResetBlockingAdd();
+        CompressionService.ResetOneWay();
+        var provider = new CompressionCallCapacityAdmissionTests.BlockingDecompressionProvider(
+            new TestCompressionProvider(), completeDecodeAfterCancellation: true);
+        await using var harness = await BudgetHarness.CreateAsync(provider);
+        var unary = await harness.ClientA.PrepareTestServiceAsync<ITestService>();
+        var service = await harness.ClientB.PrepareTestServiceAsync<ICompressionService>();
+        var active = unary.BlockingAddAsync(3, 4, CancellationToken.None).AsTask();
+        Task? queued = null;
+        try
+        {
+            await TestService.WaitForBlockingAddStartedAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            // Only the header can trigger decompression. The single stream item is tiny.
+            var header = CreateItem(0x41);
+            var input = SingleItemAsync([1]);
+            queued = oneWay
+                ? service.NotifyStreamWithHeaderAsync(header, input).AsTask()
+                : service.UploadBytesWithHeaderAsync(header, input).AsTask();
+            // The reader must have moved past the request and buffered its next frame.
+            // Queue accounting alone precedes registration of the admission continuation.
+            await WaitUntilAsync(() => harness.Kernel.QueuedCalls == 1 && harness.PreAdmissionStreamBytes > 0,
+                "compressed request queued with buffered input");
+            Ensure(!provider.WaitForDecompressionAsync().IsCompleted, "no decode before admission");
+            TestService.ReleaseBlockingAdd();
+            await provider.WaitForDecompressionAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(harness.Kernel.QueuedCalls == 0 && harness.AdmissionQueuedBytes == 0 &&
+                   !CompressionService.StreamEntered, "provider entered after admission and before handler");
+
+            var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            harness.Kernel.QueueDrainPendingForTests = () => pending.TrySetResult();
+            var stop = harness.StopServerAsync(TimeSpan.Zero);
+            await Task.WhenAny(stop, pending.Task).WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(!pending.Task.IsCompleted, "reserved decode must not hold the queued input fence");
+            await stop.WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(provider.CompletedDecodes == 0 && !CompressionService.StreamEntered,
+                "Stop returns while the provider is still held and the handler has not entered");
+        }
+        finally
+        {
+            provider.ReleaseDecompression();
+            TestService.ReleaseBlockingAdd();
+            await ObserveTerminalAsync(active);
+            if (queued is not null)
+                await ObserveTerminalAsync(queued);
+        }
+        await WaitUntilAsync(() => provider.CompletedDecodes == 1 && harness.Kernel.ActivePermits == 0,
+            "provider and permit released after Stop");
+        Ensure(!CompressionService.StreamEntered, "late decode cannot start the handler");
     }
 
     private static byte[] CreateItem(byte value)
@@ -218,13 +315,15 @@ public class PreAdmissionStreamBudgetIntegrationTests
         internal long PreAdmissionStreamBytes => _server.PreAdmissionStreamBytesForDiagnostics;
         internal long AdmissionQueuedBytes => Kernel.QueuedBytes;
 
-        internal static async Task<BudgetHarness> CreateAsync()
+        internal static async Task<BudgetHarness> CreateAsync(ISharpLinkCompressionProvider? provider = null)
         {
             var serverCancellation = new CancellationTokenSource();
             var serverBuilder = SharpLinkServerBuilder.Create()
                 .UseHeartbeat(TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(5))
                 .UseRuntime(options =>
                 {
+                    if (provider is not null)
+                        options.Compression.Providers.Add(provider);
                     options.FlowControl.MaxPreAdmissionStreamBytesPerServer = StreamBudgetBytes;
                     options.FlowControl.StreamReceiveWindowBytes = 64 * 1024;
                     options.FlowControl.ConnectionReceiveWindowBytes = 256 * 1024;
@@ -243,7 +342,7 @@ public class PreAdmissionStreamBudgetIntegrationTests
             var serverTask = RunServerAsync(server, serverCancellation.Token);
 
             var clientA = CreateClient(port);
-            var clientB = CreateClient(port);
+            var clientB = CreateClient(port, provider is not null);
             await clientA.ConnectAsync();
             await clientB.ConnectAsync();
             return new BudgetHarness(
@@ -283,8 +382,13 @@ public class PreAdmissionStreamBudgetIntegrationTests
             }
         }
 
-        private static ISharpLinkClient CreateClient(int port)
+        private static ISharpLinkClient CreateClient(int port, bool compress = false)
             => SharpClientBuilder.Create().DisableRequestTimeout()
+                .UseRuntime(options =>
+                {
+                    if (compress)
+                        options.Compression.Providers.Add(new TestCompressionProvider());
+                })
                 .UseHeartbeat(TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(5))
                 .UseTcp(IPAddress.Loopback.ToString(), port)
                 .Build();

@@ -210,23 +210,40 @@ internal static class SharpLinkModuleRpcChannel
         IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
         SharpLinkClient.ClientInterceptorGeneration interceptors,
         SharpLinkClient.ResolvedCallControl control,
-        CancellationToken callCancellation, RpcMetricIdentity? metricIdentity) : IAsyncEnumerable<TResponse>
+        CancellationToken callCancellation, RpcMetricIdentity? metricIdentity)
+        : IAsyncEnumerable<TResponse>, IAsyncEnumerator<TResponse>
     {
         private int _enumerated;
+        private CancellationToken _enumerationCancellation;
+        private IAsyncEnumerator<TResponse>? _enumerator;
 
         public IAsyncEnumerator<TResponse> GetAsyncEnumerator(CancellationToken cancellationToken = default)
         {
             ClaimStaticOutputEnumeration(ref _enumerated);
-            return EnumerateAsync(cancellationToken);
+            _enumerationCancellation = cancellationToken;
+            return this;
         }
 
-        private async IAsyncEnumerator<TResponse> EnumerateAsync(CancellationToken enumerationCancellation)
+        public TResponse Current => _enumerator is { } enumerator ? enumerator.Current : default!;
+
+        public ValueTask<bool> MoveNextAsync()
         {
+            if (_enumerator is { } enumerator)
+                return enumerator.MoveNextAsync();
+
             SharpLinkClient.EnsureLogicalCallProgress(control);
             var stream = inner.InvokeServerStreamingResolved(method, request, requestCodec, responseCodec,
                 interceptors, control, callCancellation, metricIdentity);
-            await foreach (var item in stream.WithCancellation(enumerationCancellation).ConfigureAwait(false))
-                yield return item;
+            enumerator = stream.GetAsyncEnumerator(_enumerationCancellation);
+            _enumerator = enumerator;
+            return enumerator.MoveNextAsync();
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            var enumerator = _enumerator;
+            _enumerator = null;
+            return enumerator is not null ? enumerator.DisposeAsync() : ValueTask.CompletedTask;
         }
     }
 
@@ -273,15 +290,113 @@ internal static class SharpLinkModuleRpcChannel
         TStreams streams,
         SharpLinkClient.ClientInterceptorGeneration interceptors,
         SharpLinkClient.ResolvedCallControl control,
-        CancellationToken callCancellation, RpcMetricIdentity? metricIdentity) : IAsyncEnumerable<TResponse>
+        CancellationToken callCancellation, RpcMetricIdentity? metricIdentity)
+        : IAsyncEnumerable<TResponse>, IAsyncEnumerator<TResponse>
         where TStreams : struct, IRpcClientStreamWriter
     {
         private int _enumerated;
+        private CancellationToken _enumerationCancellation;
+        private IAsyncEnumerator<TResponse>? _enumerator;
+        private bool _ownsLogicalCall;
 
         public IAsyncEnumerator<TResponse> GetAsyncEnumerator(CancellationToken cancellationToken = default)
         {
             ClaimStaticOutputEnumeration(ref _enumerated);
-            return EnumerateAsync().GetAsyncEnumerator(cancellationToken);
+            if (module is not null)
+                return EnumerateAsync().GetAsyncEnumerator(cancellationToken);
+            _enumerationCancellation = cancellationToken;
+            return this;
+        }
+
+        public TResponse Current => _enumerator is { } enumerator ? enumerator.Current : default!;
+
+        public ValueTask<bool> MoveNextAsync()
+        {
+            var enumerator = _enumerator;
+            if (enumerator is null)
+            {
+                SharpLinkClient.EnsureLogicalCallProgress(control);
+                var stream = inner.BeginDuplexStreamingResolved(
+                    method, request, requestCodec, responseCodec, streams, interceptors,
+                    control, callCancellation, metricIdentity);
+                _ownsLogicalCall = true;
+                try
+                {
+                    enumerator = stream.GetAsyncEnumerator(_enumerationCancellation);
+                    _enumerator = enumerator;
+                }
+                catch
+                {
+                    ReleaseLogicalCall(ref _ownsLogicalCall);
+                    throw;
+                }
+            }
+
+            ValueTask<bool> move;
+            try { move = enumerator.MoveNextAsync(); }
+            catch { ReleaseLogicalCall(ref _ownsLogicalCall); throw; }
+            if (move.IsCompletedSuccessfully)
+            {
+                var hasNext = move.Result;
+                if (!hasNext)
+                    ReleaseLogicalCall(ref _ownsLogicalCall);
+                return ValueTask.FromResult(hasNext);
+            }
+            return typeof(TRequest).IsCollectible || typeof(TResponse).IsCollectible || typeof(TStreams).IsCollectible
+                ? AwaitMoveNextAsync(move)
+                : AwaitPooledMoveNextAsync(move);
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            var enumerator = _enumerator;
+            _enumerator = null;
+            if (enumerator is null)
+            {
+                ReleaseLogicalCall(ref _ownsLogicalCall);
+                return ValueTask.CompletedTask;
+            }
+
+            ValueTask disposal;
+            try { disposal = enumerator.DisposeAsync(); }
+            catch
+            {
+                ReleaseLogicalCall(ref _ownsLogicalCall);
+                throw;
+            }
+            if (disposal.IsCompletedSuccessfully)
+            {
+                ReleaseLogicalCall(ref _ownsLogicalCall);
+                return ValueTask.CompletedTask;
+            }
+            return AwaitDisposeAsync(disposal);
+        }
+
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        private async ValueTask<bool> AwaitPooledMoveNextAsync(ValueTask<bool> move)
+        {
+            bool hasNext;
+            try { hasNext = await move.ConfigureAwait(false); }
+            catch { ReleaseLogicalCall(ref _ownsLogicalCall); throw; }
+            if (!hasNext)
+                ReleaseLogicalCall(ref _ownsLogicalCall);
+            return hasNext;
+        }
+
+        private async ValueTask<bool> AwaitMoveNextAsync(ValueTask<bool> move)
+        {
+            bool hasNext;
+            try { hasNext = await move.ConfigureAwait(false); }
+            catch { ReleaseLogicalCall(ref _ownsLogicalCall); throw; }
+            if (!hasNext)
+                ReleaseLogicalCall(ref _ownsLogicalCall);
+            return hasNext;
+        }
+
+        private async ValueTask AwaitDisposeAsync(ValueTask disposal)
+        {
+            try { await disposal.ConfigureAwait(false); }
+            finally { ReleaseLogicalCall(ref _ownsLogicalCall); }
         }
 
         internal async IAsyncEnumerable<TResponse> EnumerateAsync(
