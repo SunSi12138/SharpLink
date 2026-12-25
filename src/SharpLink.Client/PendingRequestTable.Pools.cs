@@ -8,7 +8,7 @@ partial class PendingRequestTable
         => RpcOperationPool<T>.CountRetainedForTests(operation);
 
     [StructLayout(LayoutKind.Explicit, Size = 64)]
-    private struct PoolCacheLinePad;
+    internal struct PoolCacheLinePad;
 
     private static class RpcOperationPool<T>
     {

@@ -95,11 +95,14 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
     private readonly TimeProvider _timeProvider;
     private readonly SemaphoreSlim _slotAvailable;
     private readonly PendingDeadlineScheduler _deadlineScheduler;
-    private long _nextId;
-    private int _activeSlots;
     private int _waiterCount;
     private int _slotAvailableDisposed;
     private int _disposed;
+    internal readonly PoolCacheLinePad _padNextIdBefore = default;
+    private long _nextId;
+    internal readonly PoolCacheLinePad _padActiveSlotsBefore = default;
+    private int _activeSlots;
+    internal readonly PoolCacheLinePad _padActiveSlotsAfter = default;
 
     public PendingRequestTable(
         int capacity,

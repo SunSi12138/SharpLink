@@ -54,7 +54,7 @@ internal sealed partial class RpcSession
             if (Volatile.Read(ref _stopped) == 0 &&
                 (frame.IsProtocolProgress ? _progressQueue : _normalQueue).Writer.TryWrite(frame))
             {
-                _wakeup.Signal();
+                _wakeup.SignalAfterQueued();
                 return ValueTask.FromResult(SendEnqueueResult.Accepted);
             }
             CompleteReserved(frame, exception: null, completeFlushWaiter: false);
@@ -136,7 +136,7 @@ internal sealed partial class RpcSession
                 if (pending.Accepted)
                 {
                     CompletePendingEnqueue(pending);
-                    _wakeup.Signal();
+                    _wakeup.SignalAfterQueued();
                 }
                 else
                 {
