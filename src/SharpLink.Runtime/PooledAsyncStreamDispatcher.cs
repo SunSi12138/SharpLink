@@ -11,8 +11,10 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
     IAsyncEnumerator<T>,
     IValueTaskSource<bool>
 {
-    private static readonly ConcurrentStack<PooledAsyncStreamDispatcher<T>> Pool = [];
+    private static readonly Lock PoolGate = new();
+    private static PooledAsyncStreamDispatcher<T>? s_poolHead;
     private static int s_retainedCount;
+    private PooledAsyncStreamDispatcher<T>? _poolNext;
 
     // 仅用于 WaitSource 的一致性（不是热路径锁）
     private readonly Lock _waitGate = new();
@@ -165,10 +167,16 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
         CancellationToken enumerationToken, IRpcCodec<T> codec, bool payloadNullable, IDisposable? physicalOwner)
     {
         ArgumentNullException.ThrowIfNull(codec);
-        if (!Pool.TryPop(out var dispatcher))
-            dispatcher = new PooledAsyncStreamDispatcher<T>();
-        else
-            Interlocked.Decrement(ref s_retainedCount);
+        PooledAsyncStreamDispatcher<T>? dispatcher = null;
+        lock (PoolGate)
+        {
+            if (s_poolHead is { } head)
+            {
+                s_poolHead = head._poolNext; head._poolNext = null; s_retainedCount--;
+                dispatcher = head;
+            }
+        }
+        dispatcher ??= new PooledAsyncStreamDispatcher<T>();
 
         dispatcher.Reset(enumerationToken, codec, payloadNullable);
         dispatcher._physicalOwner = physicalOwner;
@@ -1526,13 +1534,11 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
         _physicalOwner = null;
         owner?.Dispose();
         // 注意：_completed/_disposed 会在下次 Reset 时统一清
-        if (Interlocked.Increment(ref s_retainedCount) <= MaxRetainedDispatchers)
+        lock (PoolGate)
         {
-            Pool.Push(this);
-            return;
+            if (s_retainedCount < MaxRetainedDispatchers)
+                (_poolNext, s_poolHead, s_retainedCount) = (s_poolHead, this, s_retainedCount + 1);
         }
-
-        Interlocked.Decrement(ref s_retainedCount);
     }
 
     internal static int RetainedCountForTests => Volatile.Read(ref s_retainedCount);
@@ -1589,8 +1595,12 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
 
     internal static void ClearPoolForTests()
     {
-        while (Pool.TryPop(out _))
-            Interlocked.Decrement(ref s_retainedCount);
+        lock (PoolGate)
+        {
+            while (s_poolHead is { } head)
+                (s_poolHead, head._poolNext) = (head._poolNext, null);
+            s_retainedCount = 0;
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
