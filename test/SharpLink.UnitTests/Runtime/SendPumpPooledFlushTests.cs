@@ -122,6 +122,55 @@ public class SendPumpPooledFlushTests
         }
     }
 
+    [Test]
+    public async Task CanceledFlushWaitShouldSurviveLateTransportFailureAndReusePoolCleanly()
+    {
+        using var context = CreateContext();
+        var input = new Pipe();
+        var output = new ControlledFlushWriter(asynchronousContinuations: true);
+        var session = CreateSession(context, input, output);
+        try
+        {
+            output.Arm();
+            var first = CreateFrame(progress: false, 10);
+            var firstSent = session.SendPacketAndFlushAsync(first).AsTask();
+            await output.Registered.WaitAsync(Timeout);
+            output.Succeed();
+            await firstSent.WaitAsync(Timeout);
+            Ensure(first.ReturnCount == 1 && session.QueuedSendBytes == 0,
+                "first flush should populate the pooled flush completion cache");
+
+            output.Arm();
+            var second = CreateFrame(progress: false, 11);
+            using var callerCancel = new CancellationTokenSource();
+            var secondSent = session.SendPacketAndFlushAsync(second, callerCancel.Token).AsTask();
+            await output.Registered.WaitAsync(Timeout);
+            callerCancel.Cancel();
+            try
+            {
+                await secondSent.WaitAsync(Timeout);
+                throw new Exception("canceled flush wait must throw OperationCanceledException");
+            }
+            catch (OperationCanceledException) { }
+
+            Ensure(second.ReturnCount == 0 && session.QueuedSendBytes == second.WrittenCount,
+                "canceling the caller wait must leave the in-flight frame owned by the pump");
+            output.Fail(new IOException("late failure after caller canceled flush wait"));
+
+            await session.DisposeAsync().AsTask().WaitAsync(Timeout);
+            Ensure(second.ReturnCount == 1 && session.QueuedSendBytes == 0,
+                "late transport failure must still drain the frame once after caller cancellation");
+            Ensure(await SendPumpUnobservedTaskTests.CountUnobservedFlushFaultsAsync() == 0,
+                "abandoned pooled flush completion must not produce unobserved task exceptions");
+        }
+        finally
+        {
+            output.Abort();
+            await session.DisposeAsync().AsTask().WaitAsync(Timeout);
+            await input.Writer.CompleteAsync();
+        }
+    }
+
     private static SharpLinkRuntimeContext CreateContext()
         => new SharpLinkRuntimeContextBuilder()
             .Configure(static options => options.PerformanceProfile = SharpLinkPerformanceProfile.LowLatency)

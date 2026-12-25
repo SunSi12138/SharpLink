@@ -24,7 +24,7 @@
     },
     "send-pump-idle-wake-balanced": {
       "samples": 5,
-      "maxBytesPerOperation": 700,
+      "maxBytesPerOperation": 320,
       "maxSpreadBytesPerOperation": 5
     }
   }
