@@ -92,6 +92,7 @@ public class PendingRequestTableDeadlineFinalArmRaceTests
     }
 
     [Test]
+    [NotInParallel]
     public async Task PostRegistrationCancellationMustNotCancelReusedPendingCall()
     {
         using var table = PendingRequestTableTestFixture.Create(capacity: 8);
@@ -128,7 +129,12 @@ public class PendingRequestTableDeadlineFinalArmRaceTests
             var idA = Volatile.Read(ref observedIdA);
             var callA = PendingRequestTableTestFixture.CaptureSinglePendingCall(table);
 
-            // Complete Request A on this thread so its PendingCall returns to this thread's pool shard.
+            // Clear the current thread's static FastSlot (which earlier tests may have populated)
+            // so Dispatch(idA) places callA directly into FastSlot and Rent(idB) deterministically pops it.
+            using var drainTable = PendingRequestTableTestFixture.Create(capacity: 8);
+            _ = drainTable.Rent(Int32Codec.Instance, out _);
+
+            // Complete Request A on this thread so its PendingCall returns to this thread's FastSlot.
             var payloadA = new byte[4];
             BinaryPrimitives.WriteInt32LittleEndian(payloadA, 42);
             var seqA = new ReadOnlySequence<byte>(payloadA);
