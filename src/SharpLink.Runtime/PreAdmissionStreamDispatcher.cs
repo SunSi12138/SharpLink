@@ -17,10 +17,18 @@ internal sealed partial class PreAdmissionStreamDispatcher(
     : IStreamConsumptionAwareDispatcher, IStreamDispatchLease, IStreamDispatchState
 {
     private const int MaxBufferedElements = 4096;
+    private static readonly Func<int, bool> UnboundedNoOpReserveBytes = static _ => true;
+    private static readonly Action<int> UnboundedNoOpReleaseBytes = static _ => { };
+    private static readonly Action UnboundedNoOpCapacityExceeded = static () => { };
+    private static readonly RetentionPolicy UnboundedNoOpPolicy = new(
+        UnboundedNoOpReserveBytes,
+        UnboundedNoOpReleaseBytes,
+        UnboundedNoOpCapacityExceeded,
+        int.MaxValue);
     private static Action<long, ushort, bool>? s_bufferedItemObserverForTests;
 
     private readonly Lock _gate = new();
-    private readonly Queue<BufferedItem> _items = [];
+    private Queue<BufferedItem>? _items;
     private RetentionPolicy _retentionPolicy = CreateRetentionPolicy(
         reserveBytes,
         releaseBytes,
@@ -170,18 +178,19 @@ internal sealed partial class PreAdmissionStreamDispatcher(
                 {
                     if (!TryAcquireLiveChildDispatchLocked(out attached))
                     {
-                        if (_items.Count + _replayedDuringAttach >= MaxBufferedElements ||
+                        var bufferedCount = (_items?.Count ?? 0) + _replayedDuringAttach;
+                        if (bufferedCount >= MaxBufferedElements ||
                             !CanRetainLocked(policy, retainedBytes))
                         {
                             capacityExceeded = true;
                             _completed = true;
-                            _completion = _items.Count + _replayedDuringAttach >= MaxBufferedElements
+                            _completion = bufferedCount >= MaxBufferedElements
                                 ? CreateElementCapacityException()
                                 : CreateRetentionCapacityException(policy.MaxRetainedBytes);
                         }
                         else
                         {
-                            _items.Enqueue(new BufferedItem(
+                            (_items ??= new Queue<BufferedItem>()).Enqueue(new BufferedItem(
                                 owner,
                                 retainedBytes,
                                 encodedByteCount,
@@ -307,18 +316,19 @@ internal sealed partial class PreAdmissionStreamDispatcher(
                 {
                     if (!TryAcquireLiveChildDispatchLocked(out attached))
                     {
-                        if (_items.Count + _replayedDuringAttach >= MaxBufferedElements ||
+                        var bufferedCount = (_items?.Count ?? 0) + _replayedDuringAttach;
+                        if (bufferedCount >= MaxBufferedElements ||
                             !CanRetainLocked(policy, retainedBytes))
                         {
                             capacityExceeded = true;
                             _completed = true;
-                            _completion = _items.Count + _replayedDuringAttach >= MaxBufferedElements
+                            _completion = bufferedCount >= MaxBufferedElements
                                 ? CreateElementCapacityException()
                                 : CreateRetentionCapacityException(policy.MaxRetainedBytes);
                         }
                         else
                         {
-                            _items.Enqueue(new BufferedItem(
+                            (_items ??= new Queue<BufferedItem>()).Enqueue(new BufferedItem(
                                 owner,
                                 retainedBytes,
                                 originalByteCount,
@@ -680,7 +690,7 @@ internal sealed partial class PreAdmissionStreamDispatcher(
                         decoder = null;
                         stop = true;
                     }
-                    else if (_items.TryDequeue(out item))
+                    else if (_items is not null && _items.TryDequeue(out item))
                     {
                         _replayedDuringAttach++;
                         if (!TryAcquireReplayChildDispatchLocked(dispatcher))
@@ -1014,7 +1024,7 @@ internal sealed partial class PreAdmissionStreamDispatcher(
 
     private BufferedItem[] TakeBufferedItemsLocked()
     {
-        if (_items.Count == 0)
+        if (_items is null || _items.Count == 0)
             return [];
         var items = _items.ToArray();
         _items.Clear();
@@ -1051,6 +1061,21 @@ internal sealed partial class PreAdmissionStreamDispatcher(
             ReleaseBufferedItem(item, notifyBytesConsumed: true);
     }
 
+    internal static PreAdmissionStreamDispatcher CreateUnbounded(
+        SharpLinkBufferWriterPool buffers,
+        Func<ReadOnlySequence<byte>, PreAdmissionDecodedPayload>? decodeCompressed = null,
+        bool retainUntilLocalCompletion = false,
+        StreamTerminalOwner retainedInputOwner = default)
+        => new(
+            buffers,
+            UnboundedNoOpReserveBytes,
+            UnboundedNoOpReleaseBytes,
+            UnboundedNoOpCapacityExceeded,
+            decodeCompressed,
+            retainUntilLocalCompletion,
+            int.MaxValue,
+            retainedInputOwner);
+
     private static RetentionPolicy CreateRetentionPolicy(
         Func<int, bool> reserveBytes,
         Action<int> releaseBytes,
@@ -1061,6 +1086,13 @@ internal sealed partial class PreAdmissionStreamDispatcher(
         ArgumentNullException.ThrowIfNull(releaseBytes);
         ArgumentNullException.ThrowIfNull(capacityExceeded);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxRetainedBytes);
+        if (maxRetainedBytes == int.MaxValue &&
+            ReferenceEquals(reserveBytes, UnboundedNoOpReserveBytes) &&
+            ReferenceEquals(releaseBytes, UnboundedNoOpReleaseBytes) &&
+            ReferenceEquals(capacityExceeded, UnboundedNoOpCapacityExceeded))
+        {
+            return UnboundedNoOpPolicy;
+        }
         return new RetentionPolicy(reserveBytes, releaseBytes, capacityExceeded, maxRetainedBytes);
     }
 
