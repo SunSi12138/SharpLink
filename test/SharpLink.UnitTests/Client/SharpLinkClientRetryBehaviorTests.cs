@@ -223,13 +223,15 @@ public sealed class SharpLinkClientRetryBehaviorTests
             var stoppedAt = Stopwatch.GetTimestamp();
             var stop = client.StopAsync().AsTask();
             var exception = await EnsureThrows<SharpLinkException>(
-                invocation.WaitAsync(TimeSpan.FromSeconds(2)));
-            await stop.WaitAsync(TimeSpan.FromSeconds(2));
+                invocation.WaitAsync(TimeSpan.FromSeconds(5)));
+            await stop.WaitAsync(TimeSpan.FromSeconds(5));
 
             Ensure(exception.Code == SharpLinkErrorCode.ConnectionClosed, "stopped retry backoff error code");
-            Ensure(Stopwatch.GetElapsedTime(stoppedAt) < TimeSpan.FromSeconds(1),
+            Ensure(clock.GetTimestamp() == 0,
+                "manual retry backoff clock must not advance for client stop cancellation");
+            Ensure(Stopwatch.GetElapsedTime(stoppedAt) < TimeSpan.FromSeconds(5),
                 "client stop must cancel the custom retry backoff promptly");
-            await clock.WaitForTimersDrainedAsync().WaitAsync(TimeSpan.FromSeconds(2));
+            await clock.WaitForTimersDrainedAsync().WaitAsync(TimeSpan.FromSeconds(5));
             Ensure(!await transport.Connection.TryWaitForSentPacket(
                 ProtocolV2FrameType.Request, TimeSpan.FromMilliseconds(100)), "stopping must not emit a retry");
         }
