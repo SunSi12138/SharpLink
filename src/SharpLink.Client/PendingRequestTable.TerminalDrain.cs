@@ -34,8 +34,18 @@ internal sealed partial class PendingRequestTable
 
                 Exception? clockFailure = null;
                 deadlineExpired = false;
-                try { deadlineExpired = current.Deadline.IsExpired(_timeProvider); }
-                catch (Exception exception) { clockFailure = exception; }
+                var sampledId = current.Id;
+                try
+                {
+                    if (!TrySampleDeadline(ref slot, current, sampledId, out deadlineExpired))
+                        continue;
+                }
+                catch (Exception exception)
+                {
+                    if (!ReferenceEquals(Volatile.Read(ref slot), current) || current.Id != sampledId)
+                        continue;
+                    clockFailure = exception;
+                }
                 if (!ReferenceEquals(Interlocked.CompareExchange(ref slot, null, current), current))
                     continue;
                 current.WaitUntilRegistered();

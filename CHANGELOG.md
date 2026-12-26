@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- Recheck pending requests after a custom clock runs application code. Synchronous cancellation during a deadline check must prevent publication and leave the next request untouched. Producer progress also checks the pending entry’s current lease.
 - Preserve the first cancellation or stream resource limit if a queued call reaches its deadline while waiting for dispatch.
 - Return call permits and remove request tracking when an exception mapper, logger, or deadline registration fails. A late OneWay cleanup can no longer release a subsequent call that reused its state.
 - Reserve the length prefix before writing a variable-length argument in generated requests. Rebuild the client proxies to pick up this fix for calls where the previous argument leaves fewer than four bytes in the buffer.
