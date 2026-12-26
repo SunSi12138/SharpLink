@@ -254,7 +254,7 @@ partial class PendingRequestTable
         private int _registered;
         private bool _requestPublished;
 
-        public object CompletionGate { get; } = new();
+        public Lock CompletionGate { get; } = new();
 
         public long Id { get; private set; }
         public PendingCallKind Kind { get; private set; }

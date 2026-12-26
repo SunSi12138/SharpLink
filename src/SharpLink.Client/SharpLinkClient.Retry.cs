@@ -131,9 +131,11 @@ internal sealed partial class SharpLinkClient
                 var attemptScope = StartClientAttemptTelemetry(control, method, attempt, metricIdentity);
                 var eligibleBuiltinDeferral = outcome is not null &&
                     attempt < control.RetryGeneration!.Settings.MaxAttempts &&
-                    control.RetryGeneration!.Policy is null && !attemptScope.HasActivity &&
+                    control.RetryGeneration!.Policy is null &&
                     ReferenceEquals(_runtimeContext.TimeProvider, TimeProvider.System);
+                // A local denial has no wire outcome. Keep its exception path for sampled attempts.
                 var deferAdmissionDenial = _endpointAdmissionPolicy is not null && eligibleBuiltinDeferral &&
+                    !attemptScope.HasActivity &&
                     (_cluster is null || control.SiteForDispatch.IsBalanced);
                 try
                 {
@@ -146,9 +148,15 @@ internal sealed partial class SharpLinkClient
                     if (invocation is { } pending)
                     {
                         var response = await pending.ConfigureAwait(false);
-                        EnsureLogicalCallProgress(control);
                         if (outcome?.TryConsumeBuiltinWireRetry() == true)
+                        {
+                            // As in the exception path, stop the failed attempt before the
+                            // logical deadline check. A listener may run past the deadline.
+                            attemptScope.CompleteWireUnavailable();
+                            EnsureLogicalCallProgress(control);
                             goto ReportedWireUnavailable;
+                        }
+                        EnsureLogicalCallProgress(control);
                         attemptScope.Complete();
                         return response;
                     }

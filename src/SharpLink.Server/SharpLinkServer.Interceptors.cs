@@ -634,6 +634,7 @@ internal sealed partial class SharpLinkServer
         => telemetry.Complete(exception);
 #pragma warning restore CS1998
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private static async ValueTask ObserveServerCallAsync(
         ValueTask invocation,
         SharpLinkTelemetry.CallScope telemetry)

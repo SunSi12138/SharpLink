@@ -117,6 +117,44 @@ public sealed partial class RpcSessionRuntimeFlushPolicyTests
     }
 
     [Test]
+    public async Task BatchStartClockCanPublishANewThresholdBeforeTheFlushDecision()
+    {
+        var clock = new ManualTimeProvider();
+        var provider = new TimerCountingTimeProvider(clock);
+        var initial = new RpcSessionFlushOptions(1, TimeSpan.FromSeconds(30));
+        using var context = new SharpLinkRuntimeContextBuilder()
+            .UseTimeProvider(provider)
+            .Build(includeGeneratedAssemblyCatalog: false);
+        var owner = CompressionSendPolicyState.CreateInitial(new SharpLinkCompressionSendPolicy());
+        var policy = owner.GetOrCreateSessionFlushPolicyState(initial, context.PerformanceProfile);
+        var input = new Pipe();
+        var output = new Pipe();
+        var session = CreateSession("runtime-flush-batch-start", context, owner, initial, input, output);
+        try
+        {
+            var readTask = output.Reader.ReadAsync().AsTask();
+            var frame = CreateFrame(session, 64, 1);
+            // The pump samples its batch start after taking the frame. Change the
+            // threshold at that boundary without racing a producer against the pump.
+            provider.OnNextTimestamp = () => policy.Publish(4096, TimeSpan.FromSeconds(30));
+            session.SendPacket(frame);
+            await WaitUntilAsync(() => readTask.IsCompleted || clock.ActiveTimerCount > 0);
+            Ensure(!readTask.IsCompleted && policy.Capture().FlushSizeThreshold == 4096,
+                "the first flush decision must see the update made by the batch clock");
+            Ensure(policy.Publish(1, TimeSpan.FromSeconds(30)), "lower the threshold to release the batch");
+            var read = await readTask.WaitAsync(TimeSpan.FromSeconds(2));
+            Ensure(read.Buffer.Length == ProtocolV2Constants.HeaderBytes + 64, "exactly one frame must be flushed");
+            output.Reader.AdvanceTo(read.Buffer.End);
+        }
+        finally
+        {
+            await session.DisposeAsync();
+            await output.Reader.CompleteAsync();
+            await input.Writer.CompleteAsync();
+        }
+    }
+
+    [Test]
     public async Task ThresholdIncreaseShouldNotFlushAtOldBoundary()
     {
         var clock = new ManualTimeProvider();
@@ -238,7 +276,13 @@ public sealed partial class RpcSessionRuntimeFlushPolicyTests
         private int _timerCount;
         internal int TimerCount => Volatile.Read(ref _timerCount);
         public override long TimestampFrequency => clock.TimestampFrequency;
-        public override long GetTimestamp() => clock.GetTimestamp();
+        internal Action? OnNextTimestamp;
+        public override long GetTimestamp()
+        {
+            Interlocked.Exchange(ref OnNextTimestamp, null)?.Invoke();
+            return clock.GetTimestamp();
+        }
+
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {
             var timer = clock.CreateTimer(callback, state, dueTime, period);

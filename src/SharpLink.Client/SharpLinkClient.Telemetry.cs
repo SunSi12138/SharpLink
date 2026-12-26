@@ -37,7 +37,7 @@ internal sealed partial class SharpLinkClient
             else
             {
                 var attemptMetricIdentity = scope.HasActivity && detailMode == SharpLinkTelemetryDetailMode.Detailed &&
-                    control.TypedInterceptors is null && unaryLifetime is null ? metricIdentity : null;
+                    unaryLifetime is null ? metricIdentity : null;
                 invocation = InvokeConfiguredUnaryAsync(
                     method, request, requestCodec, responseCodec, control, cancellationToken, unaryLifetime,
                     metricIdentity: attemptMetricIdentity);
@@ -47,22 +47,12 @@ internal sealed partial class SharpLinkClient
                 return new(UnaryCompletionObserver<TResponse>.Observe(invocation, scope, this),
                     LogicalOwnershipTransferred: true);
 
-            if (interceptors.Count == 0)
-            {
-                // Only the result type closes the pooled state machine. A collectible result
-                // must not enter the builder's thread-static cache (dotnet/runtime#134983).
-                if (method.HasResponsePayload && !method.IsIdempotent && !typeof(TResponse).IsCollectible)
-                    return new(ObservePooledUnaryAsync(invocation, scope), ConsumeObserverBeforeHandoff: true);
+            // Keep the Activity in its original execution context and consume its
+            // private observer even if the invocation finished during launch.
+            if (interceptors.Count == 0 && method.HasResponsePayload && scope.HasActivity &&
+                unaryLifetime is null && !typeof(TResponse).IsCollectible)
+                return new(ObservePooledUnaryAsync(invocation, scope), ConsumeObserverBeforeHandoff: true);
 
-                if (method.HasResponsePayload && method.IsIdempotent && scope.HasAllActivityData &&
-                    control.TypedInterceptors is null && unaryLifetime is null &&
-                    control.RetryGeneration is { Enabled: true } &&
-                    !ReferenceEquals(control.SiteForDispatch, PreparedBindingSite.Unprepared) &&
-                    !typeof(TResponse).IsCollectible)
-                {
-                    return new(ObservePooledUnaryAsync(invocation, scope), ConsumeObserverBeforeHandoff: true);
-                }
-            }
             return new(ObserveCallAsync(invocation, scope));
         }
         catch (Exception exception)

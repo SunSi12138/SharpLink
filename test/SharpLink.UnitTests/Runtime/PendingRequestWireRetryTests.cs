@@ -130,6 +130,51 @@ public sealed class PendingRequestWireRetryTests
             "the expired request must complete once with the local deadline");
     }
 
+    [Test]
+    public async Task CancellationDuringWireClaimMustNotRetireTheNextAttempt()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var clock = new ClaimClock();
+        using var table = PendingRequestTableTestFixture.Create(1, timeProvider: clock);
+        var observer = new Observer();
+        var operation = table.Rent(Int32Codec.Instance, PendingCallKind.Unary,
+            RpcDeadline.Create(TimeSpan.FromMinutes(1), clock), cancellation.Token, out var first, observer);
+        var payload = Unavailable();
+
+        // Time is sampled under the completion gate. Request cancellation here so
+        // the callback can contend for that gate while the wire response owns it.
+        Task? callbacks = null;
+        clock.OnNextTimestamp = () => callbacks = cancellation.CancelAsync();
+        var dispatch = Task.Run(() => table.DispatchWireUnavailable(first, payload, default, Limit));
+        Check(await dispatch.WaitAsync(TimeSpan.FromSeconds(5)) && cancellation.IsCancellationRequested,
+            "the response already inside the completion gate wins");
+        _ = await operation.AsValueTask();
+        Check(observer.Completions == 1 && observer.Retries == 1 &&
+            observer.Last.Reason == PendingCallCompletionReason.RemoteError && table.ActiveCount == 0,
+            "the first attempt has exactly one terminal notification");
+
+        var final = new Observer { WireRetryIsArmed = false };
+        var next = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, default,
+            CancellationToken.None, out var second, final);
+        await callbacks!.WaitAsync(TimeSpan.FromSeconds(5));
+        Check(table.Contains(second) && final.Completions == 0 && !table.Contains(first),
+            "a delayed cancellation cannot claim the next registration");
+        Check(table.DispatchWireUnavailable(second, payload, default, Limit), "the final response wins its own slot");
+        CheckWireError(await FailureAsync(next));
+        Check(final.Completions == 1 && final.Retries == 0 && table.ActiveCount == 0, "one final notification");
+    }
+
+    private sealed class ClaimClock : TimeProvider
+    {
+        internal Action? OnNextTimestamp;
+
+        public override long GetTimestamp()
+        {
+            Interlocked.Exchange(ref OnNextTimestamp, null)?.Invoke();
+            return base.GetTimestamp();
+        }
+    }
+
     private static ReadOnlySequence<byte> Unavailable()
     {
         var writer = new ArrayBufferWriter<byte>();
