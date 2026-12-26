@@ -639,7 +639,7 @@ internal sealed partial class SharpLinkServer
             writer.EndPacket(token);
             ownsWriter = false;
             await session
-                .SendPacketWithBackpressureAsync(writer, connection.ConnectionToken)
+                .SendPacketWithBackpressureAsync(writer, connection.ConnectionToken, responseRequestId: requestId)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException exception)

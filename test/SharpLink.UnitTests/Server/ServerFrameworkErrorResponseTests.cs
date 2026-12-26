@@ -64,6 +64,69 @@ public partial class SharpLinkServerInvocationTests
     }
 
     [Test]
+    [Arguments(false, false)]
+    [Arguments(true, false)]
+    [Arguments(false, true)]
+    public async Task ResponseTooLargeForNormalQueueSendsOneCapacityError(bool suspend, bool serviceError)
+    {
+        const int size = 30 * 1024;
+        var timeout = TimeSpan.FromSeconds(5);
+        var output = new Pipe();
+        var source = new PayloadCompletionSource();
+        if (serviceError)
+            source.Fail(new SharpLinkException(SharpLinkErrorCode.Internal, new string('x', size)));
+        else if (!suspend)
+            source.Complete();
+        await using var harness = new ServerDispatchHarness(
+            new SynchronouslyRespondingStub(() => source.Task, responseBytes: size),
+            output.Writer, maxSendQueueBytes: 32 * 1024);
+
+        var dispatch = harness.Dispatch(7, ProtocolV2FrameFlags.HasReturn).AsTask();
+        if (suspend)
+            source.Complete();
+        try
+        {
+            await dispatch.WaitAsync(timeout);
+        }
+        finally
+        {
+            // Even the original impossible waiter must be released before harness teardown.
+            if (!dispatch.IsCompleted)
+            {
+                await harness.Session.DisposeAsync().AsTask().WaitAsync(timeout);
+                await dispatch.WaitAsync(timeout);
+            }
+        }
+        Ensure(source.Consumptions == 1 && harness.Session.IsConnected,
+            "the handler must complete once and leave a usable session");
+        await CheckSingleErrorResponseAsync(harness, output.Reader, new(SharpLinkErrorCode.ResourceExhausted,
+            SharpLinkErrorDetails.ResourceExhausted.SendQueueCapacity,
+            "Response exceeds the session send queue capacity.", false));
+    }
+
+    [Test]
+    [Arguments(1024, 65536, 1014, true)]
+    [Arguments(1024, 65536, 1015, false)]
+    [Arguments(1024, 7, 4, false)]
+    [Arguments(16389, 65536, 16379, true)]
+    [Arguments(16390, 65536, 16380, false)]
+    [Arguments(16391, 65536, 16380, true)]
+    public async Task ErrorResponseFitsMessageAndPayloadLimits(
+        int payloadLimit, int messageLimit, int prefixLength, bool fits)
+    {
+        var output = new Pipe();
+        var prefix = new string('x', prefixLength);
+        var error = new SharpLinkException(SharpLinkErrorCode.Internal, 0x7777, prefix + "🙂");
+        await using var harness = new ServerDispatchHarness(
+            new SynchronouslyRespondingStub(() => ValueTask.FromException(error)), output.Writer,
+            maxSendQueueBytes: 32 * 1024, negotiatedMaxFramePayloadBytes: payloadLimit,
+            maxErrorMessageBytes: messageLimit);
+        await harness.Dispatch(7, ProtocolV2FrameFlags.HasReturn).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        await CheckSingleErrorResponseAsync(harness, output.Reader,
+            new(error.Code, error.DetailCode, fits ? error.Message : prefix, !fits));
+    }
+
+    [Test]
     public async Task ServiceResourceErrorPreservesItsOwnDetailAndMessage()
     {
         var output = new Pipe();
@@ -88,9 +151,13 @@ public partial class SharpLinkServerInvocationTests
         {
             var bytes = read.Buffer;
             var limits = harness.Session.RuntimeContext.Protocol;
-            Ensure(ProtocolV2FrameParser.TryReadFrame(ref bytes, limits, out var header, out var payload) &&
-                bytes.IsEmpty && header.RequestId == 7 && header.Type == ProtocolV2FrameType.Response &&
-                header.Flags == ProtocolV2FrameFlags.Error, "expected exactly one error response for this call");
+            var flags = ProtocolV2FrameFlags.Error;
+            if (expected.IsTruncated)
+                flags |= ProtocolV2FrameFlags.Truncated;
+            Ensure(ProtocolV2FrameParser.TryReadFrame(ref bytes, limits, harness.Session.NegotiatedMaxFramePayloadBytes,
+                    out var header, out var payload) && bytes.IsEmpty && header.RequestId == 7 &&
+                header.Type == ProtocolV2FrameType.Response && header.Flags == flags,
+                "expected exactly one bounded error response for this call");
             var error = ProtocolV2PayloadCodec.ReadError(payload, header.Flags, limits.MaxErrorMessageBytes);
             Ensure(error == expected, $"expected {expected}, got {error}");
         }

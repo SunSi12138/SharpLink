@@ -8,6 +8,10 @@ internal sealed partial class RpcSession
     private long _versionInventoryRevision = -1;
     private PendingVersionInventory? _versionInventory;
 
+    internal int VersionInventoryReplyCapacity
+        => ContractBindingWire.GetInventoryCapacity(Math.Min(
+            NegotiatedMaxFramePayloadBytes, GetOrCreatePump().MaxNormalFrameBytes - ProtocolV2Constants.HeaderBytes));
+
     internal bool HasVersionSessionAuthority(VersionSessionAuthority authority)
     {
         lock (_preparedBindingGate)

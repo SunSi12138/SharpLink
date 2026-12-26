@@ -52,6 +52,9 @@ internal sealed partial class RpcSession
         internal bool IsStopRequested => Volatile.Read(ref _stopped) != 0;
         internal bool HasPendingIdleWait => _wakeup.HasPendingIdleWait;
 
+        // Without a progress reserve, an empty queue admits one oversized frame.
+        internal int MaxNormalFrameBytes => _normalQueueLimit == _maxQueuedBytes ? int.MaxValue : _normalQueueLimit;
+
         public SendPump(
             PipeWriter output,
             bool namedPipe,
@@ -208,7 +211,17 @@ internal sealed partial class RpcSession
             try
             {
                 if (!reserved)
+                {
+                    // No capacity pulse can make this frame fit, even on an empty
+                    // queue. The normal oversized exception only applies without
+                    // a progress reserve. Cancellation and stop were checked first.
+                    if (!frame.IsProtocolProgress && frame.Length > MaxNormalFrameBytes)
+                    {
+                        ReturnUnreserved(frame);
+                        return ValueTask.FromResult(SendEnqueueResult.Full);
+                    }
                     return EnqueueWhenFull(frame, cancellationToken);
+                }
 
                 if (Volatile.Read(ref _stopped) == 0 &&
                     (frame.IsProtocolProgress ? _progressQueue : _normalQueue).Writer.TryWrite(frame))
