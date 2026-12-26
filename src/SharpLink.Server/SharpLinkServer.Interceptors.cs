@@ -73,15 +73,23 @@ internal sealed partial class SharpLinkServer
         var typed = CaptureTypedExecutor(in facts, registration, out var execute);
         var isStaticSingleton = registration.TryGetStaticSingleton(
             connection.GeneratedBridge, requestId, out var singleton, context);
-        // Only a prepared static Unary may omit its snapshot. With no context consumer
-        // or observers, pass the original deadline directly to the selected executor.
-        // The caller still owns every completion schedule, including synchronous throws.
-        if (isStaticSingleton && context is null && facts.CanOmitCallContext && !facts.UsesCallContextValue &&
+        // The static payload path can enter its selected executor directly. It
+        // must still hand synchronous failures to the owner of the reply writer.
+        if (isStaticSingleton && methodDescriptor.Kind == RpcMethodKind.Unary &&
+            context is null && facts.CanOmitCallContext && !facts.UsesCallContextValue &&
             typed is null && authentication is null && !SharpLinkTelemetry.ServerCallsEnabled)
         {
-            var entry = deadline.HasValue ? new RpcGeneratedEntryDeadline(deadline, _runtimeContext.TimeProvider) : default;
-            return execute(singleton, connection.GeneratedBridge, in methodDescriptor, requestId, arguments,
-                output, cancellationToken, in entry);
+            var entry = new RpcGeneratedEntryDeadline(deadline, _runtimeContext.TimeProvider);
+            try
+            {
+                return execute(singleton, connection.GeneratedBridge, in methodDescriptor, requestId,
+                    arguments, output, cancellationToken, in entry);
+            }
+            catch (Exception error) when (allowResponseHandoff && output is not null)
+            {
+                handoff.SynchronousFailure = error;
+                return default;
+            }
         }
 
         var invocationMethod = new InvocationMethod(
@@ -637,41 +645,6 @@ internal sealed partial class SharpLinkServer
             context.InterceptorArguments = default;
             context.InterceptorOutput = null;
             context.InterceptorTimeProvider = null;
-        }
-    }
-
-    // The old observer had its own async ExecutionContext boundary. Keep that isolation
-    // when completing a transferred scope: synchronous application Meter callbacks must
-    // not change the context used by response dispatch or exception mapping.
-    internal static void CompleteDeferredServerMetrics(ref SharpLinkTelemetry.CallScope telemetry, Exception? exception = null)
-    {
-        if (!telemetry.IsEnabled)
-            return;
-        var scope = telemetry;
-        telemetry = default;
-        CompleteDeferredServerMetricsInContext(scope, exception).GetAwaiter().GetResult();
-    }
-
-#pragma warning disable CS1998 // Synchronous async entry restores ExecutionContext on exit.
-    private static async ValueTask CompleteDeferredServerMetricsInContext(
-        SharpLinkTelemetry.CallScope telemetry, Exception? exception)
-        => telemetry.Complete(exception);
-#pragma warning restore CS1998
-
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private static async ValueTask ObserveServerCallAsync(
-        ValueTask invocation,
-        SharpLinkTelemetry.CallScope telemetry)
-    {
-        try
-        {
-            await invocation.ConfigureAwait(false);
-            telemetry.Complete();
-        }
-        catch (Exception exception)
-        {
-            telemetry.Complete(exception);
-            throw;
         }
     }
 
