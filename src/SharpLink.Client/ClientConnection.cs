@@ -600,6 +600,9 @@ internal sealed class ClientConnection :
     void IPendingCallOwner.OnProducerCancellationCallbackFailed(Exception exception)
         => _client.ReportProducerCancellationCallbackFailure(exception);
 
+    void IPendingCallOwner.OnDeadlineCompletionFailed(Exception exception)
+        => _client.ReportDeadlineCompletionFailure(exception);
+
     void IPendingCallOwner.OnPendingCallCapacityIdle()
     {
         _client.TryAdvancePlannedSessionRefreshRetirement(this);
@@ -736,6 +739,9 @@ internal sealed partial class SharpLinkClient
 {
     internal void ReportConnectionCancellationCallbackFailure(Exception exception)
         => _logger.LogError(exception, "SharpLink connection cancellation callback failed during teardown.");
+
+    internal void ReportDeadlineCompletionFailure(Exception exception)
+        => _logger.LogError(exception, "SharpLink pending request completion failed during deadline processing.");
 
     internal void ReportProducerCancellationCallbackFailure(Exception exception)
         => _logger.LogError(exception, "SharpLink client-stream producer cancellation callback failed during teardown.");
