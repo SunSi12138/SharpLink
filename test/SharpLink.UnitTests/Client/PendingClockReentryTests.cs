@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.IO.Pipelines;
+using System.Reflection;
 using SharpLink.Client;
 using SharpLink.UnitTests.Runtime;
 
@@ -15,6 +16,8 @@ public sealed class PendingClockReentryTests
     [Arguments("response")]
     [Arguments("complete")]
     [Arguments("transport")]
+    [Arguments("transport-throw")]
+    [Arguments("scan")]
     [Arguments("start")]
     [Arguments("progress")]
     public async Task ClockCancellationCannotTransferDecisionToNextCall(string path)
@@ -40,6 +43,7 @@ public sealed class PendingClockReentryTests
                 throw new InvalidOperationException("Initial frame rejected");
             if (path == "progress" && !table.TryStartInputProducer(id, producer))
                 throw new InvalidOperationException("Producer did not start");
+            var clockFailure = new InvalidOperationException("clock failed after cancellation");
             clock.OnSample = () =>
             {
                 cancellation.Cancel();
@@ -47,6 +51,8 @@ public sealed class PendingClockReentryTests
                     default, default, out nextId);
                 if (nextId == id || !ReferenceEquals(original, PendingRequestTableTestFixture.CaptureSinglePendingCall(table)))
                     throw new InvalidOperationException("Clock did not reuse the original pending object");
+                if (path == "transport-throw")
+                    throw clockFailure;
             };
 
             var payload = new ReadOnlySequence<byte>(new byte[sizeof(int)]);
@@ -56,7 +62,18 @@ public sealed class PendingClockReentryTests
                 case "response": accepted = table.Dispatch(id, ref payload); break;
                 case "complete": accepted = table.TryComplete(id, PendingCallCompletionReason.SendFailure); break;
                 case "transport":
-                    ((IRequestEmissionFailureObserver)table).OnRequestEmissionFailure(id, new IOException());
+                case "transport-throw":
+                    try { ((IRequestEmissionFailureObserver)table).OnRequestEmissionFailure(id, new IOException()); }
+                    catch (Exception error) when (ReferenceEquals(error, clockFailure)) { accepted = true; }
+                    break;
+                case "scan":
+                    // The scan first reads a deadline hint. Reenter only on the
+                    // authoritative sample taken under the completion gate.
+                    clock.Now = deadline.Timestamp;
+                    var reenter = clock.OnSample;
+                    clock.OnSample = () => clock.OnSample = reenter;
+                    typeof(PendingRequestTable).GetMethod("ScanExpiredDeadlines",
+                        BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(table, null);
                     break;
                 case "start": accepted = table.TryStartInputProducer(id, producer); break;
                 case "progress": accepted = table.TryAcceptProducerProgress(id, deadline); break;
@@ -67,7 +84,17 @@ public sealed class PendingClockReentryTests
 
         if (next is null)
             throw new InvalidOperationException("Clock was not sampled");
-        await ExpectCancellation(first, cancellation.Token);
+        if (path == "scan")
+        {
+            try
+            {
+                await first.AsValueTask().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+                throw new InvalidOperationException("Expired request completed successfully");
+            }
+            catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.DeadlineExceeded) { }
+        }
+        else
+            await ExpectCancellation(first, cancellation.Token);
         if (accepted || !table.Contains(nextId) || table.ActiveCount != 1)
             throw new InvalidOperationException($"STALE_CLOCK_DECISION_{path}");
         var replacement = table.RetainInputProducer(nextId) ?? throw new InvalidOperationException("Missing replacement");
@@ -86,7 +113,72 @@ public sealed class PendingClockReentryTests
         await output.Reader.CompleteAsync();
     }
 
-    private static bool Publish(RpcSession session, PendingRequestTable table, long id)
+    [Test]
+    public void StreamDataCannotSurviveClockCancellation()
+    {
+        var clock = new ReentrantClock();
+        using var table = PendingRequestTableTestFixture.Create(1, timeProvider: clock);
+        using var cancellation = new CancellationTokenSource();
+        var id = table.RegisterStream(PendingCallKind.ServerStreaming, new Sink(),
+            RpcDeadline.Create(TimeSpan.FromHours(1), clock), cancellation.Token);
+        var original = PendingRequestTableTestFixture.CaptureSinglePendingCall(table);
+        long nextId = 0;
+        clock.OnSample = () =>
+        {
+            cancellation.Cancel();
+            nextId = table.RegisterStream(PendingCallKind.ServerStreaming, new Sink(), default, default);
+        };
+        var accepted = table.TryAcceptStreamData(id);
+        if (nextId == 0 || nextId == id || !table.Contains(nextId) ||
+            !ReferenceEquals(original, PendingRequestTableTestFixture.CaptureSinglePendingCall(table)))
+            throw new InvalidOperationException("Stream did not recycle the original slot");
+        if (accepted || !table.TryAcceptStreamData(nextId))
+            throw new InvalidOperationException("STALE_CLOCK_DECISION_stream");
+    }
+
+    [Test]
+    public async Task ClockCancellationAloneLeavesWireEmpty()
+    {
+        var clock = new ReentrantClock();
+        await using var client = ClientBuilderTestHelper.Build(
+            new TestClientTransportFactory(), builder => builder.UseTimeProvider(clock));
+        var context = (SharpLinkRuntimeContext)client.RuntimeContext;
+        var input = new Pipe();
+        var output = new Pipe();
+        await using var session = RpcSessionTestFixture.CreateSessionOverTestTransport("clock-cancel",
+            input.Reader, output.Writer, RpcSessionTestFixture.ClientOptions(context), completeHandshake: false);
+        RpcSessionTestFixture.CompleteHandshake(session, ProtocolV2Capabilities.CancellationReason);
+        using var lifetime = new CancellationTokenSource();
+        await using var connection = new ClientConnection(client, session, lifetime, 1, context);
+        using var cancellation = new CancellationTokenSource();
+        var table = connection.PendingCalls;
+        var first = table.Rent(Int32Codec.Instance, PendingCallKind.Unary,
+            RpcDeadline.Create(TimeSpan.FromHours(1), clock), cancellation.Token, out var id);
+        var prepared = PrepareRequest(session, id);
+        clock.OnSample = cancellation.Cancel;
+        var published = Publish(session, table, id, prepared);
+        await ExpectCancellation(first, cancellation.Token);
+        await session.FlushSendQueueAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        long bytes = 0;
+        if (output.Reader.TryRead(out var read))
+        {
+            bytes = read.Buffer.Length;
+            output.Reader.AdvanceTo(read.Buffer.End);
+        }
+        await input.Writer.CompleteAsync();
+        await output.Reader.CompleteAsync();
+        if (published || bytes != 0 || session.QueuedSendBytes != 0 || connection.ActiveCallCount != 0)
+            throw new InvalidOperationException($"STALE_CLOCK_DECISION_cancel_only published={published}, bytes={bytes}");
+    }
+
+    private sealed class Sink : IStreamDispatcher
+    {
+        public ValueTask DispatchAsync(ReadOnlySequence<byte> payload) => ValueTask.CompletedTask;
+        public void Complete(bool isError, string? errorMessage) { }
+        public void Complete(Exception? exception) { }
+    }
+
+    private static IRpcByteBufferWriter PrepareRequest(RpcSession session, long id)
     {
         var writer = session.RentFrameWriter();
         using (writer.BeginPacketScope(ProtocolV2FrameType.Request, ProtocolV2FrameFlags.Cancellable, (ulong)id))
@@ -96,7 +188,13 @@ public sealed class PendingClockReentryTests
             BinaryPrimitives.WriteInt64LittleEndian(prefix[8..], 1);
             writer.Advance(ProtocolV2Constants.RequestPrefixBytes);
         }
-        var frame = session.PrepareOutboundFrame(writer, default);
+        return session.PrepareOutboundFrame(writer, default);
+    }
+
+    private static bool Publish(RpcSession session, PendingRequestTable table, long id,
+        IRpcByteBufferWriter? prepared = null)
+    {
+        var frame = prepared ?? PrepareRequest(session, id);
         if (table.TryPublishRequest(id, session, frame, false, default, table, out _, out var rejection))
             return true;
         if (rejection is not null)
@@ -115,11 +213,12 @@ public sealed class PendingClockReentryTests
     private sealed class ReentrantClock : TimeProvider
     {
         internal Action? OnSample;
+        internal long Now;
 
         public override long GetTimestamp()
         {
             Interlocked.Exchange(ref OnSample, null)?.Invoke();
-            return 0;
+            return Now;
         }
     }
 }
