@@ -171,6 +171,125 @@ public class SendPumpPooledFlushTests
         }
     }
 
+    [Test]
+    public async Task RetiredPooledFlushCompletionShouldNotCancelSubsequentLeaseWhenLateCancelRuns()
+    {
+        using var context = CreateContext();
+        var input = new Pipe();
+        var output = new ControlledFlushWriter(asynchronousContinuations: true);
+        var session = CreateSession(context, input, output);
+        using var cancelEntered = new ManualResetEventSlim();
+        using var allowCancelToContinue = new ManualResetEventSlim();
+        Task? cancelTask = null;
+        try
+        {
+            // Prime one completion in the session cache so we can observe the exact instance.
+            output.Arm();
+            var prime = CreateFrame(progress: false, 100);
+            var primeSent = session.SendPacketAndFlushAsync(prime).AsTask();
+            await output.Registered.WaitAsync(Timeout);
+            output.Succeed();
+            await primeSent.WaitAsync(Timeout);
+
+            var cachedField = typeof(RpcSession).GetField(
+                "_cachedFlushCompletion",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                ?? throw new Exception("cannot find cached flush completion");
+            var leaseA = (PooledFlushCompletion?)cachedField.GetValue(session)
+                ?? throw new Exception("expected primed pooled flush completion");
+            leaseA.BeforeCancelGateForTests = () =>
+            {
+                cancelEntered.Set();
+                if (!allowCancelToContinue.Wait(Timeout))
+                    throw new TimeoutException("Lease A cancellation barrier timed out instead of being released.");
+            };
+
+            // Lease A: register cancelable token, start cancel callback and pause it BEFORE _gate.
+            output.Arm();
+            var frameA = CreateFrame(progress: false, 101);
+            using var ctsA = new CancellationTokenSource();
+            var sentA = session.SendPacketAndFlushAsync(frameA, ctsA.Token).AsTask();
+            await output.Registered.WaitAsync(Timeout);
+
+            cancelTask = Task.Run(() => ctsA.Cancel());
+            Ensure(cancelEntered.Wait(Timeout), "Lease A cancellation callback must enter before flush completes");
+
+            // Physical flush wins before Cancel acquires _gate; Unregister() returns false -> leaseA retires.
+            output.Succeed();
+            await sentA.WaitAsync(Timeout);
+            Ensure(leaseA.IsRetiredForTests,
+                "completion whose Unregister() observed an in-flight cancel callback must retire");
+            Ensure(!ReferenceEquals(cachedField.GetValue(session), leaseA),
+                "retired completion must not be returned to the session cache");
+
+            // Lease B: starts with CancellationToken.None while Lease A's cancel callback is still paused.
+            output.Arm();
+            var frameB = CreateFrame(progress: false, 102);
+            var sentB = session.SendPacketAndFlushAsync(frameB, CancellationToken.None).AsTask();
+            await output.Registered.WaitAsync(Timeout);
+            Ensure(!cancelTask.IsCompleted,
+                "Lease A's cancel callback must still be blocked at the barrier while Lease B is active");
+
+            // Release Lease A's late cancellation callback; it must NOT disturb Lease B.
+            allowCancelToContinue.Set();
+            await cancelTask.WaitAsync(Timeout);
+            Ensure(!sentB.IsCompleted, "Lease A's late cancel callback must not complete or cancel Lease B");
+
+            output.Succeed();
+            await sentB.WaitAsync(Timeout);
+            Ensure(frameA.ReturnCount == 1 && frameB.ReturnCount == 1 && session.QueuedSendBytes == 0,
+                "both leases must finish and return frames cleanly");
+        }
+        finally
+        {
+            allowCancelToContinue.Set();
+            try
+            {
+                if (cancelTask is not null)
+                    await cancelTask.WaitAsync(Timeout);
+            }
+            finally
+            {
+                output.Abort();
+                await session.DisposeAsync().AsTask().WaitAsync(Timeout);
+                await input.Writer.CompleteAsync();
+            }
+        }
+    }
+
+    [Test]
+    public async Task FlushSendQueueAsyncShouldReturnFaultedValueTaskWhenBufferPoolIsDisposed()
+    {
+        using var context = CreateContext();
+        var input = new Pipe();
+        var output = new Pipe();
+        var session = CreateSession(context, input, output.Writer);
+        try
+        {
+            context.Buffers.Dispose();
+            var flushTask = session.FlushSendQueueAsync(CancellationToken.None);
+            Ensure(flushTask.IsFaulted,
+                "FlushSendQueueAsync must return a faulted ValueTask instead of throwing synchronously");
+            var threw = false;
+            try
+            {
+                await flushTask;
+            }
+            catch (ObjectDisposedException)
+            {
+                threw = true;
+            }
+            Ensure(threw, "awaiting the faulted FlushSendQueueAsync ValueTask must observe ObjectDisposedException");
+        }
+        finally
+        {
+            await session.DisposeAsync().AsTask().WaitAsync(Timeout);
+            await input.Writer.CompleteAsync();
+            await output.Writer.CompleteAsync();
+            await output.Reader.CompleteAsync();
+        }
+    }
+
     private static SharpLinkRuntimeContext CreateContext()
         => new SharpLinkRuntimeContextBuilder()
             .Configure(static options => options.PerformanceProfile = SharpLinkPerformanceProfile.LowLatency)

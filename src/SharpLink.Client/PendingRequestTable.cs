@@ -135,6 +135,8 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
             ScanExpiredDeadlines);
     }
 
+    internal Action<long>? BeforePostRegistrationCancelForTests { get; set; }
+
     public int Capacity => _capacity;
 
     internal int ActiveCount => Volatile.Read(ref _activeSlots);
@@ -688,8 +690,8 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                     if (TryInstallInline(call, id))
                     {
                         published = true;
-                        OnRegistered(call);
-                        CompleteRegistrationIfDisposed(call);
+                        OnRegistered(call, id, deadline, cancellationToken);
+                        CompleteRegistrationIfDisposed(id);
                         return true;
                     }
                     call.ReturnUnused();
@@ -720,8 +722,8 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                     if (Interlocked.CompareExchange(ref slots[index], call, null) is null)
                     {
                         published = true;
-                        OnRegistered(call);
-                        CompleteRegistrationIfDisposed(call);
+                        OnRegistered(call, id, deadline, cancellationToken);
+                        CompleteRegistrationIfDisposed(id);
                         return true;
                     }
 
@@ -772,8 +774,8 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                     if (TryInstallInline(call, id))
                     {
                         published = true;
-                        OnRegistered(call);
-                        CompleteRegistrationIfDisposed(call);
+                        OnRegistered(call, id, deadline, cancellationToken);
+                        CompleteRegistrationIfDisposed(id);
                         return true;
                     }
                     call.ReturnUnused();
@@ -803,8 +805,8 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                     if (Interlocked.CompareExchange(ref slots[index], call, null) is null)
                     {
                         published = true;
-                        OnRegistered(call);
-                        CompleteRegistrationIfDisposed(call);
+                        OnRegistered(call, id, deadline, cancellationToken);
+                        CompleteRegistrationIfDisposed(id);
                         return true;
                     }
 
@@ -849,21 +851,30 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
             _owner.OnPendingCallCapacityIdle();
     }
 
-    private void OnRegistered(PendingCall call)
+    private void OnRegistered(
+        PendingCall call,
+        long id,
+        RpcDeadline deadline,
+        CancellationToken cancellationToken)
     {
         SharpLinkTelemetry.AddPendingRequests(1);
         _owner.OnPendingCallRegistered();
         call.MarkRegistered();
-        if (call.Deadline.HasValue)
-            _deadlineScheduler.Observe(call.Deadline);
-        if (call.CancellationToken.IsCancellationRequested)
-            TryComplete(call.Id, PendingCallCompletionReason.UserCancellation);
+        // Do not dereference 'call' after MarkRegistered(): a concurrent completion
+        // may already return 'call' to the pool and reuse it for another request.
+        if (deadline.HasValue)
+            _deadlineScheduler.Observe(deadline);
+        if (cancellationToken.IsCancellationRequested)
+        {
+            BeforePostRegistrationCancelForTests?.Invoke(id);
+            TryComplete(id, PendingCallCompletionReason.UserCancellation);
+        }
     }
 
-    private void CompleteRegistrationIfDisposed(PendingCall call)
+    private void CompleteRegistrationIfDisposed(long id)
     {
         if (Volatile.Read(ref _disposed) != 0)
-            TryComplete(call.Id, PendingCallCompletionReason.ConnectionClosed);
+            TryComplete(id, PendingCallCompletionReason.ConnectionClosed);
     }
 
     private bool TryTakeMatchingCall(

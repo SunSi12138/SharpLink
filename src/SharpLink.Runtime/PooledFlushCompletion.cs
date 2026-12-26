@@ -19,6 +19,17 @@ internal sealed class PooledFlushCompletion : IFrameFlushCompletion, IValueTaskS
     private bool _settled;
     private bool _emissionObserved;
     private bool _resultConsumed;
+    private bool _retired;
+
+    internal Action? BeforeCancelGateForTests { get; set; }
+    internal bool IsRetiredForTests
+    {
+        get
+        {
+            lock (_gate)
+                return _retired;
+        }
+    }
 
     internal PooledFlushCompletion(RpcSession owner) => _owner = owner;
 
@@ -36,20 +47,27 @@ internal sealed class PooledFlushCompletion : IFrameFlushCompletion, IValueTaskS
                     return new ValueTask(this, _core.Version);
                 }
             }
-            registration.Unregister();
+            if (!registration.Unregister())
+            {
+                lock (_gate)
+                    _retired = true;
+            }
         }
         return new ValueTask(this, _core.Version);
     }
 
     internal void AbandonUnaccepted()
     {
+        bool shouldReturn;
         lock (_gate)
         {
             _emissionObserved = true;
             _resultConsumed = true;
             Volatile.Write(ref _settled, true);
+            shouldReturn = !_retired;
         }
-        ResetAndReturn();
+        if (shouldReturn)
+            ResetAndReturn();
     }
 
     void IFrameFlushCompletion.Complete(Exception? exception)
@@ -67,7 +85,7 @@ internal sealed class PooledFlushCompletion : IFrameFlushCompletion, IValueTaskS
                 _registration = default;
                 shouldPublish = true;
             }
-            else if (_resultConsumed)
+            else if (_resultConsumed && !_retired)
             {
                 shouldReturn = true;
             }
@@ -75,7 +93,14 @@ internal sealed class PooledFlushCompletion : IFrameFlushCompletion, IValueTaskS
 
         if (shouldPublish)
         {
-            registration.Unregister();
+            // Unregister() does not wait for an already-started Cancel callback.
+            // If a callback may still be in flight, retire this completion instead
+            // of returning it to the pool so it can never cancel a future lease.
+            if (registration != default && !registration.Unregister())
+            {
+                lock (_gate)
+                    _retired = true;
+            }
             if (exception is null)
                 _core.SetResult(true);
             else
@@ -89,9 +114,11 @@ internal sealed class PooledFlushCompletion : IFrameFlushCompletion, IValueTaskS
 
     private void Cancel(CancellationToken token)
     {
+        BeforeCancelGateForTests?.Invoke();
         CancellationTokenRegistration registration;
         lock (_gate)
         {
+            _retired = true;
             if (_settled)
                 return;
             Volatile.Write(ref _settled, true);
@@ -124,7 +151,7 @@ internal sealed class PooledFlushCompletion : IFrameFlushCompletion, IValueTaskS
             lock (_gate)
             {
                 _resultConsumed = true;
-                shouldReturn = _emissionObserved;
+                shouldReturn = _emissionObserved && !_retired;
             }
             if (shouldReturn)
                 ResetAndReturn();

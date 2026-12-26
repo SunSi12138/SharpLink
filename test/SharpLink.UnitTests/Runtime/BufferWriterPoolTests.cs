@@ -1,3 +1,6 @@
+using System.Linq;
+using SharpLink.Client;
+
 namespace SharpLink.UnitTests.Runtime;
 
 public class BufferWriterPoolTests
@@ -147,6 +150,324 @@ public class BufferWriterPoolTests
         reused.Advance(64);
         Ensure(reused.WrittenCount == 64, "a later unbounded lease must not inherit the prior limit");
         pool.Return(reused);
+    }
+
+    [Test]
+    [Arguments(1)]
+    [Arguments(3)]
+    [Arguments(7)]
+    [Arguments(9)]
+    [Arguments(17)]
+    public void ShardedPoolShouldHonorNonPowerOfTwoCapacityAcrossShards(int maxPooledWriters)
+    {
+        using var pool = CreatePool(options =>
+        {
+            options.InitialCapacity = 32;
+            options.MaxPooledWriters = maxPooledWriters;
+            options.MaxRetainedCapacityBytes = 256;
+        });
+
+        var total = maxPooledWriters + 16;
+        var rented = new IRpcByteBufferWriter[total];
+        var returnedSet = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        for (var i = 0; i < total; i++)
+        {
+            rented[i] = pool.Rent();
+            returnedSet.Add(rented[i]);
+        }
+
+        // Return across dedicated threads so multiple shards participate and total capacity fills.
+        var threads = Enumerable.Range(0, 8).Select(worker => new Thread(() =>
+        {
+            for (var i = worker; i < total; i += 8)
+                pool.Return(rented[i]);
+        })
+        {
+            IsBackground = true
+        }).ToArray();
+        foreach (var t in threads) t.Start();
+        foreach (var t in threads) Ensure(t.Join(TimeSpan.FromSeconds(5)), "return worker timed out");
+
+        var retained = pool.RetainedCountForTests;
+        Ensure(retained > 0 && retained <= maxPooledWriters,
+            $"expected 1 <= retained <= {maxPooledWriters}, observed {retained}");
+
+        // Rent all retained instances back and verify every retained instance came from returnedSet with no duplicates.
+        var active = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        var reRented = new IRpcByteBufferWriter[retained];
+        for (var i = 0; i < retained; i++)
+        {
+            var writer = pool.Rent();
+            Ensure(returnedSet.Contains(writer), "re-rented writer must come from previously returned instances");
+            Ensure(active.Add(writer), "sharded pool returned duplicate active writer instance");
+            Ensure(writer.WrittenCount == 0, "reused writer must start empty");
+            reRented[i] = writer;
+        }
+        Ensure(pool.RetainedCountForTests == 0, "draining all retained instances must empty every shard");
+        foreach (var writer in reRented)
+            pool.Return(writer);
+        pool.Dispose();
+        Ensure(pool.RetainedCountForTests == 0, "Dispose must drain all shards");
+    }
+
+    [Test]
+    public void ShardedPoolShouldStealFromDonorShardWhenLocalShardIsEmpty()
+    {
+        using var pool = CreatePool(options =>
+        {
+            options.InitialCapacity = 32;
+            options.MaxPooledWriters = 16; // 8 shards -> 2 per shard (1 FastSlot + 1 stack slot)
+            options.MaxRetainedCapacityBytes = 256;
+        });
+
+        // Part 1: Return strictly ONE writer on donorShard so it lands ONLY in donorShard.FastSlot
+        // (zero spillover into any other shard). Consumer on any shard != donorShard is guaranteed
+        // to have an empty local shard and MUST steal that exact instance from donorShard.
+        var donorShard = -1;
+        IRpcByteBufferWriter? donorFastWriter = null;
+        var producer = new Thread(() =>
+        {
+            donorShard = Environment.CurrentManagedThreadId & 7;
+            donorFastWriter = pool.Rent();
+            pool.Return(donorFastWriter);
+        })
+        {
+            IsBackground = true
+        };
+        producer.Start();
+        Ensure(producer.Join(TimeSpan.FromSeconds(5)), "producer timed out");
+        Ensure(pool.RetainedCountForTests == 1 && donorFastWriter is not null,
+            $"expected exactly 1 retained writer in donor shard {donorShard}, observed {pool.RetainedCountForTests}");
+
+        IRpcByteBufferWriter? stolen = null;
+        var consumerShard = -1;
+        RunOnDistinctShard(donorShard, shard =>
+        {
+            consumerShard = shard;
+            stolen = pool.Rent();
+        });
+
+        Ensure(consumerShard >= 0 && consumerShard != donorShard && ReferenceEquals(stolen, donorFastWriter),
+            $"consumer on empty shard {consumerShard} must steal exact FastSlot instance from donor shard {donorShard}");
+        Ensure(pool.RetainedCountForTests == 0, "stealing the sole retained writer must leave pool empty");
+
+        // Part 2: Return strictly TWO writers on donorShard (exact per-shard capacity: 1 FastSlot + 1 Stack slot;
+        // still zero spillover to any neighbor shard). Distinct consumer must steal BOTH (FastSlot + Gate stack).
+        IRpcByteBufferWriter? w1 = null;
+        IRpcByteBufferWriter? w2 = null;
+        var producer2 = new Thread(() =>
+        {
+            donorShard = Environment.CurrentManagedThreadId & 7;
+            w1 = pool.Rent();
+            w2 = pool.Rent();
+            pool.Return(w1);
+            pool.Return(w2);
+        })
+        {
+            IsBackground = true
+        };
+        producer2.Start();
+        Ensure(producer2.Join(TimeSpan.FromSeconds(5)), "producer2 timed out");
+        Ensure(pool.RetainedCountForTests == 2,
+            $"expected exactly 2 retained writers in donor shard {donorShard}, observed {pool.RetainedCountForTests}");
+
+        IRpcByteBufferWriter? stolen1 = null;
+        IRpcByteBufferWriter? stolen2 = null;
+        RunOnDistinctShard(donorShard, _ =>
+        {
+            stolen1 = pool.Rent();
+            stolen2 = pool.Rent();
+        });
+
+        var expectedSet = new HashSet<object>(ReferenceEqualityComparer.Instance) { w1!, w2! };
+        Ensure(expectedSet.Contains(stolen1!) && expectedSet.Contains(stolen2!) && !ReferenceEquals(stolen1, stolen2),
+            "consumer on empty shard must steal both donor FastSlot and donor Gate stack items");
+        Ensure(pool.RetainedCountForTests == 0, "stealing both donor items must leave pool empty");
+        pool.Return(stolen1!);
+        pool.Return(stolen2!);
+    }
+
+    private static void RunOnDistinctShard(int excludedShard, Action<int> action)
+    {
+        var keeperThreads = new List<Thread>();
+        using var releaseKeepers = new ManualResetEventSlim();
+        Exception? failure = null;
+        var ran = false;
+        try
+        {
+            for (var attempt = 0; attempt < 32 && !ran; attempt++)
+            {
+                using var checkedShard = new ManualResetEventSlim();
+                var thread = new Thread(() =>
+                {
+                    try
+                    {
+                        var shard = Environment.CurrentManagedThreadId & 7;
+                        if (shard != excludedShard)
+                        {
+                            action(shard);
+                            ran = true;
+                            checkedShard.Set();
+                        }
+                        else
+                        {
+                            checkedShard.Set();
+                            releaseKeepers.Wait(TimeSpan.FromSeconds(5));
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        failure = ex;
+                        checkedShard.Set();
+                    }
+                })
+                {
+                    IsBackground = true
+                };
+                keeperThreads.Add(thread);
+                thread.Start();
+                Ensure(checkedShard.Wait(TimeSpan.FromSeconds(5)), "consumer probe timed out");
+                if (failure is not null)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+            }
+        }
+        finally
+        {
+            releaseKeepers.Set();
+            foreach (var t in keeperThreads)
+                Ensure(t.Join(TimeSpan.FromSeconds(5)), "keeper thread timed out");
+        }
+        Ensure(ran, $"failed to spawn consumer thread outside shard {excludedShard}");
+    }
+
+    [Test]
+    public void ShardedPoolShouldSupportCrossThreadStealingWithoutDoubleRent()
+    {
+        using var pool = CreatePool(options =>
+        {
+            options.InitialCapacity = 32;
+            options.MaxPooledWriters = 32;
+            options.MaxRetainedCapacityBytes = 256;
+        });
+
+        // Populate shards from dedicated producer threads, then steal concurrently from distinct consumer threads.
+        var active = new System.Collections.Concurrent.ConcurrentDictionary<object, int>(
+            ReferenceEqualityComparer.Instance);
+        using var barrier = new Barrier(8);
+        var errors = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
+
+        var threads = Enumerable.Range(0, 8).Select(workerId => new Thread(() =>
+        {
+            try
+            {
+                barrier.SignalAndWait(TimeSpan.FromSeconds(5));
+                for (var iter = 0; iter < 500; iter++)
+                {
+                    var w1 = pool.Rent();
+                    var w2 = pool.Rent();
+                    if (!active.TryAdd(w1, workerId))
+                        throw new InvalidOperationException("double-rent detected for w1");
+                    if (!active.TryAdd(w2, workerId))
+                        throw new InvalidOperationException("double-rent detected for w2");
+
+                    w1.GetSpan(4)[0] = (byte)(workerId + 1);
+                    w1.Advance(4);
+                    w2.GetSpan(4)[0] = (byte)(workerId + 17);
+                    w2.Advance(4);
+
+                    if (w1.WrittenSpan[0] != (byte)(workerId + 1) || w2.WrittenSpan[0] != (byte)(workerId + 17))
+                        throw new InvalidOperationException("writer buffer corrupted during concurrent use");
+
+                    active.TryRemove(w1, out _);
+                    active.TryRemove(w2, out _);
+                    pool.Return(w1);
+                    pool.Return(w2);
+                }
+            }
+            catch (Exception ex)
+            {
+                errors.Enqueue(ex);
+            }
+        })
+        {
+            IsBackground = true
+        }).ToArray();
+
+        foreach (var t in threads) t.Start();
+        foreach (var t in threads) Ensure(t.Join(TimeSpan.FromSeconds(15)), "worker timed out");
+        if (!errors.IsEmpty)
+            throw new AggregateException("Sharded pool concurrent steal errors", errors);
+        Ensure(pool.RetainedCountForTests <= 32,
+            $"retained count exceeded MaxPooledWriters: {pool.RetainedCountForTests}");
+        pool.Dispose();
+        Ensure(pool.RetainedCountForTests == 0, "Dispose must clear all shards after contention");
+    }
+
+    [Test]
+    public async Task PendingRequestTableShardedPoolsShouldSurviveMultiThreadBurstWithoutDoubleRent()
+    {
+        using var table = PendingRequestTableTestFixture.Create(capacity: 8192);
+        var activeOps = new System.Collections.Concurrent.ConcurrentDictionary<object, int>(
+            ReferenceEqualityComparer.Instance);
+        var errors = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
+
+        // Exercise >4096 operations across 8 threads to hit both fast-slots, shard stealing, and the 4096 retention cap.
+        var workers = Enumerable.Range(0, 8).Select(workerId => Task.Run(async () =>
+        {
+            try
+            {
+                var payload = new byte[4];
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(payload, workerId);
+                for (var iter = 0; iter < 600; iter++)
+                {
+                    var op = table.Rent(Int32Codec.Instance, out var id);
+                    if (!activeOps.TryAdd(op, workerId))
+                        throw new InvalidOperationException("double-rent detected in RpcOperationPool");
+                    var seq = new System.Buffers.ReadOnlySequence<byte>(payload);
+                    if (!table.Dispatch(id, ref seq))
+                        throw new InvalidOperationException("expected pending call dispatch to succeed");
+                    // Remove before GetResult(), which returns the operation to RpcOperationPool.
+                    activeOps.TryRemove(op, out _);
+                    var result = await op.AsValueTask().ConfigureAwait(false);
+                    if (result != workerId)
+                        throw new InvalidOperationException($"mismatched result: expected {workerId}, got {result}");
+                }
+            }
+            catch (Exception ex)
+            {
+                errors.Enqueue(ex);
+            }
+        })).ToArray();
+
+        await Task.WhenAll(workers).WaitAsync(TimeSpan.FromSeconds(15));
+        if (!errors.IsEmpty)
+            throw new AggregateException("PendingRequestTable sharded pool burst errors", errors);
+
+        // Also burst >4096 simultaneous rentals to exercise the sharded pool retention cap (4096).
+        const int capBurst = 4200;
+        var burstOps = new RpcRequestOperation<int>[capBurst];
+        var burstIds = new long[capBurst];
+        var burstSet = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        for (var i = 0; i < capBurst; i++)
+        {
+            burstOps[i] = table.Rent(Int32Codec.Instance, out burstIds[i]);
+            Ensure(burstSet.Add(burstOps[i]), "simultaneous burst produced duplicate RpcRequestOperation");
+        }
+        var payloadBytes = new byte[4];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(payloadBytes, 77);
+        for (var i = 0; i < capBurst; i++)
+        {
+            var seq = new System.Buffers.ReadOnlySequence<byte>(payloadBytes);
+            Ensure(table.Dispatch(burstIds[i], ref seq), "burst dispatch should succeed");
+            Ensure(await burstOps[i].AsValueTask().ConfigureAwait(false) == 77, "burst result mismatch");
+        }
+        Ensure(table.ActiveCount == 0, $"expected 0 active pending calls, observed {table.ActiveCount}");
+        var retainedCalls = PendingRequestTable.TotalRetainedPendingCallsForTests;
+        var retainedOps = PendingRequestTable.TotalRetainedOperationsForTests<int>();
+        Ensure(retainedCalls > 0 && retainedCalls <= 4096,
+            $"PendingCall pool retained count must stay bounded within 4096, observed {retainedCalls}");
+        Ensure(retainedOps > 0 && retainedOps <= 4096,
+            $"RpcOperationPool<int> retained count must stay bounded within 4096, observed {retainedOps}");
     }
 
     private static SharpLinkBufferWriterPool CreatePool(Action<BufferWriterPoolOptions> configure)

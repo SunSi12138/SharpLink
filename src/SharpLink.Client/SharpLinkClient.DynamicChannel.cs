@@ -205,6 +205,14 @@ internal static class SharpLinkModuleRpcChannel
             throw new InvalidOperationException("A logical RPC stream can only be enumerated once.");
     }
 
+#pragma warning disable CS1998 // Cold cancellation path preserves original OperationCanceledException instance and token.
+    private static async ValueTask<bool> CanceledMoveNext(OperationCanceledException canceled)
+    {
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(canceled).Throw();
+        return false;
+    }
+#pragma warning restore CS1998
+
     private sealed class StaticServerStreamingInvocation<TRequest, TResponse>(
         SharpLinkClient inner, RpcMethodDescriptor method, TRequest request,
         IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
@@ -229,14 +237,42 @@ internal static class SharpLinkModuleRpcChannel
         public ValueTask<bool> MoveNextAsync()
         {
             if (_enumerator is { } enumerator)
-                return enumerator.MoveNextAsync();
+            {
+                try { return enumerator.MoveNextAsync(); }
+                catch (OperationCanceledException canceled) { return CanceledMoveNext(canceled); }
+                catch (Exception exception) { return ValueTask.FromException<bool>(exception); }
+            }
 
-            SharpLinkClient.EnsureLogicalCallProgress(control);
-            var stream = inner.InvokeServerStreamingResolved(method, request, requestCodec, responseCodec,
-                interceptors, control, callCancellation, metricIdentity);
-            enumerator = stream.GetAsyncEnumerator(_enumerationCancellation);
-            _enumerator = enumerator;
-            return enumerator.MoveNextAsync();
+            // Always isolate initial stream start/enumeration in a copy-on-write ExecutionContext
+            // (0 heap allocation when synchronous) so dynamic ActivityListener attachment between
+            // progress checks and StartClientCall can never leak Activity.Current into the caller.
+            return StartInitialMoveNextIsolated().Result;
+        }
+
+#pragma warning disable CS1998 // Deliberately synchronous async-method entry boundary for ExecutionContext isolation.
+        private async ValueTask<ValueTask<bool>> StartInitialMoveNextIsolated()
+            => StartInitialMoveNextCore();
+#pragma warning restore CS1998
+
+        private ValueTask<bool> StartInitialMoveNextCore()
+        {
+            try
+            {
+                SharpLinkClient.EnsureLogicalCallProgress(control);
+                var stream = inner.InvokeServerStreamingResolved(method, request, requestCodec, responseCodec,
+                    interceptors, control, callCancellation, metricIdentity);
+                var enumerator = stream.GetAsyncEnumerator(_enumerationCancellation);
+                _enumerator = enumerator;
+                return enumerator.MoveNextAsync();
+            }
+            catch (OperationCanceledException canceled)
+            {
+                return CanceledMoveNext(canceled);
+            }
+            catch (Exception exception)
+            {
+                return ValueTask.FromException<bool>(exception);
+            }
         }
 
         public ValueTask DisposeAsync()
@@ -314,27 +350,57 @@ internal static class SharpLinkModuleRpcChannel
         {
             var enumerator = _enumerator;
             if (enumerator is null)
+                return StartInitialMoveNextIsolated().Result;
+
+            return MoveNextWithEnumerator(enumerator);
+        }
+
+#pragma warning disable CS1998 // Deliberately synchronous async-method entry boundary for ExecutionContext isolation.
+        private async ValueTask<ValueTask<bool>> StartInitialMoveNextIsolated()
+            => StartInitialMoveNextCore();
+#pragma warning restore CS1998
+
+        private ValueTask<bool> StartInitialMoveNextCore()
+        {
+            IAsyncEnumerator<TResponse> enumerator;
+            try
             {
                 SharpLinkClient.EnsureLogicalCallProgress(control);
                 var stream = inner.BeginDuplexStreamingResolved(
                     method, request, requestCodec, responseCodec, streams, interceptors,
                     control, callCancellation, metricIdentity);
                 _ownsLogicalCall = true;
-                try
-                {
-                    enumerator = stream.GetAsyncEnumerator(_enumerationCancellation);
-                    _enumerator = enumerator;
-                }
-                catch
-                {
-                    ReleaseLogicalCall(ref _ownsLogicalCall);
-                    throw;
-                }
+                enumerator = stream.GetAsyncEnumerator(_enumerationCancellation);
+                _enumerator = enumerator;
+            }
+            catch (OperationCanceledException canceled)
+            {
+                ReleaseLogicalCall(ref _ownsLogicalCall);
+                return CanceledMoveNext(canceled);
+            }
+            catch (Exception exception)
+            {
+                ReleaseLogicalCall(ref _ownsLogicalCall);
+                return ValueTask.FromException<bool>(exception);
             }
 
+            return MoveNextWithEnumerator(enumerator);
+        }
+
+        private ValueTask<bool> MoveNextWithEnumerator(IAsyncEnumerator<TResponse> enumerator)
+        {
             ValueTask<bool> move;
             try { move = enumerator.MoveNextAsync(); }
-            catch { ReleaseLogicalCall(ref _ownsLogicalCall); throw; }
+            catch (OperationCanceledException canceled)
+            {
+                ReleaseLogicalCall(ref _ownsLogicalCall);
+                return CanceledMoveNext(canceled);
+            }
+            catch (Exception exception)
+            {
+                ReleaseLogicalCall(ref _ownsLogicalCall);
+                return ValueTask.FromException<bool>(exception);
+            }
             if (move.IsCompletedSuccessfully)
             {
                 var hasNext = move.Result;

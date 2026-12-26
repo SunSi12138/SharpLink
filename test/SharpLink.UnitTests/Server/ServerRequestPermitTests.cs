@@ -482,6 +482,186 @@ public class ServerRequestPermitTests
         }
     }
 
+    [Test]
+    public async Task ReleaseDecodeResourcesShouldSerializeWithConcurrentDisposeBeforePoolReuse()
+    {
+        await using var server = CreateDispatchPermitServer(capacity: 2);
+        await using var session = CreateSession("decode-release-dispose-race");
+        var (connection, admission) = CreateDispatchPermitConnection(server, session, capacity: 2);
+        using var enteredDetach = new ManualResetEventSlim();
+        using var allowFinishDetach = new ManualResetEventSlim();
+        Task? releaseTask = null;
+        Task? disposeTask = null;
+        try
+        {
+            var resultA = admission.TryReserveDispatchCall(
+                connection, mayDecode: true, reusePlainPermit: true, out var permitA);
+            Ensure(resultA == ServerCallAdmissionResult.Acquired && UsesPlainSlot(permitA),
+                "Generation A pooled decode permit acquired");
+            Ensure(permitA.TryAcquireDecodePermit(64, out var decodeA) && decodeA is not null,
+                "Generation A decode permit acquired");
+            Ensure(decodeA!.TryReserveDecodedBytes(256), "Generation A decoded bytes reserved");
+
+            var ownerField = typeof(ServerDispatchPermit).GetField(
+                "_owner", BindingFlags.Instance | BindingFlags.NonPublic)
+                ?? throw new Exception("cannot find dispatch permit owner");
+            var gateField = typeof(ServerRequestPermit).GetField(
+                "_resourceGate", BindingFlags.Instance | BindingFlags.NonPublic)
+                ?? throw new Exception("cannot find permit resource gate");
+            var rawPermit = (ServerRequestPermit)ownerField.GetValue(permitA)!;
+            var resourceGate = (Lock)gateField.GetValue(rawPermit)!;
+            var lockHeldDuringDecodeDispose = false;
+            rawPermit.BeforeDisposeDetachedDecodePermitForTests = () =>
+            {
+                lockHeldDuringDecodeDispose = resourceGate.IsHeldByCurrentThread;
+                enteredDetach.Set();
+                if (!allowFinishDetach.Wait(TimeSpan.FromSeconds(5)))
+                    throw new TimeoutException("Decode dispose barrier timed out instead of being released.");
+            };
+
+            releaseTask = Task.Run(() => permitA.ReleaseDecodeResources());
+            Ensure(enteredDetach.Wait(TimeSpan.FromSeconds(5)),
+                "ReleaseDecodeResources must reach decode permit dispose point");
+            Ensure(lockHeldDuringDecodeDispose,
+                "_resourceGate must be held by ReleaseDecodeResources while disposing the embedded ServerDecodePermit");
+
+            using var disposeStarting = new ManualResetEventSlim();
+            var disposeFinished = 0;
+            disposeTask = Task.Run(() =>
+            {
+                disposeStarting.Set();
+                permitA.Dispose();
+                Volatile.Write(ref disposeFinished, 1);
+            });
+
+            Ensure(disposeStarting.Wait(TimeSpan.FromSeconds(5)),
+                "concurrent Dispose thread must reach the Dispose call boundary");
+            // Wait briefly for the Dispose thread to attempt entering _resourceGate;
+            // it must remain blocked because ReleaseDecodeResources holds _resourceGate.
+            await Task.Delay(50);
+            Ensure(Volatile.Read(ref disposeFinished) == 0 && !disposeTask.IsCompleted,
+                "concurrent Dispose must not return or recycle permit while ReleaseDecodeResources is still disposing embedded decode permit");
+            Ensure(server.ActiveCallCountForDiagnostics == 1,
+                "Generation A must retain capacity until decode permit disposal completes");
+
+            allowFinishDetach.Set();
+            await Task.WhenAll(releaseTask, disposeTask).WaitAsync(TimeSpan.FromSeconds(5));
+            rawPermit.BeforeDisposeDetachedDecodePermitForTests = null;
+
+            Ensure(server.ActiveCallCountForDiagnostics == 0 &&
+                   server.ActiveDecodeCountForDiagnostics == 0 &&
+                   server.RetainedCompressedBytesForDiagnostics == 0 &&
+                   server.DecodedBytesInFlightForDiagnostics == 0,
+                "all Generation A resources must be released cleanly");
+
+            // Generation B must reuse the pooled permit and embedded ServerDecodePermit cleanly.
+            var resultB = admission.TryReserveDispatchCall(
+                connection, mayDecode: true, reusePlainPermit: true, out var permitB);
+            Ensure(resultB == ServerCallAdmissionResult.Acquired &&
+                   ReferenceEquals(ownerField.GetValue(permitB), rawPermit),
+                "Generation B should reuse the pooled permit");
+            Ensure(permitB.TryAcquireDecodePermit(48, out var decodeB) &&
+                   ReferenceEquals(decodeB, decodeA),
+                "Generation B should reuse the embedded ServerDecodePermit");
+            Ensure(decodeB!.TryReserveDecodedBytes(192), "Generation B decoded bytes reserved");
+            decodeB.CompleteDecode();
+            permitB.Activate();
+            permitB.Dispose();
+
+            Ensure(server.ActiveCallCountForDiagnostics == 0 &&
+                   server.ActiveDecodeCountForDiagnostics == 0 &&
+                   server.RetainedCompressedBytesForDiagnostics == 0 &&
+                   server.DecodedBytesInFlightForDiagnostics == 0,
+                "all Generation B resources must return to zero");
+        }
+        finally
+        {
+            allowFinishDetach.Set();
+            try
+            {
+                try
+                {
+                    if (releaseTask is not null)
+                        await releaseTask.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                finally
+                {
+                    if (disposeTask is not null)
+                        await disposeTask.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+            }
+            finally
+            {
+                SetServerState(server, 3);
+                await connection.CloseAsync();
+                await connection.ServiceCleanupTask;
+            }
+        }
+    }
+
+    [Test]
+    public void TryConsumeCompletedDispatchShouldConsumePooledCompletedSourceOnce()
+    {
+        var completedSource = new CountingVoidValueTaskSource();
+        completedSource.SetResult();
+        Ensure(SharpLinkServer.TryConsumeCompletedDispatch(completedSource.AsValueTask()),
+            "completed pooled ValueTask must be consumed synchronously");
+        Ensure(completedSource.GetResultCount == 1,
+            "completed pooled ValueTask must invoke GetResult exactly once");
+
+        Ensure(SharpLinkServer.TryConsumeCompletedDispatch(ValueTask.CompletedTask),
+            "default completed ValueTask must return true");
+
+        var pendingSource = new CountingVoidValueTaskSource();
+        Ensure(!SharpLinkServer.TryConsumeCompletedDispatch(pendingSource.AsValueTask()),
+            "pending ValueTask must return false so caller awaits it");
+        Ensure(pendingSource.GetResultCount == 0,
+            "pending ValueTask must not invoke GetResult");
+
+        var faultedSource = new CountingVoidValueTaskSource();
+        faultedSource.SetException(new InvalidOperationException("dispatch failed"));
+        Ensure(!SharpLinkServer.TryConsumeCompletedDispatch(faultedSource.AsValueTask()),
+            "faulted ValueTask must return false so caller awaits and observes the exception");
+        Ensure(faultedSource.GetResultCount == 0,
+            "faulted ValueTask must not be consumed by TryConsumeCompletedDispatch");
+        try
+        {
+            faultedSource.AsValueTask().GetAwaiter().GetResult();
+            throw new Exception("expected faulted dispatch exception");
+        }
+        catch (InvalidOperationException)
+        {
+        }
+        Ensure(faultedSource.GetResultCount == 1, "awaiting faulted source must consume it once");
+    }
+
+    private sealed class CountingVoidValueTaskSource : System.Threading.Tasks.Sources.IValueTaskSource
+    {
+        private System.Threading.Tasks.Sources.ManualResetValueTaskSourceCore<bool> _core;
+        private int _getResultCount;
+
+        internal int GetResultCount => Volatile.Read(ref _getResultCount);
+        internal void SetResult() => _core.SetResult(true);
+        internal void SetException(Exception error) => _core.SetException(error);
+        internal ValueTask AsValueTask() => new(this, _core.Version);
+
+        public void GetResult(short token)
+        {
+            Interlocked.Increment(ref _getResultCount);
+            _ = _core.GetResult(token);
+        }
+
+        public System.Threading.Tasks.Sources.ValueTaskSourceStatus GetStatus(short token)
+            => _core.GetStatus(token);
+
+        public void OnCompleted(
+            Action<object?> continuation,
+            object? state,
+            short token,
+            System.Threading.Tasks.Sources.ValueTaskSourceOnCompletedFlags flags)
+            => _core.OnCompleted(continuation, state, token, flags);
+    }
+
     private static SharpLinkServer CreateDispatchPermitServer(int capacity = 2)
         => (SharpLinkServer)SharpLinkServerBuilder.Create()
             .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
