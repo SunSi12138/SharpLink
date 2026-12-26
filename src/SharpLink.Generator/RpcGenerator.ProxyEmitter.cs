@@ -337,6 +337,7 @@ public partial class RpcGenerator
         {
             var parameter = complex[index];
             sb.AppendLine($"        var lengthOffset_{index} = rpcWriter.WrittenCount;");
+            sb.AppendLine("        writer.GetSpan(sizeof(int));");
             sb.AppendLine("        writer.Advance(sizeof(int));");
             sb.AppendLine($"        var start_{index} = rpcWriter.WrittenCount;");
             sb.AppendLine($"        __codec_{parameter.Name}.Serialize(value.{WireMember(parameter)}!, writer);");
