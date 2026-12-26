@@ -73,7 +73,7 @@ public partial class RpcAnalyzerTests
                 .Where(access => access.Expression is IdentifierNameSyntax name &&
                     name.Identifier.ValueText == span.Identifier.ValueText)
                 .Select(access => access.ArgumentList.Arguments.Single().Expression is LiteralExpressionSyntax
-                    { Token.Value: int offset } ? offset : -1);
+                { Token.Value: int offset } ? offset : -1);
             Ensure(offsets.SequenceEqual(expectedOffsets), $"{method} must use packed constant offsets");
         }
 
