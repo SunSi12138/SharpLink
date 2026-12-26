@@ -260,17 +260,6 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
     private static string GetProjectOutputDirectory(string projectName)
     {
-        var directory = new DirectoryInfo(AppContext.BaseDirectory);
-        while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "Sharplink.slnx")))
-            directory = directory.Parent;
-        if (directory is null)
-            throw new DirectoryNotFoundException("SharpLink workspace root was not found.");
-        return Path.Combine(
-            directory.FullName,
-            "test",
-            projectName,
-            "bin",
-            "Release",
-            "net10.0");
+        return BuildPaths.Output(projectName);
     }
 }

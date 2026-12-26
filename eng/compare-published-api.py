@@ -198,7 +198,7 @@ def main():
     parser.add_argument("--current-commit", required=True, help="Full source SHA embedded in candidate nuspecs")
     parser.add_argument("--output", type=Path, required=True, help="New report directory (must not exist)")
     options = parser.parse_args()
-    tool = ROOT / "eng/SharpLink.PublicApi/bin/Release/net10.0/SharpLink.PublicApi.dll"
+    tool = reviewed["build_dir"](ROOT, "eng/SharpLink.PublicApi") / "SharpLink.PublicApi.dll"
     compare(options.packages, options.output.resolve(), options.version, options.current_commit, tool)
 
 

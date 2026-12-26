@@ -5,9 +5,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 
+build_dir = runpy.run_path(str(Path(__file__).resolve().parents[1] / "build_layout.py"))["build_dir"]
 HERE = Path(__file__).resolve().parent
 
 
@@ -81,7 +83,7 @@ def main():
         result = command(build, root, target / "runtime-build.log")
         if result["exitCode"] != 0:
             raise RuntimeError(f"{side} runtime build failed; see {target}")
-        runtime_dir = root / "src/SharpLink.Runtime/bin/Release/net10.0"
+        runtime_dir = build_dir(root, "src/SharpLink.Runtime")
         result = command(["dotnet", "build", str(HERE / "BackpressureOwnershipProbes.csproj"), *common,
                           "--artifacts-path", str(target / "build"), "--output", str(target / "bin"),
                           f"-p:RuntimeDir={runtime_dir}"], roots["candidate"], target / "probe-build.log")

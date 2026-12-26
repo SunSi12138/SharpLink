@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import zipfile
 
+build_dir = runpy.run_path(str(Path(__file__).with_name("build_layout.py")))["build_dir"]
 PACKAGES = (
     "SharpLink.Abstractions",
     "SharpLink.Runtime",
@@ -76,7 +77,8 @@ def archive_build(root, packages, version, commit, output):
             validate_layout(package, archive.namelist())
             for name, tfm, asset in shipped_assets(package):
                 relative = build_path(name, tfm)
-                binary = root.resolve() / relative
+                # Keep evidence paths stable when reading relocated build products.
+                binary = build_dir(root.resolve(), f"src/{name}", tfm=tfm) / relative.name
                 if binary.resolve(strict=True) != binary or not binary.is_file():
                     raise ValueError(f"Expected a regular build output at {relative}")
                 data = binary.read_bytes()
@@ -129,7 +131,7 @@ def audit_packages(options, emitter, temporary, pairs, manifest):
     rows = json.loads(subprocess.check_output(["dotnet", str(emitter), "--metadata",
                                                *(path for _, _, _, path in entries)]))
     for row, (name, tfm, asset, path) in zip(rows, entries, strict=True):
-        binary = options.build_root / build_path(name, tfm)
+        binary = build_dir(options.build_root, f"src/{name}", tfm=tfm) / f"{name}.dll"
         build_hash = hashlib.sha256(binary.read_bytes()).hexdigest()
         inventory = None
         if tfm in FRAMEWORKS:
@@ -227,7 +229,7 @@ def main():
     options.output.mkdir(parents=True, exist_ok=not options.audit_hashes)
     (options.output / "public-api.diff").unlink(missing_ok=True)
 
-    emitter = root / "eng/SharpLink.PublicApi/bin/Release/net10.0/SharpLink.PublicApi.dll"
+    emitter = build_dir(root, "eng/SharpLink.PublicApi") / "SharpLink.PublicApi.dll"
     inventories = {}
     with tempfile.TemporaryDirectory(prefix="sharplink-public-api-") as directory:
         temporary = Path(directory)

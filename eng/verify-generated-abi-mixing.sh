@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# These isolated fixtures compare the original project-local layout, including obj.
+unset SharpLinkBuildRoot
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ARTIFACT_ROOT="$ROOT/artifacts/generated-abi-mixing"
 CONFIG="$ARTIFACT_ROOT/NuGet.config"

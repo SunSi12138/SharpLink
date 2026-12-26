@@ -13,15 +13,16 @@ import os
 from pathlib import Path
 import re
 import shutil
+import runpy
 import subprocess
 import time
 import traceback
 
 
+build_dir = runpy.run_path(str(Path(__file__).resolve().parents[1] / "build_layout.py"))["build_dir"]
 BASELINE = "f8ba89121c87a6410a0139c44d7db30eab877f41"
 PROJECT = "test/SharpLink.UnitTests/SharpLink.UnitTests.csproj"
 TEST = "test/SharpLink.UnitTests/Runtime/GeneratedStreamSnapshotOwnershipTests.cs"
-BIN = "test/SharpLink.UnitTests/bin/Release/net10.0"
 FOCUSED_FILTER = "/*/*/GeneratedStreamSnapshotOwnershipTests/*"
 FOCUSED_COUNT = 2
 FULL_COUNT = 2524  # Linux candidate suite; focused controls unchanged.
@@ -40,7 +41,7 @@ def digest(path):
 
 
 def binary_hashes(work):
-    root = work / BIN
+    root = build_dir(work, PROJECT)
     return {str(path.relative_to(root)): digest(path) for path in sorted(root.rglob("*"))
             if path.is_file() and path.suffix in (".dll", ".pdb", ".json")
             and "TestResults" not in path.relative_to(root).parts}
@@ -209,7 +210,7 @@ def main():
                 name = arm + "-" + suffix
                 if binary_hashes(work) != hashes:
                     raise RuntimeError("Compiled binaries changed before " + name)
-                reports = work / BIN / "TestResults"
+                reports = build_dir(work, PROJECT) / "TestResults"
                 if reports.exists():
                     shutil.rmtree(reports)  # Prior run's reports are already archived.
                 command = ["dotnet", "test", "--project", PROJECT, "-c", "Release", "--no-build"]

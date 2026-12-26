@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# These isolated fixtures compare the original project-local layout, including obj.
+unset SharpLinkBuildRoot
+
 if (( $# < 2 || $# > 3 )) || [[ ${3:-} != "" && ${3:-} != --smoke && ${3:-} != --prepare-only ]]; then
   echo "Usage: DOTNET10=/path/to/dotnet DOTNET11=/path/to/dotnet $0 SOURCE_REF NEW_OUTPUT_DIR [--smoke|--prepare-only]" >&2
   exit 2

@@ -8,12 +8,14 @@ import json
 import os
 from pathlib import Path
 import platform
+import runpy
 import subprocess
 import sys
 
+build_dir = runpy.run_path(str(Path(__file__).with_name("build_layout.py")))["build_dir"]
 TOOL_ROOT = Path(__file__).resolve().parent.parent
 TOOL_PROJECT = TOOL_ROOT / "eng/SharpLink.ApiInventory/SharpLink.ApiInventory.csproj"
-TOOL = TOOL_PROJECT.parent / "bin/Release/net10.0/SharpLink.ApiInventory.dll"
+TOOL = build_dir(TOOL_ROOT, TOOL_PROJECT.relative_to(TOOL_ROOT)) / "SharpLink.ApiInventory.dll"
 
 
 def digest(data):

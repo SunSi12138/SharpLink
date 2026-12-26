@@ -8,7 +8,8 @@ dotnet tool install dotnet-dump --version 10.0.745401 --tool-path $tools
 if ($LASTEXITCODE -ne 0) { throw 'Could not install the dump collector.' }
 dotnet build (Join-Path $root 'test/SharpLink.ChaosTests') -c Release -v minimal
 if ($LASTEXITCODE -ne 0) { throw 'Chaos build failed.' }
-$dll = Join-Path $root 'test/SharpLink.ChaosTests/bin/Release/net10.0/SharpLink.ChaosTests.dll'
+$dll = dotnet msbuild (Join-Path $root 'test/SharpLink.ChaosTests/SharpLink.ChaosTests.csproj') -nologo -p:Configuration=Release -getProperty:TargetPath
+if ($LASTEXITCODE -ne 0) { throw 'Chaos output lookup failed.' }
 $report = Join-Path $output 'release-smoke.json'
 $dump = Join-Path $output 'release-smoke.dmp'
 $collector = Join-Path $tools 'dotnet-dump.exe'

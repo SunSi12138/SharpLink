@@ -140,18 +140,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
         private static string GetPluginOutputDirectory(bool replacement)
         {
-            var directory = new DirectoryInfo(AppContext.BaseDirectory);
-            while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "Sharplink.slnx")))
-                directory = directory.Parent;
-            if (directory is null)
-                throw new DirectoryNotFoundException("SharpLink workspace root was not found.");
-            return Path.Combine(
-                directory.FullName,
-                "test",
-                replacement ? "SharpLink.ReplacementServices" : "SharpLink.DynamicServices",
-                "bin",
-                "Release",
-                "net10.0");
+            return BuildPaths.Output(replacement ? "SharpLink.ReplacementServices" : "SharpLink.DynamicServices");
         }
     }
 

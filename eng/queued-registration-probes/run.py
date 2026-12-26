@@ -6,8 +6,10 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 
+build_dir = runpy.run_path(str(Path(__file__).resolve().parents[1] / "build_layout.py"))["build_dir"]
 PARSER = argparse.ArgumentParser(description=__doc__)
 PARSER.add_argument('--baseline', type=Path, required=True)
 PARSER.add_argument('--candidate', type=Path, required=True)
@@ -49,9 +51,9 @@ for arm, checkout in [('baseline', ARGS.baseline.resolve()), ('candidate', ARGS.
     dirty = subprocess.check_output(['git', 'status', '--porcelain'], cwd=checkout, text=True)
     run(['dotnet', 'build', 'test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj',
          '-c', 'Release', '-m:1', '-p:UseSharedCompilation=false'], checkout, dest / 'build.txt')
-    binary = checkout / 'test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll'
+    binary = build_dir(checkout, 'test/SharpLink.Benchmarks') / 'SharpLink.Benchmarks.dll'
     server = binary.with_name('SharpLink.Server.dll')
-    run([ARGS.runtime, str(PROBE / 'layout/bin/Release/net10.0/LayoutProbe.dll'), str(server)],
+    run([ARGS.runtime, str(build_dir(PROBE.parents[1], 'eng/queued-registration-probes/layout/LayoutProbe.csproj') / 'LayoutProbe.dll'), str(server)],
         checkout, dest / 'layout.json')
     rows = []
     modes = [('fullopts', 1000, {'DOTNET_TieredCompilation': '0'}),

@@ -142,6 +142,9 @@ record_binary() {
   local runtime="$1" project="$2" binary="$3"
   local key="$runtime-$(basename "$project")"
   if [[ -n "${SHARPLINK_MATRIX_PROVENANCE:-}" && "$RECORDED_BINARIES" != *",$key,"* ]]; then
+    if [[ "$runtime" == "jit" ]]; then
+      binary="$(python3 "$SCRIPT_ROOT/eng/build_layout.py" bin "$project" --checkout "$ROOT")/$(basename "$project").dll"
+    fi
     python3 "$SCRIPT_ROOT/eng/performance-matrix.py" capture \
       --output "$SHARPLINK_MATRIX_PROVENANCE" --runtime "$runtime" \
       --project "$(basename "$project")" --binary "$binary" --root "$ROOT"
@@ -155,7 +158,7 @@ run_project() {
   shift 2
   set -- "$@" --maximum-recorded-operations "$MAXIMUM_RECORDED_OPERATIONS"
   if [[ "$runtime" == "jit" ]]; then
-    record_binary "$runtime" "$project" "$ROOT/$project/bin/Release/net10.0/$(basename "$project").dll"
+    record_binary "$runtime" "$project" ""
     dotnet run -c Release --no-build --project "$project" -- "$@"
     return
   fi

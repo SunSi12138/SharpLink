@@ -7,14 +7,15 @@ import os
 from pathlib import Path
 import re
 import shutil
+import runpy
 import subprocess
 import sys
 
+build_dir = runpy.run_path(str(Path(__file__).resolve().parents[1] / "build_layout.py"))["build_dir"]
 RUNTIME = 'src/SharpLink.Runtime/Transport/SharedMemoryTransport.cs'
 FIXTURE = 'test/SharpLink.IntegrationTests/SharedMemoryTransportConnectionIntegrationTests.ProcessAndHandshake.cs'
 DIAGNOSTIC = 'test/SharpLink.IntegrationTests/SharedMemoryHandshakeBacklogDiagnosticTests.cs'
 PROJECT = 'test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj'
-BIN = 'test/SharpLink.IntegrationTests/bin/Release/net10.0'
 FILTER = '/*/*/SharedMemoryTransportConnectionIntegrationTests/SharedMemoryHandshakeShouldRejectMismatchedAcknowledgementNonceAndCleanMapping'
 MODES = ('positive', 'remove-nonce-check', 'block-rearm')
 
@@ -176,16 +177,17 @@ def main():
             patch = subprocess.check_output(['git', 'diff', '--binary'], cwd=work)
             (out / (mode + '.patch')).write_bytes(patch)
             run(mode + '-build', ['dotnet', 'build', PROJECT, '-c', 'Release', '-m:1', '-nr:false', '-p:UseSharedCompilation=false'], work)
-            binaries = {str(p.relative_to(work / BIN)): hashlib.sha256(p.read_bytes()).hexdigest()
-                        for p in sorted((work / BIN).rglob('*')) if p.is_file() and p.suffix in ('.dll', '.json', '.pdb') and 'TestResults' not in p.parts}
+            bin_dir = build_dir(work, PROJECT)
+            binaries = {str(p.relative_to(bin_dir)): hashlib.sha256(p.read_bytes()).hexdigest()
+                        for p in sorted((bin_dir).rglob('*')) if p.is_file() and p.suffix in ('.dll', '.json', '.pdb') and 'TestResults' not in p.parts}
             (out / (mode + '-binaries.json')).write_text(json.dumps(binaries, indent=2) + '\n')
             cases = [('fixture', FILTER, 1, 0 if mode == 'positive' else 1)]
             if mode == 'positive':
                 cases.insert(0, ('gated-window', '/*/*/SharedMemoryHandshakeBacklogDiagnosticTests/*', 2, 0))
             for case, filter_, total, failed in cases:
                 label = mode + '-' + case
-                text = run(label, ['dotnet', BIN + '/SharpLink.IntegrationTests.dll', '--treenode-filter', filter_],
-                           work, 2 if failed else 0, reports=work / BIN / 'TestResults')
+                text = run(label, ['dotnet', str(bin_dir / 'SharpLink.IntegrationTests.dll'), '--treenode-filter', filter_],
+                           work, 2 if failed else 0, reports=bin_dir / 'TestResults')
                 inspect(text, total, failed)
                 reports = list((out / (label + '-TestResults')).glob('*.tunit-report.json'))
                 if len(reports) != 1:
