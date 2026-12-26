@@ -142,6 +142,97 @@ public sealed class SharpLinkClientRetryOutcomeReuseTests
             "observer reuse must not carry a previous admission lease");
     }
 
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task BuiltinRetryShouldOnlyArmTheNonfinalAttempt(bool withAdmission)
+    {
+        var transport = new TestClientTransportFactory();
+        var admission = new RecordingAdmission();
+        await using var client = ClientBuilderTestHelper.BuildEndpoint(
+            Endpoint("wire-retry", 5001), transport, builder =>
+            {
+                ConfigureRetry(builder, RetryOptions(2, TimeSpan.Zero));
+                if (withAdmission)
+                    builder.UseEndpointAdmission(admission);
+            });
+        await client.ConnectAsync();
+        // A process-wide Activity listener must not turn on attempt spans for this test.
+        client.UpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode.Basic);
+        var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
+        Ensure(client.GetVersionConnections()[0].TryGetConnection(out var connection), "ready connection");
+        var invocation = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared).AsTask();
+        var first = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        var observer = (IBuiltinWireRetryObserver)CaptureObserver(connection.PendingCalls);
+        Ensure(observer.WireRetryIsArmed && observer.RequiresRemoteException == withAdmission,
+            "only admission needs a materialized nonfinal error");
+        await InjectErrorAsync(transport, first, SharpLinkErrorCode.Unavailable);
+
+        var final = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(first.RequestId != final.RequestId && ReferenceEquals(observer, CaptureObserver(connection.PendingCalls)) &&
+            !observer.WireRetryIsArmed, "the final attempt must reset the reported retry marker");
+        var payload = new ArrayBufferWriter<byte>();
+        ProtocolV2PayloadCodec.WriteError(payload, SharpLinkErrorCode.Unavailable, 73, "last attempt", 128, out _);
+        await transport.Connection.InjectFrameAsync(ProtocolV2FrameType.Response,
+            ProtocolV2FrameFlags.Error, final.RequestId, payload.WrittenMemory);
+        var error = await EnsureThrows<SharpLinkException>(invocation.WaitAsync(TimeSpan.FromSeconds(5)));
+        Ensure(error is { Code: SharpLinkErrorCode.Unavailable, DetailCode: 73, Message: "last attempt" },
+            "retry exhaustion must surface the final remote error");
+        Ensure(admission.Reports.Count == (withAdmission ? 2 : 0), "one report per acquired lease");
+        for (var i = 0; i < admission.Reports.Count; ++i)
+        {
+            var (outcome, token) = admission.Reports[i];
+            Ensure(token == i + 1 && outcome.Kind == SharpLinkEndpointOutcomeKind.RemoteError &&
+                outcome.ErrorCode == SharpLinkErrorCode.Unavailable && outcome.ResponseObserved,
+                "each admission report must retain its token and observed remote status");
+        }
+    }
+
+    [Test]
+    public async Task UnavailableAtTheDeadlineShouldReportOnlyTheExpiredLease()
+    {
+        var clock = new ManualTimeProvider();
+        var timeout = TimeSpan.FromSeconds(1);
+        var transport = new TestClientTransportFactory();
+        var admission = new RecordingAdmission();
+        await using var client = ClientBuilderTestHelper.BuildEndpoint(
+            Endpoint("expired-wire-retry", 5001), transport, builder =>
+            {
+                builder.UseTimeProvider(clock);
+                builder.UseRequestTimeout(timeout);
+                ConfigureRetry(builder, RetryOptions(2, TimeSpan.Zero));
+                builder.UseEndpointAdmission(admission);
+            });
+        await client.ConnectAsync();
+        var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
+        var invocation = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared).AsTask();
+        var first = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        clock.AdvanceWithoutRunningTimers(timeout);
+        await InjectErrorAsync(transport, first, SharpLinkErrorCode.Unavailable);
+        var error = await EnsureThrows<SharpLinkException>(invocation.WaitAsync(TimeSpan.FromSeconds(5)));
+        Ensure(error.Code == SharpLinkErrorCode.DeadlineExceeded && admission.Reports.Count == 1,
+            "the expired call must fail without retrying the remote error");
+        var (outcome, token) = admission.Reports[0];
+        Ensure(token == 1 && outcome.Kind == SharpLinkEndpointOutcomeKind.DeadlineExceeded &&
+            outcome.ErrorCode == SharpLinkErrorCode.DeadlineExceeded && !outcome.ResponseObserved,
+            "the admission lease must observe the winning deadline");
+    }
+
+    private sealed class RecordingAdmission : ISharpLinkEndpointAdmissionPolicy
+    {
+        private long _token;
+        internal List<(SharpLinkEndpointOutcome Outcome, long Token)> Reports { get; } = [];
+
+        public SharpLinkEndpointAdmissionDecision TryAcquire(
+            in SharpLinkEndpointCandidate endpoint, in RpcMethodDescriptor method)
+            => new(true, ++_token, null);
+
+        public void Report(in SharpLinkEndpointOutcome outcome, long token) => Reports.Add((outcome, token));
+    }
+
     private static object CaptureObserver(PendingRequestTable table)
     {
         var pending = PendingRequestTableTestFixture.CaptureSinglePendingCall(table);

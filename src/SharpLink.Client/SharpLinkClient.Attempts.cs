@@ -9,9 +9,8 @@ internal sealed partial class SharpLinkClient
     /// </summary>
     private class AttemptOutcomeState : IPendingCallCompletionObserver, IBuiltinWireRetryObserver
     {
-        // Ordinary Report already treats any nonzero lease as owned, and any nonzero
-        // response state as observed. The two special states only belong to a selected
-        // nonfinal built-in Retry attempt and are reset by the normal attempt lifecycle.
+        // The intermediate retry marker is independent of whether an endpoint lease
+        // exists and of the response observation exposed to the retry policy.
         private const int WireRetryArmed = 1;
         private const int WireRetryReported = 2;
         private readonly SharpLinkClient _client;

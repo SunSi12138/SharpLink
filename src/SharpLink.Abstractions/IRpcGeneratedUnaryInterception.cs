@@ -43,7 +43,6 @@ public sealed partial class RpcGeneratedUnaryInterceptors
     private readonly UnaryInterceptorStage[] _stages;
     private readonly UnaryInterceptorStage[] _acknowledgementStages;
     private readonly bool _detachedResults;
-    private readonly bool _allResponseOnly;
     private readonly ConcurrentDictionary<CallShape, UnaryInterceptorStage[]>? _plans;
     private readonly ConditionalWeakTable<Type, ConditionalWeakTable<Type, UnaryInterceptorStage[]>>? _collectiblePlans;
     private readonly ConditionalWeakTable<Type, ConditionalWeakTable<Type, UnaryInterceptorStage[]>>? _collectibleLegacyPlans;
@@ -65,7 +64,6 @@ public sealed partial class RpcGeneratedUnaryInterceptors
         _requestMessages = MessagePlan.Create(stages, UnaryInterceptorStage.MessageDirection.Request);
         _responseMessages = MessagePlan.Create(stages, UnaryInterceptorStage.MessageDirection.Response);
         _detachedResults = detachedResults;
-        _allResponseOnly = _stages.Length != 0 && Array.TrueForAll(_stages, static stage => stage.IsResponseOnly);
         if (Array.Exists(_stages, static stage => stage.IsClosed))
         {
             _plans = new();
@@ -106,8 +104,9 @@ public sealed partial class RpcGeneratedUnaryInterceptors
         {
             if (!method.HasResponsePayload && typeof(TResponse) != typeof(SharpLinkNoResponse))
                 return RunWithoutResponseAsync<TRequest, TResponse, TTerminal>(request, context, terminal, stages);
-            if (!_detachedResults && _allResponseOnly && method.HasResponsePayload)
-                return RunServerResponseOnly<TRequest, TResponse, TTerminal>(stages, request, context, terminal);
+            // Keep a distinct execution context for each outer response hook in longer chains.
+            if (!_detachedResults && method.HasResponsePayload && stages.Length == 1 && stages[0].IsResponseOnly)
+                return RunServerResponseOnly<TRequest, TResponse, TTerminal>(stages[0], request, context, terminal);
             return UnaryStageLease<TRequest, TResponse, TTerminal>.Run(stages, request,
                 context, terminal, _detachedResults);
         }
@@ -196,16 +195,16 @@ public sealed partial class RpcGeneratedUnaryInterceptors
     }
 
     private static ValueTask<TResponse> RunServerResponseOnly<TRequest, TResponse, TTerminal>(
-        UnaryInterceptorStage[] stages, TRequest request, SharpLinkUnaryCallContext context, TTerminal terminal)
+        UnaryInterceptorStage stage, TRequest request, SharpLinkUnaryCallContext context, TTerminal terminal)
         where TTerminal : struct, IRpcGeneratedUnaryTerminal<TRequest, TResponse>
     {
-        var launch = new ServerResponseOnlyLaunch<TRequest, TResponse, TTerminal>(stages, request, context, terminal);
+        var launch = new ServerResponseOnlyLaunch<TRequest, TResponse, TTerminal>(stage, request, context, terminal);
         AsyncValueTaskMethodBuilder<TResponse>.Create().Start(ref launch);
         return launch.Result;
     }
 
     private struct ServerResponseOnlyLaunch<TRequest, TResponse, TTerminal>(
-        UnaryInterceptorStage[] stages, TRequest request, SharpLinkUnaryCallContext context, TTerminal terminal)
+        UnaryInterceptorStage stage, TRequest request, SharpLinkUnaryCallContext context, TTerminal terminal)
         : IAsyncStateMachine
         where TTerminal : struct, IRpcGeneratedUnaryTerminal<TRequest, TResponse>
     {
@@ -220,15 +219,19 @@ public sealed partial class RpcGeneratedUnaryInterceptors
                 context.EnsureProgress();
             }
 
-            var pending = terminal.InvokeAsync(request);
+            // Keep synchronous AsyncLocal writes by the handler out of the response hook,
+            // including when the handler returns an incomplete operation.
+            var invocation = new TerminalLaunch<TRequest, TResponse, TTerminal>(request, terminal);
+            AsyncValueTaskMethodBuilder<TResponse>.Create().Start(ref invocation);
+            var pending = invocation.Result;
             // The operation may succeed between status reads. Consume the result exactly once,
             // including for pooled sources and synchronously completed faults.
             if (pending.IsCompleted)
             {
-                Result = new ValueTask<TResponse>(ApplyResponseOnlyStages(stages, pending.GetAwaiter().GetResult(), context));
+                Result = new ValueTask<TResponse>(ApplyResponseOnlyStage(stage, pending.GetAwaiter().GetResult(), context));
                 return;
             }
-            Result = AwaitServerResponseOnlyAsync(stages, pending, context);
+            Result = AwaitServerResponseOnlyAsync(stage, pending, context);
         }
 
         public void SetStateMachine(IAsyncStateMachine stateMachine) => throw new InvalidOperationException();
@@ -236,20 +239,25 @@ public sealed partial class RpcGeneratedUnaryInterceptors
 
     [AsyncMethodBuilder(typeof(CollectibleAwarePoolingAsyncValueTaskMethodBuilder<>))]
     private static async ValueTask<TResponse> AwaitServerResponseOnlyAsync<TResponse>(
-        UnaryInterceptorStage[] stages, ValueTask<TResponse> pending, SharpLinkUnaryCallContext context)
-        => ApplyResponseOnlyStages(stages, await pending.ConfigureAwait(false), context);
+        UnaryInterceptorStage stage, ValueTask<TResponse> pending, SharpLinkUnaryCallContext context)
+        => ApplyResponseOnlyStage(stage, await pending.ConfigureAwait(false), context);
 
-    private static TResponse ApplyResponseOnlyStages<TResponse>(
-        UnaryInterceptorStage[] stages, TResponse result, SharpLinkUnaryCallContext context)
+    private static TResponse ApplyResponseOnlyStage<TResponse>(
+        UnaryInterceptorStage stage, TResponse result, SharpLinkUnaryCallContext context)
     {
-        for (var i = stages.Length - 1; i >= 0; i--)
-        {
-            if (context.CancellationToken.IsCancellationRequested ||
-                (context.Call.Deadline.HasValue && context.Call.Clock is { } clock && context.Call.Deadline.IsExpired(clock)))
-                return result;
-            result = stages[i].Transform(result, context);
-        }
-        return result;
+        if (context.CancellationToken.IsCancellationRequested ||
+            (context.Call.Deadline.HasValue && context.Call.Clock is { } clock && context.Call.Deadline.IsExpired(clock)))
+            return result;
+        return stage.Transform(result, context);
+    }
+
+    private struct TerminalLaunch<TRequest, TResponse, TTerminal>(TRequest request, TTerminal terminal)
+        : IAsyncStateMachine
+        where TTerminal : struct, IRpcGeneratedUnaryTerminal<TRequest, TResponse>
+    {
+        internal ValueTask<TResponse> Result;
+        public void MoveNext() => Result = terminal.InvokeAsync(request);
+        public void SetStateMachine(IAsyncStateMachine stateMachine) => throw new InvalidOperationException();
     }
 
     /// <summary>Waits for a completion-only operation without creating a wire payload.</summary>

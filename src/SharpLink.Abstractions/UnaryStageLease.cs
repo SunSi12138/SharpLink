@@ -163,8 +163,9 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
 
             if (CloseRootAndFindDrain(out _) is { } drain)
                 return FinishAfterDrainAsync(drain, default!, failure);
+            var detached = _detachedResults;
             ReturnSlot();
-            if (!_detachedResults)
+            if (!detached)
                 throw;
             return ValueTask.FromException<TResponse>(failure);
         }

@@ -7,7 +7,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-LINUX_UNIT_COUNT = 2524
+LINUX_UNIT_COUNT = 2534
 RUNNERS = (
     ("send-credit-lease-race", LINUX_UNIT_COUNT + 8, 8),
     ("generated-stream-snapshot-regression", LINUX_UNIT_COUNT, 2),
@@ -40,7 +40,7 @@ class ExactRegressionSuiteCensusTests(unittest.TestCase):
     def test_disposal_current_census_matches_linux_suites(self):
         runner = load_runner("client-stream-disposal-regression")
         self.assertEqual(runner.FULL_COUNT, LINUX_UNIT_COUNT)
-        self.assertEqual(runner.INTEGRATION_COUNT, 843)
+        self.assertEqual(runner.INTEGRATION_COUNT, 844)
 
     def test_hosting_current_full_census_is_declared_and_exact(self):
         runner = load_runner("hosting-registration-regression")
