@@ -463,14 +463,16 @@ internal sealed class ClientConnection :
         }
         catch (Exception exception)
         {
+            // The same protocol error must reach local credit waiters even
+            // when publishing StreamComplete is no longer possible.
+            var protocolError = exception as SharpLinkException ?? new SharpLinkException(
+                SharpLinkErrorCode.Internal, "Internal client stream error.", exception);
             var notified = false;
             try
             {
                 if (!cancellationToken.IsCancellationRequested && Session.IsConnected &&
                     PendingCalls.Contains(requestId) && !deadline.IsExpired(_timeProvider))
                 {
-                    var protocolError = exception as SharpLinkException ?? new SharpLinkException(
-                        SharpLinkErrorCode.Internal, "Internal client stream error.", exception);
                     Session.SendClientStreamError(requestId, streamId, protocolError, deadline, _timeProvider, cancellationToken);
                     notified = true;
                 }
@@ -483,7 +485,7 @@ internal sealed class ClientConnection :
             finally
             {
                 if (!notified)
-                    Session.CompleteSendStream(requestId, streamId, exception);
+                    Session.CompleteSendStream(requestId, streamId, protocolError);
             }
             throw;
         }

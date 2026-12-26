@@ -25,6 +25,7 @@ internal sealed class ClientResponseOnlyObserver<TResponse> : IValueTaskSource<T
     private ExecutionContext? _terminalContext;
     private ExecutionContext? _responseContext;
     private TResponse _result = default!;
+    private bool _synchronousFailure;
     private bool _registered;
     private bool _registering;
     private bool _published;
@@ -37,6 +38,7 @@ internal sealed class ClientResponseOnlyObserver<TResponse> : IValueTaskSource<T
     {
         // No faulted Task to go unobserved if the detached result is dropped.
         var observer = Rent();
+        observer._synchronousFailure = true;
         observer.Publish(failure);
         return new(observer, observer._core.Version);
     }
@@ -142,7 +144,15 @@ internal sealed class ClientResponseOnlyObserver<TResponse> : IValueTaskSource<T
     public ValueTaskSourceStatus GetStatus(short token)
     {
         lock (_gate)
-            return _core.GetStatus(token);
+        {
+            // Detached inline failures previously used ValueTask.FromException,
+            // including user-thrown cancellation. Keep the distinction visible
+            // through IsFaulted and AsTask without changing a pending completion.
+            var status = _core.GetStatus(token);
+            return _synchronousFailure && status == ValueTaskSourceStatus.Canceled
+                ? ValueTaskSourceStatus.Faulted
+                : status;
+        }
     }
 
     public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
@@ -172,7 +182,7 @@ internal sealed class ClientResponseOnlyObserver<TResponse> : IValueTaskSource<T
         if (!_published || !_consumed || _registering || _core.Version == -1)
             return;
         _core.Reset();
-        _registered = _claimed = _published = _consumed = false;
+        _synchronousFailure = _registered = _claimed = _published = _consumed = false;
         if (!CanPool)
             return;
         var home = Environment.CurrentManagedThreadId & (PoolCapacity - 1);

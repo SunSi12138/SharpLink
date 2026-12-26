@@ -129,6 +129,44 @@ public sealed class ServerResponseOnlyTests
     }
 
     [Test]
+    public async Task DetachedInlineCancellationStaysFaultedAndPreservesExceptionIdentity()
+    {
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        var failure = new OperationCanceledException("application cancellation", cancellation.Token);
+        var response = new Response(() => throw failure);
+        var chain = new RpcGeneratedUnaryInterceptors([new(response)], detachedResults: true);
+        await VerifyFaultAsync(new Terminal(() => throw failure));
+        await VerifyFaultAsync(new Terminal(() => ValueTask.FromException<int>(failure)));
+        await VerifyFaultAsync(new Terminal(() => ValueTask.FromResult(1)));
+        Check(response.Hits == 1, "only successful terminal results can enter the hook");
+
+        // An already suspended source retains the normal cancellation status,
+        // including when it rents the previous synchronous fault's observer.
+        var pending = new TaskCompletionSource<int>();
+        var asynchronous = Run(chain, new Terminal(() => new(pending.Task)));
+        Check(!asynchronous.IsCompleted, "the terminal must be pending before cancellation");
+        pending.SetException(failure);
+        Check(SpinWait.SpinUntil(() => asynchronous.IsCompleted, TimeSpan.FromSeconds(2)) &&
+            asynchronous.IsCanceled && !asynchronous.IsFaulted, "the synchronous fault flag leaked across reuse");
+        try { _ = await asynchronous; }
+        catch (OperationCanceledException actual) when (ReferenceEquals(actual, failure)) { return; }
+        throw new InvalidOperationException("pending cancellation lost its identity");
+
+        async Task VerifyFaultAsync(Terminal terminal)
+        {
+            var result = Run(chain, terminal);
+            Check(result.IsCompleted && result.IsFaulted && !result.IsCanceled,
+                "detached inline errors must match ValueTask.FromException");
+            var task = result.AsTask();
+            Check(task.IsFaulted, "the client deadline adapter must receive a faulted Task");
+            try { _ = await task; }
+            catch (OperationCanceledException actual) when (ReferenceEquals(actual, failure)) { return; }
+            throw new InvalidOperationException("inline cancellation lost its identity");
+        }
+    }
+
+    [Test]
     public async Task DetachedReceiptRejectsPrematureAndStaleConsumption()
     {
         var response = new Response();

@@ -183,7 +183,9 @@ public class ClientStreamProducerDeadlineTests
     }
 
     [Test]
-    public async Task FailedErrorNotificationPreservesTheProducerFaultAndRetiresCredit()
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task FailedErrorNotificationPreservesTheProducerFaultAndRetiresCredit(bool cancelProducer)
     {
         var clock = new NotificationClock();
         await using var owner = ClientBuilderTestHelper.Build(
@@ -207,21 +209,36 @@ public class ClientStreamProducerDeadlineTests
             out var requestId, hasResponsePayload: true, responseNullable: false);
         var outcome = operation.AsValueTask().AsTask();
         var producer = new GatedDisposalStream(emitItem: true);
-        var send = connection.SendClientStreamAsync(requestId, 1, producer, codec,
+        using var producerCancellation = CancellationTokenSource.CreateLinkedTokenSource(
             connection.PendingCalls.GetProducerCancellationToken(requestId));
+        var send = connection.SendClientStreamAsync(requestId, 1, producer, codec, producerCancellation.Token);
         try
         {
             await producer.DisposalEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
             var before = await FlushAndReadDisposalFramesAsync(session, output);
             Ensure(before.Count == 1 && before[0].Type == ProtocolV2FrameType.StreamData,
                 "data must own actual flow credit before disposal fails");
-            var error = new Exception("original disposal failure");
-            clock.Fail = true;
+            var waiter = flow.AcquireSendCreditAsync(requestId, 1, 64, CancellationToken.None).AsTask();
+            Ensure(!waiter.IsCompleted, "a second sender must be waiting on the same stream");
+            Exception error = cancelProducer
+                ? new SharpLinkException(SharpLinkErrorCode.Unavailable, "original protocol failure")
+                : new InvalidOperationException("original disposal failure");
+            if (cancelProducer)
+                producerCancellation.Cancel();
+            else
+                clock.Fail = true;
             producer.Release.SetException(error);
             var failure = await CaptureDisposalFailureAsync(send);
             clock.Fail = false;
-            Ensure(ReferenceEquals(failure, error) && clock.Failures == 1 && flow.ActiveSendStreamCount == 0,
+            var rejection = await CaptureDisposalFailureAsync(waiter);
+            Ensure(ReferenceEquals(failure, error) && clock.Failures == (cancelProducer ? 0 : 1) &&
+                flow.ActiveSendStreamCount == 0 && flow.PendingSendCreditWaiterCount == 0,
                 "notification failure must preserve disposal failure and retire the direction");
+            Ensure(cancelProducer
+                ? ReferenceEquals(rejection, error)
+                : rejection is SharpLinkException { Code: SharpLinkErrorCode.Internal } &&
+                    ReferenceEquals(rejection.InnerException, error),
+                "same-stream credit waiters must receive the protocol failure even without a wire error");
             var after = await FlushAndReadDisposalFramesAsync(session, output);
             Ensure(after.Count == 0, "a failed notification cannot publish another terminal");
             session.ApplyWindowUpdate(requestId, new ProtocolV2WindowUpdate(1, checked((uint)(64 - flow.SendConnectionCredit))));
