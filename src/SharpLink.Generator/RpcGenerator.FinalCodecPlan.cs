@@ -7,6 +7,32 @@ public partial class RpcGenerator
         private static readonly FinalUnsafeBlitAbiPlan UnsafeBlitAbi =
             new("little-endian", 8, "v3");
 
+        private readonly HashSet<string> _inlineNullableEnums = new(StringComparer.Ordinal);
+
+        internal bool HasInlineNullableEnum(string typeName) => _inlineNullableEnums.Contains(typeName);
+
+        internal GeneratedCodecHashModel GetInlineEnumDeclarationHash(string typeName)
+        {
+            // A direct field may already own the runtime plan for this type. Hash the
+            // inline declaration separately so it cannot replace that factory identity.
+            var declarations = new Dictionary<string, FinalCodecPlan>(StringComparer.Ordinal);
+            AddEnumDeclarationPlans(declarations, typeName);
+            var graph = new FinalCodecGraph(declarations, ImmutableArray<string>.Empty);
+            return BuildFinalCodecHashes(graph).Single(hash => hash.TypeName == typeName);
+        }
+
+        private void AddEnumDeclarationPlans(Dictionary<string, FinalCodecPlan> plans, string typeName)
+        {
+            var (model, underlying, declaration) = _enums[typeName];
+            if (!plans.ContainsKey(model.UnderlyingType))
+            {
+                if (!TryGetFrameworkScalarSemantic(_compilation.GetSpecialType(underlying), out var semantic))
+                    throw new InvalidOperationException($"Invalid enum underlying type '{model.UnderlyingType}'.");
+                plans.Add(model.UnderlyingType,
+                    new FinalPrimitiveCodecPlan(model.UnderlyingType, "framework", semantic));
+            }
+            plans.Add(typeName, new FinalEnumCodecPlan(typeName, model.UnderlyingType, declaration));
+        }
 
         internal FinalCodecGraph ResolveFinalCodecGraph(
             bool includeSerializable,
@@ -31,15 +57,22 @@ public partial class RpcGenerator
             // enclosing runtime Codec is a raw physical plan such as UnsafeBlit<Nullable<TEnum>>.
             // Materialize those reached enum nodes here so every downstream consumer observes the
             // same complete final graph without consulting Roslyn again.
-            foreach (var enumModel in _enums.Values.OrderBy(static item => item.TypeName, StringComparer.Ordinal))
+            foreach (var typeName in _enums.Keys.OrderBy(static name => name, StringComparer.Ordinal))
             {
-                if (_failed.Contains(enumModel.TypeName) || plans.ContainsKey(enumModel.TypeName))
+                if (_failed.Contains(typeName) || plans.ContainsKey(typeName))
                     continue;
-                if (!TryResolveReachableType(enumModel.TypeName, out var type) ||
-                    type is not INamedTypeSymbol { TypeKind: TypeKind.Enum } enumType)
+                // An unused generic argument or inline nullable field cannot by itself
+                // select a runtime adapter for the underlying enum.
+                if (!TryResolveReachableType(typeName, out var type) ||
+                    (HasInlineNullableEnum(typeName) && HasCodecPolicyCandidate(type)))
+                {
+                    AddEnumDeclarationPlans(plans, typeName);
+                    continue;
+                }
+                if (type is not INamedTypeSymbol { TypeKind: TypeKind.Enum } enumType)
                 {
                     throw new InvalidOperationException(
-                        $"Final RPC Codec graph cannot resolve reached enum metadata for '{enumModel.TypeName}'.");
+                        $"Final RPC Codec graph cannot resolve reached enum metadata for '{typeName}'.");
                 }
                 ResolveFinalCodecPlan(enumType, plans, resolving);
             }

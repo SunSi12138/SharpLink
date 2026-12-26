@@ -263,7 +263,13 @@ public sealed class FakeAdapter : SharpLink.Abstractions.IRpcCodecAdapter
             CSharpParseOptions.Default,
             new TestAnalyzerConfigOptionsProvider(properties));
         driver = driver.RunGenerators(compilation);
-        var result = driver.GetRunResult();
+        return ReadContractGeneratorResult(driver.GetRunResult());
+    }
+
+    private static ContractGeneratorResult ReadContractGeneratorResult(GeneratorDriverRunResult result)
+    {
+        Ensure(result.Results.All(static generator => generator.Exception is null),
+            $"Contract Manifest generation failed. {FormatDiagnostics(result.Diagnostics)}");
         var generated = result.GeneratedTrees
             .Select(static tree => tree.GetText().ToString())
             .First(static text => text.Contains("__SharpLinkContractManifest", StringComparison.Ordinal));
