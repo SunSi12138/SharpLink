@@ -134,20 +134,20 @@ internal sealed partial class RpcSession
             }
         }
 
-        public SendEnqueueResult TryEnqueue(OwnedFrame frame)
-            => TryEnqueue(frame, returnFrameWhenFull: true);
+        public SendEnqueueResult TryEnqueue(OwnedFrame frame, bool deferQueueMeasurement = false)
+            => TryEnqueue(frame, returnFrameWhenFull: true, deferQueueMeasurement);
 
         public SendEnqueueResult TryEnqueueForBackpressure(OwnedFrame frame)
-            => TryEnqueue(frame, returnFrameWhenFull: false);
+            => TryEnqueue(frame, returnFrameWhenFull: false, deferQueueMeasurement: false);
 
-        private SendEnqueueResult TryEnqueue(OwnedFrame frame, bool returnFrameWhenFull)
+        private SendEnqueueResult TryEnqueue(OwnedFrame frame, bool returnFrameWhenFull, bool deferQueueMeasurement)
         {
             if (Volatile.Read(ref _stopped) != 0)
             {
                 ReturnUnreserved(frame, CreateTransportClosedException());
                 return SendEnqueueResult.Closed;
             }
-            if (!TryReserve(frame.Length, frame.IsProtocolProgress))
+            if (!TryReserve(frame.Length, frame.IsProtocolProgress, deferQueueMeasurement))
             {
                 if (returnFrameWhenFull)
                 {
@@ -164,7 +164,9 @@ internal sealed partial class RpcSession
                 return SendEnqueueResult.Accepted;
             }
 
-            CompleteReserved(frame, CreateTransportClosedException());
+            // No deferred positive delta is published on rejection. Refund
+            // capacity without emitting an unmatched negative measurement.
+            CompleteReserved(frame, CreateTransportClosedException(), reservationMeasured: !deferQueueMeasurement);
             return SendEnqueueResult.Closed;
         }
 
@@ -509,7 +511,7 @@ internal sealed partial class RpcSession
             ReleaseFlushedBatch(pending);
         }
 
-        private bool TryReserve(int bytes, bool isProtocolProgress)
+        private bool TryReserve(int bytes, bool isProtocolProgress, bool deferQueueMeasurement = false)
         {
             if (bytes < 0)
                 return false;
@@ -536,7 +538,8 @@ internal sealed partial class RpcSession
                     return false;
                 if (Interlocked.CompareExchange(ref _queuedBytes, current + bytes, current) == current)
                 {
-                    SharpLinkTelemetry.AddSendQueueBytes(bytes);
+                    if (!deferQueueMeasurement)
+                        SharpLinkTelemetry.AddSendQueueBytes(bytes);
                     return true;
                 }
             }
@@ -609,7 +612,8 @@ internal sealed partial class RpcSession
         private void CompleteReserved(
             OwnedFrame frame,
             Exception? exception,
-            bool completeFlushWaiter = true)
+            bool completeFlushWaiter = true,
+            bool reservationMeasured = true)
         {
             // Capture the identity before returning the writer: returning a pooled writer
             // invalidates its bytes and permits another producer to reuse that buffer.
@@ -626,7 +630,8 @@ internal sealed partial class RpcSession
             finally
             {
                 Interlocked.Add(ref _queuedBytes, -frame.Length);
-                SharpLinkTelemetry.AddSendQueueBytes(-frame.Length);
+                if (reservationMeasured)
+                    SharpLinkTelemetry.AddSendQueueBytes(-frame.Length);
                 if (completeFlushWaiter && frame.HasEmissionObservation)
                     frame.CompleteEmission(exception);
                 PulseCapacityWaiters();

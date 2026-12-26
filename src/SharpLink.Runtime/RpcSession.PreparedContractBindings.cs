@@ -198,7 +198,7 @@ internal sealed partial class RpcSession
     internal bool TryEnqueuePreparedRequest(PreparedContractRoute route, IRpcByteBufferWriter writer,
         bool observeEmission, CancellationToken ct, IRequestEmissionFailureObserver? observer,
         out ValueTask emission, out Exception? rejection, bool useInputHeadReceipt = false,
-        IFrameFlushCompletion? directCompletion = null)
+        IFrameFlushCompletion? directCompletion = null, bool deferQueueMeasurement = false)
     {
         if (!route.TryEnter(this))
         {
@@ -210,7 +210,7 @@ internal sealed partial class RpcSession
         try
         {
             return TryEnqueuePreparedFrame(writer, observeEmission, ct, observer, out emission, out rejection,
-                useInputHeadReceipt, directCompletion);
+                useInputHeadReceipt, directCompletion, deferQueueMeasurement);
         }
         finally { route.Leave(); }
     }
