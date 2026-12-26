@@ -43,7 +43,8 @@ public sealed class PendingMeterReentryTests
                     cancellation.Cancel();
             }
             catch (Exception error) { failure = error; }
-        }) { IsBackground = true };
+        })
+        { IsBackground = true };
         worker.Start();
         if (!worker.Join(Timeout))
         {
