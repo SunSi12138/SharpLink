@@ -363,7 +363,7 @@ internal static class RpcSessionExtensions
         }
     }
 
-    private static async ValueTask SendErrorFrameWithBackpressureAsync(
+    private static ValueTask SendErrorFrameWithBackpressureAsync(
         RpcSession session,
         ProtocolV2FrameType frameType,
         long requestId,
@@ -390,9 +390,7 @@ internal static class RpcSessionExtensions
             if (truncated)
                 SetTruncatedFlag(writer, token);
             ownsWriter = false;
-            await session
-                .SendPacketWithBackpressureAsync(writer, cancellationToken)
-                .ConfigureAwait(false);
+            return session.SendPacketWithBackpressureAsync(writer, cancellationToken);
         }
         finally
         {

@@ -435,7 +435,51 @@ internal sealed partial class SharpLinkServer
         }
     }
 
-    private async Task DispatchRequestAsync(
+    private const int DetachedDispatchObserverSlots = 16;
+    private DetachedDispatchObserver?[]? _detachedDispatchObservers;
+
+    private Task DispatchRequestAsync(
+        ServerConnectionState connection,
+        long requestId,
+        ProtocolV2FrameFlags flags,
+        ReadOnlySequence<byte> payload,
+        StripedLongMap<ServerCallCancellationState> requestCancellationMap,
+        CancellationToken serverLoopToken,
+        int oneWayInputCount,
+        bool detachResponse)
+    {
+        // Preserve copy-on-write ExecutionContext isolation on entry/exit without
+        // allocating an async Task state machine when detached handoff suspends.
+        var launch = new DispatchRequestLaunch(
+            this, connection, requestId, flags, payload,
+            requestCancellationMap, serverLoopToken, oneWayInputCount, detachResponse);
+        System.Runtime.CompilerServices.AsyncValueTaskMethodBuilder.Create().Start(ref launch);
+        return launch.Result;
+    }
+
+    private struct DispatchRequestLaunch(
+        SharpLinkServer server,
+        ServerConnectionState connection,
+        long requestId,
+        ProtocolV2FrameFlags flags,
+        ReadOnlySequence<byte> payload,
+        StripedLongMap<ServerCallCancellationState> requestCancellationMap,
+        CancellationToken serverLoopToken,
+        int oneWayInputCount,
+        bool detachResponse) : System.Runtime.CompilerServices.IAsyncStateMachine
+    {
+        internal Task Result = Task.CompletedTask;
+
+        public void MoveNext()
+            => Result = server.DispatchRequestCore(
+                connection, requestId, flags, payload,
+                requestCancellationMap, serverLoopToken, oneWayInputCount, detachResponse);
+
+        public void SetStateMachine(System.Runtime.CompilerServices.IAsyncStateMachine stateMachine)
+            => throw new InvalidOperationException();
+    }
+
+    private Task DispatchRequestCore(
         ServerConnectionState connection,
         long requestId,
         ProtocolV2FrameFlags flags,
@@ -459,7 +503,7 @@ internal sealed partial class SharpLinkServer
                         connection.Session,
                         requestId,
                         ResolveRejectedOneWayInputCount(connection, payload, oneWayInputCount));
-                    return;
+                    return Task.CompletedTask;
                 }
 
                 var rejectionSend = connection.Session.SendRpcErrorWithBackpressureAsync(
@@ -469,9 +513,9 @@ internal sealed partial class SharpLinkServer
                         "Server is draining."),
                     connection.ConnectionToken);
                 payload = default;
-                if (!rejectionSend.IsCompletedSuccessfully)
-                    await rejectionSend.ConfigureAwait(false);
-                return;
+                if (!TryConsumeCompletedDispatch(rejectionSend))
+                    return HandOffPendingDispatch(rejectionSend, detachResponse, ref bindingUse, ref requestScope);
+                return Task.CompletedTask;
             }
 
             ValueTask dispatchTask;
@@ -527,9 +571,9 @@ internal sealed partial class SharpLinkServer
 
                 payload = default;
                 var closeTask = connection.CloseAsync();
-                if (!closeTask.IsCompletedSuccessfully)
-                    await closeTask.ConfigureAwait(false);
-                return;
+                if (!TryConsumeCompletedDispatch(closeTask))
+                    return HandOffPendingDispatch(closeTask, detachResponse, ref bindingUse, ref requestScope);
+                return Task.CompletedTask;
             }
 
             payload = default;
@@ -543,10 +587,64 @@ internal sealed partial class SharpLinkServer
                     detached.ObserveQueuedRpcDispatch(this, ref bindingUse, ref requestScope);
                 else
                     detached.ObserveDetachedResponse(this, dispatchTask, ref bindingUse, ref requestScope);
-                return;
+                return Task.CompletedTask;
             }
             if (!TryConsumeCompletedDispatch(dispatchTask))
-                await dispatchTask.ConfigureAwait(false);
+                return HandOffPendingDispatch(dispatchTask, detachResponse, ref bindingUse, ref requestScope);
+            return Task.CompletedTask;
+        }
+        catch (OperationCanceledException)
+        {
+            return Task.CompletedTask;
+        }
+        catch (SharpLinkException exception) when (
+            exception.Code == SharpLinkErrorCode.ConnectionClosed)
+        {
+            return Task.CompletedTask;
+        }
+        catch (Exception ex)
+        {
+            LogRpcDispatchUnhandledException(_logger, ex);
+            return Task.CompletedTask;
+        }
+        finally
+        {
+            try { bindingUse.Dispose(); }
+            finally { requestScope?.Dispose(); }
+        }
+    }
+
+    private Task HandOffPendingDispatch(
+        ValueTask dispatchTask,
+        bool detachResponse,
+        ref ServerPreparedBindings.Use bindingUse,
+        ref IDisposable? requestScope)
+    {
+        if (detachResponse)
+        {
+            var observer = RentDetachedDispatchObserver();
+            var movedBinding = bindingUse;
+            var movedScope = requestScope;
+            bindingUse = default;
+            requestScope = null;
+            observer.Start(dispatchTask, movedBinding, movedScope);
+            return Task.CompletedTask;
+        }
+        var awaitedBinding = bindingUse;
+        var awaitedScope = requestScope;
+        bindingUse = default;
+        requestScope = null;
+        return FinishDispatchRequestAsync(dispatchTask, awaitedBinding, awaitedScope);
+    }
+
+    private async Task FinishDispatchRequestAsync(
+        ValueTask dispatchTask,
+        ServerPreparedBindings.Use bindingUse,
+        IDisposable? requestScope)
+    {
+        try
+        {
+            await dispatchTask.ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -563,6 +661,94 @@ internal sealed partial class SharpLinkServer
         {
             try { bindingUse.Dispose(); }
             finally { requestScope?.Dispose(); }
+        }
+    }
+
+    private DetachedDispatchObserver RentDetachedDispatchObserver()
+    {
+        var cache = Volatile.Read(ref _detachedDispatchObservers);
+        if (cache is null)
+        {
+            var slots = new DetachedDispatchObserver?[DetachedDispatchObserverSlots];
+            cache = Interlocked.CompareExchange(ref _detachedDispatchObservers, slots, null) ?? slots;
+        }
+
+        int first = Environment.CurrentManagedThreadId;
+        for (var i = 0; i < cache.Length; i++)
+        {
+            ref var slot = ref cache[(first + i) & (DetachedDispatchObserverSlots - 1)];
+            if (Volatile.Read(ref slot) is not null &&
+                Interlocked.Exchange(ref slot, null) is { } observer)
+                return observer;
+        }
+        return new DetachedDispatchObserver(this, cache);
+    }
+
+    private sealed class DetachedDispatchObserver
+    {
+        private readonly SharpLinkServer _server;
+        private readonly DetachedDispatchObserver?[] _cache;
+        private readonly Action _resume;
+        private ValueTask _dispatch;
+        private ServerPreparedBindings.Use _binding;
+        private IDisposable? _scope;
+
+        internal DetachedDispatchObserver(SharpLinkServer server, DetachedDispatchObserver?[] cache)
+        {
+            _server = server;
+            _cache = cache;
+            _resume = Complete;
+        }
+
+        internal void Start(
+            ValueTask dispatch,
+            ServerPreparedBindings.Use binding,
+            IDisposable? scope)
+        {
+            _dispatch = dispatch;
+            _binding = binding;
+            _scope = scope;
+            if (dispatch.IsCompleted)
+            {
+                Complete();
+                return;
+            }
+
+            try
+            {
+                // Flow request ExecutionContext without capturing a transport scheduler.
+                // A racing callback can consume the source and return this observer; do not touch it afterwards.
+                dispatch.ConfigureAwait(false).GetAwaiter().OnCompleted(_resume);
+            }
+            catch (Exception exception)
+            {
+                _dispatch = default;
+                _binding = default;
+                _scope = null;
+                _server.CompleteDetachedResponse(ValueTask.FromException(exception), binding, scope);
+            }
+        }
+
+        private void Complete()
+        {
+            var dispatch = _dispatch;
+            var binding = _binding;
+            var scope = _scope;
+            _dispatch = default;
+            _binding = default;
+            _scope = null;
+            _server.CompleteDetachedResponse(dispatch, binding, scope);
+            if (_server.CurrentState != ServerState.Running)
+                return;
+
+            int first = Environment.CurrentManagedThreadId;
+            for (var i = 0; i < _cache.Length; i++)
+            {
+                ref var slot = ref _cache[(first + i) & (DetachedDispatchObserverSlots - 1)];
+                if (Volatile.Read(ref slot) is null &&
+                    Interlocked.CompareExchange(ref slot, this, null) is null)
+                    return;
+            }
         }
     }
 

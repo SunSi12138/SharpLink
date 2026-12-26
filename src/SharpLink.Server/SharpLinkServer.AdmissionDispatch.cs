@@ -633,7 +633,8 @@ internal sealed partial class SharpLinkServer
                 requestId,
                 decision.ErrorCode,
                 SharpLinkResourceExhaustion.GetDetailCode(resourceExhaustionReason),
-                $"Server admission rejected the call ({resourceExhaustionReason}; {scope}/{reason}).",
+                SharpLinkResourceExhaustion.FormatAdmissionRejectionMessage(
+                    resourceExhaustionReason, scope, reason),
                 cancellationToken);
         }
 

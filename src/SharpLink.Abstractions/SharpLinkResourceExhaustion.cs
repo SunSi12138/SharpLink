@@ -19,6 +19,156 @@ internal static class SharpLinkResourceExhaustion
     internal const string ServerPreAdmissionStreamBytes = "server_pre_admission_stream_bytes";
     internal const string PreparedBindingCapacity = "prepared_binding_capacity";
 
+    private const string MsgAdmissionQueueCount =
+        "Server admission rejected the call (admission_queue; queue/queue_count).";
+    private const string MsgAdmissionQueueBytes =
+        "Server admission rejected the call (admission_queue; queue/queue_bytes).";
+    private const string MsgAdmissionGlobalConcurrency =
+        "Server admission rejected the call (admission_concurrency; global/concurrency).";
+    private const string MsgAdmissionContractConcurrency =
+        "Server admission rejected the call (admission_concurrency; contract/concurrency).";
+    private const string MsgAdmissionMethodConcurrency =
+        "Server admission rejected the call (admission_concurrency; method/concurrency).";
+    private const string MsgAdmissionPartitionConcurrency =
+        "Server admission rejected the call (admission_concurrency; partition/concurrency).";
+    private const string MsgAdmissionGlobalRate =
+        "Server admission rejected the call (admission_rate; global/rate).";
+    private const string MsgAdmissionContractRate =
+        "Server admission rejected the call (admission_rate; contract/rate).";
+    private const string MsgAdmissionMethodRate =
+        "Server admission rejected the call (admission_rate; method/rate).";
+    private const string MsgAdmissionPartitionRate =
+        "Server admission rejected the call (admission_rate; partition/rate).";
+    private const string MsgAdmissionQueuePartitionCapacity =
+        "Server admission rejected the call (admission_partition_capacity; queue/partition_capacity).";
+    private const string MsgAdmissionPartitionCapacity =
+        "Server admission rejected the call (admission_partition_capacity; partition/partition_capacity).";
+    private const string MsgAdmissionPreAdmissionStreamBytes =
+        "Server admission rejected the call (server_pre_admission_stream_bytes; server/pre_admission_stream_bytes).";
+
+    internal static string FormatAdmissionRejectionMessage(
+        string resourceExhaustionReason,
+        string scope,
+        string reason)
+        => (resourceExhaustionReason, scope, reason) switch
+        {
+            (AdmissionQueue, "queue", "queue_count") => MsgAdmissionQueueCount,
+            (AdmissionQueue, "queue", "queue_bytes") => MsgAdmissionQueueBytes,
+            (AdmissionConcurrency, "global", "concurrency") => MsgAdmissionGlobalConcurrency,
+            (AdmissionConcurrency, "contract", "concurrency") => MsgAdmissionContractConcurrency,
+            (AdmissionConcurrency, "method", "concurrency") => MsgAdmissionMethodConcurrency,
+            (AdmissionConcurrency, "partition", "concurrency") => MsgAdmissionPartitionConcurrency,
+            (AdmissionRate, "global", "rate") => MsgAdmissionGlobalRate,
+            (AdmissionRate, "contract", "rate") => MsgAdmissionContractRate,
+            (AdmissionRate, "method", "rate") => MsgAdmissionMethodRate,
+            (AdmissionRate, "partition", "rate") => MsgAdmissionPartitionRate,
+            (AdmissionPartitionCapacity, "queue", "partition_capacity") => MsgAdmissionQueuePartitionCapacity,
+            (AdmissionPartitionCapacity, "partition", "partition_capacity") => MsgAdmissionPartitionCapacity,
+            (ServerPreAdmissionStreamBytes, "server", "pre_admission_stream_bytes") => MsgAdmissionPreAdmissionStreamBytes,
+            _ => $"Server admission rejected the call ({resourceExhaustionReason}; {scope}/{reason})."
+        };
+
+    internal static bool TryMatchCanonicalMessage(
+        ushort detailCode,
+        ReadOnlySpan<byte> utf8Bytes,
+        out string message)
+    {
+        switch (detailCode)
+        {
+            case SharpLinkErrorDetails.ResourceExhausted.AdmissionQueue:
+                if (utf8Bytes.SequenceEqual(
+                        "Server admission rejected the call (admission_queue; queue/queue_count)."u8))
+                {
+                    message = MsgAdmissionQueueCount;
+                    return true;
+                }
+                if (utf8Bytes.SequenceEqual(
+                        "Server admission rejected the call (admission_queue; queue/queue_bytes)."u8))
+                {
+                    message = MsgAdmissionQueueBytes;
+                    return true;
+                }
+                break;
+            case SharpLinkErrorDetails.ResourceExhausted.AdmissionConcurrency:
+                if (utf8Bytes.SequenceEqual(
+                        "Server admission rejected the call (admission_concurrency; global/concurrency)."u8))
+                {
+                    message = MsgAdmissionGlobalConcurrency;
+                    return true;
+                }
+                if (utf8Bytes.SequenceEqual(
+                        "Server admission rejected the call (admission_concurrency; contract/concurrency)."u8))
+                {
+                    message = MsgAdmissionContractConcurrency;
+                    return true;
+                }
+                if (utf8Bytes.SequenceEqual(
+                        "Server admission rejected the call (admission_concurrency; method/concurrency)."u8))
+                {
+                    message = MsgAdmissionMethodConcurrency;
+                    return true;
+                }
+                if (utf8Bytes.SequenceEqual(
+                        "Server admission rejected the call (admission_concurrency; partition/concurrency)."u8))
+                {
+                    message = MsgAdmissionPartitionConcurrency;
+                    return true;
+                }
+                break;
+            case SharpLinkErrorDetails.ResourceExhausted.AdmissionRate:
+                if (utf8Bytes.SequenceEqual(
+                        "Server admission rejected the call (admission_rate; global/rate)."u8))
+                {
+                    message = MsgAdmissionGlobalRate;
+                    return true;
+                }
+                if (utf8Bytes.SequenceEqual(
+                        "Server admission rejected the call (admission_rate; contract/rate)."u8))
+                {
+                    message = MsgAdmissionContractRate;
+                    return true;
+                }
+                if (utf8Bytes.SequenceEqual(
+                        "Server admission rejected the call (admission_rate; method/rate)."u8))
+                {
+                    message = MsgAdmissionMethodRate;
+                    return true;
+                }
+                if (utf8Bytes.SequenceEqual(
+                        "Server admission rejected the call (admission_rate; partition/rate)."u8))
+                {
+                    message = MsgAdmissionPartitionRate;
+                    return true;
+                }
+                break;
+            case SharpLinkErrorDetails.ResourceExhausted.AdmissionPartitionCapacity:
+                if (utf8Bytes.SequenceEqual(
+                        "Server admission rejected the call (admission_partition_capacity; queue/partition_capacity)."u8))
+                {
+                    message = MsgAdmissionQueuePartitionCapacity;
+                    return true;
+                }
+                if (utf8Bytes.SequenceEqual(
+                        "Server admission rejected the call (admission_partition_capacity; partition/partition_capacity)."u8))
+                {
+                    message = MsgAdmissionPartitionCapacity;
+                    return true;
+                }
+                break;
+            case SharpLinkErrorDetails.ResourceExhausted.ServerPreAdmissionStreamBytes:
+                if (utf8Bytes.SequenceEqual(
+                        "Server admission rejected the call (server_pre_admission_stream_bytes; server/pre_admission_stream_bytes)."u8))
+                {
+                    message = MsgAdmissionPreAdmissionStreamBytes;
+                    return true;
+                }
+                break;
+        }
+
+        message = string.Empty;
+        return false;
+    }
+
     internal static SharpLinkException Create(string reason, string message)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(reason);

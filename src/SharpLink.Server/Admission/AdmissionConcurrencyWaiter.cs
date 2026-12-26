@@ -154,13 +154,25 @@ internal sealed partial class ResizableConcurrencyState
         public void PublishCanceled(CancellationToken token) => TrySetCanceled(token);
     }
 
-    private sealed class AdmissionWaiter(ResizableConcurrencyState owner) : IWaiter, IValueTaskSource<RateLimitLease>
+    private sealed class AdmissionWaiter(ResizableConcurrencyState owner)
+        : IWaiter, IValueTaskSource<RateLimitLease>, IThreadPoolWorkItem
     {
         private const int PublisherRetired = 1;
         private const int Consumed = 2;
+        private const int ContinuationClaimed = 1;
+        private const int WorkReady = 2;
+        private const int ResultPublished = 4;
+        private const int OrdinaryContinuation = 8;
+        private static readonly ContextCallback InvokeContinuationContext = static state =>
+            ((AdmissionWaiter)state!).InvokeContinuation();
+
         private WaiterState _state = new(owner);
         private ManualResetValueTaskSourceCore<RateLimitLease> _source = new() { RunContinuationsAsynchronously = true };
         private int _reuseState;
+        private int _handoff;
+        private Action<object?>? _continuation;
+        private object? _continuationState;
+        private ExecutionContext? _continuationContext;
 
         public ref WaiterState State => ref _state;
         public ValueTask<RateLimitLease> Receipt => new(this, _source.Version);
@@ -168,14 +180,18 @@ internal sealed partial class ResizableConcurrencyState
         public void Publish(RateLimitLease result, bool mayRetain)
         {
             _source.SetResult(result);
+            PublishContinuation();
             // Only a real grant with a fenced old registration is reusable.
-            // The consumer may run as soon as SetResult schedules it.
+            // The consumer may run as soon as PublishContinuation schedules it.
             if (mayRetain)
                 Acknowledge(PublisherRetired, Consumed);
         }
 
         public void PublishCanceled(CancellationToken token)
-            => _source.SetException(new TaskCanceledException(null, null, token));
+        {
+            _source.SetException(new TaskCanceledException(null, null, token));
+            PublishContinuation();
+        }
 
         RateLimitLease IValueTaskSource<RateLimitLease>.GetResult(short token)
         {
@@ -189,19 +205,83 @@ internal sealed partial class ResizableConcurrencyState
 
         void IValueTaskSource<RateLimitLease>.OnCompleted(
             Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
-            => _source.OnCompleted(continuation, state, token, flags);
+        {
+            ArgumentNullException.ThrowIfNull(continuation);
+            bool retainedWork = flags is ValueTaskSourceOnCompletedFlags.None
+                or ValueTaskSourceOnCompletedFlags.FlowExecutionContext;
+            int claimed = ContinuationClaimed | (retainedWork ? 0 : OrdinaryContinuation);
+            int observed;
+            do
+            {
+                observed = Volatile.Read(ref _handoff);
+                if (token != _source.Version || (observed & ContinuationClaimed) != 0)
+                    throw new InvalidOperationException("The concurrency waiter cannot register another continuation.");
+            }
+            while (Interlocked.CompareExchange(ref _handoff, observed | claimed, observed) != observed);
+
+            if (!retainedWork)
+            {
+                _source.OnCompleted(continuation, state, token, flags);
+                return;
+            }
+
+            _continuation = continuation;
+            _continuationState = state;
+            _continuationContext = flags == ValueTaskSourceOnCompletedFlags.FlowExecutionContext
+                ? ExecutionContext.Capture()
+                : null;
+
+            // Whichever side finishes second queues this work item strictly once.
+            // Do not access fields after publishing WorkReady.
+            if ((Interlocked.Or(ref _handoff, WorkReady) & ResultPublished) != 0)
+                ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: true);
+        }
+
+        private void PublishContinuation()
+        {
+            if ((Volatile.Read(ref _handoff) & OrdinaryContinuation) == 0 &&
+                (Interlocked.Or(ref _handoff, ResultPublished) & WorkReady) != 0)
+            {
+                ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: true);
+            }
+        }
+
+        void IThreadPoolWorkItem.Execute()
+        {
+            var context = _continuationContext;
+            _continuationContext = null;
+            if (context is null)
+                InvokeContinuation();
+            else
+                ExecutionContext.Run(context, InvokeContinuationContext, this);
+        }
+
+        private void InvokeContinuation()
+        {
+            // Clear fields before invoking: the consumer may consume and return
+            // this waiter synchronously.
+            var continuation = _continuation!;
+            var state = _continuationState;
+            _continuation = null;
+            _continuationState = null;
+            continuation(state);
+        }
 
         private void Acknowledge(int role, int other)
         {
-            if (Interlocked.Or(ref _reuseState, role) == other)
+            if (Interlocked.Or(ref _reuseState, role) == other && _source.Version != short.MaxValue)
                 _state.Owner.TryRetain(this);
         }
 
         internal void ResetForRetention()
         {
             _state.CancellationToken = default;
+            _continuation = null;
+            _continuationState = null;
+            _continuationContext = null;
             _source.Reset();
             _reuseState = 0;
+            _handoff = 0;
         }
     }
 }
