@@ -56,9 +56,9 @@ internal sealed partial class SharpLinkServer
                 {
                     responseSend = session.SendRpcErrorWithBackpressureAsync(
                         requestId,
-                        new SharpLinkException(
-                            SharpLinkErrorCode.DeadlineExceeded,
-                            "Request deadline exceeded before dispatch."),
+                        SharpLinkErrorCode.DeadlineExceeded,
+                        SharpLinkErrorDetails.Unspecified,
+                        "Request deadline exceeded before dispatch.",
                         connection.ConnectionToken);
                 }
                 finally
@@ -75,9 +75,9 @@ internal sealed partial class SharpLinkServer
                 {
                     responseSend = session.SendRpcErrorWithBackpressureAsync(
                         requestId,
-                        new SharpLinkException(
-                            SharpLinkErrorCode.Unavailable,
-                            "The exact private binding is no longer available."),
+                        SharpLinkErrorCode.Unavailable,
+                        SharpLinkErrorDetails.Unspecified,
+                        "The exact private binding is no longer available.",
                         connection.ConnectionToken);
                 }
                 finally
@@ -94,9 +94,9 @@ internal sealed partial class SharpLinkServer
                 {
                     responseSend = session.SendRpcErrorWithBackpressureAsync(
                         requestId,
-                        new SharpLinkException(
-                            SharpLinkErrorCode.Unavailable,
-                            "RPC module is draining"),
+                        SharpLinkErrorCode.Unavailable,
+                        SharpLinkErrorDetails.Unspecified,
+                        "RPC module is draining",
                         connection.ConnectionToken);
                 }
                 finally
@@ -407,10 +407,8 @@ internal sealed partial class SharpLinkServer
                 session.ReturnDecodedPayload(decodedRequestOwner);
                 decodedRequestOwner = null;
                 CompleteFailedRequestStreams(session, requestId, exception);
-                var responseSend = session.SendRpcErrorWithBackpressureAsync(
-                    requestId,
-                    MapServerCancellationException(admittedCallState, request.RpcDeadline),
-                    connection.ConnectionToken);
+                var responseSend = SendServerCancellationAsync(
+                    session, requestId, admittedCallState, request.RpcDeadline, connection.ConnectionToken);
                 return ReleaseDispatchResourcesAfterResponseAsync(
                     responseSend,
                     admittedCallState,
@@ -537,10 +535,8 @@ internal sealed partial class SharpLinkServer
             CompleteFailedRequestStreams(session, requestId, exception);
             if (TryClaimCallCompletion(callState))
             {
-                await session.SendRpcErrorWithBackpressureAsync(
-                    requestId,
-                    MapServerCancellationException(callState, callState.Deadline),
-                    connection.ConnectionToken).ConfigureAwait(false);
+                await SendServerCancellationAsync(
+                    session, requestId, callState, callState.Deadline, connection.ConnectionToken).ConfigureAwait(false);
             }
             else
             {
@@ -656,10 +652,8 @@ internal sealed partial class SharpLinkServer
             _runtimeContext.Buffers.Return(writer);
             if (TryClaimCallCompletion(callState))
             {
-                await session.SendRpcErrorWithBackpressureAsync(
-                    requestId,
-                    MapServerCancellationException(callState, callState.Deadline),
-                    connection.ConnectionToken).ConfigureAwait(false);
+                await SendServerCancellationAsync(
+                    session, requestId, callState, callState.Deadline, connection.ConnectionToken).ConfigureAwait(false);
             }
             else
             {

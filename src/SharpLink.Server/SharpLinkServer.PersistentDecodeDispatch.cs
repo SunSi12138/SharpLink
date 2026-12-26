@@ -302,10 +302,8 @@ internal sealed partial class SharpLinkServer
             session.ReturnDecodedPayload(result.Owner);
             result.Owner = null;
             CompleteFailedRequestStreams(session, requestId, exception);
-            var responseSend = session.SendRpcErrorWithBackpressureAsync(
-                requestId,
-                MapServerCancellationException(callState, request.RpcDeadline),
-                connection.ConnectionToken);
+            var responseSend = SendServerCancellationAsync(
+                session, requestId, callState, request.RpcDeadline, connection.ConnectionToken);
             await ReleaseDispatchResourcesAfterResponseAsync(
                 responseSend,
                 callState,

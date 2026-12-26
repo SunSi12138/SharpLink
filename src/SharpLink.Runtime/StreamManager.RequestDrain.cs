@@ -31,14 +31,15 @@ internal sealed partial class StreamManager
             CompleteRequestStreams(requestId, entries, exception);
     }
 
-    internal void CompleteRequestStreams(long requestId, SharpLinkErrorCode code, string message)
+    internal void CompleteRequestStreams(
+        long requestId, SharpLinkErrorCode code, string message, ushort detailCode = SharpLinkErrorDetails.Unspecified)
     {
         var routes = Volatile.Read(ref _dispatchersByRequestId);
         if (routes is null || !routes.TryRemove(requestId, out var requestDispatchers))
             return;
 
         // A pending registration needs the same error even if it is the only route.
-        var error = new SharpLinkException(code, message);
+        var error = new SharpLinkException(code, detailCode, message);
         var entries = requestDispatchers.TakeAllForDrain(error);
         if (entries.Length != 0)
             CompleteRequestStreams(requestId, entries, error);

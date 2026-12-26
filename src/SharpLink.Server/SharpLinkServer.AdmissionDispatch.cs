@@ -524,10 +524,8 @@ internal sealed partial class SharpLinkServer
     {
         if (!oneWay && callState is not null && !callState.TryClaimResponse())
         {
-            return session.SendRpcErrorWithBackpressureAsync(
-                requestId,
-                MapServerCancellationException(callState, callState.Deadline),
-                cancellationToken);
+            return SendServerCancellationAsync(
+                session, requestId, callState, callState.Deadline, cancellationToken);
         }
 
         var scope = decision.Scope ?? "server";
@@ -562,7 +560,9 @@ internal sealed partial class SharpLinkServer
 
         return session.SendRpcErrorWithBackpressureAsync(
             requestId,
-            new SharpLinkException(decision.ErrorCode, "Server stopped accepting new calls."),
+            decision.ErrorCode,
+            SharpLinkErrorDetails.Unspecified,
+            "Server stopped accepting new calls.",
             cancellationToken);
     }
 
@@ -573,13 +573,9 @@ internal sealed partial class SharpLinkServer
         SharpLinkException admissionError,
         CancellationToken cancellationToken)
     {
-        var terminalError = callState.TryClaimResponse()
-            ? admissionError
-            : MapServerCancellationException(callState, callState.Deadline);
-        return session.SendRpcErrorWithBackpressureAsync(
-            requestId,
-            terminalError,
-            cancellationToken);
+        return callState.TryClaimResponse()
+            ? session.SendRpcErrorWithBackpressureAsync(requestId, admissionError, cancellationToken)
+            : SendServerCancellationAsync(session, requestId, callState, callState.Deadline, cancellationToken);
     }
 
     private bool ShouldLogOneWayAdmissionRejection()
