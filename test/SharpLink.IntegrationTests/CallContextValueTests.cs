@@ -28,7 +28,10 @@ public sealed class CallContextValueTests
                 ValueTask.FromResult<ReadOnlyMemory<byte>>(new byte[] { 1 }))).Build();
         await server.StartAsync(guard.Token);
         await client.ConnectAsync(guard.Token);
-        var parent = client.CreateProxy<IValueFactsService>(new RpcProxyOptions { Metadata = Label("parent") });
+        var labels = new SharpLinkMetadata(
+            new KeyValuePair<string, string>("label", "parent"),
+            new KeyValuePair<string, string>("label", "retained"));
+        var parent = client.CreateProxy<IValueFactsService>(new RpcProxyOptions { Metadata = labels });
         var other = client.CreateProxy<IValueFactsService>(new RpcProxyOptions { Metadata = Label("other") });
         var channel = client.CreateContractChannel(client.GetLocalContract<IValueFactsService>());
         await parent.PrepareAsync(TimeSpan.FromSeconds(5), guard.Token);
@@ -53,7 +56,7 @@ public sealed class CallContextValueTests
         }
         finally { service.Release.TrySetResult(); }
         var remaining = await pending.WaitAsync(guard.Token);
-        if (remaining is <= 0 or > 5000 || service.Saved.Metadata?[0].Value != "parent")
+        if (remaining is <= 0 or > 5000 || service.Saved.Metadata is not { } saved || !saved.SequenceEqual(labels))
             throw new InvalidOperationException($"wrong inherited budget ({remaining} ms) or retained metadata");
         try
         {

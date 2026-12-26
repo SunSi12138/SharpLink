@@ -503,18 +503,21 @@ public static partial class ProtocolV2PayloadCodec
         var count = checked((int)countBits);
         if (count > reader.Remaining / 3)
             throw ProtocolV2FrameParser.Violation("Request metadata entry count exceeds its bounded payload.");
-        var entries = new KeyValuePair<string, string>[count];
-        for (var index = 0; index < count; index++)
-        {
-            var key = ReadUtf8(ref reader, "key");
-            if (string.IsNullOrWhiteSpace(key))
-                throw ProtocolV2FrameParser.Violation("Request metadata key cannot be empty.");
-            var value = ReadUtf8(ref reader, "value");
-            entries[index] = new KeyValuePair<string, string>(key, value);
-        }
+        var first = count == 0 ? default : ReadMetadataEntry(ref reader);
+        var remaining = count > 1 ? new KeyValuePair<string, string>[count - 1] : [];
+        for (var index = 0; index < remaining.Length; index++)
+            remaining[index] = ReadMetadataEntry(ref reader);
         if (reader.Remaining != 0)
             throw ProtocolV2FrameParser.Violation("Request metadata has trailing bytes.");
-        return SharpLinkMetadata.FromValidatedEntries(entries);
+        return SharpLinkMetadata.FromValidatedEntries(first, remaining);
+    }
+
+    private static KeyValuePair<string, string> ReadMetadataEntry(ref SequenceReader<byte> reader)
+    {
+        var key = ReadUtf8(ref reader, "key");
+        if (string.IsNullOrWhiteSpace(key))
+            throw ProtocolV2FrameParser.Violation("Request metadata key cannot be empty.");
+        return new KeyValuePair<string, string>(key, ReadUtf8(ref reader, "value"));
     }
 
     internal static void WriteVarUInt32(IBufferWriter<byte> writer, uint value)
