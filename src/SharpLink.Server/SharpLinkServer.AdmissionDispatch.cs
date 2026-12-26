@@ -122,8 +122,8 @@ internal sealed partial class SharpLinkServer
                 {
                     try
                     {
-                        LogOnewayRpcDispatchFailed(_logger, exception);
-                        DrainRejectedOneWayStreams(session, requestId, descriptor.ClientStreamCount);
+                        try { LogOnewayRpcDispatchFailed(_logger, exception); }
+                        finally { DrainRejectedOneWayStreams(session, requestId, descriptor.ClientStreamCount); }
                         return RejectAdmission(session, requestId,
                             AdmissionDecision.Reject("partition_selector", "partition", SharpLinkErrorCode.Internal),
                             oneWay: true);

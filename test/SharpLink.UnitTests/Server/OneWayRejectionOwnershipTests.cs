@@ -164,6 +164,49 @@ public partial class SharpLinkServerInvocationTests
         await output.Reader.CompleteAsync();
     }
 
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task OneWayAdmissionLoggerFailureReleasesTrackedRequest(bool selectorFails)
+    {
+        var output = new Pipe();
+        var selectorFailure = new InvalidOperationException("partition selection failed");
+        var failure = new InvalidOperationException("admission logger failed");
+        using var logs = new CaptureLoggerFactory
+        {
+            OneWayLogFailure = failure,
+            OnResourceExhausted = () => throw failure
+        };
+        var stub = new AdmissionProbeStub(oneWay: true, hasInput: selectorFails);
+        await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024, loggerFactory: logs);
+        harness.Server.EnableAdmissionControl(options =>
+        {
+            if (selectorFails)
+                options.UsePartition(_ => throw selectorFailure, rule => rule.UseConcurrency(1));
+            else
+                options.Global.UseConcurrency(1);
+        });
+        var program = harness.Server.CurrentAdmissionProgramForTests!;
+        using var holder = selectorFails ? null : program.Controller.GlobalConcurrencyStateForTests!.AttemptAcquire(1);
+        var pending = selectorFails
+            ? harness.DispatchOneWayInput(1)
+            : harness.Dispatch(1, ProtocolV2FrameFlags.OneWay).AsTask();
+        await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        if (selectorFails)
+        {
+            var streams = harness.Session.StreamManager;
+            Ensure(streams.TryCompleteTerminalStream(1, 1, null) && !streams.TryCompleteTerminalStream(1, 1, null),
+                "a rejected OneWay input must keep its discard route through a logging failure until the peer completes");
+        }
+        Ensure(ReferenceEquals(logs.OneWayFailure, selectorFails ? selectorFailure : null) &&
+               logs.ErrorEntries.Count(entry => ReferenceEquals(entry.Exception, failure)) == 1 &&
+               stub.Invocations == 0 && harness.Connection.CallCancellations.Count == 0 &&
+               harness.Connection.PreparedBindings.Snapshot().Users == 0 && program.Controller.ActivePermits == 0 &&
+               program.ActiveUses == 0 && program.DuplicateReleaseAttempts == 0,
+            "an admission rejection must retire the tracked call even if logging fails");
+        await output.Reader.CompleteAsync();
+    }
+
     private static AdmissionProgram EnableQueuedOneWayAdmission(ServerDispatchHarness harness)
     {
         harness.Server.EnableAdmissionControl(options =>

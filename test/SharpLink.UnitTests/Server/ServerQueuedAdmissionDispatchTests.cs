@@ -395,7 +395,7 @@ public partial class SharpLinkServerInvocationTests
             "limiter rejections must retain the original scope and reason");
     }
 
-    private sealed class AdmissionProbeStub(bool oneWay, Action? onInvoke = null) : IRpcStub
+    private sealed class AdmissionProbeStub(bool oneWay, Action? onInvoke = null, bool hasInput = false) : IRpcStub
     {
         public long InterfaceHash => 802;
         internal int Invocations { get; private set; }
@@ -408,7 +408,8 @@ public partial class SharpLinkServerInvocationTests
         {
             method = methodId == 1
                 ? new(new RpcMethodDescriptor(InterfaceHash, methodId,
-                    oneWay ? RpcMethodKind.OneWay : RpcMethodKind.Unary, false, false, false, null)
+                    oneWay ? RpcMethodKind.OneWay : RpcMethodKind.Unary, false, hasInput, false, null,
+                    ClientStreamCount: hasInput ? 1 : 0)
                 { SupportsCancellation = true }, Execute)
                 : default;
             return methodId == 1;
