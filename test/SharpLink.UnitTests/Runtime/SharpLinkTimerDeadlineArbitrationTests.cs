@@ -1,3 +1,5 @@
+using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading;
 
 namespace SharpLink.UnitTests.Runtime;
@@ -60,6 +62,62 @@ public class SharpLinkTimerDeadlineArbitrationTests
             "a source task that faults after the deadline must not replace deadline expiry");
         Ensure(!await unary && provider.ActiveTimerCount == 0,
             "the direct Unary wait must preserve expiry at the boundary and release its timer");
+    }
+
+    [Test]
+    [NotInParallel]
+    public async Task DeadlineWinnerShouldObserveTheSeparateFaultedWaiter()
+    {
+        var fault = new InvalidOperationException("source fault during deadline resumption");
+        var unobserved = 0;
+        void OnUnobserved(object? sender, UnobservedTaskExceptionEventArgs args)
+        {
+            if (args.Exception.InnerExceptions.Any(error => ReferenceEquals(error, fault)))
+                Interlocked.Increment(ref unobserved);
+        }
+
+        TaskScheduler.UnobservedTaskException += OnUnobserved;
+        try
+        {
+            await FaultOnDeadlineResumptionAsync(fault);
+            // Leave the waiter's completion stack before looking for its finalizer.
+            await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            Ensure(Volatile.Read(ref unobserved) == 0,
+                "observing the physical source must not leave a faulted WaitAsync proxy behind");
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= OnUnobserved;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task FaultOnDeadlineResumptionAsync(Exception fault)
+    {
+        var provider = new ManualTimeProvider();
+        var budget = TimeSpan.FromSeconds(5);
+        var deadline = RpcDeadline.Create(budget, provider);
+        var source = new TaskCompletionSource<bool>();
+        // Only the suspended timer wait captures this marker. Fault the source
+        // synchronously on re-entry, after WhenAny selected the deadline and
+        // before the winner inspects the source or cancels its private waiter.
+        var marker = new AsyncLocal<bool>(change =>
+        {
+            if (change.ThreadContextChanged && change.CurrentValue)
+                source.TrySetException(fault);
+        });
+        marker.Value = true;
+        var wait = SharpLinkTimer.WaitAsync(source.Task, deadline, provider);
+        marker.Value = false;
+        Ensure(!wait.IsCompleted && !source.Task.IsCompleted, "both tasks must start pending");
+
+        provider.Advance(budget);
+        Ensure(!await wait.AsTask().WaitAsync(TimeSpan.FromSeconds(5)),
+            "the deadline must win over the racing fault");
+        Ensure(ReferenceEquals(source.Task.Exception?.InnerException, fault) && provider.ActiveTimerCount == 0,
+            "the caller can independently observe the original fault after timer cleanup");
     }
 
     [Test]

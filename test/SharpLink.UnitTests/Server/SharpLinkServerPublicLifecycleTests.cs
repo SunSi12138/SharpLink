@@ -51,9 +51,13 @@ public sealed class SharpLinkServerPublicLifecycleTests
         Ensure(server.LifecycleState == SharpLinkServerLifecycleState.Faulted,
             "startup infrastructure failure must terminate the local runtime as Faulted");
 
+        var disposeFailure = await CaptureFailureAsync(server.DisposeAsync().AsTask());
+        Ensure(ReferenceEquals(startFailure, disposeFailure),
+            "disposal must propagate the original startup failure");
+
         var terminalFailure = await CaptureFailureAsync(server.WaitForShutdownAsync());
-        Ensure(terminalFailure is IOException { Message: "startup accept failed" },
-            "WaitForShutdownAsync must propagate the terminal runtime failure");
+        Ensure(ReferenceEquals(startFailure, terminalFailure),
+            "a shutdown waiter arriving after disposal must receive the original startup failure");
     }
 
     [Test]
