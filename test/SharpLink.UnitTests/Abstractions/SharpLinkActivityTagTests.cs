@@ -15,20 +15,33 @@ public sealed class SharpLinkActivityTagTests
     {
         var method = new RpcMethodDescriptor(0x100000001, 0x200000002, RpcMethodKind.Unary, true, false, false, null);
         var identity = new RpcMetricIdentity(method);
+        // ActivitySource constructors consult registered listeners before the owning
+        // static property is assigned. Finish initialization before registering ours.
+        var clientSource = SharpLinkTelemetry.ClientActivitySource;
+        var serverSource = SharpLinkTelemetry.ServerActivitySource;
         using var parent = new Activity("parent").SetIdFormat(ActivityIdFormat.W3C).Start();
         var sampled = new List<ActivityTagsCollection>();
         var started = new List<Activity>();
         var fullAtStart = new List<bool>();
         var stopped = new List<Activity>();
         var valid = true;
+        var clientSelected = false;
+        var serverSelected = false;
+        var filteredSamples = 0;
         using var listener = new ActivityListener
         {
-            ShouldListenTo = static source => ReferenceEquals(source, SharpLinkTelemetry.ClientActivitySource) ||
-                ReferenceEquals(source, SharpLinkTelemetry.ServerActivitySource),
-            Sample = (ref ActivityCreationOptions<ActivityContext> options) =>
-                IsOurParent(Activity.Current) ? Sample(options.Tags, options.SamplingTags) : ActivitySamplingResult.None,
-            SampleUsingParentId = (ref ActivityCreationOptions<string> options) =>
-                IsOurParent(Activity.Current) ? Sample(options.Tags, options.SamplingTags) : ActivitySamplingResult.None,
+            ShouldListenTo = source =>
+            {
+                if (ReferenceEquals(source, clientSource))
+                    clientSelected = true;
+                else if (ReferenceEquals(source, serverSource))
+                    serverSelected = true;
+                else
+                    return false;
+                return true;
+            },
+            Sample = Sample<ActivityContext>,
+            SampleUsingParentId = Sample<string>,
             ActivityStarted = activity =>
             {
                 if (!IsOurParent(activity.Parent))
@@ -58,6 +71,9 @@ public sealed class SharpLinkActivityTagTests
             }
         };
         ActivitySource.AddActivityListener(listener);
+        Ensure(clientSelected && serverSelected && clientSource.HasListeners() && serverSource.HasListeners(),
+            $"source registration selected client={clientSelected}, server={serverSelected}, " +
+            $"attached client={clientSource.HasListeners()}, server={serverSource.HasListeners()}");
 
         var call = SharpLinkTelemetry.StartClientCall(method, identity);
         var first = SharpLinkTelemetry.StartClientAttempt(method, 1, identity);
@@ -74,7 +90,9 @@ public sealed class SharpLinkActivityTagTests
 
         Ensure(valid && sampled.Count == 4 && started.Count == 4 && stopped.Count == 4 &&
             ReferenceEquals(Activity.Current, parent),
-            $"sampling={sampled.Count}, starts={started.Count}, stops={stopped.Count}, " +
+            $"sampling={sampled.Count}, filtered={Volatile.Read(ref filteredSamples)}, " +
+            $"starts={started.Count}, stops={stopped.Count}, " +
+            $"activities client={call.HasActivity}, attempts={first.HasActivity}/{second.HasActivity}, server={server.HasActivity}, " +
             $"callback values valid={valid}, parent restored={ReferenceEquals(Activity.Current, parent)}");
         Ensure(stopped.SequenceEqual(new[] { started[1], started[2], started[0], started[3] }), "stop order");
         var fromStart = collisions ? "started" : null;
@@ -116,9 +134,15 @@ public sealed class SharpLinkActivityTagTests
         bool IsOurParent(Activity? candidate)
             => ReferenceEquals(candidate, parent) || ReferenceEquals(candidate?.Parent, parent);
 
-        ActivitySamplingResult Sample(IEnumerable<KeyValuePair<string, object?>>? initial, ActivityTagsCollection tags)
+        ActivitySamplingResult Sample<T>(ref ActivityCreationOptions<T> options) where T : notnull
         {
-            valid &= initial is null && tags.Count == 0;
+            if (!IsOurParent(Activity.Current))
+            {
+                Interlocked.Increment(ref filteredSamples);
+                return ActivitySamplingResult.None;
+            }
+            var tags = options.SamplingTags;
+            valid &= options.Tags is null && tags.Count == 0;
             sampled.Add(tags);
             if (collisions)
             {
