@@ -164,9 +164,19 @@ internal sealed partial class RpcSession
                 return SendEnqueueResult.Accepted;
             }
 
-            // No deferred positive delta is published on rejection. Refund
-            // capacity without emitting an unmatched negative measurement.
-            CompleteReserved(frame, CreateTransportClosedException(), reservationMeasured: !deferQueueMeasurement);
+            // A closed unbounded channel never accepted this frame. The caller
+            // owns the rejection and the stop path already wakes capacity waiters.
+            // In particular, a pending publisher still holds its completion gate.
+            // Reentering it here could wait on a cancellation blocked by that gate.
+            if (deferQueueMeasurement)
+            {
+                try { _returnBuffer(frame.Owner); }
+                finally { Interlocked.Add(ref _queuedBytes, -frame.Length); }
+            }
+            else
+            {
+                CompleteReserved(frame, exception: null, completeFlushWaiter: false);
+            }
             return SendEnqueueResult.Closed;
         }
 
@@ -612,8 +622,7 @@ internal sealed partial class RpcSession
         private void CompleteReserved(
             OwnedFrame frame,
             Exception? exception,
-            bool completeFlushWaiter = true,
-            bool reservationMeasured = true)
+            bool completeFlushWaiter = true)
         {
             // Capture the identity before returning the writer: returning a pooled writer
             // invalidates its bytes and permits another producer to reuse that buffer.
@@ -630,8 +639,7 @@ internal sealed partial class RpcSession
             finally
             {
                 Interlocked.Add(ref _queuedBytes, -frame.Length);
-                if (reservationMeasured)
-                    SharpLinkTelemetry.AddSendQueueBytes(-frame.Length);
+                SharpLinkTelemetry.AddSendQueueBytes(-frame.Length);
                 if (completeFlushWaiter && frame.HasEmissionObservation)
                     frame.CompleteEmission(exception);
                 PulseCapacityWaiters();

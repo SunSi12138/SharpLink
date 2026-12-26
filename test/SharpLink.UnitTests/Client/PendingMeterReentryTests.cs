@@ -174,9 +174,12 @@ public sealed class PendingMeterReentryTests
         Ensure(queue.Writer.TryComplete(), "normal queue already closed");
         long balance = 0;
         using var listener = Listen("sharplink.send.queue.bytes", delta => Interlocked.Add(ref balance, delta));
-        Ensure(!table.TryPublishRequest(id, session, frame, false, default, null, out var emission, out var rejection)
+        // An observer is for failures after admission. It must not consume a
+        // still-locked request for an append that the caller sees as refused.
+        Ensure(!table.TryPublishRequest(id, session, frame, false, default, table, out var emission, out var rejection)
             && rejection is SharpLinkException { Code: SharpLinkErrorCode.ConnectionClosed }
-            && emission.IsCompletedSuccessfully && balance == 0 && session.QueuedSendBytes == 0,
+            && emission.IsCompletedSuccessfully && balance == 0 && session.QueuedSendBytes == 0
+            && table.Count == 1 && observer.Count == 0,
             "a refused append must refund its reservation and leave no net metric delta");
         Ensure(table.TryComplete(id, PendingCallCompletionReason.UserCancellation) &&
             observer is { Count: 1, Last.RequestPublished: false }, "a failed append cannot mark the request published");
