@@ -344,7 +344,8 @@ public partial class TelemetryIntegrationTests
     {
         var ambient = new AsyncLocal<string?>();
         var mapper = new MetricsCompletionMapper(ambient);
-        await using var harness = await InterceptorHarness.CreateAsync(exceptionMapper: mapper);
+        await using var harness = await InterceptorHarness.CreateAsync(exceptionMapper: mapper,
+            serviceOverride: new InterceptorTestService { ReturnFaultedTask = true });
         var service = harness.Service;
         var started = 0;
         var completed = 0;
@@ -453,17 +454,45 @@ public partial class TelemetryIntegrationTests
             $"success, failure and inline completion are exactly once: {counts}");
         Ensure(traceListenersPresent || Volatile.Read(ref sampled) == 0,
             $"without a trace listener no server Activity may be created: {counts}");
+
+        // With an active span, completion cannot use the meter-only handoff. A
+        // synchronously faulted result must still isolate the Meter callback.
+        using var traces = new ActivityListener
+        {
+            ShouldListenTo = static source => ReferenceEquals(source, SharpLinkTelemetry.ServerActivitySource),
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded
+        };
+        ActivitySource.AddActivityListener(traces);
+        for (var i = 0; i < 2; i++)
+        {
+            try
+            {
+                var failureTask = i == 0 ? service.FailAsync() : service.FailMappedAsync();
+                await failureTask.AsTask().WaitAsync(TimeSpan.FromSeconds(3));
+                throw new Exception("expected mapped synchronous service failure");
+            }
+            catch (SharpLinkException error)
+            {
+                Ensure(error.Code == SharpLinkErrorCode.FailedPrecondition, "mapped synchronous service failure");
+            }
+            Ensure(mapper.Calls == 2 + i && !mapper.SawMeterContext && !mapper.SawServerActivity &&
+                Volatile.Read(ref failed) == 2 + i && Volatile.Read(ref active) == 0 &&
+                Volatile.Read(ref duration) == 4 + i,
+                "faulted results and direct throws must restore the caller context and close one scope");
+        }
     }
 
     private sealed class MetricsCompletionMapper(AsyncLocal<string?> ambient) : IRpcExceptionMapper
     {
         internal int Calls { get; private set; }
         internal bool SawMeterContext { get; private set; }
+        internal bool SawServerActivity { get; private set; }
 
         public SharpLinkException Map(Exception exception, SharpLinkServerInvocationContext context)
         {
             Calls++;
             SawMeterContext = ambient.Value == "meter callback";
+            SawServerActivity = ReferenceEquals(Activity.Current?.Source, SharpLinkTelemetry.ServerActivitySource);
             return new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "mapped pending failure", exception);
         }
     }

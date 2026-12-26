@@ -58,6 +58,7 @@ internal interface IPendingCallCompletionObserver
 internal interface IBuiltinWireRetryObserver
 {
     bool WireRetryIsArmed { get; }
+    bool RequiresRemoteException { get; }
     void MarkReportedWireRetry();
 }
 
@@ -374,8 +375,13 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
     public bool DispatchError(long id, Exception exception)
         => TryComplete(id, PendingCallCompletionReason.RemoteError, exception);
 
-    internal bool DispatchWireUnavailable(long id, SharpLinkException remoteException)
+    internal bool DispatchWireUnavailable(
+        long id,
+        ReadOnlySequence<byte> payload,
+        ProtocolV2FrameFlags flags,
+        int maxErrorMessageBytes)
     {
+        ProtocolV2PayloadCodec.ValidateErrorPayload(payload, maxErrorMessageBytes);
         if (!TryTakeMatchingCall(id, out var claimed, out var deadlineExpired))
             return false;
 
@@ -383,20 +389,45 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         if (!deadlineExpired && call.Kind == PendingCallKind.Unary && call.Operation is { } operation &&
             call.CompletionObserver is IBuiltinWireRetryObserver { WireRetryIsArmed: true } retry)
         {
+            SharpLinkException? remoteException = null;
+            if (retry.RequiresRemoteException)
+            {
+                var error = ProtocolV2PayloadCodec.ReadError(payload, flags, maxErrorMessageBytes);
+                remoteException = SharpLinkResourceExhaustion.CreateRemote(
+                    error.Code,
+                    error.DetailCode,
+                    error.Message);
+            }
             CompleteReportedBuiltinWireRetry(call, operation, retry, remoteException);
             return true;
         }
 
         var emptyPayload = ReadOnlySequence<byte>.Empty;
-        CompleteTakenCall(call,
-            deadlineExpired ? PendingCallCompletionReason.DeadlineExceeded : PendingCallCompletionReason.RemoteError,
-            deadlineExpired ? null : remoteException,
+        if (deadlineExpired)
+        {
+            CompleteTakenCall(
+                call,
+                PendingCallCompletionReason.DeadlineExceeded,
+                exception: null,
+                ref emptyPayload);
+            return true;
+        }
+
+        var decodedError = ProtocolV2PayloadCodec.ReadError(payload, flags, maxErrorMessageBytes);
+        var exception = SharpLinkResourceExhaustion.CreateRemote(
+            decodedError.Code,
+            decodedError.DetailCode,
+            decodedError.Message);
+        CompleteTakenCall(
+            call,
+            PendingCallCompletionReason.RemoteError,
+            exception,
             ref emptyPayload);
         return true;
     }
 
     private void CompleteReportedBuiltinWireRetry(
-        PendingCall call, IRpcOperation operation, IBuiltinWireRetryObserver retry, SharpLinkException remoteException)
+        PendingCall call, IRpcOperation operation, IBuiltinWireRetryObserver retry, SharpLinkException? remoteException)
     {
         try
         {
