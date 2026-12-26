@@ -34,7 +34,13 @@ internal sealed partial class SharpLinkClient
             else if (interceptors.Count != 0)
                 invocation = InvokeOneWayInterceptedAsync(method, request, requestCodec, streams, interceptors, control, cancellationToken);
             else
+            {
                 invocation = InvokeOneWayCoreAsync(method, request, requestCodec, streams, control, cancellationToken);
+                // Telemetry and interceptor terminals already await their transport once.
+                // The direct path must consume even a ready pooled fault before handoff.
+                if (method.HasClientStreams)
+                    return AwaitLogicalInvocationAsync(invocation);
+            }
             return CompleteLogicalInvocation(invocation);
         }
         catch
@@ -139,20 +145,19 @@ internal sealed partial class SharpLinkClient
         }
         finally
         {
-            if (close is not null)
-                owner!.AttachDispatcher(close);
+            owner?.AttachDispatcher(close);
         }
         return dispatcher;
     }
 
     private static PooledAsyncStreamDispatcher<T> RentGeneratedOutputDispatcher<T>(CancellationToken cancellationToken,
-        IRpcCodec<T> responseCodec, bool payloadNullable, PreparedServerOutputLifetime? owner, out Func<ValueTask>? close)
+        IRpcCodec<T> responseCodec, bool payloadNullable, PreparedServerOutputLifetime? owner, out StreamPhysicalLease close)
     {
         owner?.ClaimDispatcher();
         try
         {
             var dispatcher = PooledAsyncStreamDispatcher<T>.Rent(cancellationToken, responseCodec, payloadNullable, owner);
-            close = owner is null ? null : dispatcher.CapturePhysicalLeaseClose();
+            close = owner is null ? default : dispatcher.CapturePhysicalLease();
             return dispatcher;
         }
         catch { owner?.Dispose(); throw; }
@@ -206,14 +211,11 @@ internal sealed partial class SharpLinkClient
             out var close);
         try
         {
-            TrackFrameworkTask(
-                StartDuplexStreamingInvokerAsync(dispatcher, method, request, requestCodec, streams, control, cancellationToken),
-                "DuplexStreamingInvoker");
+            StartDuplexStreamingInvoker(dispatcher, method, in request, requestCodec, in streams, in control, cancellationToken);
         }
         finally
         {
-            if (close is not null)
-                owner!.AttachDispatcher(close);
+            owner?.AttachDispatcher(close);
         }
         return dispatcher;
     }
@@ -526,6 +528,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
+    [AsyncMethodBuilder(typeof(CollectibleAwarePoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask InvokeOneWayStreamingCoreAsync<TRequest, TStreams>(
         RpcMethodDescriptor method,
         TRequest request,
@@ -740,11 +743,10 @@ internal sealed partial class SharpLinkClient
                     cancellationToken: streamCancellationToken,
                     publicationTable: connection.PendingCalls,
                     useInputHeadReceipt: true).ConfigureAwait(false);
-                var producerTask = RunGeneratedClientStreamsAsync(connection, streams, requestId, admission, producerLease,
+                StartGeneratedClientStreams(connection, in streams, requestId, admission, producerLease,
                     GetPooledSizedCreditInputCount(connection, method, in control));
                 producerLease = default;
                 admission = null;
-                TrackFrameworkTask(producerTask, "ClientStreamingProducer");
             }
         }
         catch (Exception exception)
@@ -820,7 +822,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private Task StartDuplexStreamingInvokerAsync<TRequest, TResponse, TStreams>(
+    private void StartDuplexStreamingInvoker<TRequest, TResponse, TStreams>(
         PooledAsyncStreamDispatcher<TResponse> dispatcher,
         RpcMethodDescriptor method,
         in TRequest request,
@@ -838,6 +840,7 @@ internal sealed partial class SharpLinkClient
             PendingInputProducer? admission = null;
             SharpLinkDynamicModuleLease producerLease = default;
             var handedOff = false;
+            GeneratedStreamProducer<TResponse, TStreams>? tracked = null;
             try
             {
                 var registration = PrepareGeneratedServerStream(
@@ -846,8 +849,15 @@ internal sealed partial class SharpLinkClient
                 requestId = registration.RequestId;
                 admission = connection.PendingCalls.RetainInputProducer(requestId);
                 if (admission is null)
-                    return Task.CompletedTask;
+                    return;
                 producerLease = control.InputLifetime?.TakeLease() ?? default;
+                // Register before publishing the head. If shutdown rejects the
+                // operation there is no pending emission to abandon.
+                var runner = GeneratedStreamProducer<TResponse, TStreams>.Rent();
+                var inputCount = GetPooledSizedCreditInputCount(connection, method, in control);
+                var context = ExecutionContext.Capture();
+                BeginFrameworkOperation(runner, "DuplexStreamingInvoker");
+                tracked = runner;
                 // The pending entry must release a stalled head when this call ends.
                 var emission = SendRpcCall(
                     connection.Session,
@@ -863,64 +873,36 @@ internal sealed partial class SharpLinkClient
                     cancellationToken: admission.ProducerToken,
                     publicationTable: connection.PendingCalls,
                     useInputHeadReceipt: true);
-                // Only the producer's live owners cross the asynchronous boundary.
-                var pump = RunDuplexProducerAsync(dispatcher, registrationLease, connection, requestId,
-                    admission, producerLease, streams, emission,
-                    GetPooledSizedCreditInputCount(connection, method, in control));
+                runner.Start(this, dispatcher, registrationLease, connection, requestId, admission,
+                    producerLease, in streams, emission, inputCount, context);
                 handedOff = true;
-                return pump;
             }
             catch (Exception exception)
             {
                 CompleteFailedGeneratedStream(dispatcher, connection, requestId, exception);
-                return Task.CompletedTask;
             }
             finally
             {
                 if (!handedOff)
-                    ReleaseDuplexProducer(dispatcher, registrationLease, connection, admission, producerLease);
+                {
+                    try { ReleaseGeneratedProducer(dispatcher, registrationLease, connection, admission, producerLease); }
+                    finally
+                    {
+                        if (tracked is not null)
+                            CompleteFrameworkOperation(tracked);
+                    }
+                }
             }
         }
         catch (Exception exception)
         {
             // Keep retention and cleanup faults on the supervised Task.
-            return CaptureDuplexStartupFailureAsync(exception);
+            TrackFrameworkTask(CaptureDuplexStartupFailureAsync(exception), "DuplexStreamingInvoker");
         }
     }
 
-    private async Task RunDuplexProducerAsync<TResponse, TStreams>(
-        PooledAsyncStreamDispatcher<TResponse> dispatcher,
-        long registrationLease,
-        ClientConnection connection,
-        long requestId,
-        PendingInputProducer admission,
-        SharpLinkDynamicModuleLease producerLease,
-        TStreams streams,
-        ValueTask emission,
-        int pooledSizedCreditInputCount)
-        where TStreams : struct, IRpcClientStreamWriter
-    {
-        try
-        {
-            await emission.ConfigureAwait(false);
-            // A duplex handler may respond before reading any input. Keep that
-            // output observable even when the producer has a synchronous prefix.
-            await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
-            if (connection.PendingCalls.TryStartInputProducer(requestId, admission, pooledSizedCreditInputCount))
-                await streams.WriteAsync(connection, requestId, admission.ProducerToken).ConfigureAwait(false);
-        }
-        catch (Exception exception)
-        {
-            CompleteFailedGeneratedStream(dispatcher, connection, requestId, exception);
-        }
-        finally
-        {
-            ReleaseDuplexProducer(dispatcher, registrationLease, connection, admission, producerLease);
-        }
-    }
-
-    private static void ReleaseDuplexProducer<TResponse>(
-        PooledAsyncStreamDispatcher<TResponse> dispatcher,
+    private static void ReleaseGeneratedProducer<TResponse>(
+        PooledAsyncStreamDispatcher<TResponse>? dispatcher,
         long registrationLease,
         ClientConnection? connection,
         PendingInputProducer? admission,
@@ -934,7 +916,7 @@ internal sealed partial class SharpLinkClient
                 if (admission is not null)
                     connection!.PendingCalls.ReleaseInputProducer(admission);
             }
-            finally { dispatcher.ReleaseRegistrationRetention(registrationLease); }
+            finally { dispatcher?.ReleaseRegistrationRetention(registrationLease); }
         }
     }
 

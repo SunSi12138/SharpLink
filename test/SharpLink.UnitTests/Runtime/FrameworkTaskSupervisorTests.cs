@@ -44,6 +44,51 @@ public sealed class FrameworkTaskSupervisorTests
         var completed = supervisor.CaptureSnapshot();
         Ensure(completed.IsDrained && completed.ActiveTasks == 0, "drain must publish an empty terminal snapshot");
         Ensure(completed.TotalTracked == 2, "snapshot must preserve the total registration count");
+
+        // Manual non-Task operations must honor the same snapshot, drain, and fault contracts.
+        var manualSupervisor = new FrameworkTaskSupervisor();
+        var manualKey = new object();
+        manualSupervisor.BeginTrackedOperation(
+            manualKey, "manual-producer", TaskObservationMode.FrameworkOwned, static _ => false);
+        var activeManual = manualSupervisor.CaptureSnapshot();
+        Ensure(activeManual.ActiveTasks == 1 && activeManual.Operations.Count == 1 &&
+               activeManual.Operations[0].Operation == "manual-producer" &&
+               activeManual.Operations[0].Status == TaskStatus.Running,
+            "manual operation must appear as running in supervisor snapshot");
+        manualSupervisor.Seal();
+        var manualDrain = manualSupervisor.DrainAsync();
+        Ensure(!manualDrain.IsCompleted, "drain must wait for active manual operation");
+        manualSupervisor.CompleteTrackedOperation(manualKey);
+        await manualDrain;
+        Ensure(manualSupervisor.CaptureSnapshot().IsDrained, "completing manual operation must drain supervisor");
+    }
+
+    [Test]
+    public async Task ProducerCompletionCannotRetireATaskOrHideCleanupFailures()
+    {
+        var supervisor = new FrameworkTaskSupervisor();
+        var worker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var key = new object();
+        var fault = new InvalidOperationException("producer cleanup failed");
+        supervisor.Track(worker.Task, "worker", TaskObservationMode.FrameworkOwned, static _ => false);
+        supervisor.BeginTrackedOperation(key, "upload", TaskObservationMode.FrameworkOwned,
+            static error => error is OperationCanceledException);
+        supervisor.Seal();
+        var drain = supervisor.DrainAsync();
+        try
+        {
+            supervisor.CompleteTrackedOperation(worker.Task);
+            throw new Exception("a producer completion retired an unrelated task");
+        }
+        catch (ArgumentException) { }
+        supervisor.CompleteTrackedOperation(key, new AggregateException(new OperationCanceledException(), fault));
+        supervisor.CompleteTrackedOperation(key, fault);
+        Ensure(!drain.IsCompleted && supervisor.CaptureSnapshot().ActiveTasks == 1,
+            "drain lost ownership of its outstanding task");
+        worker.SetResult();
+        Ensure(ReferenceEquals(await CaptureFailureAsync(drain), fault) &&
+            supervisor.CaptureSnapshot().SuppressedShutdownFailures == 1,
+            "cleanup must report the original fault once and suppress only expected shutdown errors");
     }
 
     [Test]

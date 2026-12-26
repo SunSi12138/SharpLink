@@ -302,7 +302,13 @@ internal sealed partial class SharpLinkClient
             {
                 var move = Enumerator.MoveNextAsync();
                 if (!move.IsCompletedSuccessfully)
-                    return AwaitMoveNextAsync(move);
+                {
+                    // As in LogicalInvocationAsyncEnumerable, only pool a pending move.
+                    // The builder caches must not retain collectible response types.
+                    return move.IsCompleted || typeof(T).IsCollectible
+                        ? AwaitMoveNextAsync(move)
+                        : AwaitPooledMoveNextAsync(move);
+                }
                 var hasNext = move.Result;
                 if (!hasNext)
                     Complete();
@@ -339,6 +345,23 @@ internal sealed partial class SharpLinkClient
         }
 
         private async ValueTask<bool> AwaitMoveNextAsync(ValueTask<bool> move)
+        {
+            try
+            {
+                var hasNext = await move.ConfigureAwait(false);
+                if (!hasNext)
+                    Complete();
+                return hasNext;
+            }
+            catch (Exception exception)
+            {
+                Complete(exception);
+                throw;
+            }
+        }
+
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        private async ValueTask<bool> AwaitPooledMoveNextAsync(ValueTask<bool> move)
         {
             try
             {

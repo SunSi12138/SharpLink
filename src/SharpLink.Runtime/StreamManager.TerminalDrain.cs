@@ -25,6 +25,7 @@ internal sealed partial class StreamManager
         if (routes is null || !routes.TryGetValue(requestId, out var requestRoutes) ||
             !requestRoutes.TryAcquire(streamId, out var entry))
             return false;
+        var pending = false;
         try
         {
             ThrowIfPeerTerminal(entry);
@@ -38,24 +39,22 @@ internal sealed partial class StreamManager
                     // the debit and refund, but must not enter its original typed child.
                     _acceptBytes?.Invoke(requestId, streamId, encodedByteCount);
                     _bytesConsumed?.Invoke(requestId, streamId, encodedByteCount);
-                    entry.Release();
                     return true;
                 }
-                entry.Release();
                 return false;
             }
 
             // Confirm discard before debit; the same leased route refunds this frame exactly
             // once. A compressed frame uses its validated original length, without decompression.
             _acceptBytes?.Invoke(requestId, streamId, encodedByteCount);
-            dispatch = CompleteDispatch(entry,
+            dispatch = CompleteDispatch(ref pending, entry,
                 ((IStreamConsumptionAwareDispatcher)dispatcher).DispatchAsync(payload, encodedByteCount));
             return true;
         }
-        catch
+        finally
         {
-            entry.Release();
-            throw;
+            if (!pending)
+                entry.Release();
         }
     }
 
@@ -102,8 +101,7 @@ internal sealed partial class StreamManager
         }
         finally
         {
-            entry.Detach();
-            RemoveEmptyRequest(requestId, requestRoutes);
+            DetachAndRemoveEmptyRequest(requestId, requestRoutes, entry);
         }
         return true;
     }

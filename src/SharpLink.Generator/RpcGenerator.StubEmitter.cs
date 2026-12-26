@@ -71,7 +71,7 @@ public partial class RpcGenerator
     private static bool CanPoolClientStreamStubResult(
         RpcMethodModel method, IReadOnlyDictionary<string, string> concreteCodecTypes)
         => StubWritesResponse(method) && method.ReturnsValueTask && !method.IsOneWay &&
-           method.Parameters.Count(static parameter => parameter.IsStream) == 1 &&
+           method.Parameters.Any(static parameter => parameter.IsStream) &&
            !concreteCodecTypes.ContainsKey(GetResponseCodecLookupType(method));
 
     private static void AppendStubResponseAwaitHelpers(

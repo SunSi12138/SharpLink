@@ -8,6 +8,14 @@ internal interface IStreamDispatchLease
 {
     void BindDispatchState(IStreamDispatchState state);
 
+    // A false result leaves an existing owner untouched. A throwing binding may
+    // already have captured state and must go through normal detach cleanup.
+    bool TryBindDispatchState(IStreamDispatchState state)
+    {
+        BindDispatchState(state);
+        return true;
+    }
+
     ValueTask DispatchAcquiredAsync(ReadOnlySequence<byte> payload, int encodedByteCount);
 
     void OnDispatchesDrained();
@@ -24,4 +32,17 @@ internal interface IStreamDispatchState
     ValueTask WaitForDetachedAsync(CancellationToken cancellationToken);
 
     void Close();
+}
+
+// A module may close its output after the original dispatcher has been returned and
+// rented again. Keep the captured generation alongside the non-generic reference.
+internal interface IStreamPhysicalLeaseOwner
+{
+    ValueTask DisposeCapturedLeaseAsync(long generation);
+}
+
+internal readonly struct StreamPhysicalLease(IStreamPhysicalLeaseOwner owner, long generation)
+{
+    internal bool IsPresent => owner is not null;
+    internal ValueTask CloseAsync() => owner?.DisposeCapturedLeaseAsync(generation) ?? ValueTask.CompletedTask;
 }

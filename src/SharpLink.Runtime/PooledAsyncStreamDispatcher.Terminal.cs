@@ -4,6 +4,29 @@ namespace SharpLink.Runtime;
 // isolated from the dispatcher's hot data and pooling paths.
 internal sealed partial class PooledAsyncStreamDispatcher<T>
 {
+    // Kept for clients compiled against the 3.0.0 Runtime friend assembly.
+    internal Func<ValueTask> CapturePhysicalLeaseClose()
+    {
+        var captured = CapturePhysicalLeaseGeneration();
+        return () => DisposeCapturedLeaseAsync(captured);
+    }
+
+    internal StreamPhysicalLease CapturePhysicalLease()
+        => new(this, CapturePhysicalLeaseGeneration());
+
+    ValueTask IStreamPhysicalLeaseOwner.DisposeCapturedLeaseAsync(long generation)
+        => DisposeCapturedLeaseAsync(generation);
+
+    internal long CapturePhysicalLeaseGeneration() => Volatile.Read(ref _leaseState);
+
+    internal ValueTask DisposeCapturedLeaseAsync(long captured)
+    {
+        var observed = Volatile.Read(ref _leaseState);
+        return IsSameLeaseGeneration(captured, observed)
+            ? DisposeObservedLeaseAsync(observed)
+            : ValueTask.CompletedTask;
+    }
+
     /// <inheritdoc />
     public void Complete(bool isError, string? errorMessage)
     {

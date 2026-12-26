@@ -6,6 +6,7 @@ namespace SharpLink.Runtime;
 internal sealed partial class PooledAsyncStreamDispatcher<T> :
     IStreamConsumptionAwareDispatcher,
     IStreamDispatchLease,
+    IStreamPhysicalLeaseOwner,
     IStreamLocalAbortDispatcher,
     IAsyncEnumerable<T>,
     IAsyncEnumerator<T>,
@@ -328,13 +329,20 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
 
     void IStreamDispatchLease.BindDispatchState(IStreamDispatchState state)
     {
+        if (!((IStreamDispatchLease)this).TryBindDispatchState(state))
+            throw new InvalidOperationException("Stream dispatcher is already registered.");
+    }
+
+    bool IStreamDispatchLease.TryBindDispatchState(IStreamDispatchState state)
+    {
         ArgumentNullException.ThrowIfNull(state);
         lock (_dispatchStateGate)
         {
             if (Interlocked.CompareExchange(ref _dispatchState, state, null) is not null)
-                throw new InvalidOperationException("Stream dispatcher is already registered.");
+                return false;
             if (Volatile.Read(ref _completed) || Volatile.Read(ref _disposed))
                 CloseFirstTerminalDispatchState(state);
+            return true;
         }
     }
 
@@ -891,22 +899,6 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
 
     /// <inheritdoc />
     public ValueTask DisposeAsync() => DisposeObservedLeaseAsync(Volatile.Read(ref _leaseState));
-
-    internal Func<ValueTask> CapturePhysicalLeaseClose()
-    {
-        var captured = CapturePhysicalLeaseGeneration();
-        return () => DisposeCapturedLeaseAsync(captured);
-    }
-
-    internal long CapturePhysicalLeaseGeneration() => Volatile.Read(ref _leaseState);
-
-    internal ValueTask DisposeCapturedLeaseAsync(long captured)
-    {
-        var observed = Volatile.Read(ref _leaseState);
-        return IsSameLeaseGeneration(captured, observed)
-            ? DisposeObservedLeaseAsync(observed)
-            : ValueTask.CompletedTask;
-    }
 
     private ValueTask DisposeObservedLeaseAsync(long activeLeaseState)
     {
