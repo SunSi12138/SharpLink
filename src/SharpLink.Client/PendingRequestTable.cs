@@ -888,11 +888,12 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         RpcDeadline deadline,
         CancellationToken cancellationToken)
     {
-        SharpLinkTelemetry.AddPendingRequests(1);
         _owner.OnPendingCallRegistered();
         call.MarkRegistered();
-        // Do not dereference 'call' after MarkRegistered(): a concurrent completion
-        // may already return 'call' to the pool and reuse it for another request.
+        // A MeterListener can synchronously cancel this request. It must never
+        // wait for this thread to mark the call registered. From here on even
+        // the listener may have returned 'call' to the pool and reused it.
+        SharpLinkTelemetry.AddPendingRequests(1);
         if (deadline.HasValue)
             _deadlineScheduler.Observe(deadline);
         if (cancellationToken.IsCancellationRequested)

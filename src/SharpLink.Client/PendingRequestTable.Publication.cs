@@ -62,6 +62,8 @@ partial class PendingRequestTable
         if (current is null || current.Id != id)
             return false;
 
+        // The pump may recycle the writer as soon as it accepts the frame.
+        var requestBytes = writer.WrittenCount;
         PendingCall? expiredCall = null;
         lock (current.CompletionGate)
         {
@@ -86,9 +88,9 @@ partial class PendingRequestTable
                 // or deferred send is what produced a cancel for a Request the peer never received.
                 var published = binding is not null
                     ? session.TryEnqueuePreparedRequest(binding, writer, observeEmission, cancellationToken,
-                        failureObserver, out emission, out rejection, useInputHeadReceipt)
+                        failureObserver, out emission, out rejection, useInputHeadReceipt, deferQueueMeasurement: true)
                     : session.TryEnqueuePreparedFrame(writer, observeEmission, cancellationToken,
-                        failureObserver, out emission, out rejection, useInputHeadReceipt);
+                        failureObserver, out emission, out rejection, useInputHeadReceipt, deferQueueMeasurement: true);
                 if (!published)
                 {
                     emission = default;
@@ -96,13 +98,21 @@ partial class PendingRequestTable
                 }
 
                 current.MarkRequestPublished();
-                return true;
             }
+        }
+
+        if (expiredCall is null)
+        {
+            // Monitor is reentrant. A synchronous listener can cancel, send a
+            // Cancel and rent the same PendingCall again before Add returns.
+            // Both FIFO admission and the publication flag must precede it.
+            SharpLinkTelemetry.AddSendQueueBytes(requestBytes);
+            return true;
         }
 
         var emptyPayload = ReadOnlySequence<byte>.Empty;
         CompleteTakenCall(
-            expiredCall!,
+            expiredCall,
             PendingCallCompletionReason.DeadlineExceeded,
             exception: null,
             ref emptyPayload);
