@@ -53,36 +53,28 @@ internal sealed partial class SharpLinkClient
         in ResolvedCallControl control,
         CancellationToken cancellationToken)
     {
-        if (CanUseFastRetryAttempt1<TRequest, TResponse>(in control))
-        {
-            return InvokeUnaryRetryFastAttempt1Async(
-                method, request, requestCodec, responseCodec, control,
-                metricIdentity: null, cancellationToken, releaseLogicalInvocation: true);
-        }
-
-        var invocation = InvokeSelectedUnaryRetryAsync(
-            method, request, requestCodec, responseCodec, control, metricIdentity: null, cancellationToken);
+        // Without an outer interceptor or telemetry observer, keep all attempts
+        // in one pooled loop instead of handing a suspended first attempt to a second frame.
+        var invocation = RunUnaryRetryLoopAsync(
+            method, request, requestCodec, responseCodec, control, metricIdentity: null,
+            cancellationToken, default, null, default);
         return typeof(TResponse).IsCollectible
             ? AwaitLogicalInvocationAsync(invocation)
-            : UnaryCompletionObserver<TResponse>.ObserveLogical(invocation, this, consumeCompleted: true);
+            : AwaitPooledLogicalInvocationAsync(invocation);
     }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool CanUseFastRetryAttempt1<TRequest, TResponse>(in ResolvedCallControl control)
-        => !typeof(TRequest).IsCollectible && !typeof(TResponse).IsCollectible &&
-           (control.TelemetryDetailMode != SharpLinkTelemetryDetailMode.Detailed ||
-            !SharpLinkTelemetry.ClientActivitySource.HasListeners());
 
     private ValueTask<TResponse> InvokeSelectedUnaryRetryAsync<TRequest, TResponse>(
         RpcMethodDescriptor method, TRequest request, IRpcCodec<TRequest> requestCodec,
         IRpcCodec<TResponse> responseCodec, ResolvedCallControl control, RpcMetricIdentity? metricIdentity,
         CancellationToken cancellationToken)
     {
-        if (CanUseFastRetryAttempt1<TRequest, TResponse>(in control))
+        if (!typeof(TRequest).IsCollectible && !typeof(TResponse).IsCollectible &&
+            (control.TelemetryDetailMode != SharpLinkTelemetryDetailMode.Detailed ||
+             !SharpLinkTelemetry.ClientActivitySource.HasListeners()))
         {
-            return InvokeUnaryRetryFastAttempt1Async(
-                method, request, requestCodec, responseCodec, control,
-                metricIdentity, cancellationToken, releaseLogicalInvocation: false);
+            var attempt = new FirstUnaryAttempt<TRequest, TResponse>(
+                this, method, request, requestCodec, responseCodec, control, metricIdentity, cancellationToken);
+            return attempt.StartAsync().GetAwaiter().GetResult();
         }
 
         return RunUnaryRetryLoopAsync(method, request, requestCodec, responseCodec, control, metricIdentity,

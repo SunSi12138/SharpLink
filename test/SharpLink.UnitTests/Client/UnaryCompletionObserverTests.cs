@@ -82,7 +82,10 @@ public sealed class UnaryCompletionObserverTests
 
     [Test]
     [NotInParallel]
-    public async Task FirstRetryShouldRunInTheInvocationExecutionContext()
+    public Task FirstRetryShouldRunInTheInvocationExecutionContext()
+        => VerifyDirectAndObservedAsync(VerifyRetryContextAsync);
+
+    private static async Task VerifyRetryContextAsync()
     {
         var ambient = new AsyncLocal<string?>();
         var policy = new AmbientPolicy(ambient);
@@ -108,6 +111,25 @@ public sealed class UnaryCompletionObserverTests
         Ensure(policy.Seen == "caller" && ambient.Value == "outside", "retry observes only its invocation context");
     }
 
+    private static async Task VerifyDirectAndObservedAsync(Func<Task> verify)
+    {
+        // The attempts counter alone does not enable logical call observation.
+        await verify();
+        using var meter = new MeterListener
+        {
+            InstrumentPublished = static (instrument, owner) =>
+            {
+                if (ReferenceEquals(instrument.Meter, SharpLinkTelemetry.Meter) &&
+                    instrument.Name == "sharplink.calls.started")
+                    owner.EnableMeasurementEvents(instrument);
+            }
+        };
+        meter.SetMeasurementEventCallback<long>(static (_, _, _, _) => { });
+        meter.Start();
+        Ensure(SharpLinkTelemetry.ClientCallsEnabled, "the second run must observe logical calls");
+        await verify();
+    }
+
     private sealed class AmbientPolicy(AsyncLocal<string?> ambient) : ISharpLinkRetryPolicy
     {
         internal string? Seen;
@@ -121,7 +143,10 @@ public sealed class UnaryCompletionObserverTests
 
     [Test]
     [NotInParallel]
-    public async Task ListenerAddedByAttemptCounterShouldStillObserveTheFirstAttempt()
+    public Task ListenerAddedByAttemptCounterShouldStillObserveTheFirstAttempt()
+        => VerifyDirectAndObservedAsync(VerifyReentrantListenerAsync);
+
+    private static async Task VerifyReentrantListenerAsync()
     {
         var transport = new TestClientTransportFactory();
         await using var client = ClientBuilderTestHelper.Build(transport,

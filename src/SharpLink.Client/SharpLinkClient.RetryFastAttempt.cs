@@ -23,18 +23,8 @@ internal sealed partial class SharpLinkClient
         return null;
     }
 
-    private ValueTask<TResponse> InvokeUnaryRetryFastAttempt1Async<TRequest, TResponse>(
-        RpcMethodDescriptor method, TRequest request, IRpcCodec<TRequest> requestCodec,
-        IRpcCodec<TResponse> responseCodec, ResolvedCallControl control, RpcMetricIdentity? metricIdentity,
-        CancellationToken cancellationToken, bool releaseLogicalInvocation)
-    {
-        var attempt = new FirstUnaryAttempt<TRequest, TResponse>(
-            this, method, request, requestCodec, responseCodec, control, metricIdentity, cancellationToken);
-        return attempt.StartAsync(releaseLogicalInvocation).GetAwaiter().GetResult();
-    }
-
-    // Copy only a suspended first attempt into a shared observer. All retries, including
-    // the first backoff, use the regular loop and its cancellation and outcome ownership.
+    // The outer call owns logical release. Only a suspended first attempt needs a shared
+    // observer. The regular loop handles backoff, cancellation and outcome release on retry.
     private struct FirstUnaryAttempt<TRequest, TResponse>(
         SharpLinkClient client, RpcMethodDescriptor method, TRequest request,
         IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
@@ -47,7 +37,7 @@ internal sealed partial class SharpLinkClient
         // Keep synchronous policy, codec and listener writes inside the same copy-on-write
         // ExecutionContext boundary as an async retry loop. This launch never suspends.
 #pragma warning disable CS1998
-        internal async ValueTask<ValueTask<TResponse>> StartAsync(bool releaseLogicalInvocation)
+        internal async ValueTask<ValueTask<TResponse>> StartAsync()
         {
             try
             {
@@ -59,7 +49,7 @@ internal sealed partial class SharpLinkClient
                 // Let the normal loop sample it without counting the first attempt twice.
                 if (control.TelemetryDetailMode == SharpLinkTelemetryDetailMode.Detailed &&
                     SharpLinkTelemetry.ClientActivitySource.HasListeners())
-                    return Handoff(Continue(default), releaseLogicalInvocation);
+                    return Continue(default);
 
                 var defer = _outcome is not null && generation.Settings.MaxAttempts > 1 &&
                     generation.Policy is null && ReferenceEquals(client._runtimeContext.TimeProvider, TimeProvider.System);
@@ -78,39 +68,32 @@ internal sealed partial class SharpLinkClient
                 {
                     if (!TryRetry(exception, out var retry))
                         throw;
-                    return Handoff(retry, releaseLogicalInvocation);
+                    return retry;
                 }
 
                 if (invocation is not { } pending)
                 {
                     EnsureLogicalCallProgress(control);
-                    return Handoff(RetryUnavailable(), releaseLogicalInvocation);
+                    return RetryUnavailable();
                 }
 
                 if (pending.IsCompleted)
-                    return Handoff(Complete(pending), releaseLogicalInvocation);
+                    return Complete(pending);
 
                 var result = UnaryCompletionSource<TResponse, FirstUnaryAttempt<TRequest, TResponse>>.Attach(
-                    pending, this, releaseLogicalInvocation ? client : null);
+                    pending, this, logicalOwner: null);
                 _outcome = null; // The suspended copy owns it now.
                 return result;
             }
             catch (Exception exception)
             {
                 ReleaseOutcome();
-                if (releaseLogicalInvocation)
-                    client.ReleaseDirectLogicalInvocation();
                 var builder = AsyncValueTaskMethodBuilder<TResponse>.Create();
                 builder.SetException(exception);
                 return builder.Task;
             }
         }
 #pragma warning restore CS1998
-
-        private ValueTask<TResponse> Handoff(ValueTask<TResponse> result, bool releaseLogicalInvocation)
-            => releaseLogicalInvocation
-                ? UnaryCompletionObserver<TResponse>.ObserveLogical(result, client, consumeCompleted: true)
-                : result;
 
         public ValueTask<TResponse> Complete(ValueTask<TResponse> invocation)
         {
