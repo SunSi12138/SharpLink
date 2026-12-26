@@ -417,7 +417,7 @@ public sealed class UnaryCompletionObserverTests
                 }
                 catch (Exception failure) when (expire
                     ? failure is SharpLinkException
-                        { Code: SharpLinkErrorCode.DeadlineExceeded, Message: "Request deadline exceeded." }
+                    { Code: SharpLinkErrorCode.DeadlineExceeded, Message: "Request deadline exceeded." }
                     : failure is TaskCanceledException canceled && canceled.CancellationToken == caller.Token)
                 {
                     const string callerName = nameof(DirectTerminalShouldPublishStatusAndTelemetryBeforePublicConsumption);
