@@ -171,7 +171,7 @@ jobs:
 
   pack:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -187,6 +187,17 @@ jobs:
 
       - name: Pack
         run: dotnet pack Sharplink.slnx --no-build --no-restore -c Release -o artifacts/nuget -v minimal
+
+      - name: Scan direct and transitive dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/release-evidence
+          for mode in vulnerable deprecated; do
+            dotnet package list --project Sharplink.slnx --no-restore --include-transitive \
+              --"$mode" --format json --output-version 1 > "artifacts/release-evidence/$mode.json"
+          done
+          python3 -B eng/verify-dependency-reports.py artifacts/release-evidence
 
       - name: Verify NuGet package contracts
         uses: ./.github/actions/verify-packages
@@ -214,18 +225,34 @@ jobs:
           python3 ./eng/verify-release-versions.py
           bash ./eng/verify-runtime-architecture.sh
 
-      - name: Compare actual published 2.0.3 package APIs
+      - name: Check frozen binaries and signed historical package combinations
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest eng.tests.test_release_versions eng.tests.test_compare_published_api \
+            eng.tests.test_package_pairs eng.tests.test_verify_release_boundary eng.tests.test_dependency_reports
+          origin="$RUNNER_TEMP/pack-origin"
+          unzip -q "$RUNNER_TEMP/pack-origin.zip" -d "$origin"
+          python3 -B eng/verify-public-api.py artifacts/nuget --audit-hashes "$origin/packages.sha256" \
+            --commit "$GITHUB_SHA" --build-root "$origin" --output artifacts/release-evidence/package-audit
+          python3 -B eng/verify-release-boundary.py --candidate artifacts/nuget \
+            --candidate-hashes "$origin/packages.sha256" --commit "$GITHUB_SHA" --unsigned-candidate \
+            | tee artifacts/release-evidence/package-boundary.log
+
+      - name: Compare actual published 3.0.0 package APIs
         run: >-
           python3 eng/compare-published-api.py artifacts/nuget
           --current-commit "$(git rev-parse HEAD)"
-          --output artifacts/public-api/published-2.0.3
+          --output artifacts/public-api/published-3.0.0
 
       - name: Upload published API comparison evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: published-api-comparison
-          path: artifacts/public-api/published-2.0.3
+          path: |
+            artifacts/public-api/published-3.0.0
+            artifacts/release-evidence
           if-no-files-found: warn
           retention-days: 30
 
@@ -274,6 +301,11 @@ jobs:
         run: |
           ls -lah artifacts/nuget
           test -n "$(find artifacts/nuget -name '*.nupkg' -type f)"
+
+      - name: Recheck all package and symbol hashes before upload
+        run: >-
+          python3 -B eng/verify-package-batch.py artifacts/nuget
+          --hashes "$RUNNER_TEMP/pack-origin/packages.sha256" --commit "$GITHUB_SHA"
 
       - name: Upload NuGet artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -386,6 +418,12 @@ jobs:
           name: nuget-packages
           path: artifacts/nuget
 
+      - name: Download original package hashes from the same release run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packed-assembly-origin-${{ github.sha }}
+          path: '${{ runner.temp }}/origin'
+
       - name: Validate tag, project, package, symbol, and commit identity
         shell: bash
         run: |
@@ -396,6 +434,9 @@ jobs:
             exit 1
           fi
           ./eng/verify-packages.sh artifacts/nuget "$TAG_VERSION"
+          unzip -p "$RUNNER_TEMP/origin/pack-origin.zip" packages.sha256 > "$RUNNER_TEMP/original.sha256"
+          python3 -B eng/verify-package-batch.py artifacts/nuget \
+            --hashes "$RUNNER_TEMP/original.sha256" --commit "$GITHUB_SHA"
 
       - name: NuGet login (OIDC)
         id: login

@@ -1,28 +1,28 @@
 {
   "schemaVersion": 1,
-  "release": "3.0.0",
+  "release": "3.1.0",
   "publishedBaseline": {
-    "version": "2.0.3",
-    "commit": "4f9295ffb37ce68985051c11bfd9afc0e23166f3"
+    "version": "3.0.0",
+    "commit": "9b081c916e062c252767a556a8eda52b38ed8913"
   },
   "versions": [
     {
       "name": "Generated ABI",
       "path": "src/SharpLink.Abstractions/SharpLinkGeneratedAssemblyManifest.cs",
       "pattern": "const int Api = (\\d+);",
-      "published": 4,
+      "published": 5,
       "current": 5,
-      "policy": "increment",
-      "reason": "One API increment from released 2.0.3/API 4 for the 3.0 prepared contract."
+      "policy": "unchanged",
+      "reason": "Unchanged from the published 3.0.0 release."
     },
     {
       "name": "Generator emitted ABI",
       "path": "src/SharpLink.Generator/RpcGenerator.ManifestEmitter.cs",
       "pattern": "const int GeneratedManifestApi = (\\d+);",
-      "published": 4,
+      "published": 5,
       "current": 5,
-      "policy": "increment",
-      "reason": "One API increment from released 2.0.3/API 4 for the 3.0 prepared contract."
+      "policy": "unchanged",
+      "reason": "Unchanged from the published 3.0.0 release."
     },
     {
       "name": "Protocol major",
@@ -31,7 +31,7 @@
       "published": 2,
       "current": 2,
       "policy": "unchanged",
-      "reason": "Unchanged from the published 2.0.3 release."
+      "reason": "Unchanged from the published 3.0.0 release."
     },
     {
       "name": "Generator emitted protocol",
@@ -40,25 +40,25 @@
       "published": 2,
       "current": 2,
       "policy": "unchanged",
-      "reason": "Unchanged from the published 2.0.3 release."
+      "reason": "Unchanged from the published 3.0.0 release."
     },
     {
       "name": "Protocol minor",
       "path": "src/SharpLink.Abstractions/ProtocolV2.cs",
       "pattern": "const ushort MinorVersion = (\\d+);",
-      "published": 4,
+      "published": 5,
       "current": 5,
-      "policy": "increment",
-      "reason": "Prepared bindings introduce one wire change from released 2.0.3 minor 4."
+      "policy": "unchanged",
+      "reason": "Unchanged from the published 3.0.0 release."
     },
     {
       "name": "Minimum compatible minor",
       "path": "src/SharpLink.Abstractions/ProtocolV2.cs",
       "pattern": "const ushort MinimumCompatibleMinorVersion = (\\d+);",
-      "published": 4,
+      "published": 5,
       "current": 5,
-      "policy": "floor",
-      "reason": "Both peers require minor 5. Reject the released 2.0.3 minor 4 grammar at handshake."
+      "policy": "unchanged",
+      "reason": "Unchanged from the published 3.0.0 release."
     },
     {
       "name": "Contract Manifest JSON",
@@ -67,34 +67,34 @@
       "published": 2,
       "current": 2,
       "policy": "unchanged",
-      "reason": "Unchanged from the published 2.0.3 release."
+      "reason": "Unchanged from the published 3.0.0 release."
     },
     {
       "name": "Runtime ABI identity",
       "path": "src/SharpLink.Abstractions/SharpLinkGeneratedAssemblyManifest.cs",
       "pattern": "AbiIdentity = \"sharplink\\-3\\.0\\-api5\\-prepared\\-contract\\-v(\\d+)\"",
-      "published": null,
+      "published": 1,
       "current": 1,
-      "policy": "initial",
-      "reason": "First published revision of the 3.0 API 5 prepared-contract ABI identity."
+      "policy": "unchanged",
+      "reason": "Unchanged from the published 3.0.0 release."
     },
     {
       "name": "Generator ABI identity",
       "path": "src/SharpLink.Generator/RpcGenerator.ManifestEmitter.cs",
       "pattern": "GeneratedAbiIdentity = \"sharplink\\-3\\.0\\-api5\\-prepared\\-contract\\-v(\\d+)\"",
-      "published": null,
+      "published": 1,
       "current": 1,
-      "policy": "initial",
-      "reason": "First published revision of the 3.0 API 5 prepared-contract ABI identity."
+      "policy": "unchanged",
+      "reason": "Unchanged from the published 3.0.0 release."
     },
     {
       "name": "Diagnostic snapshot and support export",
       "path": "src/SharpLink.Client/SharpLinkClientSupportSnapshot.cs",
       "pattern": "CurrentSchemaVersion = (\\d+);",
-      "published": 1,
+      "published": 2,
       "current": 2,
-      "policy": "increment",
-      "reason": "3.0 removes top-level connectionState and uses readiness.clusterState in place of readiness.state; the released 2.0.3 schema 1 cannot describe this new JSON shape."
+      "policy": "unchanged",
+      "reason": "Unchanged from the published 3.0.0 release."
     },
     {
       "name": "Formal performance report",
@@ -103,7 +103,7 @@
       "published": 1,
       "current": 1,
       "policy": "unchanged",
-      "reason": "Unchanged from the published 2.0.3 release."
+      "reason": "Unchanged from the published 3.0.0 release."
     },
     {
       "name": "Padding evidence report",
@@ -112,7 +112,7 @@
       "published": 1,
       "current": 1,
       "policy": "unchanged",
-      "reason": "Unchanged from the published 2.0.3 release."
+      "reason": "Unchanged from the published 3.0.0 release."
     },
     {
       "name": "Maintainability report",
@@ -121,7 +121,7 @@
       "published": 1,
       "current": 1,
       "policy": "unchanged",
-      "reason": "Unchanged from the published 2.0.3 release."
+      "reason": "Unchanged from the published 3.0.0 release."
     },
     {
       "name": "SharedMemoryMapping",
@@ -130,7 +130,7 @@
       "published": 1,
       "current": 1,
       "policy": "unchanged",
-      "reason": "Unchanged from the published 2.0.3 release."
+      "reason": "Unchanged from the published 3.0.0 release."
     },
     {
       "name": "SharedMemoryTransport",
@@ -139,7 +139,7 @@
       "published": 3,
       "current": 3,
       "policy": "unchanged",
-      "reason": "Unchanged from the published 2.0.3 release."
+      "reason": "Unchanged from the published 3.0.0 release."
     }
   ]
 }

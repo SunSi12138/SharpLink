@@ -4,13 +4,13 @@ SharpLink 是面向 .NET 10 的 Source Generator RPC 框架。契约、代理、
 
 ## 引用
 
-契约项目通常只需引用 `SharpLink.Sdk`；Client、Server 或 Hosting 应用再引用对应应用包。SDK 3.0 只传递引入 Abstractions，不再传递引入 Runtime。下方用法适用于 #999 验证分支：仓库内用项目引用，独立项目使用同一构建的本地 NuGet 包，并把 `3.0.0` 换成实际包版本。
+契约项目通常只需引用 `SharpLink.Sdk`；Client、Server 或 Hosting 应用再引用对应应用包。SDK 3.x 只传递引入 Abstractions，不再传递引入 Runtime。独立项目可从 NuGet.org 安装同一版本的包。测试候选版本时请使用同一构建的本地包，并把下方版本号换成实际包版本。
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="SharpLink.Sdk" Version="3.0.0" />
-  <PackageReference Include="SharpLink.Client" Version="3.0.0" />
-  <PackageReference Include="SharpLink.Server" Version="3.0.0" />
+  <PackageReference Include="SharpLink.Sdk" Version="3.1.0" />
+  <PackageReference Include="SharpLink.Client" Version="3.1.0" />
+  <PackageReference Include="SharpLink.Server" Version="3.1.0" />
 </ItemGroup>
 ```
 

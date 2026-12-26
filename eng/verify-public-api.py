@@ -101,7 +101,7 @@ def archive_build(root, packages, version, commit, output):
         evidence.writestr("provenance.json", json.dumps(provenance, indent=2) + "\n")
 
 
-def validate_metadata(row, assembly, tfm, version, commit, build_hash, inventory=None):
+def validate_identity(row, assembly, tfm, version, commit, build_hash, inventory):
     target = ".NETStandard,Version=v2.0" if tfm == "netstandard2.0" else f".NETCoreApp,Version=v{tfm[3:]}"
     if (row["Name"] != assembly or row["Version"] != version.split("-")[0] + ".0"
             or row["TargetFramework"] != target or row["InformationalVersion"] != f"{version}+{commit}"
@@ -110,9 +110,17 @@ def validate_metadata(row, assembly, tfm, version, commit, build_hash, inventory
     if inventory is not None and any(row[k] != inventory[k] for k in
                                      ("Name", "Version", "InformationalVersion", "ModuleVersionId")):
         raise ValueError(f"{assembly}/{tfm}: API inventory identity mismatch")
+
+
+def validate_metadata(row, assembly, tfm, version, commit, build_hash, inventory=None):
+    validate_identity(row, assembly, tfm, version, commit, build_hash, inventory)
     friends = sorted("SharpLink." + x for x in FRIENDS[assembly.removeprefix("SharpLink.")].split())
     if row["Grants"] != friends or row["Forwarders"]:
         raise ValueError(f"{assembly}/{tfm}: unreviewed friend or forwarder change")
+
+
+def read_metadata(emitter, paths):
+    return json.loads(subprocess.check_output(["dotnet", str(emitter), "--metadata", *paths]))
 
 
 def audit_packages(options, emitter, temporary, pairs, manifest):
@@ -128,8 +136,7 @@ def audit_packages(options, emitter, temporary, pairs, manifest):
                     path.write_bytes(archive.read(asset))
                 entries.append((name, tfm, asset, path))
 
-    rows = json.loads(subprocess.check_output(["dotnet", str(emitter), "--metadata",
-                                               *(path for _, _, _, path in entries)]))
+    rows = read_metadata(emitter, [path for _, _, _, path in entries])
     for row, (name, tfm, asset, path) in zip(rows, entries, strict=True):
         binary = build_dir(options.build_root, f"src/{name}", tfm=tfm) / f"{name}.dll"
         build_hash = hashlib.sha256(binary.read_bytes()).hexdigest()
@@ -155,6 +162,18 @@ def extract_assemblies(packages, version, framework, assemblies):
             if archive.namelist().count(expected) != 1:
                 raise ValueError(f"{package} must contain exactly one {expected}")
             (assemblies / f"{package}.dll").write_bytes(archive.read(expected))
+
+
+def emit_inventory(emitter, assemblies, output, framework):
+    # Keep one tool binary, but reflect over each group on its own runtime.
+    runtimeconfig = assemblies.parent / f"{framework}.runtimeconfig.json"
+    runtimeconfig.write_text(json.dumps({"runtimeOptions": {
+        "tfm": framework,
+        "framework": {"name": "Microsoft.NETCore.App", "version": FRAMEWORKS[framework]},
+        "rollForward": "LatestPatch",
+    }}), encoding="utf-8")
+    subprocess.run(["dotnet", "exec", "--runtimeconfig", str(runtimeconfig),
+                    str(emitter), str(assemblies), str(output)], check=True)
 
 
 def read_inventory(directory):
@@ -206,7 +225,8 @@ def main():
     root = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("packages", type=Path)
-    parser.add_argument("--version")
+    release = json.loads((root / "eng/release-versions.json").read_text(encoding="utf-8"))["release"]
+    parser.add_argument("--version", default=release)
     parser.add_argument("--baseline", type=Path, default=root / "eng/public-api/3.0.0")
     parser.add_argument("--output", type=Path, default=root / "artifacts/public-api/current")
     parser.add_argument("--update", action="store_true", help="Write a shared candidate baseline if both targets agree")
@@ -218,11 +238,10 @@ def main():
     if options.archive_build:
         if options.update or options.audit_hashes or options.build_root != root:
             parser.error("Capture must use the current checkout and cannot update or audit")
-        version = options.version or json.loads((root / "eng/release-versions.json").read_text(encoding="utf-8"))["release"]
-        archive_build(root, options.packages, version, options.commit, options.archive_build)
+        archive_build(root, options.packages, options.version, options.commit, options.archive_build)
         return
-    if options.version is None:
-        options.version = "3.0.0"
+    if options.update and options.baseline.resolve() == (root / "eng/public-api/3.0.0").resolve():
+        parser.error("The published 3.0.0 baseline is frozen. Choose a new --baseline for review.")
     if options.audit_hashes or options.commit is not None or options.build_root != root:
         if options.update or not options.audit_hashes or not re.fullmatch("[0-9a-f]{40}", options.commit or ""):
             parser.error("Audit requires --audit-hashes, --commit, fresh --output and no --update")
@@ -237,18 +256,10 @@ def main():
             pairs = runpy.run_path(str(root / "eng/verify-package-pairs.py"))
             pinned = pairs["smoke"]["package_manifest"](options.packages, options.version, options.commit)
             pairs["check_pins"](options.audit_hashes, pinned)
-        for framework, version in FRAMEWORKS.items():
+        for framework in FRAMEWORKS:
             assemblies, output = temporary / framework, options.output / framework
             extract_assemblies(options.packages, options.version, framework, assemblies)
-            # Keep one tool binary, but reflect over each group on its own runtime.
-            runtimeconfig = temporary / f"{framework}.runtimeconfig.json"
-            runtimeconfig.write_text(json.dumps({"runtimeOptions": {
-                "tfm": framework,
-                "framework": {"name": "Microsoft.NETCore.App", "version": version},
-                "rollForward": "LatestPatch",
-            }}), encoding="utf-8")
-            subprocess.run(["dotnet", "exec", "--runtimeconfig", str(runtimeconfig),
-                            str(emitter), str(assemblies), str(output)], check=True)
+            emit_inventory(emitter, assemblies, output, framework)
             inventories[framework] = read_inventory(output)
 
         if options.audit_hashes:
