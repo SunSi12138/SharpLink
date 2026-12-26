@@ -176,19 +176,14 @@ def main():
                 name = arm + "-" + suffix
                 if binaries(work) != hashes:
                     raise RuntimeError("Binaries changed before " + name)
-                reports = build_dir(work, PROJECT) / "TestResults"
-                if reports.exists():
-                    shutil.rmtree(reports)
-                command = ["dotnet", "test", "--project", PROJECT, "-c", "Release", "--no-build"]
-                # SDK 11 defaults to worktree/TestResults for project-mode runs.
-                # Keep the report location explicit for the fresh-report gate.
-                if arm == "candidate":
-                    command += ["--results-directory", str(reports)]
+                # Give every process a new evidence directory, including SDK 10 controls.
+                reports = out / (name + "-TestResults")
+                reports.mkdir(exist_ok=False)
+                command = ["dotnet", "test", "--project", PROJECT, "-c", "Release", "--no-build",
+                           "--results-directory", str(reports)]
                 if test_filter:
                     command += ["--treenode-filter", test_filter]
                 code = execute(command, name, work)
-                if reports.exists():
-                    shutil.copytree(reports, out / (name + "-TestResults"))
                 if not reports.exists() or not list(reports.glob("*.html")):
                     raise RuntimeError("Fresh complete report missing: " + name)
                 counts = inspect((out / (name + ".log")).read_text(), total, failed, markers)

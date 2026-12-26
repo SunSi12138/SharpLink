@@ -16,7 +16,7 @@ matrix = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(matrix)
 PLATFORMS = ("linux", "macos", "windows")
 MODES = ("plan-only", "selected-shards", "full-structural")
-CORE_FILES = ("eng/performance-matrix.py", "eng/run-performance-matrix.sh")
+CORE_FILES = ("eng/performance-matrix.py", "eng/run-performance-matrix.sh", "eng/build_layout.py")
 
 
 def sha(value):
@@ -30,10 +30,10 @@ def identity(root, expected):
 
 
 def compatible(root):
-    # run-shard invokes the candidate's shell and its capture hook. Do not let
-    # those silently differ from the independently reviewed tool checkout.
+    # The candidate shell, JIT path resolver and capture hook must all match
+    # the independently reviewed tool checkout.
     for name in CORE_FILES:
-        matrix.require((root / name).read_bytes() == (ROOT / name).read_bytes(),
+        matrix.require((root / name).is_file() and (root / name).read_bytes() == (ROOT / name).read_bytes(),
                        f"candidate/tool contract differs: {name}; review compatibility before scheduling")
 
 

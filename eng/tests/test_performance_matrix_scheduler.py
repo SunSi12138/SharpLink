@@ -75,9 +75,16 @@ class SchedulerTests(unittest.TestCase):
             for name in scheduler.CORE_FILES:
                 (root / name).write_bytes((ROOT / name).read_bytes())
             scheduler.compatible(root)
-            (root / scheduler.CORE_FILES[0]).write_text("# mismatching capture hook")
-            with self.assertRaisesRegex(ValueError, "contract differs"):
-                scheduler.compatible(root)
+            self.assertIn("eng/build_layout.py", scheduler.CORE_FILES)
+            for name in scheduler.CORE_FILES:
+                with self.subTest(name=name):
+                    (root / name).write_text("# mismatching capture dependency")
+                    with self.assertRaisesRegex(ValueError, "contract differs: " + name):
+                        scheduler.compatible(root)
+                    (root / name).unlink()
+                    with self.assertRaisesRegex(ValueError, "contract differs: " + name):
+                        scheduler.compatible(root)
+                    (root / name).write_bytes((ROOT / name).read_bytes())
 
     def test_checked_manifest_rejects_cross_attempt_tool_and_metadata_tamper(self):
         with tempfile.TemporaryDirectory() as temp:

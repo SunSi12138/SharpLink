@@ -7,23 +7,40 @@ from pathlib import Path
 import shutil
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).absolute().parents[1]
 MARKER = ".sharplink-build-root"
 
 
 def tree_root(checkout):
-    checkout = checkout.resolve()
+    # MSBuild treats environment property names as case-insensitive. Never
+    # read an old local output when it selected the external tree instead.
+    if os.name != "nt" and any(k.casefold() == "sharplinkbuildroot" and k != "SharpLinkBuildRoot"
+                                for k in os.environ):
+        raise ValueError("Use the exact spelling SharpLinkBuildRoot on case-sensitive platforms")
     base = os.environ.get("SharpLinkBuildRoot")
     # Choose by the subject's build policy. Never fall back to a stale DLL on disk.
     if not base or not (checkout / "eng/build_layout.py").is_file():
         return None
+    if checkout.absolute() != checkout.resolve():
+        raise ValueError("Use the canonical checkout path for central builds")
+    if any((key.lower() == "artifactspath" and value) or
+           (key.lower() == "useartifactsoutput" and value.lower() == "true")
+           for key, value in os.environ.items()):
+        raise ValueError("SharpLinkBuildRoot conflicts with ArtifactsPath or UseArtifactsOutput")
+    checkout = checkout.resolve()
     root = Path(base)
     if not root.is_absolute():
         raise ValueError("SharpLinkBuildRoot must be absolute")
     key = checkout.as_posix().lstrip("/")
     if os.name == "nt":
         key = key.replace(":", "")
-    return root / "trees" / key / "_sharplink"
+    # Match Directory.Build.props. No checkout component can equal the terminator.
+    return root / "trees-v2" / key.replace("_", "__") / "_sharplink"
+
+
+def validate(checkout, expected):
+    if tree_root(checkout) != expected:
+        raise ValueError("MSBuild and Python disagree about the output tree. Use the canonical checkout path.")
 
 
 def build_dir(checkout, project, configuration="Release", tfm="net10.0", rid="", kind="bin"):
@@ -66,6 +83,7 @@ def main():
     commands.add_parser("init").add_argument("--parent", type=Path)
     commands.add_parser("clean")
     commands.add_parser("tree")
+    commands.add_parser("validate")
     for kind in ("bin", "obj"):
         command = commands.add_parser(kind)
         command.add_argument("project")
@@ -78,6 +96,8 @@ def main():
         print(create(args.parent))
     elif args.command == "clean":
         clean(ROOT)
+    elif args.command == "validate":
+        validate(ROOT, Path(os.environ["SHARPLINK_EXPECTED_TREE"]))
     elif args.command == "tree":
         tree = tree_root(ROOT)
         if tree is None:

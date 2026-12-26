@@ -143,7 +143,9 @@ record_binary() {
   local key="$runtime-$(basename "$project")"
   if [[ -n "${SHARPLINK_MATRIX_PROVENANCE:-}" && "$RECORDED_BINARIES" != *",$key,"* ]]; then
     if [[ "$runtime" == "jit" ]]; then
-      binary="$(python3 "$SCRIPT_ROOT/eng/build_layout.py" bin "$project" --checkout "$ROOT")/$(basename "$project").dll"
+      local directory
+      directory="$(python3 "$SCRIPT_ROOT/eng/build_layout.py" bin "$project" --checkout "$ROOT")"
+      binary="$directory/$(basename "$project").dll"
     fi
     python3 "$SCRIPT_ROOT/eng/performance-matrix.py" capture \
       --output "$SHARPLINK_MATRIX_PROVENANCE" --runtime "$runtime" \

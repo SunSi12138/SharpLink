@@ -143,7 +143,7 @@ run_trim_mode() {
 </Project>
 XML
 
-  dotnet publish "$mode_work/ProjectReferenceTrimSmoke.csproj" \
+  SharpLinkBuildRoot= dotnet publish "$mode_work/ProjectReferenceTrimSmoke.csproj" \
     -c Release \
     -r "$RID" \
     --self-contained true \

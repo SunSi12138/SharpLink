@@ -186,8 +186,9 @@ def main():
                 cases.insert(0, ('gated-window', '/*/*/SharedMemoryHandshakeBacklogDiagnosticTests/*', 2, 0))
             for case, filter_, total, failed in cases:
                 label = mode + '-' + case
-                text = run(label, ['dotnet', str(bin_dir / 'SharpLink.IntegrationTests.dll'), '--treenode-filter', filter_],
-                           work, 2 if failed else 0, reports=bin_dir / 'TestResults')
+                results = temp / (label + '-results')
+                text = run(label, ['dotnet', str(bin_dir / 'SharpLink.IntegrationTests.dll'), '--treenode-filter', filter_,
+                                   '--results-directory', str(results)], work, 2 if failed else 0, reports=results)
                 inspect(text, total, failed)
                 reports = list((out / (label + '-TestResults')).glob('*.tunit-report.json'))
                 if len(reports) != 1:

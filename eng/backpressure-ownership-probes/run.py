@@ -86,7 +86,8 @@ def main():
         runtime_dir = build_dir(root, "src/SharpLink.Runtime")
         result = command(["dotnet", "build", str(HERE / "BackpressureOwnershipProbes.csproj"), *common,
                           "--artifacts-path", str(target / "build"), "--output", str(target / "bin"),
-                          f"-p:RuntimeDir={runtime_dir}"], roots["candidate"], target / "probe-build.log")
+                          f"-p:RuntimeDir={runtime_dir}"], roots["candidate"], target / "probe-build.log",
+                         env={**os.environ, "SharpLinkBuildRoot": ""})
         if result["exitCode"] != 0:
             raise RuntimeError(f"{side} probe build failed; see {target}")
         dll = target / "bin/SharpLink.Benchmarks.dll"

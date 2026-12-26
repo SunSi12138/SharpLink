@@ -7,7 +7,7 @@ mkdir -p "$evidence"
 SharpLinkBuildRoot="$(python3 eng/build_layout.py init --parent "$RUNNER_TEMP")"
 export SharpLinkBuildRoot
 tree="$(python3 eng/build_layout.py tree)"
-other="$SharpLinkBuildRoot/parallel checkout"
+other="$SharpLinkBuildRoot/_sharplink/bin/parallel checkout"
 project=src/SharpLink.Abstractions/SharpLink.Abstractions.csproj
 solution=Sharplink.slnx
 
@@ -51,6 +51,15 @@ for tfm in net10.0 net11.0; do
 done
 test -s "$tree/obj/$project/project.assets.json"
 test -n "$(find "$tree/generated" -name '*.g.cs' -print -quit)"
+# A previously built central DLL must not qualify a conflicting SDK layout.
+for option in "ArtifactsPath=$SharpLinkBuildRoot/sdk" "UseArtifactsOutput=true"; do
+  log="$evidence/conflict-${option%%=*}.log"
+  if dotnet msbuild "$project" -nologo -t:ValidateSharpLinkBuildRoot "-p:$option" > "$log" 2>&1; then
+    echo "Conflicting $option unexpectedly accepted" >&2
+    exit 1
+  fi
+  grep -q 'SharpLinkBuildRoot conflicts' "$log"
+done
 measure incremental dotnet build "$solution" -c Release --no-restore
 bash eng/verify-generated-assembly-dependencies.sh
 for suite in UnitTests Generator.Tests; do

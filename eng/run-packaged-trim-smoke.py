@@ -153,6 +153,7 @@ def main():
         manifest = package_manifest(args.package_directory.resolve(), version, commit)
         evidence["packages"] = manifest
         env = os.environ.copy()
+        env.pop("SharpLinkBuildRoot", None)  # These consumers own their SDK artifacts paths.
         dotnet = os.environ.get("DOTNET", "dotnet")
         run([dotnet, "--info"], output / "dotnet-info.log", env, evidence)
         # Work is separate from uploaded evidence: never upload package caches or stale binaries.
