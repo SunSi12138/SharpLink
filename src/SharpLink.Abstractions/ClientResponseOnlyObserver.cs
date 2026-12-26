@@ -3,37 +3,47 @@ using System.Threading.Tasks.Sources;
 
 namespace SharpLink.Abstractions;
 
-// Cross-thread bounded pooled single-stage observer for client-side response-only
-// typed interceptors. Replaces the 2-stage UnaryStageLease (2 StageReceipts + lock)
-// on the common single response-hook shape, cutting abnormal-terminal exception hops
-// and eliminating cross-thread [ThreadStatic] builder misses.
+// A detached response hook owns one physical observation. Its public receipt can
+// be abandoned, consumed inline by a continuation, or held past the next call.
 internal sealed class ClientResponseOnlyObserver<TResponse> : IValueTaskSource<TResponse>
 {
     private const int PoolCapacity = 32;
+    private static readonly bool CanPool = !typeof(ClientResponseOnlyObserver<TResponse>).IsCollectible;
     private static readonly ClientResponseOnlyObserver<TResponse>?[] Pool =
         new ClientResponseOnlyObserver<TResponse>?[PoolCapacity];
+    private static readonly ContextCallback ConsumeInContext =
+        static state => ((ClientResponseOnlyObserver<TResponse>)state!).Consume();
     private static readonly ContextCallback TransformInContext =
-        static state => ((ClientResponseOnlyObserver<TResponse>)state!).RunTransform();
+        static state => ((ClientResponseOnlyObserver<TResponse>)state!).Transform();
 
+    private readonly Lock _gate = new();
     private readonly Action _onCompleted;
     private ManualResetValueTaskSourceCore<TResponse> _core;
     private ConfiguredValueTaskAwaitable<TResponse>.ConfiguredValueTaskAwaiter _awaiter;
     private UnaryInterceptorStage _stage;
     private SharpLinkUnaryCallContext _context;
-    private ExecutionContext? _executionContext;
-    private TResponse _pendingResult = default!;
-    private Exception? _transformFailure;
+    private ExecutionContext? _terminalContext;
+    private ExecutionContext? _responseContext;
+    private TResponse _result = default!;
+    private bool _registered;
+    private bool _registering;
+    private bool _published;
+    private bool _claimed;
+    private bool _consumed;
 
-    private ClientResponseOnlyObserver()
+    private ClientResponseOnlyObserver() => _onCompleted = OnInnerCompleted;
+
+    internal static ValueTask<TResponse> Failed(Exception failure)
     {
-        _onCompleted = OnInnerCompleted;
+        // No faulted Task to go unobserved if the detached result is dropped.
+        var observer = Rent();
+        observer.Publish(failure);
+        return new(observer, observer._core.Version);
     }
 
-    // Caller must ensure !typeof(TResponse).IsCollectible.
     internal static ValueTask<TResponse> Attach(
-        UnaryInterceptorStage stage,
-        ValueTask<TResponse> pending,
-        SharpLinkUnaryCallContext context)
+        UnaryInterceptorStage stage, ValueTask<TResponse> pending, SharpLinkUnaryCallContext context,
+        ExecutionContext? terminalContext)
     {
         var observer = Rent();
         var version = observer._core.Version;
@@ -41,121 +51,152 @@ internal sealed class ClientResponseOnlyObserver<TResponse> : IValueTaskSource<T
         observer._awaiter = awaiter;
         observer._stage = stage;
         observer._context = context;
-        observer._executionContext = ExecutionContext.Capture();
+        observer._terminalContext = terminalContext;
+        observer._responseContext = ExecutionContext.Capture();
         awaiter.UnsafeOnCompleted(observer._onCompleted);
-        return new ValueTask<TResponse>(observer, version);
+        return new(observer, version);
     }
 
     private void OnInnerCompleted()
     {
-        var awaiter = _awaiter;
-        var executionContext = _executionContext;
-        _awaiter = default;
-        _executionContext = null;
-
-        TResponse result;
+        Exception? failure = null;
         try
         {
-            result = awaiter.GetResult();
+            RunInContext(_terminalContext, ConsumeInContext);
+            RunInContext(_responseContext, TransformInContext);
         }
-        catch (Exception failure)
-        {
-            _stage = default;
-            _context = default;
-            _pendingResult = default!;
-            _transformFailure = null;
-            _core.SetException(failure);
-            return;
-        }
-
-        // A late physical success still drains, but must not call a success hook after
-        // the call stopped waiting.
-        var context = _context;
-        if (context.CancellationToken.IsCancellationRequested ||
-            (context.Call.Deadline.HasValue && context.Call.Clock is { } clock &&
-             context.Call.Deadline.IsExpired(clock)))
-        {
-            _stage = default;
-            _context = default;
-            _pendingResult = default!;
-            _transformFailure = null;
-            _core.SetResult(result);
-            return;
-        }
-
-        _pendingResult = result;
-        _transformFailure = null;
-        if (executionContext is null)
-            RunTransform();
-        else
-            ExecutionContext.Run(executionContext, TransformInContext, this);
-
-        var finalResult = _pendingResult;
-        var transformFailure = _transformFailure;
+        catch (Exception exception) { failure = exception; }
+        _awaiter = default;
+        _terminalContext = null;
+        _responseContext = null;
         _stage = default;
         _context = default;
-        _pendingResult = default!;
-        _transformFailure = null;
-
-        if (transformFailure is not null)
-            _core.SetException(transformFailure);
-        else
-            _core.SetResult(finalResult);
+        Publish(failure);
     }
 
-    private void RunTransform()
+    private void RunInContext(ExecutionContext? context, ContextCallback callback)
     {
+        if (context is not null)
+        {
+            ExecutionContext.Run(context, callback, this);
+            return;
+        }
+
+        // Suppressed flow has no captured context. Still restore the completing
+        // thread's ambient after each user callback, as an async method would.
+        var launch = new CallbackLaunch(callback, this);
+        AsyncValueTaskMethodBuilder.Create().Start(ref launch);
+    }
+
+    private struct CallbackLaunch(ContextCallback callback, object state) : IAsyncStateMachine
+    {
+        public void MoveNext() => callback(state);
+        public void SetStateMachine(IAsyncStateMachine stateMachine) => throw new InvalidOperationException();
+    }
+
+    private void Consume() => _result = _awaiter.GetResult();
+
+    private void Transform()
+        => _result = RpcGeneratedUnaryInterceptors.ApplyResponseOnlyStage(_stage, _result, _context);
+
+    private void Publish(Exception? failure)
+    {
+        var result = _result;
+        _result = default!;
         try
         {
-            _pendingResult = _stage.Transform(_pendingResult, _context);
+            if (failure is null)
+                _core.SetResult(result);
+            else
+                _core.SetException(failure);
         }
-        catch (Exception failure)
+        finally
         {
-            _transformFailure = failure;
+            lock (_gate)
+            {
+                _published = true;
+                TryRecycle();
+            }
         }
     }
 
     public TResponse GetResult(short token)
     {
-        try
+        lock (_gate)
         {
-            return _core.GetResult(token);
+            if (_claimed || _core.GetStatus(token) == ValueTaskSourceStatus.Pending)
+                throw new InvalidOperationException("The Unary result cannot be consumed.");
+            _claimed = true;
         }
+        try { return _core.GetResult(token); }
         finally
         {
-            _core.Reset();
-            Return(this);
+            lock (_gate)
+            {
+                _consumed = true;
+                TryRecycle();
+            }
         }
     }
 
-    public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
+    public ValueTaskSourceStatus GetStatus(short token)
+    {
+        lock (_gate)
+            return _core.GetStatus(token);
+    }
 
     public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
-        => _core.OnCompleted(continuation, state, token, flags);
-
-    private static ClientResponseOnlyObserver<TResponse> Rent()
     {
-        var home = Environment.CurrentManagedThreadId & (PoolCapacity - 1);
-        for (var offset = 0; offset < PoolCapacity; offset++)
+        ArgumentNullException.ThrowIfNull(continuation);
+        lock (_gate)
         {
-            ref var slot = ref Pool[(home + offset) & (PoolCapacity - 1)];
-            var candidate = Volatile.Read(ref slot);
-            if (candidate is not null &&
-                ReferenceEquals(Interlocked.CompareExchange(ref slot, null, candidate), candidate))
-                return candidate;
+            if (token != _core.Version || _registered || _claimed)
+                throw new InvalidOperationException("Invalid Unary result observer.");
+            _registered = _registering = true;
         }
-        return new ClientResponseOnlyObserver<TResponse>();
+        try { _core.OnCompleted(continuation, state, token, flags); }
+        finally
+        {
+            lock (_gate)
+            {
+                _registering = false;
+                TryRecycle();
+            }
+        }
     }
 
-    private static void Return(ClientResponseOnlyObserver<TResponse> observer)
+    private void TryRecycle()
     {
+        // Never reset while SetResult, GetResult or OnCompleted can still use the
+        // source. Retire permanently before a public short token could repeat.
+        if (!_published || !_consumed || _registering || _core.Version == -1)
+            return;
+        _core.Reset();
+        _registered = _claimed = _published = _consumed = false;
+        if (!CanPool)
+            return;
         var home = Environment.CurrentManagedThreadId & (PoolCapacity - 1);
         for (var offset = 0; offset < PoolCapacity; offset++)
         {
             ref var slot = ref Pool[(home + offset) & (PoolCapacity - 1)];
             if (Volatile.Read(ref slot) is null &&
-                Interlocked.CompareExchange(ref slot, observer, null) is null)
+                Interlocked.CompareExchange(ref slot, this, null) is null)
                 return;
         }
+    }
+
+    private static ClientResponseOnlyObserver<TResponse> Rent()
+    {
+        if (!CanPool)
+            return new();
+        var home = Environment.CurrentManagedThreadId & (PoolCapacity - 1);
+        for (var offset = 0; offset < PoolCapacity; offset++)
+        {
+            ref var slot = ref Pool[(home + offset) & (PoolCapacity - 1)];
+            if (Volatile.Read(ref slot) is not null &&
+                Interlocked.Exchange(ref slot, null) is { } candidate)
+                return candidate;
+        }
+        return new();
     }
 }

@@ -222,8 +222,8 @@ internal sealed partial class SharpLinkServer
                 }
                 if (invokeTask != ValueTask.CompletedTask)
                 {
-                    if (TryExtractCompletedFault(invokeTask, out var syncFault))
-                        return CompleteSyncNoReturnFailure(
+                    if (TryExtractCompletedFault(ref invokeTask, out var syncFault))
+                        return CompleteSyncInvocationFailure(
                             syncFault!, session, requestId, callState, requestCancellationMap,
                             connection, callContext, request, method, invokeToken, serverLoopToken, requestOwner);
                     invokeTask.GetAwaiter().GetResult();
@@ -400,13 +400,14 @@ internal sealed partial class SharpLinkServer
                         invokeToken,
                         requestOwner);
                 }
-                if (TryExtractCompletedFault(invokeTask, out var syncFault))
+                if (TryExtractCompletedFault(ref invokeTask, out var syncFault))
                 {
+                    CompleteDeferredServerMetrics(ref invocationHandoff.DeferredMetrics, syncFault);
+                    callState?.CompleteDeferredMetrics(syncFault!);
                     ownsWriter = false;
-                    return CompleteSyncPayloadFailure(
-                        syncFault!, ref invocationHandoff.DeferredMetrics, writer, session, requestId,
-                        callState, requestCancellationMap, connection, responseCallContext,
-                        request, method, invokeToken, serverLoopToken, requestOwner);
+                    return CompleteSyncInvocationFailure(
+                        syncFault!, session, requestId, callState, requestCancellationMap,
+                        connection, responseCallContext, request, method, invokeToken, serverLoopToken, requestOwner, writer);
                 }
                 invokeTask.GetAwaiter().GetResult();
             }
@@ -528,11 +529,14 @@ internal sealed partial class SharpLinkServer
         }
     }
 
-    private static bool TryExtractCompletedFault(ValueTask task, out Exception? exception)
+    private static bool TryExtractCompletedFault(ref ValueTask task, out Exception? exception)
     {
         if (task.IsFaulted)
         {
+            // AsTask consumes a source-backed receipt. Even an unexpected
+            // non-faulted conversion must be consumed through the replacement.
             var faultTask = task.AsTask();
+            task = new ValueTask(faultTask);
             if (faultTask.Exception is { InnerException: { } inner })
             {
                 exception = inner;
@@ -543,43 +547,25 @@ internal sealed partial class SharpLinkServer
         return false;
     }
 
-    private ValueTask CompleteSyncNoReturnFailure(
+    private ValueTask CompleteSyncInvocationFailure(
         Exception exception, RpcSession session, long requestId, ServerCallCancellationState? callState,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap, ServerConnectionState connection,
         SharpLinkCallContextSnapshot? callContext, ServerRequestEnvelope request, RpcMethodDescriptor method,
-        CancellationToken invokeToken, CancellationToken serverLoopToken, ServerDispatchPermit requestOwner)
+        CancellationToken invokeToken, CancellationToken serverLoopToken, ServerDispatchPermit requestOwner,
+        IRpcByteBufferWriter? writer = null)
     {
-        CompleteFailedRequestStreams(session, requestId, exception);
+        try { CompleteFailedRequestStreams(session, requestId, exception); }
+        finally
+        {
+            if (writer is not null)
+                _runtimeContext.Buffers.Return(writer);
+        }
         var responseSend = TryClaimCallCompletion(callState, request.RpcDeadline, serverLoopToken)
             ? session.SendRpcErrorWithBackpressureAsync(
                 requestId,
                 exception is OperationCanceledException
                     ? MapServerCancellationException(callState, request.RpcDeadline)
                     : MapServiceException(exception, callContext, connection, request.RpcDeadline,
-                        request.Metadata, session, method, requestId, invokeToken),
-                connection.ConnectionToken)
-            : TrySendModuleDrainError(callState, session, requestId, connection.ConnectionToken);
-        return ReleaseDispatchResourcesAfterResponseAsync(
-            responseSend, callState, requestId, requestCancellationMap, connection, requestOwner);
-    }
-
-    private ValueTask CompleteSyncPayloadFailure(
-        Exception exception, ref SharpLinkTelemetry.CallScope deferredMetrics, IRpcByteBufferWriter writer,
-        RpcSession session, long requestId, ServerCallCancellationState? callState,
-        StripedLongMap<ServerCallCancellationState> requestCancellationMap, ServerConnectionState connection,
-        SharpLinkCallContextSnapshot? responseCallContext, ServerRequestEnvelope request, RpcMethodDescriptor method,
-        CancellationToken invokeToken, CancellationToken serverLoopToken, ServerDispatchPermit requestOwner)
-    {
-        CompleteDeferredServerMetrics(ref deferredMetrics, exception);
-        callState?.CompleteDeferredMetrics(exception);
-        CompleteFailedRequestStreams(session, requestId, exception);
-        _runtimeContext.Buffers.Return(writer);
-        var responseSend = TryClaimCallCompletion(callState, request.RpcDeadline, serverLoopToken)
-            ? session.SendRpcErrorWithBackpressureAsync(
-                requestId,
-                exception is OperationCanceledException
-                    ? MapServerCancellationException(callState, request.RpcDeadline)
-                    : MapServiceException(exception, responseCallContext, connection, request.RpcDeadline,
                         request.Metadata, session, method, requestId, invokeToken),
                 connection.ConnectionToken)
             : TrySendModuleDrainError(callState, session, requestId, connection.ConnectionToken);

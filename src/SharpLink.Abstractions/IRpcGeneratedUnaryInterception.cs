@@ -223,22 +223,47 @@ public sealed partial class RpcGeneratedUnaryInterceptors
                     context.EnsureProgress();
                 }
 
-                var pending = terminal.InvokeAsync(request);
-                if (pending.IsCompleted)
+                // Run both the terminal and its synchronous result access inside
+                // their own context. A client hook observes its caller's ambient.
+                var invocation = new ClientTerminalLaunch<TRequest, TResponse, TTerminal>(request, terminal);
+                AsyncValueTaskMethodBuilder<TResponse>.Create().Start(ref invocation);
+                if (!invocation.IsPending)
                 {
-                    Result = pending.IsFaulted
-                        ? new ValueTask<TResponse>(pending.AsTask())
-                        : new ValueTask<TResponse>(ApplyResponseOnlyStage(stage, pending.GetAwaiter().GetResult(), context));
+                    Result = new(ApplyResponseOnlyStage(stage, invocation.Value, context));
                     return;
                 }
-                Result = typeof(TResponse).IsCollectible
-                    ? AwaitServerResponseOnlyAsync(stage, pending, context)
-                    : ClientResponseOnlyObserver<TResponse>.Attach(stage, pending, context);
+                Result = ClientResponseOnlyObserver<TResponse>.Attach(
+                    stage, invocation.Pending, context, invocation.TerminalContext);
             }
             catch (Exception failure)
             {
-                Result = ValueTask.FromException<TResponse>(failure);
+                Result = ClientResponseOnlyObserver<TResponse>.Failed(failure);
             }
+        }
+
+        public void SetStateMachine(IAsyncStateMachine stateMachine) => throw new InvalidOperationException();
+    }
+
+    private struct ClientTerminalLaunch<TRequest, TResponse, TTerminal>(TRequest request, TTerminal terminal)
+        : IAsyncStateMachine
+        where TTerminal : struct, IRpcGeneratedUnaryTerminal<TRequest, TResponse>
+    {
+        internal TResponse Value = default!;
+        internal bool IsPending;
+        internal ValueTask<TResponse> Pending;
+        internal ExecutionContext? TerminalContext;
+
+        public void MoveNext()
+        {
+            var pending = terminal.InvokeAsync(request);
+            if (pending.IsCompleted)
+            {
+                Value = pending.GetAwaiter().GetResult();
+                return;
+            }
+            IsPending = true;
+            Pending = pending;
+            TerminalContext = ExecutionContext.Capture();
         }
 
         public void SetStateMachine(IAsyncStateMachine stateMachine) => throw new InvalidOperationException();
@@ -290,7 +315,7 @@ public sealed partial class RpcGeneratedUnaryInterceptors
         UnaryInterceptorStage stage, ValueTask<TResponse> pending, SharpLinkUnaryCallContext context)
         => ApplyResponseOnlyStage(stage, await pending.ConfigureAwait(false), context);
 
-    private static TResponse ApplyResponseOnlyStage<TResponse>(
+    internal static TResponse ApplyResponseOnlyStage<TResponse>(
         UnaryInterceptorStage stage, TResponse result, SharpLinkUnaryCallContext context)
     {
         if (context.CancellationToken.IsCancellationRequested ||

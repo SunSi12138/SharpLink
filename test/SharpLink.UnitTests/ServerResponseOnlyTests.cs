@@ -49,10 +49,10 @@ public sealed class ServerResponseOnlyTests
         var result = await Run(chain, new Terminal(() => new ValueTask<int>(source, 0)));
         Check(result == 42 && source.Reads == 1 && response.Hits == 1,
             "completion during launch must consume and transform the terminal once");
-        await VerifyClientResponseOnlyAsync();
     }
 
-    private static async Task VerifyClientResponseOnlyAsync()
+    [Test]
+    public async Task DetachedResponseOnlyShouldDrainLateSuccessAndPropagateFaults()
     {
         var ambient = new AsyncLocal<int> { Value = 11 };
         var observedAmbient = 0;
@@ -91,7 +91,9 @@ public sealed class ServerResponseOnlyTests
     }
 
     [Test]
-    public async Task ResponseHooksShouldRetainTheirOwnEntryContext()
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ResponseHooksShouldRetainTheirOwnEntryContext(bool detachedResults)
     {
         var ambient = new AsyncLocal<int> { Value = 1 };
         for (var count = 1; count <= 2; count++)
@@ -99,8 +101,8 @@ public sealed class ServerResponseOnlyTests
             var outer = new Response(CheckEntry);
             var inner = new Response(CheckEntry);
             var chain = count == 1
-                ? new RpcGeneratedUnaryInterceptors([new(outer)])
-                : new RpcGeneratedUnaryInterceptors([new(outer), new(inner)]);
+                ? new RpcGeneratedUnaryInterceptors([new(outer)], detachedResults)
+                : new RpcGeneratedUnaryInterceptors([new(outer), new(inner)], detachedResults);
             var inlineSource = new ContextSource(ambient);
             inlineSource.Complete();
             var inline = Run(chain, new Terminal(() => Invoke(new ValueTask<int>(inlineSource, 0))));
@@ -124,6 +126,78 @@ public sealed class ServerResponseOnlyTests
             Check(ambient.Value == 1, "response hook inherited a nested AsyncLocal change");
             ambient.Value = 3;
         }
+    }
+
+    [Test]
+    public async Task DetachedReceiptRejectsPrematureAndStaleConsumption()
+    {
+        var response = new Response();
+        var chain = new RpcGeneratedUnaryInterceptors([new(response)], detachedResults: true);
+        var first = new TaskCompletionSource<int>();
+        var pending = Run(chain, new Terminal(() => new(first.Task)));
+        var stale = pending.GetAwaiter();
+        RejectRead();
+        first.SetResult(11);
+        Check(await pending == 11, "a premature read must leave the first observation intact");
+
+        var second = new TaskCompletionSource<int>();
+        var current = Run(chain, new Terminal(() => new(second.Task)));
+        RejectRead();
+        second.SetResult(12);
+        RejectRead();
+        Check(await current == 12 && response.Hits == 2, "a stale read must not reset the next lease");
+
+        void RejectRead()
+        {
+            try { _ = stale.GetResult(); }
+            catch (InvalidOperationException) { return; }
+            throw new Exception("an invalid observer read succeeded");
+        }
+    }
+
+    [Test]
+    [NotInParallel]
+    public Task AbandonedClientReceiptStillObservesItsTerminalFault()
+        => TaskFaultAssert.ObservedAsync(new InvalidOperationException("abandoned terminal"), static failure =>
+        {
+            var response = new Response();
+            var chain = new RpcGeneratedUnaryInterceptors([new(response)], detachedResults: true);
+            _ = Run(chain, new Terminal(() => ValueTask.FromException<int>(failure)));
+            var pending = new TaskCompletionSource<int>();
+            _ = Run(chain, new Terminal(() => new(pending.Task)));
+            pending.SetException(failure);
+            Check(response.Hits == 0, "a failed terminal cannot invoke a response hook");
+            return Task.CompletedTask;
+        });
+
+    [Test]
+    public async Task DetachedClientObserverReportsClockAndHookFailuresOnce()
+    {
+        var error = new InvalidOperationException("client observer failure");
+        var clock = new FailingClock(error);
+        var method = new RpcMethodDescriptor(1, 1, RpcMethodKind.Unary, true, false, false, null);
+        var call = new SharpLinkCallContextValue(null, null, null, RpcDeadline.Create(TimeSpan.FromMinutes(1), clock), clock);
+        var response = new Response(() => throw error);
+        var chain = new RpcGeneratedUnaryInterceptors([new(response)], detachedResults: true);
+        foreach (var failClock in new[] { true, false })
+        {
+            clock.Fail = false;
+            var pending = new TaskCompletionSource<int>();
+            var result = chain.InvokeAsync<int, int, Terminal>(0, new(method, call, default), new(() => new(pending.Task)));
+            clock.Fail = failClock;
+            pending.SetResult(1);
+            Exception? observed = null;
+            try { _ = await result.AsTask().WaitAsync(TimeSpan.FromSeconds(2)); }
+            catch (Exception exception) { observed = exception; }
+            Check(ReferenceEquals(observed, error), "the caller must receive the original callback failure");
+        }
+        Check(response.Hits == 1, "a clock failure must prevent the transform");
+    }
+
+    private sealed class FailingClock(Exception error) : TimeProvider
+    {
+        internal bool Fail;
+        public override long GetTimestamp() => Fail ? throw error : 0;
     }
 
     private sealed class ContextSource(AsyncLocal<int> ambient) : IValueTaskSource<int>

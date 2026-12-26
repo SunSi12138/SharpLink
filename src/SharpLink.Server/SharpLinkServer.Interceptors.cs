@@ -340,12 +340,8 @@ internal sealed partial class SharpLinkServer
             {
                 if (deferMetricFailure)
                     return invocation;
-                if (TryExtractCompletedFault(invocation, out var fault))
-                {
-                    deferredMetrics = default;
-                    telemetry.CompleteSynchronousServerFailure(fault!);
-                    return invocation;
-                }
+                // The telemetry catch owns this failure. A source-backed ValueTask
+                // cannot be converted to Task here and then returned for a second read.
                 invocation.GetAwaiter().GetResult();
                 deferredMetrics = default;
                 telemetry.Complete();
@@ -373,6 +369,28 @@ internal sealed partial class SharpLinkServer
         }
     }
 
+    internal static ValueTask FinishGeneratedInputInvocationAsync(
+        ValueTask invocation, ServerGeneratedBridge inputOwner, long requestId)
+        // Only default carries no source. A completed source must still be
+        // consumed before the inputs can be closed, including on success.
+        => invocation == ValueTask.CompletedTask
+            ? inputOwner.FinishGeneratedInputsAsync(requestId)
+            : AwaitInvocationAndFinishInputsAsync(invocation, inputOwner, requestId);
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private static async ValueTask AwaitInvocationAndFinishInputsAsync(
+        ValueTask invocation, ServerGeneratedBridge inputOwner, long requestId)
+    {
+        try { await invocation.ConfigureAwait(false); }
+        catch (Exception failure)
+        {
+            try { await inputOwner.FinishGeneratedInputsAsync(requestId).ConfigureAwait(false); }
+            catch (Exception cleanup) { throw new AggregateException(failure, cleanup); }
+            throw;
+        }
+
+        await inputOwner.FinishGeneratedInputsAsync(requestId).ConfigureAwait(false);
+    }
 
     private async ValueTask InvokeServiceWithLeaseAsync(
         RpcGeneratedMethodExecutor execute,

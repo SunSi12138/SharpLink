@@ -32,7 +32,6 @@ internal sealed partial class StreamFlowController
             Key = key;
             EncodedBytes = encodedBytes;
             CanCreateState = canCreateState;
-            ReturnFalseOnCancel = false;
             Rejection = null;
             _registrationState = 0;
         }

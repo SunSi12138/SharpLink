@@ -47,7 +47,7 @@ internal sealed partial class RpcSession
         long requestId, ushort streamId, int encodedBytes, CancellationToken cancellationToken,
         bool allowSizedCreditSlot = false)
     {
-        var controller = _protocolState.FlowController;
+        var controller = Volatile.Read(ref _protocolState).FlowController;
         if (controller is null)
             return ValueTask.FromResult(!cancellationToken.IsCancellationRequested);
         return controller.TryAcquireSendCreditAsync(
@@ -157,7 +157,7 @@ internal sealed partial class RpcSession
         RpcDeadline deadline,
         TimeProvider timeProvider,
         CancellationToken terminalToken,
-        bool returnOnCancel = false)
+        bool returnOnCancel)
     {
         var creditBytes = Math.Max(1, encodedBytes);
         var creditAcquired = false;
@@ -186,19 +186,11 @@ internal sealed partial class RpcSession
             }
             creditAcquired = true;
 
-            if (returnOnCancel)
+            if (!TryPublishClientSizedChunkCore(requestId, streamId, item, sizedCodec, encodedBytes,
+                    deadline, timeProvider, terminalToken, returnOnCancel, ref sizedSnapshot, ref writer, ref ownsWriter))
             {
-                if (!TryPublishClientSizedChunkCore(requestId, streamId, item, sizedCodec, encodedBytes,
-                        deadline, timeProvider, terminalToken, ref sizedSnapshot, ref writer, ref ownsWriter))
-                {
-                    ReturnUnsentStreamCredit(requestId, streamId, creditBytes);
-                    return;
-                }
-            }
-            else
-            {
-                PublishClientSizedChunkCore(requestId, streamId, item, sizedCodec, encodedBytes,
-                    deadline, timeProvider, terminalToken, ref sizedSnapshot, ref writer, ref ownsWriter);
+                creditAcquired = false;
+                ReturnUnsentStreamCredit(requestId, streamId, creditBytes);
             }
         }
         catch
@@ -254,7 +246,7 @@ internal sealed partial class RpcSession
     private async ValueTask SendEligibleClientSizedChunkAsync<T>(
         long requestId, ushort streamId, T item, IRpcSizedCodec<T> sizedCodec, int encodedBytes,
         IRpcSizedCodecSnapshot? sizedSnapshot, RpcDeadline deadline, TimeProvider timeProvider,
-        CancellationToken terminalToken, bool returnOnCancel = false)
+        CancellationToken terminalToken, bool returnOnCancel)
     {
         var creditBytes = Math.Max(1, encodedBytes);
         var creditAcquired = false;
@@ -279,16 +271,11 @@ internal sealed partial class RpcSession
                     allowSizedCreditSlot: true).ConfigureAwait(false);
             }
             creditAcquired = true;
-            if (returnOnCancel)
+            if (!TryPublishClientSizedChunkCore(requestId, streamId, item, sizedCodec, encodedBytes,
+                    deadline, timeProvider, terminalToken, returnOnCancel, ref sizedSnapshot, ref writer, ref ownsWriter))
             {
-                if (!TryPublishClientSizedChunkCore(requestId, streamId, item, sizedCodec, encodedBytes,
-                        deadline, timeProvider, terminalToken, ref sizedSnapshot, ref writer, ref ownsWriter))
-                    ReturnUnsentStreamCredit(requestId, streamId, creditBytes);
-            }
-            else
-            {
-                PublishClientSizedChunkCore(requestId, streamId, item, sizedCodec, encodedBytes,
-                    deadline, timeProvider, terminalToken, ref sizedSnapshot, ref writer, ref ownsWriter);
+                creditAcquired = false;
+                ReturnUnsentStreamCredit(requestId, streamId, creditBytes);
             }
         }
         catch
@@ -311,9 +298,9 @@ internal sealed partial class RpcSession
     private bool TryPublishClientSizedChunkCore<T>(
         long requestId, ushort streamId, T item, IRpcSizedCodec<T> sizedCodec, int encodedBytes,
         RpcDeadline deadline, TimeProvider timeProvider, CancellationToken terminalToken,
-        ref IRpcSizedCodecSnapshot? sizedSnapshot, ref IRpcByteBufferWriter? writer, ref bool ownsWriter)
+        bool returnOnCancel, ref IRpcSizedCodecSnapshot? sizedSnapshot, ref IRpcByteBufferWriter? writer, ref bool ownsWriter)
     {
-        if (terminalToken.IsCancellationRequested)
+        if (returnOnCancel && terminalToken.IsCancellationRequested)
         {
             ReleaseFailedClientSizedSnapshot(sizedCodec, sizedSnapshot);
             sizedSnapshot = null;
@@ -342,49 +329,12 @@ internal sealed partial class RpcSession
         var actualEncodedBytes = writer.WrittenCount - ProtocolV2Constants.HeaderBytes - sizeof(ushort);
         if (actualEncodedBytes != encodedBytes)
             throw new InvalidOperationException("Client stream item size differed after credit was acquired.");
-        if (terminalToken.IsCancellationRequested)
+        if (returnOnCancel && terminalToken.IsCancellationRequested)
             return false;
         ThrowIfClientStreamPublicationRejected(deadline, timeProvider, terminalToken);
         ownsWriter = false;
         SendPacket(writer);
         return true;
-    }
-
-    private void PublishClientSizedChunkCore<T>(
-        long requestId, ushort streamId, T item, IRpcSizedCodec<T> sizedCodec, int encodedBytes,
-        RpcDeadline deadline, TimeProvider timeProvider, CancellationToken terminalToken,
-        ref IRpcSizedCodecSnapshot? sizedSnapshot, ref IRpcByteBufferWriter? writer, ref bool ownsWriter)
-    {
-        writer = RentSizedStreamItemFrameWriter(encodedBytes);
-        using (writer.BeginPacketScope(
-                   ProtocolV2FrameType.StreamData,
-                   ProtocolV2FrameFlags.None,
-                   unchecked((ulong)requestId)))
-        {
-            writer.GetSpan(sizeof(ushort) + encodedBytes + 4);
-            writer.Advance(0);
-            var idSpan = writer.GetSpan(sizeof(ushort));
-            BinaryPrimitives.WriteUInt16LittleEndian(idSpan, streamId);
-            writer.Advance(sizeof(ushort));
-            sizedCodec.SerializeSized(item, writer, encodedBytes, sizedSnapshot);
-            if (sizedSnapshot is not null)
-            {
-                var snapshotToRelease = sizedSnapshot;
-                sizedSnapshot = null;
-                sizedCodec.ReleaseSnapshot(snapshotToRelease);
-            }
-        }
-
-        var actualEncodedBytes = writer.WrittenCount - ProtocolV2Constants.HeaderBytes - sizeof(ushort);
-        if (actualEncodedBytes != encodedBytes)
-        {
-            throw new InvalidOperationException(
-                "Client stream item size differed after credit was acquired.");
-        }
-
-        ThrowIfClientStreamPublicationRejected(deadline, timeProvider, terminalToken);
-        ownsWriter = false;
-        SendPacket(writer);
     }
 
     private static void ReleaseFailedClientSizedSnapshot<T>(

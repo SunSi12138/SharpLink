@@ -99,7 +99,7 @@ internal sealed partial class StreamFlowController
         private bool _reuseRejected;
         internal SendState? Direction { get; private set; }
         internal long DirectionLease { get; private set; }
-        internal bool MayReuse => !Volatile.Read(ref _reuseRejected);
+        internal bool MayReuse => _source.Version != -1 && !Volatile.Read(ref _reuseRejected);
         internal bool CanDisplaceAfterConsumption => (Volatile.Read(ref _settlement) & Consumed) != 0 && MayReuse;
         internal bool DetachedForConsumedHandoff { get; private set; }
 
@@ -160,35 +160,22 @@ internal sealed partial class StreamFlowController
         void IValueTaskSource.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
             => _source.OnCompleted(continuation, state, token, flags);
 
-        void IValueTaskSource.GetResult(short token)
-        {
-            try { _source.GetResult(token); }
-            catch
-            {
-                // A stale token or a premature read is not consumption of this lease.
-                if (_source.Version == token && _source.GetStatus(token) != ValueTaskSourceStatus.Pending)
-                    Finish(Consumed);
-                throw;
-            }
-            Finish(Consumed);
-        }
+        void IValueTaskSource.GetResult(short token) => Consume(token);
 
         ValueTaskSourceStatus IValueTaskSource<bool>.GetStatus(short token) => _source.GetStatus(token);
         void IValueTaskSource<bool>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
             => _source.OnCompleted(continuation, state, token, flags);
 
-        bool IValueTaskSource<bool>.GetResult(short token)
+        bool IValueTaskSource<bool>.GetResult(short token) => Consume(token);
+
+        private bool Consume(short token)
         {
-            bool granted;
-            try { granted = _source.GetResult(token); }
-            catch
-            {
-                if (_source.Version == token && _source.GetStatus(token) != ValueTaskSourceStatus.Pending)
-                    Finish(Consumed);
-                throw;
-            }
-            Finish(Consumed);
-            return granted;
+            // A stale or premature read must never retire the current lease,
+            // even if publication races with the rejected read.
+            if (_source.GetStatus(token) == ValueTaskSourceStatus.Pending)
+                throw new InvalidOperationException("Send credit is still pending.");
+            try { return _source.GetResult(token); }
+            finally { Finish(Consumed); }
         }
     }
 }
