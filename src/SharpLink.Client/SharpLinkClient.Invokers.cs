@@ -34,7 +34,13 @@ internal sealed partial class SharpLinkClient
             else if (interceptors.Count != 0)
                 invocation = InvokeOneWayInterceptedAsync(method, request, requestCodec, streams, interceptors, control, cancellationToken);
             else
+            {
                 invocation = InvokeOneWayCoreAsync(method, request, requestCodec, streams, control, cancellationToken);
+                // Telemetry and interceptor terminals already await their transport once.
+                // The direct path must consume even a ready pooled fault before handoff.
+                if (method.HasClientStreams)
+                    return AwaitLogicalInvocationAsync(invocation);
+            }
             return CompleteLogicalInvocation(invocation);
         }
         catch
@@ -522,6 +528,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
+    [AsyncMethodBuilder(typeof(CollectibleAwarePoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask InvokeOneWayStreamingCoreAsync<TRequest, TStreams>(
         RpcMethodDescriptor method,
         TRequest request,
