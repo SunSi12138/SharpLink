@@ -138,8 +138,7 @@ internal sealed partial class SharpLinkServer
                     request.RpcDeadline,
                     serverLoopToken,
                     moduleCancellation,
-                    requestCancellationMap,
-                    needsInvocationToken);
+                    requestCancellationMap);
                 admittedCallState.AttachAdmissionProgramUse(admissionProgram);
                 ownsAdmissionProgramUse = false;
                 if (descriptor.HasClientStreams)
@@ -152,8 +151,9 @@ internal sealed partial class SharpLinkServer
                         checked((int)payload.Length),
                         allowQueue: true,
                         deadline: request.RpcDeadline,
-                        cancellationToken: admittedCallState.InvocationToken,
-                        queuedPlainCall: canHandoffPlainQueue ? admittedCallState : null);
+                        cancellationToken: default,
+                        queuedPlainCall: canHandoffPlainQueue ? admittedCallState : null,
+                        deferredInvocation: needsInvocationToken ? admittedCallState : null);
                 }
                 catch (Exception exception)
                 {
@@ -197,12 +197,13 @@ internal sealed partial class SharpLinkServer
                             oneWay: false);
                     }
 
-                    ReserveQueuedAdmissionRequestStreams(
-                        connection,
-                        requestId,
-                        descriptor.ClientStreamCount,
-                        admittedCallState,
-                        queuedRetainedPayload);
+                    if (TryReserveQueuedAdmissionRequestStreams(
+                            connection, requestId, descriptor.ClientStreamCount, admittedCallState,
+                            queuedRetainedPayload) is { } reservationFailure)
+                    {
+                        return FinishRejectedQueuedAdmissionAsync(admissionTask, connection, requestId,
+                            requestCancellationMap, admittedCallState, oneWay: false, reservationFailure);
+                    }
                     if (handoff.Enabled && !isCompressed && descriptor.Kind == RpcMethodKind.Unary &&
                         !moduleCancellation.CanBeCanceled && !admissionTask.IsCompleted)
                     {
@@ -255,6 +256,8 @@ internal sealed partial class SharpLinkServer
                 }
                 if (!decision.HasBoundLogicalPermit)
                     admittedCallState.AttachAdmissionLease(decision.Lease!);
+                if (needsInvocationToken)
+                    admittedCallState.BeginDeferredAdmissionCancellation();
             }
 
             if (!binding.CanPrepareDispatch())

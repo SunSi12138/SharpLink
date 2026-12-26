@@ -400,7 +400,8 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
         bool allowQueue,
         RpcDeadline deadline,
         CancellationToken cancellationToken,
-        ServerCallCancellationState? queuedPlainCall = null)
+        ServerCallCancellationState? queuedPlainCall = null,
+        ServerCallCancellationState? deferredInvocation = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(retainedBytes);
         if (_kernel.IsDraining)
@@ -475,6 +476,22 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                 ? AdmissionDecision.Reject(queueReason, SharpLinkErrorCode.Unavailable)
                 : AdmissionDecision.Reject(queueReason));
         }
+
+        // No consumer has seen the invocation token yet. Immediate rejections
+        // never need one. A real wait must link the same per-call source used
+        // later by pre-admission streams, decompression and the handler.
+        if (deferredInvocation is not null)
+        {
+            try { cancellationToken = deferredInvocation.BeginDeferredAdmissionCancellation(); }
+            catch
+            {
+                // The queue wait does not own these resources until it starts.
+                try { _kernel.ReleaseQueue(retainedBytes); }
+                finally { request?.Dispose(); }
+                throw;
+            }
+        }
+
         if (queuedPlainCall is not null && partition is null && request is null && singleRule is not null &&
             ReferenceEquals(_timeProvider, TimeProvider.System) &&
             (failedSlot.Limiter is AdmissionRateState ||
