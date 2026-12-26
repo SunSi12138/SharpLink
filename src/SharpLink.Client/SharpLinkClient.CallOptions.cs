@@ -238,9 +238,11 @@ internal sealed partial class SharpLinkClient
     // is the deadline-claim arbitration. Every immutable input (frozen deadline, time provider,
     // captured retry generation, telemetry detail) lives on the resolved call control, so this
     // object stays a single mutable flag and cannot drift out of sync with a copied control.
-    internal sealed class ClientLogicalCallState
+    internal sealed class ClientLogicalCallState : IDeadlineClaimSink
     {
         private int _deadlineClaimed;
+
+        void IDeadlineClaimSink.TryClaimDeadline() => _ = TryClaimDeadline();
 
         internal bool TryEnterProgress(RpcDeadline deadline, TimeProvider timeProvider)
         {

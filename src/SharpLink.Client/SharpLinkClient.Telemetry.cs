@@ -31,7 +31,7 @@ internal sealed partial class SharpLinkClient
                     method, request, requestCodec, responseCodec, interceptors, control, cancellationToken,
                     CanPoolUnaryInterceptorChain<TRequest, TResponse>(control.Deadline, _runtimeContext.TimeProvider),
                     unaryLifetime);
-                // ObserveCallAsync below always consumes the inner result, even
+                // The observer below always consumes the inner result, even
                 // if it has already completed or the public caller abandons it.
             }
             else
@@ -41,17 +41,16 @@ internal sealed partial class SharpLinkClient
                 invocation = InvokeConfiguredUnaryAsync(
                     method, request, requestCodec, responseCodec, control, cancellationToken, unaryLifetime,
                     metricIdentity: attemptMetricIdentity);
+            }
+
+            if (!scope.HasActivity && !typeof(TResponse).IsCollectible)
+                return new(UnaryCompletionObserver<TResponse>.Observe(invocation, scope, this),
+                    LogicalOwnershipTransferred: true);
+
+            if (interceptors.Count == 0)
+            {
                 // Only the result type closes the pooled state machine. A collectible result
                 // must not enter the builder's thread-static cache (dotnet/runtime#134983).
-                // Reuse the existing observer for an enabled retry with no actual Activity.
-                // Do not fuse it with logical invocation release or bypass it on listener detach.
-                if (method.HasResponsePayload &&
-                    (!method.IsIdempotent ||
-                     (control.RetryGeneration is { Enabled: true } && !scope.HasActivity &&
-                      !ReferenceEquals(control.SiteForDispatch, PreparedBindingSite.Unprepared))) &&
-                    !typeof(TResponse).IsCollectible)
-                    return new(ObservePooledUnaryAsync(invocation, scope));
-
                 if (method.HasResponsePayload && method.IsIdempotent && scope.HasAllActivityData &&
                     control.TypedInterceptors is null && unaryLifetime is null &&
                     control.RetryGeneration is { Enabled: true } &&

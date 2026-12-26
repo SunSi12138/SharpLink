@@ -53,25 +53,204 @@ internal sealed partial class SharpLinkClient
         in ResolvedCallControl control,
         CancellationToken cancellationToken)
     {
+        if (CanUseFastRetryAttempt1<TRequest, TResponse>(in control))
+        {
+            return InvokeUnaryRetryFastAttempt1Async(
+                method, request, requestCodec, responseCodec, control,
+                metricIdentity: null, cancellationToken, releaseLogicalInvocation: true);
+        }
+
         var invocation = InvokeSelectedUnaryRetryAsync(
             method, request, requestCodec, responseCodec, control, metricIdentity: null, cancellationToken);
         return typeof(TResponse).IsCollectible
             ? AwaitLogicalInvocationAsync(invocation)
-            : AwaitPooledLogicalInvocationAsync(invocation);
+            : UnaryCompletionObserver<TResponse>.ObserveLogical(invocation, this, consumeCompleted: true);
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool CanUseFastRetryAttempt1<TRequest, TResponse>(in ResolvedCallControl control)
+        => !typeof(TRequest).IsCollectible && !typeof(TResponse).IsCollectible &&
+           (control.TelemetryDetailMode != SharpLinkTelemetryDetailMode.Detailed ||
+            !SharpLinkTelemetry.ClientActivitySource.HasListeners());
 
     private ValueTask<TResponse> InvokeSelectedUnaryRetryAsync<TRequest, TResponse>(
         RpcMethodDescriptor method, TRequest request, IRpcCodec<TRequest> requestCodec,
         IRpcCodec<TResponse> responseCodec, ResolvedCallControl control, RpcMetricIdentity? metricIdentity,
         CancellationToken cancellationToken)
-        => control.Deadline.HasValue && cancellationToken.CanBeCanceled &&
-           control.RetryGeneration!.Settings.MaxAttempts > 2
+    {
+        if (CanUseFastRetryAttempt1<TRequest, TResponse>(in control))
+        {
+            return InvokeUnaryRetryFastAttempt1Async(
+                method, request, requestCodec, responseCodec, control,
+                metricIdentity, cancellationToken, releaseLogicalInvocation: false);
+        }
+
+        return control.Deadline.HasValue && cancellationToken.CanBeCanceled &&
+               control.RetryGeneration!.Settings.MaxAttempts > 2
             ? InvokeUnaryWithRetryAsync<TRequest, TResponse, RepeatedTimedRetryCancellation>(
                 method, request, requestCodec, responseCodec, control, metricIdentity,
                 new RepeatedTimedRetryCancellation(cancellationToken))
             : InvokeUnaryWithRetryAsync<TRequest, TResponse, SingleRetryCancellation>(
                 method, request, requestCodec, responseCodec, control, metricIdentity,
                 new SingleRetryCancellation(cancellationToken));
+    }
+
+    private ValueTask<TResponse> ContinueSelectedUnaryRetryAsync<TRequest, TResponse>(
+        RpcMethodDescriptor method,
+        TRequest request,
+        IRpcCodec<TRequest> requestCodec,
+        IRpcCodec<TResponse> responseCodec,
+        ResolvedCallControl control,
+        RpcMetricIdentity? metricIdentity,
+        CancellationToken cancellationToken,
+        EndpointRetrySelectionState selection,
+        AttemptOutcomeState? outcome,
+        SharpLinkRetryDecision firstDecision,
+        bool releaseLogicalInvocation)
+        => control.Deadline.HasValue && cancellationToken.CanBeCanceled &&
+           control.RetryGeneration!.Settings.MaxAttempts > 2
+            ? ContinueUnaryWithRetryAsync<TRequest, TResponse, RepeatedTimedRetryCancellation>(
+                method, request, requestCodec, responseCodec, control, metricIdentity,
+                new RepeatedTimedRetryCancellation(cancellationToken),
+                selection, outcome, firstDecision, releaseLogicalInvocation)
+            : ContinueUnaryWithRetryAsync<TRequest, TResponse, SingleRetryCancellation>(
+                method, request, requestCodec, responseCodec, control, metricIdentity,
+                new SingleRetryCancellation(cancellationToken),
+                selection, outcome, firstDecision, releaseLogicalInvocation);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private async ValueTask<TResponse> ContinueUnaryWithRetryAsync<TRequest, TResponse, TCancellation>(
+        RpcMethodDescriptor method,
+        TRequest request,
+        IRpcCodec<TRequest> requestCodec,
+        IRpcCodec<TResponse> responseCodec,
+        ResolvedCallControl control,
+        RpcMetricIdentity? metricIdentity,
+        TCancellation cancellation,
+        EndpointRetrySelectionState selection,
+        AttemptOutcomeState? outcome,
+        SharpLinkRetryDecision decision,
+        bool releaseLogicalInvocation)
+        where TCancellation : struct, IRetryCancellation
+    {
+        try
+        {
+            var attempt = 1;
+            while (true)
+            {
+                if (attempt > 1)
+                {
+                    cancellation.Caller.ThrowIfCancellationRequested();
+                    EnsureLogicalCallProgress(control);
+                    if (outcome is not null)
+                        outcome.ResetForRetryAttempt();
+                    else
+                        SharpLinkTelemetry.RecordClientAttempt();
+
+                    var attemptScope = StartClientAttemptTelemetry(control, method, attempt, metricIdentity);
+                    var eligibleBuiltinDeferral = outcome is not null &&
+                        attempt < control.RetryGeneration!.Settings.MaxAttempts &&
+                        control.RetryGeneration!.Policy is null && !attemptScope.HasActivity &&
+                        ReferenceEquals(_runtimeContext.TimeProvider, TimeProvider.System);
+                    var deferAdmissionDenial = _endpointAdmissionPolicy is not null && eligibleBuiltinDeferral &&
+                        (_cluster is null || control.SiteForDispatch.IsBalanced);
+                    try
+                    {
+                        var invocation = InvokeUnaryRetryAttemptAsync(
+                            method,
+                            method.MethodId, method.HasResponsePayload,
+                            request, requestCodec, responseCodec, control, ref selection, outcome, cancellation.Caller,
+                            deferAdmissionDenial,
+                            eligibleBuiltinDeferral && CanRetryByDefault(SharpLinkErrorCode.Unavailable));
+                        if (invocation is { } pending)
+                        {
+                            var response = await pending.ConfigureAwait(false);
+                            EnsureLogicalCallProgress(control);
+                            if (outcome?.TryConsumeBuiltinWireRetry() == true)
+                                goto ReportedWireUnavailable;
+                            attemptScope.Complete();
+                            return response;
+                        }
+                    }
+                    catch (OperationCanceledException exception)
+                    {
+                        attemptScope.Complete(exception);
+                        throw;
+                    }
+                    catch (Exception exception) when (exception is not OperationCanceledException)
+                    {
+                        attemptScope.Complete(exception);
+                        if (exception is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded })
+                            _ = control.LogicalCall?.TryClaimDeadline();
+                        EnsureLogicalCallProgress(control);
+
+                        if (attempt == control.RetryGeneration!.Settings.MaxAttempts)
+                            throw;
+
+                        decision = DecideRetryAfterAttemptFailure(attempt, GetErrorCode(exception), outcome, control.RetryGeneration!, control);
+                        if (!decision.ShouldRetry)
+                            throw;
+                        goto RetryAccepted;
+                    }
+
+                    EnsureLogicalCallProgress(control);
+                    decision = DecideRetryAfterAttemptFailure(
+                        attempt, SharpLinkErrorCode.Unavailable, outcome, control.RetryGeneration!, control);
+                    if (!decision.ShouldRetry)
+                        throw _cluster is null
+                            ? CreateFixedAdmissionRejection()
+                            : CreateUnadmittedClusterException();
+                    goto RetryAccepted;
+
+                ReportedWireUnavailable:
+                    decision = DecideRetryAfterAttemptFailure(
+                        attempt, SharpLinkErrorCode.Unavailable, outcome, control.RetryGeneration!, control);
+                }
+
+            RetryAccepted:
+                SharpLinkTelemetry.RecordClientRetry();
+                if (decision.Delay < TimeSpan.Zero)
+                {
+                    throw new SharpLinkException(
+                        SharpLinkErrorCode.FailedPrecondition,
+                        "The retry policy returned a negative delay.");
+                }
+                var delay = decision.Delay;
+                if (outcome?.RetryAfter is { } admissionDelay && admissionDelay > delay)
+                    delay = admissionDelay;
+                if (delay != TimeSpan.Zero)
+                {
+                    if (!control.Deadline.HasValue)
+                        await DelayUntimedRetryAsync(delay, cancellation.Caller).ConfigureAwait(false);
+                    else if (!await cancellation.WaitWithDeadlineAsync(
+                                 this, delay, control.Deadline,
+                                 TCancellation.CanRetain && attempt == control.RetryGeneration!.Settings.MaxAttempts - 1)
+                             .ConfigureAwait(false))
+                        throw CreateDeadlineExceededException();
+                }
+                if (TCancellation.CanRetain && attempt == control.RetryGeneration!.Settings.MaxAttempts - 1)
+                    cancellation.Release();
+                EnsureLogicalCallProgress(control);
+                if (++attempt > control.RetryGeneration!.Settings.MaxAttempts)
+                    break;
+            }
+
+            throw new SharpLinkException(SharpLinkErrorCode.Internal, "Retry exhausted without an attempt result.");
+        }
+        finally
+        {
+            try { cancellation.Release(); }
+            finally
+            {
+                try { (outcome as RetryAttemptOutcomeState)?.Release(); }
+                finally
+                {
+                    if (releaseLogicalInvocation)
+                        ReleaseDirectLogicalInvocation();
+                }
+            }
+        }
+    }
 
     // Separate value-type shapes leave the ordinary loop with only its original caller token.
     [MethodImpl(MethodImplOptions.NoInlining)]
