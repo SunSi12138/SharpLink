@@ -3,7 +3,7 @@ using System.IO.Pipelines;
 
 namespace SharpLink.UnitTests.Runtime;
 
-public class WindowsNamedPipeWriterTests
+public partial class WindowsNamedPipeWriterTests
 {
     [Test]
     public async Task WriterShouldGrowFlushAndCompletePendingBytes()

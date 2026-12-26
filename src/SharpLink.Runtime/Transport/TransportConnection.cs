@@ -59,13 +59,31 @@ internal class StreamTransportConnection : ITransportConnection, IQuiescentPumpF
     private async Task DisposeCoreAsync(Exception? outputException)
     {
         Exception? cleanupException = null;
+        var interrupted = false;
+        if (outputException is null && Output is WindowsNamedPipeWriter pipe &&
+            pipe.CaptureCanceledPump(out interrupted) is { } pumpStopped)
+        {
+            if (interrupted)
+            {
+                // Only close the native handle early. Publish single-flight
+                // disposal first in case native completion runs callbacks inline.
+                await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+                cleanupException = await DisposeStreamAsync(null).ConfigureAwait(false);
+                outputException = new OperationCanceledException("The pipe was closed to interrupt a pending write.");
+            }
+
+            // Stop seals admission but a successful in-flight flush can still
+            // lead to GetSpan for queued bytes. Join the sole producer before
+            // releasing the buffer. Session disposal owns any pump exception.
+            await pumpStopped.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
         try
         {
             await CompleteWriterAsync(Output, outputException).ConfigureAwait(false);
         }
         catch (Exception exception)
         {
-            cleanupException = exception;
+            cleanupException = CombineCleanupExceptions(cleanupException, exception);
         }
         try
         {
@@ -75,6 +93,14 @@ internal class StreamTransportConnection : ITransportConnection, IQuiescentPumpF
         {
             cleanupException = CombineCleanupExceptions(cleanupException, exception);
         }
+        if (!interrupted)
+            cleanupException = await DisposeStreamAsync(cleanupException).ConfigureAwait(false);
+        if (cleanupException is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(cleanupException).Throw();
+    }
+
+    private async ValueTask<Exception?> DisposeStreamAsync(Exception? cleanupException)
+    {
         try
         {
             await _stream.DisposeAsync().ConfigureAwait(false);
@@ -84,11 +110,9 @@ internal class StreamTransportConnection : ITransportConnection, IQuiescentPumpF
         }
         catch (Exception exception)
         {
-            cleanupException = CombineCleanupExceptions(cleanupException, exception);
+            return CombineCleanupExceptions(cleanupException, exception);
         }
-
-        if (cleanupException is not null)
-            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(cleanupException).Throw();
+        return cleanupException;
     }
 
     internal static async ValueTask CompleteWriterAsync(PipeWriter writer, Exception? exception = null)

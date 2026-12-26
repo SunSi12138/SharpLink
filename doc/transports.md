@@ -130,8 +130,16 @@ transport 的 `DisposeAsync` 只会启动一次，所有显式 Session disposal 
 内置流式 transport（包括 TLS）和 AnonymousPipe 在发送泵已停止且所有输出操作实际结束后，
 若该泵故障赢得 Session 的终止状态，清理会丢弃尚未成功完成的输出缓冲，不会通过 disposal
 再次发送它们。写入失败前可能已有部分字节到达对端，因此调用结果仍可能未知；这不是自动重试。
-正常 `DisposeAsync`、graceful drain、先发生的 shutdown 或其他来源故障，以及自定义 transport
-的既有完成契约保持不变。
+正常 `DisposeAsync`、graceful drain 和自定义 transport 保留原有完成契约。先发生的 shutdown
+或其他来源故障仍决定 Session 的终止原因。
+
+内置 Windows 命名管道有一项针对会话发送泵的保护。泵已向底层提交写入后，如果
+`Stream.WriteAsync` 抛出 `OperationCanceledException`，底层可能已经写出部分字节，且没有
+报告实际写入量。即便实际写入量为零，释放时也不会再次提交该批次。若取消后写入仍未返回，
+清理会先关闭原生管道以中断写入。无论这次写入成功、取消或因关闭而失败，清理都不会
+向已关闭的管道重提数据。写入器会等发送泵停止使用缓冲后再归还数组，包括读侧先发生
+故障时。未提前关闭管道时，提交前取消仍保留已 `Advance` 的尾部。直接使用写入器的
+调用方仍可按原有规则处理取消。
 
 ## 可运行矩阵
 

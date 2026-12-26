@@ -672,13 +672,20 @@ internal sealed partial class RpcSession
         private static SharpLinkException CreateTransportClosedException()
             => new(SharpLinkErrorCode.ConnectionClosed, "Transport output completed.");
 
+        internal Task Execution
+        {
+            get
+            {
+                var lifetime = Volatile.Read(ref _pumpLifetime);
+                return lifetime is Task task ? task : ((PendingEnqueueQueue)lifetime).PumpTask;
+            }
+        }
+
         public async ValueTask WaitForStopAsync()
         {
             try
             {
-                var lifetime = Volatile.Read(ref _pumpLifetime);
-                var pumpTask = lifetime is Task task ? task : ((PendingEnqueueQueue)lifetime).PumpTask;
-                await pumpTask.ConfigureAwait(false);
+                await Execution.ConfigureAwait(false);
             }
             finally
             {

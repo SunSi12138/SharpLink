@@ -10,6 +10,15 @@ internal sealed partial class RpcSession
             return _pump;
     }
 
+    private void InterruptCanceledPipeWrite()
+    {
+        // A native pipe write can need handle closure to finish even
+        // after its cancellation token was signalled.
+        if (_transport is StreamTransportConnection { Output: WindowsNamedPipeWriter pipe } &&
+            pipe.CaptureCanceledPump(out var interruptWrite) is not null && interruptWrite)
+            ObserveTransportDispose(StartTransportDispose());
+    }
+
     private SendPump GetOrCreatePump()
     {
         var pump = Volatile.Read(ref _pump);
@@ -36,6 +45,8 @@ internal sealed partial class RpcSession
                 _lifetimeToken,
                 ReturnBuffer,
                 FaultAfterSendPumpFailure);
+            if (_transport is StreamTransportConnection { Output: WindowsNamedPipeWriter pipe })
+                pipe.BindSendPump(_lifetimeToken, pump.Execution);
             Volatile.Write(ref _pump, pump);
             if (Volatile.Read(ref _terminal) is { } terminal)
             {
