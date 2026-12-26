@@ -276,7 +276,7 @@ internal sealed partial class SharpLinkServer
                     output: null,
                     invokeToken,
                     callContext);
-                if (invokeTask.IsCompletedSuccessfully)
+                if (TryConsumeCompletedDispatch(invokeTask))
                 {
                     if (callContext is SharpLinkServerInvocationContext
                         {

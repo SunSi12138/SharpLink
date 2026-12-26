@@ -27,6 +27,9 @@ public sealed class StreamManagerLazyMapAllocationEvidence
             WarmupOperations = 2048,
             DefaultBytesPerLifecycle = defaultAlloc,
             NamedBytesPerLifecycle = namedAlloc,
+            OneInputBytesPerLifecycle = MeasureInputs(1, dispatcher),
+            TwoInputBytesPerLifecycle = MeasureInputs(2, dispatcher),
+            ThreeInputBytesPerLifecycle = MeasureInputs(3, dispatcher),
             Runtime = System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription
         };
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(output))!);
@@ -55,6 +58,37 @@ public sealed class StreamManagerLazyMapAllocationEvidence
             }
             results[repeat] = (GC.GetAllocatedBytesForCurrentThread() - before) / 10000.0;
             manager.AssertAccountingInvariant();
+        }
+        return results;
+    }
+
+    // Mirror generated input setup, typed attachment and the joined request drain.
+    // No user iterator, wire data or asynchronous continuation runs on this thread.
+    private static double[] MeasureInputs(int inputCount, IStreamDispatcher dispatcher)
+    {
+        const long requestId = 7890124;
+        var buffers = new SharpLinkBufferWriterPool(new BufferWriterPoolOptions());
+        var results = new double[3];
+        for (var repeat = 0; repeat < results.Length; repeat++)
+        {
+            var manager = new StreamManager();
+            void Run()
+            {
+                manager.ReserveUnboundedPreAdmissionStreams(
+                    requestId, inputCount, buffers, retainUntilLocalCompletion: true);
+                for (ushort streamId = 1; streamId <= inputCount; streamId++)
+                    manager.Register(requestId, streamId, dispatcher);
+                manager.CompleteRequestStreamsAfterDispatchesAsync(requestId, null).GetAwaiter().GetResult();
+            }
+
+            for (var warmup = 0; warmup < 2048; warmup++)
+                Run();
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            for (var operation = 0; operation < 10000; operation++)
+                Run();
+            results[repeat] = (GC.GetAllocatedBytesForCurrentThread() - before) / 10000.0;
+            if (manager.ActiveStreamCount != 0)
+                throw new InvalidOperationException("The input lifecycle leaked a stream route.");
         }
         return results;
     }

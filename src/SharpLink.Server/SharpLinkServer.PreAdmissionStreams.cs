@@ -119,8 +119,7 @@ internal sealed partial class SharpLinkServer
         if (clientStreamCount == 0)
             return;
 
-        // Keep captured callback state inside the streaming-only method. A lambda in
-        // this scope would allocate its display class before the no-stream return.
+        // Keep the no-stream check small enough to inline.
         ReservePreInvocationRequestStreamsCore(
             connection, clientStreamCount, requestId, cancellationToken, retainedInputOwner);
     }
@@ -134,10 +133,11 @@ internal sealed partial class SharpLinkServer
     {
         var session = connection.Session;
         var streamManager = session.StreamManager;
-        Func<ReadOnlySequence<byte>, PreAdmissionDecodedPayload>? decodeCompressed =
-            session.CompressionProfile is null
-                ? null
-                : payload => DecodeDeferredInput(connection, requestId, payload, cancellationToken);
+        // Capture state only for the features that need it. Even a conditional
+        // lambda here allocates its display class on uncompressed, credited calls.
+        var decodeCompressed = session.CompressionProfile is null
+            ? null
+            : CreateDeferredInputDecoder(connection, requestId, cancellationToken);
 
         if (session.HasStreamFlowControl)
         {
@@ -171,18 +171,27 @@ internal sealed partial class SharpLinkServer
                     _runtimeContext.Buffers,
                     static _ => true,
                     static _ => { },
-                    () => streamManager.CompleteStream(
-                        requestId,
-                        streamId,
-                        new SharpLinkException(
-                            SharpLinkErrorCode.ResourceExhausted,
-                            $"Deferred client-stream retention exceeded the {maxRetainedBytes}-byte limit without negotiated flow control.")),
+                    CreateRetentionOverflowCallback(streamManager, requestId, streamId, maxRetainedBytes),
                     decodeCompressed,
                     retainUntilLocalCompletion: retainedInputOwner.IsPresent,
                     maxRetainedBytes: maxRetainedBytes,
-                    retainedInputOwner: retainedInputOwner));
+                    retainedInputOwner: retainedInputOwner),
+                inputCount: clientStreamCount);
         }
     }
+
+    private static Func<ReadOnlySequence<byte>, PreAdmissionDecodedPayload> CreateDeferredInputDecoder(
+        ServerConnectionState connection, long requestId, CancellationToken cancellationToken)
+        => payload => DecodeDeferredInput(connection, requestId, payload, cancellationToken);
+
+    private static Action CreateRetentionOverflowCallback(
+        StreamManager streamManager, long requestId, ushort streamId, int maxRetainedBytes)
+        => () => streamManager.CompleteStream(
+            requestId,
+            streamId,
+            new SharpLinkException(
+                SharpLinkErrorCode.ResourceExhausted,
+                $"Deferred client-stream retention exceeded the {maxRetainedBytes}-byte limit without negotiated flow control."));
 
     // Raw items in a stable mailbox cannot reach this decoder until the typed
     // invocation attaches. Provider execution can race the original terminal.

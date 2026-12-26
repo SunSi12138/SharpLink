@@ -24,19 +24,49 @@ public sealed class StreamMoveSingleConsumptionTests
     [Test]
     public async Task TelemetryStreamConsumesEachCompletedSourceOnce()
     {
-        var source = new CompletedMoves();
         var method = new RpcMethodDescriptor(1, 3, RpcMethodKind.ServerStreaming,
             HasResponsePayload: true, HasClientStreams: false, HasMethodTimeout: false, MethodTimeout: null);
-        var stream = ObserveStream<int>(null, method, source, ClientCallLifetimeSource.None,
-            SharpLinkTelemetryDetailMode.Detailed, new RpcMetricIdentity(method));
-        await VerifyMoves(stream, source);
-
         await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory());
-        var logicalSource = new CompletedMoves();
+        foreach (var suspend in new[] { false, true })
+        {
+            var source = new CompletedMoves(suspend);
+            var stream = ObserveStream<int>(null, method, source, ClientCallLifetimeSource.None,
+                SharpLinkTelemetryDetailMode.Detailed, new RpcMetricIdentity(method));
+            await VerifyMoves(stream, source);
+
+            var logicalSource = new CompletedMoves(suspend);
+            Interlocked.Increment(ref ActiveLogicalInvocations(client));
+            var logical = ObserveLogicalStream(client, method, logicalSource, ClientCallLifetimeSource.None,
+                SharpLinkTelemetryDetailMode.Detailed, new RpcMetricIdentity(method));
+            await VerifyMoves(logical, logicalSource);
+            await Assert.That(((ISharpLinkClientDrainInspector)client).ActiveCallCount).IsEqualTo(0);
+        }
+    }
+
+    [Test]
+    public async Task TelemetryStreamReleasesLogicalCallOnceOnPendingCancellation()
+    {
+        await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory());
+        var method = new RpcMethodDescriptor(1, 3, RpcMethodKind.ServerStreaming,
+            HasResponsePayload: true, HasClientStreams: false, HasMethodTimeout: false, MethodTimeout: null);
+        var source = new CompletedMoves(suspend: true);
         Interlocked.Increment(ref ActiveLogicalInvocations(client));
-        var logical = ObserveLogicalStream(client, method, logicalSource, ClientCallLifetimeSource.None,
+        var stream = ObserveLogicalStream(client, method, source, ClientCallLifetimeSource.None,
             SharpLinkTelemetryDetailMode.Detailed, new RpcMetricIdentity(method));
-        await VerifyMoves(logical, logicalSource);
+        var cancellation = new OperationCanceledException();
+        await using (var enumerator = stream.GetAsyncEnumerator())
+        {
+            var move = enumerator.MoveNextAsync();
+            source.FailMove(cancellation);
+            try
+            {
+                await move;
+                throw new InvalidOperationException("The pending stream move lost cancellation.");
+            }
+            catch (OperationCanceledException exception) when (ReferenceEquals(exception, cancellation)) { }
+            await Assert.That(source.Gets).IsEqualTo(1);
+            await Assert.That(((ISharpLinkClientDrainInspector)client).ActiveCallCount).IsEqualTo(0);
+        }
         await Assert.That(((ISharpLinkClientDrainInspector)client).ActiveCallCount).IsEqualTo(0);
     }
 
@@ -100,6 +130,8 @@ public sealed class StreamMoveSingleConsumptionTests
                 ReleaseMove();
             return new(this, _move.Version);
         }
+
+        internal void FailMove(Exception exception) => _move.SetException(exception);
 
         internal void ReleaseMove()
         {

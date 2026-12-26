@@ -20,27 +20,74 @@ internal sealed partial class StreamManager
                     buffers,
                     decodeCompressed,
                     retainUntilLocalCompletion,
-                    retainedInputOwner));
+                    retainedInputOwner),
+                ignoreExisting: false,
+                inputCount: streamCount);
         }
     }
 
     internal void CompleteRequestStreams(long requestId, Exception? exception)
     {
-        var entries = TakeRequestDrainEntries(requestId);
+        var entries = TakeRequestDrainEntries(requestId, exception);
         if (entries.Length != 0)
             CompleteRequestStreams(requestId, entries, exception);
     }
 
     internal void CompleteRequestStreams(long requestId, SharpLinkErrorCode code, string message)
     {
-        var entries = TakeRequestDrainEntries(requestId);
-        // Use the same atomic removal as other drains. A separate presence check
-        // would race stream registration and could skip a receive route.
+        var routes = Volatile.Read(ref _dispatchersByRequestId);
+        if (routes is null || !routes.TryRemove(requestId, out var requestDispatchers))
+            return;
+
+        // A pending registration needs the same error even if it is the only route.
+        var error = new SharpLinkException(code, message);
+        var entries = requestDispatchers.TakeAllForDrain(error);
         if (entries.Length != 0)
-            CompleteRequestStreams(requestId, entries, new SharpLinkException(code, message));
+            CompleteRequestStreams(requestId, entries, error);
     }
 
-    private void CompleteRequestStreams(long requestId, RequestDrainEntry[] entries, Exception? exception)
+    // Snapshot up to two entries by value. The asynchronous join can outlive the
+    // routing lock and must never consult a request's mutable named slots again.
+    private struct RequestDrainEntries(int length)
+    {
+        private const int InlineCapacity = 2;
+
+        [InlineArray(InlineCapacity)]
+        private struct InlineEntries
+        {
+            private RequestDrainEntry _first;
+        }
+
+        private InlineEntries _inline;
+        private readonly RequestDrainEntry[]? _many = length > InlineCapacity ? new RequestDrainEntry[length] : null;
+
+        internal int Length { get; } = length;
+
+        internal RequestDrainEntry this[int index]
+        {
+            readonly get => _many is not null ? _many[index] : _inline[index];
+            set
+            {
+                if (_many is not null)
+                    _many[index] = value;
+                else
+                    _inline[index] = value;
+            }
+        }
+
+        internal readonly bool HasActiveDispatches
+        {
+            get
+            {
+                for (var index = 0; index < Length; index++)
+                    if (this[index].Entry.HasActiveDispatches)
+                        return true;
+                return false;
+            }
+        }
+    }
+
+    private void CompleteRequestStreams(long requestId, in RequestDrainEntries entries, Exception? exception)
     {
         List<Exception>? failures = null;
         SignalRequestDrain(entries, exception, ref failures);
@@ -55,13 +102,13 @@ internal sealed partial class StreamManager
     /// </summary>
     internal ValueTask CompleteRequestStreamsAfterDispatchesAsync(long requestId, Exception? exception)
     {
-        var entries = TakeRequestDrainEntries(requestId);
+        var entries = TakeRequestDrainEntries(requestId, exception);
         if (entries.Length == 0)
             return ValueTask.CompletedTask;
 
         List<Exception>? failures = null;
         SignalRequestDrain(entries, exception, ref failures);
-        if (entries.All(static item => !item.Entry.HasActiveDispatches))
+        if (!entries.HasActiveDispatches)
         {
             FinalizeRequestDrain(requestId, entries, ref failures);
             ThrowCompletionFailures(failures);
@@ -71,16 +118,16 @@ internal sealed partial class StreamManager
         return AwaitRequestDispatchesAndFinalizeAsync(requestId, entries, failures);
     }
 
-    private RequestDrainEntry[] TakeRequestDrainEntries(long requestId)
+    private RequestDrainEntries TakeRequestDrainEntries(long requestId, Exception? exception)
     {
         var dispatchersByRequestId = Volatile.Read(ref _dispatchersByRequestId);
         return dispatchersByRequestId is not null &&
             dispatchersByRequestId.TryRemove(requestId, out var requestDispatchers)
-            ? requestDispatchers.TakeAllForDrain()
-            : [];
+            ? requestDispatchers.TakeAllForDrain(exception)
+            : default;
     }
 
-    private void SignalRequestDrain(RequestDrainEntry[] entries, Exception? exception, ref List<Exception>? failures)
+    private void SignalRequestDrain(in RequestDrainEntries entries, Exception? exception, ref List<Exception>? failures)
     {
         SharpLinkTelemetry.AddActiveStreams(-entries.Length);
         Interlocked.Add(ref _activeStreamCount, -entries.Length);
@@ -99,7 +146,7 @@ internal sealed partial class StreamManager
 
     private async ValueTask AwaitRequestDispatchesAndFinalizeAsync(
         long requestId,
-        RequestDrainEntry[] entries,
+        RequestDrainEntries entries,
         List<Exception>? failures)
     {
         for (var index = 0; index < entries.Length; index++)
@@ -111,7 +158,7 @@ internal sealed partial class StreamManager
 
     private void FinalizeRequestDrain(
         long requestId,
-        RequestDrainEntry[] entries,
+        in RequestDrainEntries entries,
         ref List<Exception>? failures,
         bool mayHaveActiveDispatches = false)
     {
@@ -134,7 +181,7 @@ internal sealed partial class StreamManager
                 {
                     // An already-acquired frame may be about to debit its first bytes.
                     // Its route owns the final WindowUpdate until the last lease releases.
-                    item.Entry.AfterDispatchesDrained(() => PublishDeferredReceiveTerminal(requestId, item));
+                    DeferReceiveTerminal(requestId, item);
                 }
                 else
                     PublishReceiveTerminal(requestId, item.StreamId, item.Entry);
@@ -145,6 +192,10 @@ internal sealed partial class StreamManager
             }
         }
     }
+
+    // Capture the request and route only when an outstanding dispatch needs the callback.
+    private void DeferReceiveTerminal(long requestId, RequestDrainEntry entry)
+        => entry.Entry.AfterDispatchesDrained(() => PublishDeferredReceiveTerminal(requestId, entry));
 
     private void PublishDeferredReceiveTerminal(long requestId, RequestDrainEntry entry)
     {
