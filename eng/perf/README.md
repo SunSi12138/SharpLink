@@ -101,6 +101,21 @@ python3 eng/feature-matrix.py --mode performance --output artifacts/perf/feature
 
 这是 [3.0 #1194](https://github.com/SunSi12138/SharpLink/issues/1194) 的窄 smoke，不是冻结候选的完整配置或发布资格。发布矩阵的组合、精确候选、平台及正式阈值仍须独立验收。
 
+### Linux 全量分配复测
+
+手动运行 [Performance Matrix Smoke](../../.github/workflows/performance-evidence.yml) 时，默认 `smoke` 沿用原矩阵。
+选择 `allocation` 并保留 `repetitions=1`，可按受测提交的清单顺序运行 Linux 支持的全部分配组合。
+`source_sha` 留空测量所选分支或标签的工作流提交。复测历史版本时从 `dev` 或 `main` 发起，填写本库这两条分支第一父链上的完整小写提交 SHA。
+该版本须具备功能矩阵及批次校验器。可在干净的 Linux 工作树根目录完成上面的 Release 构建后复现：
+
+```bash
+python3 -B eng/run-feature-allocations.py --commit "$(git rev-parse HEAD)" --output artifacts/perf/alloc-all-01
+```
+
+`catalog.json` 保留全部组合及跳过原因，`expected.json` 在运行前锁定可执行组合。
+`build.json` 和作业日志在测试开始前记录受测提交和基准 DLL 的 SHA-256，供下载后独立校验。
+`batch/` 保存计划、摘要、原始报告、日志及逐项回执。仅当全部通过且按提交 SHA 与运行前 DLL 哈希重放成功时才写入 `verified.json`。
+
 ### Typed Unary 分侧分配（仅 allocation）
 
 同一个 Release net10.0 构建，一次选择多格，按格顺序启动两个独立进程：
