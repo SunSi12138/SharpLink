@@ -20,13 +20,13 @@ internal sealed partial class ResizableConcurrencyState
         }
     }
 
-    private IWaiter RentWaiterLocked(
+    private IReceiptWaiter RentWaiterLocked(
         CancellationToken token,
         bool captureTargetVersion,
         bool forAdmission,
         bool useReservedSentinel = false)
     {
-        IWaiter waiter;
+        IReceiptWaiter waiter;
         if (!forAdmission)
         {
             // Preserve the RateLimiter entry's Task-backed completion.
@@ -48,7 +48,13 @@ internal sealed partial class ResizableConcurrencyState
         return waiter;
     }
 
-    private ValueTask<RateLimitLease> RegisterWaiter(IWaiter waiter)
+    private ValueTask<RateLimitLease> RegisterWaiter(IReceiptWaiter waiter)
+    {
+        InstallCancellation(waiter);
+        return waiter.Receipt;
+    }
+
+    private void InstallCancellation(IWaiter waiter)
     {
         var token = waiter.State.CancellationToken;
         if (token.CanBeCanceled)
@@ -63,7 +69,36 @@ internal sealed partial class ResizableConcurrencyState
                 waiter);
             waiter.State.InstallRegistration(registration);
         }
-        return waiter.Receipt;
+    }
+
+    // The single-slot publisher is itself the FIFO node. It needs the same
+    // cancellation fencing as other waiters but no intermediate lease receipt.
+    internal RateLimitLease? TryAcquireOrQueueReserved(
+        IWaiter waiter, CancellationToken token, out Exception? registrationFailure)
+    {
+        registrationFailure = null;
+        System.Diagnostics.Debug.Assert(_targetVersionOwner is not null);
+        lock (_gate)
+        {
+            if (_disposed != 0)
+                return FailedLease.Instance;
+            if (TryReserveImmediatePermitLocked())
+                return ReservedPermitLease.Instance;
+
+            waiter.State = new WaiterState(this);
+            waiter.State.Begin(token, captureTargetVersion: false, useReservedSentinel: true);
+            EnqueueWaiterLocked(waiter);
+        }
+
+        try { InstallCancellation(waiter); }
+        catch (Exception exception)
+        {
+            // A simultaneous grant may already own publication. In that case
+            // the installer must join it before unwinding the reserved permit.
+            registrationFailure = exception;
+            CancelWaiter(waiter);
+        }
+        return null;
     }
 
     private void TryRetain(AdmissionWaiter waiter)
@@ -86,15 +121,19 @@ internal sealed partial class ResizableConcurrencyState
         }
     }
 
-    private interface IWaiter
+    private interface IReceiptWaiter : IWaiter
+    {
+        ValueTask<RateLimitLease> Receipt { get; }
+    }
+
+    internal interface IWaiter
     {
         ref WaiterState State { get; }
-        ValueTask<RateLimitLease> Receipt { get; }
         void Publish(RateLimitLease result, bool mayRetain);
         void PublishCanceled(CancellationToken token);
     }
 
-    private struct WaiterState(ResizableConcurrencyState owner)
+    internal struct WaiterState(ResizableConcurrencyState owner)
     {
         private const int Pending = 0;
         private const int Installed = 1;
@@ -125,7 +164,7 @@ internal sealed partial class ResizableConcurrencyState
                 return;
 
             // The old producer already detached. This installer alone owns
-            // teardown, and that receipt cannot enter the cache.
+            // teardown. Only a publisher that joins the installer may recycle.
             _registration = default;
             registration.Dispose();
         }
@@ -145,7 +184,7 @@ internal sealed partial class ResizableConcurrencyState
     }
 
     private sealed class TaskWaiter(ResizableConcurrencyState owner)
-        : TaskCompletionSource<RateLimitLease>(TaskCreationOptions.RunContinuationsAsynchronously), IWaiter
+        : TaskCompletionSource<RateLimitLease>(TaskCreationOptions.RunContinuationsAsynchronously), IReceiptWaiter
     {
         private WaiterState _state = new(owner);
         public ref WaiterState State => ref _state;
@@ -155,7 +194,7 @@ internal sealed partial class ResizableConcurrencyState
     }
 
     private sealed class AdmissionWaiter(ResizableConcurrencyState owner)
-        : IWaiter, IValueTaskSource<RateLimitLease>, IThreadPoolWorkItem
+        : IReceiptWaiter, IValueTaskSource<RateLimitLease>, IThreadPoolWorkItem
     {
         private const int PublisherRetired = 1;
         private const int Consumed = 2;

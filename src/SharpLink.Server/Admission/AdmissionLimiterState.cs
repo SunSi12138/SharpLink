@@ -150,7 +150,7 @@ internal sealed partial class ResizableConcurrencyState : RateLimiter
         while (true)
         {
             var targetVersion = versionOwner.ReadStableConcurrencyTargetVersion();
-            IWaiter? waiter = null;
+            IReceiptWaiter? waiter = null;
             RateLimitLease? immediateLease = null;
 
             lock (_gate)
@@ -192,7 +192,7 @@ internal sealed partial class ResizableConcurrencyState : RateLimiter
         bool forAdmission,
         bool useReservedSentinel = false)
     {
-        IWaiter waiter;
+        IReceiptWaiter waiter;
         lock (_gate)
         {
             if (_disposed != 0)

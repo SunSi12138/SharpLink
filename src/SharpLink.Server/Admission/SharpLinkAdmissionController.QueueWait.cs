@@ -52,7 +52,7 @@ internal sealed partial class SharpLinkAdmissionController
                 }
                 catch (OperationCanceledException exception)
                 {
-                    if (wait.TryMapCancellation(exception, out var canceled))
+                    if (wait.TryMapCancellation(exception.CancellationToken, out var canceled))
                         return canceled;
                     throw;
                 }
@@ -87,6 +87,8 @@ internal sealed partial class SharpLinkAdmissionController
             var deferredCaller = !caller.CanBeCanceled && CanDeferPlainUnaryQueueCancellation
                 ? logicalOwner.State : null;
             wait.Arm(deadline, deferredCaller);
+            if (failedSlot.Limiter is ResizableConcurrencyState concurrency)
+                return RentPublisher(ref _concurrencyPublishers).Start(wait, concurrency, logicalOwner);
             pending = wait.AcquireAsync();
         }
         catch (Exception exception)
@@ -96,7 +98,7 @@ internal sealed partial class SharpLinkAdmissionController
 
         if (pending.IsCompleted)
             return ConsumeReadyAsValueTask(wait, pending, logicalOwner: logicalOwner);
-        return RentRateWaitPublisher().Start(wait, pending, logicalOwner);
+        return RentPublisher(ref _ratePublishers).Start(wait, pending, logicalOwner);
     }
 
     private static async ValueTask<AdmissionDecision> ConsumeReadyAsValueTask(
@@ -110,12 +112,23 @@ internal sealed partial class SharpLinkAdmissionController
 
     private static AdmissionDecision ConsumeReadyWait(
         AdmissionQueueWait wait, ValueTask<RateLimitLease> pending, Exception? startupFailure = null,
-        ServerCallCancellationLease logicalOwner = default)
+        ServerCallCancellationLease logicalOwner = default, bool canceledWait = false)
     {
         try
         {
             if (!wait.IsArmed)
                 ExceptionDispatchInfo.Throw(startupFailure!);
+
+            if (canceledWait)
+            {
+                // The FIFO can only be canceled by this wait's private token.
+                // Draining and timeout have ordinary decisions. Only a caller
+                // cancellation that escapes admission needs an exception.
+                var token = wait.WaitToken;
+                if (wait.TryMapCancellation(token, out var mapped))
+                    return mapped;
+                throw new TaskCanceledException(null, null, token);
+            }
 
             RateLimitLease lease;
             try
@@ -127,7 +140,7 @@ internal sealed partial class SharpLinkAdmissionController
             }
             catch (OperationCanceledException exception)
             {
-                if (wait.TryMapCancellation(exception, out var canceled))
+                if (wait.TryMapCancellation(exception.CancellationToken, out var canceled))
                     return canceled;
                 throw;
             }
@@ -168,6 +181,7 @@ internal sealed partial class SharpLinkAdmissionController
 
         internal readonly Func<bool, Task>? QueueReleaseForTests => owner._kernel.QueueReleaseForTests;
         internal readonly bool IsArmed => _waitCancellation is not null;
+        internal readonly CancellationToken WaitToken => _waitCancellation!.Token;
         internal bool HasBoundLogicalPermit { get; private set; }
 
         private readonly bool IsCallerCanceled
@@ -212,7 +226,7 @@ internal sealed partial class SharpLinkAdmissionController
                     ? rate.AcquireAsyncForAdmission(_waitCancellation!.Token)
                     : _failedSlot.Limiter.AcquireAsync(1, _waitCancellation!.Token);
 
-        internal readonly bool TryMapCancellation(OperationCanceledException exception, out AdmissionDecision decision)
+        internal readonly bool TryMapCancellation(CancellationToken token, out AdmissionDecision decision)
         {
             var callerCanceled = IsCallerCanceled;
             if (owner._kernel.IsDraining && !callerCanceled)
@@ -234,7 +248,7 @@ internal sealed partial class SharpLinkAdmissionController
             }
             if (_timeoutCancellation?.IsCancellationRequested ??
                 (_waitCancellation is { IsCancellationRequested: true } wait &&
-                    exception.CancellationToken == wait.Token))
+                    token == wait.Token))
             {
                 decision = RejectExpiredAdmissionWait(_failedSlot, _deadlineLimitsWait);
                 return true;
