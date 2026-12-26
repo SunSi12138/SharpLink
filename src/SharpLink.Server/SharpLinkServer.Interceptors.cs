@@ -22,7 +22,7 @@ internal sealed partial class SharpLinkServer
     private ValueTask InvokeServiceWithResponseHandoffAsync(
         ServerConnectionState connection,
         RpcSession session,
-        PreparedMethodFacts facts,
+        in PreparedMethodFacts facts,
         ServerPreparedBindings.Use binding,
         ServerCallCancellationState? callState,
         long requestId,
@@ -70,8 +70,31 @@ internal sealed partial class SharpLinkServer
             callState.AttachExecutionLease(executionLease);
         }
 
-        var invocationMethod = CaptureTypedInvocation(in facts, registration, out var execute);
-        if (registration.TryGetStaticSingleton(connection.GeneratedBridge, requestId, out var singleton, context))
+        var typed = CaptureTypedExecutor(in facts, registration, out var execute);
+        var isStaticSingleton = registration.TryGetStaticSingleton(
+            connection.GeneratedBridge, requestId, out var singleton, context);
+        // The static payload path can enter its selected executor directly. It
+        // must still hand synchronous failures to the owner of the reply writer.
+        if (isStaticSingleton && methodDescriptor.Kind == RpcMethodKind.Unary &&
+            context is null && facts.CanOmitCallContext && !facts.UsesCallContextValue &&
+            typed is null && authentication is null && !SharpLinkTelemetry.ServerCallsEnabled)
+        {
+            var entry = new RpcGeneratedEntryDeadline(deadline, _runtimeContext.TimeProvider);
+            try
+            {
+                return execute(singleton, connection.GeneratedBridge, in methodDescriptor, requestId,
+                    arguments, output, cancellationToken, in entry);
+            }
+            catch (Exception error) when (allowResponseHandoff && output is not null)
+            {
+                handoff.SynchronousFailure = error;
+                return default;
+            }
+        }
+
+        var invocationMethod = new InvocationMethod(
+            methodDescriptor, registration.GetPreparedMethodMetricIdentity(facts.ExecutorSlot), typed);
+        if (isStaticSingleton)
             return InvokeServiceTrackedAsync(execute, singleton, session, connection.GeneratedBridge,
                 requestId, arguments, output, cancellationToken, context, invocationMethod, out handoff.DeferredMetrics,
                 out handoff.SynchronousFailure,
@@ -622,41 +645,6 @@ internal sealed partial class SharpLinkServer
             context.InterceptorArguments = default;
             context.InterceptorOutput = null;
             context.InterceptorTimeProvider = null;
-        }
-    }
-
-    // The old observer had its own async ExecutionContext boundary. Keep that isolation
-    // when completing a transferred scope: synchronous application Meter callbacks must
-    // not change the context used by response dispatch or exception mapping.
-    internal static void CompleteDeferredServerMetrics(ref SharpLinkTelemetry.CallScope telemetry, Exception? exception = null)
-    {
-        if (!telemetry.IsEnabled)
-            return;
-        var scope = telemetry;
-        telemetry = default;
-        CompleteDeferredServerMetricsInContext(scope, exception).GetAwaiter().GetResult();
-    }
-
-#pragma warning disable CS1998 // Synchronous async entry restores ExecutionContext on exit.
-    private static async ValueTask CompleteDeferredServerMetricsInContext(
-        SharpLinkTelemetry.CallScope telemetry, Exception? exception)
-        => telemetry.Complete(exception);
-#pragma warning restore CS1998
-
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private static async ValueTask ObserveServerCallAsync(
-        ValueTask invocation,
-        SharpLinkTelemetry.CallScope telemetry)
-    {
-        try
-        {
-            await invocation.ConfigureAwait(false);
-            telemetry.Complete();
-        }
-        catch (Exception exception)
-        {
-            telemetry.Complete(exception);
-            throw;
         }
     }
 

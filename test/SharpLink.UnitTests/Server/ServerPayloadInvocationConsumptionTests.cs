@@ -9,9 +9,12 @@ namespace SharpLink.UnitTests.Server;
 public partial class SharpLinkServerInvocationTests
 {
     [Test]
-    [Arguments(true)]
-    [Arguments(false)]
-    public async Task PayloadDispatchConsumesSourceBackedExecutorExactlyOnce(bool completedBeforeDispatchCheck)
+    [Arguments(true, true)]
+    [Arguments(true, false)]
+    [Arguments(false, true)]
+    [Arguments(false, false)]
+    public async Task PayloadDispatchConsumesSourceBackedExecutorExactlyOnce(
+        bool completedBeforeDispatchCheck, bool canOmitCallContext)
     {
         var source = new PayloadCompletionSource();
         var output = new Pipe();
@@ -22,7 +25,7 @@ public partial class SharpLinkServerInvocationTests
                 if (completedBeforeDispatchCheck)
                     source.Complete();
                 return completion;
-            }), output.Writer, maxSendQueueBytes: 1024);
+            }, canOmitCallContext), output.Writer, maxSendQueueBytes: 1024);
 
         var dispatch = harness.Dispatch(7, ProtocolV2FrameFlags.HasReturn);
         if (!completedBeforeDispatchCheck)
@@ -129,8 +132,33 @@ public partial class SharpLinkServerInvocationTests
     }
 
     [Test]
+    public async Task SnapshotFreeUnaryDiscardsPartialOutputOnSynchronousThrow()
+    {
+        var output = new Pipe();
+        var calls = 0;
+        await using var harness = new ServerDispatchHarness(
+            new SynchronouslyRespondingStub(() => ++calls == 1
+                ? throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "handler failed after writing")
+                : ValueTask.CompletedTask, canOmitCallContext: true), output.Writer, maxSendQueueBytes: 1024);
+
+        await harness.Dispatch(7, ProtocolV2FrameFlags.HasReturn);
+        await harness.Dispatch(8, ProtocolV2FrameFlags.HasReturn);
+        Ensure(calls == 2 && harness.GlobalActiveCalls == 0 && harness.Connection.ActiveCalls == 0,
+            "the failed call must release its permits and leave the session usable");
+        await harness.Session.FlushSendQueueAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        var read = await output.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        var limits = harness.Session.RuntimeContext.Protocol;
+        EnsureResponseFrame(read.Buffer, limits, 7, SharpLinkErrorCode.Unavailable, null);
+        EnsureResponseFrame(read.Buffer, limits, 8, null, SynchronouslyRespondingStub.ResponseByte);
+        output.Reader.AdvanceTo(read.Buffer.End);
+        await output.Reader.CompleteAsync();
+    }
+
+    [Test]
     [NotInParallel]
-    public async Task SynchronousExecutorFaultWithActivityConsumesItsSourceOnce()
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task SynchronousExecutorFaultWithActivityConsumesItsSourceOnce(bool canOmitCallContext)
     {
         var stopped = 0;
         using var listener = new ActivityListener
@@ -145,7 +173,7 @@ public partial class SharpLinkServerInvocationTests
         source.Fail(new SharpLinkException(SharpLinkErrorCode.Unavailable, "synchronous failure"));
         var output = new Pipe();
         await using var harness = new ServerDispatchHarness(
-            new SynchronouslyRespondingStub(() => source.Task), output.Writer, maxSendQueueBytes: 1024);
+            new SynchronouslyRespondingStub(() => source.Task, canOmitCallContext), output.Writer, maxSendQueueBytes: 1024);
         await harness.Dispatch(7, ProtocolV2FrameFlags.HasReturn).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
         Ensure(source.Consumptions == 1 && stopped == 1 && harness.GlobalActiveCalls == 0 &&
             harness.Connection.ActiveCalls == 0, "the source, telemetry and permits must settle once");
