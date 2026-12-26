@@ -101,6 +101,26 @@ internal sealed partial class StreamManager
         return requestDispatchers;
     }
 
+    private static DispatcherEntry BindNewRoute(IStreamDispatcher dispatcher)
+    {
+        var entry = new DispatcherEntry(dispatcher);
+        if (dispatcher is not IStreamDispatchLease lease)
+            return entry;
+        try
+        {
+            if (lease.TryBindDispatchState(entry))
+                return entry;
+        }
+        catch
+        {
+            // A binding that throws may have captured this exact state.
+            entry.Detach();
+            throw;
+        }
+        // A declined binding still belongs to a different registration.
+        throw new InvalidOperationException("Stream dispatcher is already registered.");
+    }
+
     private void RegisterNewRoute(
         long requestId,
         ushort streamId,
@@ -108,44 +128,42 @@ internal sealed partial class StreamManager
         bool ignoreExisting,
         RequestDispatchers requestDispatchers)
     {
-        var activeStreamCount = Interlocked.Increment(ref _activeStreamCount);
-        if (activeStreamCount > _maxActiveStreams)
+        // Claim the lease before any rejection callback. A duplicate pooled
+        // dispatcher must not be completed on behalf of the rejected request.
+        var entry = BindNewRoute(dispatcher);
+        if (Interlocked.Increment(ref _activeStreamCount) > _maxActiveStreams)
         {
             Interlocked.Decrement(ref _activeStreamCount);
-            var exception = new SharpLinkException(
-                SharpLinkErrorCode.ResourceExhausted,
-                $"Active inbound stream routes exceeded the per-connection limit of {_maxActiveStreams}.");
             try
             {
-                dispatcher.Complete(exception);
-            }
-            finally
-            {
-                _activeStreamCapacityExceeded?.Invoke(exception);
-            }
-            if (ignoreExisting)
+                // The previous input's cleanup may have replaced this request or
+                // filled a missing slot. Only a current reservation can fault the session.
+                if (!requestDispatchers.CanReserveRoute(streamId, ignoreExisting, out var terminal))
+                {
+                    if (!ignoreExisting)
+                        dispatcher.Complete(terminal);
+                    return;
+                }
+
+                var exception = new SharpLinkException(
+                    SharpLinkErrorCode.ResourceExhausted,
+                    $"Active inbound stream routes exceeded the per-connection limit of {_maxActiveStreams}.");
+                try { dispatcher.Complete(exception); }
+                finally { _activeStreamCapacityExceeded?.Invoke(exception); }
+                if (!ignoreExisting)
+                    throw exception;
                 return;
-            throw exception;
+            }
+            finally { entry.Detach(); }
         }
 
         IStreamConsumptionAwareDispatcher? configured = null;
-        DispatcherEntry? entry = null;
         var published = false;
         var drained = false;
         Exception? error = null;
         try
         {
             SharpLinkTelemetry.AddActiveStreams(1);
-            // Configuration and lease binding may block or re-enter the manager.
-            // Keep the request pinned, but do not hold its registry lock here.
-            entry = new DispatcherEntry(dispatcher);
-            // A lease may capture the state before throwing. Roll back that exact state,
-            // and leave any previously bound dispatcher's credit callback untouched.
-            if (dispatcher is IStreamDispatchLease lease && !lease.TryBindDispatchState(entry))
-            {
-                entry = null;
-                throw new InvalidOperationException("Stream dispatcher is already registered.");
-            }
             configured = dispatcher as IStreamConsumptionAwareDispatcher;
             configured?.SetBytesConsumedCallback(_bytesConsumed, requestId, streamId);
             published = requestDispatchers.TryRegister(streamId, entry, out drained, out error);
@@ -167,13 +185,13 @@ internal sealed partial class StreamManager
                 finally
                 {
                     try { configured?.SetBytesConsumedCallback(null, 0, 0); }
-                    finally { entry?.Detach(); }
+                    finally { entry.Detach(); }
                 }
             }
         }
 
         if (published && Volatile.Read(ref _termination) is { } termination)
-            CompleteTerminatedRegistration(requestId, streamId, requestDispatchers, entry!, termination.Exception);
+            CompleteTerminatedRegistration(requestId, streamId, requestDispatchers, entry, termination.Exception);
     }
 
     /// <inheritdoc />
@@ -510,8 +528,7 @@ internal sealed partial class StreamManager
         var routes = Volatile.Read(ref _dispatchersByRequestId);
         if (routes is null || !routes.TryGetValue(requestId, out var request))
             return;
-        for (var index = 1; index <= streamCount; index++)
-            _ = TryAbandonExistingStream(requestId, checked((ushort)index), request);
+        AbandonInputs(requestId, request, streamCount, installMissing: false);
     }
 
     internal void DrainRejectedRequestStreams(long requestId, int streamCount)
@@ -526,15 +543,7 @@ internal sealed partial class StreamManager
         var request = BeginRegistration(routes, requestId);
         try
         {
-            for (var index = 1; index <= streamCount; index++)
-            {
-                var streamId = checked((ushort)index);
-                if (TryAbandonExistingStream(requestId, streamId, request) ||
-                    request.GetForCompletion(streamId) is not null)
-                    continue;
-                RegisterNewRoute(requestId, streamId, new DiscardingStreamDispatcher(),
-                    ignoreExisting: true, request);
-            }
+            AbandonInputs(requestId, request, streamCount, installMissing: true);
         }
         finally
         {
@@ -542,14 +551,66 @@ internal sealed partial class StreamManager
         }
     }
 
-    private bool TryAbandonExistingStream(long requestId, ushort streamId, RequestDispatchers requestDispatchers)
+    private void AbandonInputs(long requestId, RequestDispatchers request, int count, bool installMissing)
     {
-        if (!requestDispatchers.TryAbandonInboundRoute(streamId, out var completed))
-            return false;
+        var inputs = request.CaptureInputsForAbandonment(count);
+        List<Exception>? failures = null;
+        for (var index = 0; index < inputs.Length; index++)
+        {
+            var captured = inputs[index];
+            try
+            {
+                if (captured.StreamId == 0)
+                {
+                    var streamId = checked((ushort)(index + 1));
+                    if (installMissing && request.CanReserveRoute(streamId, ignoreExisting: true, out _))
+                        RegisterNewRoute(requestId, streamId, new DiscardingStreamDispatcher(),
+                            ignoreExisting: true, request);
+                    continue;
+                }
 
-        if (completed is not null)
-            Unregister(requestId, streamId, requestDispatchers, completed);
-        return true;
+                AbandonCapturedInput(requestId, request, captured, ref failures);
+            }
+            catch (Exception failure)
+            {
+                (failures ??= []).Add(failure);
+            }
+        }
+        ThrowCompletionFailures(failures);
+    }
+
+    private void AbandonCapturedInput(long requestId, RequestDispatchers request,
+        RequestDrainEntry captured, ref List<Exception>? failures)
+    {
+        if (captured.Entry.Dispatcher is not PreAdmissionStreamDispatcher mailbox ||
+            !captured.Entry.TryAcquire())
+            return;
+
+        bool abandon;
+        bool peerTerminal;
+        try
+        {
+            abandon = mailbox.TryBeginRouteAbandon();
+            peerTerminal = captured.Entry.PeerTerminalReceived;
+        }
+        finally
+        {
+            // Refund and disposal callbacks may synchronously join the parent.
+            try { captured.Entry.Release(); }
+            catch (Exception failure) { (failures ??= []).Add(failure); }
+        }
+
+        try
+        {
+            if (abandon)
+                mailbox.FinishRouteAbandon();
+        }
+        catch (Exception failure) { (failures ??= []).Add(failure); }
+        finally
+        {
+            if (peerTerminal)
+                Unregister(requestId, captured.StreamId, request, captured.Entry);
+        }
     }
 
     internal bool TryDispatchPreAdmissionCompressed(
@@ -773,35 +834,6 @@ internal sealed partial class StreamManager
             if (alreadyCompleted)
                 completed = entry;
             return true;
-        }
-
-        public bool TryAbandonInboundRoute(ushort streamId, out DispatcherEntry? completed)
-        {
-            completed = null;
-            if (!TryAcquire(streamId, out var entry))
-                return false;
-            var mailbox = entry.Dispatcher as PreAdmissionStreamDispatcher;
-            var abandon = false;
-            try
-            {
-                if (mailbox is null)
-                    return false;
-                abandon = mailbox.TryBeginRouteAbandon();
-                if (entry.PeerTerminalReceived)
-                    completed = entry;
-                return true;
-            }
-            finally
-            {
-                // Returning buffered credit and disposing the typed child can both
-                // synchronously drain or replace the request.
-                try { entry.Release(); }
-                finally
-                {
-                    if (abandon)
-                        mailbox!.FinishRouteAbandon();
-                }
-            }
         }
 
         public DispatcherEntry? GetForCompletion(ushort streamId)

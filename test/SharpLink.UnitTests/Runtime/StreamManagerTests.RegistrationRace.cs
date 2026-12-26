@@ -294,7 +294,9 @@ public partial class StreamManagerTests
     {
         foreach (var reservedSource in new[] { false, true })
         foreach (var reservedTarget in new[] { false, true })
+        foreach (var capacity in reservedTarget ? new[] { 2 } : new[] { 1, 2 })
         {
+            var capacityExceeded = 0;
             var sourceCredit = 0;
             var targetCredit = 0;
             var manager = new StreamManager(new RuntimeConcurrencyOptions(), static (_, _, _) => { },
@@ -304,7 +306,7 @@ public partial class StreamManagerTests
                         sourceCredit += bytes;
                     else
                         targetCredit += bytes;
-                }, null);
+                }, null, capacity, _ => capacityExceeded++);
             var buffers = new SharpLinkBufferWriterPool(new BufferWriterPoolOptions());
             if (reservedSource)
                 manager.ReserveUnboundedPreAdmissionStreams(809, 1, buffers);
@@ -322,12 +324,9 @@ public partial class StreamManagerTests
                 }
                 catch (InvalidOperationException error) when (error.Message.Contains("already registered")) { }
 
-                var replacement = new RecordingDispatcher();
-                manager.Register(810, 1, replacement);
-                await manager.DispatchChunkAsync(810, 1, default);
-                manager.CompleteRequestStreams(810, null);
-                Ensure(replacement.DispatchCount == 1 && replacement.CompleteCount == 1 &&
-                    manager.ActiveStreamCount == 1, "the second mailbox could not recover from a rejected binding");
+                Ensure(capacityExceeded == 0, "duplicate binding must not fault the session");
+                if (capacity > 1)
+                    await VerifyReplacementAsync(expectedRemaining: 1);
 
                 var writer = new ArrayBufferWriter<byte>();
                 SCodecs.GetCodec<int>().Serialize(42, writer);
@@ -337,12 +336,26 @@ public partial class StreamManagerTests
                     "the original stream did not receive its item and clean terminal");
                 Ensure(sourceCredit == writer.WrittenCount && targetCredit == 0,
                     "the failed binding stole or cleared credit on the original stream");
+                if (capacity == 1)
+                    await VerifyReplacementAsync(expectedRemaining: 0);
             }
             finally
             {
                 manager.CompleteAll(null);
                 await reader.DisposeAsync();
             }
+
+            async Task VerifyReplacementAsync(int expectedRemaining)
+            {
+                var replacement = new RecordingDispatcher();
+                manager.Register(810, 1, replacement);
+                await manager.DispatchChunkAsync(810, 1, default);
+                manager.CompleteRequestStreams(810, null);
+                Ensure(replacement.DispatchCount == 1 && replacement.CompleteCount == 1 &&
+                    manager.ActiveStreamCount == expectedRemaining,
+                    "the second mailbox could not recover from a rejected binding");
+            }
+
             Ensure(manager.ActiveStreamCount == 0, "duplicate binding leaked a route");
         }
     }
@@ -400,15 +413,27 @@ public partial class StreamManagerTests
     public async Task FirstInputAbandonmentCannotDrainReplacementSiblings()
     {
         foreach (var rejected in new[] { false, true })
+        foreach (var replaceRequest in new[] { false, true })
+        foreach (var initialCount in new[] { 1, 2 })
         {
-            var manager = new StreamManager();
+            var capacityExceeded = 0;
+            var manager = new StreamManager(new RuntimeConcurrencyOptions(), null, null, null,
+                maxActiveStreams: 2, activeStreamCapacityExceeded: _ => capacityExceeded++);
             var buffers = new SharpLinkBufferWriterPool(new BufferWriterPoolOptions());
             var replacement = new RecordingDispatcher();
-            manager.ReserveUnboundedPreAdmissionStreams(813, 2, buffers);
+            manager.ReserveUnboundedPreAdmissionStreams(813, initialCount, buffers);
             manager.Register(813, 1, new DisposableChild(() =>
             {
-                manager.CompleteRequestStreams(813, null);
-                manager.ReserveUnboundedPreAdmissionStreams(813, 2, buffers);
+                if (replaceRequest)
+                {
+                    manager.CompleteRequestStreams(813, null);
+                    manager.ReserveUnboundedPreAdmissionStreams(813, 2, buffers);
+                }
+                else
+                {
+                    manager.Unregister(813, 2);
+                    manager.Register(813, 2, PreAdmissionStreamDispatcher.CreateUnbounded(buffers));
+                }
                 manager.Register(813, 2, replacement);
             }));
             if (rejected)
@@ -418,9 +443,46 @@ public partial class StreamManagerTests
 
             await manager.DispatchChunkAsync(813, 2, default);
             Ensure(replacement.DispatchCount == 1 && replacement.CompleteCount == 0 &&
-                manager.ActiveStreamCount == 2, "an old abandonment reached a new request's second input");
+                manager.ActiveStreamCount == 2 && capacityExceeded == 0,
+                "old abandonment touched a replacement or falsely reported route exhaustion");
+            var excess = new RecordingDispatcher();
+            try
+            {
+                manager.Register(813, 3, excess);
+                throw new Exception("current request exceeded route capacity without rejection");
+            }
+            catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.ResourceExhausted) { }
+            Ensure(capacityExceeded == 1 && excess.CompleteCount == 1 && manager.ActiveStreamCount == 2,
+                "current route exhaustion must still complete and report the rejected stream exactly once");
             manager.CompleteRequestStreams(813, null);
             Ensure(manager.ActiveStreamCount == 0, "replacement input ownership leaked");
+        }
+
+        foreach (var rejected in new[] { false, true })
+        {
+            var refunds = 0;
+            var fault = new InvalidOperationException("first credit callback failed");
+            var manager = new StreamManager(new RuntimeConcurrencyOptions(), static (_, _, _) => { },
+                (_, _, _) => { if (++refunds == 1) throw fault; }, null);
+            manager.ReserveUnboundedPreAdmissionStreams(814, 2,
+                new SharpLinkBufferWriterPool(new BufferWriterPoolOptions()), retainUntilLocalCompletion: true);
+            for (ushort streamId = 1; streamId <= 2; streamId++)
+            {
+                await manager.DispatchChunkAsync(814, streamId, new ReadOnlySequence<byte>(new byte[] { 1 }));
+                manager.CompletePeerStream(814, streamId, null);
+            }
+
+            Exception? failure = null;
+            try
+            {
+                if (rejected)
+                    manager.DrainRejectedRequestStreams(814, 2);
+                else
+                    manager.AbandonExistingRequestStreams(814, 2);
+            }
+            catch (Exception error) { failure = error; }
+            Ensure(ReferenceEquals(failure, fault) && refunds == 2 && manager.ActiveStreamCount == 0,
+                "a throwing credit callback must not leave the original or a sibling registered after EOF");
         }
     }
 

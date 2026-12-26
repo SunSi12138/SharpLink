@@ -98,6 +98,35 @@ internal sealed partial class StreamManager
             }
         }
 
+        internal bool CanReserveRoute(ushort streamId, bool ignoreExisting, out Exception? terminal)
+        {
+            lock (NamedRouteGate)
+            {
+                terminal = _drainError;
+                return !_drained && (!ignoreExisting || GetNamedUnderGate(streamId) is null);
+            }
+        }
+
+        internal RequestDrainEntries CaptureInputsForAbandonment(int count)
+        {
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(count, (int)ushort.MaxValue);
+            lock (NamedRouteGate)
+            {
+                if (_drained)
+                    return default;
+                // Capture identities, never dispatch leases. Any callback may join
+                // the parent, remove a sibling or reuse its numeric stream ID.
+                var inputs = new RequestDrainEntries(count);
+                for (var index = 0; index < count; index++)
+                {
+                    var streamId = (ushort)(index + 1);
+                    if (GetNamedUnderGate(streamId) is { } entry)
+                        inputs[index] = new RequestDrainEntry(streamId, entry);
+                }
+                return inputs;
+            }
+        }
+
         public RequestDrainEntries TakeAllForDrain(Exception? error)
         {
             lock (NamedRouteGate)
