@@ -205,11 +205,55 @@ internal static class SharpLinkModuleRpcChannel
         finally { lease.Dispose(); combined.Dispose(); }
     }
 
-    private static void ClaimStaticOutputEnumeration(ref int enumerated)
+    // A failed start or a detached enumerator must never make a static RPC startable again.
+    private struct StaticOutputState<T>
     {
-        if (Interlocked.Exchange(ref enumerated, 1) != 0)
-            throw new InvalidOperationException("A logical RPC stream can only be enumerated once.");
+        private const int Claimed = 1, Started = 2, Active = 3, Closed = 4;
+        private int _state;
+        private IAsyncEnumerator<T>? _enumerator;
+
+        internal IAsyncEnumerator<T>? Enumerator => Volatile.Read(ref _state) == Active ? _enumerator : null;
+
+        internal void Claim()
+        {
+            if (Interlocked.CompareExchange(ref _state, Claimed, 0) != 0)
+                throw new InvalidOperationException("A logical RPC stream can only be enumerated once.");
+        }
+
+        internal bool TryStart() => Interlocked.CompareExchange(ref _state, Started, Claimed) == Claimed;
+
+        internal void Publish(IAsyncEnumerator<T> enumerator)
+        {
+            _enumerator = enumerator;
+            Volatile.Write(ref _state, Active);
+        }
+
+        // A synchronous first move can also throw after publication. Leave its reader disposable.
+        internal void FailStart() => Interlocked.CompareExchange(ref _state, Closed, Started);
+
+        internal bool TryClose(out IAsyncEnumerator<T>? enumerator)
+        {
+            enumerator = null;
+            int state;
+            do
+            {
+                state = Volatile.Read(ref _state);
+                // An interceptor may already have started transport before returning its stream.
+                // Disposing an unstarted iterator would skip its body and lose the pending result.
+                if (state == Started)
+                    return false;
+                if (state == Closed)
+                    return true;
+            } while (Interlocked.CompareExchange(ref _state, Closed, state) != state);
+
+            enumerator = _enumerator;
+            _enumerator = null;
+            return true;
+        }
     }
+
+    private static ValueTask RejectStartupClose() => ValueTask.FromException(
+        new InvalidOperationException("Cannot dispose an RPC stream during startup. Await the first move before disposing."));
 
 #pragma warning disable CS1998 // Cold cancellation path preserves original OperationCanceledException instance and token.
     private static async ValueTask<bool> CanceledMoveNext(OperationCanceledException canceled)
@@ -253,27 +297,29 @@ internal static class SharpLinkModuleRpcChannel
         : IAsyncEnumerable<TResponse>, IAsyncEnumerator<TResponse>
         where TControl : struct, IOutputControl
     {
-        private int _enumerated;
+        private StaticOutputState<TResponse> _output;
         private CancellationToken _enumerationCancellation;
-        private IAsyncEnumerator<TResponse>? _enumerator;
 
         public IAsyncEnumerator<TResponse> GetAsyncEnumerator(CancellationToken cancellationToken = default)
         {
-            ClaimStaticOutputEnumeration(ref _enumerated);
+            _output.Claim();
             _enumerationCancellation = cancellationToken;
             return this;
         }
 
-        public TResponse Current => _enumerator is { } enumerator ? enumerator.Current : default!;
+        public TResponse Current => _output.Enumerator is { } enumerator ? enumerator.Current : default!;
 
         public ValueTask<bool> MoveNextAsync()
         {
-            if (_enumerator is { } enumerator)
+            if (_output.Enumerator is { } enumerator)
             {
                 try { return enumerator.MoveNextAsync(); }
                 catch (OperationCanceledException canceled) { return CanceledMoveNext(canceled); }
                 catch (Exception exception) { return ValueTask.FromException<bool>(exception); }
             }
+
+            if (!_output.TryStart())
+                return ValueTask.FromResult(false);
 
             // Always isolate initial stream start/enumeration in a copy-on-write ExecutionContext
             // (0 heap allocation when synchronous) so dynamic ActivityListener attachment between
@@ -295,23 +341,25 @@ internal static class SharpLinkModuleRpcChannel
                 var stream = inner.InvokeServerStreamingResolved(method, request, requestCodec, responseCodec,
                     interceptors, control, callCancellation, metricIdentity);
                 var enumerator = stream.GetAsyncEnumerator(_enumerationCancellation);
-                _enumerator = enumerator;
+                _output.Publish(enumerator);
                 return enumerator.MoveNextAsync();
             }
             catch (OperationCanceledException canceled)
             {
+                _output.FailStart();
                 return CanceledMoveNext(canceled);
             }
             catch (Exception exception)
             {
+                _output.FailStart();
                 return ValueTask.FromException<bool>(exception);
             }
         }
 
         public ValueTask DisposeAsync()
         {
-            var enumerator = _enumerator;
-            _enumerator = null;
+            if (!_output.TryClose(out var enumerator))
+                return RejectStartupClose();
             return enumerator is not null ? enumerator.DisposeAsync() : ValueTask.CompletedTask;
         }
     }
@@ -363,29 +411,27 @@ internal static class SharpLinkModuleRpcChannel
         : IAsyncEnumerable<TResponse>, IAsyncEnumerator<TResponse>
         where TStreams : struct, IRpcClientStreamWriter
     {
-        private int _enumerated;
+        private StaticOutputState<TResponse> _output;
         private CancellationToken _enumerationCancellation;
-        private IAsyncEnumerator<TResponse>? _enumerator;
         private bool _ownsLogicalCall;
 
         public IAsyncEnumerator<TResponse> GetAsyncEnumerator(CancellationToken cancellationToken = default)
         {
-            ClaimStaticOutputEnumeration(ref _enumerated);
+            _output.Claim();
             if (module is not null)
                 return EnumerateAsync().GetAsyncEnumerator(cancellationToken);
             _enumerationCancellation = cancellationToken;
             return this;
         }
 
-        public TResponse Current => _enumerator is { } enumerator ? enumerator.Current : default!;
+        public TResponse Current => _output.Enumerator is { } enumerator ? enumerator.Current : default!;
 
         public ValueTask<bool> MoveNextAsync()
         {
-            var enumerator = _enumerator;
-            if (enumerator is null)
-                return StartInitialMoveNextIsolated().Result;
+            if (_output.Enumerator is { } enumerator)
+                return MoveNextWithEnumerator(enumerator);
 
-            return MoveNextWithEnumerator(enumerator);
+            return _output.TryStart() ? StartInitialMoveNextIsolated().Result : ValueTask.FromResult(false);
         }
 
 #pragma warning disable CS1998 // Deliberately synchronous async-method entry boundary for ExecutionContext isolation.
@@ -404,15 +450,17 @@ internal static class SharpLinkModuleRpcChannel
                     control, callCancellation, metricIdentity);
                 _ownsLogicalCall = true;
                 enumerator = stream.GetAsyncEnumerator(_enumerationCancellation);
-                _enumerator = enumerator;
+                _output.Publish(enumerator);
             }
             catch (OperationCanceledException canceled)
             {
+                _output.FailStart();
                 ReleaseLogicalCall(ref _ownsLogicalCall);
                 return CanceledMoveNext(canceled);
             }
             catch (Exception exception)
             {
+                _output.FailStart();
                 ReleaseLogicalCall(ref _ownsLogicalCall);
                 return ValueTask.FromException<bool>(exception);
             }
@@ -448,13 +496,10 @@ internal static class SharpLinkModuleRpcChannel
 
         public ValueTask DisposeAsync()
         {
-            var enumerator = _enumerator;
-            _enumerator = null;
+            if (!_output.TryClose(out var enumerator))
+                return RejectStartupClose();
             if (enumerator is null)
-            {
-                ReleaseLogicalCall(ref _ownsLogicalCall);
                 return ValueTask.CompletedTask;
-            }
 
             ValueTask disposal;
             try { disposal = enumerator.DisposeAsync(); }
