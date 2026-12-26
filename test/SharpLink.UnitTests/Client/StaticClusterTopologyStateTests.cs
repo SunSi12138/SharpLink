@@ -43,6 +43,41 @@ public sealed class StaticClusterTopologyStateTests
     }
 
     [Test]
+    public async Task PowerOfTwoShouldHandleDrainedConnectionsInACapturedEndpointSnapshot()
+    {
+        await using var client = ClientBuilderTestHelper.Build(DynamicClusterTransportPlaceholder.Instance);
+        await using var firstConnection = CreateConnection(client, "first");
+        await using var secondConnection = CreateConnection(client, "second");
+        var first = CreateEndpointState("first", 0);
+        var second = CreateEndpointState("second", 1);
+        first.Connections.Add(firstConnection);
+        second.Connections.Add(secondConnection);
+        first.PublishReadyConnections();
+        second.PublishReadyConnections();
+        var topology = new SharpLinkClient.StaticClusterTopologyState(
+            SharpLinkLoadBalancingStrategy.PowerOfTwoChoices, selector: null);
+        topology.PublishReadySnapshot([first, second]);
+        var captured = topology.SelectionSnapshot;
+        Ensure(captured.Endpoints.Length == 2, "the reader must capture two ready endpoints");
+
+        // The writer publishes new connection arrays before replacing endpoint membership.
+        Ensure(firstConnection.MarkDraining(), "the first connection must drain");
+        first.PublishReadyConnections();
+        Ensure(topology.SelectEndpoint(captured, excluded: 0) == 1,
+            "the surviving endpoint must win regardless of draw order");
+
+        Ensure(secondConnection.MarkDraining(), "the second connection must drain");
+        second.PublishReadyConnections();
+        topology.PublishReadySnapshot([first, second]);
+        var selected = topology.SelectEndpoint(captured, excluded: 0);
+        Ensure(selected is 0 or 1 &&
+            EndpointSelectionKernel.SelectConnection(captured.Endpoints[selected].ReadyConnections) is null,
+            "two drained candidates must reach the normal reservation miss");
+        Ensure(topology.SelectEndpoint(captured, 1UL << selected) == 1 - selected,
+            "the caller must be able to exclude the drained draw and finish the same attempt");
+    }
+
+    [Test]
     public async Task SelectionShouldRespectRetryExclusionWithoutAllocating()
     {
         await using var client = ClientBuilderTestHelper.Build(DynamicClusterTransportPlaceholder.Instance);
