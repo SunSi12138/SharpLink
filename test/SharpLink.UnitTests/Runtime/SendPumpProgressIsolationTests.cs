@@ -517,6 +517,59 @@ public class SendPumpProgressIsolationTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ImpossibleNormalFrameNeverWaitsForCapacity(bool forceFlush)
+    {
+        const int queueBytes = 32 * 1024;
+        const int normalBytes = queueBytes - 4096;
+        var timeout = TimeSpan.FromSeconds(5);
+        using var context = BuildContextWithQueue(queueBytes);
+        var input = new Pipe();
+        var output = new Pipe();
+        var session = RpcSessionTestFixture.CreateSessionOverTestTransport("impossible-capacity",
+            input.Reader, output.Writer, RpcSessionTestFixture.ClientOptions(context));
+        try
+        {
+            using var canceled = new CancellationTokenSource();
+            canceled.Cancel();
+            foreach (var token in new[] { canceled.Token, CancellationToken.None })
+            {
+                var frame = new SendPumpPooledFlushTests.CountingFrame();
+                using (frame.BeginPacketScope(ProtocolV2FrameType.Response, ProtocolV2FrameFlags.None, 1))
+                    frame.Write(new byte[normalBytes + 1 - ProtocolV2Constants.HeaderBytes]);
+
+                var send = forceFlush ? session.SendPacketAndFlushAsync(frame, token).AsTask()
+                    : session.SendPacketWithBackpressureAsync(frame, token).AsTask();
+                var failure = await CaptureExceptionAsync(() => send.WaitAsync(timeout));
+                Ensure(token.IsCancellationRequested
+                    ? failure is OperationCanceledException error && error.CancellationToken == token
+                    : failure is SharpLinkException
+                    {
+                        Code: SharpLinkErrorCode.ResourceExhausted,
+                        DetailCode: SharpLinkErrorDetails.ResourceExhausted.SendQueueCapacity
+                    },
+                    $"an impossible frame must fail without a capacity wake, got {failure}");
+                Ensure(frame.ReturnCount == 1 && session.QueuedSendBytes == 0 &&
+                    session.CaptureBackpressuredSendDrain().IsCompletedSuccessfully,
+                    "a refused frame must leave no writer, reservation or capacity waiter");
+            }
+
+            var exact = CreateFrame(session, ProtocolV2FrameType.Response,
+                normalBytes - ProtocolV2Constants.HeaderBytes, 2);
+            await session.SendPacketAndFlushAsync(exact).AsTask().WaitAsync(timeout);
+            Ensure(session.QueuedSendBytes == 0 && session.IsConnected,
+                "the exact normal limit must remain usable after rejection");
+        }
+        finally
+        {
+            await session.DisposeAsync().AsTask().WaitAsync(timeout);
+            await input.Writer.CompleteAsync();
+            await output.Reader.CompleteAsync();
+        }
+    }
+
+    [Test]
     public async Task TransportFaultDrainsBothClassesAndReturnsOwners()
     {
         using var context = new SharpLinkRuntimeContextBuilder().Build(includeGeneratedAssemblyCatalog: false);

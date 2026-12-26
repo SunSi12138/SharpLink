@@ -322,7 +322,8 @@ public partial class SharpLinkServerInvocationTests
     }
 
     private sealed class SynchronouslyRespondingStub(
-        Func<ValueTask>? completion = null, bool canOmitCallContext = false, bool hasResponsePayload = true) : IRpcStub
+        Func<ValueTask>? completion = null, bool canOmitCallContext = false, bool hasResponsePayload = true,
+        int responseBytes = 1) : IRpcStub
     {
         internal const byte ResponseByte = 0x2A;
         public long InterfaceHash => 8;
@@ -341,7 +342,10 @@ public partial class SharpLinkServerInvocationTests
             long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)
         {
             if (hasResponsePayload)
-                output!.Write([ResponseByte]);
+            {
+                output!.GetSpan(responseBytes)[..responseBytes].Fill(ResponseByte);
+                output.Advance(responseBytes);
+            }
             return completion?.Invoke() ?? ValueTask.CompletedTask;
         }
     }
@@ -404,7 +408,8 @@ public partial class SharpLinkServerInvocationTests
             TimeProvider? timeProvider = null, ILoggerFactory? loggerFactory = null, int? maxConcurrentStreams = null,
             long? maxRetainedBytes = null, int? maxFramePayloadBytes = null, IRpcExceptionMapper? mapper = null,
             ISharpLinkCompressionProvider? compression = null,
-            long? maxPreAdmissionStreamBytes = null)
+            long? maxPreAdmissionStreamBytes = null, int? negotiatedMaxFramePayloadBytes = null,
+            int? maxErrorMessageBytes = null)
         {
             _output = output;
             var builder = SharpLinkServerBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
@@ -416,6 +421,8 @@ public partial class SharpLinkServerInvocationTests
                         options.Compression.Providers.Add(compression);
                     if (maxFramePayloadBytes.HasValue)
                         options.Protocol.MaxFramePayloadBytes = maxFramePayloadBytes.Value;
+                    if (maxErrorMessageBytes.HasValue)
+                        options.Protocol.MaxErrorMessageBytes = maxErrorMessageBytes.Value;
                     if (maxRetainedBytes.HasValue)
                         options.FlowControl.MaxRetainedCompressedBytesPerServer = maxRetainedBytes.Value;
                     if (maxPreAdmissionStreamBytes.HasValue)
@@ -440,10 +447,11 @@ public partial class SharpLinkServerInvocationTests
                 "response-capacity",
                 _input.Reader,
                 output,
-                RpcSessionTestFixture.ServerOptions(runtimeContext), completeHandshake: compression is null);
-            if (compression is not null)
-                RpcSessionTestFixture.CompleteHandshake(Session, ProtocolV2Capabilities.Compression,
-                    compressionBinding: runtimeContext.Compression.ProviderBindings[0]);
+                RpcSessionTestFixture.ServerOptions(runtimeContext), completeHandshake: false);
+            RpcSessionTestFixture.CompleteHandshake(Session,
+                compression is null ? ProtocolV2Capabilities.None : ProtocolV2Capabilities.Compression,
+                maxFramePayloadBytes: negotiatedMaxFramePayloadBytes,
+                compressionBinding: compression is null ? null : runtimeContext.Compression.ProviderBindings[0]);
             var calls = CreateCallCancellations(runtimeContext);
             Connection = new ServerConnectionState(
                 Session,

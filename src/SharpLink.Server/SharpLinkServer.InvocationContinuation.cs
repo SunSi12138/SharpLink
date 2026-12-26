@@ -383,7 +383,7 @@ internal sealed partial class SharpLinkServer
             writer.EndPacket(token);
             ownsWriter = false;
             var responseSend = session
-                .SendPacketWithBackpressureAsync(writer, connection.ConnectionToken);
+                .SendPacketWithBackpressureAsync(writer, connection.ConnectionToken, responseRequestId: requestId);
             return CompletePayloadResponseAndReleaseDispatchResourcesAsync(
                 responseSend,
                 session,

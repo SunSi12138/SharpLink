@@ -150,42 +150,52 @@ public partial class SharpLinkServerInvocationTests
     }
 
     [Test]
-    public async Task OversizedMappedErrorReturnsAFaultedReceiptAndReleasesDispatch()
+    public async Task InvalidErrorCodeReturnsAFaultedReceipt()
+    {
+        var output = new Pipe();
+        await using var harness = new ServerDispatchHarness(new SynchronouslyThrowingStub(), output.Writer, 4096);
+        var send = harness.Session.SendRpcErrorWithBackpressureAsync(1, SharpLinkErrorCode.Unknown, 0, "invalid");
+        Ensure(send.IsFaulted, "frame construction failure must be returned to the response owner");
+        try
+        {
+            await send;
+            throw new Exception("an undefined wire error code must fail");
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+        }
+        await output.Reader.CompleteAsync();
+    }
+
+    [Test]
+    public async Task OversizedMappedErrorRepliesWithinNegotiatedFrameAndReleasesDispatch()
     {
         var output = new Pipe();
         using var logger = new CaptureLoggerFactory();
         var mapper = new OversizedErrorMapper();
         await using var harness = new ServerDispatchHarness(new SynchronouslyThrowingStub(), output.Writer, 4096,
-            loggerFactory: logger, maxFramePayloadBytes: 1024, mapper: mapper);
+            loggerFactory: logger, negotiatedMaxFramePayloadBytes: 1024, mapper: mapper);
         harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1));
         var program = harness.Server.CurrentAdmissionProgramForTests!;
-        var send = harness.Session.SendRpcErrorWithBackpressureAsync(1, mapper.Error);
-        Ensure(send.IsFaulted, "frame construction failure must be returned to the response owner");
-        try
-        {
-            await send;
-            throw new Exception("an oversized error must fail");
-        }
-        catch (SharpLinkException exception) when (exception.Code == SharpLinkErrorCode.ResourceExhausted)
-        {
-        }
-        await harness.Dispatch(2, ProtocolV2FrameFlags.Cancellable).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
-        Ensure(mapper.Calls == 1 && logger.ErrorEntries.Count(entry =>
-                   entry.Exception is SharpLinkException { Code: SharpLinkErrorCode.ResourceExhausted }) == 1,
-            "the mapped error must fault frame construction once and reach the dispatch observer");
+        await harness.LaunchDetached(7, ProtocolV2FrameFlags.Cancellable).WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(mapper.Calls == 1 && harness.Session.IsConnected &&
+               !logger.ErrorEntries.Any(entry => entry.Exception is SharpLinkException
+               { Code: SharpLinkErrorCode.ResourceExhausted }),
+            "the mapped error must reach the caller without a local frame construction failure");
         Ensure(harness.GlobalActiveCalls == 0 && harness.Connection.ActiveCalls == 0 &&
                harness.Connection.CallCancellations.Count == 0 && program.Controller.ActivePermits == 0 &&
                program.Controller.GlobalConcurrencyStateForTests!.ActiveCount == 0 &&
                program.ActiveUses == 0 && program.DuplicateReleaseAttempts == 0 &&
                harness.Connection.PreparedBindings.Snapshot().Users == 0,
-            "the faulted response must release every call, binding and admission owner");
-        await output.Reader.CompleteAsync();
+            "the truncated response must release every call, binding and admission owner");
+        await CheckSingleErrorResponseAsync(harness, output.Reader,
+            new(mapper.Error.Code, mapper.Error.DetailCode, new string('x', 1018), true));
     }
 
     private sealed class OversizedErrorMapper : IRpcExceptionMapper
     {
         internal int Calls { get; private set; }
-        internal SharpLinkException Error { get; } = new(SharpLinkErrorCode.Internal, new string('x', 2048));
+        internal SharpLinkException Error { get; } = new(SharpLinkErrorCode.Internal, 0x7777, new string('x', 2048));
 
         public SharpLinkException Map(Exception exception, SharpLinkServerInvocationContext context)
         {

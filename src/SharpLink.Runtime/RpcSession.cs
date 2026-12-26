@@ -289,7 +289,8 @@ internal sealed partial class RpcSession
 
     internal ValueTask SendPacketWithBackpressureAsync(
         IRpcByteBufferWriter packet,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        long responseRequestId = 0)
     {
         try
         {
@@ -318,7 +319,7 @@ internal sealed partial class RpcSession
                 return ValueTask.CompletedTask;
             if (result == SendEnqueueResult.Closed)
                 throw GetTerminalException();
-            return AwaitBackpressureEnqueueAsync(pump, frame, cancellationToken);
+            return AwaitBackpressureEnqueueAsync(pump, frame, cancellationToken, responseRequestId);
         }
         catch (Exception exception)
         {
@@ -329,11 +330,27 @@ internal sealed partial class RpcSession
     private async ValueTask AwaitBackpressureEnqueueAsync(
         SendPump pump,
         OwnedFrame frame,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        long responseRequestId)
     {
         var result = await pump.EnqueueAsync(frame, cancellationToken).ConfigureAwait(false);
-        if (result == SendEnqueueResult.Closed)
-            throw GetTerminalException();
+        if (result == SendEnqueueResult.Accepted)
+            return;
+        if (result != SendEnqueueResult.Full || responseRequestId == 0 || Role != RpcSessionRole.Server)
+            throw CreateSendEnqueueFailure(result);
+
+        // Only an impossible reservation returns Full from the waiting path.
+        // The original writer is already released. The server has claimed the
+        // call, so a local exception alone would leave the peer waiting forever.
+        try
+        {
+            await this.SendQueueCapacityErrorAsync(responseRequestId, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            Fault(error);
+            throw;
+        }
     }
 
     /// <summary>

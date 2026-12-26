@@ -617,7 +617,7 @@ public static partial class ProtocolV2PayloadCodec
         }
     }
 
-    private static int GetVarUInt32Length(uint value)
+    internal static int GetVarUInt32Length(uint value)
     {
         var length = 1;
         while (value >= 0x80)

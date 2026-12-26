@@ -135,8 +135,17 @@ internal static class RpcSessionExtensions
                 code,
                 detailCode,
                 message,
-                GetMaxErrorMessageBytes(session),
-                cancellationToken);
+                GetResponseErrorMessageLimit(session),
+                cancellationToken,
+                allowCapacityError: true);
+
+        // The replacement is a single bounded attempt. It cannot replace itself.
+        internal ValueTask SendQueueCapacityErrorAsync(long requestId, CancellationToken cancellationToken)
+            => SendErrorFrameWithBackpressureAsync(
+                session, ProtocolV2FrameType.Response, requestId,
+                SharpLinkErrorCode.ResourceExhausted, SharpLinkErrorDetails.ResourceExhausted.SendQueueCapacity,
+                "Response exceeds the session send queue capacity.", GetResponseErrorMessageLimit(session),
+                cancellationToken, allowCapacityError: false);
 
         /// <summary>Sends a negotiated protocol cancellation for one active request.</summary>
         /// <param name="requestId">The non-zero request identifier to cancel.</param>
@@ -371,7 +380,8 @@ internal static class RpcSessionExtensions
         ushort detailCode,
         string? message,
         int maxMessageBytes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allowCapacityError)
     {
         try
         {
@@ -392,7 +402,8 @@ internal static class RpcSessionExtensions
                 if (truncated)
                     SetTruncatedFlag(writer, token);
                 ownsWriter = false;
-                return session.SendPacketWithBackpressureAsync(writer, cancellationToken);
+                return session.SendPacketWithBackpressureAsync(writer, cancellationToken,
+                    responseRequestId: allowCapacityError ? requestId : 0);
             }
             finally
             {
@@ -414,6 +425,17 @@ internal static class RpcSessionExtensions
     {
         var span = writer.WrittenSpan;
         span[token.StartOffset + 6] |= (byte)ProtocolV2FrameFlags.Truncated;
+    }
+
+    private static int GetResponseErrorMessageLimit(RpcSession session)
+    {
+        // After code and detail, the payload must fit both the UTF-8 bytes and their
+        // varuint length. Recheck the prefix as it can shrink at a length boundary.
+        var remaining = session.NegotiatedMaxFramePayloadBytes - 2 * sizeof(ushort);
+        var limit = Math.Min(GetMaxErrorMessageBytes(session), remaining - 1);
+        while (limit + ProtocolV2PayloadCodec.GetVarUInt32Length((uint)limit) > remaining)
+            limit--;
+        return limit;
     }
 
     private static int GetMaxErrorMessageBytes(RpcSession session)
