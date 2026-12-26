@@ -80,6 +80,47 @@ public sealed class StaticOutputEnumerationTests
 
     [Test]
     [NotInParallel]
+    public async Task UntimedOutputKeepsItsOriginalPreparationAndMetadataUntilFirstMove()
+    {
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = budget.Token;
+        var calls = new CallCounter();
+        await using var harness = await InterceptorHarness.CreateAsync(serverInterceptor: calls, prepare: false);
+        var unprepared = harness.Service.OptionalNullStreamAsync();
+        await harness.Proxy.PrepareAsync(TimeSpan.FromSeconds(5), ct);
+        await using (var reader = unprepared.GetAsyncEnumerator(ct))
+        {
+            try
+            {
+                await reader.MoveNextAsync().AsTask().WaitAsync(ct);
+                throw new InvalidOperationException("A later Prepare must not supply a route to an earlier stream.");
+            }
+            catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.Unavailable) { }
+        }
+        Ensure(calls.Count == 0, "The unprepared stream stayed local.");
+
+        var tagged = harness.Client.CreateProxy<IInterceptorTestService>(new RpcProxyOptions
+        {
+            Metadata = new SharpLinkMetadata(new KeyValuePair<string, string>("label", "first"))
+        });
+        await tagged.PrepareAsync(TimeSpan.FromSeconds(5), ct);
+        var first = tagged.Service.OptionalNullStreamAsync();
+        var second = harness.Service.OptionalNullStreamAsync();
+        await ReadAsync(second);
+        Ensure(calls.Count == 1 && calls.LastLabel is null, "The second call has no metadata.");
+        await ReadAsync(first);
+        Ensure(calls.Count == 2 && calls.LastLabel == "first", "The first call retained its own metadata.");
+
+        async Task ReadAsync(IAsyncEnumerable<string?> stream)
+        {
+            await using var reader = stream.GetAsyncEnumerator(ct);
+            Ensure(await reader.MoveNextAsync().AsTask().WaitAsync(ct) && reader.Current is null &&
+                   !await reader.MoveNextAsync().AsTask().WaitAsync(ct), "Expected one nullable response.");
+        }
+    }
+
+    [Test]
+    [NotInParallel]
     [Arguments(false)]
     [Arguments(true)]
     public async Task ExpiredDeadlineFirstMoveNextShouldReturnFaultedValueTaskWithoutSynchronousThrow(bool duplex)
@@ -280,9 +321,11 @@ public sealed class StaticOutputEnumerationTests
     {
         private int _count;
         internal int Count => Volatile.Read(ref _count);
+        internal string? LastLabel { get; private set; }
 
         public ValueTask InvokeAsync(SharpLinkServerInvocationContext context, SharpLinkServerInvocationDelegate next)
         {
+            LastLabel = context.Metadata?.FirstOrDefault(entry => entry.Key == "label").Value;
             Interlocked.Increment(ref _count);
             return next(context);
         }

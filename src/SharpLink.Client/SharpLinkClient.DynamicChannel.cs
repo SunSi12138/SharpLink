@@ -144,11 +144,17 @@ internal static class SharpLinkModuleRpcChannel
         var control = inner.ResolveCallControlForInvocation(
             method, metadata, includeClientDefault: false, interceptors, in parent, metricIdentity) with
         { PreparedSite = prepared };
-        return module is null
-            ? new StaticServerStreamingInvocation<TRequest, TResponse>(inner, method, request, requestCodec,
-                responseCodec, interceptors, control, cancellationToken, metricIdentity)
-            : EnumerateModuleServerStream(inner, module, method, request, requestCodec, responseCodec,
+        if (module is not null)
+            return EnumerateModuleServerStream(inner, module, method, request, requestCodec, responseCodec,
                 interceptors, control, cancellationToken, metricIdentity);
+
+        return control.Deadline.HasValue
+            ? new StaticServerStreamingInvocation<TRequest, TResponse, TimedOutputControl>(
+                inner, method, request, requestCodec, responseCodec, interceptors,
+                new TimedOutputControl(control), cancellationToken, metricIdentity)
+            : new StaticServerStreamingInvocation<TRequest, TResponse, UntimedOutputControl>(
+                inner, method, request, requestCodec, responseCodec, interceptors,
+                new UntimedOutputControl(control), cancellationToken, metricIdentity);
     }
 
     internal static IAsyncEnumerable<TResponse> InvokeDuplexStreamingDeferred<TRequest, TResponse, TStreams>(
@@ -213,13 +219,39 @@ internal static class SharpLinkModuleRpcChannel
     }
 #pragma warning restore CS1998
 
-    private sealed class StaticServerStreamingInvocation<TRequest, TResponse>(
+    private interface IOutputControl
+    {
+        SharpLinkClient.ResolvedCallControl Restore();
+    }
+
+    private readonly struct TimedOutputControl(SharpLinkClient.ResolvedCallControl control) : IOutputControl
+    {
+        public SharpLinkClient.ResolvedCallControl Restore() => control;
+    }
+
+    // An untimed static output has no deadline arbitration, retry or module owners.
+    // Keep the call-time selections inline and never consult live policy on first move.
+    private readonly struct UntimedOutputControl(SharpLinkClient.ResolvedCallControl control) : IOutputControl
+    {
+        private readonly SharpLinkMetadata? _metadata = control.Metadata;
+        private readonly SharpLinkTelemetryDetailMode _detail = control.TelemetryDetailMode;
+        private readonly TimeProvider? _clock = control.TimeProvider;
+        private readonly SharpLinkClient.PreparedBindingSite? _site = control.PreparedSite;
+        private readonly RpcGeneratedUnaryInterceptors? _typed = control.TypedInterceptors;
+
+        public SharpLinkClient.ResolvedCallControl Restore()
+            => new(default, _metadata, null, TelemetryDetailMode: _detail, TimeProvider: _clock, PreparedSite: _site)
+            { TypedInterceptors = _typed };
+    }
+
+    private sealed class StaticServerStreamingInvocation<TRequest, TResponse, TControl>(
         SharpLinkClient inner, RpcMethodDescriptor method, TRequest request,
         IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
         SharpLinkClient.ClientInterceptorGeneration interceptors,
-        SharpLinkClient.ResolvedCallControl control,
+        TControl captured,
         CancellationToken callCancellation, RpcMetricIdentity? metricIdentity)
         : IAsyncEnumerable<TResponse>, IAsyncEnumerator<TResponse>
+        where TControl : struct, IOutputControl
     {
         private int _enumerated;
         private CancellationToken _enumerationCancellation;
@@ -258,6 +290,7 @@ internal static class SharpLinkModuleRpcChannel
         {
             try
             {
+                var control = captured.Restore();
                 SharpLinkClient.EnsureLogicalCallProgress(control);
                 var stream = inner.InvokeServerStreamingResolved(method, request, requestCodec, responseCodec,
                     interceptors, control, callCancellation, metricIdentity);
