@@ -24,7 +24,7 @@ PROJECT = "test/SharpLink.UnitTests/SharpLink.UnitTests.csproj"
 TEST = "test/SharpLink.UnitTests/Runtime/StreamFlowControllerLeaseRaceTests.cs"
 FOCUSED_FILTER = "/*/*/StreamFlowControllerLeaseRaceTests/*"
 FOCUSED_COUNT = 8
-FULL_COUNT = 2572  # 2564 Linux candidate cases + 8 unchanged injected controls.
+FULL_COUNT = 2606  # 2598 Linux candidate cases + 8 unchanged injected controls.
 
 HISTORICAL_RESTORE_PATCH = {
     "path": "Directory.Packages.props",
