@@ -129,14 +129,17 @@ public sealed partial class ServiceLifetimeIntegrationTests
 
     [Test]
     [NotInParallel]
-    [Arguments(false, false, false)]
-    [Arguments(false, false, true)]
-    [Arguments(true, false, true)]
-    [Arguments(false, true, false)]
-    public async Task CallLifetimeShouldJoinPendingHandlerAndDisposalBeforeResponse(bool fault, bool disconnect, bool timed)
+    [Arguments(false, false, false, false)]
+    [Arguments(false, false, true, false)]
+    [Arguments(true, false, true, false)]
+    [Arguments(false, true, false, false)]
+    [Arguments(false, false, false, true)]
+    [Arguments(false, true, false, true)]
+    public async Task CallLifetimeShouldJoinPendingHandlerAndDisposalBeforeResponse(
+        bool fault, bool disconnect, bool timed, bool synchronousHandler)
     {
         CallLifetimeProbe.Reset();
-        var tail = CallLifetimeProbe.ArmTail(fault);
+        var tail = CallLifetimeProbe.ArmTail(fault, synchronousHandler);
         var mapper = new LeaseTailExceptionMapper();
         using var log = new LeaseTailScopeLogger();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(12));
@@ -167,8 +170,8 @@ public sealed partial class ServiceLifetimeIntegrationTests
             requestId = connection.LastAcceptedRequestId;
             await WaitUntilAsync(() => connection.CallCancellations.TryGetValue(requestId, out var pending) &&
                 pending.HasReadyInvocationForDiagnostics);
-            Ensure(!invocation.IsCompleted && !tail.DisposalEntered.Task.IsCompleted,
-                "the scope is not disposed while the handler is pending");
+            Ensure(!invocation.IsCompleted && tail.DisposalEntered.Task.IsCompleted == synchronousHandler,
+                "only a completed handler can start cleanup before the handler gate opens");
 
             if (disconnect)
             {

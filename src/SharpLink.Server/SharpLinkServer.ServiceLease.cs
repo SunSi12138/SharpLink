@@ -45,7 +45,8 @@ internal sealed partial class SharpLinkServer
         IRpcByteBufferWriter? output,
         CancellationToken cancellationToken,
         SharpLinkCallContextSnapshot context,
-        InvocationMethod method)
+        InvocationMethod method,
+        bool staticScope)
     {
         ValueTask invocation = default;
         Exception? failure = null;
@@ -68,7 +69,12 @@ internal sealed partial class SharpLinkServer
             failure = exception;
         }
 
-        return new ScopedLeaseLaunch(invocationCompleted ? lease.DisposeAsync() : FinishCallWithLeaseAsync(invocation, lease, failure));
+        if (!invocationCompleted)
+            return new ScopedLeaseLaunch(FinishCallWithLeaseAsync(invocation, lease, failure));
+
+        var preserveDisposal = staticScope && output is not null && method.TypedInterceptors is null &&
+            method.Descriptor.Kind == RpcMethodKind.Unary && !method.Descriptor.SupportsCancellation;
+        return new ScopedLeaseLaunch(preserveDisposal ? lease.DisposeForDispatchAsync() : lease.DisposeAsync());
     }
 #pragma warning restore CS1998
 

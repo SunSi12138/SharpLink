@@ -5,6 +5,11 @@ namespace SharpLink.Server;
 
 internal readonly partial struct ServiceLease
 {
+    // An inline handler can start cleanup before a physical response owner exists.
+    // Preserve consumes the private source once and keeps a Task-backed receipt for
+    // pending dispatch, including tracking failure and ready/fallback races.
+    internal ValueTask DisposeForDispatchAsync() => DisposeForAwaitingCallAsync().Preserve();
+
     // This private fallback receipt is always consumed exactly once. With a
     // separate module lease or suppressed flow, keep the general disposal.
     internal ValueTask DisposeForAwaitingCallAsync()

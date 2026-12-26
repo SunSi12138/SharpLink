@@ -190,7 +190,8 @@ internal sealed partial class SharpLinkServer
                 : allowScopedContinuation)
             {
                 var started = StartScopedCallWithLeaseAsync(execute, lease, session, connection.GeneratedBridge,
-                    requestId, arguments, output, cancellationToken, context, invocationMethod).GetAwaiter().GetResult();
+                    requestId, arguments, output, cancellationToken, context, invocationMethod,
+                    staticScope: !runtimeScope).GetAwaiter().GetResult();
                 handoff.DeferredServiceScope = started.Scope;
                 var hasScopeTail = started.Scope.Context is not null || !started.Invocation.IsCompleted;
                 handoff.HasStaticCallScope = !runtimeScope && hasScopeTail;
