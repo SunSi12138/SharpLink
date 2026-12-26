@@ -448,6 +448,18 @@ public static partial class ProtocolV2PayloadCodec
             (flags & ProtocolV2FrameFlags.Truncated) != 0);
     }
 
+    internal static bool TryPeekErrorCode(ReadOnlySequence<byte> payload, out SharpLinkErrorCode code)
+    {
+        var reader = new SequenceReader<byte>(payload);
+        if (!reader.TryReadLittleEndian(out short codeBits))
+        {
+            code = default;
+            return false;
+        }
+        code = (SharpLinkErrorCode)unchecked((ushort)codeBits);
+        return IsDefinedErrorCode(code);
+    }
+
     internal static void ValidateErrorPayload(ReadOnlySequence<byte> payload, int maxMessageBytes)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(maxMessageBytes);

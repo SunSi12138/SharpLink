@@ -9,7 +9,7 @@ namespace SharpLink.UnitTests.Runtime;
 
 /// <summary>
 /// Issue #163: protocol-progress isolation in the session send pump.
-/// Progress frames (ping/pong, cancel, window update, go-away) are admitted
+/// Progress frames (ping/pong, window update, go-away) are admitted
 /// against a small reserved headroom and drained in a bounded priority burst,
 /// while normal frames keep strict FIFO order among themselves.
 /// </summary>
@@ -238,6 +238,69 @@ public class SendPumpProgressIsolationTests
             await session.DisposeAsync();
             await input.Writer.CompleteAsync();
             await output.Reader.CompleteAsync();
+        }
+    }
+
+    [Test]
+    [Arguments((int)ProtocolV2CancelReason.UserCancellation, true, false)]
+    [Arguments((int)ProtocolV2CancelReason.UserCancellation, true, true)]
+    [Arguments((int)ProtocolV2CancelReason.DeadlineExceeded, true, true)]
+    [Arguments((int)ProtocolV2CancelReason.ConsumerAbandoned, false, true)]
+    public async Task CancelShouldWaitOnlyForPreviouslyPublishedCredit(int reason, bool negotiateReason, bool hasCredit)
+    {
+        using var context = new SharpLinkRuntimeContextBuilder()
+            .Configure(options => options.PerformanceProfile = SharpLinkPerformanceProfile.LowLatency)
+            .Build(includeGeneratedAssemblyCatalog: false);
+        var input = new Pipe();
+        var output = new Pipe();
+        var gate = new BackpressuredSendOwnershipTests.GatePipeWriter(output.Writer);
+        await using var session = RpcSessionTestFixture.CreateSessionOverTestTransport(
+            "cancel-credit-fairness",
+            input.Reader,
+            gate,
+            RpcSessionTestFixture.ClientOptions(context),
+            completeHandshake: false);
+        RpcSessionTestFixture.CompleteHandshake(session, ProtocolV2Capabilities.FlowControl |
+            (negotiateReason ? ProtocolV2Capabilities.CancellationReason : ProtocolV2Capabilities.None));
+
+        const int pings = 512;
+        var leadingPings = hasCredit ? 300 : pings;
+        try
+        {
+            // Hold the pump inside its first progress burst until the entire
+            // schedule is queued. A normal Cancel gets a turn after 256 Pings.
+            await session.SendPingWithBackpressureAsync();
+            await gate.FirstFlushEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            for (var index = 1; index < leadingPings; index++)
+                await session.SendPingWithBackpressureAsync();
+            if (hasCredit)
+                session.SendWindowUpdate(7, 0, 4);
+            session.SendCancelAsync(7, (ProtocolV2CancelReason)reason);
+            for (var index = leadingPings; index < pings; index++)
+                await session.SendPingWithBackpressureAsync();
+            if (hasCredit)
+                session.SendWindowUpdate(8, 0, 4);
+        }
+        finally
+        {
+            gate.Release();
+        }
+
+        var expected = pings + 1 + (hasCredit ? 2 : 0);
+        var types = await ReadFrameTypesAsync(output.Reader, context.Protocol, expected);
+        Ensure(types.Count == expected && types.Count(static type => type == ProtocolV2FrameType.Ping) == pings &&
+               types.Count(static type => type == ProtocolV2FrameType.Cancel) == 1,
+            "all progress frames and exactly one cancellation must reach the transport");
+        var cancel = types.IndexOf(ProtocolV2FrameType.Cancel);
+        if (hasCredit)
+        {
+            Ensure(cancel == leadingPings + 1 && types[cancel - 1] == ProtocolV2FrameType.WindowUpdate &&
+                   types[^1] == ProtocolV2FrameType.WindowUpdate,
+                $"Cancel must follow its credit without draining later progress; actual position: {cancel}");
+        }
+        else
+        {
+            Ensure(cancel == 256, $"unrelated Pings must not extend the normal fairness bound; actual position: {cancel}");
         }
     }
 
