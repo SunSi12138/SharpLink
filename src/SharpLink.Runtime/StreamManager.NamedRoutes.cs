@@ -54,19 +54,18 @@ internal sealed partial class StreamManager
             return null;
         }
 
-        public bool TryRegister(ushort streamId, IStreamDispatcher dispatcher)
+        public bool TryRegister(ushort streamId, DispatcherEntry entry, out bool drained, out Exception? error)
         {
-            if (streamId == 0)
-            {
-                var entry = new DispatcherEntry(dispatcher);
-                return Interlocked.CompareExchange(ref _defaultDispatcher, entry, null) is null;
-            }
-
             lock (NamedRouteGate)
             {
+                drained = _drained;
+                error = _drainError;
+                if (drained)
+                    return false;
+                if (streamId == 0)
+                    return Interlocked.CompareExchange(ref _defaultDispatcher, entry, null) is null;
                 if (GetNamedUnderGate(streamId) is not null)
                     return false;
-                var entry = new DispatcherEntry(dispatcher);
                 if (_namedRoutes is not Dictionary<ushort, DispatcherEntry> named)
                 {
                     if (streamId == FirstInputStreamId)
@@ -99,19 +98,20 @@ internal sealed partial class StreamManager
             }
         }
 
-        public RequestDrainEntry[] TakeAllForDrain()
+        public RequestDrainEntries TakeAllForDrain(Exception? error)
         {
-            var defaultDispatcher = Interlocked.Exchange(ref _defaultDispatcher, null);
-            defaultDispatcher?.Close();
-
             lock (NamedRouteGate)
             {
+                _drained = true;
+                _drainError = error;
+                var defaultDispatcher = Interlocked.Exchange(ref _defaultDispatcher, null);
+                defaultDispatcher?.Close();
                 var first = _namedRoutes as DispatcherEntry;
                 var second = _secondNamedRoute;
                 var named = _namedRoutes as Dictionary<ushort, DispatcherEntry>;
                 var count = (defaultDispatcher is null ? 0 : 1) +
                     (named is not null ? named.Count : (first is not null ? 1 : 0) + (second is not null ? 1 : 0));
-                var entries = count == 0 ? [] : new RequestDrainEntry[count];
+                var entries = new RequestDrainEntries(count);
                 var index = 0;
                 if (defaultDispatcher is not null)
                     entries[index++] = new RequestDrainEntry(0, defaultDispatcher);
@@ -140,73 +140,6 @@ internal sealed partial class StreamManager
                     }
                 }
                 return entries;
-            }
-        }
-
-        public int CompleteAll(Exception? exception, ref List<Exception>? failures)
-        {
-            var defaultDispatcher = Interlocked.Exchange(ref _defaultDispatcher, null);
-            if (defaultDispatcher is not null)
-            {
-                defaultDispatcher.Close();
-                CompleteEntry(defaultDispatcher, exception, ref failures);
-            }
-            var count = defaultDispatcher is null ? 0 : 1;
-
-            DispatcherEntry? first = null;
-            DispatcherEntry? second = null;
-            DispatcherEntry[] entries = [];
-            lock (NamedRouteGate)
-            {
-                if (_namedRoutes is Dictionary<ushort, DispatcherEntry> named)
-                {
-                    entries = [.. named.Values];
-                    named.Clear();
-                }
-                else
-                {
-                    if (_namedRoutes is DispatcherEntry inline)
-                    {
-                        first = inline;
-                        _namedRoutes = null;
-                    }
-                    if (_secondNamedRoute is { } inlineSecond)
-                    {
-                        second = inlineSecond;
-                        _secondNamedRoute = null;
-                    }
-                }
-            }
-            if (first is not null)
-            {
-                first.Close();
-                CompleteEntry(first, exception, ref failures);
-                count++;
-            }
-            if (second is not null)
-            {
-                second.Close();
-                CompleteEntry(second, exception, ref failures);
-                count++;
-            }
-            foreach (var entry in entries)
-            {
-                entry.Close();
-                CompleteEntry(entry, exception, ref failures);
-            }
-            return count + entries.Length;
-        }
-
-        public bool IsEmpty
-        {
-            get
-            {
-                if (Volatile.Read(ref _defaultDispatcher) is not null)
-                    return false;
-                lock (NamedRouteGate)
-                    return _defaultDispatcher is null &&
-                        _secondNamedRoute is null &&
-                        _namedRoutes is null or Dictionary<ushort, DispatcherEntry> { Count: 0 };
             }
         }
     }

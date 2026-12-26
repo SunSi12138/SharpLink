@@ -64,6 +64,34 @@ public sealed class FrameworkTaskSupervisorTests
     }
 
     [Test]
+    public async Task ProducerCompletionCannotRetireATaskOrHideCleanupFailures()
+    {
+        var supervisor = new FrameworkTaskSupervisor();
+        var worker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var key = new object();
+        var fault = new InvalidOperationException("producer cleanup failed");
+        supervisor.Track(worker.Task, "worker", TaskObservationMode.FrameworkOwned, static _ => false);
+        supervisor.BeginTrackedOperation(key, "upload", TaskObservationMode.FrameworkOwned,
+            static error => error is OperationCanceledException);
+        supervisor.Seal();
+        var drain = supervisor.DrainAsync();
+        try
+        {
+            supervisor.CompleteTrackedOperation(worker.Task);
+            throw new Exception("a producer completion retired an unrelated task");
+        }
+        catch (ArgumentException) { }
+        supervisor.CompleteTrackedOperation(key, new AggregateException(new OperationCanceledException(), fault));
+        supervisor.CompleteTrackedOperation(key, fault);
+        Ensure(!drain.IsCompleted && supervisor.CaptureSnapshot().ActiveTasks == 1,
+            "drain lost ownership of its outstanding task");
+        worker.SetResult();
+        Ensure(ReferenceEquals(await CaptureFailureAsync(drain), fault) &&
+            supervisor.CaptureSnapshot().SuppressedShutdownFailures == 1,
+            "cleanup must report the original fault once and suppress only expected shutdown errors");
+    }
+
+    [Test]
     public async Task DrainBeforeSealShouldFailFastWithoutChangingState()
     {
         var supervisor = new FrameworkTaskSupervisor();

@@ -139,20 +139,19 @@ internal sealed partial class SharpLinkClient
         }
         finally
         {
-            if (close is not null)
-                owner!.AttachDispatcher(close);
+            owner?.AttachDispatcher(close);
         }
         return dispatcher;
     }
 
     private static PooledAsyncStreamDispatcher<T> RentGeneratedOutputDispatcher<T>(CancellationToken cancellationToken,
-        IRpcCodec<T> responseCodec, bool payloadNullable, PreparedServerOutputLifetime? owner, out Func<ValueTask>? close)
+        IRpcCodec<T> responseCodec, bool payloadNullable, PreparedServerOutputLifetime? owner, out StreamPhysicalLease close)
     {
         owner?.ClaimDispatcher();
         try
         {
             var dispatcher = PooledAsyncStreamDispatcher<T>.Rent(cancellationToken, responseCodec, payloadNullable, owner);
-            close = owner is null ? null : dispatcher.CapturePhysicalLeaseClose();
+            close = owner is null ? default : dispatcher.CapturePhysicalLease();
             return dispatcher;
         }
         catch { owner?.Dispose(); throw; }
@@ -210,8 +209,7 @@ internal sealed partial class SharpLinkClient
         }
         finally
         {
-            if (close is not null)
-                owner!.AttachDispatcher(close);
+            owner?.AttachDispatcher(close);
         }
         return dispatcher;
     }
@@ -835,6 +833,7 @@ internal sealed partial class SharpLinkClient
             PendingInputProducer? admission = null;
             SharpLinkDynamicModuleLease producerLease = default;
             var handedOff = false;
+            GeneratedStreamProducer<TResponse, TStreams>? tracked = null;
             try
             {
                 var registration = PrepareGeneratedServerStream(
@@ -845,6 +844,13 @@ internal sealed partial class SharpLinkClient
                 if (admission is null)
                     return;
                 producerLease = control.InputLifetime?.TakeLease() ?? default;
+                // Register before publishing the head. If shutdown rejects the
+                // operation there is no pending emission to abandon.
+                var runner = GeneratedStreamProducer<TResponse, TStreams>.Rent();
+                var inputCount = GetPooledSizedCreditInputCount(connection, method, in control);
+                var context = ExecutionContext.Capture();
+                BeginFrameworkOperation(runner, "DuplexStreamingInvoker");
+                tracked = runner;
                 // The pending entry must release a stalled head when this call ends.
                 var emission = SendRpcCall(
                     connection.Session,
@@ -860,33 +866,9 @@ internal sealed partial class SharpLinkClient
                     cancellationToken: admission.ProducerToken,
                     publicationTable: connection.PendingCalls,
                     useInputHeadReceipt: true);
-                // Only the producer's live owners cross the asynchronous boundary.
-                var runner = DuplexStreamProducerRunner<TResponse, TStreams>.Rent();
-                var tracked = false;
-                try
-                {
-                    BeginFrameworkOperation(runner, "DuplexStreamingInvoker");
-                    tracked = true;
-                    handedOff = true;
-                    runner.Start(
-                        this,
-                        dispatcher,
-                        registrationLease,
-                        connection,
-                        requestId,
-                        admission,
-                        producerLease,
-                        in streams,
-                        emission,
-                        GetPooledSizedCreditInputCount(connection, method, in control),
-                        ExecutionContext.Capture());
-                }
-                catch
-                {
-                    if (tracked && !handedOff)
-                        CompleteFrameworkOperation(runner);
-                    throw;
-                }
+                runner.Start(this, dispatcher, registrationLease, connection, requestId, admission,
+                    producerLease, in streams, emission, inputCount, context);
+                handedOff = true;
             }
             catch (Exception exception)
             {
@@ -895,7 +877,14 @@ internal sealed partial class SharpLinkClient
             finally
             {
                 if (!handedOff)
-                    ReleaseDuplexProducer(dispatcher, registrationLease, connection, admission, producerLease);
+                {
+                    try { ReleaseGeneratedProducer(dispatcher, registrationLease, connection, admission, producerLease); }
+                    finally
+                    {
+                        if (tracked is not null)
+                            CompleteFrameworkOperation(tracked);
+                    }
+                }
             }
         }
         catch (Exception exception)
@@ -905,8 +894,8 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private static void ReleaseDuplexProducer<TResponse>(
-        PooledAsyncStreamDispatcher<TResponse> dispatcher,
+    private static void ReleaseGeneratedProducer<TResponse>(
+        PooledAsyncStreamDispatcher<TResponse>? dispatcher,
         long registrationLease,
         ClientConnection? connection,
         PendingInputProducer? admission,
@@ -920,7 +909,7 @@ internal sealed partial class SharpLinkClient
                 if (admission is not null)
                     connection!.PendingCalls.ReleaseInputProducer(admission);
             }
-            finally { dispatcher.ReleaseRegistrationRetention(registrationLease); }
+            finally { dispatcher?.ReleaseRegistrationRetention(registrationLease); }
         }
     }
 

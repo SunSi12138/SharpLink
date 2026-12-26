@@ -159,11 +159,9 @@ internal sealed class ServerCallAdmission
 
         try
         {
-            // The admission is already granted. All non-decode calls can share the
-            // connection's generation-fenced plain permit slots; a busy cache falls
-            // back to a normal heap permit without changing capacity semantics.
-            _ = reusePlainPermit;
-            if (!mayDecode && connection.TryRentPlainRequestPermit(this, out permit))
+            // The admission is already granted. A busy slot (or a retired one) cannot
+            // change capacity or rejection behavior; just use the original permit.
+            if (!mayDecode && reusePlainPermit && connection.TryRentPlainRequestPermit(this, out permit))
                 return ServerCallAdmissionResult.Acquired;
 
             if (mayDecode && TryRentDecodeRequestPermit(connection, out permit))

@@ -23,6 +23,28 @@ internal sealed partial class PreAdmissionStreamDispatcher
         }
     }
 
+    // The route is about to release its parent lease. Keep the child claimed
+    // until abandonment starts disposal, even if the parent detaches meanwhile.
+    internal bool TryBeginRouteAbandon()
+    {
+        lock (_gate)
+        {
+            if (_localAbandonRequested)
+                return false;
+            _localAbandonRequested = true;
+            _discarding = true;
+            _childClosed = true;
+            _activeChildDispatches++;
+            return true;
+        }
+    }
+
+    internal void FinishRouteAbandon()
+    {
+        try { CompleteClosedChildAbandon(); }
+        finally { ReleaseChildDispatch(); }
+    }
+
     internal void CompleteClosedChildAbandon()
         => Abandon(out _, admissionAlreadyClosed: true);
 
@@ -49,6 +71,55 @@ internal sealed partial class PreAdmissionStreamDispatcher
                 if (ReferenceEquals(_physicalChildDisposal, disposal))
                     _physicalChildDisposal = null;
         }
+    }
+
+    private void DiscardAndFinalize(BufferedItem[] items, TaskCompletionSource? drained = null)
+    {
+        try { DiscardBufferedItems(items); }
+        finally
+        {
+            drained?.TrySetResult();
+            TryFinalizeChildDetach();
+        }
+    }
+
+    private void DiscardBufferedItems(BufferedItem[] items)
+    {
+        Exception? failure = null;
+        foreach (var item in items)
+        {
+            try { ReleaseBufferedItem(item, notifyBytesConsumed: true); }
+            catch (Exception error)
+            {
+                failure = failure is null ? error : new AggregateException(failure, error);
+            }
+        }
+        if (failure is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+    }
+
+    private void RollbackUnboundAttachment()
+    {
+        // Another route owns this dispatcher. Never complete, detach, dispose or
+        // replace credit on its behalf. A live mailbox can accept a different child.
+        TaskCompletionSource? detached;
+        BufferedItem[] discarded = [];
+        lock (_gate)
+        {
+            _dispatcher = null;
+            _childLease = null;
+            _attachmentInProgress = false;
+            _disposeChildOnDetach = false;
+            if (_childDetachRequested)
+            {
+                _discarding = true;
+                discarded = TakeBufferedItemsLocked();
+            }
+            detached = _childDetachedCompletion;
+            _childDetachedCompletion = null;
+        }
+        try { DiscardBufferedItems(discarded); }
+        finally { detached?.TrySetResult(); }
     }
 
     private void ReleaseChildDispatch()

@@ -16,54 +16,54 @@ internal sealed partial class SharpLinkClient
         int pooledSizedCreditInputCount)
         where TStreams : struct, IRpcClientStreamWriter
     {
-        var runner = GeneratedClientStreamProducer<TStreams>.Rent();
-        var tracked = false;
+        // Uploads have no output dispatcher. Reuse the duplex producer's
+        // ownership, scheduling and exception handling with an empty emission.
+        var runner = GeneratedStreamProducer<object, TStreams>.Rent();
+        var context = ExecutionContext.Capture();
+        BeginFrameworkOperation(runner, "ClientStreamingProducer");
         try
         {
-            BeginFrameworkOperation(runner, "ClientStreamingProducer");
-            tracked = true;
-            runner.Start(
-                this,
-                connection,
-                in streams,
-                requestId,
-                admission,
-                producerLease,
-                pooledSizedCreditInputCount,
-                ExecutionContext.Capture());
+            runner.Start(this, null, 0, connection, requestId, admission, producerLease,
+                in streams, default, pooledSizedCreditInputCount, context);
         }
         catch
         {
-            if (tracked)
-                CompleteFrameworkOperation(runner);
+            CompleteFrameworkOperation(runner);
             throw;
         }
     }
 
-    private sealed class GeneratedClientStreamProducer<TStreams> : IThreadPoolWorkItem
+    private sealed class GeneratedStreamProducer<TResponse, TStreams> : IThreadPoolWorkItem
         where TStreams : struct, IRpcClientStreamWriter
     {
         private const int PoolSize = 16;
-        private static readonly bool Poolable = !typeof(TStreams).IsCollectible;
-        private static readonly GeneratedClientStreamProducer<TStreams>?[]? Pool =
-            Poolable ? new GeneratedClientStreamProducer<TStreams>?[PoolSize] : null;
+        private static readonly bool Poolable = !typeof(TResponse).IsCollectible && !typeof(TStreams).IsCollectible;
+        private static readonly GeneratedStreamProducer<TResponse, TStreams>?[]? Pool =
+            Poolable ? new GeneratedStreamProducer<TResponse, TStreams>?[PoolSize] : null;
         private static readonly ContextCallback RunUnderContext = static state =>
-            ((GeneratedClientStreamProducer<TStreams>)state!).RunCore();
+            ((GeneratedStreamProducer<TResponse, TStreams>)state!).RunProducerCore();
 
+        private readonly Action _onEmissionCompleted;
         private readonly Action _onWriteCompleted;
         private SharpLinkClient? _client;
+        private PooledAsyncStreamDispatcher<TResponse>? _dispatcher;
+        private long _registrationLease;
         private ClientConnection? _connection;
-        private TStreams _streams;
         private long _requestId;
         private PendingInputProducer? _admission;
         private SharpLinkDynamicModuleLease _producerLease;
+        private TStreams _streams;
+        private ValueTask _pending;
         private int _pooledSizedCreditInputCount;
         private ExecutionContext? _context;
-        private ValueTask _writeTask;
 
-        private GeneratedClientStreamProducer() => _onWriteCompleted = OnWriteCompleted;
+        private GeneratedStreamProducer()
+        {
+            _onEmissionCompleted = OnEmissionCompleted;
+            _onWriteCompleted = OnWriteCompleted;
+        }
 
-        internal static GeneratedClientStreamProducer<TStreams> Rent()
+        internal static GeneratedStreamProducer<TResponse, TStreams> Rent()
         {
             if (Pool is { } pool)
             {
@@ -76,30 +76,67 @@ internal sealed partial class SharpLinkClient
                         return cached;
                 }
             }
-            return new GeneratedClientStreamProducer<TStreams>();
+            return new GeneratedStreamProducer<TResponse, TStreams>();
         }
 
         internal void Start(
             SharpLinkClient client,
+            PooledAsyncStreamDispatcher<TResponse>? dispatcher,
+            long registrationLease,
             ClientConnection connection,
-            in TStreams streams,
             long requestId,
             PendingInputProducer admission,
             SharpLinkDynamicModuleLease producerLease,
+            in TStreams streams,
+            ValueTask emission,
             int pooledSizedCreditInputCount,
             ExecutionContext? context)
         {
             _client = client;
+            _dispatcher = dispatcher;
+            _registrationLease = registrationLease;
             _connection = connection;
-            _streams = streams;
             _requestId = requestId;
             _admission = admission;
             _producerLease = producerLease;
+            _streams = streams;
             _pooledSizedCreditInputCount = pooledSizedCreditInputCount;
             _context = context;
-            // The caller must get its result handle without running the synchronously
-            // executing prefix of the application's input iterator.
-            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: true);
+
+            try
+            {
+                if (emission.IsCompleted)
+                {
+                    emission.GetAwaiter().GetResult();
+                    // A duplex handler may respond before reading any input. Keep that
+                    // output observable even when the producer has a synchronous prefix.
+                    ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: true);
+                    return;
+                }
+
+                _pending = emission;
+                emission.ConfigureAwait(false).GetAwaiter().OnCompleted(_onEmissionCompleted);
+            }
+            catch (Exception exception)
+            {
+                _pending = default;
+                HandleFailure(exception);
+            }
+        }
+
+        private void OnEmissionCompleted()
+        {
+            var emission = _pending;
+            _pending = default;
+            try
+            {
+                emission.GetAwaiter().GetResult();
+                ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: true);
+            }
+            catch (Exception exception)
+            {
+                HandleFailure(exception);
+            }
         }
 
         void IThreadPoolWorkItem.Execute()
@@ -107,12 +144,12 @@ internal sealed partial class SharpLinkClient
             var context = _context;
             _context = null;
             if (context is null)
-                RunCore();
+                RunProducerCore();
             else
                 ExecutionContext.Run(context, RunUnderContext, this);
         }
 
-        private void RunCore()
+        private void RunProducerCore()
         {
             var connection = _connection!;
             var admission = _admission!;
@@ -133,8 +170,10 @@ internal sealed partial class SharpLinkClient
                     return;
                 }
 
-                _writeTask = write;
-                write.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(_onWriteCompleted);
+                _pending = write;
+                // Preserve the writer's execution context when a source completes
+                // inline on another request's thread.
+                write.ConfigureAwait(false).GetAwaiter().OnCompleted(_onWriteCompleted);
             }
             catch (Exception exception)
             {
@@ -144,8 +183,8 @@ internal sealed partial class SharpLinkClient
 
         private void OnWriteCompleted()
         {
-            var write = _writeTask;
-            _writeTask = default;
+            var write = _pending;
+            _pending = default;
             try
             {
                 write.GetAwaiter().GetResult();
@@ -162,8 +201,11 @@ internal sealed partial class SharpLinkClient
             Exception? unexpected = null;
             try
             {
-                _connection!.PendingCalls.TryComplete(
-                    _requestId, PendingCallCompletionReason.SendFailure, exception);
+                if (_dispatcher is { } dispatcher)
+                    _client!.CompleteFailedGeneratedStream(dispatcher, _connection, _requestId, exception);
+                else
+                    _connection!.PendingCalls.TryComplete(
+                        _requestId, PendingCallCompletionReason.SendFailure, exception);
             }
             catch (Exception completionFault)
             {
@@ -178,24 +220,28 @@ internal sealed partial class SharpLinkClient
         private void Finish(Exception? supervisorFault = null)
         {
             var client = _client!;
-            var connection = _connection!;
-            var admission = _admission!;
+            var dispatcher = _dispatcher;
+            var registrationLease = _registrationLease;
+            var connection = _connection;
+            var admission = _admission;
             var lease = _producerLease;
+
             _client = null;
+            _dispatcher = null;
+            _registrationLease = 0;
             _connection = null;
-            _streams = default;
             _requestId = 0;
             _admission = null;
             _producerLease = default;
+            _streams = default;
+            _pending = default;
             _pooledSizedCreditInputCount = 0;
             _context = null;
-            _writeTask = default;
 
             var clean = supervisorFault is null;
             try
             {
-                try { lease.Dispose(); }
-                finally { connection.PendingCalls.ReleaseInputProducer(admission); }
+                ReleaseGeneratedProducer(dispatcher, registrationLease, connection, admission, lease);
             }
             catch (Exception cleanupFault)
             {
