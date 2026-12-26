@@ -111,12 +111,11 @@ internal static partial class SharpLinkTimer
         var completed = await Task.WhenAny(waitTask, deadlineSignal.Completion).ConfigureAwait(false);
         if (ReferenceEquals(completed, deadlineSignal.Completion))
         {
-            if (task.IsCompleted)
-                return await ClaimTaskCompletionAsync(task, deadline, timeProvider).ConfigureAwait(false);
-
+            // The source can fault after the signal wins but before we resume. Its
+            // WaitAsync proxy owns a separate exception even if the caller observes
+            // the source. Retire only that waiter, then arbitrate on the source.
             waitCancellation.Cancel();
-            try { await waitTask.ConfigureAwait(false); }
-            catch (OperationCanceledException) { }
+            await waitTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
 
             if (task.IsCompleted)
                 return await ClaimTaskCompletionAsync(task, deadline, timeProvider).ConfigureAwait(false);

@@ -166,7 +166,7 @@ internal sealed partial class SharpLinkServer
                         method.Kind == RpcMethodKind.Unary &&
                         callContext is not (null or SharpLinkServerInvocationContext));
                 var scope = acknowledgementHandoff.DeferredServiceScope;
-                if (scope.Context is not null || !TryConsumeCompletedDispatch(invokeTask))
+                if (scope.Context is not null || !invokeTask.IsCompleted)
                 {
                     try
                     {
@@ -220,6 +220,8 @@ internal sealed partial class SharpLinkServer
                         invokeToken,
                         requestOwner);
                 }
+                if (invokeTask != ValueTask.CompletedTask)
+                    invokeTask.GetAwaiter().GetResult();
                 if (callContext is SharpLinkServerInvocationContext
                     {
                         Status: SharpLinkInvocationStatus.Pending
@@ -281,7 +283,10 @@ internal sealed partial class SharpLinkServer
                         requestId,
                         MapServiceException(
                             exception,
-                            callContext ?? connection.GetCallContextSnapshot(request.RpcDeadline, request.Metadata),
+                            callContext,
+                            connection,
+                            request.RpcDeadline,
+                            request.Metadata,
                             session,
                             method,
                             requestId,
@@ -328,7 +333,7 @@ internal sealed partial class SharpLinkServer
             {
                 var serviceScope = invocationHandoff.DeferredServiceScope;
                 var hasDeferredScope = serviceScope.Context is not null;
-                if (hasDeferredScope || !invokeTask.IsCompletedSuccessfully)
+                if (hasDeferredScope || !invokeTask.IsCompleted)
                 {
                     try
                     {
@@ -484,7 +489,10 @@ internal sealed partial class SharpLinkServer
                     requestId,
                     MapServiceException(
                         exception,
-                        responseCallContext ?? connection.GetCallContextSnapshot(request.RpcDeadline, request.Metadata),
+                        responseCallContext,
+                        connection,
+                        request.RpcDeadline,
+                        request.Metadata,
                         session,
                         method,
                         requestId,

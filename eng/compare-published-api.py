@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Record actual NuGet 2.0.3 -> candidate package APIs; differences are review evidence, not failures."""
+"""Gate both TFMs against NuGet 3.0.0. Retain review-only 2.0.3 evidence for 3.0.0 candidates."""
 
 import argparse
 from datetime import datetime, timezone
@@ -18,15 +18,17 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
 reviewed = runpy.run_path(str(ROOT / "eng/verify-public-api.py"))
+pairs = runpy.run_path(str(ROOT / "eng/verify-package-pairs.py"))
 PACKAGES = reviewed["PACKAGES"]
 CANDIDATE_FRAMEWORKS = tuple(reviewed["FRAMEWORKS"])
 COMPARISON_FRAMEWORK = "net10.0"  # The only shipping target in the published 2.0.3 packages.
-# This is the released 2.0.3 inventory, not the evolving candidate package list.
+# Both published releases shipped this fixed set, independently of the candidate list.
 PUBLISHED_PACKAGES = (
     "SharpLink.Abstractions", "SharpLink.Runtime", "SharpLink.Client", "SharpLink.Server",
     "SharpLink.Hosting", "SharpLink.Sdk", "SharpLink.Serializer.SharpPack", "SharpLink.Compression.Zstd",
 )
-PUBLISHED_VERSION = "2.0.3"
+PUBLISHED_VERSION = "2.0.3"  # Historical review only.
+BASELINE = "3.0.0"
 NUGET_SOURCE = "https://api.nuget.org/v3-flatcontainer"
 
 
@@ -34,8 +36,8 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def extract_package(path, package, version, assemblies, source, *, frameworks, expected_commit=None):
-    """Validate the full shipping layout, then extract only the historical comparison target."""
+def extract_package(path, package, version, assemblies, source, *, frameworks, expected_commit=None, target=None):
+    """Validate the full shipping layout, then extract the requested comparison target."""
     data = path.read_bytes()  # Missing input must fail, never reuse an old inventory.
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         names = archive.namelist()
@@ -61,9 +63,9 @@ def extract_package(path, package, version, assemblies, source, *, frameworks, e
                          and name.lower().endswith(".dll")]
         if sorted(shipping_dlls) != sorted(expected):
             raise ValueError(f"{path}: expected exactly these shipping DLLs: {expected}; found {shipping_dlls}")
-        compared = f"lib/{COMPARISON_FRAMEWORK}/{package}.dll"
+        compared = f"lib/{target or COMPARISON_FRAMEWORK}/{package}.dll"
         dll = archive.read(compared)
-        additional = {name: sha256(archive.read(name)) for name in expected if name != compared}
+        additional = {name: sha256(archive.read(name)) for name in expected if target is None and name != compared}
     (assemblies / f"{package}.dll").write_bytes(dll)
     record = {
         "id": package, "version": version, "source": source,
@@ -75,8 +77,11 @@ def extract_package(path, package, version, assemblies, source, *, frameworks, e
     return record
 
 
-def generate_inventory(assemblies, output, records, version, tool, expected_commit=None, packages=PACKAGES):
-    subprocess.run(["dotnet", str(tool), str(assemblies), str(output)], check=True)
+def generate_inventory(assemblies, output, records, version, tool, expected_commit=None, packages=PACKAGES, target=None):
+    if target is None:
+        subprocess.run(["dotnet", str(tool), str(assemblies), str(output)], check=True)
+    else:
+        reviewed["emit_inventory"](tool, assemblies, output, target)
     expected_names = {f"{package}.{suffix}" for package in packages
                       for suffix in ("api.txt", "forwarders.txt", "assembly.json")}
     actual_names = {path.name for path in output.iterdir() if path.is_file()}
@@ -89,25 +94,47 @@ def generate_inventory(assemblies, output, records, version, tool, expected_comm
         if identity.get("Name") != package or identity.get("Version") != assembly_version:
             raise ValueError(f"{package}: unexpected assembly identity: {identity}")
         if expected_commit is not None and identity.get("InformationalVersion") != f"{version}+{expected_commit}":
-            raise ValueError(f"{package}: assembly build identity does not match candidate version/commit")
+            raise ValueError(f"{package}: assembly build identity does not match package version/commit")
         record["assembly_identity"] = identity
         record["inventory_sha256"] = {
             suffix: sha256((output / f"{package}.{suffix}").read_bytes())
             for suffix in ("api.txt", "forwarders.txt")
         }
 
+    if target is not None:
+        # The folder name alone cannot establish the DLL's actual target framework.
+        paths = [assemblies / f"{record['id']}.dll" for record in records]
+        rows = reviewed["read_metadata"](tool, paths)
+        for record, row in zip(records, rows, strict=True):
+            identity = record["assembly_identity"]
+            name = record["id"]
+            reviewed["validate_identity"](row, name, target, version, expected_commit,
+                                          record["assembly_sha256"], identity)
+            if identity["FullName"] != f"{name}, Version={assembly_version}, Culture=neutral, PublicKeyToken=null":
+                raise ValueError(f"{name}/{target}: unexpected assembly full name")
+            forwarders = (output / f"{name}.forwarders.txt").read_text(encoding="utf-8").splitlines()
+            if forwarders != row["Forwarders"]:
+                raise ValueError(f"{name}/{target}: inconsistent forwarder inventory")
+            record["target_framework"] = row["TargetFramework"]
 
-def write_differences(output, current_version):
+
+def write_differences(output, current_version, target=None):
     differences = output / "diffs"
     differences.mkdir()
-    lines = ["# Published 2.0.3 → candidate " + current_version + " API evidence", "",
-             "These are textual public/protected API and ExportedType forwarding differences,",
-             "not a semantic compatibility verdict or approval of breaking changes.",
-             "Only net10.0 has a published counterpart. Other candidate target DLLs are validated",
-             "as package assets, not diffed against 2.0.3. The separate verify-public-api gate checks",
-             "each candidate target against the reviewed 3.0 API and SDK forwarder inventory.", "",
-             "| Assembly | Package status | API removed / added lines | Forwarders removed / added lines |",
-             "| --- | --- | ---: | ---: |"]
+    changed = []
+    if target is not None:
+        lines = [f"# Published {BASELINE} → candidate {current_version} ({target})", "",
+                 "Any public/protected API or ExportedType forwarder difference fails the release check.", "",
+                 "See [provenance.json](../provenance.json) for hashes and assembly identities.", ""]
+    else:
+        lines = ["# Published 2.0.3 → candidate " + current_version + " API evidence", "",
+                 "These are textual public/protected API and ExportedType forwarding differences,",
+                 "not a semantic compatibility verdict or approval of breaking changes.",
+                 "Only net10.0 has a published counterpart. Other candidate target DLLs are validated",
+                 "as package assets, not diffed against 2.0.3. The separate verify-public-api gate checks",
+                 "each candidate target against the reviewed 3.0 API and SDK forwarder inventory.", ""]
+    lines.extend(["| Assembly | Package status | API removed / added lines | Forwarders removed / added lines |",
+                  "| --- | --- | ---: | ---: |"])
     for package in sorted(set(PUBLISHED_PACKAGES) | set(PACKAGES)):
         added_package = package not in PUBLISHED_PACKAGES
         removed_package = package not in PACKAGES
@@ -120,21 +147,82 @@ def write_differences(output, current_version):
             diff = list(difflib.unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True),
                                             fromfile="/dev/null" if added_package else f"published/{name}",
                                             tofile="/dev/null" if removed_package else f"candidate/{name}"))
+            if diff:
+                changed.append(name)
             (differences / f"{name}.diff").write_text("".join(diff), encoding="utf-8")
             removed = sum(line.startswith("-") and not line.startswith("---") for line in diff)
             added = sum(line.startswith("+") and not line.startswith("+++") for line in diff)
             counts.append(f"[{removed} / {added}](diffs/{name}.diff)")
         lines.append(f"| {package} | {status} | {' | '.join(counts)} |")
-    lines.extend(["", "Package sources, SHA-256 hashes, repository commits, assembly identities/MVIDs,",
-                  "and inventory hashes are recorded in [provenance.json](provenance.json).",
-                  "Each release's actual inventories are retained beside this report; no historical",
-                  "inventory is fabricated for an added package. Its complete API and forwarders",
-                  "are retained in candidate/ and represented as additions from /dev/null.", "",
-                  f"Scope: {len(PUBLISHED_PACKAGES)} published and {len(PACKAGES)} candidate net10.0 shipping assemblies.",
-                  "The SDK's analyzer implementation,",
-                  "generated consumer compatibility, behavioral/wire compatibility, symbol classification,",
-                  "and human approval of each breaking change remain separate release checks.", ""])
+    if target is None:
+        lines.extend(["", "Package sources, SHA-256 hashes, repository commits, assembly identities/MVIDs,",
+                      "and inventory hashes are recorded in [provenance.json](provenance.json).",
+                      "Each release's actual inventories are retained beside this report; no historical",
+                      "inventory is fabricated for an added package. Its complete API and forwarders",
+                      "are retained in candidate/ and represented as additions from /dev/null.", "",
+                      f"Scope: {len(PUBLISHED_PACKAGES)} published and {len(PACKAGES)} candidate net10.0 shipping assemblies.",
+                      "The SDK's analyzer implementation,",
+                      "generated consumer compatibility, behavioral/wire compatibility, symbol classification,",
+                      "and human approval of each breaking change remain separate release checks.", ""])
     (output / "README.md").write_text("\n".join(lines), encoding="utf-8")
+    return changed
+
+
+def download_published(staging, version):
+    paths = {}
+    for package in PUBLISHED_PACKAGES:
+        filename = f"{package.lower()}.{version}.nupkg"
+        source = f"{NUGET_SOURCE}/{package.lower()}/{version}/{filename}"
+        path = staging / filename
+        with urllib.request.urlopen(source, timeout=60) as response:
+            if response.url != source:
+                raise ValueError(f"Unexpected NuGet redirect: {response.url}")
+            path.write_bytes(response.read())
+        paths[package] = path, source
+    return paths
+
+
+def release_boundary(current_version):
+    if current_version.split("-", 1)[0] == BASELINE:
+        return PUBLISHED_VERSION, None
+    ledger = json.loads((ROOT / "eng/release-versions.json").read_text(encoding="utf-8"))
+    baseline = ledger["publishedBaseline"]
+    if (current_version.split("-", 1)[0] != ledger["release"] or baseline["version"] != BASELINE
+            or baseline["commit"] != pairs["PUBLISHED"][BASELINE]):
+        raise ValueError("Expected the reviewed candidate and published 3.0.0 source commit")
+    if sorted(PACKAGES) != sorted(PUBLISHED_PACKAGES) or CANDIDATE_FRAMEWORKS != ("net10.0", "net11.0"):
+        raise ValueError("Expected all eight published package IDs and both reviewed targets")
+    return BASELINE, baseline["commit"]
+
+
+def collect_inventories(label, version, commit, packages, staging, report, tool, strict):
+    if label == "published":
+        paths = download_published(staging, version)
+        if strict:
+            pairs["verify_signatures"](staging, [path.name for path, _ in paths.values()])
+    else:
+        paths = {}
+        for package in PACKAGES:
+            path = (packages / f"{package}.{version}.nupkg").resolve()
+            paths[package] = path, path.as_uri()
+    frameworks = (COMPARISON_FRAMEWORK,) if version == PUBLISHED_VERSION else CANDIDATE_FRAMEWORKS
+    hashes = {}
+    by_target = {}
+    for target in CANDIDATE_FRAMEWORKS if strict else (None,):
+        assemblies = staging / label / (target or COMPARISON_FRAMEWORK)
+        assemblies.mkdir(parents=True)
+        records = []
+        for package, (path, source) in paths.items():
+            record = extract_package(path, package, version, assemblies, source, frameworks=frameworks,
+                                     expected_commit=commit, target=target)
+            if strict and hashes.setdefault(package, record["package_sha256"]) != record["package_sha256"]:
+                raise ValueError(f"{package}: package changed between targets")
+            records.append(record)
+        destination = (report / target if target else report) / label
+        destination.parent.mkdir(exist_ok=True)
+        generate_inventory(assemblies, destination, records, version, tool, commit, packages=paths, target=target)
+        by_target[target] = records
+    return by_target if strict else by_target[None]
 
 
 def compare(packages, output, current_version, current_commit, tool):
@@ -146,13 +234,20 @@ def compare(packages, output, current_version, current_commit, tool):
         raise ValueError(f"Output already exists; choose a fresh evidence directory: {output}")
     if not tool.is_file():
         raise ValueError(f"Build eng/SharpLink.PublicApi in Release first: {tool}")
+    published_version, published_commit = release_boundary(current_version)
+    strict = published_version == BASELINE
+    if strict:
+        expected = {f"{package}.{current_version}.nupkg" for package in PACKAGES}
+        actual = {path.name for path in packages.glob("*.nupkg")}
+        if actual != expected:
+            raise ValueError(f"Candidate package mismatch: {sorted(actual ^ expected)}")
     output.parent.mkdir(parents=True, exist_ok=True)
     # Publish the report only after every download, validation and extraction succeeds.
     with tempfile.TemporaryDirectory(prefix="sharplink-published-api-", dir=output.parent) as temporary:
         staging = Path(temporary)
         report = staging / "report"
         report.mkdir()
-        provenance = {"schema_version": 1, "published_version": PUBLISHED_VERSION,
+        provenance = {"schema_version": 2 if strict else 1, "published_version": published_version,
                       "candidate_version": current_version, "candidate_source_commit": current_commit,
                       "generator": "eng/SharpLink.PublicApi (PublicApiGenerator)",
                       "generator_sha256": sha256(tool.read_bytes()),
@@ -160,35 +255,31 @@ def compare(packages, output, current_version, current_commit, tool):
                                        "added": sorted(set(PACKAGES) - set(PUBLISHED_PACKAGES)),
                                        "removed": sorted(set(PUBLISHED_PACKAGES) - set(PACKAGES))},
                       "packages": {}}
-        for label, version in (("candidate", current_version), ("published", PUBLISHED_VERSION)):
-            assemblies = staging / f"{label}-assemblies"
-            assemblies.mkdir()
-            records = []
-            package_set = PUBLISHED_PACKAGES if label == "published" else PACKAGES
-            frameworks = (COMPARISON_FRAMEWORK,) if label == "published" else CANDIDATE_FRAMEWORKS
-            for package in package_set:
-                if label == "published":
-                    filename = f"{package.lower()}.{version}.nupkg"
-                    source = f"{NUGET_SOURCE}/{package.lower()}/{version}/{filename}"
-                    path = staging / filename
-                    with urllib.request.urlopen(source, timeout=60) as response:
-                        if response.url != source:
-                            raise ValueError(f"Unexpected NuGet redirect: {response.url}")
-                        path.write_bytes(response.read())
-                else:
-                    path = (packages / f"{package}.{version}.nupkg").resolve()
-                    source = path.as_uri()
-                record = extract_package(path, package, version, assemblies, source, frameworks=frameworks,
-                                         expected_commit=current_commit if label == "candidate" else None)
-                records.append(record)
-            generate_inventory(assemblies, report / label, records, version, tool,
-                               current_commit if label == "candidate" else None, packages=package_set)
-            provenance["packages"][label] = records
-        write_differences(report, current_version)
+        for label, version, commit in (("candidate", current_version, current_commit),
+                                       ("published", published_version, published_commit)):
+            provenance["packages"][label] = collect_inventories(
+                label, version, commit, packages, staging, report, tool, strict)
+
+        if strict:
+            changes = {tfm: write_differences(report / tfm, current_version, tfm) for tfm in CANDIDATE_FRAMEWORKS}
+            provenance.update(published_source_commit=published_commit, changed_inventories=changes)
+            lines = [f"# Published {published_version} → candidate {current_version}", "",
+                     f"Checked assembly versions {published_version}.0 → {current_version.split('-', 1)[0]}.0.",
+                     "See [provenance.json](provenance.json) for package and assembly identities.", ""]
+            for tfm, files in changes.items():
+                lines.append(f"- [{tfm}]({tfm}/README.md) — {len(files)} changed API or forwarder inventories")
+            (report / "README.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        else:
+            write_differences(report, current_version)
         provenance["completed_at_utc"] = datetime.now(timezone.utc).isoformat()
         (report / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
         report.rename(output)
-    print(f"Recorded {len(PUBLISHED_PACKAGES)} published and {len(PACKAGES)} candidate package API/forwarder inventories in {output}. Differences require human review.")
+    if strict:
+        if any(changes.values()):
+            raise ValueError(f"Published API or forwarder drift: {changes}. Inspect {output}")
+        print(f"Verified eight signed {published_version} package APIs and forwarders against {current_version} on both targets.")
+    else:
+        print(f"Recorded historical {published_version} API and forwarder inventories in {output}. Differences require human review.")
 
 
 def main():
@@ -198,7 +289,7 @@ def main():
     parser.add_argument("--current-commit", required=True, help="Full source SHA embedded in candidate nuspecs")
     parser.add_argument("--output", type=Path, required=True, help="New report directory (must not exist)")
     options = parser.parse_args()
-    tool = ROOT / "eng/SharpLink.PublicApi/bin/Release/net10.0/SharpLink.PublicApi.dll"
+    tool = reviewed["build_dir"](ROOT, "eng/SharpLink.PublicApi") / "SharpLink.PublicApi.dll"
     compare(options.packages, options.output.resolve(), options.version, options.current_commit, tool)
 
 

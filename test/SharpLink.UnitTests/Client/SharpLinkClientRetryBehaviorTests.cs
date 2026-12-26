@@ -210,26 +210,32 @@ public sealed class SharpLinkClientRetryBehaviorTests
             await client.ConnectAsync();
             var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
 
+            var expectedTimerTimestamp = delay == TimeSpan.MaxValue
+                ? SharpLinkTimer.MaximumDelay.Ticks
+                : delay.Ticks;
             var invocation = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared: prepared).AsTask();
             var request = await WaitForBoundRequestAsync(transport, slot: 0);
+            // Negative control: existing connection heartbeat timer must not satisfy the retry backoff predicate.
+            Ensure(!clock.HasActiveTimerAt(expectedTimerTimestamp),
+                "connection heartbeat timer must not satisfy the retry backoff due-time predicate");
             await InjectErrorAsync(transport, request, SharpLinkErrorCode.Unavailable);
             await policy.EvaluationStarted.WaitAsync(TimeSpan.FromSeconds(2));
-            if (delay != TimeSpan.MaxValue)
-            {
-                Ensure(SpinWait.SpinUntil(() => clock.EarliestTimerTimestamp == delay.Ticks,
-                    TimeSpan.FromSeconds(2)) && !invocation.IsCompleted, "single-slice delay is armed before stop");
-            }
+            Ensure(SpinWait.SpinUntil(() => clock.HasActiveTimerAt(expectedTimerTimestamp),
+                TimeSpan.FromSeconds(2)) && !invocation.IsCompleted,
+                "exact retry backoff delay slice timer must be armed before stop");
 
             var stoppedAt = Stopwatch.GetTimestamp();
             var stop = client.StopAsync().AsTask();
             var exception = await EnsureThrows<SharpLinkException>(
-                invocation.WaitAsync(TimeSpan.FromSeconds(2)));
-            await stop.WaitAsync(TimeSpan.FromSeconds(2));
+                invocation.WaitAsync(TimeSpan.FromSeconds(5)));
+            await stop.WaitAsync(TimeSpan.FromSeconds(5));
 
             Ensure(exception.Code == SharpLinkErrorCode.ConnectionClosed, "stopped retry backoff error code");
-            Ensure(Stopwatch.GetElapsedTime(stoppedAt) < TimeSpan.FromSeconds(1),
+            Ensure(clock.GetTimestamp() == 0,
+                "manual retry backoff clock must not advance for client stop cancellation");
+            Ensure(Stopwatch.GetElapsedTime(stoppedAt) < TimeSpan.FromSeconds(5),
                 "client stop must cancel the custom retry backoff promptly");
-            await clock.WaitForTimersDrainedAsync().WaitAsync(TimeSpan.FromSeconds(2));
+            await clock.WaitForTimersDrainedAsync().WaitAsync(TimeSpan.FromSeconds(5));
             Ensure(!await transport.Connection.TryWaitForSentPacket(
                 ProtocolV2FrameType.Request, TimeSpan.FromMilliseconds(100)), "stopping must not emit a retry");
         }

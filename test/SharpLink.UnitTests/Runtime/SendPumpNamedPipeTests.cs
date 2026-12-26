@@ -181,23 +181,35 @@ public class SendPumpNamedPipeTests
     [Test]
     public async Task CleanupFailureMustOnlyDrainUntouchedSuffix()
     {
-        var op = new Operation("held");
+        var sentinelOp = new Operation("held");
+        var batchOp = new Operation("held");
+        // A progress frame holds the single pump reader inside FlushAndReleaseAsync (leaving
+        // NamedPipeFlush idle) so all three normal frames enqueue deterministically before one batch.
+        var sentinelFrame = CreateFrame(progress: true, 100);
         var owners = Enumerable.Range(1, 3).Select(i => CreateFrame(false, (ulong)i)).ToArray();
         var error = new InvalidOperationException("second owner return failed");
-        await using var test = new Harness([op], owner =>
+        await using var test = new Harness([sentinelOp, batchOp], owner =>
         {
             if (ReferenceEquals(owner, owners[1])) throw error;
-        }, timed: true);
+        });
         var session = test.Session;
         var bytes = owners.Sum(x => x.WrittenCount);
+
+        session.SendPacket(sentinelFrame);
+        await sentinelOp.Registered.Task.WaitAsync(Limit);
+        var bytesAfterSentinel = Volatile.Read(ref test.Writer.Bytes);
         foreach (var frame in owners) session.SendPacket(frame);
-        session.BeginShutdown();
-        await op.Registered.Task.WaitAsync(Limit);
-        Check(op.Named && op.Flags == Flow && test.Writer.Bytes == bytes, "need three owners in named batch");
-        op.Finish();
+
+        sentinelOp.Finish();
+        await batchOp.Registered.Task.WaitAsync(Limit);
+        Check(batchOp.Named && batchOp.Flags == Flow &&
+              Volatile.Read(ref test.Writer.Bytes) - bytesAfterSentinel == bytes,
+            "need three owners in named batch");
+        batchOp.Finish();
         try { await session.DisposeAsync().AsTask().WaitAsync(Limit); throw new Exception("lost owner exception"); }
         catch (Exception e) when (ReferenceEquals(e, error)) { test.Disposed = true; }
-        Check(session.QueuedSendBytes == 0 && owners.All(x => x.ReturnCount == 1) && op.Read == 1,
+        Check(session.QueuedSendBytes == 0 && sentinelFrame.ReturnCount == 1 &&
+              owners.All(x => x.ReturnCount == 1) && sentinelOp.Read == 1 && batchOp.Read == 1,
             "terminal cleanup revisited the prefix or lost the suffix");
     }
 
@@ -258,7 +270,7 @@ public class SendPumpNamedPipeTests
         private readonly byte[] _buffer = new byte[4096];
         internal int Bytes;
         internal int Count;
-        public override void Advance(int bytes) => Bytes += bytes;
+        public override void Advance(int bytes) => Interlocked.Add(ref Bytes, bytes);
         public override Memory<byte> GetMemory(int sizeHint = 0) => _buffer;
         public override Span<byte> GetSpan(int sizeHint = 0) => _buffer;
         public override void CancelPendingFlush() { }

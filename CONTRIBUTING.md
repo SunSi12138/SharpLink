@@ -5,7 +5,7 @@
 ## 本地开发
 
 ### 环境要求
-- .NET SDK 10.0（`global.json` 固定当前 feature band）
+- .NET SDK 11.0 和 .NET 10 测试运行时（`global.json` 固定当前 feature band）
 - 建议使用最新稳定版 Rider / VS Code / Visual Studio
 
 ### 克隆与初始化
@@ -40,6 +40,8 @@ dotnet run --project test/SharpLink.IntegrationTests
 dotnet pack Sharplink.slnx -c Release -o artifacts/nuget
 ./eng/verify-packages.sh artifacts/nuget
 ```
+
+如需将构建产物移到源码树之外，参见[集中构建目录试用](eng/build-layout.md)。默认目录保持不变。
 
 ## 测试约定
 

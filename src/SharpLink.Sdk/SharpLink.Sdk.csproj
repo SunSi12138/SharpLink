@@ -1,6 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <Import Project="..\SharpLink.Generator\SharpLink.Generator.AnalyzerDependencies.props" />
 
+  <PropertyGroup>
+    <SharpLinkAnalyzerDir>..\SharpLink.Generator\bin\$(Configuration)\netstandard2.0\</SharpLinkAnalyzerDir>
+    <SharpLinkAnalyzerDir Condition="'$(SharpLinkTreeRoot)' != ''">$(SharpLinkTreeRoot)bin/src/SharpLink.Generator/SharpLink.Generator.csproj/$(Configuration)/netstandard2.0/</SharpLinkAnalyzerDir>
+  </PropertyGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\SharpLink.Abstractions\SharpLink.Abstractions.csproj" />
     <ProjectReference Include="..\SharpLink.Generator\SharpLink.Generator.csproj"
@@ -12,11 +17,11 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
-    <None Include="..\SharpLink.Generator\bin\$(Configuration)\netstandard2.0\SharpLink.Generator.dll;@(_SharpLinkAnalyzerDependencyName->'..\SharpLink.Generator\bin\$(Configuration)\netstandard2.0\%(Identity).dll')"
+    <None Include="$(SharpLinkAnalyzerDir)SharpLink.Generator.dll;@(_SharpLinkAnalyzerDependencyName->'$(SharpLinkAnalyzerDir)%(Identity).dll')"
           Pack="true"
           PackagePath="analyzers/dotnet/cs"
           Visible="false" />
-    <None Include="@(_SharpLinkAnalyzerNoticePackage->'..\SharpLink.Generator\bin\$(Configuration)\netstandard2.0\analyzer-notices\%(Identity)-THIRD-PARTY-NOTICES.TXT')"
+    <None Include="@(_SharpLinkAnalyzerNoticePackage->'$(SharpLinkAnalyzerDir)analyzer-notices\%(Identity)-THIRD-PARTY-NOTICES.TXT')"
           Pack="true"
           PackagePath="notices/SharpLink.Generator/"
           Visible="false" />

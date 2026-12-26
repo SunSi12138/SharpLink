@@ -58,6 +58,7 @@ internal interface IPendingCallCompletionObserver
 internal interface IBuiltinWireRetryObserver
 {
     bool WireRetryIsArmed { get; }
+    bool RequiresRemoteException { get; }
     void MarkReportedWireRetry();
 }
 
@@ -95,11 +96,14 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
     private readonly TimeProvider _timeProvider;
     private readonly SemaphoreSlim _slotAvailable;
     private readonly PendingDeadlineScheduler _deadlineScheduler;
-    private long _nextId;
-    private int _activeSlots;
     private int _waiterCount;
     private int _slotAvailableDisposed;
     private int _disposed;
+    internal readonly PoolCacheLinePad _padNextIdBefore = default;
+    private long _nextId;
+    internal readonly PoolCacheLinePad _padActiveSlotsBefore = default;
+    private int _activeSlots;
+    internal readonly PoolCacheLinePad _padActiveSlotsAfter = default;
 
     public PendingRequestTable(
         int capacity,
@@ -131,6 +135,8 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
             _timeProvider,
             ScanExpiredDeadlines);
     }
+
+    internal Action<long>? BeforePostRegistrationCancelForTests { get; set; }
 
     public int Capacity => _capacity;
 
@@ -369,8 +375,13 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
     public bool DispatchError(long id, Exception exception)
         => TryComplete(id, PendingCallCompletionReason.RemoteError, exception);
 
-    internal bool DispatchWireUnavailable(long id, SharpLinkException remoteException)
+    internal bool DispatchWireUnavailable(
+        long id,
+        ReadOnlySequence<byte> payload,
+        ProtocolV2FrameFlags flags,
+        int maxErrorMessageBytes)
     {
+        ProtocolV2PayloadCodec.ValidateErrorPayload(payload, maxErrorMessageBytes);
         if (!TryTakeMatchingCall(id, out var claimed, out var deadlineExpired))
             return false;
 
@@ -378,20 +389,45 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         if (!deadlineExpired && call.Kind == PendingCallKind.Unary && call.Operation is { } operation &&
             call.CompletionObserver is IBuiltinWireRetryObserver { WireRetryIsArmed: true } retry)
         {
+            SharpLinkException? remoteException = null;
+            if (retry.RequiresRemoteException)
+            {
+                var error = ProtocolV2PayloadCodec.ReadError(payload, flags, maxErrorMessageBytes);
+                remoteException = SharpLinkResourceExhaustion.CreateRemote(
+                    error.Code,
+                    error.DetailCode,
+                    error.Message);
+            }
             CompleteReportedBuiltinWireRetry(call, operation, retry, remoteException);
             return true;
         }
 
         var emptyPayload = ReadOnlySequence<byte>.Empty;
-        CompleteTakenCall(call,
-            deadlineExpired ? PendingCallCompletionReason.DeadlineExceeded : PendingCallCompletionReason.RemoteError,
-            deadlineExpired ? null : remoteException,
+        if (deadlineExpired)
+        {
+            CompleteTakenCall(
+                call,
+                PendingCallCompletionReason.DeadlineExceeded,
+                exception: null,
+                ref emptyPayload);
+            return true;
+        }
+
+        var decodedError = ProtocolV2PayloadCodec.ReadError(payload, flags, maxErrorMessageBytes);
+        var exception = SharpLinkResourceExhaustion.CreateRemote(
+            decodedError.Code,
+            decodedError.DetailCode,
+            decodedError.Message);
+        CompleteTakenCall(
+            call,
+            PendingCallCompletionReason.RemoteError,
+            exception,
             ref emptyPayload);
         return true;
     }
 
     private void CompleteReportedBuiltinWireRetry(
-        PendingCall call, IRpcOperation operation, IBuiltinWireRetryObserver retry, SharpLinkException remoteException)
+        PendingCall call, IRpcOperation operation, IBuiltinWireRetryObserver retry, SharpLinkException? remoteException)
     {
         try
         {
@@ -685,8 +721,8 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                     if (TryInstallInline(call, id))
                     {
                         published = true;
-                        OnRegistered(call);
-                        CompleteRegistrationIfDisposed(call);
+                        OnRegistered(call, id, deadline, cancellationToken);
+                        CompleteRegistrationIfDisposed(id);
                         return true;
                     }
                     call.ReturnUnused();
@@ -717,8 +753,8 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                     if (Interlocked.CompareExchange(ref slots[index], call, null) is null)
                     {
                         published = true;
-                        OnRegistered(call);
-                        CompleteRegistrationIfDisposed(call);
+                        OnRegistered(call, id, deadline, cancellationToken);
+                        CompleteRegistrationIfDisposed(id);
                         return true;
                     }
 
@@ -769,8 +805,8 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                     if (TryInstallInline(call, id))
                     {
                         published = true;
-                        OnRegistered(call);
-                        CompleteRegistrationIfDisposed(call);
+                        OnRegistered(call, id, deadline, cancellationToken);
+                        CompleteRegistrationIfDisposed(id);
                         return true;
                     }
                     call.ReturnUnused();
@@ -800,8 +836,8 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                     if (Interlocked.CompareExchange(ref slots[index], call, null) is null)
                     {
                         published = true;
-                        OnRegistered(call);
-                        CompleteRegistrationIfDisposed(call);
+                        OnRegistered(call, id, deadline, cancellationToken);
+                        CompleteRegistrationIfDisposed(id);
                         return true;
                     }
 
@@ -846,21 +882,30 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
             _owner.OnPendingCallCapacityIdle();
     }
 
-    private void OnRegistered(PendingCall call)
+    private void OnRegistered(
+        PendingCall call,
+        long id,
+        RpcDeadline deadline,
+        CancellationToken cancellationToken)
     {
         SharpLinkTelemetry.AddPendingRequests(1);
         _owner.OnPendingCallRegistered();
         call.MarkRegistered();
-        if (call.Deadline.HasValue)
-            _deadlineScheduler.Observe(call.Deadline);
-        if (call.CancellationToken.IsCancellationRequested)
-            TryComplete(call.Id, PendingCallCompletionReason.UserCancellation);
+        // Do not dereference 'call' after MarkRegistered(): a concurrent completion
+        // may already return 'call' to the pool and reuse it for another request.
+        if (deadline.HasValue)
+            _deadlineScheduler.Observe(deadline);
+        if (cancellationToken.IsCancellationRequested)
+        {
+            BeforePostRegistrationCancelForTests?.Invoke(id);
+            TryComplete(id, PendingCallCompletionReason.UserCancellation);
+        }
     }
 
-    private void CompleteRegistrationIfDisposed(PendingCall call)
+    private void CompleteRegistrationIfDisposed(long id)
     {
         if (Volatile.Read(ref _disposed) != 0)
-            TryComplete(call.Id, PendingCallCompletionReason.ConnectionClosed);
+            TryComplete(id, PendingCallCompletionReason.ConnectionClosed);
     }
 
     private bool TryTakeMatchingCall(
@@ -1114,190 +1159,6 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
 
     private static SharpLinkException CreateDeadlineExceededException()
         => new(SharpLinkErrorCode.DeadlineExceeded, "Timed out waiting for pending request capacity.");
-
-    private static class RpcOperationPool<T>
-    {
-        private const int MaxRetainedOperations = 4096;
-        private static readonly ConcurrentQueue<RpcRequestOperation<T>> Queue = new();
-        private static int _retainedCount;
-
-        public static RpcRequestOperation<T> Rent()
-        {
-            if (Queue.TryDequeue(out var operation))
-            {
-                Interlocked.Decrement(ref _retainedCount);
-                return operation;
-            }
-
-            return new RpcRequestOperation<T>(Return);
-        }
-
-        private static void Return(RpcRequestOperation<T> operation)
-        {
-            while (true)
-            {
-                var current = Volatile.Read(ref _retainedCount);
-                if (current >= MaxRetainedOperations)
-                    return;
-                if (Interlocked.CompareExchange(ref _retainedCount, current + 1, current) == current)
-                    break;
-            }
-
-            Queue.Enqueue(operation);
-        }
-    }
-
-    private sealed class PendingCall
-    {
-        private const int MaxRetained = 4096;
-        private static readonly ConcurrentQueue<PendingCall> Pool = new();
-        private static int s_retainedCount;
-
-        private PendingRequestTable? _table;
-        private CancellationTokenRegistration _cancellationRegistration;
-        private IPendingCallCompletionObserver? _completionObserver;
-        private int _registered;
-        private bool _requestPublished;
-
-        public object CompletionGate { get; } = new();
-
-        public long Id { get; private set; }
-        public PendingCallKind Kind { get; private set; }
-        public IRpcOperation? Operation { get; private set; }
-        public IStreamDispatcher? Dispatcher { get; private set; }
-        public RpcDeadline Deadline { get; private set; }
-        public CancellationToken CancellationToken { get; private set; }
-        public CancellationToken ProducerCancellationToken
-            => InputProducer?.ProducerToken ?? CancellationToken.None;
-        public PendingInputProducer? InputProducer { get; private set; }
-        public IPendingCallCompletionObserver? CompletionObserver => _completionObserver;
-
-        /// <summary>
-        /// Whether the owning Request frame reached the session send queue while this call was
-        /// still live.
-        /// </summary>
-        /// <remarks>
-        /// Written once by the publisher while it holds <see cref="CompletionGate"/> and only read
-        /// after the call left the slot, so the gate orders the flag against every terminal
-        /// transition. A terminal transition that observes this as false must not emit a cancel:
-        /// the peer would discard a cancel for a request it never received.
-        /// </remarks>
-        public bool RequestPublished => _requestPublished;
-
-        public void MarkRequestPublished()
-        {
-            _requestPublished = true;
-            InputProducer?.MarkRequestPublished();
-        }
-
-        public static PendingCall Rent(
-            PendingRequestTable table,
-            long id,
-            PendingCallKind kind,
-            IRpcOperation? operation,
-            IStreamDispatcher? dispatcher,
-            RpcDeadline deadline,
-            CancellationToken cancellationToken,
-            IPendingCallCompletionObserver? completionObserver)
-        {
-            if (!Pool.TryDequeue(out var call))
-                call = new PendingCall();
-            else
-                Interlocked.Decrement(ref s_retainedCount);
-
-            call._table = table;
-            Volatile.Write(ref call._registered, 0);
-            call._requestPublished = false;
-            call.Id = id;
-            call.Kind = kind;
-            call.Operation = operation;
-            call.Dispatcher = dispatcher;
-            call.Deadline = deadline;
-            call.CancellationToken = cancellationToken;
-            call._completionObserver = completionObserver;
-            call.InputProducer = kind switch
-            {
-                PendingCallKind.ClientStreaming or PendingCallKind.DuplexStreaming or
-                    PendingCallKind.OneWayClientStreaming => new(),
-                _ => null
-            };
-            call._cancellationRegistration = cancellationToken.CanBeCanceled
-                ? cancellationToken.UnsafeRegister(static state =>
-                {
-                    var pending = (PendingCall)state!;
-                    pending._table?.TryComplete(
-                        pending.Id,
-                        PendingCallCompletionReason.UserCancellation);
-                }, call)
-                : default;
-            (completionObserver as IPendingCallObserverLifetime)?.RetainPendingCall();
-            return call;
-        }
-
-        public void DisposeCancellationRegistration() => _cancellationRegistration.Dispose();
-
-        public void MarkRegistered() => Volatile.Write(ref _registered, 1);
-
-        public void WaitUntilRegistered()
-        {
-            var spinner = new SpinWait();
-            while (Volatile.Read(ref _registered) == 0)
-                spinner.SpinOnce();
-        }
-
-        public Exception? CancelProducer(PendingCallCompletionReason reason)
-        {
-            var admission = InputProducer;
-            InputProducer = null;
-            return admission?.Terminate(reason);
-        }
-
-        public void ReturnUnused()
-        {
-            _cancellationRegistration.Dispose();
-            InputProducer?.Release();
-            ReturnCore();
-        }
-
-        public void ReturnCompleted() => ReturnCore();
-
-        public void ReleaseObserverAfterFailedCompletion()
-        {
-            // The incomplete pending entry stays out of its pool, but it no longer owns the observer.
-            if (_completionObserver is IPendingCallObserverLifetime observer)
-            {
-                _completionObserver = null;
-                observer.ReleasePendingCall();
-            }
-        }
-
-        private void ReturnCore()
-        {
-            var observer = _completionObserver as IPendingCallObserverLifetime;
-            _table = null;
-            Id = 0;
-            Kind = default;
-            Operation = null;
-            Dispatcher = null;
-            Deadline = default;
-            CancellationToken = CancellationToken.None;
-            _completionObserver = null;
-            InputProducer = null;
-            _cancellationRegistration = default;
-            Volatile.Write(ref _registered, 0);
-            observer?.ReleasePendingCall();
-
-            while (true)
-            {
-                var retained = Volatile.Read(ref s_retainedCount);
-                if (retained >= MaxRetained)
-                    return;
-                if (Interlocked.CompareExchange(ref s_retainedCount, retained + 1, retained) == retained)
-                    break;
-            }
-            Pool.Enqueue(this);
-        }
-    }
 }
 
 internal readonly record struct PendingRequestLease<T>(long Id, RpcRequestOperation<T> Operation);

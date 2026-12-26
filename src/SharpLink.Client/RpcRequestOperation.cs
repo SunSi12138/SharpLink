@@ -13,9 +13,21 @@ internal interface IRpcOperation
 }
 
 
-internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperation
+internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperation, IThreadPoolWorkItem
 {
+    private const int DispatchPending = 0;
+    private const int DispatchUnsafeWaiting = 1;
+    private const int DispatchCompleted = 2;
+    private const int DispatchCoreManaged = 3;
+    private const int DispatchCompleting = 4;
+    private const int DispatchCompletingWithUnsafeWaiter = 5;
+
     private ManualResetValueTaskSourceCore<T> _core;
+    private Action<object?>? _continuation;
+    private object? _continuationState;
+    private int _dispatchState;
+    // A short version is available once per rental. The claimed sentinel cannot alias a version.
+    private int _availableContinuationToken;
     private IRpcCodec<T>? _codec;
     private T? _response;
     private bool _hasResponsePayload;
@@ -23,6 +35,9 @@ internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperatio
     private SharpLinkClient? _logicalOwner;
 
     private readonly Action<RpcRequestOperation<T>> _returnAction;
+
+    internal Action? BeforeUnsafeRegisterCasForTests { get; set; }
+    internal Action? BeforeCompleteFinishForTests { get; set; }
 
     public RpcRequestOperation(Action<RpcRequestOperation<T>> returnAction)
     {
@@ -63,12 +78,101 @@ internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperatio
         }
         finally
         {
+            // Ensure CompleteCore finishes its terminal _dispatchState transition before pooling.
+            if (Volatile.Read(ref _dispatchState) == DispatchCompleting)
+            {
+                var spinner = new SpinWait();
+                while (Volatile.Read(ref _dispatchState) == DispatchCompleting)
+                    spinner.SpinOnce();
+            }
             ReturnToPool();
         }
     }
     public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
     public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
-        => _core.OnCompleted(continuation, state, token, flags);
+    {
+        ArgumentNullException.ThrowIfNull(continuation);
+        // Claim both registration paths before publishing any state. Keep the claim even
+        // after dispatch, until GetResult resets the core for the next consumer.
+        if (Interlocked.CompareExchange(ref _availableContinuationToken, int.MinValue, token) != token)
+            throw new InvalidOperationException("Invalid operation token or duplicate continuation.");
+
+        if (flags != ValueTaskSourceOnCompletedFlags.None)
+        {
+            RegisterCoreManagedContinuation(continuation, state, token, flags);
+            return;
+        }
+
+        _continuation = continuation;
+        _continuationState = state;
+        BeforeUnsafeRegisterCasForTests?.Invoke();
+
+        var previous = Interlocked.CompareExchange(ref _dispatchState, DispatchUnsafeWaiting, DispatchPending);
+        if (previous == DispatchPending)
+            return;
+
+        if (previous == DispatchCompleted)
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: true);
+            return;
+        }
+
+        if (previous == DispatchCompleting)
+        {
+            // CompleteCore is inside _core.SetResult/SetException right now. Hand off queueing
+            // via CAS so whichever side finishes second queues 'this' strictly once (1 hop).
+            if (Interlocked.CompareExchange(
+                    ref _dispatchState, DispatchCompletingWithUnsafeWaiter, DispatchCompleting) == DispatchCompleting)
+            {
+                return;
+            }
+
+            if (Volatile.Read(ref _dispatchState) == DispatchCompleted)
+            {
+                ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: true);
+                return;
+            }
+        }
+
+        throw new InvalidOperationException("Multiple continuations cannot be registered on the same operation.");
+    }
+
+    private void RegisterCoreManagedContinuation(
+        Action<object?> continuation,
+        object? state,
+        short token,
+        ValueTaskSourceOnCompletedFlags flags)
+    {
+        var spinner = new SpinWait();
+        while (true)
+        {
+            var previous = Interlocked.CompareExchange(ref _dispatchState, DispatchCoreManaged, DispatchPending);
+            if (previous is DispatchPending or DispatchCompleted)
+            {
+                _core.OnCompleted(continuation, state, token, flags);
+                return;
+            }
+
+            if (previous == DispatchCompleting)
+            {
+                spinner.SpinOnce();
+                continue;
+            }
+
+            throw new InvalidOperationException("Multiple continuations cannot be registered on the same operation.");
+        }
+    }
+
+    void IThreadPoolWorkItem.Execute()
+    {
+        // Clear before invoking: the continuation may consume and return this
+        // operation to the pool synchronously.
+        var continuation = _continuation!;
+        var state = _continuationState;
+        _continuation = null;
+        _continuationState = null;
+        continuation(state);
+    }
 
     public Exception? TryDeserializeResponse(ref ReadOnlySequence<byte> payload)
     {
@@ -107,16 +211,44 @@ internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperatio
     {
         var response = _response;
         ReleaseCompletionOwners();
-        if (exception is null)
-            _core.SetResult(response!);
-        else
-            _core.SetException(exception);
+        CompleteCore(hasResult: exception is null, response, exception);
     }
 
     public void SetError(Exception ex)
     {
         ReleaseCompletionOwners();
-        _core.SetException(ex);
+        CompleteCore(hasResult: false, default, ex);
+    }
+
+    private void CompleteCore(bool hasResult, T? response, Exception? exception)
+    {
+        var previous = Interlocked.CompareExchange(ref _dispatchState, DispatchCompleting, DispatchPending);
+        if (previous == DispatchCoreManaged)
+        {
+            // _core owns continuation dispatch; never touch fields after SetResult/SetException
+            // because the continuation may consume and return this operation immediately.
+            if (hasResult)
+                _core.SetResult(response!);
+            else
+                _core.SetException(exception!);
+            return;
+        }
+
+        if (hasResult)
+            _core.SetResult(response!);
+        else
+            _core.SetException(exception!);
+
+        if (previous == DispatchUnsafeWaiting)
+        {
+            Volatile.Write(ref _dispatchState, DispatchCompleted);
+            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: true);
+            return;
+        }
+
+        BeforeCompleteFinishForTests?.Invoke();
+        if (Interlocked.Exchange(ref _dispatchState, DispatchCompleted) == DispatchCompletingWithUnsafeWaiter)
+            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: true);
     }
     public ValueTask<T> AsValueTask() => new(this, _core.Version);
 
@@ -143,10 +275,15 @@ internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperatio
         _hasResponsePayload = false;
         _responseNullable = false;
         _logicalOwner = null;
+        _continuation = null;
+        _continuationState = null;
+        Volatile.Write(ref _dispatchState, DispatchPending);
+        _core.RunContinuationsAsynchronously = true;
         // Clear the continuation and its state before this operation enters the
         // process-wide generic pool. A continuation can close over request types
         // from a collectible AssemblyLoadContext even when T itself is static.
         _core.Reset();
+        Volatile.Write(ref _availableContinuationToken, _core.Version);
         _returnAction(this);
     }
 

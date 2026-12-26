@@ -1,6 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
+    <SharpLinkPluginDir>..\SharpLink.DynamicServices\bin\$(Configuration)\$(TargetFramework)\</SharpLinkPluginDir>
+    <SharpLinkPluginDir Condition="'$(SharpLinkTreeRoot)' != ''">$(SharpLinkTreeRoot)bin/test/SharpLink.DynamicServices/SharpLink.DynamicServices.csproj/$(Configuration)/$(TargetFramework)/</SharpLinkPluginDir>
     <IsPackable>false</IsPackable>
     <EmitCompilerGeneratedFiles>true</EmitCompilerGeneratedFiles>
     <CompilerGeneratedFilesOutputPath>$(BaseIntermediateOutputPath)Generated</CompilerGeneratedFilesOutputPath>
@@ -32,7 +34,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <None Include="..\SharpLink.DynamicServices\bin\$(Configuration)\$(TargetFramework)\SharpLink.DynamicPlugin.Services.dll"
+    <None Include="$(SharpLinkPluginDir)SharpLink.DynamicPlugin.Services.dll"
           Link="SharpLink.DynamicPlugin.Services.dll"
           CopyToOutputDirectory="PreserveNewest"
           CopyToPublishDirectory="PreserveNewest" />

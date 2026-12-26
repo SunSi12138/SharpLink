@@ -31,16 +31,23 @@ internal sealed partial class RpcSession
         private readonly Action<Exception> _onTransportFaulted;
         private readonly Channel<OwnedFrame> _progressQueue;
         private readonly Channel<OwnedFrame> _normalQueue;
+        private long _publishedWindowUpdates;
+        private long _consumedWindowUpdates;
         private readonly Lock _admissionGate = new();
         private readonly WakeupSignal _wakeup = new();
         // Usually the pump Task itself. A genuinely capacity-waiting operation
         // replaces this cold lifetime slot with its intrinsic queue, which
         // retains the same Task until all physical cleanup has finished.
+        [StructLayout(LayoutKind.Explicit, Size = 64)]
+        internal struct CacheLinePad;
+
         private object _pumpLifetime;
         private PendingEnqueueQueue? _capacityChanged;
-        private long _queuedBytes;
         private int _stopped;
         private int _faulted;
+        internal readonly CacheLinePad _padQueuedBefore = default;
+        private long _queuedBytes;
+        internal readonly CacheLinePad _padQueuedAfter = default;
 
         internal bool IsStopRequested => Volatile.Read(ref _stopped) != 0;
         internal bool HasPendingIdleWait => _wakeup.HasPendingIdleWait;
@@ -103,6 +110,30 @@ internal sealed partial class RpcSession
                 AllowSynchronousContinuations = false
             });
 
+        internal long CapturePendingWindowUpdates()
+        {
+            lock (_progressQueue)
+            {
+                return _publishedWindowUpdates > Volatile.Read(ref _consumedWindowUpdates)
+                    ? _publishedWindowUpdates
+                    : 0;
+            }
+        }
+
+        private bool TryPublishWindowUpdate(OwnedFrame frame)
+        {
+            // Number only successful publications, in the exact order of the
+            // progress FIFO. Reservation, telemetry, wakeups and writes to the
+            // transport stay outside this producer-only critical section.
+            lock (_progressQueue)
+            {
+                if (!_progressQueue.Writer.TryWrite(frame))
+                    return false;
+                _publishedWindowUpdates++;
+                return true;
+            }
+        }
+
         public SendEnqueueResult TryEnqueue(OwnedFrame frame)
             => TryEnqueue(frame, returnFrameWhenFull: true);
 
@@ -127,9 +158,9 @@ internal sealed partial class RpcSession
                 return SendEnqueueResult.Full;
             }
             var queue = frame.IsProtocolProgress ? _progressQueue : _normalQueue;
-            if (queue.Writer.TryWrite(frame))
+            if (frame.IsWindowUpdate ? TryPublishWindowUpdate(frame) : queue.Writer.TryWrite(frame))
             {
-                _wakeup.Signal();
+                _wakeup.SignalAfterQueued();
                 return SendEnqueueResult.Accepted;
             }
 
@@ -170,7 +201,7 @@ internal sealed partial class RpcSession
                 if (Volatile.Read(ref _stopped) == 0 &&
                     (frame.IsProtocolProgress ? _progressQueue : _normalQueue).Writer.TryWrite(frame))
                 {
-                    _wakeup.Signal();
+                    _wakeup.SignalAfterQueued();
                     return ValueTask.FromResult(SendEnqueueResult.Accepted);
                 }
 
@@ -227,13 +258,20 @@ internal sealed partial class RpcSession
                     var normalFramesSinceInterleave = 0;
                     while (_normalQueue.Reader.TryRead(out var frame))
                     {
-                        if (pending.Count == 0)
+                        // Terminal cleanup must own this frame before inspecting its
+                        // memory or attempting any writes that could fail.
+                        pending.Add(frame);
+                        // Cancel stays behind its Request in the normal FIFO, but must
+                        // also follow earlier receive credits on the progress FIFO.
+                        if (frame.RequiresWindowUpdates && frame.RequiredWindowUpdates > _consumedWindowUpdates)
+                        {
+                            await DrainProgressBeforeCancelAsync(pending).ConfigureAwait(false);
+                            bytesAccumulated = 0;
+                        }
+
+                        if (pending.Count == 1)
                             batchStartTimestamp = _timeProvider.GetTimestamp();
 
-                        // Take ownership of the frame before any write can fail: a fault during
-                        // the batch copy/FlushAsync must still release the frame and complete its
-                        // flush waiter through the terminal drain in the finally block.
-                        pending.Add(frame);
                         // The frame already carries the wire TimeBudget stamped once by the
                         // producer, so the pump never samples, rewrites, or compacts a
                         // process-local deadline. It only coalesces the batch's frames into one
@@ -380,25 +418,51 @@ internal sealed partial class RpcSession
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(flushCleanupFailure).Throw();
         }
 
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        private async ValueTask DrainProgressBeforeCancelAsync(List<OwnedFrame> pending)
+        {
+            var cancel = pending[^1];
+            pending.RemoveAt(pending.Count - 1);
+            try
+            {
+                // This fixed target excludes later credits, unrelated progress
+                // after the last required update, and unpublished reservations.
+                var target = cancel.RequiredWindowUpdates;
+                while (_consumedWindowUpdates < target)
+                {
+                    if (!await DrainProgressQueueAsync(pending, target).ConfigureAwait(false))
+                        throw new InvalidOperationException("A published WindowUpdate was missing from the progress queue.");
+                    if (pending.Count > 0)
+                        await FlushAndReleaseAsync(pending).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                // Even on a failed progress flush, terminal cleanup owns this
+                // dequeued Cancel and must release its reservation and receipt.
+                pending.Add(cancel);
+            }
+        }
+
         // Only the pump consumes this operation, once, before starting another drain.
         // Reuse the async frame when a LowLatency progress flush genuinely suspends.
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-        private async ValueTask<bool> DrainProgressQueueAsync(List<OwnedFrame> pending)
+        private async ValueTask<bool> DrainProgressQueueAsync(List<OwnedFrame> pending, long target = long.MaxValue)
         {
-            // The drain runs until the progress queue is empty so the service
-            // rate always matches the arrival rate.
-            var drained = false;
             var drainedCount = 0;
             while (drainedCount < ProgressFramesPerDrain &&
                    _progressQueue.Reader.TryRead(out var frame))
             {
                 pending.Add(frame);
-                drained = true;
                 drainedCount++;
+                if (frame.IsWindowUpdate)
+                    Volatile.Write(ref _consumedWindowUpdates, _consumedWindowUpdates + 1);
                 if (_flushPolicyState.Capture().FlushEveryFrame)
                     await FlushAndReleaseAsync(pending).ConfigureAwait(false);
+                if (frame.IsWindowUpdate && _consumedWindowUpdates == target)
+                    break;
             }
-            return drained;
+            return drainedCount != 0;
         }
 
         /// <summary>
@@ -480,20 +544,61 @@ internal sealed partial class RpcSession
 
         private void ReleaseFlushedBatch(List<OwnedFrame> pending)
         {
+            var count = pending.Count;
             var index = 0;
-            try
+            long releasedBytes = 0;
+            var hasEmission = false;
+            for (; index < count; index++)
             {
-                for (; index < pending.Count; index++)
-                    CompleteReserved(pending[index], exception: null);
+                var frame = pending[index];
+                try
+                {
+                    _returnBuffer(frame.Owner);
+                }
+                catch (Exception error)
+                {
+                    // Settle all frames through index even when returning this owner throws.
+                    // Terminal drain owns only the untouched suffix.
+                    releasedBytes += frame.Length;
+                    hasEmission |= frame.HasEmissionObservation;
+                    ReleaseQueuedBytesBatch(releasedBytes);
+                    if (hasEmission)
+                    {
+                        for (var i = 0; i <= index; i++)
+                        {
+                            if (pending[i].HasEmissionObservation)
+                                pending[i].CompleteEmission(null);
+                        }
+                    }
+                    pending.RemoveRange(0, index + 1);
+                    throw new FlushCleanupException(error);
+                }
+
+                releasedBytes += frame.Length;
+                hasEmission |= frame.HasEmissionObservation;
             }
-            catch (Exception error)
+
+            ReleaseQueuedBytesBatch(releasedBytes);
+            if (hasEmission)
             {
-                // CompleteReserved settles the current reservation even if returning
-                // its owner throws. Terminal drain owns only the untouched suffix.
-                pending.RemoveRange(0, index + 1);
-                throw new FlushCleanupException(error);
+                for (var i = 0; i < count; i++)
+                {
+                    if (pending[i].HasEmissionObservation)
+                        pending[i].CompleteEmission(null);
+                }
             }
             pending.Clear();
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void ReleaseQueuedBytesBatch(long releasedBytes)
+        {
+            if (releasedBytes != 0)
+            {
+                Interlocked.Add(ref _queuedBytes, -releasedBytes);
+                SharpLinkTelemetry.AddSendQueueBytes(-releasedBytes);
+            }
+            PulseCapacityWaiters();
         }
 
         private sealed class FlushCleanupException(Exception failure) : Exception(null, failure)
@@ -567,13 +672,20 @@ internal sealed partial class RpcSession
         private static SharpLinkException CreateTransportClosedException()
             => new(SharpLinkErrorCode.ConnectionClosed, "Transport output completed.");
 
+        internal Task Execution
+        {
+            get
+            {
+                var lifetime = Volatile.Read(ref _pumpLifetime);
+                return lifetime is Task task ? task : ((PendingEnqueueQueue)lifetime).PumpTask;
+            }
+        }
+
         public async ValueTask WaitForStopAsync()
         {
             try
             {
-                var lifetime = Volatile.Read(ref _pumpLifetime);
-                var pumpTask = lifetime is Task task ? task : ((PendingEnqueueQueue)lifetime).PumpTask;
-                await pumpTask.ConfigureAwait(false);
+                await Execution.ConfigureAwait(false);
             }
             finally
             {

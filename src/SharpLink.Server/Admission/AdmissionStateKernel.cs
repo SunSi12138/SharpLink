@@ -661,6 +661,11 @@ internal sealed partial class AdmissionStateKernel : IAsyncDisposable
             _retiredPrograms.Clear();
         }
         DisposeStates(dispose);
+        if (Interlocked.Exchange(ref _queueCancellations, null) is { } queueCancellations)
+        {
+            for (var i = 0; i < queueCancellations.Length; i++)
+                Interlocked.Exchange(ref queueCancellations[i], null)?.Dispose();
+        }
         _draining.Dispose();
     }
 

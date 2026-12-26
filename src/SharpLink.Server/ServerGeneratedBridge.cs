@@ -88,27 +88,37 @@ internal sealed class ServerGeneratedBridge(
         return input;
     }
 
-    internal async ValueTask FinishGeneratedInputsAsync(long requestId)
+    internal ValueTask FinishGeneratedInputsAsync(long requestId)
     {
-        Exception? failure = null;
+        ServerGeneratedInputOwner? inputs = null;
         if (TryCaptureCall(requestId, out var callLease) && callLease.TryAcquire())
         {
-            try
-            {
-                for (var input = callLease.State.TakeGeneratedInputs(); input is not null;)
-                {
-                    var next = input.Next;
-                    input.Next = null;
-                    try { await input.CloseAsync().ConfigureAwait(false); }
-                    catch (Exception exception)
-                    {
-                        failure = failure is null ? exception : new AggregateException(failure, exception);
-                    }
-                    input = next;
-                }
-            }
+            try { inputs = callLease.State.TakeGeneratedInputs(); }
             finally { callLease.ReleaseUse(); }
         }
+
+        if (inputs is null)
+            return session.StreamManager.CompleteRequestStreamsAfterDispatchesAsync(requestId, exception: null);
+
+        return FinishTrackedGeneratedInputsAsync(requestId, inputs);
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask FinishTrackedGeneratedInputsAsync(long requestId, ServerGeneratedInputOwner? input)
+    {
+        Exception? failure = null;
+        while (input is not null)
+        {
+            var next = input.Next;
+            input.Next = null;
+            try { await input.CloseAsync().ConfigureAwait(false); }
+            catch (Exception exception)
+            {
+                failure = failure is null ? exception : new AggregateException(failure, exception);
+            }
+            input = next;
+        }
+
         await session.StreamManager.CompleteRequestStreamsAfterDispatchesAsync(requestId, failure)
             .ConfigureAwait(false);
         if (failure is not null)
@@ -133,7 +143,7 @@ internal sealed class ServerGeneratedBridge(
         IRpcCodec<T> codec,
         RpcMethodDescriptor method,
         CancellationToken cancellationToken, SharpLinkCallContextSnapshot? callContext = null)
-        => new OutputInvocation<T>(this, requestId, stream, callContext).PumpAsync(
+        => OutputInvocation<T>.Rent(this, requestId, stream, callContext).PumpAsync(
             streamId, codec, method, cancellationToken);
 
     private void CompleteFailedOutput(
@@ -189,26 +199,63 @@ internal sealed class ServerGeneratedBridge(
 
     private sealed class UserCodeEntryAsyncEnumerable<T>(
         ServerGeneratedBridge bridge, long requestId, SharpLinkCallContextSnapshot? callContext, PooledAsyncStreamDispatcher<T> stream)
-        : ServerGeneratedInputOwner, IAsyncEnumerable<T>
+        : ServerGeneratedInputOwner, IAsyncEnumerable<T>, IAsyncEnumerator<T>
     {
         private readonly long _lease = stream.CapturePhysicalLeaseGeneration();
+        private IAsyncEnumerator<T>? _enumerator;
         internal override ValueTask CloseAsync() => stream.DisposeCapturedLeaseAsync(_lease);
 
         public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
         {
             bridge.EnsureUserCodeEntry(requestId, callContext);
-            return new UserCodeEntryAsyncEnumerator<T>(bridge, requestId, callContext, stream.GetAsyncEnumerator(cancellationToken));
+            var inner = stream.GetAsyncEnumerator(cancellationToken);
+            return Interlocked.CompareExchange(ref _enumerator, inner, null) is null
+                ? this
+                : new UserCodeEntryAsyncEnumerator<T>(bridge, requestId, callContext, inner);
         }
+
+        public T Current => _enumerator!.Current;
+
+        public ValueTask<bool> MoveNextAsync()
+        {
+            bridge.EnsureUserCodeEntry(requestId, callContext);
+            return _enumerator!.MoveNextAsync();
+        }
+
+        public ValueTask DisposeAsync() => _enumerator!.DisposeAsync();
     }
 
-    private abstract class OutputInvocationLifetime(ServerGeneratedBridge bridge, long requestId, object stream, SharpLinkCallContextSnapshot? callContext)
-        : IGeneratedOutputPhysicalLifetime
+    private abstract class OutputInvocationLifetime : IGeneratedOutputPhysicalLifetime
     {
-        private object _streamOrTail = stream;
-        protected ServerGeneratedBridge Bridge { get; } = bridge;
-        protected SharpLinkCallContextSnapshot? CallContext { get; } = callContext;
-        protected long RequestId { get; } = requestId;
-        protected object Source => _streamOrTail;
+        private object? _streamOrTail;
+        protected ServerGeneratedBridge? Bridge { get; private set; }
+        protected SharpLinkCallContextSnapshot? CallContext { get; private set; }
+        protected long RequestId { get; private set; }
+        protected object Source => _streamOrTail!;
+
+        protected void InitializeLifetime(
+            ServerGeneratedBridge bridge,
+            long requestId,
+            object stream,
+            SharpLinkCallContextSnapshot? callContext)
+        {
+            Bridge = bridge;
+            RequestId = requestId;
+            _streamOrTail = stream;
+            CallContext = callContext;
+        }
+
+        protected void ResetLifetime()
+        {
+            Bridge = null;
+            RequestId = 0;
+            _streamOrTail = null;
+            CallContext = null;
+        }
+
+        protected virtual void ReleaseToPool()
+        {
+        }
 
         public GeneratedOutputPhysicalTail GetPhysicalTail()
         {
@@ -230,39 +277,107 @@ internal sealed class ServerGeneratedBridge(
             }
             catch (Exception exception) when (exception is not OutOfMemoryException and not StackOverflowException)
             {
-                Bridge.CompleteFailedOutput(RequestId, streamId, method, exception, CallContext);
+                Bridge!.CompleteFailedOutput(RequestId, streamId, method, exception, CallContext);
             }
             finally
             {
                 // Retain the exact service/module lease, scope and invocation CTS until
                 // the original protocol work has physically exited.
-                if (_streamOrTail is GeneratedOutputPhysicalTail tail)
-                    await tail.JoinAsync().ConfigureAwait(false);
+                try
+                {
+                    if (_streamOrTail is GeneratedOutputPhysicalTail tail)
+                        await tail.JoinAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    ReleaseToPool();
+                }
             }
         }
     }
 
-    private sealed class OutputInvocation<T>(
-        ServerGeneratedBridge bridge, long requestId, IAsyncEnumerable<T> stream, SharpLinkCallContextSnapshot? callContext)
-        : OutputInvocationLifetime(bridge, requestId, stream, callContext), IAsyncEnumerable<T>, IGeneratedOutputCreditRegistration
+    private sealed class OutputInvocation<T>
+        : OutputInvocationLifetime, IAsyncEnumerable<T>, IAsyncEnumerator<T>, IGeneratedOutputCreditRegistration
     {
+        private const int MaxPoolSize = 16;
+        private static readonly bool Poolable = !typeof(T).IsCollectible;
+        private static readonly OutputInvocation<T>?[]? Pool = Poolable ? new OutputInvocation<T>?[MaxPoolSize] : null;
+
         private bool? _staticCreditRegistration;
+        private IAsyncEnumerator<T>? _enumerator;
+
+        internal static OutputInvocation<T> Rent(
+            ServerGeneratedBridge bridge,
+            long requestId,
+            IAsyncEnumerable<T> stream,
+            SharpLinkCallContextSnapshot? callContext)
+        {
+            OutputInvocation<T>? instance = null;
+            if (Pool is { } pool)
+            {
+                var start = Environment.CurrentManagedThreadId;
+                for (var i = 0; i < pool.Length; i++)
+                {
+                    ref var slot = ref pool[(start + i) & (MaxPoolSize - 1)];
+                    if (Volatile.Read(ref slot) is not null &&
+                        Interlocked.Exchange(ref slot, null) is { } cached)
+                    {
+                        instance = cached;
+                        break;
+                    }
+                }
+            }
+
+            instance ??= new OutputInvocation<T>();
+            instance.InitializeLifetime(bridge, requestId, stream, callContext);
+            return instance;
+        }
+
+        protected override void ReleaseToPool()
+        {
+            _staticCreditRegistration = null;
+            _enumerator = null;
+            ResetLifetime();
+            if (Pool is not { } pool)
+                return;
+
+            var start = Environment.CurrentManagedThreadId;
+            for (var i = 0; i < pool.Length; i++)
+            {
+                ref var slot = ref pool[(start + i) & (MaxPoolSize - 1)];
+                if (Volatile.Read(ref slot) is null &&
+                    Interlocked.CompareExchange(ref slot, this, null) is null)
+                {
+                    return;
+                }
+            }
+        }
 
         // One serialized output producer resolves the admitted generation at most once.
         bool IGeneratedOutputCreditRegistration.IsStaticRegistration
-            => _staticCreditRegistration ??= Bridge.HasStaticOutputRegistration(RequestId);
+            => _staticCreditRegistration ??= Bridge!.HasStaticOutputRegistration(RequestId);
 
         internal ValueTask PumpAsync(
             ushort streamId, IRpcCodec<T> codec, RpcMethodDescriptor method, CancellationToken cancellationToken)
-            => ObservePumpAsync(Bridge._protocolBridge.PumpOutboundStreamAsync(
+            => ObservePumpAsync(Bridge!._protocolBridge.PumpOutboundStreamAsync(
                 RequestId, streamId, this, codec, method, cancellationToken, CallContext), streamId, method);
 
         public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
         {
-            Bridge.EnsureUserCodeEntry(RequestId, CallContext);
-            return new UserCodeEntryAsyncEnumerator<T>(Bridge, RequestId, CallContext,
-                ((IAsyncEnumerable<T>)Source).GetAsyncEnumerator(cancellationToken));
+            Bridge!.EnsureUserCodeEntry(RequestId, CallContext);
+            _enumerator = ((IAsyncEnumerable<T>)Source).GetAsyncEnumerator(cancellationToken);
+            return this;
         }
+
+        public T Current => _enumerator!.Current;
+
+        public ValueTask<bool> MoveNextAsync()
+        {
+            Bridge!.EnsureUserCodeEntry(RequestId, CallContext);
+            return _enumerator!.MoveNextAsync();
+        }
+
+        public ValueTask DisposeAsync() => _enumerator!.DisposeAsync();
     }
 
     private sealed class UserCodeEntryAsyncEnumerator<T>(

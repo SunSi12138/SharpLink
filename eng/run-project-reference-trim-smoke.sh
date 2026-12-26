@@ -31,6 +31,7 @@ dotnet build "$ROOT/src/SharpLink.Generator/SharpLink.Generator.csproj" \
   /p:TrimMode=partial \
   -v minimal
 
+analyzer_dir="$(python3 "$ROOT/eng/build_layout.py" bin src/SharpLink.Generator --tfm netstandard2.0)"
 mkdir -p "$WORK"
 
 cat > "$WORK/Program.cs" <<'CS'
@@ -137,15 +138,16 @@ run_trim_mode() {
   <ItemGroup>
     <ProjectReference Include="../../../../src/SharpLink.Abstractions/SharpLink.Abstractions.csproj" />
     <ProjectReference Include="../../../../src/SharpLink.Runtime/SharpLink.Runtime.csproj" />
-    <Analyzer Include="../../../../src/SharpLink.Generator/bin/Release/netstandard2.0/SharpLink.Generator.dll;@(_SharpLinkAnalyzerDependencyName->'../../../../src/SharpLink.Generator/bin/Release/netstandard2.0/%(Identity).dll')" />
+    <Analyzer Include="\$(SharpLinkSmokeAnalyzerDir)/SharpLink.Generator.dll;@(_SharpLinkAnalyzerDependencyName->'\$(SharpLinkSmokeAnalyzerDir)/%(Identity).dll')" />
   </ItemGroup>
 </Project>
 XML
 
-  dotnet publish "$mode_work/ProjectReferenceTrimSmoke.csproj" \
+  SharpLinkBuildRoot= dotnet publish "$mode_work/ProjectReferenceTrimSmoke.csproj" \
     -c Release \
     -r "$RID" \
     --self-contained true \
+    -p:SharpLinkSmokeAnalyzerDir="$analyzer_dir" \
     --artifacts-path "$sdk_artifacts" \
     -o "$publish" \
     /p:TrimmerSingleWarn=false \

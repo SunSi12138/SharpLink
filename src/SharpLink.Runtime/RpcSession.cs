@@ -202,113 +202,88 @@ internal sealed partial class RpcSession
         }
     }
 
-    internal void SendPacket(
-        IRpcByteBufferWriter packet,
-        IRequestEmissionFailureObserver? failureObserver = null)
-    {
-        ArgumentNullException.ThrowIfNull(packet);
-        if (Volatile.Read(ref _terminal) is { } terminal)
-        {
-            RuntimeContext.Buffers.Return(packet);
-            throw terminal.Exception;
-        }
-
-        try
-        {
-            packet = PrepareOutboundPacket(packet, CancellationToken.None);
-        }
-        catch
-        {
-            RuntimeContext.Buffers.Return(packet);
-            throw;
-        }
-        ValidateOutboundPacketOrReturn(packet, allowEmpty: false);
-
-        var result = GetOrCreatePumpOrReturn(packet)
-            .TryEnqueue(CreateFrame(packet, forceFlush: false, flushCompletion: null, failureObserver));
-        if (result == SendEnqueueResult.Full)
-        {
-            throw SharpLinkResourceExhaustion.Create(
-                SharpLinkResourceExhaustion.SendQueueCapacity,
-                $"Session send queue exceeded its {RuntimeContext.FlowControl.MaxSendQueueBytes}-byte limit (send_queue_capacity).");
-        }
-        if (result == SendEnqueueResult.Closed)
-            throw GetTerminalException();
-    }
-
-    internal async ValueTask SendPacketAndFlushAsync(
+    internal ValueTask SendPacketAndFlushAsync(
         IRpcByteBufferWriter packet,
         CancellationToken ct = default)
-        => await SendPacketAsync(packet, waitForCapacity: true, forceFlush: true, ct).ConfigureAwait(false);
+        => SendPacketAsync(packet, waitForCapacity: true, forceFlush: true, ct);
 
-    internal async ValueTask FlushSendQueueAsync(CancellationToken ct = default)
+    internal ValueTask FlushSendQueueAsync(CancellationToken ct = default)
     {
-        var marker = RuntimeContext.Buffers.Rent();
-        await SendPacketAsync(marker, waitForCapacity: true, forceFlush: true, ct, allowEmpty: true)
-            .ConfigureAwait(false);
+        try { return SendPacketAsync(RuntimeContext.Buffers.Rent(), waitForCapacity: true, forceFlush: true, ct, allowEmpty: true); }
+        catch (Exception exception) { return ValueTask.FromException(exception); }
     }
 
-    internal async ValueTask SendPacketAsync(
+    internal ValueTask SendPacketAsync(
         IRpcByteBufferWriter packet,
         bool waitForCapacity,
         bool forceFlush,
         CancellationToken ct = default,
         bool allowEmpty = false)
     {
-        ArgumentNullException.ThrowIfNull(packet);
-        if (Volatile.Read(ref _terminal) is { } terminal)
+        PooledFlushCompletion? flushCompletion = null;
+        try
         {
-            RuntimeContext.Buffers.Return(packet);
-            throw terminal.Exception;
-        }
-
-        if (!allowEmpty)
-        {
-            try
-            {
-                packet = PrepareOutboundPacket(packet, ct);
-            }
-            catch
+            ArgumentNullException.ThrowIfNull(packet);
+            if (Volatile.Read(ref _terminal) is { } terminal)
             {
                 RuntimeContext.Buffers.Return(packet);
-                throw;
+                return ValueTask.FromException(terminal.Exception);
             }
-        }
-        ValidateOutboundPacketOrReturn(packet, allowEmpty);
 
-        var completion = forceFlush
-            ? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)
-            : null;
-        var frame = CreateFrame(packet, forceFlush, completion);
-        var pump = GetOrCreatePumpOrReturn(packet);
-        var result = waitForCapacity
-            ? await pump.EnqueueAsync(frame, ct).ConfigureAwait(false)
-            : pump.TryEnqueue(frame);
-        if (result == SendEnqueueResult.Full)
-        {
-            throw SharpLinkResourceExhaustion.Create(
-                SharpLinkResourceExhaustion.SendQueueCapacity,
-                $"Session send queue exceeded its {RuntimeContext.FlowControl.MaxSendQueueBytes}-byte limit (send_queue_capacity).");
-        }
-        if (result == SendEnqueueResult.Closed)
-            throw GetTerminalException();
+            if (!allowEmpty)
+            {
+                try
+                {
+                    packet = PrepareOutboundPacket(packet, ct);
+                }
+                catch
+                {
+                    RuntimeContext.Buffers.Return(packet);
+                    throw;
+                }
+            }
+            ValidateOutboundPacketOrReturn(packet, allowEmpty);
 
-        if (completion is not null)
+            var pump = GetOrCreatePumpOrReturn(packet);
+            OwnedFrame frame;
+            if (forceFlush)
+            {
+                flushCompletion = RentFlushCompletion();
+                frame = OwnedFrame.WithDirectCompletion(
+                    packet, forceFlush: true, flushCompletion, IsProtocolProgressFrame(packet.WrittenSpan));
+            }
+            else
+            {
+                frame = CreateFrame(packet, forceFlush: false, flushCompletion: null);
+            }
+
+            SendEnqueueResult result;
+            if (waitForCapacity)
+            {
+                var enqueueTask = pump.EnqueueAsync(frame, ct);
+                if (!enqueueTask.IsCompletedSuccessfully)
+                    return AwaitSendPacketAfterEnqueueAsync(enqueueTask, flushCompletion, ct);
+                result = enqueueTask.Result;
+            }
+            else
+            {
+                result = pump.TryEnqueue(frame);
+            }
+
+            if (result != SendEnqueueResult.Accepted)
+            {
+                flushCompletion?.AbandonUnaccepted();
+                return ValueTask.FromException(CreateSendEnqueueFailure(result));
+            }
+
+            return flushCompletion is not null
+                ? flushCompletion.WaitAsync(ct)
+                : ValueTask.CompletedTask;
+        }
+        catch (Exception exception)
         {
-            try
-            {
-                await completion.Task.WaitAsync(ct).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                // The pump still owns the frame and completes this waiter during teardown.
-                // Task.WaitAsync does not observe a source fault that arrives after its own
-                // cancellation (an already-cancelled token cancels the wait without
-                // registering on the source), so observe the late fault here to keep it off
-                // the finalizer (issue #216).
-                ObserveAbandonedFlushCompletion(completion.Task);
-                throw;
-            }
+            flushCompletion?.AbandonUnaccepted();
+            return ValueTask.FromException(exception);
         }
     }
 
@@ -604,6 +579,7 @@ internal sealed partial class RpcSession
             try
             {
                 pump?.Stop();
+                InterruptCanceledPipeWrite();
                 if (pump is not null)
                     await pump.WaitForStopAsync().ConfigureAwait(false);
             }
@@ -625,6 +601,7 @@ internal sealed partial class RpcSession
         {
             TransitionProtocolPhaseToTerminal();
             DisposeSessionCancellation();
+            ClearFlushCompletionPool();
             if (cleanupException is null)
                 _stoppedTcs.TrySetResult(true);
             else

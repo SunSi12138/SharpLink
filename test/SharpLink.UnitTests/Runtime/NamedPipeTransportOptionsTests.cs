@@ -103,4 +103,36 @@ public class NamedPipeTransportOptionsTests
         await Assert.That(factory).IsNotNull();
         await Assert.That(factory!.EffectivePipeOptions.HasFlag(PipeOptions.CurrentUserOnly)).IsFalse();
     }
+
+    [Test]
+    public async Task UnixPipeSocketStreamShouldFallbackCleanlyWhenNativeDupIsUnavailable()
+    {
+        using var pipe = new AnonymousPipeServerStream(PipeDirection.Out);
+        var closeCalls = 0;
+
+        var dllNotFound = UnixPipeSocketStream.WrapOrReturnCore(
+            pipe,
+            static _ => throw new DllNotFoundException("libSystem.Native"),
+            (_, _) => closeCalls++);
+        await Assert.That(ReferenceEquals(dllNotFound, pipe)).IsTrue();
+
+        var entryPointNotFound = UnixPipeSocketStream.WrapOrReturnCore(
+            pipe,
+            static _ => throw new EntryPointNotFoundException("SystemNative_Dup"),
+            (_, _) => closeCalls++);
+        await Assert.That(ReferenceEquals(entryPointNotFound, pipe)).IsTrue();
+
+        var badImage = UnixPipeSocketStream.WrapOrReturnCore(
+            pipe,
+            static _ => throw new BadImageFormatException("bad native image"),
+            (_, _) => closeCalls++);
+        await Assert.That(ReferenceEquals(badImage, pipe)).IsTrue();
+
+        var negativeFd = UnixPipeSocketStream.WrapOrReturnCore(
+            pipe,
+            static _ => (-1, true),
+            (_, _) => closeCalls++);
+        await Assert.That(ReferenceEquals(negativeFd, pipe)).IsTrue();
+        await Assert.That(closeCalls).IsEqualTo(0);
+    }
 }

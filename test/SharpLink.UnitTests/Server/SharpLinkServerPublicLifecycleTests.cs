@@ -42,7 +42,7 @@ public sealed class SharpLinkServerPublicLifecycleTests
     {
         var server = SharpLinkServerBuilder.Create()
             .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
-            .UseTransport(new ImmediateFailureListener())
+            .UseTransport(new ImmediateFailureListener(new IOException("startup accept failed")))
             .Build();
 
         var startFailure = await CaptureFailureAsync(server.StartAsync().AsTask());
@@ -51,10 +51,31 @@ public sealed class SharpLinkServerPublicLifecycleTests
         Ensure(server.LifecycleState == SharpLinkServerLifecycleState.Faulted,
             "startup infrastructure failure must terminate the local runtime as Faulted");
 
+        var disposeFailure = await CaptureFailureAsync(server.DisposeAsync().AsTask());
+        Ensure(ReferenceEquals(startFailure, disposeFailure),
+            "disposal must propagate the original startup failure");
+
         var terminalFailure = await CaptureFailureAsync(server.WaitForShutdownAsync());
-        Ensure(terminalFailure is IOException { Message: "startup accept failed" },
-            "WaitForShutdownAsync must propagate the terminal runtime failure");
+        Ensure(ReferenceEquals(startFailure, terminalFailure),
+            "a shutdown waiter arriving after disposal must receive the original startup failure");
     }
+
+    [Test]
+    public Task FailedStartupWithoutShutdownWaiterShouldObserveTerminalNotification()
+        => TaskFaultAssert.ObservedAsync(
+            new IOException("unwatched accept failure"),
+            static async fault =>
+            {
+                var server = SharpLinkServerBuilder.Create()
+                    .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+                    .UseTransport(new ImmediateFailureListener(fault))
+                    .Build();
+
+                var start = await CaptureFailureAsync(server.StartAsync().AsTask());
+                var dispose = await CaptureFailureAsync(server.DisposeAsync().AsTask());
+                Ensure(ReferenceEquals(start, fault) && ReferenceEquals(dispose, fault),
+                    "startup and disposal must propagate the accept failure without a shutdown waiter");
+            });
 
     [Test]
     public async Task StopFromCreatedShouldCompleteShutdownWait()
@@ -253,14 +274,13 @@ public sealed class SharpLinkServerPublicLifecycleTests
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
-    private sealed class ImmediateFailureListener : IServerTransportListener
+    private sealed class ImmediateFailureListener(Exception fault) : IServerTransportListener
     {
         public System.Net.EndPoint? LocalEndPoint => null;
 
         public ValueTask<ITransportConnection> AcceptAsync(
             CancellationToken cancellationToken = default)
-            => ValueTask.FromException<ITransportConnection>(
-                new IOException("startup accept failed"));
+            => ValueTask.FromException<ITransportConnection>(fault);
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }

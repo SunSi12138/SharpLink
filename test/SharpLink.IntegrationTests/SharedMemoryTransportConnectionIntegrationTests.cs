@@ -806,19 +806,7 @@ public partial class SharedMemoryTransportConnectionIntegrationTests
 
     private static string FindAotSmokeAssembly()
     {
-        var directory = new DirectoryInfo(AppContext.BaseDirectory);
-        while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "Sharplink.slnx")))
-            directory = directory.Parent;
-        if (directory is null)
-            throw new DirectoryNotFoundException("Could not locate the SharpLink repository root.");
-        var path = Path.Combine(
-            directory.FullName,
-            "test",
-            "SharpLink.AotSmoke",
-            "bin",
-            "Release",
-            "net10.0",
-            "SharpLink.AotSmoke.dll");
+        var path = Path.Combine(BuildPaths.Output("SharpLink.AotSmoke"), "SharpLink.AotSmoke.dll");
         if (!File.Exists(path))
             throw new FileNotFoundException("The AOT smoke child assembly was not built.", path);
         return path;

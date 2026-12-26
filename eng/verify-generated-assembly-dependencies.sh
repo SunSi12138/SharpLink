@@ -6,16 +6,20 @@ CONFIGURATION="${SHARPLINK_CONFIGURATION:-Release}"
 TARGET_FRAMEWORK="${SHARPLINK_TARGET_FRAMEWORK:-net10.0}"
 SCANNER="$ROOT/test/SharpLink.GeneratedAssemblyScanner/SharpLink.GeneratedAssemblyScanner.csproj"
 
+output_dir() {
+  python3 "$ROOT/eng/build_layout.py" bin "$1" --configuration "$CONFIGURATION" --tfm "$TARGET_FRAMEWORK"
+}
+
 assemblies=(
-  "$ROOT/demo/MultiCluster.Orders.Contracts/bin/$CONFIGURATION/$TARGET_FRAMEWORK/MultiCluster.Orders.Contracts.dll"
-  "$ROOT/demo/MultiCluster.Payments.Contracts/bin/$CONFIGURATION/$TARGET_FRAMEWORK/MultiCluster.Payments.Contracts.dll"
-  "$ROOT/demo/SeparatedContracts/bin/$CONFIGURATION/$TARGET_FRAMEWORK/SeparatedContracts.dll"
-  "$ROOT/test/SharpLink.AotContracts/bin/$CONFIGURATION/$TARGET_FRAMEWORK/SharpLink.AotContracts.dll"
-  "$ROOT/test/SharpLink.AotServices/bin/$CONFIGURATION/$TARGET_FRAMEWORK/SharpLink.AotServices.dll"
-  "$ROOT/test/SharpLink.DynamicContracts/bin/$CONFIGURATION/$TARGET_FRAMEWORK/SharpLink.DynamicPlugin.Contracts.dll"
-  "$ROOT/test/SharpLink.DynamicServices/bin/$CONFIGURATION/$TARGET_FRAMEWORK/SharpLink.DynamicPlugin.Services.dll"
-  "$ROOT/test/SharpLink.ReplacementContracts/bin/$CONFIGURATION/$TARGET_FRAMEWORK/SharpLink.DynamicPlugin.Contracts.dll"
-  "$ROOT/test/SharpLink.ReplacementServices/bin/$CONFIGURATION/$TARGET_FRAMEWORK/SharpLink.DynamicPlugin.Services.dll"
+  "$(output_dir demo/MultiCluster.Orders.Contracts)/MultiCluster.Orders.Contracts.dll"
+  "$(output_dir demo/MultiCluster.Payments.Contracts)/MultiCluster.Payments.Contracts.dll"
+  "$(output_dir demo/SeparatedContracts)/SeparatedContracts.dll"
+  "$(output_dir test/SharpLink.AotContracts)/SharpLink.AotContracts.dll"
+  "$(output_dir test/SharpLink.AotServices)/SharpLink.AotServices.dll"
+  "$(output_dir test/SharpLink.DynamicContracts)/SharpLink.DynamicPlugin.Contracts.dll"
+  "$(output_dir test/SharpLink.DynamicServices)/SharpLink.DynamicPlugin.Services.dll"
+  "$(output_dir test/SharpLink.ReplacementContracts)/SharpLink.DynamicPlugin.Contracts.dll"
+  "$(output_dir test/SharpLink.ReplacementServices)/SharpLink.DynamicPlugin.Services.dll"
 )
 
 for assembly in "${assemblies[@]}"; do

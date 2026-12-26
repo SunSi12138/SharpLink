@@ -5,8 +5,10 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import runpy
 import subprocess
 
+build_dir = runpy.run_path(str(Path(__file__).resolve().parents[1] / "build_layout.py"))["build_dir"]
 BASE = "6a955b662f396074195057318dedb075f9271d85"
 OLD = "8a697c793cef5f6a12b8194f1040b13c41ed3f65"
 PRODUCT = "src/SharpLink.Client/ClientConnection.cs"
@@ -15,8 +17,8 @@ INTEGRATION = "test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj
 FIXTURE = "test/SharpLink.UnitTests/Client/ClientStreamProducerDeadlineTests.cs"
 FILTER = "/*/*/ClientStreamProducerDeadlineTests/ClientStreamTerminalShouldWaitForEnumeratorDisposal"
 FAILURE = "no clean or error stream terminal may be published while disposal is pending"
-FULL_COUNT = 2484
-INTEGRATION_COUNT = 829
+FULL_COUNT = 2551
+INTEGRATION_COUNT = 846
 HISTORICAL_RESTORE_PATCH = {
     "path": "Directory.Packages.props",
     "package": "System.Text.Json",
@@ -115,7 +117,7 @@ def main():
         save()
         run(["dotnet", "--info"], "runtime")
         run(["dotnet", "build", UNIT, "-c", "Release", "-v", "minimal"], "build-unit")
-        bin_dir = work / "test/SharpLink.UnitTests/bin/Release/net10.0"
+        bin_dir = build_dir(work, UNIT)
         receipt["binarySha256"] = {
             name: sha(bin_dir / name) for name in ("SharpLink.UnitTests.dll", "SharpLink.Client.dll")}
         save()

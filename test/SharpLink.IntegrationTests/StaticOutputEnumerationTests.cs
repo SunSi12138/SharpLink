@@ -78,9 +78,189 @@ public sealed class StaticOutputEnumerationTests
         }
     }
 
-    private static async Task RejectSecondEnumerator(IAsyncEnumerable<byte[]> stream, CancellationToken ct)
+    [Test]
+    [NotInParallel]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ExpiredDeadlineFirstMoveNextShouldReturnFaultedValueTaskWithoutSynchronousThrow(bool duplex)
     {
-        IAsyncEnumerator<byte[]> unexpected;
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = budget.Token;
+        var clock = new SharpLink.UnitTests.Runtime.ManualTimeProvider();
+        var serverBuilder = SharpLinkServerBuilder.Create();
+        serverBuilder.UseTcp(0, IPAddress.Loopback);
+        var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
+        var clientBuilder = SharpClientBuilder.Create()
+            .UseTcp(IPAddress.Loopback.ToString(), port)
+            .UseTimeProvider(clock)
+            .DisableRequestTimeout();
+
+        await using var server = serverBuilder.Build();
+        await using var client = clientBuilder.Build();
+        await server.StartAsync(ct);
+        await client.ConnectAsync(ct);
+        var proxy = client.CreateProxy<ICallShapeService>();
+        await proxy.PrepareAsync(TimeSpan.FromSeconds(5), ct);
+        var logical = (ISharpLinkClientDrainInspector)client;
+
+        var stream = duplex
+            ? proxy.Service.DuplexTimeoutNoPayloadAsync(EmptyInput())
+            : proxy.Service.ServerStreamTimeoutNoPayloadAsync();
+
+        // Advance the client clock past the method's captured timeout before starting enumeration.
+        clock.Advance(TimeSpan.FromMinutes(5));
+
+        await using var reader = stream.GetAsyncEnumerator(ct);
+        await RejectSecondEnumerator(stream, ct);
+
+        ValueTask<bool> firstMove;
+        try
+        {
+            firstMove = reader.MoveNextAsync();
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException(
+                $"First MoveNextAsync must return a faulted ValueTask instead of throwing synchronously ({ex.GetType().Name}).",
+                ex);
+        }
+
+        Ensure(firstMove.IsFaulted, "Expired deadline first MoveNextAsync must return a faulted ValueTask.");
+        var sawDeadlineExceeded = false;
+        try
+        {
+            await firstMove;
+        }
+        catch (SharpLinkException ex) when (ex.Code == SharpLinkErrorCode.DeadlineExceeded)
+        {
+            sawDeadlineExceeded = true;
+        }
+        Ensure(sawDeadlineExceeded, "Awaiting the faulted first MoveNextAsync must throw DeadlineExceeded.");
+        Ensure(logical.ActiveCallCount == 0, "Failed first MoveNextAsync must not leak logical call count.");
+
+        static async IAsyncEnumerable<int> EmptyInput()
+        {
+            await Task.Yield();
+            yield break;
+        }
+    }
+
+    [Test]
+    [NotInParallel]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task SynchronousOperationCanceledExceptionInFirstMoveNextShouldReturnCanceledValueTask(bool duplex)
+    {
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = budget.Token;
+        using var canceledCts = new CancellationTokenSource();
+        var clock = new ThrowingTimestampTimeProvider();
+        var serverBuilder = SharpLinkServerBuilder.Create();
+        serverBuilder.UseTcp(0, IPAddress.Loopback);
+        var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
+        await using var server = serverBuilder.Build();
+        await using var client = SharpClientBuilder.Create()
+            .UseTcp(IPAddress.Loopback.ToString(), port)
+            .UseTimeProvider(clock)
+            .DisableRequestTimeout()
+            .Build();
+        await server.StartAsync(ct);
+        await client.ConnectAsync(ct);
+        var proxy = client.CreateProxy<ICallShapeService>();
+        await proxy.PrepareAsync(TimeSpan.FromSeconds(5), ct);
+        var logical = (ISharpLinkClientDrainInspector)client;
+
+        var stream = duplex
+            ? proxy.Service.DuplexTimeoutNoPayloadAsync(EmptyInput())
+            : proxy.Service.ServerStreamTimeoutNoPayloadAsync();
+
+        await using var reader = stream.GetAsyncEnumerator(ct);
+        canceledCts.Cancel();
+        var canceledThrown = new OperationCanceledException("canceled-token-message", canceledCts.Token);
+        clock.ThrowOnNextTimestamp = canceledThrown;
+
+        ValueTask<bool> firstMove;
+        try
+        {
+            firstMove = reader.MoveNextAsync();
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException(
+                $"First MoveNextAsync must return a canceled ValueTask instead of throwing synchronously ({ex.GetType().Name}).",
+                ex);
+        }
+
+        Ensure(firstMove.IsCanceled && !firstMove.IsFaulted,
+            "Synchronous OperationCanceledException must produce a canceled (not faulted) ValueTask.");
+        var sawCanceled = false;
+        try
+        {
+            await firstMove;
+        }
+        catch (OperationCanceledException ex) when (ReferenceEquals(ex, canceledThrown) &&
+                                                    ex.CancellationToken == canceledCts.Token &&
+                                                    ex.Message == "canceled-token-message")
+        {
+            sawCanceled = true;
+        }
+        Ensure(sawCanceled, "Awaiting canceled ValueTask must preserve the exact OperationCanceledException instance, message, and token.");
+        Ensure(logical.ActiveCallCount == 0, "Canceled first MoveNextAsync must not leak logical call count.");
+
+        // Also verify synchronous OperationCanceledException with a live (non-canceled) token preserves
+        // IsCanceled status, exact exception instance, message, and original non-canceled token (N-05).
+        using var liveCts = new CancellationTokenSource();
+        var liveStream = duplex
+            ? proxy.Service.DuplexTimeoutNoPayloadAsync(EmptyInput())
+            : proxy.Service.ServerStreamTimeoutNoPayloadAsync();
+        await using var liveReader = liveStream.GetAsyncEnumerator(ct);
+        var liveThrown = new OperationCanceledException("live-token-message", liveCts.Token);
+        clock.ThrowOnNextTimestamp = liveThrown;
+
+        var liveMove = liveReader.MoveNextAsync();
+        Ensure(liveMove.IsCanceled && !liveMove.IsFaulted,
+            "Synchronous OperationCanceledException with live token must still produce a canceled ValueTask.");
+        var sawLive = false;
+        try
+        {
+            await liveMove;
+        }
+        catch (OperationCanceledException ex) when (ReferenceEquals(ex, liveThrown) &&
+                                                    ex.CancellationToken == liveCts.Token &&
+                                                    !ex.CancellationToken.IsCancellationRequested &&
+                                                    ex.Message == "live-token-message")
+        {
+            sawLive = true;
+        }
+        Ensure(sawLive, "Awaiting live-token OperationCanceledException must preserve original instance, message, and non-canceled token.");
+        Ensure(logical.ActiveCallCount == 0, "Live-token canceled MoveNextAsync must not leak logical call count.");
+
+        static async IAsyncEnumerable<int> EmptyInput()
+        {
+            await Task.Yield();
+            yield break;
+        }
+    }
+
+    private sealed class ThrowingTimestampTimeProvider : TimeProvider
+    {
+        internal Exception? ThrowOnNextTimestamp { get; set; }
+
+        public override long GetTimestamp()
+        {
+            var ex = ThrowOnNextTimestamp;
+            if (ex is not null)
+            {
+                ThrowOnNextTimestamp = null;
+                throw ex;
+            }
+            return base.GetTimestamp();
+        }
+    }
+
+    private static async Task RejectSecondEnumerator<T>(IAsyncEnumerable<T> stream, CancellationToken ct)
+    {
+        IAsyncEnumerator<T> unexpected;
         try { unexpected = stream.GetAsyncEnumerator(ct); }
         catch (InvalidOperationException error) when (error.Message == "A logical RPC stream can only be enumerated once.")
         {

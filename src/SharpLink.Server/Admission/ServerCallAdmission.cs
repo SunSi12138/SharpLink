@@ -16,10 +16,15 @@ internal enum ServerCallAdmissionResult : byte
 /// </summary>
 internal sealed class ServerCallAdmission
 {
+    private const int DecodeRequestPermitPoolSize = 16;
     private readonly SharpLinkServer _server;
     private ServerCallCapacityLimits _limits;
+    private ServerRequestPermit?[]? _decodeRequestPermits;
+    internal readonly CacheLinePad _padGlobalBefore = default;
     private int _globalActiveCalls;
+    internal readonly CacheLinePad _padPendingBefore = default;
     private int _pendingCallAdmissions;
+    internal readonly CacheLinePad _padPendingAfter = default;
 
     internal ServerCallAdmission(
         SharpLinkServer server,
@@ -159,6 +164,9 @@ internal sealed class ServerCallAdmission
             if (!mayDecode && reusePlainPermit && connection.TryRentPlainRequestPermit(this, out permit))
                 return ServerCallAdmissionResult.Acquired;
 
+            if (mayDecode && TryRentDecodeRequestPermit(connection, out permit))
+                return ServerCallAdmissionResult.Acquired;
+
             permit = new ServerDispatchPermit(new ServerRequestPermit(this, connection, testHooks: null, mayDecode));
             return ServerCallAdmissionResult.Acquired;
         }
@@ -166,6 +174,50 @@ internal sealed class ServerCallAdmission
         {
             ReleaseCall(connection);
             throw;
+        }
+    }
+
+    private bool TryRentDecodeRequestPermit(ServerConnectionState connection, out ServerDispatchPermit permit)
+    {
+        var pool = Volatile.Read(ref _decodeRequestPermits);
+        if (pool is null)
+        {
+            var created = new ServerRequestPermit?[DecodeRequestPermitPoolSize];
+            pool = Interlocked.CompareExchange(ref _decodeRequestPermits, created, null) ?? created;
+        }
+
+        var first = Environment.CurrentManagedThreadId;
+        for (var i = 0; i < pool.Length; i++)
+        {
+            ref var slot = ref pool[(first + i) & (DecodeRequestPermitPoolSize - 1)];
+            if (Volatile.Read(ref slot) is not null &&
+                Interlocked.Exchange(ref slot, null) is { } cached)
+            {
+                permit = cached.RentPooledDecode(connection);
+                return true;
+            }
+        }
+
+        var fresh = new ServerRequestPermit(this, connection, pooledDecode: true);
+        permit = fresh.RentPooledDecode(connection);
+        return true;
+    }
+
+    internal void TryReturnDecodeRequestPermit(ServerRequestPermit permit)
+    {
+        var pool = Volatile.Read(ref _decodeRequestPermits);
+        if (pool is null)
+            return;
+
+        var first = Environment.CurrentManagedThreadId;
+        for (var i = 0; i < pool.Length; i++)
+        {
+            ref var slot = ref pool[(first + i) & (DecodeRequestPermitPoolSize - 1)];
+            if (Volatile.Read(ref slot) is null &&
+                Interlocked.CompareExchange(ref slot, permit, null) is null)
+            {
+                return;
+            }
         }
     }
 
@@ -203,6 +255,9 @@ internal sealed class ServerCallAdmission
         if (remaining == 0 && !_server.IsRunningForCallAdmission)
             _server.TrySignalCallsDrainedForCallAdmission(connection);
     }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Explicit, Size = 64)]
+    internal struct CacheLinePad;
 }
 
 /// <summary>
@@ -219,10 +274,13 @@ internal sealed class ServerRequestPermit : IDisposable, IDispatchPermitCarrier
     private const int Disposed = 4;
 
     private readonly ServerCallAdmission _admission;
-    private readonly ServerConnectionState _connection;
+    private ServerConnectionState? _connection;
     private readonly ServerRequestPermitTestHooks? _testHooks;
     private readonly Lock? _resourceGate;
+    private readonly ServerDecodePermit? _reusableDecodePermit;
+    private readonly bool _pooledDecode;
     private ServerDecodePermit? _decodePermit;
+    private long _generation;
     private int _state = Reserved;
 
     internal ServerRequestPermit(
@@ -239,11 +297,48 @@ internal sealed class ServerRequestPermit : IDisposable, IDispatchPermitCarrier
         _testHooks = testHooks;
     }
 
+    internal ServerRequestPermit(
+        ServerCallAdmission admission,
+        ServerConnectionState connection,
+        bool pooledDecode)
+    {
+        _resourceGate = new Lock();
+        _admission = admission ?? throw new ArgumentNullException(nameof(admission));
+        _connection = connection ?? throw new ArgumentNullException(nameof(connection));
+        _reusableDecodePermit = new ServerDecodePermit(admission.ResourceGovernor, 0);
+        _pooledDecode = pooledDecode;
+        _state = Disposed;
+    }
+
+    internal ServerDispatchPermit RentPooledDecode(ServerConnectionState connection)
+    {
+        lock (_resourceGate!)
+        {
+            _connection = connection;
+            _decodePermit = null;
+            _generation++;
+            Volatile.Write(ref _state, Reserved);
+            return new ServerDispatchPermit(this, _generation);
+        }
+    }
+
     ServerDispatchPermit IDispatchPermitCarrier.AsDispatchPermit() => new(this);
 
     internal bool IsReserved => Volatile.Read(ref _state) == Reserved;
 
     internal bool IsActive => Volatile.Read(ref _state) == Active;
+
+    internal bool IsReservedForGeneration(long expectedGeneration)
+    {
+        lock (_resourceGate!)
+            return _generation == expectedGeneration && Volatile.Read(ref _state) == Reserved;
+    }
+
+    internal bool IsActiveForGeneration(long expectedGeneration)
+    {
+        lock (_resourceGate!)
+            return _generation == expectedGeneration && Volatile.Read(ref _state) == Active;
+    }
 
     internal bool TryAcquireDecodePermit(
         long retainedCompressedBytes,
@@ -264,7 +359,29 @@ internal sealed class ServerRequestPermit : IDisposable, IDispatchPermitCarrier
                 return false;
             }
 
-            if (!_admission.ResourceGovernor.TryAcquireDecode(retainedCompressedBytes, out decodePermit))
+            if (!_admission.ResourceGovernor.TryAcquireDecode(retainedCompressedBytes, _reusableDecodePermit, out decodePermit))
+                return false;
+
+            _decodePermit = decodePermit;
+            return true;
+        }
+    }
+
+    internal bool TryAcquireDecodePermit(
+        long expectedGeneration,
+        long retainedCompressedBytes,
+        out ServerDecodePermit? decodePermit)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(retainedCompressedBytes);
+        lock (_resourceGate!)
+        {
+            if (_generation != expectedGeneration || Volatile.Read(ref _state) != Reserved || _decodePermit is not null)
+            {
+                decodePermit = null;
+                return false;
+            }
+
+            if (!_admission.ResourceGovernor.TryAcquireDecode(retainedCompressedBytes, _reusableDecodePermit, out decodePermit))
                 return false;
 
             _decodePermit = decodePermit;
@@ -291,13 +408,37 @@ internal sealed class ServerRequestPermit : IDisposable, IDispatchPermitCarrier
                 return false;
             }
 
-            if (!_admission.ResourceGovernor.TryAcquireDecode(retainedPermit, out decodePermit))
+            if (!_admission.ResourceGovernor.TryAcquireDecode(retainedPermit, _reusableDecodePermit, out decodePermit))
                 return false;
 
             _decodePermit = decodePermit;
             return true;
         }
     }
+
+    internal bool TryAcquireDecodePermit(
+        long expectedGeneration,
+        ServerRetainedCompressedPermit retainedPermit,
+        out ServerDecodePermit? decodePermit)
+    {
+        ArgumentNullException.ThrowIfNull(retainedPermit);
+        lock (_resourceGate!)
+        {
+            if (_generation != expectedGeneration || Volatile.Read(ref _state) != Reserved || _decodePermit is not null)
+            {
+                decodePermit = null;
+                return false;
+            }
+
+            if (!_admission.ResourceGovernor.TryAcquireDecode(retainedPermit, _reusableDecodePermit, out decodePermit))
+                return false;
+
+            _decodePermit = decodePermit;
+            return true;
+        }
+    }
+
+    internal Action? BeforeDisposeDetachedDecodePermitForTests { get; set; }
 
     internal void ReleaseDecodeResources()
     {
@@ -307,7 +448,6 @@ internal sealed class ServerRequestPermit : IDisposable, IDispatchPermitCarrier
                 throw new InvalidOperationException("Decode resources cannot be detached after call activation.");
             return;
         }
-        ServerDecodePermit? decodePermit;
         lock (_resourceGate)
         {
             var current = Volatile.Read(ref _state);
@@ -319,40 +459,105 @@ internal sealed class ServerRequestPermit : IDisposable, IDispatchPermitCarrier
             if (current is Releasing or Disposed)
                 return;
 
-            decodePermit = _decodePermit;
+            var decodePermit = _decodePermit;
             _decodePermit = null;
+            decodePermit?.Dispose();
         }
+    }
 
-        decodePermit?.Dispose();
+    internal void ReleaseDecodeResources(long expectedGeneration)
+    {
+        lock (_resourceGate!)
+        {
+            if (_generation != expectedGeneration)
+                return;
+            var current = Volatile.Read(ref _state);
+            if (current is Activating or Active)
+            {
+                throw new InvalidOperationException(
+                    "Decode resources cannot be detached after call activation.");
+            }
+            if (current is Releasing or Disposed)
+                return;
+
+            var decodePermit = _decodePermit;
+            _decodePermit = null;
+            BeforeDisposeDetachedDecodePermitForTests?.Invoke();
+            decodePermit?.Dispose();
+        }
     }
 
     internal void TransferDecodedBytesTo(ServerCallCancellationState callState)
+        => TransferDecodedBytesToCore(expectedGeneration: 0, callState);
+
+    internal void TransferDecodedBytesTo(long expectedGeneration, ServerCallCancellationState callState)
+        => TransferDecodedBytesToCore(expectedGeneration, callState);
+
+    private void TransferDecodedBytesToCore(long expectedGeneration, ServerCallCancellationState callState)
     {
         ArgumentNullException.ThrowIfNull(callState);
         if (_resourceGate is null)
             return;
 
-        ServerDecodedBytesPermit? decodedBytesPermit;
+        ServerResourceGovernor? governor = null;
+        long decodedBytes = 0;
+        var hasDecodedBytes = false;
         lock (_resourceGate)
         {
+            if (expectedGeneration != 0 && _generation != expectedGeneration)
+                return;
             var decodePermit = _decodePermit;
             if (decodePermit is null)
                 return;
-            decodedBytesPermit = decodePermit.DetachDecodedBytesOwnership();
+            hasDecodedBytes = decodePermit.TryDetachDecodedBytes(out governor, out decodedBytes);
         }
 
-        if (decodedBytesPermit is null)
+        if (!hasDecodedBytes)
             return;
 
         try
         {
-            callState.AttachDecodedBytesPermit(decodedBytesPermit);
+            callState.AttachDecodedBytes(governor!, decodedBytes);
         }
         catch
         {
-            decodedBytesPermit.Dispose();
+            governor!.ReleaseDecodedBytes(decodedBytes);
             throw;
         }
+    }
+
+    internal void Activate(long expectedGeneration)
+    {
+        lock (_resourceGate!)
+        {
+            if (_generation != expectedGeneration)
+                throw new ObjectDisposedException(nameof(ServerRequestPermit));
+            ActivateLocked();
+        }
+    }
+
+    private void ActivateLocked()
+    {
+        var current = Volatile.Read(ref _state);
+        if (current is Releasing or Disposed)
+            throw new ObjectDisposedException(nameof(ServerRequestPermit));
+        if (current != Reserved)
+            throw new InvalidOperationException("Only a reserved call permit can be activated.");
+        if (_decodePermit is not null && !_decodePermit.IsDecodeCompleted)
+        {
+            throw new InvalidOperationException(
+                "A request with decode resources cannot be activated before decode completes.");
+        }
+
+        var observed = Interlocked.CompareExchange(ref _state, Activating, Reserved);
+        if (observed != Reserved)
+        {
+            if (observed is Releasing or Disposed)
+                throw new ObjectDisposedException(nameof(ServerRequestPermit));
+            throw new InvalidOperationException("Only a reserved call permit can be activated.");
+        }
+
+        Volatile.Write(ref _state, Active);
     }
 
     internal void Activate()
@@ -367,28 +572,61 @@ internal sealed class ServerRequestPermit : IDisposable, IDispatchPermitCarrier
             return;
         }
         lock (_resourceGate)
+            ActivateLocked();
+    }
+
+    internal void Dispose(long expectedGeneration)
+    {
+        var spinner = new SpinWait();
+        ServerConnectionState? connection;
+        while (true)
         {
-            var current = Volatile.Read(ref _state);
-            if (current is Releasing or Disposed)
-                throw new ObjectDisposedException(nameof(ServerRequestPermit));
-            if (current != Reserved)
-                throw new InvalidOperationException("Only a reserved call permit can be activated.");
-            if (_decodePermit is not null && !_decodePermit.IsDecodeCompleted)
+            lock (_resourceGate!)
             {
-                throw new InvalidOperationException(
-                    "A request with decode resources cannot be activated before decode completes.");
+                if (_generation != expectedGeneration)
+                    return;
+                var observed = Volatile.Read(ref _state);
+                if (observed == Disposed)
+                    return;
+                if (observed is not (Activating or Releasing))
+                {
+                    Volatile.Write(ref _state, Releasing);
+                    var decodePermit = _decodePermit;
+                    _decodePermit = null;
+                    connection = _connection;
+                    _connection = null;
+                    try
+                    {
+                        decodePermit?.Dispose();
+                    }
+                    catch
+                    {
+                        Volatile.Write(ref _state, Disposed);
+                        if (connection is not null)
+                            _admission.ReleaseCall(connection);
+                        throw;
+                    }
+                    break;
+                }
             }
 
-            var observed = Interlocked.CompareExchange(ref _state, Activating, Reserved);
-            if (observed != Reserved)
-            {
-                if (observed is Releasing or Disposed)
-                    throw new ObjectDisposedException(nameof(ServerRequestPermit));
-                throw new InvalidOperationException("Only a reserved call permit can be activated.");
-            }
-
-            Volatile.Write(ref _state, Active);
+            spinner.SpinOnce();
         }
+
+        var succeeded = false;
+        try
+        {
+            if (connection is not null)
+                _admission.ReleaseCall(connection);
+            succeeded = true;
+        }
+        finally
+        {
+            Volatile.Write(ref _state, Disposed);
+        }
+
+        if (succeeded && _pooledDecode && Volatile.Read(ref _generation) < long.MaxValue)
+            _admission.TryReturnDecodeRequestPermit(this);
     }
 
     public void Dispose()
@@ -457,7 +695,7 @@ internal sealed class ServerRequestPermit : IDisposable, IDispatchPermitCarrier
             }
             finally
             {
-                _admission.ReleaseCall(_connection);
+                _admission.ReleaseCall(_connection!);
             }
         }
         finally

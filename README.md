@@ -10,12 +10,12 @@ SharpLink 是一个面向 .NET 10 和 .NET 11 的高性能 RPC 框架。契约�
 
 ## 安装与 package map
 
-以下示例使用 SharpLink `3.0.0` 的 `CreateProxy` 和 `PrepareAsync`。契约、客户端和服务端请使用同一版本的 SDK 和运行时。
+以下示例使用 SharpLink `3.1.0` 的 `CreateProxy` 和 `PrepareAsync`。契约、客户端和服务端请使用同一版本的 SDK 和运行时。
 
-- **正式包**：`3.0.0` 正式发布后，可直接从 NuGet.org 安装，命令见下方 Quick Start。
-- **源码或候选包**：仓库内可使用项目引用；独立项目请配置同一次构建产物所在的本地 NuGet 源，并将命令中的 `3.0.0` 换成该批包的实际版本。
+- 从 NuGet.org 安装正式包的命令见下方 Quick Start。
+- 在仓库内可以使用项目引用。独立项目测试候选包时，使用同一次构建的本地 NuGet 源，并把 `3.1.0` 换成实际版本。
 
-仍在使用 2.0.3？请看 [2.0.3 示例](https://github.com/SunSi12138/SharpLink/blob/v2.0.3/README.md)。升级请看 [3.0 迁移指南](https://github.com/SunSi12138/SharpLink/blob/main/doc/migration.md)。
+仍在使用 2.0.3？请看 [2.0.3 示例](https://github.com/SunSi12138/SharpLink/blob/v2.0.3/README.md)。升级请看 [3.x 迁移指南](https://github.com/SunSi12138/SharpLink/blob/main/doc/migration.md)。
 
 | Project role | Install | Why |
 | --- | --- | --- |
@@ -40,15 +40,15 @@ dotnet new classlib -n QuickStart.Contracts -f net10.0
 dotnet new console -n QuickStart.Server -f net10.0
 dotnet new console -n QuickStart.Client -f net10.0
 
-dotnet add QuickStart.Contracts package SharpLink.Sdk --version 3.0.0
+dotnet add QuickStart.Contracts package SharpLink.Sdk --version 3.1.0
 
 dotnet add QuickStart.Server reference QuickStart.Contracts/QuickStart.Contracts.csproj
-dotnet add QuickStart.Server package SharpLink.Sdk --version 3.0.0
-dotnet add QuickStart.Server package SharpLink.Server --version 3.0.0
+dotnet add QuickStart.Server package SharpLink.Sdk --version 3.1.0
+dotnet add QuickStart.Server package SharpLink.Server --version 3.1.0
 
 dotnet add QuickStart.Client reference QuickStart.Contracts/QuickStart.Contracts.csproj
-dotnet add QuickStart.Client package SharpLink.Sdk --version 3.0.0
-dotnet add QuickStart.Client package SharpLink.Client --version 3.0.0
+dotnet add QuickStart.Client package SharpLink.Sdk --version 3.1.0
+dotnet add QuickStart.Client package SharpLink.Client --version 3.1.0
 ```
 
 ### 1. Contracts

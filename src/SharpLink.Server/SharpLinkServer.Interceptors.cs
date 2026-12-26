@@ -89,6 +89,7 @@ internal sealed partial class SharpLinkServer
             ? session.StreamManager.CaptureInputStreamDrain(requestId, methodDescriptor.ClientStreamCount)
             : default;
 
+        var invocationTracked = false;
         try
         {
             if (registration.TryGetAdmittedDynamicSingleton(
@@ -96,6 +97,7 @@ internal sealed partial class SharpLinkServer
                     requestId,
                     out var dynamicSingleton, context))
             {
+                invocationTracked = true;
                 var invocation = InvokeServiceTrackedAsync(
                     execute,
                     dynamicSingleton,
@@ -114,8 +116,13 @@ internal sealed partial class SharpLinkServer
         }
         catch (Exception exception)
         {
-            var failedTelemetry = StartServerTelemetryCall(methodDescriptor, requestId, invocationMethod.MetricIdentity);
-            failedTelemetry.Complete(exception);
+            // Acquisition has no scope. Once entered, the tracked invocation completes
+            // its own scope even for a synchronous fault. Both paths still drain input.
+            if (!invocationTracked)
+            {
+                var failedTelemetry = StartServerTelemetryCall(methodDescriptor, requestId, invocationMethod.MetricIdentity);
+                failedTelemetry.Complete(exception);
+            }
             var failed = ValueTask.FromException(exception);
             if (!inputDrain.IsEmpty)
                 return CompleteDynamicOneWayInputAsync(failed, default, inputDrain);
@@ -295,6 +302,12 @@ internal sealed partial class SharpLinkServer
         deferredMetrics = default;
         var methodDescriptor = method.Descriptor;
         var telemetry = StartServerTelemetryCall(method.Descriptor, requestId, method.MetricIdentity);
+        // When metrics handoff is allowed and no Activity needs immediate context-bound
+        // disposal, hand off the scope upfront so a synchronous handler exception unwinds
+        // straight to ContinueRpcDispatchCore without an intermediate catch/rethrow frame.
+        var deferMetricFailure = allowMetricsHandoff && telemetry.IsEnabled && !telemetry.HasActivity;
+        if (deferMetricFailure)
+            deferredMetrics = telemetry;
         try
         {
             var inputOwner = methodDescriptor.Kind is RpcMethodKind.ClientStreaming or RpcMethodKind.DuplexStreaming
@@ -319,8 +332,16 @@ internal sealed partial class SharpLinkServer
                 return invocation;
             if (invocation.IsCompletedSuccessfully)
             {
+                deferredMetrics = default;
                 telemetry.Complete();
                 return invocation;
+            }
+            if (invocation.IsCompleted)
+            {
+                invocation.GetAwaiter().GetResult();
+                deferredMetrics = default;
+                telemetry.Complete();
+                return ValueTask.CompletedTask;
             }
             // The static payload owner observes GetResult and closes telemetry before response
             // arbitration. Only the original, unmodified ambient can carry a sampled Activity.
@@ -334,15 +355,17 @@ internal sealed partial class SharpLinkServer
                 deferredMetrics = telemetry;
                 return invocation;
             }
+            deferredMetrics = default;
             return ObserveServerCallAsync(invocation, telemetry);
         }
-        catch (Exception exception)
+        catch (Exception exception) when (!deferMetricFailure)
         {
-            telemetry.Complete(exception);
+            telemetry.CompleteSynchronousServerFailure(exception);
             throw;
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private static async ValueTask FinishGeneratedInputInvocationAsync(
         ValueTask invocation, ServerGeneratedBridge inputOwner, long requestId)
     {
@@ -638,6 +661,33 @@ internal sealed partial class SharpLinkServer
 
     private SharpLinkException MapServiceException(
         Exception exception,
+        SharpLinkCallContextSnapshot? callContext,
+        ServerConnectionState connection,
+        RpcDeadline deadline,
+        SharpLinkMetadata? metadata,
+        RpcSession session,
+        RpcMethodDescriptor method,
+        long requestId,
+        CancellationToken cancellationToken)
+    {
+        if (callContext is null && _exceptionMapper is DefaultRpcExceptionMapper defaultMapper)
+        {
+            // Even the default mapper can enter application code through Exception.Message.
+            try { return defaultMapper.MapWithoutContext(exception); }
+            catch (Exception mapperException) { return MappingFailure(exception, mapperException); }
+        }
+
+        return MapServiceException(
+            exception,
+            callContext ?? connection.GetCallContextSnapshot(deadline, metadata),
+            session,
+            method,
+            requestId,
+            cancellationToken);
+    }
+
+    private SharpLinkException MapServiceException(
+        Exception exception,
         SharpLinkCallContextSnapshot callContext,
         RpcSession session,
         RpcMethodDescriptor method,
@@ -671,13 +721,15 @@ internal sealed partial class SharpLinkServer
         }
         catch (Exception mapperException)
         {
-            LogRpcDispatchUnhandledException(_logger, mapperException);
             context.ErrorCode = SharpLinkErrorCode.Internal;
-            return new SharpLinkException(
-                SharpLinkErrorCode.Internal,
-                "Internal service error.",
-                exception);
+            return MappingFailure(exception, mapperException);
         }
+    }
+
+    private SharpLinkException MappingFailure(Exception exception, Exception mapperException)
+    {
+        LogRpcDispatchUnhandledException(_logger, mapperException);
+        return new SharpLinkException(SharpLinkErrorCode.Internal, "Internal service error.", exception);
     }
 
     internal SharpLinkException MapStreamServiceException(

@@ -1,6 +1,6 @@
 namespace SharpLink.IntegrationTests;
 
-public class InterceptorIntegrationTests
+public partial class InterceptorIntegrationTests
 {
     [Test]
     public async Task ClientAndServerInterceptorsShouldObserveGeneratedContext()
@@ -1152,8 +1152,14 @@ public sealed class InterceptorTestService : IInterceptorTestService
 
     public ValueTask<int> DescribeNumberAsync(int value) => ValueTask.FromResult(value + 1);
 
+    internal Exception? UnaryFailure { get; init; }
+    internal bool ReturnFaultedTask { get; init; }
+
     public ValueTask<int> FailAsync()
-        => throw new InvalidOperationException("secret-service-detail");
+    {
+        var failure = UnaryFailure ?? new InvalidOperationException("secret-service-detail");
+        return ReturnFaultedTask ? ValueTask.FromException<int>(failure) : throw failure;
+    }
 
     public ValueTask<int> FailMappedAsync()
         => throw new SharpLinkException(

@@ -103,11 +103,8 @@ internal sealed partial class SharpLinkClient
         var clock = _runtimeContext.TimeProvider;
         var context = new SharpLinkUnaryCallContext(method,
             new SharpLinkCallContextValue(null, null, control.Metadata, control.Deadline, clock), cancellationToken);
-        var bridgeTimedTerminal = !deadlineEnforcedOutside && control.Deadline.HasValue &&
-            method.Kind == RpcMethodKind.Unary && method.HasResponsePayload &&
-            CanUseTypedOwner<TRequest, TResponse>(control.Deadline, clock, cancellationToken, lifetime);
         var terminal = new UnaryTerminal<TRequest, TResponse>(
-            this, method, requestCodec, responseCodec, control, cancellationToken, bridgeTimedTerminal);
+            this, method, requestCodec, responseCodec, control, cancellationToken);
         ValueTask<TResponse> physical;
         try
         {
@@ -141,18 +138,11 @@ internal sealed partial class SharpLinkClient
 
     private readonly struct UnaryTerminal<TRequest, TResponse>(SharpLinkClient client, RpcMethodDescriptor method,
         IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec, ResolvedCallControl control,
-        CancellationToken cancellationToken, bool bridgeTimedTerminal) : IRpcGeneratedUnaryTerminal<TRequest, TResponse>
+        CancellationToken cancellationToken) : IRpcGeneratedUnaryTerminal<TRequest, TResponse>
     {
         public ValueTask<TResponse> InvokeAsync(TRequest request)
-        {
-            var pending = client.InvokeUnaryWithOptionalRetryAsync(
+            => client.InvokeUnaryWithOptionalRetryAsync(
                 method, request, requestCodec, responseCodec, control, cancellationToken);
-            // Only adapt physical completion. Timed stages still own distinct receipts
-            // and retain their existing progress checks and response transformations.
-            return bridgeTimedTerminal && !pending.IsCompleted
-                ? UnaryTerminalObservation.AwaitPooledTerminalAsync(pending)
-                : pending;
-        }
     }
 
     private static async ValueTask<TResponse> ValidateTypedUnaryResponseAsync<TResponse>(ValueTask<TResponse> pending)

@@ -95,6 +95,20 @@ internal sealed class ManualTimeProvider : TimeProvider
         }
     }
 
+    internal bool HasActiveTimerAt(long dueTimestamp)
+    {
+        lock (_gate)
+        {
+            for (var index = 0; index < _timers.Count; index++)
+            {
+                var timer = _timers[index];
+                if (!timer.IsDisposed && timer.NextTimestamp == dueTimestamp)
+                    return true;
+            }
+            return false;
+        }
+    }
+
     internal Task WaitForTimersDrainedAsync()
     {
         lock (_gate)

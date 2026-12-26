@@ -576,6 +576,36 @@ public sealed class FrameworkTaskSupervisorTests
         return exception.InnerException is { } inner && ContainsException(inner, predicate);
     }
 
+    [Test]
+    public async Task RepeatedPendingTaskTrackingReusesPooledRegistrationsAndDrainsCleanly()
+    {
+        var supervisor = new FrameworkTaskSupervisor();
+        const int rounds = 64;
+        for (var i = 0; i < rounds; i++)
+        {
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            supervisor.Track(gate.Task, "pooled-op", TaskObservationMode.ExternallyObserved, static _ => true);
+            gate.SetResult();
+            await gate.Task;
+        }
+
+        // Verify a burst exceeding the 16-slot registration pool still completes and drains cleanly.
+        var burst = new TaskCompletionSource[24];
+        for (var i = 0; i < burst.Length; i++)
+        {
+            burst[i] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            supervisor.Track(burst[i].Task, "burst-op", TaskObservationMode.ExternallyObserved, static _ => true);
+        }
+        for (var i = 0; i < burst.Length; i++)
+            burst[i].SetResult();
+
+        supervisor.Seal();
+        await supervisor.DrainAsync();
+        var snapshot = supervisor.CaptureSnapshot();
+        Ensure(snapshot.IsDrained && snapshot.ActiveTasks == 0 && snapshot.TotalTracked == rounds + burst.Length,
+            "pooled registrations must drain all tracked tasks without losing accounting");
+    }
+
     private static void Ensure(bool condition, string message)
     {
         if (!condition)

@@ -360,6 +360,38 @@ internal sealed partial class SharpLinkClient
 
         private void Complete(Exception? exception = null)
         {
+            if (_scope.HasActivity)
+            {
+                CompleteIsolatedAsync(exception).GetAwaiter().GetResult();
+                return;
+            }
+            CompleteCore(exception);
+        }
+
+        private void CompleteAbandoned()
+        {
+            if (_scope.HasActivity)
+            {
+                CompleteAbandonedIsolatedAsync().GetAwaiter().GetResult();
+                return;
+            }
+            CompleteAbandonedCore();
+        }
+
+        // Activity.Stop() unconditionally restores the activity's saved Parent into Activity.Current,
+        // which would overwrite an unrelated ambient Activity (Q -> P) on synchronous EOF or Dispose.
+        // Isolating stop inside a synchronous async ValueTask scopes that mutation to a copy-on-write
+        // ExecutionContext with zero heap allocation.
+#pragma warning disable CS1998 // Deliberately synchronous async-method boundary for ExecutionContext isolation.
+        private async ValueTask CompleteIsolatedAsync(Exception? exception)
+            => CompleteCore(exception);
+
+        private async ValueTask CompleteAbandonedIsolatedAsync()
+            => CompleteAbandonedCore();
+#pragma warning restore CS1998
+
+        private void CompleteCore(Exception? exception)
+        {
             try
             {
                 if (Interlocked.Exchange(ref _terminalObserved, 1) == 0)
@@ -368,7 +400,7 @@ internal sealed partial class SharpLinkClient
             finally { ReleaseLogicalCall(); }
         }
 
-        private void CompleteAbandoned()
+        private void CompleteAbandonedCore()
         {
             if (Interlocked.Exchange(ref _terminalObserved, 1) != 0)
                 return;

@@ -1,0 +1,51 @@
+name: Central build layout
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - '.github/workflows/build-layout.yml'
+      - 'Directory.Build.props'
+      - 'test/Directory.Build.props'
+      - 'test/Shared/BuildPaths.cs'
+      - 'src/SharpLink.Sdk/SharpLink.Sdk.csproj'
+      - 'test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj'
+      - 'eng/build_layout.py'
+      - 'eng/verify-build-layout.sh'
+      - 'eng/tests/test_build_layout.py'
+
+jobs:
+  trial:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      TUNIT_MAX_PARALLEL_TESTS: '8'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-dotnet
+      - name: Verify path resolution and cleanup boundaries
+        run: python3 eng/tests/test_build_layout.py
+      - name: Exercise external outputs
+        run: bash eng/verify-build-layout.sh "$RUNNER_TEMP/layout-evidence"
+      - name: Run historical control and current unit and integration suites
+        run: |
+          export SharpLinkBuildRoot
+          SharpLinkBuildRoot="$(python3 eng/build_layout.py init --parent "$RUNNER_TEMP")"
+          for arm in old current; do
+            python3 eng/client-stream-disposal-regression/run.py --arm "$arm" --out "$RUNNER_TEMP/layout-evidence/$arm"
+          done
+      - name: Retain timings, binaries, receipts and test reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-layout-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/layout-evidence
+          if-no-files-found: error
+          retention-days: 7

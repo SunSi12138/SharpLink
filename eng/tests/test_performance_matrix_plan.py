@@ -277,10 +277,28 @@ class FullMatrixPlanTests(unittest.TestCase):
             args = SimpleNamespace(root=root, output=root / "evidence/provenance.json", binary=binary,
                                    runtime="jit", project="SharpLink.LoadTest")
             clean_git = lambda root, *args: SHA if args[0] == "rev-parse" else ""
+
+            def command_output(command, **kwargs):
+                if command[:2] == ["dotnet", "msbuild"]:
+                    self.assertEqual(root.resolve(), kwargs["cwd"])
+                    self.assertIn("test/SharpLink.LoadTest/SharpLink.LoadTest.csproj", command)
+                    self.assertIn("-p:Configuration=Release", command)
+                    self.assertIn("-getProperty:TargetPath", command)
+                    return str(binary) + "\n"
+                return "fixture toolchain and cpu"
+
             with patch.object(matrix, "git", side_effect=clean_git), \
-                    patch.object(matrix.subprocess, "check_output", return_value="fixture toolchain and cpu"), \
+                    patch.object(matrix.subprocess, "check_output", side_effect=command_output), \
                     patch.object(matrix.platform, "platform", return_value="fixture OS"), \
                     patch.dict(os.environ, {"SHARPLINK_COMMIT": SHA}):
+                stale = root / "stale" / binary.name
+                stale.parent.mkdir()
+                stale.write_bytes(b"stale assembly")
+                args.binary = stale
+                with self.assertRaisesRegex(ValueError, "TargetPath"):
+                    matrix.capture(args)
+                self.assertFalse(args.output.parent.exists())
+                args.binary = binary
                 matrix.capture(args)
             captured = matrix.read_json(args.output)
             self.assertEqual(SHA, captured["sourceCommit"])

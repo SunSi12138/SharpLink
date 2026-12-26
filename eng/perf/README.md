@@ -6,7 +6,9 @@ Issue #251 adds a hard managed-allocation regression gate for a small set of ste
 
 - `rpc-add-sharedmemory-c1`: tiny unary RPC, one in-flight worker.
 - `rpc-add-sharedmemory-c8`: the same RPC with eight concurrent workers on the steady-state client/session path.
-- `rpc-oneway-sharedmemory-c1`: tiny OneWay send path, with the receiver's current asynchronous read pending before each send.
+- `rpc-oneway-sharedmemory-c1`: end-to-end string-payload OneWay path (`PublishEventAsync(int, long, string)`, includes server-side string decode), with the receiver's current asynchronous read pending before each send.
+- `rpc-oneway-numeric-sharedmemory-c1`: pure-numeric OneWay transport/runtime path (`PublishNumericEventAsync(int, long)`, no payload string decode), with the receiver's current asynchronous read pending before each send.
+- `rpc-add-namedpipe-c1`: tiny unary RPC over NamedPipe, one in-flight worker.
 - `send-pump-idle-wake-balanced`: enqueue -> idle send-pump wake -> force-flush -> drain cycle.
 
 Every case uses at least five independent samples. A sample is normalized only when every requested operation completes successfully. The gate checks both the median B/op and the min/max spread; missing/malformed budgets, runtime-major mismatch, unstable samples, empty filters, non-Release builds, and operation failures all fail closed. JSON is written on both pass and failure.
@@ -52,7 +54,7 @@ Run the same negative control as CI:
 bash ./eng/run-allocation-negative-control.sh
 ```
 
-It injects 2,048 B per `rpc-add-sharedmemory-c1` operation, more than the unchanged 1,450 B/op
+It injects 2,048 B per `rpc-add-sharedmemory-c1` operation, well above the tightened 200 B/op
 budget even if the uninstrumented path's allocations fall to zero. The script succeeds only when the
 harness exits with its failure status and a fresh, single-case report shows a median over the
 checked-in budget with a complete, stable sample set. A crash or inconclusive measurement does not

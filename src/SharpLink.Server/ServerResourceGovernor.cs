@@ -121,6 +121,12 @@ internal sealed class ServerResourceGovernor
     internal bool TryAcquireDecode(
         long retainedCompressedBytes,
         out ServerDecodePermit? permit)
+        => TryAcquireDecode(retainedCompressedBytes, reusable: null, out permit);
+
+    internal bool TryAcquireDecode(
+        long retainedCompressedBytes,
+        ServerDecodePermit? reusable,
+        out ServerDecodePermit? permit)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(retainedCompressedBytes);
 
@@ -142,7 +148,15 @@ internal sealed class ServerResourceGovernor
 
         try
         {
-            permit = new ServerDecodePermit(this, retainedCompressedBytes);
+            if (reusable is not null)
+            {
+                reusable.Reset(this, retainedCompressedBytes);
+                permit = reusable;
+            }
+            else
+            {
+                permit = new ServerDecodePermit(this, retainedCompressedBytes);
+            }
             return true;
         }
         catch
@@ -154,6 +168,12 @@ internal sealed class ServerResourceGovernor
 
     internal bool TryAcquireDecode(
         ServerRetainedCompressedPermit retainedPermit,
+        out ServerDecodePermit? permit)
+        => TryAcquireDecode(retainedPermit, reusable: null, out permit);
+
+    internal bool TryAcquireDecode(
+        ServerRetainedCompressedPermit retainedPermit,
+        ServerDecodePermit? reusable,
         out ServerDecodePermit? permit)
     {
         ArgumentNullException.ThrowIfNull(retainedPermit);
@@ -173,7 +193,15 @@ internal sealed class ServerResourceGovernor
 
         try
         {
-            permit = new ServerDecodePermit(this, retainedCompressedBytes);
+            if (reusable is not null)
+            {
+                reusable.Reset(this, retainedCompressedBytes);
+                permit = reusable;
+            }
+            else
+            {
+                permit = new ServerDecodePermit(this, retainedCompressedBytes);
+            }
             return true;
         }
         catch
@@ -353,8 +381,8 @@ internal sealed class ServerDecodedBytesPermit : IDisposable
 /// </summary>
 internal sealed class ServerDecodePermit : IDisposable
 {
-    private readonly ServerResourceGovernor _governor;
-    private readonly long _retainedCompressedBytes;
+    private ServerResourceGovernor _governor;
+    private long _retainedCompressedBytes;
     private readonly Lock _gate = new();
     private long _decodedBytes;
     private bool _decodeCompleted;
@@ -366,6 +394,18 @@ internal sealed class ServerDecodePermit : IDisposable
     {
         _governor = governor;
         _retainedCompressedBytes = retainedCompressedBytes;
+    }
+
+    internal void Reset(ServerResourceGovernor governor, long retainedCompressedBytes)
+    {
+        lock (_gate)
+        {
+            _governor = governor;
+            _retainedCompressedBytes = retainedCompressedBytes;
+            _decodedBytes = 0;
+            _decodeCompleted = false;
+            _disposed = false;
+        }
     }
 
     internal bool IsDecodeCompleted
@@ -418,6 +458,13 @@ internal sealed class ServerDecodePermit : IDisposable
 
     internal ServerDecodedBytesPermit? DetachDecodedBytesOwnership()
     {
+        if (!TryDetachDecodedBytes(out var governor, out var decodedBytes))
+            return null;
+        return new ServerDecodedBytesPermit(governor!, decodedBytes);
+    }
+
+    internal bool TryDetachDecodedBytes(out ServerResourceGovernor? governor, out long decodedBytes)
+    {
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -427,11 +474,16 @@ internal sealed class ServerDecodePermit : IDisposable
                     "Decoded-byte ownership cannot move before provider decode completes.");
             }
             if (_decodedBytes == 0)
-                return null;
+            {
+                governor = null;
+                decodedBytes = 0;
+                return false;
+            }
 
-            var decodedBytesPermit = new ServerDecodedBytesPermit(_governor, _decodedBytes);
+            governor = _governor;
+            decodedBytes = _decodedBytes;
             _decodedBytes = 0;
-            return decodedBytesPermit;
+            return true;
         }
     }
 

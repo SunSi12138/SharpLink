@@ -24,6 +24,8 @@ internal static class AllocationGateRunner
         new("rpc-add-sharedmemory-c1", 1, 512, 4_000, CaseKind.Add),
         new("rpc-add-sharedmemory-c8", 8, 512, 4_096, CaseKind.Add),
         new("rpc-oneway-sharedmemory-c1", 1, 512, 4_000, CaseKind.OneWay),
+        new("rpc-oneway-numeric-sharedmemory-c1", 1, 512, 4_000, CaseKind.OneWayNumeric),
+        new("rpc-add-namedpipe-c1", 1, 512, 4_000, CaseKind.NamedPipeAdd),
         new("send-pump-idle-wake-balanced", 1, 256, 2_000, CaseKind.SendPumpIdleWake)
     ];
 
@@ -50,11 +52,25 @@ internal static class AllocationGateRunner
                 ValidateBudget(definition.Name, budget);
             }
 
-            var rpcCases = selected.Where(static item => item.Kind != CaseKind.SendPumpIdleWake).ToArray();
+            var rpcCases = selected.Where(static item => item.Kind is CaseKind.Add or CaseKind.OneWay or CaseKind.OneWayNumeric).ToArray();
             if (rpcCases.Length > 0)
             {
                 await using var environment = await BenchmarkEnvironment.CreateSharedMemoryAsync(observeServerReadWaits: true).ConfigureAwait(false);
                 foreach (var definition in rpcCases)
+                {
+                    report.Cases.Add(await RunRpcCaseAsync(
+                        definition,
+                        budgets.Cases[definition.Name],
+                        environment,
+                        options.InjectedBytesPerOperation).ConfigureAwait(false));
+                }
+            }
+
+            var namedPipeCases = selected.Where(static item => item.Kind == CaseKind.NamedPipeAdd).ToArray();
+            if (namedPipeCases.Length > 0)
+            {
+                await using var environment = await BenchmarkEnvironment.CreateNamedPipeAsync().ConfigureAwait(false);
+                foreach (var definition in namedPipeCases)
                 {
                     report.Cases.Add(await RunRpcCaseAsync(
                         definition,
@@ -138,9 +154,20 @@ internal static class AllocationGateRunner
         int injectedBytesPerOperation)
     {
         Func<ValueTask> operation;
-        if (definition.Kind == CaseKind.Add)
+        if (definition.Kind is CaseKind.Add or CaseKind.NamedPipeAdd)
         {
             operation = () => AddOnceAsync(environment.Rpc);
+        }
+        else if (definition.Kind == CaseKind.OneWayNumeric)
+        {
+            var nextPublished = environment.LocalService.PublishedCount;
+            operation = async () =>
+            {
+                WaitUntilReceiveIsPending(environment);
+                var target = Interlocked.Increment(ref nextPublished);
+                await environment.Rpc.PublishNumericEventAsync(7, 11).ConfigureAwait(false);
+                WaitUntilPublished(environment.LocalService, target);
+            };
         }
         else
         {
@@ -563,7 +590,7 @@ internal static class AllocationGateRunner
         }
     }
 
-    private enum CaseKind { Add, OneWay, SendPumpIdleWake }
+    private enum CaseKind { Add, OneWay, OneWayNumeric, NamedPipeAdd, SendPumpIdleWake }
 
     private sealed record CaseDefinition(
         string Name,

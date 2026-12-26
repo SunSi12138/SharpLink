@@ -16,6 +16,12 @@ internal readonly struct ServerDispatchPermit : IDispatchPermitCarrier
         _generation = 0;
     }
 
+    internal ServerDispatchPermit(ServerRequestPermit permit, long generation)
+    {
+        _owner = permit;
+        _generation = generation;
+    }
+
     internal ServerDispatchPermit(ServerConnectionState connection, long generation)
     {
         _owner = connection;
@@ -28,16 +34,22 @@ internal readonly struct ServerDispatchPermit : IDispatchPermitCarrier
 
     internal bool IsReserved => _generation == 0
         ? ((ServerRequestPermit)_owner).IsReserved
-        : ((ServerConnectionState)_owner).IsPlainRequestPermitReserved(_generation);
+        : _owner is ServerRequestPermit pooled
+            ? pooled.IsReservedForGeneration(_generation)
+            : ((ServerConnectionState)_owner).IsPlainRequestPermitReserved(_generation);
 
     internal bool IsActive => _generation == 0
         ? ((ServerRequestPermit)_owner).IsActive
-        : ((ServerConnectionState)_owner).IsPlainRequestPermitActive(_generation);
+        : _owner is ServerRequestPermit pooled
+            ? pooled.IsActiveForGeneration(_generation)
+            : ((ServerConnectionState)_owner).IsPlainRequestPermitActive(_generation);
 
     internal void Activate()
     {
         if (_generation == 0)
             ((ServerRequestPermit)_owner).Activate();
+        else if (_owner is ServerRequestPermit pooled)
+            pooled.Activate(_generation);
         else
             ((ServerConnectionState)_owner).ActivatePlainRequestPermit(_generation);
     }
@@ -46,6 +58,8 @@ internal readonly struct ServerDispatchPermit : IDispatchPermitCarrier
     {
         if (_generation == 0)
             return ((ServerRequestPermit)_owner).TryAcquireDecodePermit(retainedCompressedBytes, out decodePermit);
+        if (_owner is ServerRequestPermit pooled)
+            return pooled.TryAcquireDecodePermit(_generation, retainedCompressedBytes, out decodePermit);
         ArgumentOutOfRangeException.ThrowIfNegative(retainedCompressedBytes);
         decodePermit = null;
         return false;
@@ -55,6 +69,8 @@ internal readonly struct ServerDispatchPermit : IDispatchPermitCarrier
     {
         if (_generation == 0)
             return ((ServerRequestPermit)_owner).TryAcquireDecodePermit(retainedPermit, out decodePermit);
+        if (_owner is ServerRequestPermit pooled)
+            return pooled.TryAcquireDecodePermit(_generation, retainedPermit, out decodePermit);
         ArgumentNullException.ThrowIfNull(retainedPermit);
         decodePermit = null;
         return false;
@@ -64,6 +80,8 @@ internal readonly struct ServerDispatchPermit : IDispatchPermitCarrier
     {
         if (_generation == 0)
             ((ServerRequestPermit)_owner).ReleaseDecodeResources();
+        else if (_owner is ServerRequestPermit pooled)
+            pooled.ReleaseDecodeResources(_generation);
         else if (IsActive)
             throw new InvalidOperationException("Decode resources cannot be detached after call activation.");
     }
@@ -72,6 +90,8 @@ internal readonly struct ServerDispatchPermit : IDispatchPermitCarrier
     {
         if (_generation == 0)
             ((ServerRequestPermit)_owner).TransferDecodedBytesTo(callState);
+        else if (_owner is ServerRequestPermit pooled)
+            pooled.TransferDecodedBytesTo(_generation, callState);
         else
             ArgumentNullException.ThrowIfNull(callState);
     }
@@ -80,6 +100,8 @@ internal readonly struct ServerDispatchPermit : IDispatchPermitCarrier
     {
         if (_generation == 0)
             ((ServerRequestPermit)_owner).Dispose();
+        else if (_owner is ServerRequestPermit pooled)
+            pooled.Dispose(_generation);
         else
             ((ServerConnectionState)_owner).ReleasePlainRequestPermit(_generation);
     }

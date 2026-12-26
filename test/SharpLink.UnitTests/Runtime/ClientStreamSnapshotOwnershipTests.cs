@@ -193,12 +193,7 @@ public class ClientStreamSnapshotOwnershipTests
     }
 
     private static int CountPoolCopies(SharpLinkBufferWriterPool pool, IRpcByteBufferWriter writer)
-    {
-        var field = typeof(SharpLinkBufferWriterPool).GetField("_pool", BindingFlags.Instance | BindingFlags.NonPublic)
-            ?? throw new InvalidOperationException("Writer pool storage was not found.");
-        return ((ConcurrentQueue<PooledByteBufferWriter>)field.GetValue(pool)!)
-            .Count(candidate => ReferenceEquals(candidate, writer));
-    }
+        => pool.CountRetainedCopiesForTests(writer);
 
     private static bool IsInactive(IRpcByteBufferWriter? writer)
     {

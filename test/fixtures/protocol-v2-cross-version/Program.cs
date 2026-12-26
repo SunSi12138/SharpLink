@@ -1,6 +1,5 @@
 using System.Net;
 using System.Net.Sockets;
-using System.Runtime.Loader;
 using SharpLink.Abstractions;
 using SharpLink.Client;
 using SharpLink.Sdk;
@@ -12,26 +11,6 @@ public static class Program
 {
     public static async Task<int> Main(string[] args)
     {
-#if !SHARPLINK_BASELINE
-        if (args.Length == 2 && args[0] == "abi")
-        {
-            var loader = new AssemblyLoadContext("baseline", isCollectible: true);
-            try
-            {
-                var assembly = loader.LoadFromAssemblyPath(Path.GetFullPath(args[1]));
-                await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
-                    .UseTcp(IPAddress.Loopback.ToString(), 1).Build();
-                var registration = client.RegisterAssembly(assembly);
-                Console.WriteLine($"ABI {registration.Error?.Code}: {registration.Error?.Message}");
-                return !registration.Succeeded &&
-                    registration.Error?.Code == SharpLinkAssemblyRegistrationErrorCode.IncompatibleManifest ? 0 : 3;
-            }
-            finally
-            {
-                loader.Unload();
-            }
-        }
-#endif
         if (args.Length == 1 && args[0] is "server" or "reject-server")
             return await RunServerAsync(args[0] == "reject-server").ConfigureAwait(false);
         if (args.Length == 2 &&
@@ -41,7 +20,7 @@ public static class Program
             return await RunClientAsync(port).ConfigureAwait(false);
         }
 
-        Console.Error.WriteLine("Usage: <server | reject-server | client PORT | abi BASELINE_DLL>");
+        Console.Error.WriteLine("Usage: <server | reject-server | client PORT>");
         return 2;
     }
 

@@ -13,19 +13,20 @@ import os
 from pathlib import Path
 import re
 import shutil
+import runpy
 import subprocess
 import time
 import traceback
 
+build_dir = runpy.run_path(str(Path(__file__).resolve().parents[1] / "build_layout.py"))["build_dir"]
 BASELINE = "fbaf3e40a1d36133846f101bf1aacfbec6ec4a3d"
 COUPLED = "3c95d436fcfc7dd0f95b3853cf0b3d69e21957c3"
 PROJECT = "test/SharpLink.UnitTests/SharpLink.UnitTests.csproj"
 FIXTURE = "test/SharpLink.UnitTests/Hosting/HostingBuilderRegistrationTests.cs"
-BIN = "test/SharpLink.UnitTests/bin/Release/net10.0"
 CORE_FILTER = "/*/*/HostingBuilderRegistrationTests/Repeated*"
 HEALTH_FILTER = "/*/*/HostingBuilderRegistrationTests/PreRegistered*"
 ALL_FILTER = "/*/*/HostingBuilderRegistrationTests/*"
-FULL_COUNT = 2484  # Linux candidate suite; historical focused controls unchanged.
+FULL_COUNT = 2551  # Linux candidate suite; historical focused controls unchanged.
 HISTORICAL_RESTORE_PATCH = {
     "path": "Directory.Packages.props",
     "package": "System.Text.Json",
@@ -55,7 +56,7 @@ def patch_historical_restore(work, out, arm):
 
 
 def binaries(work):
-    root = work / BIN
+    root = build_dir(work, PROJECT)
     return {str(p.relative_to(root)): digest(p) for p in sorted(root.rglob("*"))
             if p.is_file() and p.suffix in (".dll", ".pdb", ".json")
             and "TestResults" not in p.relative_to(root).parts}
@@ -175,19 +176,14 @@ def main():
                 name = arm + "-" + suffix
                 if binaries(work) != hashes:
                     raise RuntimeError("Binaries changed before " + name)
-                reports = work / BIN / "TestResults"
-                if reports.exists():
-                    shutil.rmtree(reports)
-                command = ["dotnet", "test", "--project", PROJECT, "-c", "Release", "--no-build"]
-                # SDK 11 defaults to worktree/TestResults for project-mode runs.
-                # Keep the report location explicit for the fresh-report gate.
-                if arm == "candidate":
-                    command += ["--results-directory", str(reports)]
+                # Give every process a new evidence directory, including SDK 10 controls.
+                reports = out / (name + "-TestResults")
+                reports.mkdir(exist_ok=False)
+                command = ["dotnet", "test", "--project", PROJECT, "-c", "Release", "--no-build",
+                           "--results-directory", str(reports)]
                 if test_filter:
                     command += ["--treenode-filter", test_filter]
                 code = execute(command, name, work)
-                if reports.exists():
-                    shutil.copytree(reports, out / (name + "-TestResults"))
                 if not reports.exists() or not list(reports.glob("*.html")):
                     raise RuntimeError("Fresh complete report missing: " + name)
                 counts = inspect((out / (name + ".log")).read_text(), total, failed, markers)

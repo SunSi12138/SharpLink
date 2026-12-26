@@ -302,8 +302,16 @@ internal sealed partial class SharpLinkServer
             }
 
             Volatile.Write(ref _terminalFailure, terminalFailure);
-            _terminalCompletion.TrySetException(terminalFailure);
+            PublishTerminalFailure(terminalFailure);
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(terminalFailure).Throw();
+        }
+
+        private void PublishTerminalFailure(Exception failure)
+        {
+            // WaitForShutdownAsync is optional. Observe its separate task even when
+            // callers only await startup or stop. Late waiters still see the same fault.
+            if (_terminalCompletion.TrySetException(failure))
+                _ = _terminalCompletion.Task.Exception;
         }
 
         private async Task WaitForAcceptRuntimeShutdownAsync()
@@ -502,7 +510,7 @@ internal sealed partial class SharpLinkServer
                 return;
             }
 
-            _terminalCompletion.TrySetException(terminalFailure);
+            PublishTerminalFailure(terminalFailure);
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(terminalFailure).Throw();
         }
 
