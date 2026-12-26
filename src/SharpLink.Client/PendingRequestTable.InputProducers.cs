@@ -51,7 +51,9 @@ internal sealed partial class PendingRequestTable
             return null;
         lock (call.CompletionGate)
         {
-            if (call.Id != id || !ReferenceEquals(Volatile.Read(ref slot), call) ||
+            // A detached call can be reset and installed again without taking
+            // this gate. Acquire its current slot before reading rental state.
+            if (!ReferenceEquals(Volatile.Read(ref slot), call) || call.Id != id ||
                 call.InputProducer is not { } admission || Volatile.Read(ref _disposed) != 0)
                 return null;
             if (Interlocked.Increment(ref _activeInputProducerCount) > _capacity)
@@ -78,11 +80,13 @@ internal sealed partial class PendingRequestTable
             return false;
         lock (call.CompletionGate)
         {
-            if (call.Id != id || !ReferenceEquals(Volatile.Read(ref slot), call) ||
+            if (!ReferenceEquals(Volatile.Read(ref slot), call) || call.Id != id ||
                 !call.RequestPublished || !ReferenceEquals(call.InputProducer, admission) ||
                 admission.Started)
                 return false;
-            if (!call.Deadline.IsExpired(_timeProvider))
+            if (!TrySampleDeadline(ref slot, call, id, out var expired))
+                return false;
+            if (!expired)
             {
                 admission.PooledSizedCreditInputCount = pooledSizedCreditInputCount;
                 admission.Started = true;

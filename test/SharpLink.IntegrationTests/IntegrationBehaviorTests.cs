@@ -388,7 +388,8 @@ public partial class IntegrationBehaviorTests
             Action<SharpLinkRuntimeOptions>? serverRuntimeConfigure = null,
             Action<SharpLinkRuntimeOptions>? clientRuntimeConfigure = null,
             Action<SharpLinkServerBuilder>? serverConfigure = null,
-            ISharpLinkClientInterceptor? clientInterceptor = null)
+            ISharpLinkClientInterceptor? clientInterceptor = null,
+            TimeProvider? clientTimeProvider = null)
         {
             var cts = new CancellationTokenSource();
             var serverBuilder = SharpLinkServerBuilder.Create()
@@ -438,6 +439,8 @@ public partial class IntegrationBehaviorTests
                 clientBuilder.UseTcp(IPAddress.Loopback.ToString(), port);
             if (runtimeConfigure is not null)
                 clientBuilder.UseRuntime(runtimeConfigure);
+            if (clientTimeProvider is not null)
+                clientBuilder.UseTimeProvider(clientTimeProvider);
             if (clientRuntimeConfigure is not null)
                 clientBuilder.UseRuntime(clientRuntimeConfigure);
             if (poolConfigure is not null)
