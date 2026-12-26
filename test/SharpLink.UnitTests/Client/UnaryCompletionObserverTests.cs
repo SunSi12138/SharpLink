@@ -65,6 +65,7 @@ public sealed class UnaryCompletionObserverTests
         private Action<object?>? _continuation;
         private object? _state;
         internal ValueTask<T> Task => new(this, _core.Version);
+        internal int Consumptions;
 
         internal void SetResult(T value)
         {
@@ -72,7 +73,18 @@ public sealed class UnaryCompletionObserverTests
             _continuation!(_state);
         }
 
-        public T GetResult(short token) => _core.GetResult(token);
+        internal void SetException(Exception failure)
+        {
+            _core.SetException(failure);
+            _continuation!(_state);
+        }
+
+        public T GetResult(short token)
+        {
+            Interlocked.Increment(ref Consumptions);
+            return _core.GetResult(token);
+        }
+
         public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
 
         public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
@@ -353,6 +365,174 @@ public sealed class UnaryCompletionObserverTests
             }
     }
 
+    private sealed class DeadlineSink : IDeadlineClaimSink
+    {
+        internal int Claims;
+        public void TryClaimDeadline() => Interlocked.Increment(ref Claims);
+    }
+
+    [Test]
+    [NotInParallel]
+    public async Task DirectTerminalShouldPublishStatusAndTelemetryBeforePublicConsumption()
+    {
+        await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory());
+        foreach (var expire in new[] { false, true })
+            foreach (var lateRegistration in new[] { false, true })
+            {
+                var clock = new ManualTimeProvider();
+                var pool = new UnaryInterceptorDeadlineRace.RetainedPool(clock);
+                using var caller = new CancellationTokenSource();
+                var source = new InlineSource<int>();
+                var sink = new DeadlineSink();
+                var deadline = expire ? RpcDeadline.Create(TimeSpan.FromSeconds(1), clock) : default;
+                var direct = pool.RentTyped(source.Task, deadline).StartDirectAsync(sink, expire ? default : caller.Token);
+                using var activity = new Activity("typed-unary");
+                var scope = SharpLinkTelemetry.CallScope.Start(
+                    "client", ClientInvokerTestHelper.SIdempotentUnaryMethod, activity);
+                Interlocked.Increment(ref LogicalCalls(client));
+                if (lateRegistration)
+                    Wake();
+                var observed = UnaryCompletionSource<int, UnaryCompletionObserver<int>>.Attach(direct, new(scope), client);
+                if (!lateRegistration)
+                    Wake();
+
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                while (!observed.IsCompleted)
+                    await Task.Delay(1, timeout.Token);
+                Ensure(expire ? observed.IsFaulted : observed.IsCanceled, "public status must reflect the winning terminal");
+                Ensure(LogicalCalls(client) == 0 && sink.Claims == (expire ? 1 : 0) && clock.ActiveTimerCount == 0,
+                    "publication releases the logical call and claims only the winning deadline");
+                var errorType = expire ? typeof(SharpLinkException) : typeof(TaskCanceledException);
+                Ensure(activity.Status == ActivityStatusCode.Error &&
+                    activity.StatusDescription == (expire ? "DeadlineExceeded" : "Cancelled") &&
+                    Equals(activity.GetTagItem("error.type"), errorType.FullName),
+                    "the logical scope must complete with the original terminal type and status");
+                Ensure(source.Consumptions == 0, "the logical terminal must leave the physical source pending");
+                source.SetResult(9);
+                Ensure(source.Consumptions == 1, "the late physical result must be consumed exactly once");
+                try
+                {
+                    _ = await observed;
+                    throw new Exception("expected a typed Unary terminal");
+                }
+                catch (Exception failure) when (expire
+                    ? failure is SharpLinkException
+                    { Code: SharpLinkErrorCode.DeadlineExceeded, Message: "Request deadline exceeded." }
+                    : failure is TaskCanceledException canceled && canceled.CancellationToken == caller.Token)
+                {
+                    const string callerName = nameof(DirectTerminalShouldPublishStatusAndTelemetryBeforePublicConsumption);
+                    Ensure(failure.StackTrace?.Contains(callerName, StringComparison.Ordinal) == true,
+                        "public consumption must include the caller's throw site");
+                }
+
+                void Wake()
+                {
+                    if (expire)
+                        clock.Advance(TimeSpan.FromSeconds(1));
+                    else
+                        caller.Cancel();
+                }
+            }
+    }
+
+    // Pause between notification and claim without blocking the ThreadPool callback.
+    private sealed class ClaimProbe(ValueTask<int> pending) : IUnaryInputObserver<int>
+    {
+        private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal UnaryFailureInput<int> Input;
+        internal int Offers;
+
+        internal Task Register()
+        {
+            pending.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(Resume);
+            return _ready.Task;
+        }
+
+        private void Resume() => _ready.SetResult();
+
+        public void BindFailure(Action callback, IUnaryResultSource<int> source, short token)
+        {
+            Interlocked.Increment(ref Offers);
+            Input.Bind(pending, source, token);
+        }
+    }
+
+    [Test]
+    public async Task DirectNotificationShouldLeaveTheFinalDecisionToTheClaim()
+    {
+        foreach (var scenario in new[] { "cancel", "expire", "cancel-then-expire", "fault-then-expire",
+            "success-then-expire", "early-wake", "early-wake-fault" })
+        {
+            var clock = new ManualTimeProvider();
+            var pool = new UnaryInterceptorDeadlineRace.RetainedPool(clock);
+            using var caller = new CancellationTokenSource();
+            var source = new InlineSource<int>();
+            var error = new InvalidOperationException("physical hook");
+            var physical = scenario == "fault-then-expire"
+                ? ClientResponseOnlyObserver<int>.Attach(
+                    new(new ThrowingResponse(error)), source.Task, default, ExecutionContext.Capture())
+                : source.Task;
+            var sink = new DeadlineSink();
+            var receipt = pool.RentTyped(physical, RpcDeadline.Create(TimeSpan.FromSeconds(1), clock));
+            var direct = receipt.StartDirectAsync(sink, caller.Token);
+            var probe = new ClaimProbe(direct);
+            var ready = probe.Register();
+            if (scenario is "fault-then-expire" or "success-then-expire")
+                source.SetResult(1);
+            else if (scenario == "expire")
+                clock.Advance(TimeSpan.FromSeconds(1));
+            else if (scenario is "early-wake" or "early-wake-fault")
+                receipt.NotifySharedDeadline(1); // First lease. Force a neutral notification before expiry.
+            else
+                caller.Cancel();
+            await ready.WaitAsync(TimeSpan.FromSeconds(5));
+            if (scenario == "success-then-expire")
+            {
+                Ensure(direct.IsCompletedSuccessfully && sink.Claims == 0 && probe.Offers == 0, "the physical result is ready before expiry");
+                clock.Advance(TimeSpan.FromSeconds(1));
+                try
+                {
+                    _ = await direct;
+                    throw new Exception("expected expiry at claim");
+                }
+                catch (SharpLinkException errorAtClaim) when (errorAtClaim.Code == SharpLinkErrorCode.DeadlineExceeded) { }
+                Ensure(sink.Claims == 1 && source.Consumptions == 1 && clock.ActiveTimerCount == 0,
+                    "expiry at claim overrides a ready success and retires its timer exactly once");
+                continue;
+            }
+            Ensure(probe.Input.IsBound && sink.Claims == 0, "notification offers a claim without sampling a winner");
+            if (scenario == "early-wake")
+                source.SetResult(37);
+            else if (scenario == "early-wake-fault")
+                source.SetException(error);
+            else if (scenario is "cancel-then-expire" or "fault-then-expire")
+                clock.Advance(TimeSpan.FromSeconds(1));
+
+            var value = probe.Input.Consume(out var failure);
+            if (scenario == "early-wake-fault")
+                Ensure(ReferenceEquals(failure?.SourceException, error) && sink.Claims == 0,
+                    "a physical failure may win after a neutral wake but before consumption");
+            else if (scenario == "early-wake")
+                Ensure(value == 37 && failure is null && sink.Claims == 0, "a live source may still win at claim");
+            else
+            {
+                var terminal = failure?.SourceException ?? throw new Exception("expected a forwarded terminal");
+                Ensure(terminal.StackTrace is null, "a fresh terminal must reach the next observer before its first throw");
+                Ensure(scenario == "cancel"
+                    ? terminal is TaskCanceledException canceled && canceled.CancellationToken == caller.Token && sink.Claims == 0
+                    : terminal is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded } && sink.Claims == 1,
+                    "expiry at claim overrides an earlier cancellation or physical fault");
+                if (scenario == "fault-then-expire")
+                    Ensure(error.StackTrace?.Contains(nameof(ThrowOriginal), StringComparison.Ordinal) == true,
+                        "losing a deadline race must not alter the original application exception");
+                else
+                    source.SetResult(1);
+            }
+            Ensure(!probe.Input.IsBound && probe.Offers == 1 && source.Consumptions == 1 && clock.ActiveTimerCount == 0,
+                "only one claim is offered even when the source completes after notification");
+        }
+    }
+
     private sealed class CompletionClock(AsyncLocal<string?> ambient) : TimeProvider
     {
         internal string? Seen;
@@ -496,7 +676,8 @@ public sealed class UnaryCompletionObserverTests
                     _ = result.GetAwaiter().GetResult();
                     throw new InvalidOperationException("Expected the original remote failure.");
                 }
-                Received.SetResult(_input.Consume().SourceException);
+                _ = _input.Consume(out var failure);
+                Received.SetResult(failure!.SourceException);
             }
             catch (Exception error) { Received.SetException(error); }
         }
@@ -536,6 +717,84 @@ public sealed class UnaryCompletionObserverTests
         await transport.Connection.InjectInt32ResponseAsync(unchecked((long)second.RequestId), 35);
         Ensure(await next.AsTask().WaitAsync(TimeSpan.FromSeconds(5)) == 35 && LogicalCalls(client) == 0,
             "a later successful retry cannot inherit the previous terminal error");
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task TerminalWireRelayShouldHonorASharedDeadlineAfterLateCancellation(bool claimDeadline)
+    {
+        var transport = new TestClientTransportFactory();
+        await using var client = ClientBuilderTestHelper.Build(transport, builder =>
+        {
+            ConfigureRetry(builder, RetryOptions(2, TimeSpan.Zero));
+            builder.UseRequestTimeout(TimeSpan.FromMinutes(1));
+            builder.AddInterceptor(new SharpLinkClientRetryBehaviorSupport.CountingInterceptor());
+        });
+        await client.ConnectAsync();
+        var site = await ClientInvokerTestHelper.PrepareAsync(client, transport);
+        Ensure(client.GetVersionConnections()[0].TryGetConnection(out var connection), "prepared connection");
+        var table = connection.PendingCalls;
+        using var caller = new CancellationTokenSource();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        // Observe the retry terminal directly so an outer interceptor cannot mask a missed
+        // deadline check. A custom clock or a sampled attempt would disable the wire relay.
+        var method = ClientInvokerTestHelper.SIdempotentUnaryMethod;
+        var control = client.ResolveCallControlForInvocation(
+            method, null, true, client.CaptureInterceptorGenerationForInvocation()) with
+        { PreparedSite = site, TelemetryDetailMode = SharpLinkTelemetryDetailMode.Basic };
+        var logical = control.LogicalCall ?? throw new Exception("expected a shared interceptor deadline");
+        var attempt = new SharpLinkClient.FirstUnaryAttempt<RpcEmptyRequest, int>(
+            client, method, default, RpcEmptyRequestCodec.Instance, client.RuntimeContext.Codecs.GetCodec<int>(),
+            control, null, caller.Token);
+        Interlocked.Increment(ref LogicalCalls(client));
+        var result = UnaryCompletionObserver<int>.Observe(attempt.StartAsync().GetAwaiter().GetResult(), default, client);
+
+        // Running the first notification inline ensures the last await is registered before dispatch.
+        for (ushort detail = 1; detail <= 2; detail++)
+        {
+            var request = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request).WaitAsync(timeout.Token);
+            var pending = PendingRequestTableTestFixture.CaptureSinglePendingCall(table);
+            var operation = (RpcRequestOperation<int>)pending.GetType().GetProperty("Operation")!.GetValue(pending)!;
+            var payload = new ArrayBufferWriter<byte>();
+            ProtocolV2PayloadCodec.WriteError(payload, SharpLinkErrorCode.Unavailable, detail, $"peer {detail}", 128, out _);
+            IThreadPoolWorkItem? held = null;
+            operation.EnqueueForTests = work => held = work;
+            try
+            {
+                Ensure(table.DispatchWireUnavailable(unchecked((long)request.RequestId),
+                    new ReadOnlySequence<byte>(payload.WrittenMemory), ProtocolV2FrameFlags.Error, 128),
+                    "the matching pending request must accept the wire error");
+                // A normal fault would also lose to a deadline. Check the physical marker without
+                // consuming it, leaving the retry continuation as its sole consumer.
+                Ensure(held is not null && operation.AsValueTask().IsCompletedSuccessfully,
+                    "both the intermediate retry and final relay must post a successful physical receipt");
+                Ensure(table.ActiveCount == 0 && !result.IsCompleted && LogicalCalls(client) == 1,
+                    "the wire winner must release its pending slot before the logical claim");
+                if (detail == 2)
+                {
+                    caller.Cancel();
+                    if (claimDeadline)
+                        Ensure(logical.TryClaimDeadline(), "the outer deadline must still be able to win");
+                }
+            }
+            finally
+            {
+                operation.EnqueueForTests = null;
+                held?.Execute();
+            }
+        }
+
+        while (!result.IsCompleted)
+            await Task.Delay(1, timeout.Token);
+        Ensure(result.IsFaulted && !result.IsCanceled && LogicalCalls(client) == 0,
+            "late caller cancellation cannot replace an already claimed response");
+        var error = await EnsureThrows<SharpLinkException>(result.AsTask());
+        Ensure(claimDeadline
+            ? error is { Code: SharpLinkErrorCode.DeadlineExceeded, DetailCode: 0, Message: "Request deadline exceeded." }
+            : error is { Code: SharpLinkErrorCode.Unavailable, DetailCode: 2, Message: "peer 2" },
+            "only the shared deadline may supersede the last wire failure");
     }
 
     [Test]

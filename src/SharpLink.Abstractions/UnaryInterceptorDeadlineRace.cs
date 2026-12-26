@@ -216,7 +216,7 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
             try
             {
                 if (_failedInput.IsBound)
-                    failure = _failedInput.Consume();
+                    result = _failedInput.Consume(out failure);
                 else
                     result = source.GetAwaiter().GetResult();
             }
@@ -231,10 +231,6 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
                 _result = result;
                 _failure = failure;
                 _sourceCompleted = true;
-                // A timer may already have queued the direct callback. Its state
-                // is detached under this same gate before the callback runs.
-                if (failure is not null && _directContinuationState is not null)
-                    UnaryFailureInput<T>.Offer(_directContinuationState, this, _readiness.Version);
                 PublishReadinessUnderGate();
             }
             // This gate is the source callback's last owner access. A successful
@@ -306,8 +302,6 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
                     return;
                 }
 
-                if (_failure is not null)
-                    UnaryFailureInput<T>.Offer(state, this, token);
                 _directContinuation = continuation;
                 _directContinuationState = state;
                 queueNow = _ready;
@@ -319,11 +313,11 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
 
         T IValueTaskSource<T>.GetResult(short token) => Consume(token, false, out _);
 
-        ExceptionDispatchInfo IUnaryResultSource<T>.ConsumeFailure(short token)
-        {
-            _ = Consume(token, true, out var failure);
-            return failure ?? throw new InvalidOperationException("No Unary failure to consume.");
-        }
+        protected override void OfferFailure(object state, short token)
+            => UnaryFailureInput<T>.Offer(state, this, token);
+
+        T IUnaryResultSource<T>.Consume(short token, out ExceptionDispatchInfo? failure)
+            => Consume(token, true, out failure);
 
         private T Consume(short token, bool forwardFailure, out ExceptionDispatchInfo? failure)
         {
@@ -357,12 +351,21 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
                         failure.Throw();
                     return response;
                 }
+                Exception terminal;
                 if (hasDeadline && (_deadline.IsExpired(_timeProvider) || !cancellationToken.IsCancellationRequested))
                 {
                     deadlineSink?.TryClaimDeadline();
-                    throw new SharpLinkException(SharpLinkErrorCode.DeadlineExceeded, "Request deadline exceeded.");
+                    terminal = new SharpLinkException(SharpLinkErrorCode.DeadlineExceeded, "Request deadline exceeded.");
                 }
-                throw new TaskCanceledException(null, null, cancellationToken);
+                else
+                    terminal = new TaskCanceledException(null, null, cancellationToken);
+
+                if (!forwardFailure)
+                    throw terminal;
+                // Only a newly synthesized terminal takes its first throw at public
+                // consumption. A physical fault above retains its original dispatch.
+                failure = ExceptionDispatchInfo.Capture(terminal);
+                return default!;
             }
             finally
             {
@@ -372,6 +375,7 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
     }
 
     protected abstract void ClearResult();
+    protected abstract void OfferFailure(object state, short token);
 
     private ValueTask ArmAndWait()
     {
@@ -460,6 +464,12 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
         {
             continuation = _directContinuation;
             state = _directContinuationState;
+            // The direct callback is dispatched once, whether publication or
+            // registration arrived first. A timer or cancellation can wake it
+            // before the source completes. Offer the claim, never pick a winner
+            // here or move the deadline sample outside the observer's context.
+            if (state is not null && (!_sourceCompleted || _failure is not null))
+                OfferFailure(state, _readiness.Version);
             _directContinuation = null;
             _directContinuationState = null;
         }
