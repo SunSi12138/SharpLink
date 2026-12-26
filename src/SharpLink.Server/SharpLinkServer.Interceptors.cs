@@ -369,29 +369,6 @@ internal sealed partial class SharpLinkServer
         }
     }
 
-    internal static ValueTask FinishGeneratedInputInvocationAsync(
-        ValueTask invocation, ServerGeneratedBridge inputOwner, long requestId)
-        // Only default carries no source. A completed source must still be
-        // consumed before the inputs can be closed, including on success.
-        => invocation == ValueTask.CompletedTask
-            ? inputOwner.FinishGeneratedInputsAsync(requestId)
-            : AwaitInvocationAndFinishInputsAsync(invocation, inputOwner, requestId);
-
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private static async ValueTask AwaitInvocationAndFinishInputsAsync(
-        ValueTask invocation, ServerGeneratedBridge inputOwner, long requestId)
-    {
-        try { await invocation.ConfigureAwait(false); }
-        catch (Exception failure)
-        {
-            try { await inputOwner.FinishGeneratedInputsAsync(requestId).ConfigureAwait(false); }
-            catch (Exception cleanup) { throw new AggregateException(failure, cleanup); }
-            throw;
-        }
-
-        await inputOwner.FinishGeneratedInputsAsync(requestId).ConfigureAwait(false);
-    }
-
     private async ValueTask InvokeServiceWithLeaseAsync(
         RpcGeneratedMethodExecutor execute,
         ServiceLease lease,
