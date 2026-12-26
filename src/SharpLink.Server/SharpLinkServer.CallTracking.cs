@@ -2,7 +2,7 @@ namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
 {
-    private ServerCallCancellationState? CreateTrackedCallState(
+    private ServerCallCancellationState? CreateActiveCallStateIfNeeded(
         ServerConnectionState connection,
         long requestId,
         RpcDeadline deadline,
@@ -10,24 +10,26 @@ internal sealed partial class SharpLinkServer
         CancellationToken moduleDrainingToken,
         bool supportsCooperativeCancellation,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
-        AdmissionLease? admissionLease = null)
+        ServerDispatchPermit requestOwner,
+        bool trackStreams = false)
     {
-        if (!supportsCooperativeCancellation && !moduleDrainingToken.CanBeCanceled && admissionLease is null)
+        if (!supportsCooperativeCancellation && !moduleDrainingToken.CanBeCanceled && !trackStreams)
             return null;
 
-        var callState = ServerCallCancellationState.Rent(
-            requestId,
-            deadline,
-            _runtimeContext.TimeProvider,
-            serverLoopToken,
-            _forceStopCts.Token,
-            moduleDrainingToken,
-            supportsCooperativeCancellation);
-        if (admissionLease is not null)
-            callState.AttachAdmissionLease(admissionLease);
-        requestCancellationMap.Set(requestId, callState);
-        connection.DeadlineScheduler.Register(callState);
-        return callState;
+        // Only direct dispatch reaches this point with an active permit and no
+        // tracked state. Decode and admission have their own rollback boundaries.
+        try
+        {
+            return EnsureTrackedCallState(
+                connection, null, requestId, deadline, serverLoopToken, moduleDrainingToken,
+                requestCancellationMap, supportsCooperativeCancellation);
+        }
+        catch
+        {
+            try { requestOwner.Dispose(); }
+            catch (Exception) { }
+            throw;
+        }
     }
 
     private ServerCallCancellationState EnsurePreDecodeCallState(
@@ -38,22 +40,9 @@ internal sealed partial class SharpLinkServer
         CancellationToken serverLoopToken,
         CancellationToken moduleDrainingToken,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap)
-    {
-        if (callState is not null)
-            return callState;
-
-        callState = ServerCallCancellationState.Rent(
-            requestId,
-            deadline,
-            _runtimeContext.TimeProvider,
-            serverLoopToken,
-            _forceStopCts.Token,
-            moduleDrainingToken,
-            supportsCooperativeCancellation: true);
-        requestCancellationMap.Set(requestId, callState);
-        connection.DeadlineScheduler.Register(callState);
-        return callState;
-    }
+        => EnsureTrackedCallState(
+            connection, callState, requestId, deadline, serverLoopToken, moduleDrainingToken,
+            requestCancellationMap, supportsCooperativeCancellation: true);
 
     private ServerCallCancellationState EnsureTrackedCallState(
         ServerConnectionState connection,
@@ -62,7 +51,8 @@ internal sealed partial class SharpLinkServer
         RpcDeadline deadline,
         CancellationToken serverLoopToken,
         CancellationToken moduleDrainingToken,
-        StripedLongMap<ServerCallCancellationState> requestCancellationMap)
+        StripedLongMap<ServerCallCancellationState> requestCancellationMap,
+        bool supportsCooperativeCancellation = false)
     {
         if (callState is not null)
             return callState;
@@ -74,7 +64,7 @@ internal sealed partial class SharpLinkServer
             serverLoopToken,
             _forceStopCts.Token,
             moduleDrainingToken,
-            supportsCooperativeCancellation: false);
+            supportsCooperativeCancellation);
         try
         {
             requestCancellationMap.Set(requestId, callState);

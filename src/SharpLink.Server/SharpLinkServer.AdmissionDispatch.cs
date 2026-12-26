@@ -317,14 +317,15 @@ internal sealed partial class SharpLinkServer
             var supportsCooperativeCancellation =
                 (isCancellable || moduleCancellation.CanBeCanceled) &&
                 facts.Descriptor.SupportsCancellation;
-            var callState = admittedCallState ?? CreateTrackedCallState(
+            var callState = admittedCallState ?? CreateActiveCallStateIfNeeded(
                 connection,
                 requestId,
                 request.RpcDeadline,
                 serverLoopToken,
                 moduleCancellation,
                 supportsCooperativeCancellation,
-                requestCancellationMap);
+                requestCancellationMap,
+                requestOwner);
             if (decodedRequestOwner is not null)
             {
                 callState = EnsureTrackedCallState(
@@ -486,19 +487,9 @@ internal sealed partial class SharpLinkServer
         CancellationToken moduleDrainingToken,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         bool supportsCooperativeCancellation = true)
-    {
-        var callState = ServerCallCancellationState.Rent(
-            requestId,
-            deadline,
-            _runtimeContext.TimeProvider,
-            serverLoopToken,
-            _forceStopCts.Token,
-            moduleDrainingToken,
-            supportsCooperativeCancellation);
-        requestCancellationMap.Set(requestId, callState);
-        connection.DeadlineScheduler.Register(callState);
-        return callState;
-    }
+        => EnsureTrackedCallState(
+            connection, null, requestId, deadline, serverLoopToken, moduleDrainingToken,
+            requestCancellationMap, supportsCooperativeCancellation);
 
     private static AdmissionRequestContext CreateAdmissionContext(
         ServerConnectionState connection,

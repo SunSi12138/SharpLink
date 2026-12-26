@@ -119,22 +119,19 @@ internal sealed partial class SharpLinkServer
         var supportsCooperativeCancellation =
             (isCancellable || moduleCancellation.CanBeCanceled) &&
             method.SupportsCancellation;
-        callState ??= CreateTrackedCallState(
+        callState ??= CreateActiveCallStateIfNeeded(
             connection,
             requestId,
             request.RpcDeadline,
             serverLoopToken,
             moduleCancellation,
             supportsCooperativeCancellation,
-            requestCancellationMap);
-        if (method.HasClientStreams || method.Kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming)
-        {
-            callState = EnsureTrackedCallState(
-                connection, callState, requestId, request.RpcDeadline,
-                serverLoopToken, moduleCancellation, requestCancellationMap);
-            if (method.HasClientStreams)
-                callState.SetEarlyInputStreamCount(method.ClientStreamCount);
-        }
+            requestCancellationMap,
+            requestOwner,
+            trackStreams: method.HasClientStreams ||
+                method.Kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming);
+        if (method.HasClientStreams)
+            callState!.SetEarlyInputStreamCount(method.ClientStreamCount);
         if (decodedRequestOwner is not null)
         {
             callState = EnsureTrackedCallState(
