@@ -28,18 +28,22 @@ internal sealed partial class StreamManager
 
     internal void CompleteRequestStreams(long requestId, Exception? exception)
     {
-        var entries = TakeRequestDrainEntries(requestId);
+        var entries = TakeRequestDrainEntries(requestId, exception);
         if (entries.Length != 0)
             CompleteRequestStreams(requestId, entries, exception);
     }
 
     internal void CompleteRequestStreams(long requestId, SharpLinkErrorCode code, string message)
     {
-        var entries = TakeRequestDrainEntries(requestId);
-        // Use the same atomic removal as other drains. A separate presence check
-        // would race stream registration and could skip a receive route.
+        var routes = Volatile.Read(ref _dispatchersByRequestId);
+        if (routes is null || !routes.TryRemove(requestId, out var requestDispatchers))
+            return;
+
+        // A pending registration needs the same error even if it is the only route.
+        var error = new SharpLinkException(code, message);
+        var entries = requestDispatchers.TakeAllForDrain(error);
         if (entries.Length != 0)
-            CompleteRequestStreams(requestId, entries, new SharpLinkException(code, message));
+            CompleteRequestStreams(requestId, entries, error);
     }
 
     // Snapshot up to two entries by value. The asynchronous join can outlive the
@@ -98,7 +102,7 @@ internal sealed partial class StreamManager
     /// </summary>
     internal ValueTask CompleteRequestStreamsAfterDispatchesAsync(long requestId, Exception? exception)
     {
-        var entries = TakeRequestDrainEntries(requestId);
+        var entries = TakeRequestDrainEntries(requestId, exception);
         if (entries.Length == 0)
             return ValueTask.CompletedTask;
 
@@ -114,12 +118,12 @@ internal sealed partial class StreamManager
         return AwaitRequestDispatchesAndFinalizeAsync(requestId, entries, failures);
     }
 
-    private RequestDrainEntries TakeRequestDrainEntries(long requestId)
+    private RequestDrainEntries TakeRequestDrainEntries(long requestId, Exception? exception)
     {
         var dispatchersByRequestId = Volatile.Read(ref _dispatchersByRequestId);
         return dispatchersByRequestId is not null &&
             dispatchersByRequestId.TryRemove(requestId, out var requestDispatchers)
-            ? requestDispatchers.TakeAllForDrain()
+            ? requestDispatchers.TakeAllForDrain(exception)
             : default;
     }
 

@@ -175,7 +175,8 @@ internal sealed partial class SharpLinkServer
                     decodeCompressed,
                     retainUntilLocalCompletion: retainedInputOwner.IsPresent,
                     maxRetainedBytes: maxRetainedBytes,
-                    retainedInputOwner: retainedInputOwner));
+                    retainedInputOwner: retainedInputOwner),
+                inputCount: clientStreamCount);
         }
     }
 
