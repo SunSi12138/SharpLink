@@ -891,7 +891,7 @@ public sealed class BackpressuredSendOwnershipTests
         }
     }
 
-    private sealed class ReturnGateWriter(bool throwOnReturn = false) : IRpcByteBufferWriter
+    internal sealed class ReturnGateWriter(bool throwOnReturn = false) : IRpcByteBufferWriter
     {
         private readonly PooledByteBufferWriter _inner = new();
         private readonly ManualResetEventSlim _release = new();

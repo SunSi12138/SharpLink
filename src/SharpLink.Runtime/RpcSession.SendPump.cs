@@ -566,49 +566,55 @@ internal sealed partial class RpcSession
         private void ReleaseFlushedBatch(List<OwnedFrame> pending)
         {
             var count = pending.Count;
-            var index = 0;
+            var touched = 0;
             long releasedBytes = 0;
             var hasEmission = false;
-            for (; index < count; index++)
+            Exception? failure = null;
+            try
             {
-                var frame = pending[index];
-                try
+                while (touched < count)
                 {
-                    _returnBuffer(frame.Owner);
-                }
-                catch (Exception error)
-                {
-                    // Settle all frames through index even when returning this owner throws.
-                    // Terminal drain owns only the untouched suffix.
+                    // Return may hand the writer to its next caller before it throws.
+                    // Even that owner must never be replayed by terminal drain.
+                    var frame = pending[touched++];
                     releasedBytes += frame.Length;
                     hasEmission |= frame.HasEmissionObservation;
-                    ReleaseQueuedBytesBatch(releasedBytes);
-                    if (hasEmission)
-                    {
-                        for (var i = 0; i <= index; i++)
-                        {
-                            if (pending[i].HasEmissionObservation)
-                                pending[i].CompleteEmission(null);
-                        }
-                    }
-                    pending.RemoveRange(0, index + 1);
-                    throw new FlushCleanupException(error);
+                    _returnBuffer(frame.Owner);
                 }
-
-                releasedBytes += frame.Length;
-                hasEmission |= frame.HasEmissionObservation;
             }
-
-            ReleaseQueuedBytesBatch(releasedBytes);
-            if (hasEmission)
+            catch (Exception error)
             {
-                for (var i = 0; i < count; i++)
+                failure = error;
+            }
+
+            try
+            {
+                try { ReleaseQueuedBytesBatch(releasedBytes); }
+                catch (Exception error) { failure = CombineCleanupExceptions(failure, error); }
+
+                // The transport already flushed this prefix. Deliver each receipt
+                // exactly once even if an earlier callback failed during cleanup.
+                if (hasEmission)
                 {
-                    if (pending[i].HasEmissionObservation)
-                        pending[i].CompleteEmission(null);
+                    for (var i = 0; i < touched; i++)
+                    {
+                        if (!pending[i].HasEmissionObservation)
+                            continue;
+                        try { pending[i].CompleteEmission(null); }
+                        catch (Exception error) { failure = CombineCleanupExceptions(failure, error); }
+                    }
                 }
             }
-            pending.Clear();
+            finally
+            {
+                if (touched == count)
+                    pending.Clear();
+                else
+                    pending.RemoveRange(0, touched);
+            }
+
+            if (failure is not null)
+                throw new FlushCleanupException(failure);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
