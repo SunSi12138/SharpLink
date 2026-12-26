@@ -47,6 +47,16 @@ internal readonly struct OwnedFrame
         _completionState = completion;
     }
 
+    // Only the synchronous stream-control senders use these factories. Neither
+    // owns a receipt, so a rare Cancel waiting on credit can use the existing
+    // state slot without enlarging every data frame.
+    internal static OwnedFrame WindowUpdate(IRpcByteBufferWriter owner)
+        => new(owner, forceFlush: false, completion: null, isProtocolProgress: true) { IsWindowUpdate = true };
+
+    internal static OwnedFrame Cancel(IRpcByteBufferWriter owner, long requiredUpdates)
+        => new(owner, forceFlush: false, completion: requiredUpdates == 0 ? null : (object)requiredUpdates,
+            isProtocolProgress: false) { RequiresWindowUpdates = requiredUpdates != 0 };
+
     public IRpcByteBufferWriter Owner { get; }
 
     public ReadOnlyMemory<byte> Memory { get; }
@@ -63,7 +73,11 @@ internal readonly struct OwnedFrame
     /// </summary>
     public bool IsProtocolProgress { get; }
 
-    internal bool HasEmissionObservation => _completionState is not null;
+    internal bool IsWindowUpdate { get; private init; }
+    internal bool RequiresWindowUpdates { get; private init; }
+    internal long RequiredWindowUpdates => (long)_completionState!;
+
+    internal bool HasEmissionObservation => _completionState is not null && !RequiresWindowUpdates;
 
     internal void CompleteEmission(Exception? failure)
     {

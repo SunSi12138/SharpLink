@@ -205,6 +205,15 @@ internal sealed partial class RpcSession
     internal void SendPacket(
         IRpcByteBufferWriter packet,
         IRequestEmissionFailureObserver? failureObserver = null)
+        => SendPacketCore(packet, failureObserver, default);
+
+    internal void SendStreamControl(IRpcByteBufferWriter packet, ProtocolV2FrameType type)
+        => SendPacketCore(packet, null, type);
+
+    private void SendPacketCore(
+        IRpcByteBufferWriter packet,
+        IRequestEmissionFailureObserver? failureObserver,
+        ProtocolV2FrameType streamControl)
     {
         ArgumentNullException.ThrowIfNull(packet);
         if (Volatile.Read(ref _terminal) is { } terminal)
@@ -224,8 +233,14 @@ internal sealed partial class RpcSession
         }
         ValidateOutboundPacketOrReturn(packet, allowEmpty: false);
 
-        var result = GetOrCreatePumpOrReturn(packet)
-            .TryEnqueue(CreateFrame(packet, forceFlush: false, flushCompletion: null, failureObserver));
+        var pump = GetOrCreatePumpOrReturn(packet);
+        var frame = streamControl switch
+        {
+            ProtocolV2FrameType.WindowUpdate => OwnedFrame.WindowUpdate(packet),
+            ProtocolV2FrameType.Cancel => OwnedFrame.Cancel(packet, pump.CapturePendingWindowUpdates()),
+            _ => CreateFrame(packet, forceFlush: false, flushCompletion: null, failureObserver)
+        };
+        var result = pump.TryEnqueue(frame);
         if (result == SendEnqueueResult.Full)
         {
             throw SharpLinkResourceExhaustion.Create(

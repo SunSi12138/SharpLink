@@ -31,6 +31,8 @@ internal sealed partial class RpcSession
         private readonly Action<Exception> _onTransportFaulted;
         private readonly Channel<OwnedFrame> _progressQueue;
         private readonly Channel<OwnedFrame> _normalQueue;
+        private long _publishedWindowUpdates;
+        private long _consumedWindowUpdates;
         private readonly Lock _admissionGate = new();
         private readonly WakeupSignal _wakeup = new();
         // Usually the pump Task itself. A genuinely capacity-waiting operation
@@ -108,6 +110,30 @@ internal sealed partial class RpcSession
                 AllowSynchronousContinuations = false
             });
 
+        internal long CapturePendingWindowUpdates()
+        {
+            lock (_progressQueue)
+            {
+                return _publishedWindowUpdates > Volatile.Read(ref _consumedWindowUpdates)
+                    ? _publishedWindowUpdates
+                    : 0;
+            }
+        }
+
+        private bool TryPublishWindowUpdate(OwnedFrame frame)
+        {
+            // Number only successful publications, in the exact order of the
+            // progress FIFO. Reservation, telemetry, wakeups and writes to the
+            // transport stay outside this producer-only critical section.
+            lock (_progressQueue)
+            {
+                if (!_progressQueue.Writer.TryWrite(frame))
+                    return false;
+                _publishedWindowUpdates++;
+                return true;
+            }
+        }
+
         public SendEnqueueResult TryEnqueue(OwnedFrame frame)
             => TryEnqueue(frame, returnFrameWhenFull: true);
 
@@ -132,7 +158,7 @@ internal sealed partial class RpcSession
                 return SendEnqueueResult.Full;
             }
             var queue = frame.IsProtocolProgress ? _progressQueue : _normalQueue;
-            if (queue.Writer.TryWrite(frame))
+            if (frame.IsWindowUpdate ? TryPublishWindowUpdate(frame) : queue.Writer.TryWrite(frame))
             {
                 _wakeup.SignalAfterQueued();
                 return SendEnqueueResult.Accepted;
@@ -216,7 +242,7 @@ internal sealed partial class RpcSession
                         continue;
                     }
 
-                    if (await DrainProgressQueueAsync(pending).ConfigureAwait(false) != 0)
+                    if (await DrainProgressQueueAsync(pending).ConfigureAwait(false))
                     {
                         // Progress frames must not wait for a full batch:
                         // flush whatever the batch still holds (LowLatency
@@ -237,7 +263,7 @@ internal sealed partial class RpcSession
                         pending.Add(frame);
                         // Cancel stays behind its Request in the normal FIFO, but must
                         // also follow earlier receive credits on the progress FIFO.
-                        if (IsCancel(frame) && HasProgressFrames())
+                        if (frame.RequiresWindowUpdates && frame.RequiredWindowUpdates > _consumedWindowUpdates)
                         {
                             await DrainProgressBeforeCancelAsync(pending).ConfigureAwait(false);
                             bytesAccumulated = 0;
@@ -271,7 +297,7 @@ internal sealed partial class RpcSession
                         if (normalFramesSinceInterleave >= NormalFramesPerInterleave)
                         {
                             normalFramesSinceInterleave = 0;
-                            if (await DrainProgressQueueAsync(pending).ConfigureAwait(false) != 0)
+                            if (await DrainProgressQueueAsync(pending).ConfigureAwait(false))
                             {
                                 if (pending.Count > 0)
                                 {
@@ -392,12 +418,6 @@ internal sealed partial class RpcSession
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(flushCleanupFailure).Throw();
         }
 
-        // A Cancel carries either no payload or a single negotiated reason byte.
-        private static bool IsCancel(in OwnedFrame frame)
-            => frame.Length >= ProtocolV2Constants.HeaderBytes &&
-               frame.Length <= ProtocolV2Constants.HeaderBytes + 1 &&
-               (ProtocolV2FrameType)frame.Memory.Span[5] == ProtocolV2FrameType.Cancel;
-
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
         private async ValueTask DrainProgressBeforeCancelAsync(List<OwnedFrame> pending)
         {
@@ -405,16 +425,13 @@ internal sealed partial class RpcSession
             pending.RemoveAt(pending.Count - 1);
             try
             {
-                // All progress frames already visible when Cancel was dequeued are
-                // reserved in this byte snapshot. FIFO plus a fixed budget covers
-                // that entire prefix without chasing a live producer indefinitely.
-                var remaining = QueuedBytes;
-                while (remaining > 0)
+                // This fixed target excludes later credits, unrelated progress
+                // after the last required update, and unpublished reservations.
+                var target = cancel.RequiredWindowUpdates;
+                while (_consumedWindowUpdates < target)
                 {
-                    var drained = await DrainProgressQueueAsync(pending).ConfigureAwait(false);
-                    if (drained == 0)
-                        break;
-                    remaining -= drained;
+                    if (!await DrainProgressQueueAsync(pending, target).ConfigureAwait(false))
+                        throw new InvalidOperationException("A published WindowUpdate was missing from the progress queue.");
                     if (pending.Count > 0)
                         await FlushAndReleaseAsync(pending).ConfigureAwait(false);
                 }
@@ -430,20 +447,22 @@ internal sealed partial class RpcSession
         // Only the pump consumes this operation, once, before starting another drain.
         // Reuse the async frame when a LowLatency progress flush genuinely suspends.
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-        private async ValueTask<long> DrainProgressQueueAsync(List<OwnedFrame> pending)
+        private async ValueTask<bool> DrainProgressQueueAsync(List<OwnedFrame> pending, long target = long.MaxValue)
         {
-            long drainedBytes = 0;
             var drainedCount = 0;
             while (drainedCount < ProgressFramesPerDrain &&
                    _progressQueue.Reader.TryRead(out var frame))
             {
                 pending.Add(frame);
-                drainedBytes += frame.Length;
                 drainedCount++;
+                if (frame.IsWindowUpdate)
+                    Volatile.Write(ref _consumedWindowUpdates, _consumedWindowUpdates + 1);
                 if (_flushPolicyState.Capture().FlushEveryFrame)
                     await FlushAndReleaseAsync(pending).ConfigureAwait(false);
+                if (frame.IsWindowUpdate && _consumedWindowUpdates == target)
+                    break;
             }
-            return drainedBytes;
+            return drainedCount != 0;
         }
 
         /// <summary>
