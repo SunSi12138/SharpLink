@@ -1,0 +1,79 @@
+// Included only in the temporary client library.
+namespace SharpLink.Client;
+
+internal enum PendingSite
+{
+    ClockPair, Reserve, NextId, InlineAttempt, InlineCas, PrepareFlat, AllocateArray, ProbeSlot, InsertCas, FullRoundYield,
+    PublishRead, PublishGate, ResponseRead, ResponseGate, RemoveCas, Release
+}
+
+internal static class PendingTrace
+{
+    private struct Summary
+    {
+        internal long Count, Lost, TotalTicks, MaxTicks, ZeroTicks, AtLeast1Us, AtLeast10Us;
+    }
+
+    private static readonly PendingSite[] Sites = Enum.GetValues<PendingSite>();
+    private static readonly ThreadLocal<Summary[]> Local = new(() => new Summary[Sites.Length], true);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void End(PendingSite site, long start, bool lost = false)
+    {
+        var ticks = Stopwatch.GetTimestamp() - start;
+        ref var row = ref Local.Value![(int)site];
+        row.TotalTicks += ticks;
+        row.MaxTicks = Math.Max(row.MaxTicks, ticks);
+        if (lost)
+            row.Lost++;
+        if (ticks == 0)
+            row.ZeroTicks++;
+        if (ticks * 1_000_000 >= Stopwatch.Frequency)
+            row.AtLeast1Us++;
+        if (ticks * 100_000 >= Stopwatch.Frequency)
+            row.AtLeast10Us++;
+        // A client continuation can finish before the last Release sample is written.
+        Volatile.Write(ref row.Count, row.Count + 1);
+    }
+
+    internal static T? Insert<T>(ref T? slot, T call, PendingSite site) where T : class
+    {
+        var start = Stopwatch.GetTimestamp();
+        var prior = Interlocked.CompareExchange(ref slot, call, null);
+        End(site, start, prior is not null);
+        return prior;
+    }
+
+    // Called only outside a measurement window on a drained, heartbeat-free session.
+    internal static void Reset()
+    {
+        foreach (var rows in Local.Values)
+            Array.Clear(rows);
+    }
+
+    internal static object Finish(int expected)
+    {
+        if (!SpinWait.SpinUntil(() =>
+                Local.Values.Sum(rows => Volatile.Read(ref rows[(int)PendingSite.Release].Count)) >= expected,
+                TimeSpan.FromSeconds(5)))
+            throw new InvalidOperationException("Missing release samples.");
+
+        var shards = Local.Values;
+        return Sites.ToDictionary(site => site.ToString(), site =>
+        {
+            var samples = shards.Select(s => s[(int)site]).ToArray();
+            return new
+            {
+                count = samples.Sum(r => r.Count),
+                lost = samples.Sum(r => r.Lost),
+                totalTicks = samples.Sum(r => r.TotalTicks),
+                maxTicks = samples.Max(r => r.MaxTicks),
+                zeroTicks = samples.Sum(r => r.ZeroTicks),
+                atLeast1Us = samples.Sum(r => r.AtLeast1Us),
+                atLeast10Us = samples.Sum(r => r.AtLeast10Us),
+                threads = samples.Count(r => r.Count > 0),
+                busiestThreadSamples = samples.Max(r => r.Count)
+            };
+        });
+    }
+}

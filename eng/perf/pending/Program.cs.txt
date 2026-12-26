@@ -1,0 +1,62 @@
+using System;
+using System.Diagnostics;
+using System.Globalization;
+using System.Runtime;
+using System.Text.Json;
+using System.Threading.Tasks;
+using SharpLink.Client;
+
+namespace SharpLink.Benchmarks;
+
+public static class Program
+{
+    public static async Task Main(string[] args)
+    {
+        var concurrency = int.Parse(args[0], CultureInfo.InvariantCulture);
+        await using var fixture = await RpcAllocationBaselineFixture.CreateAsync(
+            concurrency, suspendHandler: false, timed: false);
+        var warmup = await Measure(int.Parse(args[1], CultureInfo.InvariantCulture));
+        var steady = await Measure(int.Parse(args[2], CultureInfo.InvariantCulture));
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            concurrency, warmup, steady, tickHz = Stopwatch.Frequency,
+            runtime = Environment.Version.ToString(), processors = Environment.ProcessorCount,
+            serverGc = GCSettings.IsServerGC, capacity = fixture.PendingTable.Capacity
+        }));
+
+        async Task<object> Measure(int n)
+        {
+            var before = fixture.CaptureHandlerCounts().Calls;
+            var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var workers = new Task[concurrency];
+            for (var i = 0; i < concurrency; i++)
+                workers[i] = Add(i, n / concurrency, start.Task);
+            var all = Task.WhenAll(workers);
+#if TRACE_PENDING
+            PendingTrace.Reset();
+#endif
+            var begin = Stopwatch.GetTimestamp();
+            start.SetResult();
+            await all.ConfigureAwait(false);
+            var elapsedTicks = Stopwatch.GetTimestamp() - begin;
+            var drain = fixture.WaitUntilDrained();
+            var calls = fixture.CaptureHandlerCounts().Calls - before;
+            if (!drain.IsDrained || calls != n || fixture.PendingTable.Count != 0)
+                throw new InvalidOperationException($"calls={calls}, expected={n}, drain={drain}");
+#if TRACE_PENDING
+            var sites = PendingTrace.Finish(n);
+#else
+            object? sites = null;
+#endif
+            return new { calls, elapsedTicks, flat = fixture.PendingTable.SlotsMaterialized, sites };
+        }
+
+        async Task Add(int worker, int count, Task start)
+        {
+            await start.ConfigureAwait(false);
+            for (var i = 0; i < count; i++)
+                if (await fixture.Rpc.AddAsync(worker, i).ConfigureAwait(false) != worker + i)
+                    throw new InvalidOperationException("Incorrect Add result.");
+        }
+    }
+}

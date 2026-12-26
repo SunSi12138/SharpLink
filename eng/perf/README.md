@@ -145,3 +145,20 @@ python3 eng/feature-matrix.py --mode allocation --output artifacts/perf/queue-fu
 TCP loopback、.NET 10 JIT、双端同进程；固定一条已持有许可的请求和一条已占满队列的请求，逐个发出额外请求。每个拒绝必须同时满足 ResourceExhausted、AdmissionQueue 和 queue/queue_count；同样的详情码但 queue_bytes 不计入。前后均须在原会话看到 1 个许可、1 个排队项、正且不变的排队字节数、1 个原生等待者、2 个挂起调用。拒绝窗内业务入口增量为零。
 
 先预热 8 次拒绝，再以 16/64/64/16 次运行，配相同占位的空对照。B/拒绝只用占位就绪到最后一次拒绝后仍保持占位时的字节增量除以实际拒绝数。另列建立占位、释放两次调用并排空、原会话成功恢复一次并排空的成本。空对照不扣减，不测吞吐或延迟。
+
+## Optional performance studies
+
+Run these studies on idle test hardware with trusted source revisions. Each guide
+defines its workload, output format and interpretation. Keep the raw readings
+with the revision IDs and hardware details. Use separate runs for instrumentation
+and latency comparisons. These tools do not change the allocation gate.
+
+| Question | Guide |
+| --- | --- |
+| Which call shapes allocate after warmup? | [Paired allocation matrix](feature-allocation/README.md) |
+| How do throughput, P99, P99.9 and thread scheduling change at higher concurrency? | [Single-session matrix](high-concurrency/README.md) |
+| Where does a pending request wait? | [Slot and completion measurements](pending/README.md) |
+| What reaches the socket as a batch? | [Send pump and TCP reads](pump-batching/README.md) |
+| Where do occasional OneWay and ACK allocations come from? | [Windows ETW stacks](oneway-etw/README.md) |
+| What do large objects cost to encode, compress and transfer? | [Payload study](payload/README.md) |
+| How do connection selection and recovery affect load distribution? | [Cluster study](cluster/README.md) |

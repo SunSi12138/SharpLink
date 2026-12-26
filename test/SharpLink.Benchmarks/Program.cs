@@ -8,6 +8,11 @@ public static class Program
 {
     public static async Task Main(string[] args)
     {
+        if (args is ["--cluster-study", ..])
+        {
+            await ClusterStudy.RunAsync(args[1..]);
+            return;
+        }
 #if SHARPLINK_OTEL_EVIDENCE
         if (args.Length > 0 && string.Equals(args[0], "--otel-meter-evidence", StringComparison.Ordinal))
         {
