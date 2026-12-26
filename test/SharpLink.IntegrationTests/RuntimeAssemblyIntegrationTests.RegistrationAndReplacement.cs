@@ -44,43 +44,76 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         plugin.ResetServiceState();
         await RegisterAllAsync(harness, plugin);
         object? proxy = await PrepareGeneratedServiceAsync(harness.Client, plugin.ContractType);
+        var clientModule = GetDynamicModule(harness.Client, plugin.ContractAssembly);
+        var serverModule = GetDynamicModule(harness.Server, plugin.ServiceAssembly);
+        var session = NStudyClientSession((SharpLinkClient)harness.Client);
         var blocked = InvokeValueTaskAsync<int>(
             proxy,
             plugin.ContractType,
             "BlockIgnoringCancellationAsync",
             CancellationToken.None).AsTask();
-        await plugin.GetStaticTask("BlockStarted").WaitAsync(TimeSpan.FromSeconds(2));
+        try
+        {
+            await plugin.GetStaticTask("BlockStarted").WaitAsync(TimeSpan.FromSeconds(2));
+            using var clientCancellation = new CancellationTokenSource();
+            using var serverCancellation = new CancellationTokenSource();
+            var clientWait = harness.Client.UnregisterAssemblyAsync(
+                plugin.ContractAssembly,
+                TimeSpan.FromSeconds(2),
+                clientCancellation.Token).AsTask();
+            var serverWait = harness.Server.UnregisterAssemblyAsync(
+                plugin.ServiceAssembly,
+                TimeSpan.FromSeconds(2),
+                serverCancellation.Token).AsTask();
 
-        using var clientCancellation = new CancellationTokenSource();
-        using var serverCancellation = new CancellationTokenSource();
-        var clientWait = harness.Client.UnregisterAssemblyAsync(
-            plugin.ContractAssembly,
-            TimeSpan.FromSeconds(2),
-            clientCancellation.Token).AsTask();
-        var serverWait = harness.Server.UnregisterAssemblyAsync(
-            plugin.ServiceAssembly,
-            TimeSpan.FromSeconds(2),
-            serverCancellation.Token).AsTask();
-        clientCancellation.Cancel();
-        serverCancellation.Cancel();
-        await EnsureCancelledAsync(clientWait, "client unregister wait");
-        await EnsureCancelledAsync(serverWait, "server unregister wait");
+            // Do not keep a second waiter alive on either unregister operation.
+            clientCancellation.Cancel();
+            serverCancellation.Cancel();
+            await EnsureCancelledAsync(clientWait, "client unregister wait");
+            await EnsureCancelledAsync(serverWait, "server unregister wait");
+            Ensure(!blocked.IsCompleted &&
+                   clientModule.State == SharpLinkDynamicModuleState.Draining &&
+                   serverModule.State == SharpLinkDynamicModuleState.Draining &&
+                   !clientModule.ForcedCancellation.IsCancellationRequested &&
+                   !serverModule.ForcedCancellation.IsCancellationRequested,
+                "caller cancellation must leave both drains waiting for the admitted call");
+        }
+        finally
+        {
+            plugin.ReleaseBlock();
+        }
 
-        plugin.ReleaseBlock();
         Ensure(await blocked.WaitAsync(TimeSpan.FromSeconds(2)) == 43,
             "the admitted call completes while both background drains continue");
-        await WaitUntilAsync(() => plugin.GetStaticInt("Disposed") == 1);
+        await WaitUntilAsync(() => clientModule.State == SharpLinkDynamicModuleState.Released &&
+                                   serverModule.State == SharpLinkDynamicModuleState.Released);
+        Ensure(clientModule.RemainingCalls == 0 && serverModule.RemainingCalls == 0 &&
+               !clientModule.ForcedCancellation.IsCancellationRequested &&
+               !serverModule.ForcedCancellation.IsCancellationRequested,
+            "both background drains must release their calls without forced cancellation");
+        Ensure(plugin.GetStaticInt("Disposed") == 1, "the first server registration is disposed exactly once");
 
-        SharpLinkAssemblyRegistrationResult clientRegistration = default;
+        // The old and new registrations have the same wire hash. Once the
+        // removal manifest has been queued, a fresh static Bind on this same
+        // session acknowledges all earlier normal frames, including removal.
+        var server = (SharpLinkServer)harness.Server;
         await WaitUntilAsync(() =>
-            (clientRegistration = harness.Client.RegisterAssembly(plugin.ContractAssembly)).Succeeded);
+        {
+            var snapshot = server.FrameworkTaskSnapshotForDiagnostics;
+            return snapshot.TruncatedOperations == 0 && snapshot.Operations.All(
+                static operation => operation.Operation != "ContractManifestPublish");
+        });
+        var barrier = harness.Client.CreateProxy<IShutdownCleanupProbe>();
+        await barrier.PrepareAsync(TimeSpan.FromSeconds(2));
+        Ensure(ReferenceEquals(session, NStudyClientSession((SharpLinkClient)harness.Client)),
+            "the removal manifest and static Bind acknowledgement must share the same session");
+
+        var clientRegistration = harness.Client.RegisterAssembly(plugin.ContractAssembly);
         Ensure(clientRegistration.Succeeded,
-            "client background drain removes the cancelled waiter's old registration");
-        SharpLinkAssemblyRegistrationResult serverRegistration = default;
-        await WaitUntilAsync(() =>
-            (serverRegistration = harness.Server.RegisterAssembly(plugin.ServiceAssembly)).Succeeded);
+            $"client background drain removes the cancelled waiter's old registration: {clientRegistration.Error}");
+        var serverRegistration = harness.Server.RegisterAssembly(plugin.ServiceAssembly);
         Ensure(serverRegistration.Succeeded,
-            "server background drain removes the cancelled waiter's old registration");
+            $"server background drain removes the cancelled waiter's old registration: {serverRegistration.Error}");
         await WaitForRemoteContractManifestAsync(harness.Client, plugin.ContractType);
         object? reRegisteredProxy = await PrepareGeneratedServiceAsync(harness.Client, plugin.ContractType);
         Ensure(await InvokeValueTaskAsync<int>(

@@ -144,12 +144,6 @@ internal static class RpcSessionExtensions
         internal void SendCancelAsync(long requestId, ProtocolV2CancelReason reason)
         {
             var runtimeSession = session;
-            if ((runtimeSession.NegotiatedCapabilities & ProtocolV2Capabilities.CancellationReason) == 0)
-            {
-                session.SendPacketAsync(ProtocolV2FrameType.Cancel, ProtocolV2FrameFlags.None, requestId);
-                return;
-            }
-
             var writer = runtimeSession.RentFrameWriter();
             var ownsWriter = true;
             try
@@ -159,10 +153,11 @@ internal static class RpcSessionExtensions
                            ProtocolV2FrameFlags.None,
                            unchecked((ulong)requestId)))
                 {
-                    ProtocolV2PayloadCodec.WriteCancelReason(writer, reason);
+                    if ((runtimeSession.NegotiatedCapabilities & ProtocolV2Capabilities.CancellationReason) != 0)
+                        ProtocolV2PayloadCodec.WriteCancelReason(writer, reason);
                 }
                 ownsWriter = false;
-                runtimeSession.SendPacket(writer);
+                runtimeSession.SendStreamControl(writer, ProtocolV2FrameType.Cancel);
             }
             finally
             {
@@ -299,7 +294,7 @@ internal static class RpcSessionExtensions
                 ProtocolV2PayloadCodec.WriteWindowUpdate(writer, update);
                 writer.EndPacket(token);
                 ownsWriter = false;
-                session.SendPacket(writer);
+                session.SendStreamControl(writer, ProtocolV2FrameType.WindowUpdate);
             }
             finally
             {
