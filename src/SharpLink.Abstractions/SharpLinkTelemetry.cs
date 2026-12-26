@@ -616,6 +616,22 @@ public static class SharpLinkTelemetry
             CompleteEnabled(_side, exception);
         }
 
+        // Restore the dispatcher's context after metric callbacks, then stop the
+        // span in its owning context so a mapper never inherits a stopped Activity.
+        internal void CompleteSynchronousServerFailure(Exception failure)
+        {
+            if (_side is null || _completed)
+                return;
+            _completed = true;
+            RecordFailureInContext(this, _side, failure).GetAwaiter().GetResult();
+            SharpLinkTelemetryObserverIsolation.DisposeActivity(_activity);
+        }
+
+#pragma warning disable CS1998 // Use the async entry boundary to isolate synchronous listener writes.
+        private static async ValueTask RecordFailureInContext(CallScope scope, string side, Exception failure)
+            => scope.RecordCompletion(side, failure);
+#pragma warning restore CS1998
+
         // Consumer abandonment is a telemetry terminal reason, not a thrown exception.
         // Retain the previous cancellation status and error.type without allocating an exception.
         internal void CompleteConsumerAbandoned()
@@ -627,11 +643,18 @@ public static class SharpLinkTelemetry
             _activity?.SetStatus(ActivityStatusCode.Error, nameof(SharpLinkErrorCode.Cancelled));
             _activity?.SetTag("error.type", typeof(OperationCanceledException).FullName);
             FinishCompletion(_side, SharpLinkErrorCode.Cancelled);
+            SharpLinkTelemetryObserverIsolation.DisposeActivity(_activity);
         }
 
         // Keep the no-observer and already-completed guards small enough to inline.
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void CompleteEnabled(string side, Exception? exception)
+        {
+            RecordCompletion(side, exception);
+            SharpLinkTelemetryObserverIsolation.DisposeActivity(_activity);
+        }
+
+        private void RecordCompletion(string side, Exception? exception)
         {
             var status = exception switch
             {
@@ -677,7 +700,6 @@ public static class SharpLinkTelemetry
                     Stopwatch.GetElapsedTime(_started).TotalMilliseconds,
                     tags);
             }
-            SharpLinkTelemetryObserverIsolation.DisposeActivity(_activity);
         }
     }
 
