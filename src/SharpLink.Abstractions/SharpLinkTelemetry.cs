@@ -163,13 +163,9 @@ public static class SharpLinkTelemetry
             return default;
         if (activity.IsAllDataRequested)
         {
-            activity.SetTag("rpc.system", "sharplink");
-            activity.SetTag("rpc.sharplink.contract_id", metricIdentity?.ContractTag ?? (object)method.ContractId);
-            activity.SetTag("rpc.sharplink.method_id", metricIdentity?.MethodTag ?? (object)method.MethodId);
-            activity.SetTag("rpc.sharplink.method_kind", GetActivityMethodKindName(method.Kind));
             var attemptNumbers = AttemptNumberTags.Values;
             var attemptIndex = unchecked((uint)(attempt - 1));
-            activity.SetTag("rpc.sharplink.attempt",
+            SetActivityTags(activity, method, metricIdentity, "rpc.sharplink.attempt",
                 attemptIndex < (uint)attemptNumbers.Length ? attemptNumbers[attemptIndex] : attempt);
         }
         return new AttemptScope(activity);
@@ -456,16 +452,34 @@ public static class SharpLinkTelemetry
                 kind);
             if (activity is not null && activity.IsAllDataRequested)
             {
-                activity.SetTag("rpc.system", "sharplink");
-                activity.SetTag("rpc.sharplink.contract_id", metricIdentity?.ContractTag ?? (object)method.ContractId);
-                activity.SetTag("rpc.sharplink.method_id", metricIdentity?.MethodTag ?? (object)method.MethodId);
-                activity.SetTag("rpc.sharplink.method_kind", GetActivityMethodKindName(method.Kind));
-                if (requestId != 0)
-                    activity.SetTag("rpc.sharplink.request_id", requestId);
+                SetActivityTags(activity, method, metricIdentity, "rpc.sharplink.request_id",
+                    requestId == 0 ? null : requestId);
             }
         }
 
         return CallScope.Start(side, method, activity, metricIdentity);
+    }
+
+    private static void SetActivityTags(Activity activity, RpcMethodDescriptor method,
+        RpcMetricIdentity? metricIdentity, string extraKey, object? extraValue)
+    {
+        // Appending distinct keys avoids repeatedly searching a new span. Sampling
+        // and ActivityStarted callbacks can already have populated any of these keys.
+        var append = !activity.EnumerateTagObjects().MoveNext();
+        Tag("rpc.system", "sharplink");
+        Tag("rpc.sharplink.contract_id", metricIdentity?.ContractTag ?? (object)method.ContractId);
+        Tag("rpc.sharplink.method_id", metricIdentity?.MethodTag ?? (object)method.MethodId);
+        Tag("rpc.sharplink.method_kind", GetActivityMethodKindName(method.Kind));
+        if (extraValue is not null)
+            Tag(extraKey, extraValue);
+
+        void Tag(string key, object value)
+        {
+            if (append)
+                activity.AddTag(key, value);
+            else
+                activity.SetTag(key, value);
+        }
     }
 
     // Generated methods use these five names. Keep Enum.ToString's numeric
@@ -599,7 +613,6 @@ public static class SharpLinkTelemetry
 
         internal readonly bool IsEnabled => _side is not null;
         internal readonly bool HasActivity => _activity is not null;
-        internal readonly bool HasAllActivityData => _activity?.IsAllDataRequested == true;
 
         internal readonly void SetTag(string key, object? value)
         {
@@ -733,10 +746,26 @@ public static class SharpLinkTelemetry
                     OperationCanceledException => SharpLinkErrorCode.Cancelled,
                     _ => SharpLinkErrorCode.Internal
                 };
-                _activity.SetStatus(ActivityStatusCode.Error, GetMetricStatusName(status));
-                _activity.SetTag("error.type", exception.GetType().FullName);
+                SetError(_activity, status, exception.GetType());
             }
             SharpLinkTelemetryObserverIsolation.DisposeActivity(_activity);
+        }
+
+        // The validated intermediate response would produce a SharpLinkException.
+        // Propagation-only listeners also observe the failure tag and terminal status.
+        internal void CompleteWireUnavailable()
+        {
+            if (_completed || _activity is null)
+                return;
+            _completed = true;
+            SetError(_activity, SharpLinkErrorCode.Unavailable, typeof(SharpLinkException));
+            SharpLinkTelemetryObserverIsolation.DisposeActivity(_activity);
+        }
+
+        private static void SetError(Activity activity, SharpLinkErrorCode status, Type type)
+        {
+            activity.SetStatus(ActivityStatusCode.Error, GetMetricStatusName(status));
+            activity.SetTag("error.type", type.FullName);
         }
     }
 }

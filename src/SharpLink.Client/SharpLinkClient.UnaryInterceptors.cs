@@ -104,7 +104,7 @@ internal sealed partial class SharpLinkClient
         var context = new SharpLinkUnaryCallContext(method,
             new SharpLinkCallContextValue(null, null, control.Metadata, control.Deadline, clock), cancellationToken);
         var terminal = new UnaryTerminal<TRequest, TResponse>(
-            this, method, requestCodec, responseCodec, control, cancellationToken);
+            this, method, requestCodec, responseCodec, control, cancellationToken, metricIdentity);
         ValueTask<TResponse> physical;
         try
         {
@@ -148,11 +148,11 @@ internal sealed partial class SharpLinkClient
 
     private readonly struct UnaryTerminal<TRequest, TResponse>(SharpLinkClient client, RpcMethodDescriptor method,
         IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec, ResolvedCallControl control,
-        CancellationToken cancellationToken) : IRpcGeneratedUnaryTerminal<TRequest, TResponse>
+        CancellationToken cancellationToken, RpcMetricIdentity? metricIdentity) : IRpcGeneratedUnaryTerminal<TRequest, TResponse>
     {
         public ValueTask<TResponse> InvokeAsync(TRequest request)
             => client.InvokeUnaryWithOptionalRetryAsync(
-                method, request, requestCodec, responseCodec, control, cancellationToken);
+                method, request, requestCodec, responseCodec, control, cancellationToken, metricIdentity);
     }
 
     private static async ValueTask<TResponse> ValidateTypedUnaryResponseAsync<TResponse>(ValueTask<TResponse> pending)

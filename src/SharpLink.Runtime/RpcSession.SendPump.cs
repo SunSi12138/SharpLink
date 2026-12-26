@@ -537,22 +537,30 @@ internal sealed partial class RpcSession
             // oversized exception is preserved; progress frames keep the base
             // oversized semantics (admitted once when the queue is empty).
             var limit = isProtocolProgress ? _maxQueuedBytes : _normalQueueLimit;
-
-            while (true)
+            var maxCurrent = limit - bytes;
+            if (maxCurrent < 0)
             {
-                var current = Volatile.Read(ref _queuedBytes);
-                var canReserve = bytes <= limit
-                    ? current <= limit - bytes
-                    : current == 0 && (isProtocolProgress || _normalQueueLimit == _maxQueuedBytes);
-                if (!canReserve)
+                if (!isProtocolProgress && _normalQueueLimit != _maxQueuedBytes)
                     return false;
-                if (Interlocked.CompareExchange(ref _queuedBytes, current + bytes, current) == current)
+                maxCurrent = 0;
+            }
+
+            // A speculative addition can hide progress headroom and leave a waiter
+            // asleep after rollback. Retry with the count returned by the failed CAS
+            // so competing publishers need no second load or compensating release.
+            var current = Volatile.Read(ref _queuedBytes);
+            while (current <= maxCurrent)
+            {
+                var observed = Interlocked.CompareExchange(ref _queuedBytes, current + bytes, current);
+                if (observed == current)
                 {
                     if (!deferQueueMeasurement)
                         SharpLinkTelemetry.AddSendQueueBytes(bytes);
                     return true;
                 }
+                current = observed;
             }
+            return false;
         }
 
         private void ReleaseFlushedBatch(List<OwnedFrame> pending)
