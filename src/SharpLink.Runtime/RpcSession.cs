@@ -613,6 +613,7 @@ internal sealed partial class RpcSession
             try
             {
                 pump?.Stop();
+                InterruptCanceledPipeWrite();
                 if (pump is not null)
                     await pump.WaitForStopAsync().ConfigureAwait(false);
             }
