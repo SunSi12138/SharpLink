@@ -216,7 +216,7 @@ internal sealed partial class RpcSession
                         continue;
                     }
 
-                    if (await DrainProgressQueueAsync(pending).ConfigureAwait(false))
+                    if (await DrainProgressQueueAsync(pending).ConfigureAwait(false) != 0)
                     {
                         // Progress frames must not wait for a full batch:
                         // flush whatever the batch still holds (LowLatency
@@ -232,13 +232,20 @@ internal sealed partial class RpcSession
                     var normalFramesSinceInterleave = 0;
                     while (_normalQueue.Reader.TryRead(out var frame))
                     {
-                        if (pending.Count == 0)
+                        // Terminal cleanup must own this frame before inspecting its
+                        // memory or attempting any writes that could fail.
+                        pending.Add(frame);
+                        // Cancel stays behind its Request in the normal FIFO, but must
+                        // also follow earlier receive credits on the progress FIFO.
+                        if (IsCancel(frame) && HasProgressFrames())
+                        {
+                            await DrainProgressBeforeCancelAsync(pending).ConfigureAwait(false);
+                            bytesAccumulated = 0;
+                        }
+
+                        if (pending.Count == 1)
                             batchStartTimestamp = _timeProvider.GetTimestamp();
 
-                        // Take ownership of the frame before any write can fail: a fault during
-                        // the batch copy/FlushAsync must still release the frame and complete its
-                        // flush waiter through the terminal drain in the finally block.
-                        pending.Add(frame);
                         // The frame already carries the wire TimeBudget stamped once by the
                         // producer, so the pump never samples, rewrites, or compacts a
                         // process-local deadline. It only coalesces the batch's frames into one
@@ -264,7 +271,7 @@ internal sealed partial class RpcSession
                         if (normalFramesSinceInterleave >= NormalFramesPerInterleave)
                         {
                             normalFramesSinceInterleave = 0;
-                            if (await DrainProgressQueueAsync(pending).ConfigureAwait(false))
+                            if (await DrainProgressQueueAsync(pending).ConfigureAwait(false) != 0)
                             {
                                 if (pending.Count > 0)
                                 {
@@ -385,25 +392,58 @@ internal sealed partial class RpcSession
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(flushCleanupFailure).Throw();
         }
 
+        // A Cancel carries either no payload or a single negotiated reason byte.
+        private static bool IsCancel(in OwnedFrame frame)
+            => frame.Length >= ProtocolV2Constants.HeaderBytes &&
+               frame.Length <= ProtocolV2Constants.HeaderBytes + 1 &&
+               (ProtocolV2FrameType)frame.Memory.Span[5] == ProtocolV2FrameType.Cancel;
+
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        private async ValueTask DrainProgressBeforeCancelAsync(List<OwnedFrame> pending)
+        {
+            var cancel = pending[^1];
+            pending.RemoveAt(pending.Count - 1);
+            try
+            {
+                // All progress frames already visible when Cancel was dequeued are
+                // reserved in this byte snapshot. FIFO plus a fixed budget covers
+                // that entire prefix without chasing a live producer indefinitely.
+                var remaining = QueuedBytes;
+                while (remaining > 0)
+                {
+                    var drained = await DrainProgressQueueAsync(pending).ConfigureAwait(false);
+                    if (drained == 0)
+                        break;
+                    remaining -= drained;
+                    if (pending.Count > 0)
+                        await FlushAndReleaseAsync(pending).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                // Even on a failed progress flush, terminal cleanup owns this
+                // dequeued Cancel and must release its reservation and receipt.
+                pending.Add(cancel);
+            }
+        }
+
         // Only the pump consumes this operation, once, before starting another drain.
         // Reuse the async frame when a LowLatency progress flush genuinely suspends.
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-        private async ValueTask<bool> DrainProgressQueueAsync(List<OwnedFrame> pending)
+        private async ValueTask<long> DrainProgressQueueAsync(List<OwnedFrame> pending)
         {
-            // The drain runs until the progress queue is empty so the service
-            // rate always matches the arrival rate.
-            var drained = false;
+            long drainedBytes = 0;
             var drainedCount = 0;
             while (drainedCount < ProgressFramesPerDrain &&
                    _progressQueue.Reader.TryRead(out var frame))
             {
                 pending.Add(frame);
-                drained = true;
+                drainedBytes += frame.Length;
                 drainedCount++;
                 if (_flushPolicyState.Capture().FlushEveryFrame)
                     await FlushAndReleaseAsync(pending).ConfigureAwait(false);
             }
-            return drained;
+            return drainedBytes;
         }
 
         /// <summary>
