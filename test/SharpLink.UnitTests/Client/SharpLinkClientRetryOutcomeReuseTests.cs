@@ -301,7 +301,7 @@ public sealed class SharpLinkClientRetryOutcomeReuseTests
             var first = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request)
                 .WaitAsync(TimeSpan.FromSeconds(5));
             Ensure(CaptureObserver(connection.PendingCalls) is IBuiltinWireRetryObserver
-                { WireRetryIsArmed: true, RequiresRemoteException: false }, "sampled intermediate wire error can be reported directly");
+            { WireRetryIsArmed: true, RequiresRemoteException: false }, "sampled intermediate wire error can be reported directly");
             await InjectErrorAsync(transport, first, SharpLinkErrorCode.Unavailable);
             if (cancel)
             {
@@ -390,7 +390,7 @@ public sealed class SharpLinkClientRetryOutcomeReuseTests
         var request = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request)
             .WaitAsync(TimeSpan.FromSeconds(5));
         Ensure(CaptureObserver(connection.PendingCalls) is IBuiltinWireRetryObserver
-            { WireRetryIsArmed: true, RequiresRemoteException: true }, "the admission lease requires a real error");
+        { WireRetryIsArmed: true, RequiresRemoteException: true }, "the admission lease requires a real error");
         const string message = "queue exhausted λ";
         const ushort detail = SharpLinkErrorDetails.ResourceExhausted.AdmissionQueue;
         var payload = new ArrayBufferWriter<byte>();
@@ -402,7 +402,7 @@ public sealed class SharpLinkClientRetryOutcomeReuseTests
         Ensure(error is { Code: SharpLinkErrorCode.ResourceExhausted, DetailCode: detail, Message: message },
             "an armed retry must preserve a different remote code, detail and message");
         Ensure(admission.Reports.Count == 1 && admission.Reports[0].Outcome is
-            { Kind: SharpLinkEndpointOutcomeKind.RemoteError, ErrorCode: SharpLinkErrorCode.ResourceExhausted, ResponseObserved: true },
+        { Kind: SharpLinkEndpointOutcomeKind.RemoteError, ErrorCode: SharpLinkErrorCode.ResourceExhausted, ResponseObserved: true },
             "the single lease observes the original remote failure");
         Ensure(stopped.Count == 2 && stopped[0].OperationName == "sharplink.rpc.attempt" &&
             stopped[1].OperationName == "sharplink.rpc" && ReferenceEquals(stopped[0].Parent, stopped[1]) &&
@@ -454,7 +454,7 @@ public sealed class SharpLinkClientRetryOutcomeReuseTests
         var request = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request)
             .WaitAsync(TimeSpan.FromSeconds(5));
         Ensure(CaptureObserver(connection.PendingCalls) is IBuiltinWireRetryObserver
-            { WireRetryIsArmed: true, RequiresRemoteException: true }, "the admitted attempt must use the wire retry path");
+        { WireRetryIsArmed: true, RequiresRemoteException: true }, "the admitted attempt must use the wire retry path");
         await InjectErrorAsync(transport, request, SharpLinkErrorCode.Unavailable);
         var error = await EnsureThrows<SharpLinkException>(pending.WaitAsync(TimeSpan.FromSeconds(5)));
         Ensure(error.Code == SharpLinkErrorCode.DeadlineExceeded && admission.Claimed &&
