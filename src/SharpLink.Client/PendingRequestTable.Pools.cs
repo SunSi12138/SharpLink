@@ -7,6 +7,12 @@ partial class PendingRequestTable
     internal static int CountRetainedOperationsForTests<T>(RpcRequestOperation<T> operation)
         => RpcOperationPool<T>.CountRetainedForTests(operation);
 
+    internal static int TotalRetainedOperationsForTests<T>()
+        => RpcOperationPool<T>.TotalRetainedForTests();
+
+    internal static int TotalRetainedPendingCallsForTests
+        => PendingCall.TotalRetainedForTests();
+
     [StructLayout(LayoutKind.Explicit, Size = 64)]
     internal struct PoolCacheLinePad;
 
@@ -35,6 +41,19 @@ partial class PendingRequestTable
                     matches += shard.CountMatchesUnderGate(operation);
             }
             return matches;
+        }
+
+        internal static int TotalRetainedForTests()
+        {
+            var total = 0;
+            foreach (var shard in Shards)
+            {
+                if (Volatile.Read(ref shard.FastSlot) is not null)
+                    total++;
+                lock (shard.Gate)
+                    total += shard.Count;
+            }
+            return total;
         }
 
         private static RpcRequestOperation<T>? TakeRetained(int home)
@@ -215,6 +234,19 @@ partial class PendingRequestTable
         private const int ShardMask = ShardCount - 1;
         private const int ShardStackCapacity = (MaxRetained / ShardCount) - 1;
         private static readonly RetainedShard[] Shards = CreateShards();
+
+        internal static int TotalRetainedForTests()
+        {
+            var total = 0;
+            foreach (var shard in Shards)
+            {
+                if (Volatile.Read(ref shard.FastSlot) is not null)
+                    total++;
+                lock (shard.Gate)
+                    total += shard.Count;
+            }
+            return total;
+        }
 
         private PendingRequestTable? _table;
         private CancellationTokenRegistration _cancellationRegistration;

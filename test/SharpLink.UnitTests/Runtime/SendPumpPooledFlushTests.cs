@@ -200,7 +200,8 @@ public class SendPumpPooledFlushTests
             leaseA.BeforeCancelGateForTests = () =>
             {
                 cancelEntered.Set();
-                allowCancelToContinue.Wait(Timeout);
+                if (!allowCancelToContinue.Wait(Timeout))
+                    throw new TimeoutException("Lease A cancellation barrier timed out instead of being released.");
             };
 
             // Lease A: register cancelable token, start cancel callback and pause it BEFORE _gate.
@@ -226,6 +227,8 @@ public class SendPumpPooledFlushTests
             var frameB = CreateFrame(progress: false, 102);
             var sentB = session.SendPacketAndFlushAsync(frameB, CancellationToken.None).AsTask();
             await output.Registered.WaitAsync(Timeout);
+            Ensure(!cancelTask.IsCompleted,
+                "Lease A's cancel callback must still be blocked at the barrier while Lease B is active");
 
             // Release Lease A's late cancellation callback; it must NOT disturb Lease B.
             allowCancelToContinue.Set();

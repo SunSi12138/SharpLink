@@ -205,6 +205,12 @@ internal static class SharpLinkModuleRpcChannel
             throw new InvalidOperationException("A logical RPC stream can only be enumerated once.");
     }
 
+    private static ValueTask<bool> CanceledMoveNext(OperationCanceledException canceled)
+        => ValueTask.FromCanceled<bool>(
+            canceled.CancellationToken.IsCancellationRequested
+                ? canceled.CancellationToken
+                : new CancellationToken(canceled: true));
+
     private sealed class StaticServerStreamingInvocation<TRequest, TResponse>(
         SharpLinkClient inner, RpcMethodDescriptor method, TRequest request,
         IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
@@ -231,13 +237,14 @@ internal static class SharpLinkModuleRpcChannel
             if (_enumerator is { } enumerator)
             {
                 try { return enumerator.MoveNextAsync(); }
+                catch (OperationCanceledException canceled) { return CanceledMoveNext(canceled); }
                 catch (Exception exception) { return ValueTask.FromException<bool>(exception); }
             }
 
-            if (SharpLinkTelemetry.ClientActivitySource.HasListeners())
-                return StartInitialMoveNextIsolated().Result;
-
-            return StartInitialMoveNextCore();
+            // Always isolate initial stream start/enumeration in a copy-on-write ExecutionContext
+            // (0 heap allocation when synchronous) so dynamic ActivityListener attachment between
+            // progress checks and StartClientCall can never leak Activity.Current into the caller.
+            return StartInitialMoveNextIsolated().Result;
         }
 
 #pragma warning disable CS1998 // Deliberately synchronous async-method entry boundary for ExecutionContext isolation.
@@ -255,6 +262,10 @@ internal static class SharpLinkModuleRpcChannel
                 var enumerator = stream.GetAsyncEnumerator(_enumerationCancellation);
                 _enumerator = enumerator;
                 return enumerator.MoveNextAsync();
+            }
+            catch (OperationCanceledException canceled)
+            {
+                return CanceledMoveNext(canceled);
             }
             catch (Exception exception)
             {
@@ -337,12 +348,7 @@ internal static class SharpLinkModuleRpcChannel
         {
             var enumerator = _enumerator;
             if (enumerator is null)
-            {
-                if (SharpLinkTelemetry.ClientActivitySource.HasListeners())
-                    return StartInitialMoveNextIsolated().Result;
-
-                return StartInitialMoveNextCore();
-            }
+                return StartInitialMoveNextIsolated().Result;
 
             return MoveNextWithEnumerator(enumerator);
         }
@@ -365,6 +371,11 @@ internal static class SharpLinkModuleRpcChannel
                 enumerator = stream.GetAsyncEnumerator(_enumerationCancellation);
                 _enumerator = enumerator;
             }
+            catch (OperationCanceledException canceled)
+            {
+                ReleaseLogicalCall(ref _ownsLogicalCall);
+                return CanceledMoveNext(canceled);
+            }
             catch (Exception exception)
             {
                 ReleaseLogicalCall(ref _ownsLogicalCall);
@@ -378,6 +389,11 @@ internal static class SharpLinkModuleRpcChannel
         {
             ValueTask<bool> move;
             try { move = enumerator.MoveNextAsync(); }
+            catch (OperationCanceledException canceled)
+            {
+                ReleaseLogicalCall(ref _ownsLogicalCall);
+                return CanceledMoveNext(canceled);
+            }
             catch (Exception exception)
             {
                 ReleaseLogicalCall(ref _ownsLogicalCall);

@@ -132,6 +132,111 @@ public sealed class RpcRequestOperationWorkItemTests
     }
 
     [Test]
+    public async Task ConcurrentCompletionAndUnsafeRegistrationShouldDispatchOnceOffCompletionThread()
+    {
+        // Race 1: OnCompleted pauses before CAS -> CompleteResponse finishes -> OnCompleted resumes and queues once.
+        {
+            var returned = 0;
+            var invoked = 0;
+            var op = new RpcRequestOperation<int>(_ => Interlocked.Increment(ref returned));
+            var task = op.AsValueTask();
+            using var enteredBeforeCas = new ManualResetEventSlim();
+            using var allowCas = new ManualResetEventSlim();
+            var done = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var regTid = 0;
+            var contTid = 0;
+            var contIsTp = false;
+
+            op.BeforeUnsafeRegisterCasForTests = () =>
+            {
+                enteredBeforeCas.Set();
+                if (!allowCas.Wait(TimeSpan.FromSeconds(5)))
+                    throw new TimeoutException("Race 1 barrier timed out.");
+            };
+
+            var registrar = new Thread(() =>
+            {
+                Volatile.Write(ref regTid, Environment.CurrentManagedThreadId);
+                var awaiter = task.ConfigureAwait(false).GetAwaiter();
+                awaiter.UnsafeOnCompleted(() =>
+                {
+                    Interlocked.Increment(ref invoked);
+                    Volatile.Write(ref contTid, Environment.CurrentManagedThreadId);
+                    contIsTp = Thread.CurrentThread.IsThreadPoolThread;
+                    done.TrySetResult(awaiter.GetResult());
+                });
+            }) { IsBackground = true };
+            registrar.Start();
+
+            if (!enteredBeforeCas.Wait(TimeSpan.FromSeconds(5)))
+                throw new TimeoutException("Registrar did not reach pre-CAS barrier.");
+
+            op.CompleteResponse(null);
+            allowCas.Set();
+            registrar.Join(TimeSpan.FromSeconds(5));
+
+            var result = await done.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            if (result != 0 || Volatile.Read(ref invoked) != 1 || Volatile.Read(ref returned) != 1 ||
+                Volatile.Read(ref contTid) == Volatile.Read(ref regTid) || !contIsTp)
+            {
+                throw new InvalidOperationException(
+                    $"Race 1 failed: result={result}, invoked={invoked}, returned={returned}, contIsTp={contIsTp}.");
+            }
+        }
+
+        // Race 2: CompleteCore pauses in DispatchCompleting -> OnCompleted hands off via CAS (4->5) -> CompleteCore queues once.
+        {
+            var returned = 0;
+            var invoked = 0;
+            var op = new RpcRequestOperation<int>(_ => Interlocked.Increment(ref returned));
+            var task = op.AsValueTask();
+            using var enteredCompleting = new ManualResetEventSlim();
+            using var allowFinish = new ManualResetEventSlim();
+            var done = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var compTid = 0;
+            var contTid = 0;
+            var contIsTp = false;
+
+            op.BeforeCompleteFinishForTests = () =>
+            {
+                enteredCompleting.Set();
+                if (!allowFinish.Wait(TimeSpan.FromSeconds(5)))
+                    throw new TimeoutException("Race 2 barrier timed out.");
+            };
+
+            var completer = new Thread(() =>
+            {
+                Volatile.Write(ref compTid, Environment.CurrentManagedThreadId);
+                op.CompleteResponse(null);
+            }) { IsBackground = true };
+            completer.Start();
+
+            if (!enteredCompleting.Wait(TimeSpan.FromSeconds(5)))
+                throw new TimeoutException("Completer did not reach Completing barrier.");
+
+            var awaiter = task.ConfigureAwait(false).GetAwaiter();
+            awaiter.UnsafeOnCompleted(() =>
+            {
+                Interlocked.Increment(ref invoked);
+                Volatile.Write(ref contTid, Environment.CurrentManagedThreadId);
+                contIsTp = Thread.CurrentThread.IsThreadPoolThread;
+                done.TrySetResult(awaiter.GetResult());
+            });
+
+            allowFinish.Set();
+            completer.Join(TimeSpan.FromSeconds(5));
+
+            var result = await done.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            if (result != 0 || Volatile.Read(ref invoked) != 1 || Volatile.Read(ref returned) != 1 ||
+                Volatile.Read(ref contTid) == Volatile.Read(ref compTid) || !contIsTp)
+            {
+                throw new InvalidOperationException(
+                    $"Race 2 failed: result={result}, invoked={invoked}, returned={returned}, contIsTp={contIsTp}.");
+            }
+        }
+    }
+
+    [Test]
     public async Task ContextFlowingContinuationPreservesExecutionContextAcrossCompletion()
     {
         var returned = 0;

@@ -58,6 +58,8 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
         _buffered += bytes;
     }
 
+    internal Action? BeforeSubmitWriteForTests { get; set; }
+
     public override ValueTask<FlushResult> WriteAsync(
         ReadOnlyMemory<byte> source,
         CancellationToken cancellationToken = default)
@@ -66,12 +68,18 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
             return new ValueTask<FlushResult>(new FlushResult(isCanceled: false, isCompleted: true));
         if (cancellationToken.IsCancellationRequested)
             return ValueTask.FromCanceled<FlushResult>(cancellationToken);
-        if (!source.IsEmpty)
-        {
-            source.Span.CopyTo(GetSpan(source.Length));
-            Advance(source.Length);
-        }
-        return FlushAsync(cancellationToken);
+        if (source.IsEmpty)
+            return FlushAsync(cancellationToken);
+
+        // Consume any pending CancelPendingFlush() before copying external source bytes
+        // into _buffer so rejected bytes are never buffered or flushed on a later write/Complete.
+        if (!TryPrepareCancellation(cancellationToken, out var writeToken))
+            return new ValueTask<FlushResult>(new FlushResult(isCanceled: true, isCompleted: false));
+
+        var previousBuffered = _buffered;
+        source.Span.CopyTo(GetSpan(source.Length));
+        Advance(source.Length);
+        return SubmitPreparedFlushAsync(cancellationToken, writeToken, previousBuffered);
     }
 
     public override ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
@@ -85,6 +93,23 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
 
         if (!TryPrepareCancellation(cancellationToken, out var writeToken))
             return new ValueTask<FlushResult>(new FlushResult(isCanceled: true, isCompleted: false));
+
+        return SubmitPreparedFlushAsync(cancellationToken, writeToken, rollbackBufferedOnPreIoCancel: _buffered);
+    }
+
+    private ValueTask<FlushResult> SubmitPreparedFlushAsync(
+        CancellationToken cancellationToken,
+        CancellationToken writeToken,
+        int rollbackBufferedOnPreIoCancel)
+    {
+        BeforeSubmitWriteForTests?.Invoke();
+        if (writeToken.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            _buffered = rollbackBufferedOnPreIoCancel;
+            ReleaseBufferIfOversized();
+            TakeCancelRequested();
+            return new ValueTask<FlushResult>(new FlushResult(isCanceled: true, isCompleted: false));
+        }
 
         var payload = _buffer.AsMemory(0, _buffered);
         var slot = _slotA.TryAcquire() ? _slotA : _slotB.TryAcquire() ? _slotB : null;

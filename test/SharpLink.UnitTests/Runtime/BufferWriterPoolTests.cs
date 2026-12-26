@@ -169,30 +169,112 @@ public class BufferWriterPoolTests
 
         var total = maxPooledWriters + 16;
         var rented = new IRpcByteBufferWriter[total];
+        var returnedSet = new HashSet<object>(ReferenceEqualityComparer.Instance);
         for (var i = 0; i < total; i++)
+        {
             rented[i] = pool.Rent();
+            returnedSet.Add(rented[i]);
+        }
 
-        // Return across multiple threads to populate distinct shards.
-        Parallel.For(0, total, i => pool.Return(rented[i]));
+        // Return across dedicated threads so multiple shards participate and total capacity fills.
+        var threads = Enumerable.Range(0, 8).Select(worker => new Thread(() =>
+        {
+            for (var i = worker; i < total; i += 8)
+                pool.Return(rented[i]);
+        }) { IsBackground = true }).ToArray();
+        foreach (var t in threads) t.Start();
+        foreach (var t in threads) Ensure(t.Join(TimeSpan.FromSeconds(5)), "return worker timed out");
 
         var retained = pool.RetainedCountForTests;
         Ensure(retained > 0 && retained <= maxPooledWriters,
             $"expected 1 <= retained <= {maxPooledWriters}, observed {retained}");
 
-        // Rent all retained instances back and verify every returned instance is distinct and clean.
+        // Rent all retained instances back and verify every retained instance came from returnedSet with no duplicates.
         var active = new HashSet<object>(ReferenceEqualityComparer.Instance);
-        var reRented = new IRpcByteBufferWriter[maxPooledWriters];
-        for (var i = 0; i < maxPooledWriters; i++)
+        var reRented = new IRpcByteBufferWriter[retained];
+        for (var i = 0; i < retained; i++)
         {
             var writer = pool.Rent();
+            Ensure(returnedSet.Contains(writer), "re-rented writer must come from previously returned instances");
             Ensure(active.Add(writer), "sharded pool returned duplicate active writer instance");
             Ensure(writer.WrittenCount == 0, "reused writer must start empty");
             reRented[i] = writer;
         }
+        Ensure(pool.RetainedCountForTests == 0, "draining all retained instances must empty every shard");
         foreach (var writer in reRented)
             pool.Return(writer);
         pool.Dispose();
         Ensure(pool.RetainedCountForTests == 0, "Dispose must drain all shards");
+    }
+
+    [Test]
+    public void ShardedPoolShouldStealFromDonorShardWhenLocalShardIsEmpty()
+    {
+        using var pool = CreatePool(options =>
+        {
+            options.InitialCapacity = 32;
+            options.MaxPooledWriters = 16;
+            options.MaxRetainedCapacityBytes = 256;
+        });
+
+        var donorShard = -1;
+        var returnedByDonor = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        var producer = new Thread(() =>
+        {
+            donorShard = Environment.CurrentManagedThreadId & 7;
+            var batch = new[] { pool.Rent(), pool.Rent(), pool.Rent(), pool.Rent() };
+            foreach (var w in batch)
+            {
+                returnedByDonor.Add(w);
+                pool.Return(w);
+            }
+        }) { IsBackground = true };
+        producer.Start();
+        Ensure(producer.Join(TimeSpan.FromSeconds(5)), "producer timed out");
+        Ensure(pool.RetainedCountForTests >= 1, "donor shard should retain returned writers");
+
+        // Spawn consumer threads until one maps to a different shard index (whose local shard is guaranteed empty).
+        IRpcByteBufferWriter? stolen = null;
+        var consumerShard = -1;
+        var keeperThreads = new List<Thread>();
+        using var releaseKeepers = new ManualResetEventSlim();
+        try
+        {
+            for (var attempt = 0; attempt < 32 && stolen is null; attempt++)
+            {
+                using var checkedShard = new ManualResetEventSlim();
+                var thread = new Thread(() =>
+                {
+                    var shard = Environment.CurrentManagedThreadId & 7;
+                    if (shard != donorShard)
+                    {
+                        consumerShard = shard;
+                        stolen = pool.Rent();
+                        checkedShard.Set();
+                    }
+                    else
+                    {
+                        checkedShard.Set();
+                        releaseKeepers.Wait(TimeSpan.FromSeconds(5));
+                    }
+                }) { IsBackground = true };
+                keeperThreads.Add(thread);
+                thread.Start();
+                Ensure(checkedShard.Wait(TimeSpan.FromSeconds(5)), "consumer probe timed out");
+            }
+        }
+        finally
+        {
+            releaseKeepers.Set();
+            foreach (var t in keeperThreads)
+                t.Join(TimeSpan.FromSeconds(5));
+        }
+
+        Ensure(consumerShard >= 0 && consumerShard != donorShard && stolen is not null,
+            "failed to run consumer on a distinct shard");
+        Ensure(returnedByDonor.Contains(stolen!),
+            $"consumer on empty shard {consumerShard} must steal an instance returned on donor shard {donorShard}");
+        pool.Return(stolen!);
     }
 
     [Test]
@@ -317,6 +399,12 @@ public class BufferWriterPoolTests
             Ensure(await burstOps[i].AsValueTask().ConfigureAwait(false) == 77, "burst result mismatch");
         }
         Ensure(table.ActiveCount == 0, $"expected 0 active pending calls, observed {table.ActiveCount}");
+        var retainedCalls = PendingRequestTable.TotalRetainedPendingCallsForTests;
+        var retainedOps = PendingRequestTable.TotalRetainedOperationsForTests<int>();
+        Ensure(retainedCalls > 0 && retainedCalls <= 4096,
+            $"PendingCall pool retained count must stay bounded within 4096, observed {retainedCalls}");
+        Ensure(retainedOps > 0 && retainedOps <= 4096,
+            $"RpcOperationPool<int> retained count must stay bounded within 4096, observed {retainedOps}");
     }
 
     private static SharpLinkBufferWriterPool CreatePool(Action<BufferWriterPoolOptions> configure)

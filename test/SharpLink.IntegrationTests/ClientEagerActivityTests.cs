@@ -206,10 +206,174 @@ public sealed class ClientEagerActivityTests
             "disposing streams must keep caller Activity.Current intact");
         var stopped = telemetry.Stops.ToArray();
         Ensure(stopped.Length == 2 &&
-               stopped[0].ParentId == parent.Id &&
-               stopped[1].ParentId == parent.Id &&
+               stopped[0].TraceId == parent.TraceId &&
+               stopped[0].ParentSpanId == parent.SpanId &&
+               stopped[1].TraceId == parent.TraceId &&
+               stopped[1].ParentSpanId == parent.SpanId &&
                stopped[0].SpanId != stopped[1].SpanId,
             "both sibling streams must be direct children of parent with distinct SpanIds");
+    }
+
+    [Test]
+    [NotInParallel]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task StaticStreamDisposalAndSynchronousEofUnderUnrelatedActivityMustPreserveQ(bool duplex)
+    {
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = budget.Token;
+        var serverBuilder = SharpLinkServerBuilder.Create();
+        serverBuilder.UseTcp(0, IPAddress.Loopback);
+        var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
+        await using var server = serverBuilder.Build();
+        await using var client = SharpClientBuilder.Create()
+            .UseTcp(IPAddress.Loopback.ToString(), port)
+            .DisableRequestTimeout()
+            .Build();
+        await server.StartAsync(ct);
+        await client.ConnectAsync(ct);
+        var proxy = client.CreateProxy<ICompressionService>();
+        await proxy.PrepareAsync(TimeSpan.FromSeconds(5), ct);
+
+        using var parentP = new Activity("caller-P").SetIdFormat(ActivityIdFormat.W3C).Start();
+        using var telemetry = new ClientCompletions(parentP);
+
+        // Case 1: Start stream and read first item under P, then enter unrelated Activity Q and Dispose early.
+        IAsyncEnumerable<byte[]> NewTwoItemCall() => duplex
+            ? proxy.Service.DuplexBytesAsync(TwoInputs())
+            : proxy.Service.DownloadBytesAsync(2, 1);
+
+        var earlyStream = NewTwoItemCall();
+        var earlyEnum = earlyStream.GetAsyncEnumerator(ct);
+        Ensure(await earlyEnum.MoveNextAsync().AsTask().WaitAsync(ct), "first item under P");
+        Ensure(ReferenceEquals(Activity.Current, parentP), "caller must remain in P after first MoveNext");
+
+        using (var unrelatedQ = new Activity("unrelated-Q").SetIdFormat(ActivityIdFormat.W3C).Start())
+        {
+            var disposeTask = earlyEnum.DisposeAsync();
+            Ensure(ReferenceEquals(Activity.Current, unrelatedQ),
+                "synchronous DisposeAsync stop must not overwrite unrelated Activity Q with P");
+            await disposeTask.AsTask().WaitAsync(ct);
+            Ensure(ReferenceEquals(Activity.Current, unrelatedQ),
+                "awaiting DisposeAsync must preserve unrelated Activity Q");
+        }
+        Ensure(ReferenceEquals(Activity.Current, parentP), "exiting Q must return to P");
+        Ensure(telemetry.Stops.Count == 1, "early disposal must stop the RPC Activity exactly once");
+
+        // Case 2: Start single-item stream under P, read item 1, enter Q, then advance to EOF under Q.
+        var eofStream = duplex
+            ? proxy.Service.DuplexBytesAsync(OneInput())
+            : proxy.Service.DownloadBytesAsync(1, 1);
+        await using (var eofEnum = eofStream.GetAsyncEnumerator(ct))
+        {
+            Ensure(await eofEnum.MoveNextAsync().AsTask().WaitAsync(ct), "single item under P");
+            Ensure(ReferenceEquals(Activity.Current, parentP), "caller must remain in P after item 1");
+            // Give the transport a brief moment so EOF frame is already buffered (hitting synchronous EOF path).
+            await Task.Delay(20, ct);
+
+            using (var unrelatedQ = new Activity("unrelated-Q-eof").SetIdFormat(ActivityIdFormat.W3C).Start())
+            {
+                var eofMove = eofEnum.MoveNextAsync();
+                Ensure(ReferenceEquals(Activity.Current, unrelatedQ),
+                    "synchronous EOF MoveNextAsync must not overwrite unrelated Activity Q with P");
+                Ensure(!await eofMove.AsTask().WaitAsync(ct), "second MoveNextAsync must reach EOF");
+                Ensure(ReferenceEquals(Activity.Current, unrelatedQ),
+                    "awaiting EOF MoveNextAsync must preserve unrelated Activity Q");
+            }
+        }
+        Ensure(ReferenceEquals(Activity.Current, parentP), "exiting Q after EOF must return to P");
+        Ensure(telemetry.Stops.Count == 2, "normal EOF must stop the second RPC Activity exactly once");
+
+        static async IAsyncEnumerable<byte[]> TwoInputs(
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken inputCt = default)
+        {
+            yield return [1];
+            await Task.Delay(TimeSpan.FromSeconds(5), inputCt);
+            yield return [2];
+        }
+
+        static async IAsyncEnumerable<byte[]> OneInput()
+        {
+            yield return [1];
+            await Task.CompletedTask;
+        }
+    }
+
+    [Test]
+    [NotInParallel]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task StaticStreamDynamicListenerAttachedDuringProgressCheckMustNotLeakActivity(bool duplex)
+    {
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = budget.Token;
+        var clock = new PausingTimestampTimeProvider();
+        var serverBuilder = SharpLinkServerBuilder.Create();
+        serverBuilder.UseTcp(0, IPAddress.Loopback);
+        var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
+        await using var server = serverBuilder.Build();
+        await using var client = SharpClientBuilder.Create()
+            .UseTcp(IPAddress.Loopback.ToString(), port)
+            .UseTimeProvider(clock)
+            .DisableRequestTimeout()
+            .Build();
+        await server.StartAsync(ct);
+        await client.ConnectAsync(ct);
+        var proxy = client.CreateProxy<ICallShapeService>();
+        await proxy.PrepareAsync(TimeSpan.FromSeconds(5), ct);
+
+        using var parent = new Activity("dynamic-listener-parent").SetIdFormat(ActivityIdFormat.W3C).Start();
+        ClientCompletions? telemetry = null;
+        try
+        {
+            // No ActivityListener attached when MoveNextAsync() begins!
+            var stream = duplex
+                ? proxy.Service.DuplexTimeoutNoPayloadAsync(SingleInput())
+                : proxy.Service.ServerStreamTimeoutNoPayloadAsync();
+            await using var reader = stream.GetAsyncEnumerator(ct);
+
+            clock.ArmPauseOnNextTimestamp(() =>
+            {
+                // Dynamically attach the listener inside EnsureLogicalCallProgress's GetTimestamp call.
+                telemetry = new ClientCompletions(parent);
+            });
+
+            var firstMove = reader.MoveNextAsync();
+            Ensure(ReferenceEquals(Activity.Current, parent),
+                "dynamically attached ActivityListener during MoveNextAsync startup must not leak child Activity into caller");
+            while (await firstMove.AsTask().WaitAsync(ct))
+                firstMove = reader.MoveNextAsync();
+            Ensure(ReferenceEquals(Activity.Current, parent),
+                "caller Activity.Current must remain parent after stream completion");
+            Ensure(telemetry is not null && telemetry.Stops.Count == 1 &&
+                   telemetry.Stops.First().TraceId == parent.TraceId &&
+                   telemetry.Stops.First().ParentSpanId == parent.SpanId,
+                "dynamically observed stream must produce one child span parented to caller");
+        }
+        finally
+        {
+            telemetry?.Dispose();
+        }
+
+        static async IAsyncEnumerable<int> SingleInput()
+        {
+            yield return 7;
+            await Task.CompletedTask;
+        }
+    }
+
+    private sealed class PausingTimestampTimeProvider : TimeProvider
+    {
+        private Action? _onNextTimestamp;
+
+        internal void ArmPauseOnNextTimestamp(Action callback)
+            => Interlocked.Exchange(ref _onNextTimestamp, callback);
+
+        public override long GetTimestamp()
+        {
+            Interlocked.Exchange(ref _onNextTimestamp, null)?.Invoke();
+            return base.GetTimestamp();
+        }
     }
 
     private static async Task ExpectCancellationOrErrorAsync(ValueTask<bool> move)
@@ -265,7 +429,8 @@ public sealed class ClientEagerActivityTests
         internal ClientCompletions(Activity parent)
         {
             bool IsOurCall(Activity? activity) => activity is { OperationName: "sharplink.rpc", Kind: ActivityKind.Client }
-                && activity.ParentId == parent.Id;
+                && activity.TraceId == parent.TraceId
+                && activity.ParentSpanId == parent.SpanId;
             _activities = new ActivityListener
             {
                 ShouldListenTo = static source => source.Name == "SharpLink.Client",

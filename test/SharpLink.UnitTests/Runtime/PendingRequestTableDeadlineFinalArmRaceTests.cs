@@ -104,7 +104,8 @@ public class PendingRequestTableDeadlineFinalArmRaceTests
         {
             Volatile.Write(ref observedIdA, id);
             enteredPostRegCancel.Set();
-            allowPostRegCancel.Wait(CoordinationTimeout);
+            if (!allowPostRegCancel.Wait(CoordinationTimeout))
+                throw new TimeoutException("Post-registration cancellation barrier timed out instead of being released.");
         };
 
         using var canceledCts = new CancellationTokenSource();
@@ -152,6 +153,8 @@ public class PendingRequestTableDeadlineFinalArmRaceTests
             Ensure(ReferenceEquals(callA, callB),
                 "Request B should reuse the pooled PendingCall returned by Request A");
             Ensure(idB != idA, "Request B must have a distinct request ID");
+            Ensure(!rentATask.IsCompleted,
+                "Request A must still be paused at the post-registration barrier while Request B owns the reused PendingCall");
 
             // Release Thread A's post-registration cancellation check; it must target idA, not call.Id (idB).
             allowPostRegCancel.Set();

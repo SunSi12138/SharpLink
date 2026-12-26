@@ -210,17 +210,19 @@ public sealed class SharpLinkClientRetryBehaviorTests
             await client.ConnectAsync();
             var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
 
+            var expectedTimerTimestamp = delay == TimeSpan.MaxValue
+                ? SharpLinkTimer.MaximumDelay.Ticks
+                : delay.Ticks;
             var invocation = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared: prepared).AsTask();
             var request = await WaitForBoundRequestAsync(transport, slot: 0);
+            // Negative control: existing connection heartbeat timer must not satisfy the retry backoff predicate.
+            Ensure(!clock.HasActiveTimerAt(expectedTimerTimestamp),
+                "connection heartbeat timer must not satisfy the retry backoff due-time predicate");
             await InjectErrorAsync(transport, request, SharpLinkErrorCode.Unavailable);
             await policy.EvaluationStarted.WaitAsync(TimeSpan.FromSeconds(2));
-            Ensure(SpinWait.SpinUntil(() =>
-                    clock.ActiveTimerCount > 0 &&
-                    (delay == TimeSpan.MaxValue
-                        ? clock.EarliestTimerTimestamp is > 0 and < long.MaxValue
-                        : clock.EarliestTimerTimestamp == delay.Ticks),
+            Ensure(SpinWait.SpinUntil(() => clock.HasActiveTimerAt(expectedTimerTimestamp),
                 TimeSpan.FromSeconds(2)) && !invocation.IsCompleted,
-                "retry backoff delay timer must be armed before stop");
+                "exact retry backoff delay slice timer must be armed before stop");
 
             var stoppedAt = Stopwatch.GetTimestamp();
             var stop = client.StopAsync().AsTask();

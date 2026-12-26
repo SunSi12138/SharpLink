@@ -145,6 +145,88 @@ public sealed class StaticOutputEnumerationTests
         }
     }
 
+    [Test]
+    [NotInParallel]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task SynchronousOperationCanceledExceptionInFirstMoveNextShouldReturnCanceledValueTask(bool duplex)
+    {
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = budget.Token;
+        using var canceledCts = new CancellationTokenSource();
+        var clock = new ThrowingTimestampTimeProvider();
+        var serverBuilder = SharpLinkServerBuilder.Create();
+        serverBuilder.UseTcp(0, IPAddress.Loopback);
+        var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
+        await using var server = serverBuilder.Build();
+        await using var client = SharpClientBuilder.Create()
+            .UseTcp(IPAddress.Loopback.ToString(), port)
+            .UseTimeProvider(clock)
+            .DisableRequestTimeout()
+            .Build();
+        await server.StartAsync(ct);
+        await client.ConnectAsync(ct);
+        var proxy = client.CreateProxy<ICallShapeService>();
+        await proxy.PrepareAsync(TimeSpan.FromSeconds(5), ct);
+        var logical = (ISharpLinkClientDrainInspector)client;
+
+        var stream = duplex
+            ? proxy.Service.DuplexTimeoutNoPayloadAsync(EmptyInput())
+            : proxy.Service.ServerStreamTimeoutNoPayloadAsync();
+
+        await using var reader = stream.GetAsyncEnumerator(ct);
+        canceledCts.Cancel();
+        clock.ThrowOnNextTimestamp = new OperationCanceledException(canceledCts.Token);
+
+        ValueTask<bool> firstMove;
+        try
+        {
+            firstMove = reader.MoveNextAsync();
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException(
+                $"First MoveNextAsync must return a canceled ValueTask instead of throwing synchronously ({ex.GetType().Name}).",
+                ex);
+        }
+
+        Ensure(firstMove.IsCanceled && !firstMove.IsFaulted,
+            "Synchronous OperationCanceledException must produce a canceled (not faulted) ValueTask.");
+        var sawCanceled = false;
+        try
+        {
+            await firstMove;
+        }
+        catch (OperationCanceledException ex) when (ex.CancellationToken == canceledCts.Token)
+        {
+            sawCanceled = true;
+        }
+        Ensure(sawCanceled, "Awaiting canceled ValueTask must throw OperationCanceledException with the original token.");
+        Ensure(logical.ActiveCallCount == 0, "Canceled first MoveNextAsync must not leak logical call count.");
+
+        static async IAsyncEnumerable<int> EmptyInput()
+        {
+            await Task.Yield();
+            yield break;
+        }
+    }
+
+    private sealed class ThrowingTimestampTimeProvider : TimeProvider
+    {
+        internal Exception? ThrowOnNextTimestamp { get; set; }
+
+        public override long GetTimestamp()
+        {
+            var ex = ThrowOnNextTimestamp;
+            if (ex is not null)
+            {
+                ThrowOnNextTimestamp = null;
+                throw ex;
+            }
+            return base.GetTimestamp();
+        }
+    }
+
     private static async Task RejectSecondEnumerator<T>(IAsyncEnumerable<T> stream, CancellationToken ct)
     {
         IAsyncEnumerator<T> unexpected;

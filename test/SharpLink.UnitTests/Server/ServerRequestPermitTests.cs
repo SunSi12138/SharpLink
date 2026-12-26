@@ -505,25 +505,39 @@ public class ServerRequestPermitTests
             var ownerField = typeof(ServerDispatchPermit).GetField(
                 "_owner", BindingFlags.Instance | BindingFlags.NonPublic)
                 ?? throw new Exception("cannot find dispatch permit owner");
+            var gateField = typeof(ServerRequestPermit).GetField(
+                "_resourceGate", BindingFlags.Instance | BindingFlags.NonPublic)
+                ?? throw new Exception("cannot find permit resource gate");
             var rawPermit = (ServerRequestPermit)ownerField.GetValue(permitA)!;
+            var resourceGate = (Lock)gateField.GetValue(rawPermit)!;
+            var lockHeldDuringDecodeDispose = false;
             rawPermit.BeforeDisposeDetachedDecodePermitForTests = () =>
             {
+                lockHeldDuringDecodeDispose = resourceGate.IsHeldByCurrentThread;
                 enteredDetach.Set();
-                allowFinishDetach.Wait(TimeSpan.FromSeconds(5));
+                if (!allowFinishDetach.Wait(TimeSpan.FromSeconds(5)))
+                    throw new TimeoutException("Decode dispose barrier timed out instead of being released.");
             };
 
             releaseTask = Task.Run(() => permitA.ReleaseDecodeResources());
             Ensure(enteredDetach.Wait(TimeSpan.FromSeconds(5)),
                 "ReleaseDecodeResources must reach decode permit dispose point");
+            Ensure(lockHeldDuringDecodeDispose,
+                "_resourceGate must be held by ReleaseDecodeResources while disposing the embedded ServerDecodePermit");
 
+            using var disposeStarting = new ManualResetEventSlim();
             var disposeFinished = 0;
             disposeTask = Task.Run(() =>
             {
+                disposeStarting.Set();
                 permitA.Dispose();
                 Volatile.Write(ref disposeFinished, 1);
             });
 
-            // Brief wait to give Dispose a chance to attempt acquiring _resourceGate.
+            Ensure(disposeStarting.Wait(TimeSpan.FromSeconds(5)),
+                "concurrent Dispose thread must reach the Dispose call boundary");
+            // Wait briefly for the Dispose thread to attempt entering _resourceGate;
+            // it must remain blocked because ReleaseDecodeResources holds _resourceGate.
             await Task.Delay(50);
             Ensure(Volatile.Read(ref disposeFinished) == 0 && !disposeTask.IsCompleted,
                 "concurrent Dispose must not return or recycle permit while ReleaseDecodeResources is still disposing embedded decode permit");

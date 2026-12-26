@@ -198,6 +198,162 @@ public class WindowsNamedPipeWriterTests
         }
     }
 
+    [Test]
+    public async Task CancelPendingFlushBeforeWriteAsyncShouldNotBufferOrLeakPayload()
+    {
+        // 1. CancelPendingFlush -> WriteAsync(A) -> WriteAsync(B): stream must receive only B.
+        using (var output = new MemoryStream())
+        {
+            var writer = new WindowsNamedPipeWriter(output);
+            try
+            {
+                writer.CancelPendingFlush();
+                var canceled = await writer.WriteAsync(new byte[] { 0x41 }).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+                await Assert.That(canceled.IsCanceled).IsTrue();
+                await Assert.That(writer.UnflushedBytes).IsEqualTo(0L);
+
+                var ok = await writer.WriteAsync(new byte[] { 0x42 }).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+                await Assert.That(ok.IsCanceled).IsFalse();
+                await writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+                await Assert.That(output.ToArray().SequenceEqual(new byte[] { 0x42 })).IsTrue();
+            }
+            finally
+            {
+                await writer.CompleteAsync();
+            }
+        }
+
+        // 2. CancelPendingFlush -> WriteAsync(A) -> synchronous Complete(): stream must receive empty.
+        using (var output = new MemoryStream())
+        {
+            var writer = new WindowsNamedPipeWriter(output);
+            writer.CancelPendingFlush();
+            var canceled = await writer.WriteAsync(new byte[] { 0x41 }).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+            await Assert.That(canceled.IsCanceled).IsTrue();
+            await Assert.That(writer.UnflushedBytes).IsEqualTo(0L);
+            writer.Complete();
+            await writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+            await Assert.That(output.Length).IsEqualTo(0L);
+        }
+
+        // 3. CancelPendingFlush -> WriteAsync(A) -> CompleteAsync(): stream must receive empty.
+        using (var output = new MemoryStream())
+        {
+            var writer = new WindowsNamedPipeWriter(output);
+            writer.CancelPendingFlush();
+            var canceled = await writer.WriteAsync(new byte[] { 0x41 }).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+            await Assert.That(canceled.IsCanceled).IsTrue();
+            await writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+            await Assert.That(output.Length).IsEqualTo(0L);
+        }
+
+        // 4. Legitimate Advance(prefix) -> CancelPendingFlush -> WriteAsync(A) -> Complete():
+        //    must preserve prefix and discard rejected external source A.
+        using (var output = new MemoryStream())
+        {
+            var writer = new WindowsNamedPipeWriter(output);
+            var prefix = new byte[] { 0x10, 0x20 };
+            prefix.AsSpan().CopyTo(writer.GetSpan(prefix.Length));
+            writer.Advance(prefix.Length);
+
+            writer.CancelPendingFlush();
+            var canceled = await writer.WriteAsync(new byte[] { 0x41 }).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+            await Assert.That(canceled.IsCanceled).IsTrue();
+            await Assert.That(writer.UnflushedBytes).IsEqualTo(prefix.Length);
+
+            writer.Complete();
+            await writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+            await Assert.That(output.ToArray().SequenceEqual(prefix)).IsTrue();
+        }
+
+        // 5. Concurrent CancelPendingFlush arriving between copy and I/O submission rolls back external source A.
+        using (var output = new MemoryStream())
+        {
+            var writer = new WindowsNamedPipeWriter(output);
+            try
+            {
+                var injected = false;
+                writer.BeforeSubmitWriteForTests = () =>
+                {
+                    if (!injected)
+                    {
+                        injected = true;
+                        writer.CancelPendingFlush();
+                    }
+                };
+
+                var canceled = await writer.WriteAsync(new byte[] { 0x41 }).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+                await Assert.That(canceled.IsCanceled).IsTrue();
+                await Assert.That(writer.UnflushedBytes).IsEqualTo(0L);
+
+                var ok = await writer.WriteAsync(new byte[] { 0x42 }).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+                await Assert.That(ok.IsCanceled).IsFalse();
+                await writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+                await Assert.That(output.ToArray().SequenceEqual(new byte[] { 0x42 })).IsTrue();
+            }
+            finally
+            {
+                await writer.CompleteAsync();
+            }
+        }
+    }
+
+    [Test]
+    public async Task WriterOverRealNamedPipeLoopbackShouldPreserveExactBytesAcrossPreCanceledWrite()
+    {
+        var pipeName = $"sharplink-wnpw-{Guid.NewGuid():N}";
+        await using var server = new System.IO.Pipes.NamedPipeServerStream(
+            pipeName,
+            System.IO.Pipes.PipeDirection.InOut,
+            1,
+            System.IO.Pipes.PipeTransmissionMode.Byte,
+            System.IO.Pipes.PipeOptions.Asynchronous | System.IO.Pipes.PipeOptions.CurrentUserOnly);
+        await using var client = new System.IO.Pipes.NamedPipeClientStream(
+            ".",
+            pipeName,
+            System.IO.Pipes.PipeDirection.InOut,
+            System.IO.Pipes.PipeOptions.Asynchronous | System.IO.Pipes.PipeOptions.CurrentUserOnly);
+
+        var accept = server.WaitForConnectionAsync();
+        await client.ConnectAsync(5_000);
+        await accept.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var readerTask = Task.Run(async () =>
+        {
+            using var ms = new MemoryStream();
+            await server.CopyToAsync(ms);
+            return ms.ToArray();
+        });
+
+        var writer = new WindowsNamedPipeWriter(client);
+        try
+        {
+            writer.CancelPendingFlush();
+            var canceled = await writer.WriteAsync(new byte[] { 0xDE, 0xAD }).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            await Assert.That(canceled.IsCanceled).IsTrue();
+            await Assert.That(writer.UnflushedBytes).IsEqualTo(0L);
+
+            var payloadB = new byte[] { 0x42, 0x43 };
+            var ok = await writer.WriteAsync(payloadB).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            await Assert.That(ok.IsCanceled).IsFalse();
+
+            var tailC = new byte[] { 0x44, 0x45 };
+            tailC.AsSpan().CopyTo(writer.GetSpan(tailC.Length));
+            writer.Advance(tailC.Length);
+            writer.Complete();
+            await writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            await Assert.That(writer.RetainedBufferCapacityForTests).IsEqualTo(0);
+        }
+        finally
+        {
+            await writer.CompleteAsync();
+            client.Dispose();
+        }
+
+        var received = await readerTask.WaitAsync(TimeSpan.FromSeconds(5));
+        await Assert.That(received.SequenceEqual(new byte[] { 0x42, 0x43, 0x44, 0x45 })).IsTrue();
+    }
+
     private sealed class ControlledWriteStream : Stream
     {
         internal TaskCompletionSource WriteEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
