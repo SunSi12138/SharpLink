@@ -15,6 +15,11 @@ public static class Program
             return;
         }
 #endif
+        if (args is ["--activity-tag-allocation"])
+        {
+            ActivityTagAllocationProbe.Run();
+            return;
+        }
         if (args is ["--rpc-feature-typed-allocation", ..])
         {
             await RpcTypedAllocationRunner.RunAsync(args[1..]);
