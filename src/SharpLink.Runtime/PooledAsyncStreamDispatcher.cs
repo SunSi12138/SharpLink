@@ -6,6 +6,7 @@ namespace SharpLink.Runtime;
 internal sealed partial class PooledAsyncStreamDispatcher<T> :
     IStreamConsumptionAwareDispatcher,
     IStreamDispatchLease,
+    IStreamPhysicalLeaseOwner,
     IStreamLocalAbortDispatcher,
     IAsyncEnumerable<T>,
     IAsyncEnumerator<T>,
@@ -892,11 +893,11 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
     /// <inheritdoc />
     public ValueTask DisposeAsync() => DisposeObservedLeaseAsync(Volatile.Read(ref _leaseState));
 
-    internal Func<ValueTask> CapturePhysicalLeaseClose()
-    {
-        var captured = CapturePhysicalLeaseGeneration();
-        return () => DisposeCapturedLeaseAsync(captured);
-    }
+    internal StreamPhysicalLease CapturePhysicalLease()
+        => new(this, CapturePhysicalLeaseGeneration());
+
+    ValueTask IStreamPhysicalLeaseOwner.DisposeCapturedLeaseAsync(long generation)
+        => DisposeCapturedLeaseAsync(generation);
 
     internal long CapturePhysicalLeaseGeneration() => Volatile.Read(ref _leaseState);
 

@@ -68,7 +68,8 @@ internal sealed partial class StreamManager
         long requestId,
         ushort streamId,
         IStreamDispatcher dispatcher,
-        bool ignoreExisting)
+        bool ignoreExisting,
+        int inputCount = 0)
     {
         ArgumentNullException.ThrowIfNull(dispatcher);
         var termination = Volatile.Read(ref _termination);
@@ -113,7 +114,7 @@ internal sealed partial class StreamManager
         SharpLinkTelemetry.AddActiveStreams(1);
         if (dispatcher is IStreamConsumptionAwareDispatcher consumptionAware)
             consumptionAware.SetBytesConsumedCallback(_bytesConsumed, requestId, streamId);
-        if (!requestDispatchers.TryRegister(streamId, dispatcher))
+        if (!requestDispatchers.TryRegister(streamId, dispatcher, inputCount))
         {
             if (dispatcher is IStreamConsumptionAwareDispatcher failedRegistration)
                 failedRegistration.SetBytesConsumedCallback(null, 0, 0);
@@ -447,7 +448,9 @@ internal sealed partial class StreamManager
                     capacityExceeded,
                     decodeCompressed,
                     retainUntilLocalCompletion,
-                    retainedInputOwner: retainedInputOwner));
+                    retainedInputOwner: retainedInputOwner),
+                ignoreExisting: false,
+                inputCount: streamCount);
         }
     }
 
@@ -474,7 +477,8 @@ internal sealed partial class StreamManager
                 requestId,
                 streamId,
                 new DiscardingStreamDispatcher(),
-                ignoreExisting: true);
+                ignoreExisting: true,
+                inputCount: streamCount);
         }
     }
 
@@ -647,23 +651,44 @@ internal sealed partial class StreamManager
     private sealed partial class RequestDispatchers
     {
         private const ushort FirstInputStreamId = 1;
+        private const ushort SecondInputStreamId = 2;
         private DispatcherEntry? _defaultDispatcher;
         private object NamedRouteGate => this;
 
-        // The first generated input is stream 1. Keep it in the existing field
-        // without a dictionary until another named route needs one. The default
-        // stream still uses its own lock-free slot; named routes use this monitor.
+        // Generated inputs start at 1. Neither a default nor a single-input request pays
+        // for sibling storage. A second generated input keeps both original entries here
+        // until a different ID requires promotion to the general map.
         private object? _namedRoutes;
 
-        private DispatcherEntry? GetNamedUnderGate(ushort streamId)
+        private sealed class InputPair(DispatcherEntry first, DispatcherEntry second)
         {
-            if (streamId == FirstInputStreamId && _namedRoutes is DispatcherEntry first)
-                return first;
-            return (_namedRoutes as Dictionary<ushort, DispatcherEntry>)?.GetValueOrDefault(streamId);
+            internal DispatcherEntry? First = first;
+            internal readonly DispatcherEntry Second = second;
         }
+
+        private DispatcherEntry? GetNamedUnderGate(ushort streamId)
+            => _namedRoutes switch
+            {
+                DispatcherEntry first when streamId == FirstInputStreamId => first,
+                InputPair pair when streamId == FirstInputStreamId => pair.First,
+                InputPair pair when streamId == SecondInputStreamId => pair.Second,
+                Dictionary<ushort, DispatcherEntry> named => named.GetValueOrDefault(streamId),
+                _ => null
+            };
 
         private DispatcherEntry? RemoveNamedUnderGate(ushort streamId, DispatcherEntry? expected = null)
         {
+            if (_namedRoutes is InputPair pair)
+            {
+                var entry = GetNamedUnderGate(streamId);
+                if (entry is null || (expected is not null && !ReferenceEquals(entry, expected)))
+                    return null;
+                if (streamId == FirstInputStreamId)
+                    pair.First = null;
+                else
+                    _namedRoutes = pair.First;
+                return entry;
+            }
             if (_namedRoutes is Dictionary<ushort, DispatcherEntry> named)
             {
                 if (expected is not null && !ReferenceEquals(named.GetValueOrDefault(streamId), expected))
@@ -678,7 +703,7 @@ internal sealed partial class StreamManager
             return first;
         }
 
-        public bool TryRegister(ushort streamId, IStreamDispatcher dispatcher)
+        public bool TryRegister(ushort streamId, IStreamDispatcher dispatcher, int inputCount)
         {
             if (streamId == 0)
             {
@@ -696,11 +721,24 @@ internal sealed partial class StreamManager
                     _namedRoutes = entry;
                     return true;
                 }
+                // Skip the intermediate pair if this reservation already needs a larger map.
+                if (inputCount <= 2 && streamId == SecondInputStreamId && _namedRoutes is DispatcherEntry first)
+                {
+                    _namedRoutes = new InputPair(first, entry);
+                    return true;
+                }
+                if (_namedRoutes is InputPair pair && streamId == FirstInputStreamId)
+                {
+                    pair.First = entry;
+                    return true;
+                }
                 if (_namedRoutes is not Dictionary<ushort, DispatcherEntry> named)
                 {
                     named = new();
-                    if (_namedRoutes is DispatcherEntry first)
-                        named.Add(FirstInputStreamId, first);
+                    if (GetNamedUnderGate(FirstInputStreamId) is { } existing)
+                        named.Add(FirstInputStreamId, existing);
+                    if (_namedRoutes is InputPair inputs)
+                        named.Add(SecondInputStreamId, inputs.Second);
                     named.Add(streamId, entry);
                     _namedRoutes = named;
                 }
@@ -980,25 +1018,32 @@ internal sealed partial class StreamManager
             }
         }
 
-        public RequestDrainEntry[] TakeAllForDrain()
+        public RequestDrainEntries TakeAllForDrain()
         {
             var defaultDispatcher = Interlocked.Exchange(ref _defaultDispatcher, null);
             defaultDispatcher?.Close();
 
             lock (NamedRouteGate)
             {
-                var first = _namedRoutes as DispatcherEntry;
+                var inputs = _namedRoutes as InputPair;
+                var first = _namedRoutes as DispatcherEntry ?? inputs?.First;
                 var named = _namedRoutes as Dictionary<ushort, DispatcherEntry>;
-                var count = (defaultDispatcher is null ? 0 : 1) +
-                    (first is not null ? 1 : named?.Count ?? 0);
-                var entries = count == 0 ? [] : new RequestDrainEntry[count];
+                var count = (defaultDispatcher is null ? 0 : 1) + (first is null ? 0 : 1) +
+                    (inputs is null ? 0 : 1) + (named?.Count ?? 0);
+                var entries = new RequestDrainEntries(count);
                 var index = 0;
                 if (defaultDispatcher is not null)
                     entries[index++] = new RequestDrainEntry(0, defaultDispatcher);
                 if (first is not null)
                 {
                     first.Close();
-                    entries[index] = new RequestDrainEntry(FirstInputStreamId, first);
+                    entries[index++] = new RequestDrainEntry(FirstInputStreamId, first);
+                    _namedRoutes = null;
+                }
+                if (inputs is not null)
+                {
+                    inputs.Second.Close();
+                    entries[index] = new RequestDrainEntry(SecondInputStreamId, inputs.Second);
                     _namedRoutes = null;
                 }
                 else if (named is not null)
@@ -1025,12 +1070,19 @@ internal sealed partial class StreamManager
             var count = defaultDispatcher is null ? 0 : 1;
 
             DispatcherEntry? first = null;
+            DispatcherEntry? second = null;
             DispatcherEntry[] entries = [];
             lock (NamedRouteGate)
             {
                 if (_namedRoutes is DispatcherEntry inline)
                 {
                     first = inline;
+                    _namedRoutes = null;
+                }
+                else if (_namedRoutes is InputPair inputs)
+                {
+                    first = inputs.First;
+                    second = inputs.Second;
                     _namedRoutes = null;
                 }
                 else if (_namedRoutes is Dictionary<ushort, DispatcherEntry> named)
@@ -1043,6 +1095,12 @@ internal sealed partial class StreamManager
             {
                 first.Close();
                 CompleteEntry(first, exception, ref failures);
+                count++;
+            }
+            if (second is not null)
+            {
+                second.Close();
+                CompleteEntry(second, exception, ref failures);
                 count++;
             }
             foreach (var entry in entries)

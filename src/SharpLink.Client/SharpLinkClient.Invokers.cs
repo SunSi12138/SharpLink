@@ -139,20 +139,19 @@ internal sealed partial class SharpLinkClient
         }
         finally
         {
-            if (close is not null)
-                owner!.AttachDispatcher(close);
+            owner?.AttachDispatcher(close);
         }
         return dispatcher;
     }
 
     private static PooledAsyncStreamDispatcher<T> RentGeneratedOutputDispatcher<T>(CancellationToken cancellationToken,
-        IRpcCodec<T> responseCodec, bool payloadNullable, PreparedServerOutputLifetime? owner, out Func<ValueTask>? close)
+        IRpcCodec<T> responseCodec, bool payloadNullable, PreparedServerOutputLifetime? owner, out StreamPhysicalLease close)
     {
         owner?.ClaimDispatcher();
         try
         {
             var dispatcher = PooledAsyncStreamDispatcher<T>.Rent(cancellationToken, responseCodec, payloadNullable, owner);
-            close = owner is null ? null : dispatcher.CapturePhysicalLeaseClose();
+            close = owner is null ? default : dispatcher.CapturePhysicalLease();
             return dispatcher;
         }
         catch { owner?.Dispose(); throw; }
@@ -212,8 +211,7 @@ internal sealed partial class SharpLinkClient
         }
         finally
         {
-            if (close is not null)
-                owner!.AttachDispatcher(close);
+            owner?.AttachDispatcher(close);
         }
         return dispatcher;
     }
