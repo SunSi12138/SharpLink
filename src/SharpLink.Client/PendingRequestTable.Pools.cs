@@ -256,7 +256,9 @@ partial class PendingRequestTable
 
         public object CompletionGate { get; } = new();
 
-        public long Id { get; private set; }
+        private long _generation;
+        private long _id;
+        public long Id => _id;
         public PendingCallKind Kind { get; private set; }
         public IRpcOperation? Operation { get; private set; }
         public IStreamDispatcher? Dispatcher { get; private set; }
@@ -279,6 +281,18 @@ partial class PendingRequestTable
         /// </remarks>
         public bool RequestPublished => _requestPublished;
 
+        // The pool is shared by connections with independent request IDs. A stale
+        // slot reference can acquire a matching ID elsewhere, even between two
+        // rentals into the same slot. Bracket the slot and ID with one generation.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool MatchesSlot(ref PendingCall? slot, long id)
+        {
+            var generation = Volatile.Read(ref _generation);
+            return ReferenceEquals(Volatile.Read(ref slot), this) &&
+                Volatile.Read(ref _id) == id &&
+                Volatile.Read(ref _generation) == generation;
+        }
+
         public void MarkRequestPublished()
         {
             _requestPublished = true;
@@ -300,7 +314,9 @@ partial class PendingRequestTable
             call._table = table;
             Volatile.Write(ref call._registered, 0);
             call._requestPublished = false;
-            call.Id = id;
+            // A reader that sees a new ID must also see its generation.
+            Volatile.Write(ref call._generation, unchecked(call._generation + 1));
+            Volatile.Write(ref call._id, id);
             call.Kind = kind;
             call.Operation = operation;
             call.Dispatcher = dispatcher;
@@ -367,7 +383,7 @@ partial class PendingRequestTable
         {
             var observer = _completionObserver as IPendingCallObserverLifetime;
             _table = null;
-            Id = 0;
+            Volatile.Write(ref _id, 0);
             Kind = default;
             Operation = null;
             Dispatcher = null;

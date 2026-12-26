@@ -991,6 +991,10 @@ internal sealed partial class SharpLinkClient
             }
             dispatcher.SetConsumerAbandonedCallback(connection.ConsumerAbandonedCallback, requestId);
             connection.Session.StreamManager.Register(requestId, 0, dispatcher);
+            // Cancellation or deadline expiry may already have completed the
+            // dispatcher while Register was installing it. Preserve that result.
+            if (dispatcher.TryCloseAbortedRegistration())
+                connection.Session.StreamManager.Unregister(requestId, 0);
             return new StreamCallRegistration(connection, requestId, terminalSignal);
         }
         catch (Exception exception)

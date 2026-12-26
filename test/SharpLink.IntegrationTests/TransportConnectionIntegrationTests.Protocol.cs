@@ -174,21 +174,29 @@ public partial class TransportConnectionIntegrationTests
         ProtocolV2FrameWriter.EndFrame(frame, token);
         await stream.WriteAsync(frame.WrittenMemory, ct);
 
+        var (header, payload) = await ReadHandshakeFrameAsync(stream, limits, ct);
+        Ensure(header.Type == ProtocolV2FrameType.HandshakeResponse &&
+               header.RequestId == 0 && (header.Flags & ProtocolV2FrameFlags.Error) != 0,
+            "the previous minor must receive a handshake error");
+        var error = ProtocolV2PayloadCodec.ReadError(payload, header.Flags, limits.MaxErrorMessageBytes);
+        Ensure(error.Code == SharpLinkErrorCode.Unimplemented, "incompatible wire minor error code");
+        Ensure(await stream.ReadAsync(new byte[1], ct) == 0, "rejected connection must close");
+    }
+
+    private static async Task<(ProtocolV2FrameHeader Header, ReadOnlySequence<byte> Payload)> ReadHandshakeFrameAsync(
+        NetworkStream stream, SharpLinkProtocolOptions limits, CancellationToken ct)
+    {
         var headerBytes = new byte[ProtocolV2Constants.HeaderBytes];
         await stream.ReadExactlyAsync(headerBytes, ct);
         var length = BinaryPrimitives.ReadInt32LittleEndian(headerBytes.AsSpan(1));
-        Ensure(length >= 0 && length <= limits.MaxFramePayloadBytes, "handshake response length");
+        Ensure(length >= 0 && length <= limits.MaxFramePayloadBytes, "handshake frame length");
         var bytes = new byte[headerBytes.Length + length];
         headerBytes.CopyTo(bytes, 0);
         await stream.ReadExactlyAsync(bytes.AsMemory(headerBytes.Length), ct);
         var sequence = new ReadOnlySequence<byte>(bytes);
         Ensure(ProtocolV2FrameParser.TryReadFrame(ref sequence, limits, out var header, out var payload) &&
-               sequence.IsEmpty && header.Type == ProtocolV2FrameType.HandshakeResponse &&
-               header.RequestId == 0 && (header.Flags & ProtocolV2FrameFlags.Error) != 0,
-            "the previous minor must receive a handshake error");
-        var error = ProtocolV2PayloadCodec.ReadError(payload, header.Flags, limits.MaxErrorMessageBytes);
-        Ensure(error.Code == SharpLinkErrorCode.Unimplemented, "incompatible wire minor error code");
-        Ensure(await stream.ReadAsync(headerBytes.AsMemory(0, 1), ct) == 0, "rejected connection must close");
+               sequence.IsEmpty, "expected one complete handshake frame");
+        return (header, payload);
     }
 
     [Test]
@@ -445,14 +453,19 @@ public partial class TransportConnectionIntegrationTests
     [Test]
     public async Task TcpHandshakeFailureShouldReturnFalse()
     {
-        var listener = new TcpListener(IPAddress.Loopback, 0);
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
 
-        var fakeServerTask = Task.Run(async () =>
+        async Task RejectHandshakeAsync(CancellationToken ct)
         {
-            using var socket = await listener.AcceptSocketAsync();
-            await using var stream = new NetworkStream(socket, ownsSocket: true);
+            using var socket = await listener.AcceptSocketAsync(ct);
+            using var stream = new NetworkStream(socket, ownsSocket: false);
+            // Closing with unread request bytes can reset TCP before the client receives the rejection.
+            var (header, _) = await ReadHandshakeFrameAsync(stream, new SharpLinkProtocolOptions(), ct);
+            Ensure(header.Type == ProtocolV2FrameType.HandshakeRequest && header.RequestId == 0,
+                "expected a handshake request before rejection");
+
             using var writer = new PooledByteBufferWriter();
             using (writer.BeginPacketScope(
                        ProtocolV2FrameType.HandshakeResponse,
@@ -467,29 +480,28 @@ public partial class TransportConnectionIntegrationTests
                     out _);
             }
 
-            await stream.WriteAsync(writer.WrittenMemory);
-            await stream.FlushAsync();
-        });
+            await stream.WriteAsync(writer.WrittenMemory, ct);
+        }
 
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var client = SharpClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), port)
-
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(500))
             .Build();
 
         try
         {
-            var exception = await CaptureSharpLinkException(
-                client.ConnectAsync().AsTask(),
+            var rejection = CaptureSharpLinkException(
+                client.ConnectAsync(timeout.Token).AsTask(),
                 "tcp handshake rejection");
+            await Task.WhenAll(RejectHandshakeAsync(timeout.Token), rejection);
+            var exception = await rejection;
             Ensure(exception.Code == SharpLinkErrorCode.AuthenticationRejected, "handshake rejection code");
             Ensure(exception.Message == "token rejected", "handshake rejection message");
         }
         finally
         {
-            await client.DisposeAsync();
-            listener.Stop();
-            await Task.WhenAny(fakeServerTask, Task.Delay(1000, CancellationToken.None));
+            await client.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
         }
     }
 

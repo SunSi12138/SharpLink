@@ -496,49 +496,6 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
         _flowControlStreamId = streamId;
     }
 
-    void IStreamLocalAbortDispatcher.CompleteLocalAbort(Exception? exception)
-    {
-        if (!TryAcquireDispatch(out var retentionLeaseState))
-            return;
-
-        // Snapshot receive-credit ownership before publishing the local terminal. A racing
-        // consumer DisposeAsync may participate in the one-shot retirement as soon as the
-        // terminal becomes visible, so it must never observe an uninitialized credit snapshot.
-        _localAbortBytesConsumed = _bytesConsumed;
-        _localAbortRequestId = _flowControlRequestId;
-        _localAbortStreamId = _flowControlStreamId;
-        if (!TryClaimLocalAbort(exception))
-        {
-            _localAbortBytesConsumed = null;
-            _localAbortRequestId = 0;
-            _localAbortStreamId = 0;
-            ReleaseDispatch(retentionLeaseState);
-            return;
-        }
-
-        Volatile.Write(ref _localAbortRetentionLeaseState, retentionLeaseState);
-
-        var dispatchState = Volatile.Read(ref _dispatchState);
-        if (dispatchState is null)
-        {
-            Signal();
-            return;
-        }
-
-        lock (_dispatchStateGate)
-        {
-            if (Volatile.Read(ref _dispatchState) is { } boundDispatchState)
-                CloseFirstTerminalDispatchState(boundDispatchState);
-            Signal();
-        }
-    }
-
-    void IStreamLocalAbortDispatcher.RetireLocalAbortBuffer()
-    {
-        DrainLocalAbortBuffer();
-        ReleaseLocalAbortRetention();
-    }
-
     private void DrainLocalAbortBuffer()
     {
         if (Volatile.Read(ref _consumerTerminal) != ConsumerTerminalLocalAbort ||

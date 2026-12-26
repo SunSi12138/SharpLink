@@ -349,7 +349,8 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                 if (!ReferenceEquals(Volatile.Read(ref slot), current) || current.Id != id)
                     continue;
 
-                deadlineExpired = current.Deadline.IsExpired(_timeProvider);
+                if (!TrySampleDeadline(ref slot, current, id, out deadlineExpired))
+                    continue;
                 // Response acknowledges server/duplex streams; StreamComplete owns their end.
                 if (!deadlineExpired &&
                     current.Kind is PendingCallKind.ServerStreaming or PendingCallKind.DuplexStreaming)
@@ -498,7 +499,9 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                 return false;
             }
 
-            if (!current.Deadline.IsExpired(_timeProvider))
+            if (!TrySampleDeadline(ref slot, current, id, out var expired))
+                return false;
+            if (!expired)
                 return true;
 
             var exchanged = Interlocked.CompareExchange(ref slot, null, current);
@@ -526,7 +529,7 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         if (!Contains(id))
             return false;
         if (!deadline.IsExpired(_timeProvider))
-            return true;
+            return !deadline.HasValue || ReferenceEquals(_timeProvider, TimeProvider.System) || Contains(id);
 
         TryComplete(id, PendingCallCompletionReason.DeadlineExceeded);
         return false;
@@ -534,16 +537,23 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
 
     public bool Contains(long id)
     {
-        var call = Volatile.Read(ref ReadSlot(id));
-        return call is not null && call.Id == id;
+        ref var slot = ref ReadSlot(id);
+        var call = Volatile.Read(ref slot);
+        return call is not null && id != 0 && call.MatchesSlot(ref slot, id);
     }
 
     public CancellationToken GetProducerCancellationToken(long id)
     {
-        var call = Volatile.Read(ref ReadSlot(id));
-        if (call is null || call.Id != id)
-            return new CancellationToken(canceled: true);
-        return call.ProducerCancellationToken;
+        ref var slot = ref ReadSlot(id);
+        if (Volatile.Read(ref slot) is { } call)
+        {
+            lock (call.CompletionGate)
+            {
+                if (ReferenceEquals(Volatile.Read(ref slot), call) && call.Id == id)
+                    return call.ProducerCancellationToken;
+            }
+        }
+        return new CancellationToken(canceled: true);
     }
 
     public bool TryGetProducerDeadline(long id, out RpcDeadline deadline)
@@ -909,6 +919,17 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
             TryComplete(id, PendingCallCompletionReason.ConnectionClosed);
     }
 
+    // Caller has checked the slot and ID under CompletionGate. The gate is
+    // reentrant: an application clock can synchronously cancel the call and
+    // rent the same pooled object into this slot before GetTimestamp returns.
+    private bool TrySampleDeadline(ref PendingCall? slot, PendingCall current, long id, out bool expired)
+    {
+        var deadline = current.Deadline;
+        expired = deadline.IsExpired(_timeProvider);
+        return !deadline.HasValue || ReferenceEquals(_timeProvider, TimeProvider.System) ||
+            ReferenceEquals(Volatile.Read(ref slot), current) && current.Id == id;
+    }
+
     private bool TryTakeMatchingCall(
         long id,
         out PendingCall? call,
@@ -934,7 +955,8 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                 // completion gate that claims/removes the terminal slot. A response that
                 // wins before the boundary remains a response even if completion work is
                 // descheduled until after the boundary; a response claiming after it loses.
-                deadlineExpired = current.Deadline.IsExpired(_timeProvider);
+                if (!TrySampleDeadline(ref slot, current, id, out deadlineExpired))
+                    continue;
 
                 var exchanged = Interlocked.CompareExchange(ref slot, null, current);
                 if (!ReferenceEquals(exchanged, current))
@@ -1090,8 +1112,7 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         {
             if (!ReferenceEquals(Volatile.Read(ref slot), expected) ||
                 expected.Id != expectedId ||
-                !expected.Deadline.HasValue ||
-                !expected.Deadline.IsExpired(_timeProvider))
+                !TrySampleDeadline(ref slot, expected, expectedId, out var expired) || !expired)
             {
                 call = null;
                 return false;
