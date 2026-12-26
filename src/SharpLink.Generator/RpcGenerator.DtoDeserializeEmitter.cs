@@ -25,6 +25,8 @@ public partial class RpcGenerator
             if (member.Required)
                 sb.AppendLine($"        var seen_{member.Identifier} = false;");
         }
+        if (CanUseDirectDtoSpan(model))
+            AppendDtoSpanRead(sb, model);
         sb.AppendLine("        while (RpcGeneratedCodecWire.TryReadField(ref reader, out var fieldId, out var wireType))");
         sb.AppendLine("        {");
         sb.AppendLine("            switch (fieldId)");

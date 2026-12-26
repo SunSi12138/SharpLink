@@ -206,7 +206,7 @@ public class GeneratedStringPreReserveIntegrationTests
     [Arguments(false, true)]
     [Arguments(true, false)]
     [Arguments(true, true)]
-    public void NullableMemberShouldSeparateCachedRunsAndPreserveGetterOrder(bool sized, bool hasOptional)
+    public void CachedRunsShouldPreserveNullableFieldsAndGetterOrder(bool sized, bool hasOptional)
     {
         using var context = new SharpLinkRuntimeContextBuilder().Build();
         var codec = context.Codecs.GetCodec<PreReserveSplitRuns>();
@@ -216,9 +216,29 @@ public class GeneratedStringPreReserveIntegrationTests
         Write(segmented);
         Write(packet);
 
-        // Two Int32 fields take 10 bytes, two Int64 fields take 18. Neither fits a scalar segment.
-        Ensure(packet.LargestAdvance == 18 && packet.NonEmptyAdvances == (hasOptional ? 9 : 8),
-            "each fixed run must advance once, with a separate nullable field between them");
+        if (sized)
+        {
+            // Two Int32 fields take 10 bytes, two Int64 fields take 18. Neither fits a scalar segment.
+            Ensure(packet.LargestAdvance == 18 && packet.NonEmptyAdvances == (hasOptional ? 9 : 8),
+                "each snapshot run must advance once, with a separate nullable field between them");
+        }
+        else
+        {
+            Ensure(packet.LargestAdvance == packet.WrittenCount && packet.NonEmptyAdvances == 1,
+                "direct serialization must fill the entire packet reservation before advancing");
+            var limited = context.Buffers.Rent(packet.WrittenCount + 3);
+            try
+            {
+                var failure = CaptureException(() => Write(limited));
+                Ensure(failure is SharpLinkException { Code: SharpLinkErrorCode.ResourceExhausted } &&
+                       limited.WrittenCount == 0,
+                    "the full reservation including varuint slack must succeed before writing any bytes");
+            }
+            finally
+            {
+                context.Buffers.Return(limited);
+            }
+        }
         Ensure(packet.WrittenSpan.SequenceEqual(segmented.Output.WrittenSpan),
             "rotating scalar segments and batched packet leases must produce identical bytes");
         var decoded = codec.Deserialize(new ReadOnlySequence<byte>(packet.WrittenMemory));
