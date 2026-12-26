@@ -18,10 +18,16 @@ internal sealed class SharedMemoryPipeReader : PipeReader
     private TaskCompletionSource<bool>? _readActivityReleased;
     private int _peerWriterArmed;
     private int _cancelPending;
+    // The read owns the mapping until AdvanceTo, including any intervening
+    // close. Closing a live reader transfers final staging cleanup to it.
+    private const int Reading = 1;
+    private const int ClosingRead = 2;
     private int _readOperationPending;
-    private int _completed;
+    private TaskCompletionSource? _readerClosed;
 
-    internal bool HasPendingDataWait => Volatile.Read(ref _completed) == 0 &&
+    private bool IsCompleted => Volatile.Read(ref _readerClosed) is not null;
+
+    internal bool HasPendingDataWait => !IsCompleted &&
         Volatile.Read(ref _cancelPending) == 0 && _control.HasPendingDataWait;
 
     public SharedMemoryPipeReader(
@@ -57,7 +63,7 @@ internal sealed class SharedMemoryPipeReader : PipeReader
             throw new InvalidOperationException("Consumed and examined positions must belong to the active shared-memory read buffer.", exception);
         }
 
-        if (Volatile.Read(ref _completed) != 0)
+        if (IsCompleted)
         {
             // Connection disposal can race the consumer's finally/AdvanceTo. The mapping
             // may already be closing, so only release the locally staged buffer here.
@@ -101,7 +107,7 @@ internal sealed class SharedMemoryPipeReader : PipeReader
         _currentRingLength = 0;
         _currentIsStaging = false;
         Volatile.Write(ref _hasOutstandingRead, false);
-        Volatile.Read(ref _readActivityReleased)?.TrySetResult(true);
+        ReleaseRead();
     }
 
     public override void CancelPendingRead()
@@ -112,37 +118,41 @@ internal sealed class SharedMemoryPipeReader : PipeReader
 
     public override void Complete(Exception? exception = null)
     {
-        if (Interlocked.Exchange(ref _completed, 1) != 0)
+        if (IsCompleted)
             return;
-        _direction.CloseReader();
-        if (_direction.TakeWriterWaiting() | TakePeerWriterArmed())
-            _control.SignalSpaceAvailable();
-        _control.PulseDataWaiter();
-        if (!HasReadActivity())
-            DisposeStaging();
+        // Reject late reads immediately. A concurrent CompleteAsync must also
+        // join this publisher before it can release the mapped reader flags.
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (Interlocked.CompareExchange(ref _readerClosed, closed, null) is not null)
+            return;
+        try
+        {
+            _direction.CloseReader();
+            if (_direction.TakeWriterWaiting() | TakePeerWriterArmed())
+                _control.SignalSpaceAvailable();
+            _control.PulseDataWaiter();
+            if (Interlocked.CompareExchange(ref _readOperationPending, ClosingRead, Reading) == 0)
+                DisposeStaging();
+        }
+        finally
+        {
+            closed.SetResult();
+        }
     }
 
-    public override ValueTask CompleteAsync(Exception? exception = null)
+    public override async ValueTask CompleteAsync(Exception? exception = null)
     {
         Complete(exception);
-        var readActivityReleased = WaitForReadActivityReleaseAsync();
-        if (readActivityReleased.IsCompletedSuccessfully)
-        {
-            DisposeStaging();
-            return ValueTask.CompletedTask;
-        }
-
-        return new ValueTask(CompleteAfterReadActivityAsync(readActivityReleased));
+        await Volatile.Read(ref _readerClosed)!.Task.ConfigureAwait(false);
+        await WaitForReadActivityReleaseAsync().ConfigureAwait(false);
+        DisposeStaging();
     }
 
     public override bool TryRead(out ReadResult result)
     {
-        if (Interlocked.CompareExchange(ref _readOperationPending, 1, 0) != 0)
-            throw new InvalidOperationException("Only one shared-memory read operation can be pending.");
+        BeginRead();
         try
         {
-            if (Volatile.Read(ref _hasOutstandingRead))
-                throw new InvalidOperationException("AdvanceTo must be called before reading again.");
             if (Interlocked.Exchange(ref _cancelPending, 0) != 0)
             {
                 result = new ReadResult(default, isCanceled: true, isCompleted: false);
@@ -156,20 +166,17 @@ internal sealed class SharedMemoryPipeReader : PipeReader
         }
         finally
         {
-            FinishReadOperation();
+            if (!_hasOutstandingRead)
+                ReleaseRead();
         }
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public override async ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
     {
-        if (Interlocked.CompareExchange(ref _readOperationPending, 1, 0) != 0)
-            throw new InvalidOperationException("Only one shared-memory read operation can be pending.");
+        BeginRead();
         try
         {
-            if (Volatile.Read(ref _hasOutstandingRead))
-                throw new InvalidOperationException("AdvanceTo must be called before reading again.");
-
             while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -183,31 +190,18 @@ internal sealed class SharedMemoryPipeReader : PipeReader
                     return result;
 
                 _direction.SetReaderWaiting();
-                if (TryCreateAvailableReadResult(_stagingExaminedAll, out result))
-                {
-                    _direction.ClearReaderWaiting();
-                    return result;
-                }
-                if (_control.IsClosed)
-                {
-                    _direction.ClearReaderWaiting();
-                    _control.ThrowIfFaulted();
-                    return new ReadResult(default, isCanceled: false, isCompleted: true);
-                }
-
                 try
                 {
+                    if (TryCreateAvailableReadResult(_stagingExaminedAll, out result))
+                        return result;
+                    if (_control.IsClosed)
+                        continue;
+
                     SharpLinkTelemetry.RecordSharedMemoryWait("reader");
                     using var registration = _control.ArmDataWait(cancellationToken);
+                    // A control fault can wake us after the last write. Let
+                    // the loop recheck cancellation and the final cursor.
                     _ = await _control.WaitForDataPulseAsync().ConfigureAwait(false);
-                    _control.CheckWait(cancellationToken);
-                }
-                catch (SharpLinkException exception) when (
-                    _control.IsClosed && exception.Code == SharpLinkErrorCode.ConnectionClosed)
-                {
-                    if (TryCreateAvailableReadResult(requireAdditionalStagingData: false, out result))
-                        return result;
-                    return new ReadResult(default, isCanceled: false, isCompleted: true);
                 }
                 finally
                 {
@@ -217,23 +211,33 @@ internal sealed class SharedMemoryPipeReader : PipeReader
         }
         finally
         {
-            FinishReadOperation();
+            if (!_hasOutstandingRead)
+                ReleaseRead();
         }
+    }
+
+    private int GetAvailableRingBytes(out bool completed)
+    {
+        var available = _direction.GetAvailableBytes(_cachedWritePosition, _readPosition);
+        if (available != 0)
+        {
+            completed = false;
+            return available;
+        }
+
+        // A writer publishes its last cursor before closing. Only a cursor
+        // sampled after observing close can certify EOF for this read.
+        completed = _direction.IsWriterClosed || _control.IsClosed;
+        return _direction.GetAvailableBytes(RefreshWritePosition(), _readPosition);
     }
 
     private bool TryCreateReadResult(out ReadResult result)
     {
         var readPosition = _readPosition;
-        var writePosition = _cachedWritePosition;
-        var available = _direction.GetAvailableBytes(writePosition, readPosition);
+        var available = GetAvailableRingBytes(out var completed);
         if (available == 0)
         {
-            writePosition = RefreshWritePosition();
-            available = _direction.GetAvailableBytes(writePosition, readPosition);
-        }
-        if (available == 0)
-        {
-            if (_direction.IsWriterClosed || _control.IsClosed)
+            if (completed)
             {
                 _control.ThrowIfFaulted();
                 result = new ReadResult(default, isCanceled: false, isCompleted: true);
@@ -273,7 +277,7 @@ internal sealed class SharedMemoryPipeReader : PipeReader
         out ReadResult result)
     {
         // A close that saw no active read may recycle staging; check before borrowing it.
-        if (Volatile.Read(ref _completed) != 0)
+        if (IsCompleted)
         {
             result = new ReadResult(default, isCanceled: false, isCompleted: true);
             return true;
@@ -293,9 +297,16 @@ internal sealed class SharedMemoryPipeReader : PipeReader
             return false;
         }
 
-        var appended = AppendAvailableRingToStaging();
-        if (requireAdditionalData && appended == 0 &&
-            !_direction.IsWriterClosed && !_control.IsClosed)
+        var appended = AppendAvailableRingToStaging(out var completed);
+        if (completed && _control.IsFaulted)
+        {
+            // Deliver new or unexamined data first. Once the consumer needs
+            // more input, report the fault instead of a successful EOF.
+            if (requireAdditionalData && appended == 0)
+                _control.ThrowIfFaulted();
+            completed = false;
+        }
+        if (requireAdditionalData && appended == 0 && !completed)
         {
             result = default;
             return false;
@@ -306,25 +317,17 @@ internal sealed class SharedMemoryPipeReader : PipeReader
         _currentIsStaging = true;
         _currentRingLength = 0;
         Volatile.Write(ref _hasOutstandingRead, true);
-        result = new ReadResult(
-            _currentBuffer,
-            isCanceled: false,
-            isCompleted: _direction.IsWriterClosed || _control.IsClosed);
+        result = new ReadResult(_currentBuffer, isCanceled: false, isCompleted: completed);
         return true;
     }
 
-    private int AppendAvailableRingToStaging()
+    private int AppendAvailableRingToStaging(out bool completed)
     {
+        completed = false;
         if (_staging is null)
             return 0;
         var readPosition = _readPosition;
-        var writePosition = _cachedWritePosition;
-        var available = _direction.GetAvailableBytes(writePosition, readPosition);
-        if (available == 0)
-        {
-            writePosition = RefreshWritePosition();
-            available = _direction.GetAvailableBytes(writePosition, readPosition);
-        }
+        var available = GetAvailableRingBytes(out completed);
         if (available == 0)
             return 0;
 
@@ -349,7 +352,7 @@ internal sealed class SharedMemoryPipeReader : PipeReader
 
     internal void OnPeerWriterArmed()
     {
-        if (Volatile.Read(ref _completed) != 0)
+        if (IsCompleted)
             return;
 
         Interlocked.Exchange(ref _peerWriterArmed, 1);
@@ -389,31 +392,39 @@ internal sealed class SharedMemoryPipeReader : PipeReader
         return waiter.Task;
     }
 
-    private async Task CompleteAfterReadActivityAsync(Task readActivityReleased)
-    {
-        await readActivityReleased.ConfigureAwait(false);
-        DisposeStaging();
-    }
-
-    private bool HasReadActivity()
-        => Volatile.Read(ref _readOperationPending) != 0 ||
-           Volatile.Read(ref _hasOutstandingRead);
+    private bool HasReadActivity() => Volatile.Read(ref _readOperationPending) != 0;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void FinishReadOperation()
+    private void BeginRead()
     {
-        Volatile.Write(ref _readOperationPending, 0);
-        if (Volatile.Read(ref _completed) == 0)
+        if (Interlocked.CompareExchange(ref _readOperationPending, Reading, 0) != 0)
+            throw new InvalidOperationException(Volatile.Read(ref _hasOutstandingRead)
+                ? "AdvanceTo must be called before reading again."
+                : "Only one shared-memory read operation can be pending.");
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void ReleaseRead()
+    {
+        // If close won the exchange, keep the lease through staging cleanup.
+        // A late read during close may also be the first to detach staging.
+        if (!IsCompleted && Interlocked.CompareExchange(ref _readOperationPending, 0, Reading) == Reading)
             return;
-        FinishReadOperationAfterCompletion();
+        ReleaseClosingRead();
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private void FinishReadOperationAfterCompletion()
+    private void ReleaseClosingRead()
     {
-        if (!Volatile.Read(ref _hasOutstandingRead))
+        try
         {
             DisposeStaging();
+        }
+        finally
+        {
+            // Pair with the waiter's publication and final activity check. A
+            // release store alone can miss the waiter while it sees us active.
+            Interlocked.Exchange(ref _readOperationPending, 0);
             Volatile.Read(ref _readActivityReleased)?.TrySetResult(true);
         }
     }
@@ -620,7 +631,7 @@ internal sealed class SharedMemoryPipeReader : PipeReader
     }
 }
 
-internal sealed class SharedMemoryPipeWriter : PipeWriter
+internal sealed partial class SharedMemoryPipeWriter : PipeWriter
 {
     private readonly SharedMemoryRingDirection _direction;
     private readonly SharedMemoryControlChannel _control;
@@ -637,7 +648,9 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
     private BufferKind _lastBufferKind;
     private int _peerReaderArmed;
     private int _cancelPending;
-    private int _completed;
+    private TaskCompletionSource? _completion;
+
+    private bool IsCompleted => Volatile.Read(ref _completion) is not null;
 
     public SharedMemoryPipeWriter(
         SharedMemoryRingDirection direction,
@@ -665,23 +678,24 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
         if (_lastBufferKind == BufferKind.None)
             throw new InvalidOperationException("GetMemory or GetSpan must be called before Advance.");
 
-        if (_lastBufferKind == BufferKind.Direct)
-        {
+        var direct = _lastBufferKind == BufferKind.Direct;
+        if (direct)
             _reservedWritePosition = unchecked(_reservedWritePosition + bytes);
-            SharpLinkTelemetry.RecordSharedMemoryDirectWriteBytes(bytes);
-        }
         else
-        {
             _spill!.Advance(bytes);
-            SharpLinkTelemetry.RecordSharedMemorySpillBytes(bytes, GetSpillReasonName(_lastSpillReason));
-        }
+
+        // CompleteAsync invoked by a byte observer must see the committed write.
         _lastBufferKind = BufferKind.None;
         _lastMemoryLength = 0;
+        if (direct)
+            SharpLinkTelemetry.RecordSharedMemoryDirectWriteBytes(bytes);
+        else
+            SharpLinkTelemetry.RecordSharedMemorySpillBytes(bytes, GetSpillReasonName(_lastSpillReason));
     }
 
     public override Memory<byte> GetMemory(int sizeHint = 0)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _completed) != 0, this);
+        ObjectDisposedException.ThrowIf(IsCompleted, this);
         if (_lastBufferKind != BufferKind.None)
             throw new InvalidOperationException("Advance must be called before requesting another buffer.");
         ArgumentOutOfRangeException.ThrowIfNegative(sizeHint);
@@ -730,14 +744,14 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public override async ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _completed) != 0, this);
+        ObjectDisposedException.ThrowIf(IsCompleted, this);
         if (_lastBufferKind != BufferKind.None)
             throw new InvalidOperationException("Advance must be called before FlushAsync.");
 
         await _flushGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (Volatile.Read(ref _completed) != 0)
+            if (IsCompleted)
                 return new FlushResult(isCanceled: false, isCompleted: true);
             if (Interlocked.Exchange(ref _cancelPending, 0) != 0)
                 return new FlushResult(isCanceled: true, isCompleted: false);
@@ -750,7 +764,7 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
             PublishDirectWrites();
             if (_spill is not null && !await DrainSpillAsync(cancellationToken).ConfigureAwait(false))
             {
-                var completed = Volatile.Read(ref _completed) != 0;
+                var completed = IsCompleted;
                 return new FlushResult(isCanceled: !completed, isCompleted: completed);
             }
             if (_direction.IsReaderClosed || _control.IsClosed)
@@ -766,59 +780,12 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
         }
     }
 
-    public override void Complete(Exception? exception = null)
-    {
-        if (Interlocked.Exchange(ref _completed, 1) != 0)
-            return;
-        _spillBuffer = null;
-        _direction.CloseWriter();
-        if (_direction.TakeReaderWaiting() | TakePeerReaderArmed())
-            _control.SignalDataAvailable();
-        _control.PulseSpaceWaiter();
-
-        if (_spill is not null)
-            CompleteSpill();
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private void CompleteSpill()
-    {
-        // A flush that has not acquired the gate yet observes _completed before it
-        // can touch the spill. Avoid semaphore traffic for an idle spill shutdown.
-        if (_flushGate.CurrentCount != 0)
-        {
-            CleanupSpill();
-            return;
-        }
-
-        _flushGate.Wait();
-        try
-        {
-            CleanupSpill();
-        }
-        finally
-        {
-            _flushGate.Release();
-        }
-    }
-
-    public override ValueTask CompleteAsync(Exception? exception = null)
-    {
-        // Direct reservations already live in the ring and can be published
-        // without waiting. Spill may require peer progress, so completion drops
-        // it rather than turning shutdown into an unbounded flush.
-        if (Volatile.Read(ref _completed) == 0 && _lastBufferKind == BufferKind.None)
-            PublishDirectWrites();
-        Complete(exception);
-        return ValueTask.CompletedTask;
-    }
-
     private bool TryGetDirectMemory(
         int sizeHint,
         out Memory<byte> memory,
         out SpillReason spillReason)
     {
-        var free = GetCachedFreeBytes(_reservedWritePosition, sizeHint);
+        var free = GetCachedFreeBytes(_reservedWritePosition, sizeHint, reserving: true);
         if (free < sizeHint)
         {
             memory = default;
@@ -850,21 +817,13 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
             _control.SignalDataAvailable();
     }
 
-    private void CleanupSpill()
-    {
-        _spill?.Dispose();
-        _spill = null;
-        _lastBufferKind = BufferKind.None;
-        _lastMemoryLength = 0;
-    }
-
     // FlushAsync consumes this operation once while holding the writer's flush gate.
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<bool> DrainSpillAsync(CancellationToken cancellationToken)
     {
         while (_spill is not null && _spill.WrittenCount != 0)
         {
-            if (Volatile.Read(ref _completed) != 0)
+            if (IsCompleted)
                 return false;
             cancellationToken.ThrowIfCancellationRequested();
             if (Interlocked.Exchange(ref _cancelPending, 0) != 0)
@@ -933,7 +892,7 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
 
     internal void OnPeerReaderArmed()
     {
-        if (Volatile.Read(ref _completed) != 0)
+        if (IsCompleted)
             return;
 
         Interlocked.Exchange(ref _peerReaderArmed, 1);
@@ -960,14 +919,18 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
 
     private void SpinBriefly() => SharedMemorySpin.Wait(_spinCount);
 
-    private long RefreshReadPosition()
+    private long RefreshReadPosition(bool reserving = false)
     {
         SharpLinkTelemetry.RecordSharedMemoryCursorRefresh("writer_read");
+        // A reservation refresh runs outside the flush gate. Its listener may
+        // have completed this writer and released the mapping in the meantime.
+        if (reserving)
+            ObjectDisposedException.ThrowIf(IsCompleted, this);
         _cachedReadPosition = _direction.ReadReadPosition();
         return _cachedReadPosition;
     }
 
-    private int GetCachedFreeBytes(long writePosition, int minimumBytes)
+    private int GetCachedFreeBytes(long writePosition, int minimumBytes, bool reserving = false)
     {
         var occupied = unchecked((ulong)(writePosition - _cachedReadPosition));
         if (occupied <= (ulong)_direction.Capacity)
@@ -977,7 +940,7 @@ internal sealed class SharedMemoryPipeWriter : PipeWriter
                 return cachedFree;
         }
 
-        var readPosition = RefreshReadPosition();
+        var readPosition = RefreshReadPosition(reserving);
         return _direction.Capacity - _direction.GetAvailableBytes(writePosition, readPosition);
     }
 
