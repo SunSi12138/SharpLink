@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks.Sources;
 
@@ -214,17 +215,36 @@ internal sealed partial class WakeupSignal : IValueTaskSource<bool>, IThreadPool
             return;
         }
         if ((arm & DeadlineBit) != 0)
-            CancelDeadline(arm);
-        PublishResult(arm, signalled: true);
+            CompleteTimedSignal(arm);
+        else
+            _core.SetResult(true);
     }
 
-    private void CancelDeadline(long arm)
+    internal bool IsPumpTimerDisposalFailure(Exception error)
+        => ReferenceEquals(_pump.Failure?.SourceException, error);
+
+    private void CompleteTimedSignal(long arm)
     {
         var deadline = Volatile.Read(ref _deadline);
-        if (deadline is null || deadline.ArmToken != arm)
-            return;
-        if (Interlocked.CompareExchange(ref _deadline, null, deadline) == deadline)
-            deadline.Cancel();
+        if (deadline is not null && deadline.ArmToken == arm &&
+            Interlocked.CompareExchange(ref _deadline, null, deadline) == deadline)
+        {
+            try
+            {
+                deadline.Cancel();
+            }
+            catch (Exception error)
+            {
+                // The producer may already have transferred a frame to the queue.
+                // A custom timer's disposal failure belongs to the claimed wait.
+                if ((arm & PumpSourceBit) != 0)
+                    _pump.Fail(error);
+                else
+                    _core.SetException(error);
+                return;
+            }
+        }
+        PublishResult(arm, signalled: true);
     }
 
     private void OnDeadline(long arm, DeadlineArm deadline)
@@ -234,6 +254,9 @@ internal sealed partial class WakeupSignal : IValueTaskSource<bool>, IThreadPool
 
         _ = Interlocked.CompareExchange(ref _deadline, null, deadline);
         PublishResult(arm, signalled: false);
+        // A custom Dispose may depend on this batch making progress. Only
+        // touch the expired generation after publishing its result.
+        deadline.Cancel();
     }
 
     private void PublishResult(long arm, bool signalled)
@@ -296,12 +319,14 @@ internal sealed partial class WakeupSignal : IValueTaskSource<bool>, IThreadPool
         private const int Registered = 1;
         private const int Signalled = 2;
         private const int DeadlineReached = 3;
+        private const int Failed = 4;
 
         private short _version;
         private int _phase;
         private Action<object?>? _continuation;
         private object? _continuationState;
 
+        internal ExceptionDispatchInfo? Failure { get; private set; }
         internal bool IsRegistered => Volatile.Read(ref _phase) == Registered;
 
         internal ValueTask<bool> Reset()
@@ -309,25 +334,38 @@ internal sealed partial class WakeupSignal : IValueTaskSource<bool>, IThreadPool
             // The single consumer must consume the previous wait before rearming.
             // Execute clears the fields before invoking that consumer.
             unchecked { _version++; }
+            Failure = null;
             Volatile.Write(ref _phase, Pending);
             return new ValueTask<bool>(this, _version);
         }
 
         internal void Complete(bool signalled)
+            => Publish(signalled ? Signalled : DeadlineReached);
+
+        internal void Fail(Exception error)
+        {
+            Failure = ExceptionDispatchInfo.Capture(error);
+            Publish(Failed);
+        }
+
+        private void Publish(int phase)
         {
             // The exchange is the result publication. If there is no registered
             // continuation, a synchronous consumer may rearm immediately, so
             // only the returned local phase may be inspected after publication.
-            if (Interlocked.Exchange(ref _phase, signalled ? Signalled : DeadlineReached) == Registered)
+            if (Interlocked.Exchange(ref _phase, phase) == Registered)
                 ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
         }
 
         ValueTaskSourceStatus IValueTaskSource<bool>.GetStatus(short token)
         {
             ValidateToken(token);
-            return Volatile.Read(ref _phase) >= Signalled
-                ? ValueTaskSourceStatus.Succeeded
-                : ValueTaskSourceStatus.Pending;
+            var phase = Volatile.Read(ref _phase);
+            if (phase == Failed)
+                return Failure!.SourceException is OperationCanceledException
+                    ? ValueTaskSourceStatus.Canceled
+                    : ValueTaskSourceStatus.Faulted;
+            return phase >= Signalled ? ValueTaskSourceStatus.Succeeded : ValueTaskSourceStatus.Pending;
         }
 
         bool IValueTaskSource<bool>.GetResult(short token)
@@ -336,6 +374,8 @@ internal sealed partial class WakeupSignal : IValueTaskSource<bool>, IThreadPool
             var phase = Volatile.Read(ref _phase);
             if (phase < Signalled)
                 throw new InvalidOperationException("Pump wake has not completed.");
+            if (phase == Failed)
+                Failure!.Throw();
             return phase == Signalled;
         }
 
@@ -470,10 +510,6 @@ internal sealed partial class WakeupSignal : IValueTaskSource<bool>, IThreadPool
             Interlocked.Exchange(ref _timer, null)?.Dispose();
         }
 
-        private void Fire()
-        {
-            _owner.OnDeadline(ArmToken, this);
-            Cancel();
-        }
+        private void Fire() => _owner.OnDeadline(ArmToken, this);
     }
 }

@@ -28,7 +28,7 @@ internal sealed partial class RpcSession
         private readonly TimeProvider _timeProvider;
         private readonly CancellationToken _sessionCancellation;
         private readonly Action<IRpcByteBufferWriter> _returnBuffer;
-        private readonly Action<Exception> _onTransportFaulted;
+        private readonly Func<Exception, bool> _onTransportFaulted;
         private readonly Channel<OwnedFrame> _progressQueue;
         private readonly Channel<OwnedFrame> _normalQueue;
         private long _publishedWindowUpdates;
@@ -60,7 +60,7 @@ internal sealed partial class RpcSession
             TimeProvider timeProvider,
             CancellationToken sessionCancellation,
             Action<IRpcByteBufferWriter> returnBuffer,
-            Action<Exception> onTransportFaulted)
+            Func<Exception, bool> onTransportFaulted)
         {
             ArgumentNullException.ThrowIfNull(output);
             ArgumentNullException.ThrowIfNull(flushPolicyState);
@@ -395,6 +395,14 @@ internal sealed partial class RpcSession
                     batchStartTimestamp = 0;
                 }
             }
+            catch (Exception ex) when (_wakeup.IsPumpTimerDisposalFailure(ex))
+            {
+                terminalException = NormalizeTransportException(ex);
+                // A prior shutdown or read fault already owns the disconnect.
+                // Join the timer failure after draining instead of losing it.
+                if (!ReportFaultOnce(terminalException))
+                    flushCleanupFailure = ex;
+            }
             catch (OperationCanceledException) when (_sessionCancellation.IsCancellationRequested)
             {
             }
@@ -680,16 +688,16 @@ internal sealed partial class RpcSession
             PulseCapacityWaiters();
         }
 
-        private void ReportFaultOnce(Exception exception)
+        private bool ReportFaultOnce(Exception exception)
         {
             if (Interlocked.Exchange(ref _faulted, 1) != 0)
-                return;
+                return false;
             Interlocked.Exchange(ref _stopped, 1);
             _progressQueue.Writer.TryComplete(exception);
             _normalQueue.Writer.TryComplete(exception);
             _wakeup.Signal();
             PulseCapacityWaiters();
-            _onTransportFaulted(exception);
+            return _onTransportFaulted(exception);
         }
 
         private static SharpLinkException NormalizeTransportException(Exception exception)
