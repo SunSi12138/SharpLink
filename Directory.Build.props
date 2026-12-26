@@ -44,7 +44,7 @@
     <Target Name="SetSharpLinkGeneratedDirectory" BeforeTargets="PrepareForBuild"
             Condition="'$(SharpLinkTreeRoot)' != '' and '$(EmitCompilerGeneratedFiles)' == 'true'">
         <PropertyGroup>
-            <CompilerGeneratedFilesOutputPath>$(SharpLinkTreeRoot)generated/$(SharpLinkProjectKey)/$([MSBuild]::MakeRelative('$(BaseIntermediateOutputPath)', '$(IntermediateOutputPath)'))</CompilerGeneratedFilesOutputPath>
+            <CompilerGeneratedFilesOutputPath>$(SharpLinkTreeRoot)generated/$(SharpLinkProjectKey)/$([MSBuild]::MakeRelative('$(BaseIntermediateOutputPath)', '$(IntermediateOutputPath)'))/sources</CompilerGeneratedFilesOutputPath>
         </PropertyGroup>
     </Target>
     <Target Name="CreateSharpLinkLockDirectory" BeforeTargets="_GenerateRestoreGraphProjectEntry;Restore"
