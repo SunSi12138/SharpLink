@@ -224,8 +224,6 @@ public sealed partial class RpcGeneratedUnaryInterceptors
             var invocation = new TerminalLaunch<TRequest, TResponse, TTerminal>(request, terminal);
             AsyncValueTaskMethodBuilder<TResponse>.Create().Start(ref invocation);
             var pending = invocation.Result;
-            // The operation may succeed between status reads. Consume the result exactly once,
-            // including for pooled sources and synchronously completed faults.
             if (pending.IsCompleted)
             {
                 Result = new ValueTask<TResponse>(ApplyResponseOnlyStage(stage, pending.GetAwaiter().GetResult(), context));
@@ -256,7 +254,20 @@ public sealed partial class RpcGeneratedUnaryInterceptors
         where TTerminal : struct, IRpcGeneratedUnaryTerminal<TRequest, TResponse>
     {
         internal ValueTask<TResponse> Result;
-        public void MoveNext() => Result = terminal.InvokeAsync(request);
+        public void MoveNext()
+        {
+            // Both status and result access can run application code. Keep them in the
+            // handler's context, observing a single completion decision before consumption.
+            var pending = terminal.InvokeAsync(request);
+            Result = pending.IsCompleted
+                ? new ValueTask<TResponse>(pending.GetAwaiter().GetResult())
+                : AwaitTerminalAsync(pending);
+        }
+
+        [AsyncMethodBuilder(typeof(CollectibleAwarePoolingAsyncValueTaskMethodBuilder<>))]
+        private static async ValueTask<TResponse> AwaitTerminalAsync(ValueTask<TResponse> pending)
+            => await pending.ConfigureAwait(false);
+
         public void SetStateMachine(IAsyncStateMachine stateMachine) => throw new InvalidOperationException();
     }
 

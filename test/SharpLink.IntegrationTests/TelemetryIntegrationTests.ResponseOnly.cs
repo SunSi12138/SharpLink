@@ -12,43 +12,11 @@ public partial class TelemetryIntegrationTests
         var response = new RejectFirstResponse();
         harness.Server.TypedInterceptors.Add(SharpLinkInterceptorRegistration.Response(response));
         var service = harness.Service;
-        var started = 0L;
-        var completed = 0L;
-        var active = 0L;
-        var failures = new ConcurrentQueue<string?>();
-        var durations = new ConcurrentQueue<string?>();
-        using var meter = new MeterListener
-        {
-            InstrumentPublished = static (instrument, listener) =>
-            {
-                if (ReferenceEquals(instrument.Meter, SharpLinkTelemetry.Meter) &&
-                    instrument.Name is "sharplink.calls.started" or "sharplink.calls.completed" or
-                        "sharplink.calls.failed" or "sharplink.calls.active" or "sharplink.calls.duration")
-                    listener.EnableMeasurementEvents(instrument);
-            }
-        };
-        meter.SetMeasurementEventCallback<long>((instrument, delta, tags, _) =>
-        {
-            if (Tag(tags, "rpc.side") != "server")
-                return;
-            switch (instrument.Name)
-            {
-                case "sharplink.calls.started": Interlocked.Add(ref started, delta); break;
-                case "sharplink.calls.completed": Interlocked.Add(ref completed, delta); break;
-                case "sharplink.calls.active": Interlocked.Add(ref active, delta); break;
-                case "sharplink.calls.failed": failures.Enqueue(Tag(tags, "rpc.sharplink.status")); break;
-            }
-        });
-        meter.SetMeasurementEventCallback<double>((instrument, _, tags, _) =>
-        {
-            if (instrument.Name == "sharplink.calls.duration" && Tag(tags, "rpc.side") == "server")
-                durations.Enqueue(Tag(tags, "rpc.sharplink.status"));
-        });
-        meter.Start();
+        using var meter = new ResponseMeter();
 
-        await CheckFailureAsync(service.FailMappedAsync(), SharpLinkErrorCode.ResourceExhausted, 1);
+        await meter.CheckFailureAsync(service.FailMappedAsync(), SharpLinkErrorCode.ResourceExhausted, 1);
         Ensure(response.Hits == 0, "synchronous handler failure must skip the response hook");
-        await CheckFailureAsync(service.DescribeNumberAsync(1), SharpLinkErrorCode.Unavailable, 2);
+        await meter.CheckFailureAsync(service.DescribeNumberAsync(1), SharpLinkErrorCode.Unavailable, 2);
         Ensure(response.Hits == 1, "the response hook throws once on inline success");
 
         InterceptorTestService.ResetDelayedCall();
@@ -56,23 +24,70 @@ public partial class TelemetryIntegrationTests
         try
         {
             await InterceptorTestService.DelayedCallStarted.WaitAsync(TimeSpan.FromSeconds(5));
-            Ensure(!pending.IsCompleted && Volatile.Read(ref active) == 1 &&
-                failures.Count == 2 && durations.Count == 2, "pending handler retains the active scope");
+            Ensure(!pending.IsCompleted && meter.Active == 1 &&
+                meter.Failures.Count == 2 && meter.Durations.Count == 2, "pending handler retains the active scope");
         }
         finally
         {
             InterceptorTestService.FailDelayedCall();
         }
-        await CheckFailureAsync(pending, SharpLinkErrorCode.Internal, 3);
+        await meter.CheckFailureAsync(pending, SharpLinkErrorCode.Internal, 3);
         Ensure(response.Hits == 1, "pending failure must skip the response hook");
 
         Ensure(await service.DescribeNumberAsync(40).AsTask().WaitAsync(TimeSpan.FromSeconds(5)) == 42,
             "subsequent calls must still transform replies");
-        Ensure(Volatile.Read(ref started) == 4 && Volatile.Read(ref completed) == 1 &&
-            Volatile.Read(ref active) == 0 && failures.Count == 3 && durations.Count == 4 &&
-            durations.Last() == "Ok" && response.Hits == 2, "recovery closes only its own scope");
+        Ensure(meter.Started == 4 && meter.Completed == 1 &&
+            meter.Active == 0 && meter.Failures.Count == 3 && meter.Durations.Count == 4 &&
+            meter.Durations.Last() == "Ok" && response.Hits == 2, "recovery closes only its own scope");
+    }
 
-        async Task CheckFailureAsync(ValueTask<int> call, SharpLinkErrorCode code, int count)
+    internal sealed class ResponseMeter : IDisposable
+    {
+        private readonly MeterListener _meter;
+        private long _started;
+        private long _completed;
+        private long _active;
+        internal long Started => Volatile.Read(ref _started);
+        internal long Completed => Volatile.Read(ref _completed);
+        internal long Active => Volatile.Read(ref _active);
+        internal ConcurrentQueue<string?> Failures { get; } = new();
+        internal ConcurrentQueue<string?> Durations { get; } = new();
+
+        internal ResponseMeter()
+        {
+            _meter = new MeterListener
+            {
+                InstrumentPublished = static (instrument, listener) =>
+                {
+                    if (ReferenceEquals(instrument.Meter, SharpLinkTelemetry.Meter) &&
+                        instrument.Name is "sharplink.calls.started" or "sharplink.calls.completed" or
+                            "sharplink.calls.failed" or "sharplink.calls.active" or "sharplink.calls.duration")
+                        listener.EnableMeasurementEvents(instrument);
+                }
+            };
+            _meter.SetMeasurementEventCallback<long>((instrument, delta, tags, _) =>
+            {
+                if (Tag(tags, "rpc.side") != "server")
+                    return;
+                switch (instrument.Name)
+                {
+                    case "sharplink.calls.started": Interlocked.Add(ref _started, delta); break;
+                    case "sharplink.calls.completed": Interlocked.Add(ref _completed, delta); break;
+                    case "sharplink.calls.active": Interlocked.Add(ref _active, delta); break;
+                    case "sharplink.calls.failed": Failures.Enqueue(Tag(tags, "rpc.sharplink.status")); break;
+                }
+            });
+            _meter.SetMeasurementEventCallback<double>((instrument, _, tags, _) =>
+            {
+                if (instrument.Name == "sharplink.calls.duration" && Tag(tags, "rpc.side") == "server")
+                    Durations.Enqueue(Tag(tags, "rpc.sharplink.status"));
+            });
+            _meter.Start();
+        }
+
+        public void Dispose() => _meter.Dispose();
+
+        internal async Task CheckFailureAsync(ValueTask<int> call, SharpLinkErrorCode code, int count)
         {
             try
             {
@@ -83,13 +98,13 @@ public partial class TelemetryIntegrationTests
             {
                 Ensure(error.Code == code, $"unexpected response status {error.Code}");
             }
-            Ensure(Volatile.Read(ref started) == count && Volatile.Read(ref completed) == 0 &&
-                Volatile.Read(ref active) == 0 && failures.Count == count && durations.Count == count &&
-                failures.Last() == code.ToString() && durations.Last() == code.ToString(),
+            Ensure(Started == count && Completed == 0 &&
+                Active == 0 && Failures.Count == count && Durations.Count == count &&
+                Failures.Last() == code.ToString() && Durations.Last() == code.ToString(),
                 $"{code} must close exactly one failed scope before the reply");
         }
 
-        static string? Tag(ReadOnlySpan<KeyValuePair<string, object?>> tags, string key)
+        private static string? Tag(ReadOnlySpan<KeyValuePair<string, object?>> tags, string key)
         {
             foreach (var tag in tags)
                 if (tag.Key == key)
@@ -98,7 +113,7 @@ public partial class TelemetryIntegrationTests
         }
     }
 
-    private sealed class RejectFirstResponse : ISharpLinkResponseInterceptor<int>
+    internal sealed class RejectFirstResponse : ISharpLinkResponseInterceptor<int>
     {
         private int _hits;
         internal int Hits => Volatile.Read(ref _hits);

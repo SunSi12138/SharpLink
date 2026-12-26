@@ -62,12 +62,14 @@ public sealed class ServerResponseOnlyTests
             var chain = count == 1
                 ? new RpcGeneratedUnaryInterceptors([new(outer)])
                 : new RpcGeneratedUnaryInterceptors([new(outer), new(inner)]);
-            var source = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var inline = Run(chain, new Terminal(() => Invoke(ValueTask.FromResult(42))));
+            var inlineSource = new ContextSource(ambient);
+            inlineSource.Complete();
+            var inline = Run(chain, new Terminal(() => Invoke(new ValueTask<int>(inlineSource, 0))));
             Check(await inline == 42 && ambient.Value == 1, "inline response context was not restored");
-            var pending = Run(chain, new Terminal(() => Invoke(new ValueTask<int>(source.Task))));
+            var source = new ContextSource(ambient);
+            var pending = Run(chain, new Terminal(() => Invoke(new ValueTask<int>(source, 0))));
             Check(!pending.IsCompleted && ambient.Value == 1, "pending terminal leaked its context");
-            source.SetResult(42);
+            source.Complete();
             Check(await pending == 42 && ambient.Value == 1 && outer.Hits == 2 && inner.Hits == 2 * (count - 1),
                 "pending response hooks must each run once in isolation");
         }
@@ -83,6 +85,23 @@ public sealed class ServerResponseOnlyTests
             Check(ambient.Value == 1, "response hook inherited a nested AsyncLocal change");
             ambient.Value = 3;
         }
+    }
+
+    private sealed class ContextSource(AsyncLocal<int> ambient) : IValueTaskSource<int>
+    {
+        private ManualResetValueTaskSourceCore<int> _core;
+        internal void Complete() => _core.SetResult(42);
+        public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
+
+        public int GetResult(short token)
+        {
+            Check(ambient.Value == 2, "the terminal must retain its own context until consumption");
+            ambient.Value = 4;
+            return _core.GetResult(token);
+        }
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token,
+            ValueTaskSourceOnCompletedFlags flags) => _core.OnCompleted(continuation, state, token, flags);
     }
 
     private static ValueTask<int> Run(RpcGeneratedUnaryInterceptors chain, Terminal terminal)
