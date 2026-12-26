@@ -297,6 +297,7 @@ public sealed class PooledAsyncStreamDispatcherSegmentPoolTests
         var dispatcher = Rent(owner);
         var registration = dispatcher.RetainForRegistration();
         var oldLease = dispatcher.CapturePhysicalLease();
+        Func<ValueTask> legacyClose = dispatcher.CapturePhysicalLeaseClose();
         var abort = (IStreamLocalAbortDispatcher)dispatcher;
         var registrationReleased = false;
         var credited = 0;
@@ -330,6 +331,7 @@ public sealed class PooledAsyncStreamDispatcherSegmentPoolTests
             enumerator = reused.GetAsyncEnumerator();
             await FillAsync(reused, 500, 65);
             await oldLease.CloseAsync();
+            await legacyClose();
             Ensure(nextOwner.Count == 0, "a captured old-generation close must not release the new physical owner");
             await ReadAsync(enumerator, 500, 65);
             reused.Complete(exception: null);

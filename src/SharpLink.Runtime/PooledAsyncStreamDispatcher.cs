@@ -893,22 +893,6 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
     /// <inheritdoc />
     public ValueTask DisposeAsync() => DisposeObservedLeaseAsync(Volatile.Read(ref _leaseState));
 
-    internal StreamPhysicalLease CapturePhysicalLease()
-        => new(this, CapturePhysicalLeaseGeneration());
-
-    ValueTask IStreamPhysicalLeaseOwner.DisposeCapturedLeaseAsync(long generation)
-        => DisposeCapturedLeaseAsync(generation);
-
-    internal long CapturePhysicalLeaseGeneration() => Volatile.Read(ref _leaseState);
-
-    internal ValueTask DisposeCapturedLeaseAsync(long captured)
-    {
-        var observed = Volatile.Read(ref _leaseState);
-        return IsSameLeaseGeneration(captured, observed)
-            ? DisposeObservedLeaseAsync(observed)
-            : ValueTask.CompletedTask;
-    }
-
     private ValueTask DisposeObservedLeaseAsync(long activeLeaseState)
     {
         var leaseStatus = GetLeaseStatus(activeLeaseState);

@@ -175,7 +175,8 @@ public partial class SharpLinkServerInvocationTests
         {
             method = methodId == 1
                 ? new(new RpcMethodDescriptor(InterfaceHash, methodId, RpcMethodKind.ClientStreaming,
-                    false, true, false, null, ClientStreamCount: 1) { SupportsCancellation = true }, Execute)
+                    false, true, false, null, ClientStreamCount: 1)
+                { SupportsCancellation = true }, Execute)
                 : default;
             return methodId == 1;
         }

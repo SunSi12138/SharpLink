@@ -78,7 +78,17 @@ internal sealed partial class PreAdmissionStreamDispatcher(
 
     internal bool TryCompleteAndRetain(Exception? exception)
     {
-        IStreamDispatcher? attached = null;
+        if (!TryBeginRetainedCompletion(exception, out var attached))
+            return false;
+        CompleteAttachedDispatcher(attached, exception);
+        return true;
+    }
+
+    // A non-null child carries one completion dispatch. The caller releases the
+    // parent route first and then forwards exactly once through CompleteAttachedDispatcher.
+    internal bool TryBeginRetainedCompletion(Exception? exception, out IStreamDispatcher? attached)
+    {
+        attached = null;
         lock (_gate)
         {
             if (_localAbandonRequested ||
@@ -95,7 +105,6 @@ internal sealed partial class PreAdmissionStreamDispatcher(
                 _ = TryAcquireCompletionDispatchLocked(out attached);
         }
 
-        CompleteAttachedDispatcher(attached, exception);
         return true;
     }
 
@@ -1011,7 +1020,7 @@ internal sealed partial class PreAdmissionStreamDispatcher(
         }
     }
 
-    private void CompleteAttachedDispatcher(IStreamDispatcher? dispatcher, Exception? exception)
+    internal void CompleteAttachedDispatcher(IStreamDispatcher? dispatcher, Exception? exception)
     {
         if (dispatcher is null)
             return;

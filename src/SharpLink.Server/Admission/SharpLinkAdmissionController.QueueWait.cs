@@ -6,6 +6,21 @@ namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkAdmissionController
 {
+    // Immediate rejections never expose an invocation token. Once admission
+    // waits, use the same source for pre-admission streams and the handler.
+    private CancellationToken BeginQueuedInvocation(
+        ServerCallCancellationState deferredInvocation, AdmissionRequest? request, int retainedBytes)
+    {
+        try { return deferredInvocation.BeginDeferredAdmissionCancellation(); }
+        catch
+        {
+            // The queue wait does not own these resources until it starts.
+            try { _kernel.ReleaseQueue(retainedBytes); }
+            finally { request?.Dispose(); }
+            throw;
+        }
+    }
+
     private ValueTask<AdmissionDecision> WaitForAdmissionAsync(
         AdmissionRequest request, AdmissionLimiterSlot failedSlot, int retainedBytes, RpcDeadline deadline,
         CancellationToken caller, ServerCallCancellationState? deferredCaller = null)

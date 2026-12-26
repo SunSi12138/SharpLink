@@ -60,8 +60,11 @@ internal sealed partial class StreamManager
         _activeStreamCapacityExceeded = activeStreamCapacityExceeded;
     }
 
-    /// <inheritdoc />
-    internal void Register(long requestId, ushort streamId, IStreamDispatcher dispatcher, int inputCount = 0)
+    // Preserve the exact member referenced by the 3.0.0 Client and Server binaries.
+    internal void Register(long requestId, ushort streamId, IStreamDispatcher dispatcher)
+        => Register(requestId, streamId, dispatcher, inputCount: 0);
+
+    internal void Register(long requestId, ushort streamId, IStreamDispatcher dispatcher, int inputCount)
         => Register(requestId, streamId, dispatcher, ignoreExisting: false, inputCount: inputCount);
 
     private void Register(
@@ -132,7 +135,7 @@ internal sealed partial class StreamManager
             throw exception;
         }
 
-        var consumptionAware = dispatcher as IStreamConsumptionAwareDispatcher;
+        IStreamConsumptionAwareDispatcher? configured = null;
         DispatcherEntry? entry = null;
         var published = false;
         var drained = false;
@@ -142,8 +145,13 @@ internal sealed partial class StreamManager
             SharpLinkTelemetry.AddActiveStreams(1);
             // Configuration and lease binding may block or re-enter the manager.
             // Keep the request pinned, but do not hold its registry lock here.
-            consumptionAware?.SetBytesConsumedCallback(_bytesConsumed, requestId, streamId);
             entry = new DispatcherEntry(dispatcher);
+            // A lease may capture the state before throwing. Roll back that exact state,
+            // and leave any previously bound dispatcher's credit callback untouched.
+            if (dispatcher is IStreamDispatchLease lease)
+                lease.BindDispatchState(entry);
+            configured = dispatcher as IStreamConsumptionAwareDispatcher;
+            configured?.SetBytesConsumedCallback(_bytesConsumed, requestId, streamId);
             published = requestDispatchers.TryRegister(streamId, entry, inputCount, out drained, out error);
             if (!published && !drained && !ignoreExisting)
                 throw new InvalidOperationException("The stream is already registered.");
@@ -162,7 +170,7 @@ internal sealed partial class StreamManager
                 }
                 finally
                 {
-                    try { consumptionAware?.SetBytesConsumedCallback(null, 0, 0); }
+                    try { configured?.SetBytesConsumedCallback(null, 0, 0); }
                     finally { entry?.Detach(); }
                 }
             }
@@ -297,34 +305,7 @@ internal sealed partial class StreamManager
 
     /// <inheritdoc />
     internal void CompleteStream(long requestId, ushort streamId, Exception? exception)
-    {
-        var dispatchersByRequestId = Volatile.Read(ref _dispatchersByRequestId);
-        if (dispatchersByRequestId is null ||
-            !dispatchersByRequestId.TryGetValue(requestId, out var requestDispatchers))
-        {
-            return;
-        }
-
-        if (requestDispatchers.TryCompleteRetainedRoute(streamId, exception, out _))
-            return;
-
-        if (requestDispatchers.TryRemove(streamId, out var entry))
-        {
-            var dispatcher = entry.Dispatcher;
-            SharpLinkTelemetry.AddActiveStreams(-1);
-            Interlocked.Decrement(ref _activeStreamCount);
-            try
-            {
-                dispatcher.Complete(exception);
-                PublishReceiveTerminal(requestId, streamId, entry);
-            }
-            finally
-            {
-                entry.Detach();
-                RemoveEmptyRequest(requestId, requestDispatchers);
-            }
-        }
-    }
+        => CompleteStreamCore(requestId, streamId, exception, peerTerminal: false);
 
     /// <summary>
     /// Records an actual peer StreamComplete independently from local completion/error state.
@@ -332,36 +313,66 @@ internal sealed partial class StreamManager
     /// dispose its typed child, while receive-flow terminal state is published immediately.
     /// </summary>
     internal void CompletePeerStream(long requestId, ushort streamId, Exception? exception)
+        => CompleteStreamCore(requestId, streamId, exception, peerTerminal: true);
+
+    private void CompleteStreamCore(long requestId, ushort streamId, Exception? exception, bool peerTerminal)
     {
-        var dispatchersByRequestId = Volatile.Read(ref _dispatchersByRequestId);
-        if (dispatchersByRequestId is null ||
-            !dispatchersByRequestId.TryGetValue(requestId, out var requestDispatchers) ||
-            !requestDispatchers.TryMarkPeerTerminal(streamId))
-        {
+        var routes = Volatile.Read(ref _dispatchersByRequestId);
+        if (routes is null || !routes.TryGetValue(requestId, out var request) ||
+            request.GetForCompletion(streamId) is not { } captured)
             return;
+
+        // Keep a single identity through peer marking, retention and removal. A callback
+        // can drain the request and install a new route using the same numeric IDs.
+        var mailbox = captured.Dispatcher as PreAdmissionStreamDispatcher;
+        if (peerTerminal || mailbox is not null)
+        {
+            if (captured.TryAcquire())
+            {
+                var retained = false;
+                IStreamDispatcher? child = null;
+                try
+                {
+                    if (peerTerminal)
+                        captured.MarkPeerTerminalReceived();
+                    retained = mailbox is not null && mailbox.TryBeginRetainedCompletion(exception, out child);
+                }
+                finally
+                {
+                    // Child completion may synchronously join the request. Its own mailbox
+                    // lease keeps it alive after releasing the parent dispatch count.
+                    try { captured.Release(); }
+                    finally
+                    {
+                        if (child is not null)
+                            mailbox!.CompleteAttachedDispatcher(child, exception);
+                    }
+                }
+                if (retained)
+                {
+                    if (peerTerminal)
+                        PublishReceiveTerminal(requestId, streamId, captured);
+                    return;
+                }
+            }
+            else if (peerTerminal)
+                return;
         }
 
-        if (requestDispatchers.TryCompleteRetainedRoute(streamId, exception, out var retainedEntry))
-        {
-            PublishReceiveTerminal(requestId, streamId, retainedEntry);
+        if (!request.TryRemove(streamId, out var entry, captured))
             return;
-        }
 
-        if (requestDispatchers.TryRemove(streamId, out var entry))
+        SharpLinkTelemetry.AddActiveStreams(-1);
+        Interlocked.Decrement(ref _activeStreamCount);
+        try
         {
-            var dispatcher = entry.Dispatcher;
-            SharpLinkTelemetry.AddActiveStreams(-1);
-            Interlocked.Decrement(ref _activeStreamCount);
-            try
-            {
-                dispatcher.Complete(exception);
-                PublishReceiveTerminal(requestId, streamId, entry);
-            }
-            finally
-            {
-                entry.Detach();
-                RemoveEmptyRequest(requestId, requestDispatchers);
-            }
+            entry.Dispatcher.Complete(exception);
+            PublishReceiveTerminal(requestId, streamId, entry);
+        }
+        finally
+        {
+            entry.Detach();
+            RemoveEmptyRequest(requestId, request);
         }
     }
 
@@ -871,59 +882,12 @@ internal sealed partial class StreamManager
             }
         }
 
-        public bool TryMarkPeerTerminal(ushort streamId)
+        public DispatcherEntry? GetForCompletion(ushort streamId)
         {
             if (streamId == 0)
-            {
-                var entry = Volatile.Read(ref _defaultDispatcher);
-                if (entry is null || !entry.TryAcquire())
-                    return false;
-                try
-                {
-                    entry.MarkPeerTerminalReceived();
-                    return true;
-                }
-                finally
-                {
-                    entry.Release();
-                }
-            }
-
-            DispatcherEntry? acquiredEntry;
+                return Volatile.Read(ref _defaultDispatcher);
             lock (NamedRouteGate)
-            {
-                var entry = GetNamedUnderGate(streamId);
-                if (entry is null || !entry.TryAcquire())
-                    return false;
-                acquiredEntry = entry;
-            }
-            try
-            {
-                acquiredEntry.MarkPeerTerminalReceived();
-                return true;
-            }
-            finally
-            {
-                acquiredEntry.Release();
-            }
-        }
-
-        public bool TryCompleteRetainedRoute(
-            ushort streamId,
-            Exception? exception,
-            out DispatcherEntry entry)
-        {
-            if (!TryAcquire(streamId, out entry))
-                return false;
-            try
-            {
-                return entry.Dispatcher is PreAdmissionStreamDispatcher preAdmission &&
-                    preAdmission.TryCompleteAndRetain(exception);
-            }
-            finally
-            {
-                entry.Release();
-            }
+                return GetNamedUnderGate(streamId);
         }
 
         public bool TryGetPreAdmission(
@@ -1109,11 +1073,7 @@ internal sealed partial class StreamManager
         private DispatcherEntryCompletions? _completions;
 
         internal DispatcherEntry(IStreamDispatcher dispatcher)
-        {
-            Dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
-            if (dispatcher is IStreamDispatchLease lease)
-                lease.BindDispatchState(this);
-        }
+            => Dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
 
         internal IStreamDispatcher Dispatcher { get; }
 

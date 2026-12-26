@@ -278,7 +278,7 @@ public sealed class SharpLinkClientRetryOutcomeReuseTests
             var first = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request)
                 .WaitAsync(TimeSpan.FromSeconds(5));
             Ensure(CaptureObserver(connection.PendingCalls) is IBuiltinWireRetryObserver
-                { WireRetryIsArmed: true, RequiresRemoteException: false }, "sampled intermediate wire error can be reported directly");
+            { WireRetryIsArmed: true, RequiresRemoteException: false }, "sampled intermediate wire error can be reported directly");
             await InjectErrorAsync(transport, first, SharpLinkErrorCode.Unavailable);
             if (cancel)
             {
@@ -323,8 +323,12 @@ public sealed class SharpLinkClientRetryOutcomeReuseTests
                     attempt.StatusDescription == (failed ? "Unavailable" : null) &&
                     Equals(attempt.GetTagItem("error.type"), failed ? typeof(SharpLinkException).FullName : null),
                     "propagation and full sampling preserve attempt errors");
+                // ActivitySource combines all listeners. A tracing test host can upgrade
+                // a propagation-only request to full sampling.
+                Ensure(sampling != ActivitySamplingResult.AllDataAndRecorded || attempt.IsAllDataRequested,
+                    "full sampling must collect the attempt tags");
                 Ensure(Equals(attempt.GetTagItem("rpc.sharplink.attempt"),
-                    sampling == ActivitySamplingResult.AllDataAndRecorded ? (object)(i + 1) : null),
+                    attempt.IsAllDataRequested ? (object)(i + 1) : null),
                     "only full sampling records attempt numbers");
             }
         }
