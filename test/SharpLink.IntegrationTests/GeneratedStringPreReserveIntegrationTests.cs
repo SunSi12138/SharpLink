@@ -135,6 +135,152 @@ public class GeneratedStringPreReserveIntegrationTests
             "fixed and nullable-fixed values must retain their generated wire semantics");
     }
 
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public void CachedFixedFieldsShouldShareOneLeaseAndMatchScalarEncoding(bool sized)
+    {
+        using var context = new SharpLinkRuntimeContextBuilder().Build();
+        var codec = context.Codecs.GetCodec<PreReserveFixedRun>();
+        var value = new PreReserveFixedRun
+        {
+            Text = sized ? null : NonAsciiSeed,
+            Flag = true,
+            Small = short.MinValue,
+            Number = int.MaxValue,
+            Ratio = -1.25,
+            Id = Guid.Parse("00112233-4455-6677-8899-aabbccddeeff"),
+            Time = new DateTimeOffset(2026, 1, 2, 3, 4, 5, TimeSpan.FromHours(-7))
+        };
+
+        var scalar = new ArrayBufferWriter<byte>();
+        codec.Serialize(value, scalar);
+        using var writer = new PooledByteBufferWriter(16);
+        var tracking = new PreReserveTrackingWriter(writer);
+        if (sized)
+        {
+            var exact = (IRpcSizedCodec<PreReserveFixedRun>)codec;
+            Ensure(exact.TryGetEncodedSize(value, out var size, out var snapshot), "snapshot unavailable");
+            try
+            {
+                Ensure(size == scalar.WrittenCount, "snapshot size must include every key and payload");
+                value.Flag = false;
+                value.Number = 0;
+                exact.SerializeSized(value, tracking, size, snapshot);
+            }
+            finally
+            {
+                exact.ReleaseSnapshot(snapshot);
+            }
+        }
+        else
+        {
+            codec.Serialize(value, tracking);
+            Ensure(tracking.FirstSizeHint == scalar.WrittenCount + 4, "varuint slack must be preserved");
+        }
+
+        // One to five key bytes, paired with one, two, four, eight and sixteen payload bytes.
+        Ensure(tracking.LargestAdvance == 46 && tracking.NonEmptyAdvances == (sized ? 6 : 8),
+            "five consecutive fixed fields must share a single packet writer advance");
+        Ensure(writer.WrittenSpan.SequenceEqual(scalar.WrittenSpan),
+            "batched bytes must match the scalar path, including DateTimeOffset padding");
+        var decoded = codec.Deserialize(new ReadOnlySequence<byte>(writer.WrittenMemory));
+        Ensure(decoded is { Flag: true, Number: int.MaxValue } && decoded.Time.EqualsExact(value.Time),
+            "fixed fields must round-trip from their captured values");
+
+        var flagOffset = 3 + (value.Text is null ? 0 : sizeof(int) + value.Text.Length * sizeof(char));
+        writer.WrittenSpan[flagOffset] = 2;
+        var failure = CaptureException(() => codec.Deserialize(new ReadOnlySequence<byte>(writer.WrittenMemory)));
+        Ensure(failure is SharpLinkException { Code: SharpLinkErrorCode.DataLoss },
+            "a non-canonical Boolean in the run must still be rejected");
+        writer.WrittenSpan[flagOffset] = 1;
+        var paddingOffset = writer.WrittenCount - 1 - 16 + sizeof(short);
+        writer.WrittenSpan[paddingOffset] = 1;
+        failure = CaptureException(() => codec.Deserialize(new ReadOnlySequence<byte>(writer.WrittenMemory)));
+        Ensure(failure is SharpLinkException { Code: SharpLinkErrorCode.DataLoss },
+            "DateTimeOffset following the run must still reject nonzero padding");
+    }
+
+    [Test]
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public void NullableMemberShouldSeparateCachedRunsAndPreserveGetterOrder(bool sized, bool hasOptional)
+    {
+        using var context = new SharpLinkRuntimeContextBuilder().Build();
+        var codec = context.Codecs.GetCodec<PreReserveSplitRuns>();
+        var segmented = new SegmentedWriter();
+        using var packet = new PreReserveTrackingWriter(new PooledByteBufferWriter(16));
+
+        Write(segmented);
+        Write(packet);
+
+        // Two Int32 fields take 10 bytes, two Int64 fields take 18. Neither fits a scalar segment.
+        Ensure(packet.LargestAdvance == 18 && packet.NonEmptyAdvances == (hasOptional ? 9 : 8),
+            "each fixed run must advance once, with a separate nullable field between them");
+        Ensure(packet.WrittenSpan.SequenceEqual(segmented.Output.WrittenSpan),
+            "rotating scalar segments and batched packet leases must produce identical bytes");
+        var decoded = codec.Deserialize(new ReadOnlySequence<byte>(packet.WrittenMemory));
+        Ensure(decoded is { Text: NonAsciiSeed, A: -21, B: 100, C: long.MinValue, D: long.MaxValue } &&
+               decoded.Optional == (hasOptional ? 7 : (int?)null),
+            "both runs and the intervening nullable field must round-trip");
+
+        void Write(IBufferWriter<byte> writer)
+        {
+            var value = new PreReserveSplitRuns(NonAsciiSeed, -21, 100, hasOptional ? 7 : null,
+                long.MinValue, long.MaxValue);
+            const string expected = "Text,A,B,Optional,C,D,";
+            if (sized)
+            {
+                var exact = (IRpcSizedCodec<PreReserveSplitRuns>)codec;
+                Ensure(exact.TryGetEncodedSize(value, out var size, out var snapshot), "snapshot unavailable");
+                try
+                {
+                    Ensure(value.Reads == expected, "snapshot capture must read each getter once in wire order");
+                    exact.SerializeSized(value, writer, size, snapshot);
+                }
+                finally
+                {
+                    exact.ReleaseSnapshot(snapshot);
+                }
+            }
+            else
+            {
+                codec.Serialize(value, writer);
+            }
+            Ensure(value.Reads == expected, "writing must not reread or reorder captured properties");
+        }
+    }
+
+    [Test]
+    public void SizedFixedRunExceedingPacketLimitShouldReportResourceExhausted()
+    {
+        using var context = new SharpLinkRuntimeContextBuilder().Build();
+        var exact = (IRpcSizedCodec<PreReserveSplitRuns>)context.Codecs.GetCodec<PreReserveSplitRuns>();
+        var value = new PreReserveSplitRuns(NonAsciiSeed, 1, 2, null, 3, 4);
+        Ensure(exact.TryGetEncodedSize(value, out var size, out var snapshot), "snapshot unavailable");
+        try
+        {
+            // Exclude the terminator and the last byte of the second run.
+            var writer = context.Buffers.Rent(size - 2);
+            try
+            {
+                var failure = CaptureException(() => exact.SerializeSized(value, writer, size, snapshot));
+                Ensure(failure is SharpLinkException { Code: SharpLinkErrorCode.ResourceExhausted },
+                    "a fixed run beyond the packet limit must preserve ResourceExhausted");
+            }
+            finally
+            {
+                context.Buffers.Return(writer);
+            }
+        }
+        finally
+        {
+            exact.ReleaseSnapshot(snapshot);
+        }
+    }
+
     private static void VerifyBoundaryCase<T>(SharpLinkRuntimeContext context, int minimumEncodedBytes)
         where T : class, new()
     {
@@ -242,6 +388,28 @@ public class GeneratedStringPreReserveIntegrationTests
             throw new Exception(message);
     }
 
+    private sealed class SegmentedWriter : IBufferWriter<byte>
+    {
+        private byte[] _segment = [];
+
+        public ArrayBufferWriter<byte> Output { get; } = new();
+
+        public Memory<byte> GetMemory(int sizeHint = 0)
+        {
+            Ensure((uint)sizeHint <= sizeof(long), "a scalar writer must not require a whole fixed run");
+            _segment = new byte[Math.Max(1, sizeHint)];
+            return _segment;
+        }
+
+        public Span<byte> GetSpan(int sizeHint = 0) => GetMemory(sizeHint).Span;
+
+        public void Advance(int count)
+        {
+            Output.Write(_segment.AsSpan(0, count));
+            _segment = [];
+        }
+    }
+
     private sealed class PreReserveTrackingWriter(PooledByteBufferWriter writer) : IRpcByteBufferWriter
     {
         public int FirstSizeHint { get; private set; } = -1;
@@ -250,7 +418,17 @@ public class GeneratedStringPreReserveIntegrationTests
 
         public int FirstGrowthWrittenCount { get; private set; } = -1;
 
-        public void Advance(int count) => writer.Advance(count);
+        public int LargestAdvance { get; private set; }
+
+        public int NonEmptyAdvances { get; private set; }
+
+        public void Advance(int count)
+        {
+            writer.Advance(count);
+            LargestAdvance = Math.Max(LargestAdvance, count);
+            if (count > 0)
+                NonEmptyAdvances++;
+        }
 
         public int WrittenCount => writer.WrittenCount;
 
@@ -419,4 +597,36 @@ public sealed class PreReserveMixedDirectValues
     [RpcMember(1)] public string Text { get; set; } = string.Empty;
     [RpcMember(2)] public int Number { get; set; }
     [RpcMember(16)] public int? Optional { get; set; }
+}
+
+[RpcSerializable]
+public sealed class PreReserveFixedRun
+{
+    [RpcMember(1)] public string? Text { get; set; }
+    [RpcMember(15)] public bool Flag { get; set; }
+    [RpcMember(16)] public short Small { get; set; }
+    [RpcMember(2048)] public int Number { get; set; }
+    [RpcMember(262144)] public double Ratio { get; set; }
+    [RpcMember(536870910)] public Guid Id { get; set; }
+    [RpcMember(536870911)] public DateTimeOffset Time { get; set; }
+}
+
+[RpcSerializable]
+public sealed class PreReserveSplitRuns(string text, int a, int b, int? optional, long c, long d)
+{
+    internal string Reads { get; private set; } = "";
+
+    // Declaration order deliberately differs from field ID order.
+    [RpcMember(4)] public int? Optional => Observe(optional);
+    [RpcMember(1)] public string Text => Observe(text);
+    [RpcMember(2)] public int A => Observe(a);
+    [RpcMember(3)] public int B => Observe(b);
+    [RpcMember(5)] public long C => Observe(c);
+    [RpcMember(6)] public long D => Observe(d);
+
+    private T Observe<T>(T value, [CallerMemberName] string member = "")
+    {
+        Reads += member + ",";
+        return value;
+    }
 }
