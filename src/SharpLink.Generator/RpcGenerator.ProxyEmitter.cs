@@ -301,7 +301,9 @@ public partial class RpcGenerator
         string WireMember(RpcParameterModel parameter) => EscapeIdentifier(
             automatic is null ? parameter.Name : automatic.Members[Array.IndexOf(parameters, parameter)]);
 
-        sb.AppendLine($"internal sealed class {codecType} : IRpcCodec<{requestType}>, IRpcGeneratedUnaryClientRequest<{requestType}>");
+        var smallSize = GetSmallOneWayPayloadSize(method, parameters);
+        var sizing = smallSize == 0 ? "" : $", global::SharpLink.Abstractions.IRpcSizedCodec<{requestType}>";
+        sb.AppendLine($"internal sealed class {codecType} : IRpcCodec<{requestType}>, IRpcGeneratedUnaryClientRequest<{requestType}>{sizing}");
         sb.AppendLine("{");
         foreach (var parameter in complex)
             sb.AppendLine($"    private readonly {GetCodecStorageType(parameter.DisplayType, parameter.Type, concreteCodecTypes)} __codec_{parameter.Name};");
@@ -386,8 +388,49 @@ public partial class RpcGenerator
         sb.AppendLine("        if (reader.Remaining != 0) throw RpcGeneratedCodecWire.DataLoss(\"Request contains trailing data.\");");
         sb.AppendLine($"        return new {requestType}({string.Join(", ", parameters.Select(static parameter => $"value_{parameter.Name}"))});");
         sb.AppendLine("    }");
+        if (smallSize != 0)
+            AppendFixedRequestSizing(sb, requestType, smallSize);
         AppendUnaryClientProjection(sb, requestType, parameters, method.UnaryRequest);
         sb.AppendLine("}");
+    }
+
+    // The client recognizes this capability without invoking any sizing code. Only
+    // advertise it for a fixed wire payload that fits in the first 64-byte frame slab.
+    private static int GetSmallOneWayPayloadSize(RpcMethodModel method, RpcParameterModel[] parameters)
+    {
+        if (!method.IsOneWay || method.Parameters.Any(static parameter => parameter.IsStream))
+            return 0;
+
+        var total = 0;
+        foreach (var parameter in parameters)
+        {
+            if (!parameter.IsBlittable || !TryGetConstantSize(parameter.Type, out var size))
+                return 0;
+            total += size;
+            if (total > 32)
+                return 0;
+        }
+        return total;
+    }
+
+    private static void AppendFixedRequestSizing(StringBuilder sb, string requestType, int size)
+    {
+        sb.AppendLine($$"""
+                public bool CanExactSize => true;
+                public bool TryGetEncodedSize(in {{requestType}} value, out int size)
+                {
+                    size = {{size.ToString(InvariantCulture)}};
+                    return true;
+                }
+                public bool TryGetEncodedSize(in {{requestType}} value, out int size, out global::SharpLink.Abstractions.IRpcSizedCodecSnapshot? snapshot)
+                {
+                    snapshot = null;
+                    return TryGetEncodedSize(in value, out size);
+                }
+                public void SerializeSized(in {{requestType}} value, IBufferWriter<byte> buffer, int size, global::SharpLink.Abstractions.IRpcSizedCodecSnapshot? snapshot)
+                    => Serialize(in value, buffer);
+                public void ReleaseSnapshot(global::SharpLink.Abstractions.IRpcSizedCodecSnapshot? snapshot) { }
+            """);
     }
 
     private static void AppendGeneratedStreams(

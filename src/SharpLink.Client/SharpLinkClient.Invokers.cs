@@ -6,7 +6,7 @@ internal sealed partial class SharpLinkClient
         in TRequest request, IRpcCodec<TRequest> requestCodec, in TStreams streams, SharpLinkMetadata? metadata,
         CancellationToken cancellationToken, PreparedBindingSite prepared, RpcMetricIdentity? metricIdentity = null,
         SharpLinkClientStreamModuleLeaseOwner? typedLifetime = null, TypedInterceptorSelection typedSelection = default,
-        in SharpLinkParentDeadline parent = default, bool staticSingleInput = false)
+        in SharpLinkParentDeadline parent = default, StaticOneWayPath oneWayPath = default)
         where TStreams : struct, IRpcClientStreamWriter
     {
         ArgumentNullException.ThrowIfNull(requestCodec);
@@ -16,7 +16,7 @@ internal sealed partial class SharpLinkClient
         var control = ResolveCallControlForInvocation(
             method, metadata, includeClientDefault: false, interceptors, in parent, metricIdentity,
             typedSelection: typedSelection) with
-        { PreparedSite = prepared, InputLifetime = typedLifetime, StaticOneWayInput = staticSingleInput };
+        { PreparedSite = prepared, InputLifetime = typedLifetime, OneWayPath = oneWayPath };
         Interlocked.Increment(ref _activeLogicalInvocations);
         try
         {
@@ -461,20 +461,11 @@ internal sealed partial class SharpLinkClient
                 ValueTask emission;
                 try
                 {
-                    emission = SendRpcCall(
-                        connection.Session,
-                        control.SiteForDispatch.RequireRoute(connection),
-                        method.MethodId,
-                        requestId,
-                        flags,
-                        request,
-                        requestCodec,
-                        control.Deadline,
-                        control.Metadata,
-                        observeEmission: timed,
-                        cancellationToken: CancellationToken.None,
-                        publicationTable: null,
-                        directCompletion: waiter);
+                    var binding = control.SiteForDispatch.RequireRoute(connection);
+                    emission = CanSendSmallOneWay(requestCodec, control.OneWayPath, timed, control.Metadata)
+                        ? SendSmallOneWay(connection.Session, binding, method.MethodId, requestId, request, requestCodec)
+                        : SendRpcCall(connection.Session, binding, method.MethodId, requestId, flags, request,
+                            requestCodec, control.Deadline, control.Metadata, observeEmission: timed, directCompletion: waiter);
                 }
                 catch
                 {
@@ -614,7 +605,7 @@ internal sealed partial class SharpLinkClient
                 // No receipt is involved: the exact local head append is sufficient.
                 // Non-intercepted module calls also have a null InputLifetime. Only the
                 // static single-input route opts in, once, after the head is published.
-                var pooledInputs = control.StaticOneWayInput && !typeof(TStreams).IsCollectible
+                var pooledInputs = control.OneWayPath == StaticOneWayPath.SingleInput && !typeof(TStreams).IsCollectible
                     ? GetPooledSizedCreditInputCount(connection, method, in control)
                     : 0;
                 if (table.TryStartInputProducer(requestId, admission, pooledInputs))

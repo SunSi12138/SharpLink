@@ -324,6 +324,29 @@ public sealed class HelloService : IHelloService
     }
 
     [Test]
+    public Task SmallOneWaySizingShouldNotBindToContractNamespaceTypes()
+    {
+        const string source = """
+using System.Threading.Tasks;
+using SharpLink.Sdk;
+
+namespace Consumer;
+
+public interface IRpcSizedCodec<T> { void UserMethod(); }
+public interface IRpcSizedCodecSnapshot { }
+
+[RpcContract]
+public interface IEvents : IService
+{
+    [Oneway, NonCancellable]
+    ValueTask Notify(int value);
+}
+""";
+        EnsureGeneratorOutputCompiles(source, RealAbstractionsCompilationReference.Create());
+        return Task.CompletedTask;
+    }
+
+    [Test]
     public Task GeneratedProxyLocalsShouldNotCollideWithUserParameters()
     {
         var source = BuildSource("""

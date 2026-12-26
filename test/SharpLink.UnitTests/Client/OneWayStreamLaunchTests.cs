@@ -112,7 +112,7 @@ public sealed class OneWayStreamLaunchTests
 
     private static ValueTask Launch(SharpLinkClient client, SharpLinkClient.PreparedBindingSite prepared, WriteProbe probe)
         => client.InvokeOneWay(Method, default(RpcEmptyRequest), RpcEmptyRequestCodec.Instance,
-            new Writer(probe), metadata: null, default, prepared, staticSingleInput: true);
+            new Writer(probe), metadata: null, default, prepared, oneWayPath: SharpLinkClient.StaticOneWayPath.SingleInput);
 
     private static ClientConnection GetConnection(SharpLinkClient client)
         => ((ClientConnection[])typeof(SharpLinkClient).GetField(
