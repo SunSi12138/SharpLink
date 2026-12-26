@@ -733,10 +733,26 @@ public static class SharpLinkTelemetry
                     OperationCanceledException => SharpLinkErrorCode.Cancelled,
                     _ => SharpLinkErrorCode.Internal
                 };
-                _activity.SetStatus(ActivityStatusCode.Error, GetMetricStatusName(status));
-                _activity.SetTag("error.type", exception.GetType().FullName);
+                SetError(_activity, status, exception.GetType());
             }
             SharpLinkTelemetryObserverIsolation.DisposeActivity(_activity);
+        }
+
+        // The validated intermediate response would produce a SharpLinkException.
+        // Propagation-only listeners also observe the failure tag and terminal status.
+        internal void CompleteWireUnavailable()
+        {
+            if (_completed || _activity is null)
+                return;
+            _completed = true;
+            SetError(_activity, SharpLinkErrorCode.Unavailable, typeof(SharpLinkException));
+            SharpLinkTelemetryObserverIsolation.DisposeActivity(_activity);
+        }
+
+        private static void SetError(Activity activity, SharpLinkErrorCode status, Type type)
+        {
+            activity.SetStatus(ActivityStatusCode.Error, GetMetricStatusName(status));
+            activity.SetTag("error.type", type.FullName);
         }
     }
 }
