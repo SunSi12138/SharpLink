@@ -1,0 +1,61 @@
+namespace SharpLink.Client;
+
+internal sealed partial class SharpLinkClient
+{
+    // A channel from CreateContractChannel keeps the normal lease size even
+    // if its codec implements both interfaces used by generated requests.
+    private interface IGeneratedProxySite { }
+
+    private static StaticOneWayPath GetStaticOneWayPath(PreparedContractSite site, int inputCount)
+        => inputCount switch
+        {
+            0 when site is IGeneratedProxySite => StaticOneWayPath.GeneratedPlain,
+            1 => StaticOneWayPath.SingleInput,
+            _ => StaticOneWayPath.None
+        };
+
+    // The generator advertises both interfaces for fixed OneWay payloads up to
+    // 32 bytes. A custom proxy can also opt in. This is only an initial size hint,
+    // so the writer can grow without calling user sizing code before serialization.
+    internal static bool CanSendSmallOneWay<TRequest>(IRpcCodec<TRequest> codec,
+        StaticOneWayPath path, bool timed, SharpLinkMetadata? metadata)
+        => path == StaticOneWayPath.GeneratedPlain && !timed && metadata is not { Count: > 0 } &&
+            (ReferenceEquals(codec, RpcEmptyRequestCodec.Instance) ||
+             codec is IRpcGeneratedUnaryClientRequest<TRequest> and IRpcSizedCodec<TRequest>);
+
+    internal static IRpcByteBufferWriter RentSmallOneWayWriter(RpcSession session)
+        => session.RuntimeContext.Buffers.RentForKnownFrame(
+            checked(ProtocolV2Constants.HeaderBytes + session.NegotiatedMaxFramePayloadBytes), 64);
+
+    // No metadata, deadline, input streams or pending entry. Keep this specialization
+    // outside SendRpcCall so other call shapes retain their existing dispatch.
+    private static ValueTask SendSmallOneWay<TRequest>(RpcSession session, PreparedContractRoute binding,
+        long methodId, long requestId, in TRequest request, IRpcCodec<TRequest> codec)
+    {
+        if (!binding.IsOpenOn(session))
+            throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The prepared private site no longer owns this Session route.");
+        var writer = RentSmallOneWayWriter(session);
+        try
+        {
+            using var packet = writer.BeginPacketScope(ProtocolV2FrameType.Request,
+                ProtocolV2FrameFlags.OneWay, unchecked((ulong)requestId));
+            var span = writer.GetSpan(ProtocolV2Constants.RequestPrefixBytes);
+            BinaryPrimitives.WriteInt64LittleEndian(span, binding.Token);
+            BinaryPrimitives.WriteInt64LittleEndian(span[8..], methodId);
+            writer.Advance(ProtocolV2Constants.RequestPrefixBytes);
+            codec.Serialize(request, writer);
+        }
+        catch
+        {
+            session.RuntimeContext.Buffers.Return(writer);
+            throw;
+        }
+
+        // Preparation and admission each take ownership even when they fail.
+        var prepared = session.PrepareOutboundFrame(writer, CancellationToken.None);
+        if (!session.TryEnqueuePreparedRequest(binding, prepared, false, CancellationToken.None, null,
+                out var emission, out var rejection))
+            throw rejection!;
+        return emission;
+    }
+}

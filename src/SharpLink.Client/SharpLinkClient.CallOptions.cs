@@ -263,6 +263,8 @@ internal sealed partial class SharpLinkClient
             => Interlocked.CompareExchange(ref _deadlineClaimed, 1, 0) == 0;
     }
 
+    internal enum StaticOneWayPath : byte { None, SingleInput, GeneratedPlain }
+
     internal readonly record struct ResolvedCallControl(
         RpcDeadline Deadline,
         SharpLinkMetadata? Metadata,
@@ -277,6 +279,6 @@ internal sealed partial class SharpLinkClient
     {
         internal PreparedBindingSite SiteForDispatch => PreparedSite ?? PreparedBindingSite.Unprepared;
         internal RpcGeneratedUnaryInterceptors? TypedInterceptors { get; init; }
-        internal bool StaticOneWayInput { get; init; }
+        internal StaticOneWayPath OneWayPath { get; init; }
     }
 }
