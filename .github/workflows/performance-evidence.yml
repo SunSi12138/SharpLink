@@ -3,10 +3,19 @@ name: Performance Matrix Smoke
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: Run the performance smoke or all supported allocation profiles
+        type: choice
+        options: [smoke, allocation]
+        default: smoke
+        required: true
       repetitions:
-        description: Independent smoke repetitions
+        description: Independent smoke repetitions (use 1 for allocation)
         required: true
         default: '1'
+      source_sha:
+        description: Optional allocation baseline (full first-parent commit on dev or main)
+        type: string
 
 permissions:
   contents: read
@@ -14,14 +23,43 @@ permissions:
 jobs:
   performance-smoke:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ inputs.mode == 'allocation' && 95 || 45 }}
     env:
       SHARPLINK_MATRIX_TIER: smoke
       SHARPLINK_MATRIX_REPETITIONS: ${{ inputs.repetitions }}
-      SHARPLINK_MATRIX_OUTPUT: ${{ github.workspace }}/artifacts/performance/smoke/${{ github.sha }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ inputs.source_sha && '0' || '1' }}
+
+      - name: Verify source commit
+        id: source
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          if [[ "$MODE" == allocation ]]; then
+            test "$SHARPLINK_MATRIX_REPETITIONS" = 1
+            if [[ -n "$SOURCE_SHA" ]]; then
+              [[ "$GITHUB_REF" == refs/heads/dev || "$GITHUB_REF" == refs/heads/main ]]
+              [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+              git rev-list --first-parent refs/remotes/origin/dev refs/remotes/origin/main | grep -Fx "$SOURCE_SHA"
+            fi
+            test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+            cp eng/run-feature-allocations.py "$RUNNER_TEMP/"
+            if [[ -n "$SOURCE_SHA" ]]; then
+              git switch --detach "$SOURCE_SHA"
+            fi
+          else
+            [[ "$MODE" == smoke && -z "$SOURCE_SHA" ]]
+          fi
+          sha=$(git rev-parse HEAD)
+          test "$sha" = "${SOURCE_SHA:-$GITHUB_SHA}"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "SHARPLINK_MATRIX_OUTPUT=$GITHUB_WORKSPACE/artifacts/performance/$MODE/$sha" >> "$GITHUB_ENV"
 
       - name: Setup .NET CI environment
         uses: ./.github/actions/setup-dotnet
@@ -29,19 +67,32 @@ jobs:
       - name: Record environment
         shell: bash
         run: |
-          mkdir -p artifacts/performance/smoke/${{ github.sha }}
-          dotnet --info > artifacts/performance/smoke/${{ github.sha }}/dotnet-info.txt
-          uname -a > artifacts/performance/smoke/${{ github.sha }}/uname.txt
-          lscpu > artifacts/performance/smoke/${{ github.sha }}/cpu.txt
+          mkdir -p "$SHARPLINK_MATRIX_OUTPUT"
+          cd "$SHARPLINK_MATRIX_OUTPUT"
+          git rev-parse HEAD 'HEAD^{tree}' > source.txt
+          echo "$GITHUB_SHA" > workflow-commit.txt
+          dotnet --info > dotnet-info.txt
+          uname -a > uname.txt
+          lscpu > cpu.txt
 
       - name: Run correctness-oriented performance smoke
+        if: inputs.mode == 'smoke'
         run: ./eng/run-performance-matrix.sh
 
-      - name: Upload raw smoke evidence
-        if: always()
+      - name: Collect and replay allocation receipts
+        if: inputs.mode == 'allocation'
+        shell: bash
+        run: |
+          dotnet build test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj -c Release -f net10.0 \
+            | tee "$SHARPLINK_MATRIX_OUTPUT/build.log"
+          python3 -B "$RUNNER_TEMP/run-feature-allocations.py" \
+            --commit "${{ steps.source.outputs.sha }}" --output "$SHARPLINK_MATRIX_OUTPUT"
+
+      - name: Upload raw evidence
+        if: always() && steps.source.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sharplink-performance-smoke-${{ github.sha }}
-          path: artifacts/performance/smoke/${{ github.sha }}
+          name: sharplink-performance-${{ inputs.mode }}-${{ steps.source.outputs.sha }}
+          path: ${{ env.SHARPLINK_MATRIX_OUTPUT }}
           if-no-files-found: error
           retention-days: 30
