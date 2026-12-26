@@ -55,7 +55,8 @@ internal readonly struct OwnedFrame
 
     internal static OwnedFrame Cancel(IRpcByteBufferWriter owner, long requiredUpdates)
         => new(owner, forceFlush: false, completion: requiredUpdates == 0 ? null : (object)requiredUpdates,
-            isProtocolProgress: false) { RequiresWindowUpdates = requiredUpdates != 0 };
+            isProtocolProgress: false)
+        { RequiresWindowUpdates = requiredUpdates != 0 };
 
     public IRpcByteBufferWriter Owner { get; }
 
