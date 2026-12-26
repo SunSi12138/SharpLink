@@ -544,8 +544,11 @@ public class SendPumpProgressIsolationTests
                 var failure = await CaptureExceptionAsync(() => send.WaitAsync(timeout));
                 Ensure(token.IsCancellationRequested
                     ? failure is OperationCanceledException error && error.CancellationToken == token
-                    : failure is SharpLinkException { Code: SharpLinkErrorCode.ResourceExhausted,
-                        DetailCode: SharpLinkErrorDetails.ResourceExhausted.SendQueueCapacity },
+                    : failure is SharpLinkException
+                    {
+                        Code: SharpLinkErrorCode.ResourceExhausted,
+                        DetailCode: SharpLinkErrorDetails.ResourceExhausted.SendQueueCapacity
+                    },
                     $"an impossible frame must fail without a capacity wake, got {failure}");
                 Ensure(frame.ReturnCount == 1 && session.QueuedSendBytes == 0 &&
                     session.CaptureBackpressuredSendDrain().IsCompletedSuccessfully,

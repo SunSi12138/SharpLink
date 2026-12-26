@@ -180,7 +180,7 @@ public partial class SharpLinkServerInvocationTests
         await harness.LaunchDetached(7, ProtocolV2FrameFlags.Cancellable).WaitAsync(TimeSpan.FromSeconds(5));
         Ensure(mapper.Calls == 1 && harness.Session.IsConnected &&
                !logger.ErrorEntries.Any(entry => entry.Exception is SharpLinkException
-                   { Code: SharpLinkErrorCode.ResourceExhausted }),
+               { Code: SharpLinkErrorCode.ResourceExhausted }),
             "the mapped error must reach the caller without a local frame construction failure");
         Ensure(harness.GlobalActiveCalls == 0 && harness.Connection.ActiveCalls == 0 &&
                harness.Connection.CallCancellations.Count == 0 && program.Controller.ActivePermits == 0 &&
