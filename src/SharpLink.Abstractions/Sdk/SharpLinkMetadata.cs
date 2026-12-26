@@ -13,16 +13,16 @@ namespace SharpLink.Sdk;
 /// </example>
 public sealed class SharpLinkMetadata : IReadOnlyList<KeyValuePair<string, string>>
 {
-    // A validated key is never null, so a default first entry denotes an empty snapshot.
-    private readonly KeyValuePair<string, string> _first;
-    private readonly KeyValuePair<string, string>[] _remaining;
+    // A validated key is never null, so a default last entry denotes an empty snapshot.
+    private readonly KeyValuePair<string, string> _last;
+    private readonly KeyValuePair<string, string>[] _prefix;
 
     /// <summary>Creates an immutable metadata snapshot.</summary>
     /// <param name="entries">Ordered metadata entries with non-empty keys and non-null values.</param>
     public SharpLinkMetadata(params KeyValuePair<string, string>[] entries)
     {
         ArgumentNullException.ThrowIfNull(entries);
-        _remaining = entries.Length > 1 ? new KeyValuePair<string, string>[entries.Length - 1] : [];
+        _prefix = entries.Length > 1 ? new KeyValuePair<string, string>[entries.Length - 1] : [];
         for (var index = 0; index < entries.Length; index++)
         {
             var entry = entries[index];
@@ -30,30 +30,30 @@ public sealed class SharpLinkMetadata : IReadOnlyList<KeyValuePair<string, strin
                 throw new ArgumentException("Metadata keys cannot be null, empty, or whitespace.", nameof(entries));
             if (entry.Value is null)
                 throw new ArgumentException("Metadata values cannot be null.", nameof(entries));
-            if (index == 0)
-                _first = entry;
+            if (index < _prefix.Length)
+                _prefix[index] = entry;
             else
-                _remaining[index - 1] = entry;
+                _last = entry;
         }
     }
 
-    private SharpLinkMetadata(KeyValuePair<string, string> first, KeyValuePair<string, string>[] remaining)
+    private SharpLinkMetadata(KeyValuePair<string, string> last, KeyValuePair<string, string>[] prefix)
     {
-        _first = first;
-        _remaining = remaining;
+        _last = last;
+        _prefix = prefix;
     }
 
     // Preserve the internal entry point used by the 3.0.0 Runtime assembly.
     internal static SharpLinkMetadata FromValidatedEntries(KeyValuePair<string, string>[] validatedEntries)
         => new(validatedEntries);
 
-    // The decoder transfers sole ownership of the validated tail.
+    // The decoder transfers sole ownership of the validated prefix.
     internal static SharpLinkMetadata FromValidatedEntries(
-        KeyValuePair<string, string> first, KeyValuePair<string, string>[] remaining)
-        => new(first, remaining);
+        KeyValuePair<string, string> last, KeyValuePair<string, string>[] prefix)
+        => new(last, prefix);
 
     /// <summary>Gets the number of metadata entries.</summary>
-    public int Count => _remaining.Length + (_first.Key is null ? 0 : 1);
+    public int Count => _last.Key is null ? 0 : _prefix.Length + 1;
 
     /// <summary>Gets one metadata entry by insertion order.</summary>
     /// <param name="index">The zero-based entry index.</param>
@@ -62,13 +62,12 @@ public sealed class SharpLinkMetadata : IReadOnlyList<KeyValuePair<string, strin
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get
         {
-            // Let the test for a tail entry also prove the array access is in bounds.
-            var remaining = _remaining;
-            var tailIndex = unchecked(index - 1);
-            if (unchecked((uint)tailIndex) < (uint)remaining.Length)
-                return remaining[tailIndex];
-            if (index == 0 && _first.Key is not null)
-                return _first;
+            // Keep the common multi-entry loop aligned with the array indices.
+            var prefix = _prefix;
+            if (unchecked((uint)index) < (uint)prefix.Length)
+                return prefix[index];
+            if (index == prefix.Length && _last.Key is not null)
+                return _last;
             throw new IndexOutOfRangeException();
         }
     }
@@ -76,7 +75,7 @@ public sealed class SharpLinkMetadata : IReadOnlyList<KeyValuePair<string, strin
     /// <summary>Returns an enumerator over the immutable entries.</summary>
     public IEnumerator<KeyValuePair<string, string>> GetEnumerator()
         => Count == 0
-            ? ((IEnumerable<KeyValuePair<string, string>>)_remaining).GetEnumerator()
+            ? ((IEnumerable<KeyValuePair<string, string>>)_prefix).GetEnumerator()
             : new Enumerator(this);
 
     IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();

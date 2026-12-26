@@ -503,13 +503,13 @@ public static partial class ProtocolV2PayloadCodec
         var count = checked((int)countBits);
         if (count > reader.Remaining / 3)
             throw ProtocolV2FrameParser.Violation("Request metadata entry count exceeds its bounded payload.");
-        var first = count == 0 ? default : ReadMetadataEntry(ref reader);
-        var remaining = count > 1 ? new KeyValuePair<string, string>[count - 1] : [];
-        for (var index = 0; index < remaining.Length; index++)
-            remaining[index] = ReadMetadataEntry(ref reader);
+        var prefix = count > 1 ? new KeyValuePair<string, string>[count - 1] : [];
+        for (var index = 0; index < prefix.Length; index++)
+            prefix[index] = ReadMetadataEntry(ref reader);
+        var last = count == 0 ? default : ReadMetadataEntry(ref reader);
         if (reader.Remaining != 0)
             throw ProtocolV2FrameParser.Violation("Request metadata has trailing bytes.");
-        return SharpLinkMetadata.FromValidatedEntries(first, remaining);
+        return SharpLinkMetadata.FromValidatedEntries(last, prefix);
     }
 
     private static KeyValuePair<string, string> ReadMetadataEntry(ref SequenceReader<byte> reader)
