@@ -375,6 +375,45 @@ public partial class StreamManagerTests
         catch (Exception error) { observed = error; }
         Ensure(ReferenceEquals(observed, fault) && child.Detaches == 1 && manager.ActiveStreamCount == 0,
             "the final dispatch must not release its own lease twice after a callback failure");
+
+        foreach (var failDetach in new[] { false, true })
+        {
+            var terminal = new InvalidOperationException("deferred terminal");
+            var events = new List<string>();
+            Exception? reported = null;
+            var deferred = new StreamManager(new RuntimeConcurrencyOptions(), null, null,
+                (_, _) =>
+                {
+                    events.Add("terminal");
+                    throw terminal;
+                },
+                maxActiveStreams: 1,
+                activeStreamCapacityExceeded: error =>
+                {
+                    events.Add("report");
+                    reported = error;
+                    throw new InvalidOperationException("report failed");
+                });
+            var pending = new PendingRegistration();
+            pending.Resume.TrySetResult();
+            pending.OnDispatch = () => deferred.CompleteRequestStreams(815, null);
+            pending.OnDetach = () =>
+            {
+                events.Add("detach");
+                if (failDetach)
+                    throw fault;
+            };
+            deferred.Register(815, 2, pending);
+            observed = null;
+            try { await deferred.DispatchChunkAsync(815, 2, default); }
+            catch (Exception error) { observed = error; }
+            deferred.CompleteRequestStreams(815, null);
+            Ensure(ReferenceEquals(observed, terminal) && ReferenceEquals(reported, terminal),
+                "a reporting or detach failure replaced the deferred terminal exception");
+            Ensure(events is ["terminal", "report", "detach"] && pending.Detaches == 1 &&
+                pending.Completions == 1 && deferred.ActiveStreamCount == 0,
+                "a throwing deferred terminal must release its lease once after reporting");
+        }
     }
 
     [Test]

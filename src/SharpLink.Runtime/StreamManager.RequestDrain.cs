@@ -198,6 +198,14 @@ internal sealed partial class StreamManager
     private void PublishDeferredReceiveTerminal(long requestId, RequestDrainEntry entry)
     {
         try { PublishReceiveTerminal(requestId, entry.StreamId, entry.Entry); }
-        catch (Exception exception) { _activeStreamCapacityExceeded?.Invoke(exception); }
+        catch (Exception exception)
+        {
+            try { _activeStreamCapacityExceeded?.Invoke(exception); }
+            catch
+            {
+                // If reporting fails too, propagate the original terminal failure.
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(exception);
+            }
+        }
     }
 }

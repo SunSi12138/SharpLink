@@ -990,10 +990,26 @@ internal sealed partial class StreamManager
             if ((state & CountMask) == CountMask)
                 throw new InvalidOperationException("Stream dispatcher lease underflowed.");
             if ((state & ClosedMask) != 0 && (state & CountMask) == 0)
+                FinishLastDispatch();
+        }
+
+        private void FinishLastDispatch()
+        {
+            var signaled = false;
+            try
             {
                 Volatile.Read(ref _completions)?.SignalDispatchesDrained();
+                signaled = true;
+            }
+            finally
+            {
                 if (IsDetached)
-                    NotifyDrainedOnce();
+                {
+                    // A deferred terminal can fault. Still release the lease once,
+                    // preserving the terminal fault if the lease callback also fails.
+                    try { NotifyDrainedOnce(); }
+                    catch (Exception) when (!signaled) { }
+                }
             }
         }
 
