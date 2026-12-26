@@ -162,6 +162,11 @@ public partial class SharpLinkServerInvocationTests
 
         internal List<LogEntry> ErrorEntries { get; } = [];
 
+        internal Exception? OneWayLogFailure { get; init; }
+        internal Exception? OneWayFailure { get; private set; }
+        internal Action? OnResourceExhausted { get; init; }
+        internal Action<int, Exception?>? OnLog { get; init; }
+
         public ILogger CreateLogger(string categoryName) => new CaptureLogger(this);
         public void AddProvider(ILoggerProvider provider) { }
         public void Dispose() { }
@@ -178,6 +183,15 @@ public partial class SharpLinkServerInvocationTests
                 Exception? exception,
                 Func<TState, Exception?, string> formatter)
             {
+                owner.OnLog?.Invoke(eventId.Id, exception);
+                if (eventId.Id == LogEvents.Rpc.OneWayDispatchFailed)
+                {
+                    owner.OneWayFailure = exception;
+                    if (owner.OneWayLogFailure is { } failure)
+                        throw failure;
+                }
+                if (eventId.Id == LogEvents.Rpc.ResourceExhausted)
+                    owner.OnResourceExhausted?.Invoke();
                 if (logLevel != LogLevel.Error)
                     return;
                 lock (owner._gate)
@@ -295,7 +309,8 @@ public partial class SharpLinkServerInvocationTests
             => throw new InvalidOperationException("handler failed synchronously");
     }
 
-    private sealed class SynchronouslyRespondingStub(Func<ValueTask>? completion = null, bool canOmitCallContext = false) : IRpcStub
+    private sealed class SynchronouslyRespondingStub(
+        Func<ValueTask>? completion = null, bool canOmitCallContext = false, bool hasResponsePayload = true) : IRpcStub
     {
         internal const byte ResponseByte = 0x2A;
         public long InterfaceHash => 8;
@@ -303,7 +318,7 @@ public partial class SharpLinkServerInvocationTests
         public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
         {
             method = methodId == 1
-                ? new(new RpcMethodDescriptor(InterfaceHash, methodId, RpcMethodKind.Unary, true, false, false, null)
+                ? new(new RpcMethodDescriptor(InterfaceHash, methodId, RpcMethodKind.Unary, hasResponsePayload, false, false, null)
                 { SupportsCancellation = true }, Execute)
                 { CanOmitCallContext = canOmitCallContext }
                 : default;
@@ -313,7 +328,8 @@ public partial class SharpLinkServerInvocationTests
         private ValueTask Execute(object service, IRpcGeneratedServerBridge bridge, in RpcMethodDescriptor method,
             long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)
         {
-            output!.Write([ResponseByte]);
+            if (hasResponsePayload)
+                output!.Write([ResponseByte]);
             return completion?.Invoke() ?? ValueTask.CompletedTask;
         }
     }
@@ -373,13 +389,24 @@ public partial class SharpLinkServerInvocationTests
         private readonly PreparedServerDispatchFixture _dispatch;
 
         internal ServerDispatchHarness(IRpcStub stub, PipeWriter output, int maxSendQueueBytes,
-            TimeProvider? timeProvider = null, ILoggerFactory? loggerFactory = null)
+            TimeProvider? timeProvider = null, ILoggerFactory? loggerFactory = null,
+            ISharpLinkCompressionProvider? compression = null,
+            long? maxPreAdmissionStreamBytes = null, IRpcExceptionMapper? mapper = null)
         {
             _output = output;
             var builder = SharpLinkServerBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
                 .DisableAutomaticServiceRegistration()
-                .UseRuntime(options => options.FlowControl.MaxSendQueueBytes = maxSendQueueBytes)
+                .UseRuntime(options =>
+                {
+                    options.FlowControl.MaxSendQueueBytes = maxSendQueueBytes;
+                    if (compression is not null)
+                        options.Compression.Providers.Add(compression);
+                    if (maxPreAdmissionStreamBytes.HasValue)
+                        options.FlowControl.MaxPreAdmissionStreamBytesPerServer = maxPreAdmissionStreamBytes.Value;
+                })
                 .UseTransport(new IdleListener());
+            if (mapper is not null)
+                builder.UseExceptionMapper(mapper);
             if (timeProvider is not null)
                 builder.UseTimeProvider(timeProvider);
             if (loggerFactory is not null)
@@ -394,7 +421,10 @@ public partial class SharpLinkServerInvocationTests
                 "response-capacity",
                 _input.Reader,
                 output,
-                RpcSessionTestFixture.ServerOptions(runtimeContext));
+                RpcSessionTestFixture.ServerOptions(runtimeContext), completeHandshake: compression is null);
+            if (compression is not null)
+                RpcSessionTestFixture.CompleteHandshake(Session, ProtocolV2Capabilities.Compression,
+                    compressionBinding: runtimeContext.Compression.ProviderBindings[0]);
             Connection = new ServerConnectionState(
                 Session,
                 new RpcSessionGeneratedServerBridge(Session),
@@ -428,6 +458,11 @@ public partial class SharpLinkServerInvocationTests
 
         internal ValueTask Dispatch(long requestId, ProtocolV2FrameFlags flags, TimeSpan? timeBudget = null)
             => new(_dispatch.Dispatch(requestId, flags, timeBudget: timeBudget));
+
+        internal Task DispatchOneWayInput(long requestId) => _dispatch.DispatchOneWayInput(requestId);
+
+        internal Task DispatchPreparedPayload(long requestId, byte[] payload, ProtocolV2FrameFlags flags)
+            => _dispatch.DispatchPreparedPayload(requestId, payload, flags);
 
         internal Task LaunchDetached(long requestId, ProtocolV2FrameFlags flags, TimeSpan? timeBudget = null,
             CancellationToken serverLoopToken = default)

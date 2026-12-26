@@ -76,15 +76,14 @@ internal sealed partial class SharpLinkServer
             retainedUseOwned = true;
             var stablePayload = persistentRetainedPayload.Payload;
 
-            callState ??= CreateTrackedCallState(
+            callState = EnsurePreDecodeCallState(
                 connection,
+                callState,
                 requestId,
                 request.RpcDeadline,
                 serverLoopToken,
                 moduleCancellation,
-                supportsCooperativeCancellation: true,
-                requestCancellationMap) ?? throw new InvalidOperationException(
-                    "Persistent decode requires a pre-activation cancellation state.");
+                requestCancellationMap);
 
             if (facts.Descriptor.HasClientStreams)
             {
