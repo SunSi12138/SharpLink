@@ -47,8 +47,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await client.ConnectAsync(ct);
             var session = NStudyClientSession(client);
             var (b, bBinding) = await PrepareNStudySiblingAsync(client, bCid, ct);
+            var owners = new TrackedWeakReferences();
             var (retired, a2) = await ExerciseNStudyPreparedOutputAsync(server, client, service, directory, path, newAssembly,
-                clock, observer, trace, aCid, b, bBinding, memory, ct).ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+                clock, observer, trace, aCid, b, bBinding, memory, owners, ct).ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
             for (var i = 0; retired.IsAlive && i < 24; i++)
             {
                 GC.Collect();
@@ -57,7 +58,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 if (retired.IsAlive)
                     await Task.Delay(25, ct);
             }
-            Ensure(!retired.IsAlive, "the retired client output load context collects within the existing GC budget");
+            Ensure(!retired.IsAlive,
+                $"the retired client output load context collects within the existing GC budget. Still alive: {owners.AliveNames}");
             Ensure(ReferenceEquals(NStudyClientSession(client), session),
                 "the client still uses the original physical session");
             Ensure(session.CapturePreparedBinding(aCid) == a2.BindingId,
@@ -78,7 +80,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     private static async Task<(WeakReference Old, ContractBindAck Ready)> ExerciseNStudyPreparedOutputAsync(
         SharpLinkServer server, SharpLinkClient client, Type service, string directory, string path, Assembly newAssembly,
         SharpLink.UnitTests.Runtime.ManualTimeProvider clock, NStudyPreparedOutputServerObserver observer,
-        NStudyTrace trace, long aCid, IShutdownCleanupProbe b, ContractBindAck bBinding, string? memory, CancellationToken ct)
+        NStudyTrace trace, long aCid, IShutdownCleanupProbe b, ContractBindAck bBinding, string? memory,
+        TrackedWeakReferences owners, CancellationToken ct)
     {
         var loader = new PluginLoadContext("prepared-output-client-r1", directory);
         var retired = new WeakReference(loader);
@@ -116,10 +119,22 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
             var deferred = original.Generated(true, ct);
             reader = deferred.GetAsyncEnumerator(ct);
+            // Keep only weak diagnostics so a collection failure distinguishes the
+            // test's own projections from registration and codec lifetime.
+            owners.Add("PreparedFeed", original);
+            owners.Add("ProjectedReader", reader);
+            owners.Add("ClientModule", oldModule);
+            owners.Add("CodecType", oldCodec);
             client.TryReplaceInterceptors([generationTwo]).RequirePublished();
             clock.Advance(TimeSpan.FromSeconds(2));
-            Ensure(await b.TouchAsync(1, ct) == 101 && generationOne.Calls == 0 && generationTwo.Calls == 0 &&
-                   oldModule.RemainingStreams == 0 && observer.Calls.IsEmpty && connection.PendingCalls.ActiveCount == 0,
+            // Check the deferred stream in isolation. The sibling's result can wake its
+            // caller before the receive loop releases that unary request's pending slot.
+            Ensure(connection.PendingCalls.ActiveCount == 0,
+                "construction and GetAsyncEnumerator must not reserve a pending slot");
+            Ensure(await b.TouchAsync(1, ct) == 101, "the sibling can run before the first enumeration");
+            await WaitForNStudyAsync(() => connection.PendingCalls.ActiveCount == 0, ct);
+            Ensure(generationOne.Calls == 0 && generationTwo.Calls == 0 &&
+                   oldModule.RemainingStreams == 0 && observer.Calls.IsEmpty,
                 "construction and GetAsyncEnumerator do not acquire or send; the ordinary next caller policy may already change");
             trace.Record("StreamCreationFreezesPolicyWithoutAcquiring", a1, bBinding);
 
