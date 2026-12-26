@@ -202,55 +202,6 @@ internal sealed partial class RpcSession
         }
     }
 
-    internal void SendPacket(
-        IRpcByteBufferWriter packet,
-        IRequestEmissionFailureObserver? failureObserver = null)
-        => SendPacketCore(packet, failureObserver, default);
-
-    internal void SendStreamControl(IRpcByteBufferWriter packet, ProtocolV2FrameType type)
-        => SendPacketCore(packet, null, type);
-
-    private void SendPacketCore(
-        IRpcByteBufferWriter packet,
-        IRequestEmissionFailureObserver? failureObserver,
-        ProtocolV2FrameType streamControl)
-    {
-        ArgumentNullException.ThrowIfNull(packet);
-        if (Volatile.Read(ref _terminal) is { } terminal)
-        {
-            RuntimeContext.Buffers.Return(packet);
-            throw terminal.Exception;
-        }
-
-        try
-        {
-            packet = PrepareOutboundPacket(packet, CancellationToken.None);
-        }
-        catch
-        {
-            RuntimeContext.Buffers.Return(packet);
-            throw;
-        }
-        ValidateOutboundPacketOrReturn(packet, allowEmpty: false);
-
-        var pump = GetOrCreatePumpOrReturn(packet);
-        var frame = streamControl switch
-        {
-            ProtocolV2FrameType.WindowUpdate => OwnedFrame.WindowUpdate(packet),
-            ProtocolV2FrameType.Cancel => OwnedFrame.Cancel(packet, pump.CapturePendingWindowUpdates()),
-            _ => CreateFrame(packet, forceFlush: false, flushCompletion: null, failureObserver)
-        };
-        var result = pump.TryEnqueue(frame);
-        if (result == SendEnqueueResult.Full)
-        {
-            throw SharpLinkResourceExhaustion.Create(
-                SharpLinkResourceExhaustion.SendQueueCapacity,
-                $"Session send queue exceeded its {RuntimeContext.FlowControl.MaxSendQueueBytes}-byte limit (send_queue_capacity).");
-        }
-        if (result == SendEnqueueResult.Closed)
-            throw GetTerminalException();
-    }
-
     internal ValueTask SendPacketAndFlushAsync(
         IRpcByteBufferWriter packet,
         CancellationToken ct = default)
