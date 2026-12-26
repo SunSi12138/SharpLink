@@ -47,8 +47,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await client.ConnectAsync(ct);
             var session = NStudyClientSession(client);
             var (b, bBinding) = await PrepareNStudySiblingAsync(client, bCid, ct);
+            var owners = new TrackedWeakReferences();
             var (retired, a2) = await ExerciseNStudyPreparedOutputAsync(server, client, service, directory, path, newAssembly,
-                clock, observer, trace, aCid, b, bBinding, memory, ct).ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+                clock, observer, trace, aCid, b, bBinding, memory, owners, ct).ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
             for (var i = 0; retired.IsAlive && i < 24; i++)
             {
                 GC.Collect();
@@ -57,7 +58,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 if (retired.IsAlive)
                     await Task.Delay(25, ct);
             }
-            Ensure(!retired.IsAlive, "the retired client output load context collects within the existing GC budget");
+            Ensure(!retired.IsAlive,
+                $"the retired client output load context collects within the existing GC budget. Still alive: {owners.AliveNames}");
             Ensure(ReferenceEquals(NStudyClientSession(client), session),
                 "the client still uses the original physical session");
             Ensure(session.CapturePreparedBinding(aCid) == a2.BindingId,
@@ -78,7 +80,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     private static async Task<(WeakReference Old, ContractBindAck Ready)> ExerciseNStudyPreparedOutputAsync(
         SharpLinkServer server, SharpLinkClient client, Type service, string directory, string path, Assembly newAssembly,
         SharpLink.UnitTests.Runtime.ManualTimeProvider clock, NStudyPreparedOutputServerObserver observer,
-        NStudyTrace trace, long aCid, IShutdownCleanupProbe b, ContractBindAck bBinding, string? memory, CancellationToken ct)
+        NStudyTrace trace, long aCid, IShutdownCleanupProbe b, ContractBindAck bBinding, string? memory,
+        TrackedWeakReferences owners, CancellationToken ct)
     {
         var loader = new PluginLoadContext("prepared-output-client-r1", directory);
         var retired = new WeakReference(loader);
@@ -87,8 +90,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var newCodec = FeedType(newAssembly, "FeedReadingCodec");
         var pause = oldCodec.GetProperty("BeforeDecodeReturns")!;
         var decoding = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var releaseDecode = new ManualResetEventSlim();
+        var releaseDecode = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         IAsyncEnumerator<int>? reader = null;
+        Task<bool>? move = null;
+        Task? closing = null;
+        var stage = "preparation";
+        var failed = false;
         try
         {
             pause.SetValue(null, (Action<int>)(value =>
@@ -96,7 +103,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 if (value != 11)
                     return;
                 decoding.TrySetResult();
-                releaseDecode.Wait(ct);
+                releaseDecode.Task.WaitAsync(ct).GetAwaiter().GetResult();
             }));
             Ensure(client.RegisterAssembly(oldAssembly).Succeeded, "the first local feed generation registers");
             var oldModule = GetDynamicModule(client, oldAssembly);
@@ -116,15 +123,31 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
             var deferred = original.Generated(true, ct);
             reader = deferred.GetAsyncEnumerator(ct);
+            // Keep only weak diagnostics so a collection failure distinguishes the
+            // test's own projections from registration and codec lifetime.
+            owners.Add("PreparedFeed", original);
+            owners.Add("ProjectedReader", reader);
+            owners.Add("ClientModule", oldModule);
+            owners.Add("CodecType", oldCodec);
             client.TryReplaceInterceptors([generationTwo]).RequirePublished();
             clock.Advance(TimeSpan.FromSeconds(2));
-            Ensure(await b.TouchAsync(1, ct) == 101 && generationOne.Calls == 0 && generationTwo.Calls == 0 &&
-                   oldModule.RemainingStreams == 0 && observer.Calls.IsEmpty && connection.PendingCalls.ActiveCount == 0,
+            // Check the deferred stream in isolation. The sibling's result can wake its
+            // caller before the receive loop releases that unary request's pending slot.
+            Ensure(connection.PendingCalls.ActiveCount == 0,
+                "construction and GetAsyncEnumerator must not reserve a pending slot");
+            Ensure(await b.TouchAsync(1, ct) == 101, "the sibling can run before the first enumeration");
+            await WaitForNStudyAsync(() => connection.PendingCalls.ActiveCount == 0, ct);
+            Ensure(generationOne.Calls == 0 && generationTwo.Calls == 0 &&
+                   oldModule.RemainingStreams == 0 && observer.Calls.IsEmpty,
                 "construction and GetAsyncEnumerator do not acquire or send; the ordinary next caller policy may already change");
             trace.Record("StreamCreationFreezesPolicyWithoutAcquiring", a1, bBinding);
 
-            Ensure(await reader.MoveNextAsync().AsTask().WaitAsync(ct) && reader.Current == 10,
+            stage = "first reading";
+            move = reader.MoveNextAsync().AsTask();
+            Ensure(await move.WaitAsync(ct) && reader.Current == 10,
                 "first enumeration acquires and receives the normal generated item");
+            move = null;
+            stage = "replacement";
             await ReadNStudyTask(service, "WaitingForUpdate").WaitAsync(ct);
             var first = observer.Calls.Single();
             var originalToken = generationOne.LastToken;
@@ -151,24 +174,38 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 "the new local generation and B can use the same Session while the old output is active");
             trace.Record("NewSiteAndBRunWhileOldOutputWaits", a1, a2);
 
-            var next = reader.MoveNextAsync().AsTask();
+            stage = "second reading";
+            move = reader.MoveNextAsync().AsTask();
+            closing = ReadNStudyTask(service, "ClosingFeed");
+            var held = Task.WhenAll(decoding.Task, closing);
             service.GetMethod("PublishUpdate")!.Invoke(null, null);
-            await decoding.Task.WaitAsync(ct);
-            await ReadNStudyTask(service, "ClosingFeed").WaitAsync(ct);
+            stage = "waiting for decoder and server close";
+            // If the stream fails before entering the codec, surface its terminal
+            // result instead of timing out on a signal it can no longer raise.
+            if (await Task.WhenAny(move, held).WaitAsync(ct) == move)
+            {
+                await move;
+                throw new InvalidOperationException("The second reading completed before the deadline.");
+            }
+            await held;
+            stage = "advancing the manual deadline";
             clock.Advance(TimeSpan.FromSeconds(10));
+            stage = "waiting for the logical deadline";
             try
             {
-                await next.WaitAsync(ct);
+                await move.WaitAsync(ct);
                 throw new InvalidOperationException("The stream's normal logical deadline should have elapsed.");
             }
             catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.DeadlineExceeded) { }
+            move = null;
             Ensure(!replacing.IsCompleted && oldModule.RemainingStreams == 1 && !sourceHandle.IsClosed &&
                    FeedCount(oldCodec, "Disposed") == 0 && FeedCount(oldCodec, "Deserialized") == 2 &&
                    FeedCount(newCodec, "Deserialized") == 1,
                 "the caller sees a deadline while the original physical output decoder, codec and CTS remain live");
             trace.Record("LogicalDeadlineDoesNotReleaseOriginalDecoder", a1, a2);
 
-            releaseDecode.Set();
+            stage = "physical drain";
+            releaseDecode.TrySetResult();
             service.GetMethod("FinishClosing")!.Invoke(null, null);
             EnsureReplacementReleased(await replacing.WaitAsync(ct), "the old client output drains physically");
             await WaitForNStudyAsync(() => connection.ActiveCallCount == 0 && peer.ActiveCalls == 0 &&
@@ -181,14 +218,51 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             trace.Record("PhysicalDecodeExitClosesOnlyOriginalOwners", a1, a2);
             return (retired, a2);
         }
+        catch (Exception error)
+        {
+            failed = true;
+            Console.WriteLine($"Prepared output failed during {stage}. Move={move?.Status}, " +
+                $"decode={decoding.Task.Status}, closing={closing?.Status}, error={error.GetType().Name}");
+            throw;
+        }
         finally
         {
-            releaseDecode.Set();
+            releaseDecode.TrySetResult();
             pause.SetValue(null, null);
             service.GetMethod("PublishUpdate")!.Invoke(null, null);
             service.GetMethod("FinishClosing")!.Invoke(null, null);
-            try { if (reader is not null) await reader.DisposeAsync(); }
+            var cleanup = ClosePreparedOutputAsync(move, reader, loader, failed);
+            if (failed)
+                await cleanup.WaitAsync(ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            else
+                await cleanup;
+        }
+    }
+
+    private static async Task ClosePreparedOutputAsync(
+        Task<bool>? move, IAsyncEnumerator<int>? reader, PluginLoadContext loader, bool failed)
+    {
+        try
+        {
+            try
+            {
+                // Cancelling WaitAsync does not stop MoveNextAsync. Keep the iterator
+                // and loader alive until the original move exits, even if the guard
+                // expires before the test can join this cleanup.
+                if (move is not null)
+                    await ((Task)move).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                // Failure cleanup can run on the cancellation callback or the
+                // move's completion stack. Leave it before invoking user disposal.
+                if (failed)
+                    await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+                if (reader is not null)
+                    await reader.DisposeAsync();
+            }
             finally { loader.Unload(); }
+        }
+        catch (Exception cleanupError) when (failed)
+        {
+            Console.WriteLine($"Prepared output cleanup also failed: {cleanupError}");
         }
     }
 
