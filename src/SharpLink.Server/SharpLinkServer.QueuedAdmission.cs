@@ -29,7 +29,7 @@ internal sealed partial class SharpLinkServer
         return false;
     }
 
-    private Exception? TryReserveQueuedAdmissionRequestStreams(
+    internal Exception? TryReserveQueuedAdmissionRequestStreams(
         ServerConnectionState connection,
         long requestId,
         int clientStreamCount,
@@ -50,9 +50,12 @@ internal sealed partial class SharpLinkServer
         {
             // No dispatch owns the payload yet. The caller must still consume
             // the admission result, including a grant that beat cancellation.
-            owner.Release(_runtimeContext.Buffers);
-            callState.TryCancel(ServerCallCancellationReason.PreAdmissionStreamResourceExhausted);
-            return failure;
+            var reported = failure;
+            try { owner.Release(_runtimeContext.Buffers); }
+            catch (Exception exception) { reported = CombineTerminalExceptions(reported, exception); }
+            try { callState.CancelFailedQueuedStreamReservation(); }
+            catch (Exception exception) { reported = CombineTerminalExceptions(reported, exception); }
+            return reported;
         }
     }
 

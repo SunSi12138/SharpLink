@@ -437,6 +437,20 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         return TryClaimTerminal(reason, signalCancellation: true, out _, out _);
     }
 
+    internal void CancelFailedQueuedStreamReservation()
+    {
+        const ServerCallCancellationReason reason = ServerCallCancellationReason.PreAdmissionStreamResourceExhausted;
+        try { TryCancel(reason); }
+        catch (Exception failure) when (Deadline.HasValue)
+        {
+            // A failed deadline read must not leave a waiter armed on a failed
+            // route. Keep the same terminal gate and any winner already selected.
+            try { TryClaimTerminal(reason, signalCancellation: true, out _, out _, checkDeadline: false); }
+            catch (Exception cleanup) { throw new AggregateException(failure, cleanup); }
+            throw;
+        }
+    }
+
     public bool TryAcceptStreamData()
         => TryClaimStreamProgress(signalCancellation: true, out _);
 
@@ -496,7 +510,8 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         ServerCallCancellationReason proposedReason,
         bool signalCancellation,
         out ServerCallCancellationReason claimedReason,
-        out bool cancellationNotificationRequired)
+        out bool cancellationNotificationRequired,
+        bool checkDeadline = true)
     {
         if (proposedReason == ServerCallCancellationReason.None)
             throw new ArgumentOutOfRangeException(nameof(proposedReason));
@@ -509,7 +524,8 @@ internal sealed partial class ServerCallCancellationState : IDisposable
             var reason = proposedReason;
             var timeProvider = _timeProvider ?? throw new InvalidOperationException(
                 "Server call state has no time provider.");
-            if (reason != ServerCallCancellationReason.DeadlineExceeded && Deadline.IsExpired(timeProvider))
+            if (checkDeadline && reason != ServerCallCancellationReason.DeadlineExceeded &&
+                Deadline.IsExpired(timeProvider))
                 reason = ServerCallCancellationReason.DeadlineExceeded;
 
             if (Interlocked.CompareExchange(ref _reason, (int)reason, (int)ServerCallCancellationReason.None) !=

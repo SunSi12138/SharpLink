@@ -502,13 +502,6 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
 
     internal void StopAccepting() => _kernel.StopAccepting();
 
-    internal void GrantConcurrencyWaitersAfterTargetCommit()
-    {
-        foreach (var binding in _ruleStateBindings)
-            binding.ConcurrencyState?.GrantWaitersAfterTargetCommit();
-        _partitions?.GrantConcurrencyWaitersAfterTargetCommit();
-    }
-
     private AdmissionRequest? CreatePinnedPartitionRequest(
         in AdmissionRequestContext context, AdmissionPartitionRuntimeGeneration? partition)
     {

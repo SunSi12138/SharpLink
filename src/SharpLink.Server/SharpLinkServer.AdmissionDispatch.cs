@@ -520,7 +520,7 @@ internal sealed partial class SharpLinkServer
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private static async ValueTask FinishRejectedQueuedAdmissionAsync(
+    internal static async ValueTask FinishRejectedQueuedAdmissionAsync(
         ValueTask<AdmissionDecision> admissionTask,
         ServerConnectionState connection,
         long requestId,
@@ -531,14 +531,21 @@ internal sealed partial class SharpLinkServer
     {
         try
         {
-            var decision = await admissionTask.ConfigureAwait(false);
+            AdmissionDecision decision;
+            try { decision = await admissionTask.ConfigureAwait(false); }
+            catch (OperationCanceledException) { decision = default; }
             if (decision.HasBoundLogicalPermit)
                 callState.ReleaseBoundLogicalAdmission();
             else
                 decision.Lease?.Dispose();
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (reservationFailure is null)
         {
+            // Retained-budget rejection already owns the terminal response.
+        }
+        catch (Exception exception) when (reservationFailure is not null)
+        {
+            reservationFailure = CombineTerminalExceptions(reservationFailure, exception);
         }
         finally
         {
@@ -546,7 +553,9 @@ internal sealed partial class SharpLinkServer
             {
                 // Multi-input registration may have installed a prefix of the routes.
                 try { CompleteFailedRequestStreams(connection.Session, requestId, reservationFailure); }
-                finally { ReleaseAdmissionCallState(requestCancellationMap, requestId, callState); }
+                catch (Exception exception) { reservationFailure = CombineTerminalExceptions(reservationFailure, exception); }
+                try { ReleaseAdmissionCallState(requestCancellationMap, requestId, callState); }
+                catch (Exception exception) { reservationFailure = CombineTerminalExceptions(reservationFailure, exception); }
             }
             else if (oneWay)
                 ReleaseAdmissionCallState(requestCancellationMap, requestId, callState);

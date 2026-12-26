@@ -6,6 +6,13 @@ namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkAdmissionController
 {
+    internal void GrantConcurrencyWaitersAfterTargetCommit()
+    {
+        foreach (var binding in _ruleStateBindings)
+            binding.ConcurrencyState?.GrantWaitersAfterTargetCommit();
+        _partitions?.GrantConcurrencyWaitersAfterTargetCommit();
+    }
+
     // Immediate rejections never expose an invocation token. Once admission
     // waits, use the same source for pre-admission streams and the handler.
     private CancellationToken BeginQueuedInvocation(

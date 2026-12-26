@@ -165,6 +165,126 @@ public partial class SharpLinkServerInvocationTests
         await output.Reader.CompleteAsync();
     }
 
+    [Test]
+    [Arguments(false, true, false)]
+    [Arguments(false, false, true)]
+    [Arguments(false, true, true)]
+    [Arguments(true, true, true)]
+    public async Task QueuedRouteCleanupFaultsPreserveErrorsAndDrainAdmission(
+        bool grantBeforeFailure, bool failWriter, bool failClock)
+    {
+        var output = new Pipe();
+        await using var harness = new ServerDispatchHarness(
+            new QueuedStreamCapacityStub(), output.Writer, 1024, maxConcurrentStreams: 1);
+        harness.Server.EnableAdmissionControl(options =>
+        {
+            options.Global.UseConcurrency(1);
+            options.MaxQueuedCalls = 1;
+            options.MaxQueuedBytes = 1024;
+            options.MaxQueueDelay = TimeSpan.FromSeconds(30);
+        });
+        var program = harness.Server.CurrentAdmissionProgramForTests!;
+        var controller = program.Controller;
+        var limiter = controller.GlobalConcurrencyStateForTests!;
+        var context = new AdmissionRequestContext(803, 1, RpcMethodKind.ClientStreaming, "test", null, null);
+        var holder = await controller.AcquireAsync(context, 16, false, default, default);
+        using var held = holder.Lease!;
+        var writer = new ReservationWriter(failWriter);
+        var clock = new ReservationClock(failClock);
+        var state = ServerCallCancellationState.Rent(2, RpcDeadline.FromTimestamp(1), clock,
+            default, default, supportsCooperativeCancellation: true);
+        var calls = harness.Connection.CallCancellations;
+        Ensure(program.TryAcquireUse(), "the pending call must own a program use");
+        state.AttachAdmissionProgramUse(program);
+        calls.Set(2, state);
+        var token = state.InvocationToken;
+        var publish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        program.Kernel.QueueReleaseForTests = released => released ? Task.CompletedTask : publish.Task;
+        if (grantBeforeFailure)
+            limiter.BeforeWaiterRegistrationForTests = held.Dispose;
+
+        try
+        {
+            var pending = controller.AcquireAsync(context, 16, true, default, token);
+            Ensure(!pending.IsCompleted && controller.QueuedCalls == 1 &&
+                   limiter.WaitingCount == (grantBeforeFailure ? 0 : 1),
+                "the real queue must hold the receipt until publication");
+            var payload = new QueuedAdmissionPayload(new ServerRetainedAdmissionPayload(
+                harness.Session.RuntimeContext.Buffers, writer, null));
+            // The first route fits. Installing the second faults this session.
+            var failure = harness.Server.TryReserveQueuedAdmissionRequestStreams(
+                harness.Connection, 2, 2, state, payload);
+            var finish = SharpLinkServer.FinishRejectedQueuedAdmissionAsync(
+                pending, harness.Connection, 2, calls, state, oneWay: false, failure).AsTask();
+            var expectedReason = failClock
+                ? ServerCallCancellationReason.PreAdmissionStreamResourceExhausted
+                : ServerCallCancellationReason.DeadlineExceeded;
+            Ensure(!finish.IsCompleted && token.IsCancellationRequested && clock.Reads == 1 &&
+                   state.Reason == expectedReason,
+                "cleanup must signal the waiter even when the clock fails, preserving a readable deadline");
+            publish.TrySetResult();
+
+            try
+            {
+                await finish.WaitAsync(TimeSpan.FromSeconds(5));
+                throw new Exception("cleanup errors must reach the observer");
+            }
+            catch (AggregateException reported)
+            {
+                var errors = reported.Flatten().InnerExceptions;
+                Ensure(harness.Session.PublishedFailure is SharpLinkException { Code: SharpLinkErrorCode.ResourceExhausted } original &&
+                       errors.Contains(original) && errors.Contains(writer.Failure) == failWriter &&
+                       errors.Contains(clock.Failure) == failClock && errors.Count == (failWriter && failClock ? 3 : 2),
+                    "the observer must receive the original registration error and each cleanup failure once");
+            }
+            Ensure(writer.Returns == 1 && calls.Count == 0 && program.ActiveUses == 0 &&
+                   program.DuplicateReleaseAttempts == 0 && controller.QueuedCalls == 0 && controller.QueuedBytes == 0 &&
+                   limiter.WaitingCount == 0 && controller.ActivePermits == (grantBeforeFailure ? 0 : 1) &&
+                   limiter.ActiveCount == controller.ActivePermits && harness.Session.StreamManager.ActiveStreamCount == 0,
+                "all failed call ownership including a racing grant must be released exactly once");
+        }
+        finally
+        {
+            publish.TrySetResult();
+            limiter.BeforeWaiterRegistrationForTests = null;
+            program.Kernel.QueueReleaseForTests = null;
+        }
+        await output.Reader.CompleteAsync();
+    }
+
+    private sealed class ReservationClock(bool fail) : TimeProvider
+    {
+        internal Exception Failure { get; } = new InvalidOperationException("reservation clock failed");
+        internal int Reads { get; private set; }
+
+        public override long GetTimestamp()
+        {
+            Reads++;
+            return fail ? throw Failure : 1;
+        }
+    }
+
+    private sealed class ReservationWriter(bool fail) : IRpcByteBufferWriter
+    {
+        internal Exception Failure { get; } = new InvalidOperationException("reservation writer failed");
+        internal int Returns { get; private set; }
+        public int WrittenCount => 0;
+        public ReadOnlyMemory<byte> WrittenMemory => default;
+        public Span<byte> WrittenSpan => default;
+        public int Capacity => 0;
+        public void Advance(int count) => throw new NotSupportedException();
+        public Memory<byte> GetMemory(int sizeHint = 0) => throw new NotSupportedException();
+        public Span<byte> GetSpan(int sizeHint = 0) => throw new NotSupportedException();
+        public void Clear() => throw new NotSupportedException();
+
+        public void Dispose()
+        {
+            Returns++;
+            if (fail)
+                throw Failure;
+        }
+    }
+
     private sealed class QueuedStreamCapacityStub : IRpcStub
     {
         public long InterfaceHash => 803;
