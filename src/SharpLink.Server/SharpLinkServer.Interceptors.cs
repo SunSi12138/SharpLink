@@ -22,7 +22,7 @@ internal sealed partial class SharpLinkServer
     private ValueTask InvokeServiceWithResponseHandoffAsync(
         ServerConnectionState connection,
         RpcSession session,
-        PreparedMethodFacts facts,
+        in PreparedMethodFacts facts,
         ServerPreparedBindings.Use binding,
         ServerCallCancellationState? callState,
         long requestId,
@@ -70,8 +70,23 @@ internal sealed partial class SharpLinkServer
             callState.AttachExecutionLease(executionLease);
         }
 
-        var invocationMethod = CaptureTypedInvocation(in facts, registration, out var execute);
-        if (registration.TryGetStaticSingleton(connection.GeneratedBridge, requestId, out var singleton, context))
+        var typed = CaptureTypedExecutor(in facts, registration, out var execute);
+        var isStaticSingleton = registration.TryGetStaticSingleton(
+            connection.GeneratedBridge, requestId, out var singleton, context);
+        // Only a prepared static Unary may omit its snapshot. With no context consumer
+        // or observers, pass the original deadline directly to the selected executor.
+        // The caller still owns every completion schedule, including synchronous throws.
+        if (isStaticSingleton && context is null && facts.CanOmitCallContext && !facts.UsesCallContextValue &&
+            typed is null && authentication is null && !SharpLinkTelemetry.ServerCallsEnabled)
+        {
+            var entry = deadline.HasValue ? new RpcGeneratedEntryDeadline(deadline, _runtimeContext.TimeProvider) : default;
+            return execute(singleton, connection.GeneratedBridge, in methodDescriptor, requestId, arguments,
+                output, cancellationToken, in entry);
+        }
+
+        var invocationMethod = new InvocationMethod(
+            methodDescriptor, registration.GetPreparedMethodMetricIdentity(facts.ExecutorSlot), typed);
+        if (isStaticSingleton)
             return InvokeServiceTrackedAsync(execute, singleton, session, connection.GeneratedBridge,
                 requestId, arguments, output, cancellationToken, context, invocationMethod, out handoff.DeferredMetrics,
                 out handoff.SynchronousFailure,
