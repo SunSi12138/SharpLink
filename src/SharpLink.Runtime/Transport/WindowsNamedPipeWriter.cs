@@ -26,6 +26,9 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
     private int _buffered;
     private bool _completed;
     private bool _cancelRequested;
+    private CancellationToken _pumpLifetime;
+    private bool _pumpWriteSubmitted;
+    private Task? _pumpStopped;
     private ReadOnlyMemory<byte> _pendingPayload;
     private bool _pendingClearsBuffered;
     private CancellationToken _pendingCallerToken;
@@ -36,6 +39,39 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
     {
         _stream = stream ?? throw new ArgumentNullException(nameof(stream));
         _writeLoopTask = RunWriteLoopAsync();
+    }
+
+    internal void BindSendPump(CancellationToken lifetime, Task stopped)
+    {
+        _pumpLifetime = lifetime;
+        _pumpStopped = stopped;
+    }
+
+    // A canceled pump can still be copying a queued batch, even when it has
+    // no physical write outstanding. Only its exit ends ownership of GetSpan.
+    internal Task? CaptureCanceledPump(out bool interruptWrite)
+    {
+        lock (_cancelGate)
+        {
+            var canceled = _pumpLifetime.IsCancellationRequested;
+            interruptWrite = canceled && _pumpWriteSubmitted;
+            return canceled ? _pumpStopped : null;
+        }
+    }
+
+    private void FinishPumpWrite(CancellationToken callerToken, bool canceled)
+    {
+        if (!callerToken.CanBeCanceled || callerToken != _pumpLifetime)
+            return;
+
+        lock (_cancelGate)
+        {
+            // A submitted stream write can report cancellation after committing
+            // a prefix. Stream.WriteAsync exposes no safe offset for resumption.
+            if (canceled)
+                _buffered = 0;
+            _pumpWriteSubmitted = false;
+        }
     }
 
     public override bool CanGetUnflushedBytes => true;
@@ -135,6 +171,23 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
             if (cancellationToken.IsCancellationRequested)
                 return ValueTask.FromCanceled<FlushResult>(cancellationToken);
             return new ValueTask<FlushResult>(new FlushResult(isCanceled: true, isCompleted: false));
+        }
+
+        if (cancellationToken.CanBeCanceled && cancellationToken == _pumpLifetime)
+        {
+            lock (_cancelGate)
+            {
+                // Pair the last pre-submission check with terminal cleanup's
+                // snapshot. No new pump write can start after it observed idle.
+                if (cancellationToken.IsCancellationRequested || writeToken.IsCancellationRequested || _cancelRequested)
+                {
+                    _cancelRequested = false;
+                    return cancellationToken.IsCancellationRequested
+                        ? ValueTask.FromCanceled<FlushResult>(cancellationToken)
+                        : new ValueTask<FlushResult>(new FlushResult(isCanceled: true, isCompleted: false));
+                }
+                _pumpWriteSubmitted = true;
+            }
         }
 
         var slot = _slotA.TryAcquire() ? _slotA : _slotB.TryAcquire() ? _slotB : null;
@@ -277,11 +330,13 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
                 {
                     await _stream.WriteAsync(payload, writeToken).ConfigureAwait(false);
                     FinishSuccessfulWrite(clearsBuffered);
+                    FinishPumpWrite(callerToken, canceled: false);
                     slot.CompleteResult(new FlushResult(isCanceled: false, isCompleted: false));
                 }
                 catch (OperationCanceledException error)
                 {
                     TakeCancelRequested();
+                    FinishPumpWrite(callerToken, canceled: true);
                     if (callerToken.IsCancellationRequested)
                         slot.CompleteException(new OperationCanceledException(error.Message, error, callerToken));
                     else
@@ -289,6 +344,7 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
                 }
                 catch (Exception error)
                 {
+                    FinishPumpWrite(callerToken, canceled: false);
                     slot.CompleteException(error);
                 }
             }
@@ -405,14 +461,21 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
         {
             await _stream.WriteAsync(payload, writeToken).ConfigureAwait(false);
             FinishSuccessfulWrite(clearsBufferedOnSuccess);
+            FinishPumpWrite(callerToken, canceled: false);
             return new FlushResult(isCanceled: false, isCompleted: false);
         }
         catch (OperationCanceledException error)
         {
             TakeCancelRequested();
+            FinishPumpWrite(callerToken, canceled: true);
             if (callerToken.IsCancellationRequested)
                 throw new OperationCanceledException(error.Message, error, callerToken);
             return new FlushResult(isCanceled: true, isCompleted: false);
+        }
+        catch
+        {
+            FinishPumpWrite(callerToken, canceled: false);
+            throw;
         }
     }
 
