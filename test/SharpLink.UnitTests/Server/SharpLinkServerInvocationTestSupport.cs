@@ -164,6 +164,8 @@ public partial class SharpLinkServerInvocationTests
         internal Func<long, IDisposable?>? RequestScope { get; init; }
         internal bool ThrowOnError { get; init; }
         internal Exception? OneWayLogFailure { get; init; }
+        internal Exception? OneWayFailure { get; private set; }
+        internal Action? OnResourceExhausted { get; init; }
 
         public ILogger CreateLogger(string categoryName) => new CaptureLogger(this);
         public void AddProvider(ILoggerProvider provider) { }
@@ -190,8 +192,14 @@ public partial class SharpLinkServerInvocationTests
                 Exception? exception,
                 Func<TState, Exception?, string> formatter)
             {
-                if (eventId.Id == LogEvents.Rpc.OneWayDispatchFailed && owner.OneWayLogFailure is { } failure)
-                    throw failure;
+                if (eventId.Id == LogEvents.Rpc.OneWayDispatchFailed)
+                {
+                    owner.OneWayFailure = exception;
+                    if (owner.OneWayLogFailure is { } failure)
+                        throw failure;
+                }
+                if (eventId.Id == LogEvents.Rpc.ResourceExhausted)
+                    owner.OnResourceExhausted?.Invoke();
                 if (logLevel != LogLevel.Error)
                     return;
                 lock (owner._gate)
@@ -390,7 +398,8 @@ public partial class SharpLinkServerInvocationTests
 
         internal ServerDispatchHarness(IRpcStub stub, PipeWriter output, int maxSendQueueBytes,
             TimeProvider? timeProvider = null, ILoggerFactory? loggerFactory = null, int? maxConcurrentStreams = null,
-            long? maxRetainedBytes = null, int? maxFramePayloadBytes = null, IRpcExceptionMapper? mapper = null)
+            long? maxRetainedBytes = null, int? maxFramePayloadBytes = null, IRpcExceptionMapper? mapper = null,
+            ISharpLinkCompressionProvider? compression = null)
         {
             _output = output;
             var builder = SharpLinkServerBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
@@ -398,6 +407,8 @@ public partial class SharpLinkServerInvocationTests
                 .UseRuntime(options =>
                 {
                     options.FlowControl.MaxSendQueueBytes = maxSendQueueBytes;
+                    if (compression is not null)
+                        options.Compression.Providers.Add(compression);
                     if (maxFramePayloadBytes.HasValue)
                         options.Protocol.MaxFramePayloadBytes = maxFramePayloadBytes.Value;
                     if (maxRetainedBytes.HasValue)
@@ -422,7 +433,10 @@ public partial class SharpLinkServerInvocationTests
                 "response-capacity",
                 _input.Reader,
                 output,
-                RpcSessionTestFixture.ServerOptions(runtimeContext));
+                RpcSessionTestFixture.ServerOptions(runtimeContext), completeHandshake: compression is null);
+            if (compression is not null)
+                RpcSessionTestFixture.CompleteHandshake(Session, ProtocolV2Capabilities.Compression,
+                    compressionBinding: runtimeContext.Compression.ProviderBindings[0]);
             var calls = CreateCallCancellations(runtimeContext);
             Connection = new ServerConnectionState(
                 Session,
@@ -459,6 +473,9 @@ public partial class SharpLinkServerInvocationTests
 
         internal ValueTask Dispatch(long requestId, ProtocolV2FrameFlags flags, TimeSpan? timeBudget = null)
             => new(_dispatch.Dispatch(requestId, flags, timeBudget: timeBudget));
+
+        internal Task DispatchPreparedPayload(long requestId, byte[] payload, ProtocolV2FrameFlags flags)
+            => _dispatch.DispatchPreparedPayload(requestId, payload, flags);
 
         internal Task LaunchDetached(long requestId, ProtocolV2FrameFlags flags, TimeSpan? timeBudget = null,
             CancellationToken serverLoopToken = default)
