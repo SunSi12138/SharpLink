@@ -435,7 +435,26 @@ internal sealed partial class SharpLinkServer
         }
     }
 
-    private async Task DispatchRequestAsync(
+    private Task DispatchRequestAsync(
+        ServerConnectionState connection,
+        long requestId,
+        ProtocolV2FrameFlags flags,
+        ReadOnlySequence<byte> payload,
+        StripedLongMap<ServerCallCancellationState> requestCancellationMap,
+        CancellationToken serverLoopToken,
+        int oneWayInputCount,
+        bool detachResponse)
+    {
+        // Preserve copy-on-write ExecutionContext isolation on entry/exit without
+        // allocating an async Task state machine when detached handoff suspends.
+        var launch = new DispatchRequestLaunch(
+            this, connection, requestId, flags, payload,
+            requestCancellationMap, serverLoopToken, oneWayInputCount, detachResponse);
+        System.Runtime.CompilerServices.AsyncValueTaskMethodBuilder.Create().Start(ref launch);
+        return launch.Result;
+    }
+
+    private Task DispatchRequestCore(
         ServerConnectionState connection,
         long requestId,
         ProtocolV2FrameFlags flags,
@@ -459,7 +478,7 @@ internal sealed partial class SharpLinkServer
                         connection.Session,
                         requestId,
                         ResolveRejectedOneWayInputCount(connection, payload, oneWayInputCount));
-                    return;
+                    return Task.CompletedTask;
                 }
 
                 var rejectionSend = connection.Session.SendRpcErrorWithBackpressureAsync(
@@ -469,9 +488,9 @@ internal sealed partial class SharpLinkServer
                         "Server is draining."),
                     connection.ConnectionToken);
                 payload = default;
-                if (!rejectionSend.IsCompletedSuccessfully)
-                    await rejectionSend.ConfigureAwait(false);
-                return;
+                if (!TryConsumeCompletedDispatch(rejectionSend))
+                    return HandOffPendingDispatch(rejectionSend, detachResponse, ref bindingUse, ref requestScope);
+                return Task.CompletedTask;
             }
 
             ValueTask dispatchTask;
@@ -527,9 +546,9 @@ internal sealed partial class SharpLinkServer
 
                 payload = default;
                 var closeTask = connection.CloseAsync();
-                if (!closeTask.IsCompletedSuccessfully)
-                    await closeTask.ConfigureAwait(false);
-                return;
+                if (!TryConsumeCompletedDispatch(closeTask))
+                    return HandOffPendingDispatch(closeTask, detachResponse, ref bindingUse, ref requestScope);
+                return Task.CompletedTask;
             }
 
             payload = default;
@@ -543,21 +562,25 @@ internal sealed partial class SharpLinkServer
                     detached.ObserveQueuedRpcDispatch(this, ref bindingUse, ref requestScope);
                 else
                     detached.ObserveDetachedResponse(this, dispatchTask, ref bindingUse, ref requestScope);
-                return;
+                return Task.CompletedTask;
             }
             if (!TryConsumeCompletedDispatch(dispatchTask))
-                await dispatchTask.ConfigureAwait(false);
+                return HandOffPendingDispatch(dispatchTask, detachResponse, ref bindingUse, ref requestScope);
+            return Task.CompletedTask;
         }
         catch (OperationCanceledException)
         {
+            return Task.CompletedTask;
         }
         catch (SharpLinkException exception) when (
             exception.Code == SharpLinkErrorCode.ConnectionClosed)
         {
+            return Task.CompletedTask;
         }
         catch (Exception ex)
         {
             LogRpcDispatchUnhandledException(_logger, ex);
+            return Task.CompletedTask;
         }
         finally
         {

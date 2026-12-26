@@ -400,7 +400,8 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
         bool allowQueue,
         RpcDeadline deadline,
         CancellationToken cancellationToken,
-        ServerCallCancellationState? queuedPlainCall = null)
+        ServerCallCancellationState? queuedPlainCall = null,
+        ServerCallCancellationState? deferredInvocation = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(retainedBytes);
         if (_kernel.IsDraining)
@@ -475,6 +476,10 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
                 ? AdmissionDecision.Reject(queueReason, SharpLinkErrorCode.Unavailable)
                 : AdmissionDecision.Reject(queueReason));
         }
+
+        if (deferredInvocation is not null)
+            cancellationToken = BeginQueuedInvocation(deferredInvocation, request, retainedBytes);
+
         if (queuedPlainCall is not null && partition is null && request is null && singleRule is not null &&
             ReferenceEquals(_timeProvider, TimeProvider.System) &&
             (failedSlot.Limiter is AdmissionRateState ||
@@ -496,13 +501,6 @@ internal sealed partial class SharpLinkAdmissionController : IAsyncDisposable
     }
 
     internal void StopAccepting() => _kernel.StopAccepting();
-
-    internal void GrantConcurrencyWaitersAfterTargetCommit()
-    {
-        foreach (var binding in _ruleStateBindings)
-            binding.ConcurrencyState?.GrantWaitersAfterTargetCommit();
-        _partitions?.GrantConcurrencyWaitersAfterTargetCommit();
-    }
 
     private AdmissionRequest? CreatePinnedPartitionRequest(
         in AdmissionRequestContext context, AdmissionPartitionRuntimeGeneration? partition)

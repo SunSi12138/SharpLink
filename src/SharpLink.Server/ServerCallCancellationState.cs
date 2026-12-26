@@ -496,7 +496,8 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         ServerCallCancellationReason proposedReason,
         bool signalCancellation,
         out ServerCallCancellationReason claimedReason,
-        out bool cancellationNotificationRequired)
+        out bool cancellationNotificationRequired,
+        bool checkDeadline = true)
     {
         if (proposedReason == ServerCallCancellationReason.None)
             throw new ArgumentOutOfRangeException(nameof(proposedReason));
@@ -509,7 +510,8 @@ internal sealed partial class ServerCallCancellationState : IDisposable
             var reason = proposedReason;
             var timeProvider = _timeProvider ?? throw new InvalidOperationException(
                 "Server call state has no time provider.");
-            if (reason != ServerCallCancellationReason.DeadlineExceeded && Deadline.IsExpired(timeProvider))
+            if (checkDeadline && reason != ServerCallCancellationReason.DeadlineExceeded &&
+                Deadline.IsExpired(timeProvider))
                 reason = ServerCallCancellationReason.DeadlineExceeded;
 
             if (Interlocked.CompareExchange(ref _reason, (int)reason, (int)ServerCallCancellationReason.None) !=
@@ -734,8 +736,13 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         _connectionClosedRegistration.Dispose();
         _serverStoppingRegistration.Dispose();
         _invocationCancellation?.Dispose();
-        ReleaseAdmissionPermit();
-        Interlocked.Exchange(ref _admissionProgramUse, null)?.ReleaseUse();
+        // A partition may sample a user clock as its last permit is returned.
+        // Finish the remaining ownership chain even when that sample fails.
+        Exception? failure = null;
+        try { ReleaseAdmissionPermit(); }
+        catch (Exception exception) { failure = exception; }
+        try { Interlocked.Exchange(ref _admissionProgramUse, null)?.ReleaseUse(); }
+        catch (Exception exception) { failure ??= exception; }
         var payloadOwner = Interlocked.Exchange(ref _payloadOwner, null);
         var payloadPool = Interlocked.Exchange(ref _payloadPool, null);
         var decodedBytesOwner = Interlocked.Exchange(ref _decodedBytesOwner, null);
@@ -743,14 +750,20 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         _decodedBytes = 0;
         if (payloadOwner is not null)
         {
-            (payloadPool ?? throw new InvalidOperationException("A retained payload has no owning pool."))
-                .Return(payloadOwner);
-            ReleaseDecodedBytesOwner(decodedBytesOwner, decodedBytes);
+            try
+            {
+                (payloadPool ?? throw new InvalidOperationException("A retained payload has no owning pool."))
+                    .Return(payloadOwner);
+            }
+            catch (Exception exception) { failure ??= exception; }
         }
-        else if (decodedBytesOwner is not null)
+        if (decodedBytesOwner is not null)
         {
-            ReleaseDecodedBytesOwner(decodedBytesOwner, decodedBytes);
+            try { ReleaseDecodedBytesOwner(decodedBytesOwner, decodedBytes); }
+            catch (Exception exception) { failure ??= exception; }
         }
+        if (failure is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
         System.Diagnostics.Debug.Assert(_deferredAdmissionCancellation is null);
         _deferredAdmissionCancellation = null;
         _invocationCancellation = null;

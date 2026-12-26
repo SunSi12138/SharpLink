@@ -17,9 +17,35 @@ internal sealed partial class SharpLinkServer
             if (requestPermit.IsActive)
                 requestPermit.TransferDecodedBytesTo(callState);
             requestCancellationMap.TryRemove(requestId, callState);
-            callState.Dispose();
         }
-        requestPermit.Dispose();
+        DisposeCallAndPermit(callState, requestPermit);
+    }
+
+    private static void DisposeCallAndPermit(ServerCallCancellationState? callState, ServerDispatchPermit requestPermit)
+    {
+        try { callState?.Dispose(); }
+        finally { requestPermit.Dispose(); }
+    }
+
+    // The synchronous caller still has its service/decoder catch in scope.
+    // Publish teardown faults to its observer without re-entering dispatch.
+    private ValueTask ReleaseInlineDispatchResources(
+        ServerCallCancellationState? callState, long requestId,
+        StripedLongMap<ServerCallCancellationState> requestCancellationMap,
+        ServerConnectionState connection, ServerDispatchPermit requestPermit, bool oneWay = false)
+    {
+        try
+        {
+            if (oneWay)
+                ReleaseOneWayDispatchResources(callState, requestId, requestCancellationMap, connection, requestPermit);
+            else
+                ReleaseDispatchResources(callState, requestId, requestCancellationMap, connection, requestPermit);
+            return ValueTask.CompletedTask;
+        }
+        catch (Exception exception)
+        {
+            return ValueTask.FromException(exception);
+        }
     }
 
     private ValueTask ReleaseDispatchResourcesAfterResponseAsync(
@@ -34,15 +60,7 @@ internal sealed partial class SharpLinkServer
             requestPermit.ReleaseDecodeResources();
 
         if (responseSend.IsCompletedSuccessfully)
-        {
-            ReleaseDispatchResources(
-                callState,
-                requestId,
-                requestCancellationMap,
-                connection,
-                requestPermit);
-            return ValueTask.CompletedTask;
-        }
+            return ReleaseInlineDispatchResources(callState, requestId, requestCancellationMap, connection, requestPermit);
 
         return AwaitResponseAndReleaseDispatchResourcesAsync(
             responseSend,
@@ -102,15 +120,7 @@ internal sealed partial class SharpLinkServer
         ServerDispatchPermit requestPermit)
     {
         if (responseSend.IsCompletedSuccessfully)
-        {
-            ReleaseDispatchResources(
-                callState,
-                requestId,
-                requestCancellationMap,
-                connection,
-                requestPermit);
-            return ValueTask.CompletedTask;
-        }
+            return ReleaseInlineDispatchResources(callState, requestId, requestCancellationMap, connection, requestPermit);
 
         return AwaitPayloadResponseAndReleaseDispatchResourcesAsync(
             responseSend,

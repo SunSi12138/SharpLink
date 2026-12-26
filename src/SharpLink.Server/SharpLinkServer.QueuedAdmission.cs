@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
@@ -27,7 +29,7 @@ internal sealed partial class SharpLinkServer
         return false;
     }
 
-    private void ReserveQueuedAdmissionRequestStreams(
+    internal Exception? TryReserveQueuedAdmissionRequestStreams(
         ServerConnectionState connection,
         long requestId,
         int clientStreamCount,
@@ -36,19 +38,32 @@ internal sealed partial class SharpLinkServer
         bool retainUntilLocalCompletion = false)
     {
         if (clientStreamCount == 0)
-            return;
+            return null;
 
         try
         {
             ReservePreAdmissionRequestStreamsCore(
                 connection, requestId, clientStreamCount, callState, retainUntilLocalCompletion);
+            return null;
         }
-        catch
+        catch (Exception failure)
         {
-            // The caller still owns this writer before the queued handoff.
-            owner.Release(_runtimeContext.Buffers);
-            throw;
+            return RollBackQueuedSetup(callState, failure, owner,
+                ServerCallCancellationReason.PreAdmissionStreamResourceExhausted);
         }
+    }
+
+    // Until handoff, even a failed copy or observer setup has a single-consumer
+    // admission receipt. Return every teardown error to the caller that joins it.
+    private Exception RollBackQueuedSetup(
+        ServerCallCancellationState callState, Exception failure, QueuedAdmissionPayload? owner = null,
+        ServerCallCancellationReason reason = ServerCallCancellationReason.AdmissionResourceExhausted)
+    {
+        try { owner?.Release(_runtimeContext.Buffers); }
+        catch (Exception exception) { failure = CombineTerminalExceptions(failure, exception); }
+        try { callState.CancelFailedQueuedReservation(reason); }
+        catch (Exception exception) { failure = CombineTerminalExceptions(failure, exception); }
+        return failure;
     }
 
     private static void ReleaseQueuedInput(ref AdmissionStateKernel? inputOwner)
@@ -58,7 +73,10 @@ internal sealed partial class SharpLinkServer
         kernel?.EndQueuedInput();
     }
 
-    private async Task AwaitOneWayAdmissionAsync(
+    // The request loop consumes this receipt exactly once, even when the
+    // queued dispatch has already completed by the time it checks the result.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask AwaitOneWayAdmissionAsync(
         ValueTask<AdmissionDecision> admissionTask,
         QueuedAdmissionPayload retainedPayload,
         ServerConnectionState connection,
@@ -130,6 +148,8 @@ internal sealed partial class SharpLinkServer
         }
     }
 
+    // Either the request loop or QueuedRpcResume owns this receipt.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal async ValueTask AwaitRpcAdmissionAsync(
         ValueTask<AdmissionDecision> admissionTask,
         QueuedAdmissionPayload retainedPayload,

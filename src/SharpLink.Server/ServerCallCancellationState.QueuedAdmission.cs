@@ -16,6 +16,19 @@ internal sealed partial class ServerCallCancellationState
     // Keep the larger context lazy and bounded by the existing call-state pool.
     private QueuedRpcResume? _queuedRpcResume;
 
+    internal void CancelFailedQueuedReservation(ServerCallCancellationReason reason)
+    {
+        try { TryCancel(reason); }
+        catch (Exception failure) when (Deadline.HasValue)
+        {
+            // A failed deadline read must not leave a waiter armed on a failed
+            // reservation. Keep the same terminal gate and any winner already selected.
+            try { TryClaimTerminal(reason, signalCancellation: true, out _, out _, checkDeadline: false); }
+            catch (Exception cleanup) { throw new AggregateException(failure, cleanup); }
+            throw;
+        }
+    }
+
     internal void PrepareQueuedRpcDispatch(in QueuedRpcDispatchWork work)
     {
         (_queuedRpcResume ??= new QueuedRpcResume(this)).Prepare(in work);

@@ -161,6 +161,9 @@ public partial class SharpLinkServerInvocationTests
         private readonly Lock _gate = new();
 
         internal List<LogEntry> ErrorEntries { get; } = [];
+        internal Func<long, IDisposable?>? RequestScope { get; init; }
+        internal bool ThrowOnError { get; init; }
+        internal Exception? OneWayLogFailure { get; init; }
 
         public ILogger CreateLogger(string categoryName) => new CaptureLogger(this);
         public void AddProvider(ILoggerProvider provider) { }
@@ -168,7 +171,16 @@ public partial class SharpLinkServerInvocationTests
 
         private sealed class CaptureLogger(CaptureLoggerFactory owner) : ILogger
         {
-            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull
+            {
+                if (owner.RequestScope is { } scope && state is IEnumerable<KeyValuePair<string, object?>> values)
+                {
+                    foreach (var pair in values)
+                        if (pair.Key == "RequestId" && pair.Value is long id)
+                            return scope(id);
+                }
+                return null;
+            }
             public bool IsEnabled(LogLevel logLevel) => true;
 
             public void Log<TState>(
@@ -178,10 +190,14 @@ public partial class SharpLinkServerInvocationTests
                 Exception? exception,
                 Func<TState, Exception?, string> formatter)
             {
+                if (eventId.Id == LogEvents.Rpc.OneWayDispatchFailed && owner.OneWayLogFailure is { } failure)
+                    throw failure;
                 if (logLevel != LogLevel.Error)
                     return;
                 lock (owner._gate)
                     owner.ErrorEntries.Add(new LogEntry(eventId, exception));
+                if (owner.ThrowOnError)
+                    throw new InvalidOperationException("secondary logging failure");
             }
         }
     }
@@ -373,13 +389,25 @@ public partial class SharpLinkServerInvocationTests
         private readonly PreparedServerDispatchFixture _dispatch;
 
         internal ServerDispatchHarness(IRpcStub stub, PipeWriter output, int maxSendQueueBytes,
-            TimeProvider? timeProvider = null, ILoggerFactory? loggerFactory = null)
+            TimeProvider? timeProvider = null, ILoggerFactory? loggerFactory = null, int? maxConcurrentStreams = null,
+            long? maxRetainedBytes = null, int? maxFramePayloadBytes = null, IRpcExceptionMapper? mapper = null)
         {
             _output = output;
             var builder = SharpLinkServerBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
                 .DisableAutomaticServiceRegistration()
-                .UseRuntime(options => options.FlowControl.MaxSendQueueBytes = maxSendQueueBytes)
+                .UseRuntime(options =>
+                {
+                    options.FlowControl.MaxSendQueueBytes = maxSendQueueBytes;
+                    if (maxFramePayloadBytes.HasValue)
+                        options.Protocol.MaxFramePayloadBytes = maxFramePayloadBytes.Value;
+                    if (maxRetainedBytes.HasValue)
+                        options.FlowControl.MaxRetainedCompressedBytesPerServer = maxRetainedBytes.Value;
+                    if (maxConcurrentStreams.HasValue)
+                        options.Protocol.MaxConcurrentStreamsPerConnection = maxConcurrentStreams.Value;
+                })
                 .UseTransport(new IdleListener());
+            if (mapper is not null)
+                builder.UseExceptionMapper(mapper);
             if (timeProvider is not null)
                 builder.UseTimeProvider(timeProvider);
             if (loggerFactory is not null)
@@ -395,10 +423,13 @@ public partial class SharpLinkServerInvocationTests
                 _input.Reader,
                 output,
                 RpcSessionTestFixture.ServerOptions(runtimeContext));
+            var calls = CreateCallCancellations(runtimeContext);
             Connection = new ServerConnectionState(
                 Session,
-                new RpcSessionGeneratedServerBridge(Session),
-                CreateCallCancellations(runtimeContext),
+                maxConcurrentStreams.HasValue
+                    ? new ServerGeneratedBridge(Server, Session, calls)
+                    : new RpcSessionGeneratedServerBridge(Session),
+                calls,
                 CancellationToken.None,
                 runtimeContext.TimeProvider);
             Ensure(Connection.MarkReady(null), "connection ready");
