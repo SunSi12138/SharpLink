@@ -25,7 +25,7 @@ PROJECT = "test/SharpLink.UnitTests/SharpLink.UnitTests.csproj"
 TEST = "test/SharpLink.UnitTests/Runtime/GeneratedStreamSnapshotOwnershipTests.cs"
 FOCUSED_FILTER = "/*/*/GeneratedStreamSnapshotOwnershipTests/*"
 FOCUSED_COUNT = 2
-FULL_COUNT = 2684  # Linux candidate suite; focused controls unchanged.
+FULL_COUNT = 2693  # Linux candidate suite; focused controls unchanged.
 
 HISTORICAL_RESTORE_PATCH = {
     "path": "Directory.Packages.props",

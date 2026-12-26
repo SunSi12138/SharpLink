@@ -526,16 +526,16 @@ internal sealed partial class RpcSession
     // A quiescent pump failure can originate in write/flush, copy, time-provider or
     // owner cleanup. Every output await has terminated when its terminal catch reports.
     // Read-side/other session faults cannot certify release of an in-flight writer.
-    private void FaultAfterSendPumpFailure(Exception exception)
+    private bool FaultAfterSendPumpFailure(Exception exception)
         => Fault(exception, SessionTerminalState.QuiescentPumpFault);
 
-    private void Fault(Exception exception, SessionTerminalState state)
+    private bool Fault(Exception exception, SessionTerminalState state)
     {
         var structured = exception as SharpLinkException ??
             new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "Transport closed.", exception);
         var terminal = new SessionTerminal(state, structured);
         if (Interlocked.CompareExchange(ref _terminal, terminal, null) is not null)
-            return;
+            return false;
 
         TransitionProtocolPhaseToTerminal();
         RecordTelemetryConnectionClosed();
@@ -551,6 +551,7 @@ internal sealed partial class RpcSession
         catch
         {
         }
+        return true;
     }
 
     internal async ValueTask DisposeAsync()
