@@ -4,32 +4,32 @@
   "cases": {
     "rpc-add-sharedmemory-c1": {
       "samples": 5,
-      "maxBytesPerOperation": 200,
+      "maxBytesPerOperation": 136,
       "maxSpreadBytesPerOperation": 25
     },
     "rpc-add-sharedmemory-c8": {
       "samples": 5,
-      "maxBytesPerOperation": 220,
+      "maxBytesPerOperation": 144,
       "maxSpreadBytesPerOperation": 35
     },
     "rpc-oneway-sharedmemory-c1": {
       "samples": 5,
-      "maxBytesPerOperation": 120,
+      "maxBytesPerOperation": 72,
       "maxSpreadBytesPerOperation": 10
     },
     "rpc-oneway-numeric-sharedmemory-c1": {
       "samples": 5,
-      "maxBytesPerOperation": 32,
+      "maxBytesPerOperation": 8,
       "maxSpreadBytesPerOperation": 10
     },
     "rpc-add-namedpipe-c1": {
       "samples": 5,
-      "maxBytesPerOperation": 200,
+      "maxBytesPerOperation": 136,
       "maxSpreadBytesPerOperation": 25
     },
     "send-pump-idle-wake-balanced": {
       "samples": 5,
-      "maxBytesPerOperation": 320,
+      "maxBytesPerOperation": 264,
       "maxSpreadBytesPerOperation": 5
     }
   }

@@ -54,8 +54,8 @@ Run the same negative control as CI:
 bash ./eng/run-allocation-negative-control.sh
 ```
 
-It injects 2,048 B per `rpc-add-sharedmemory-c1` operation, well above the tightened 200 B/op
-budget even if the uninstrumented path's allocations fall to zero. The script succeeds only when the
+It injects 2,048 B per `rpc-add-sharedmemory-c1` operation. This exceeds the checked-in
+budget even if the uninstrumented path allocates zero bytes. The script succeeds only when the
 harness exits with its failure status and a fresh, single-case report shows a median over the
 checked-in budget with a complete, stable sample set. A crash or inconclusive measurement does not
 prove the gate rejected the injection.
