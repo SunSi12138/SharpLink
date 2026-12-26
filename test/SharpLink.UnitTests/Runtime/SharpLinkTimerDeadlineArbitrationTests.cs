@@ -1,4 +1,3 @@
-using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading;
 
@@ -66,32 +65,10 @@ public class SharpLinkTimerDeadlineArbitrationTests
 
     [Test]
     [NotInParallel]
-    public async Task DeadlineWinnerShouldObserveTheSeparateFaultedWaiter()
-    {
-        var fault = new InvalidOperationException("source fault during deadline resumption");
-        var unobserved = 0;
-        void OnUnobserved(object? sender, UnobservedTaskExceptionEventArgs args)
-        {
-            if (args.Exception.InnerExceptions.Any(error => ReferenceEquals(error, fault)))
-                Interlocked.Increment(ref unobserved);
-        }
-
-        TaskScheduler.UnobservedTaskException += OnUnobserved;
-        try
-        {
-            await FaultOnDeadlineResumptionAsync(fault);
-            // Leave the waiter's completion stack before looking for its finalizer.
-            await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            Ensure(Volatile.Read(ref unobserved) == 0,
-                "observing the physical source must not leave a faulted WaitAsync proxy behind");
-        }
-        finally
-        {
-            TaskScheduler.UnobservedTaskException -= OnUnobserved;
-        }
-    }
+    public Task DeadlineWinnerShouldObserveTheSeparateFaultedWaiter()
+        => TaskFaultAssert.ObservedAsync(
+            new InvalidOperationException("source fault during deadline resumption"),
+            FaultOnDeadlineResumptionAsync);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static async Task FaultOnDeadlineResumptionAsync(Exception fault)
