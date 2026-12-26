@@ -181,7 +181,10 @@ public class BufferWriterPoolTests
         {
             for (var i = worker; i < total; i += 8)
                 pool.Return(rented[i]);
-        }) { IsBackground = true }).ToArray();
+        })
+        {
+            IsBackground = true
+        }).ToArray();
         foreach (var t in threads) t.Start();
         foreach (var t in threads) Ensure(t.Join(TimeSpan.FromSeconds(5)), "return worker timed out");
 
@@ -213,68 +216,128 @@ public class BufferWriterPoolTests
         using var pool = CreatePool(options =>
         {
             options.InitialCapacity = 32;
-            options.MaxPooledWriters = 16;
+            options.MaxPooledWriters = 16; // 8 shards -> 2 per shard (1 FastSlot + 1 stack slot)
             options.MaxRetainedCapacityBytes = 256;
         });
 
+        // Part 1: Return strictly ONE writer on donorShard so it lands ONLY in donorShard.FastSlot
+        // (zero spillover into any other shard). Consumer on any shard != donorShard is guaranteed
+        // to have an empty local shard and MUST steal that exact instance from donorShard.
         var donorShard = -1;
-        var returnedByDonor = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        IRpcByteBufferWriter? donorFastWriter = null;
         var producer = new Thread(() =>
         {
             donorShard = Environment.CurrentManagedThreadId & 7;
-            var batch = new[] { pool.Rent(), pool.Rent(), pool.Rent(), pool.Rent() };
-            foreach (var w in batch)
-            {
-                returnedByDonor.Add(w);
-                pool.Return(w);
-            }
-        }) { IsBackground = true };
+            donorFastWriter = pool.Rent();
+            pool.Return(donorFastWriter);
+        })
+        {
+            IsBackground = true
+        };
         producer.Start();
         Ensure(producer.Join(TimeSpan.FromSeconds(5)), "producer timed out");
-        Ensure(pool.RetainedCountForTests >= 1, "donor shard should retain returned writers");
+        Ensure(pool.RetainedCountForTests == 1 && donorFastWriter is not null,
+            $"expected exactly 1 retained writer in donor shard {donorShard}, observed {pool.RetainedCountForTests}");
 
-        // Spawn consumer threads until one maps to a different shard index (whose local shard is guaranteed empty).
         IRpcByteBufferWriter? stolen = null;
         var consumerShard = -1;
+        RunOnDistinctShard(donorShard, shard =>
+        {
+            consumerShard = shard;
+            stolen = pool.Rent();
+        });
+
+        Ensure(consumerShard >= 0 && consumerShard != donorShard && ReferenceEquals(stolen, donorFastWriter),
+            $"consumer on empty shard {consumerShard} must steal exact FastSlot instance from donor shard {donorShard}");
+        Ensure(pool.RetainedCountForTests == 0, "stealing the sole retained writer must leave pool empty");
+
+        // Part 2: Return strictly TWO writers on donorShard (exact per-shard capacity: 1 FastSlot + 1 Stack slot;
+        // still zero spillover to any neighbor shard). Distinct consumer must steal BOTH (FastSlot + Gate stack).
+        IRpcByteBufferWriter? w1 = null;
+        IRpcByteBufferWriter? w2 = null;
+        var producer2 = new Thread(() =>
+        {
+            donorShard = Environment.CurrentManagedThreadId & 7;
+            w1 = pool.Rent();
+            w2 = pool.Rent();
+            pool.Return(w1);
+            pool.Return(w2);
+        })
+        {
+            IsBackground = true
+        };
+        producer2.Start();
+        Ensure(producer2.Join(TimeSpan.FromSeconds(5)), "producer2 timed out");
+        Ensure(pool.RetainedCountForTests == 2,
+            $"expected exactly 2 retained writers in donor shard {donorShard}, observed {pool.RetainedCountForTests}");
+
+        IRpcByteBufferWriter? stolen1 = null;
+        IRpcByteBufferWriter? stolen2 = null;
+        RunOnDistinctShard(donorShard, _ =>
+        {
+            stolen1 = pool.Rent();
+            stolen2 = pool.Rent();
+        });
+
+        var expectedSet = new HashSet<object>(ReferenceEqualityComparer.Instance) { w1!, w2! };
+        Ensure(expectedSet.Contains(stolen1!) && expectedSet.Contains(stolen2!) && !ReferenceEquals(stolen1, stolen2),
+            "consumer on empty shard must steal both donor FastSlot and donor Gate stack items");
+        Ensure(pool.RetainedCountForTests == 0, "stealing both donor items must leave pool empty");
+        pool.Return(stolen1!);
+        pool.Return(stolen2!);
+    }
+
+    private static void RunOnDistinctShard(int excludedShard, Action<int> action)
+    {
         var keeperThreads = new List<Thread>();
         using var releaseKeepers = new ManualResetEventSlim();
+        Exception? failure = null;
+        var ran = false;
         try
         {
-            for (var attempt = 0; attempt < 32 && stolen is null; attempt++)
+            for (var attempt = 0; attempt < 32 && !ran; attempt++)
             {
                 using var checkedShard = new ManualResetEventSlim();
                 var thread = new Thread(() =>
                 {
-                    var shard = Environment.CurrentManagedThreadId & 7;
-                    if (shard != donorShard)
+                    try
                     {
-                        consumerShard = shard;
-                        stolen = pool.Rent();
+                        var shard = Environment.CurrentManagedThreadId & 7;
+                        if (shard != excludedShard)
+                        {
+                            action(shard);
+                            ran = true;
+                            checkedShard.Set();
+                        }
+                        else
+                        {
+                            checkedShard.Set();
+                            releaseKeepers.Wait(TimeSpan.FromSeconds(5));
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        failure = ex;
                         checkedShard.Set();
                     }
-                    else
-                    {
-                        checkedShard.Set();
-                        releaseKeepers.Wait(TimeSpan.FromSeconds(5));
-                    }
-                }) { IsBackground = true };
+                })
+                {
+                    IsBackground = true
+                };
                 keeperThreads.Add(thread);
                 thread.Start();
                 Ensure(checkedShard.Wait(TimeSpan.FromSeconds(5)), "consumer probe timed out");
+                if (failure is not null)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
             }
         }
         finally
         {
             releaseKeepers.Set();
             foreach (var t in keeperThreads)
-                t.Join(TimeSpan.FromSeconds(5));
+                Ensure(t.Join(TimeSpan.FromSeconds(5)), "keeper thread timed out");
         }
-
-        Ensure(consumerShard >= 0 && consumerShard != donorShard && stolen is not null,
-            "failed to run consumer on a distinct shard");
-        Ensure(returnedByDonor.Contains(stolen!),
-            $"consumer on empty shard {consumerShard} must steal an instance returned on donor shard {donorShard}");
-        pool.Return(stolen!);
+        Ensure(ran, $"failed to spawn consumer thread outside shard {excludedShard}");
     }
 
     [Test]

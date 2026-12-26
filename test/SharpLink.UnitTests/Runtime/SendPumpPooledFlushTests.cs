@@ -243,11 +243,17 @@ public class SendPumpPooledFlushTests
         finally
         {
             allowCancelToContinue.Set();
-            if (cancelTask is not null)
-                await cancelTask.WaitAsync(Timeout);
-            output.Abort();
-            await session.DisposeAsync().AsTask().WaitAsync(Timeout);
-            await input.Writer.CompleteAsync();
+            try
+            {
+                if (cancelTask is not null)
+                    await cancelTask.WaitAsync(Timeout);
+            }
+            finally
+            {
+                output.Abort();
+                await session.DisposeAsync().AsTask().WaitAsync(Timeout);
+                await input.Writer.CompleteAsync();
+            }
         }
     }
 

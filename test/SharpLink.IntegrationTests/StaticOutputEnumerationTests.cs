@@ -176,7 +176,8 @@ public sealed class StaticOutputEnumerationTests
 
         await using var reader = stream.GetAsyncEnumerator(ct);
         canceledCts.Cancel();
-        clock.ThrowOnNextTimestamp = new OperationCanceledException(canceledCts.Token);
+        var canceledThrown = new OperationCanceledException("canceled-token-message", canceledCts.Token);
+        clock.ThrowOnNextTimestamp = canceledThrown;
 
         ValueTask<bool> firstMove;
         try
@@ -197,12 +198,42 @@ public sealed class StaticOutputEnumerationTests
         {
             await firstMove;
         }
-        catch (OperationCanceledException ex) when (ex.CancellationToken == canceledCts.Token)
+        catch (OperationCanceledException ex) when (ReferenceEquals(ex, canceledThrown) &&
+                                                    ex.CancellationToken == canceledCts.Token &&
+                                                    ex.Message == "canceled-token-message")
         {
             sawCanceled = true;
         }
-        Ensure(sawCanceled, "Awaiting canceled ValueTask must throw OperationCanceledException with the original token.");
+        Ensure(sawCanceled, "Awaiting canceled ValueTask must preserve the exact OperationCanceledException instance, message, and token.");
         Ensure(logical.ActiveCallCount == 0, "Canceled first MoveNextAsync must not leak logical call count.");
+
+        // Also verify synchronous OperationCanceledException with a live (non-canceled) token preserves
+        // IsCanceled status, exact exception instance, message, and original non-canceled token (N-05).
+        using var liveCts = new CancellationTokenSource();
+        var liveStream = duplex
+            ? proxy.Service.DuplexTimeoutNoPayloadAsync(EmptyInput())
+            : proxy.Service.ServerStreamTimeoutNoPayloadAsync();
+        await using var liveReader = liveStream.GetAsyncEnumerator(ct);
+        var liveThrown = new OperationCanceledException("live-token-message", liveCts.Token);
+        clock.ThrowOnNextTimestamp = liveThrown;
+
+        var liveMove = liveReader.MoveNextAsync();
+        Ensure(liveMove.IsCanceled && !liveMove.IsFaulted,
+            "Synchronous OperationCanceledException with live token must still produce a canceled ValueTask.");
+        var sawLive = false;
+        try
+        {
+            await liveMove;
+        }
+        catch (OperationCanceledException ex) when (ReferenceEquals(ex, liveThrown) &&
+                                                    ex.CancellationToken == liveCts.Token &&
+                                                    !ex.CancellationToken.IsCancellationRequested &&
+                                                    ex.Message == "live-token-message")
+        {
+            sawLive = true;
+        }
+        Ensure(sawLive, "Awaiting live-token OperationCanceledException must preserve original instance, message, and non-canceled token.");
+        Ensure(logical.ActiveCallCount == 0, "Live-token canceled MoveNextAsync must not leak logical call count.");
 
         static async IAsyncEnumerable<int> EmptyInput()
         {

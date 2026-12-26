@@ -173,13 +173,19 @@ public class WindowsNamedPipeWriterTests
             for (var i = 0; i < largePayload.Length; i++)
                 largePayload[i] = (byte)(i & 0xFF);
 
-            var largeFlush = await writer.WriteAsync(largePayload).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            largePayload.AsSpan().CopyTo(writer.GetSpan(largePayload.Length));
+            writer.Advance(largePayload.Length);
+            await Assert.That(writer.RetainedBufferCapacityForTests).IsGreaterThanOrEqualTo(largePayload.Length);
+
+            var largeFlush = await writer.FlushAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
             await Assert.That(largeFlush.IsCanceled).IsFalse();
             await Assert.That(writer.UnflushedBytes).IsEqualTo(0L);
             await Assert.That(writer.RetainedBufferCapacityForTests).IsEqualTo(0);
 
             var smallPayload = new byte[] { 0xAA, 0xBB, 0xCC, 0xDD };
-            var smallFlush = await writer.WriteAsync(smallPayload).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+            smallPayload.AsSpan().CopyTo(writer.GetSpan(smallPayload.Length));
+            writer.Advance(smallPayload.Length);
+            var smallFlush = await writer.FlushAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
             await Assert.That(smallFlush.IsCanceled).IsFalse();
             await Assert.That(writer.RetainedBufferCapacityForTests)
                 .IsLessThanOrEqualTo(BufferWriterPoolOptions.MaximumRetainedCapacityBytes);
@@ -352,6 +358,226 @@ public class WindowsNamedPipeWriterTests
 
         var received = await readerTask.WaitAsync(TimeSpan.FromSeconds(5));
         await Assert.That(received.SequenceEqual(new byte[] { 0x42, 0x43, 0x44, 0x45 })).IsTrue();
+    }
+
+    [Test]
+    public async Task CallerTokenAndZeroByteStreamCancellationShouldNotReplayExternalSource()
+    {
+        // 1. Caller token canceled in BeforeSubmitWriteForTests (before I/O) -> A->B writes only B, A->Complete writes empty.
+        using (var output = new MemoryStream())
+        {
+            var writer = new WindowsNamedPipeWriter(output);
+            try
+            {
+                using var cts = new CancellationTokenSource();
+                var canceledOnce = false;
+                writer.BeforeSubmitWriteForTests = () =>
+                {
+                    if (!canceledOnce)
+                    {
+                        canceledOnce = true;
+                        cts.Cancel();
+                    }
+                };
+
+                var threw = false;
+                try { await writer.WriteAsync(new byte[] { 0x41 }, cts.Token).AsTask().WaitAsync(TimeSpan.FromSeconds(2)); }
+                catch (OperationCanceledException ex) when (ex.CancellationToken == cts.Token) { threw = true; }
+                await Assert.That(threw).IsTrue();
+                await Assert.That(writer.UnflushedBytes).IsEqualTo(0L);
+
+                await writer.WriteAsync(new byte[] { 0x42 }).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+                await writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+                await Assert.That(output.ToArray().SequenceEqual(new byte[] { 0x42 })).IsTrue();
+            }
+            finally { await writer.CompleteAsync(); }
+        }
+
+        // 2. Legitimate Advance(0x50) + caller token canceled in custom MemoryManager.GetSpan for external A -> B writes 0x50,0x42.
+        using (var output = new MemoryStream())
+        {
+            var writer = new WindowsNamedPipeWriter(output);
+            try
+            {
+                writer.GetSpan(1)[0] = 0x50;
+                writer.Advance(1);
+
+                using var cts = new CancellationTokenSource();
+                using var manager = new CancelingMemoryManager(new byte[] { 0x41 }, cts);
+                var threw = false;
+                try { await writer.WriteAsync(manager.Memory, cts.Token).AsTask().WaitAsync(TimeSpan.FromSeconds(2)); }
+                catch (OperationCanceledException ex) when (ex.CancellationToken == cts.Token) { threw = true; }
+                await Assert.That(threw).IsTrue();
+                await Assert.That(writer.UnflushedBytes).IsEqualTo(1L);
+
+                await writer.WriteAsync(new byte[] { 0x42 }).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+                await writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+                await Assert.That(output.ToArray().SequenceEqual(new byte[] { 0x50, 0x42 })).IsTrue();
+            }
+            finally { await writer.CompleteAsync(); }
+        }
+
+        // 3. Controlled stream cancels at WriteAsync entry (0 bytes written) for both caller token and CancelPendingFlush -> B writes only B.
+        foreach (var useCallerToken in new[] { true, false })
+        {
+            var stream = new ZeroByteCancelOnceStream();
+            var writer = new WindowsNamedPipeWriter(stream);
+            try
+            {
+                using var cts = new CancellationTokenSource();
+                stream.OnFirstWriteAsync = () =>
+                {
+                    if (useCallerToken)
+                        cts.Cancel();
+                    else
+                        writer.CancelPendingFlush();
+                };
+
+                if (useCallerToken)
+                {
+                    var threw = false;
+                    try { await writer.WriteAsync(new byte[] { 0x41 }, cts.Token).AsTask().WaitAsync(TimeSpan.FromSeconds(2)); }
+                    catch (OperationCanceledException ex) when (ex.CancellationToken == cts.Token) { threw = true; }
+                    await Assert.That(threw).IsTrue();
+                }
+                else
+                {
+                    var res = await writer.WriteAsync(new byte[] { 0x41 }).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+                    await Assert.That(res.IsCanceled).IsTrue();
+                }
+
+                await Assert.That(writer.UnflushedBytes).IsEqualTo(0L);
+                await writer.WriteAsync(new byte[] { 0x42 }).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+                await writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+                await Assert.That(stream.WrittenBytes.SequenceEqual(new byte[] { 0x42 })).IsTrue();
+            }
+            finally { await writer.CompleteAsync(); }
+        }
+    }
+
+    [Test]
+    public async Task StaleCancelPendingFlushAndPriorCallerTokenMustNotCancelSubsequentFlush()
+    {
+        // Race 1 (N-04.1): Thread C calls CancelPendingFlush, unlocks _cancelGate, pauses before TryCancel.
+        // Flush A consumes _cancelRequested; Flush B (None) starts; Thread C resumes -> Flush B must NOT be canceled!
+        using (var output = new MemoryStream())
+        {
+            var writer = new WindowsNamedPipeWriter(output);
+            using var cancelPaused = new ManualResetEventSlim();
+            using var allowCancelInvoke = new ManualResetEventSlim();
+            Task? cancelTask = null;
+            try
+            {
+                writer.BeforeCancelPendingFlushInvokeForTests = () =>
+                {
+                    cancelPaused.Set();
+                    if (!allowCancelInvoke.Wait(TimeSpan.FromSeconds(5)))
+                        throw new TimeoutException("CancelPendingFlush barrier timed out.");
+                };
+
+                cancelTask = Task.Run(() => writer.CancelPendingFlush());
+                await Assert.That(cancelPaused.Wait(TimeSpan.FromSeconds(5))).IsTrue();
+
+                var flushA = await writer.WriteAsync(new byte[] { 0x41 }).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+                await Assert.That(flushA.IsCanceled).IsTrue();
+
+                writer.BeforeSubmitWriteForTests = () =>
+                {
+                    writer.BeforeSubmitWriteForTests = null;
+                    allowCancelInvoke.Set();
+                    cancelTask.GetAwaiter().GetResult();
+                };
+
+                var flushB = await writer.WriteAsync(new byte[] { 0x42 }, CancellationToken.None)
+                    .AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+                await Assert.That(flushB.IsCanceled).IsFalse();
+                await writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+                await Assert.That(output.ToArray().SequenceEqual(new byte[] { 0x42 })).IsTrue();
+            }
+            finally
+            {
+                allowCancelInvoke.Set();
+                try
+                {
+                    if (cancelTask is not null)
+                        await cancelTask.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                finally
+                {
+                    await writer.CompleteAsync();
+                }
+            }
+        }
+
+        // Race 2 (N-04.2): Flush A succeeds with callerTokenA; before Flush B (None) disposes old registration,
+        // callerTokenA fires -> Flush B must rotate CTS and succeed with B written!
+        using (var output = new MemoryStream())
+        {
+            var writer = new WindowsNamedPipeWriter(output);
+            try
+            {
+                using var ctsA = new CancellationTokenSource();
+                var flushA = await writer.WriteAsync(new byte[] { 0x41 }, ctsA.Token)
+                    .AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+                await Assert.That(flushA.IsCanceled).IsFalse();
+
+                writer.BeforeDisposeOldRegistrationForTests = () =>
+                {
+                    writer.BeforeDisposeOldRegistrationForTests = null;
+                    ctsA.Cancel();
+                };
+
+                var flushB = await writer.WriteAsync(new byte[] { 0x42 }, CancellationToken.None)
+                    .AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+                await Assert.That(flushB.IsCanceled).IsFalse();
+                await writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+                await Assert.That(output.ToArray().SequenceEqual(new byte[] { 0x41, 0x42 })).IsTrue();
+            }
+            finally { await writer.CompleteAsync(); }
+        }
+    }
+
+    private sealed class CancelingMemoryManager(byte[] buffer, CancellationTokenSource cts) : MemoryManager<byte>
+    {
+        public override Span<byte> GetSpan()
+        {
+            cts.Cancel();
+            return buffer;
+        }
+        public override MemoryHandle Pin(int elementIndex = 0) => throw new NotSupportedException();
+        public override void Unpin() { }
+        protected override void Dispose(bool disposing) { }
+    }
+
+    private sealed class ZeroByteCancelOnceStream : Stream
+    {
+        private readonly MemoryStream _inner = new();
+        private bool _triggered;
+        internal Action? OnFirstWriteAsync { get; set; }
+        internal byte[] WrittenBytes => _inner.ToArray();
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => _inner.Length;
+        public override long Position { get => _inner.Position; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (!_triggered)
+            {
+                _triggered = true;
+                OnFirstWriteAsync?.Invoke();
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            _inner.Write(buffer.Span);
+            return ValueTask.CompletedTask;
+        }
     }
 
     private sealed class ControlledWriteStream : Stream

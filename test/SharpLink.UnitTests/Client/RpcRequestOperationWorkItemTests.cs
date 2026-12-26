@@ -147,6 +147,7 @@ public sealed class RpcRequestOperationWorkItemTests
             var contTid = 0;
             var contIsTp = false;
 
+            Exception? workerError = null;
             op.BeforeUnsafeRegisterCasForTests = () =>
             {
                 enteredBeforeCas.Set();
@@ -156,24 +157,42 @@ public sealed class RpcRequestOperationWorkItemTests
 
             var registrar = new Thread(() =>
             {
-                Volatile.Write(ref regTid, Environment.CurrentManagedThreadId);
-                var awaiter = task.ConfigureAwait(false).GetAwaiter();
-                awaiter.UnsafeOnCompleted(() =>
+                try
                 {
-                    Interlocked.Increment(ref invoked);
-                    Volatile.Write(ref contTid, Environment.CurrentManagedThreadId);
-                    contIsTp = Thread.CurrentThread.IsThreadPoolThread;
-                    done.TrySetResult(awaiter.GetResult());
-                });
-            }) { IsBackground = true };
+                    Volatile.Write(ref regTid, Environment.CurrentManagedThreadId);
+                    var awaiter = task.ConfigureAwait(false).GetAwaiter();
+                    awaiter.UnsafeOnCompleted(() =>
+                    {
+                        Interlocked.Increment(ref invoked);
+                        Volatile.Write(ref contTid, Environment.CurrentManagedThreadId);
+                        contIsTp = Thread.CurrentThread.IsThreadPoolThread;
+                        done.TrySetResult(awaiter.GetResult());
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Volatile.Write(ref workerError, ex);
+                }
+            })
+            {
+                IsBackground = true
+            };
             registrar.Start();
+            try
+            {
+                if (!enteredBeforeCas.Wait(TimeSpan.FromSeconds(5)))
+                    throw new TimeoutException("Registrar did not reach pre-CAS barrier.");
 
-            if (!enteredBeforeCas.Wait(TimeSpan.FromSeconds(5)))
-                throw new TimeoutException("Registrar did not reach pre-CAS barrier.");
-
-            op.CompleteResponse(null);
-            allowCas.Set();
-            registrar.Join(TimeSpan.FromSeconds(5));
+                op.CompleteResponse(null);
+            }
+            finally
+            {
+                allowCas.Set();
+                if (!registrar.Join(TimeSpan.FromSeconds(5)))
+                    throw new TimeoutException("Race 1 registrar thread did not exit.");
+            }
+            if (Volatile.Read(ref workerError) is { } err1)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(err1).Throw();
 
             var result = await done.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
             if (result != 0 || Volatile.Read(ref invoked) != 1 || Volatile.Read(ref returned) != 1 ||
@@ -196,6 +215,7 @@ public sealed class RpcRequestOperationWorkItemTests
             var compTid = 0;
             var contTid = 0;
             var contIsTp = false;
+            Exception? workerError = null;
 
             op.BeforeCompleteFinishForTests = () =>
             {
@@ -206,25 +226,42 @@ public sealed class RpcRequestOperationWorkItemTests
 
             var completer = new Thread(() =>
             {
-                Volatile.Write(ref compTid, Environment.CurrentManagedThreadId);
-                op.CompleteResponse(null);
-            }) { IsBackground = true };
-            completer.Start();
-
-            if (!enteredCompleting.Wait(TimeSpan.FromSeconds(5)))
-                throw new TimeoutException("Completer did not reach Completing barrier.");
-
-            var awaiter = task.ConfigureAwait(false).GetAwaiter();
-            awaiter.UnsafeOnCompleted(() =>
+                try
+                {
+                    Volatile.Write(ref compTid, Environment.CurrentManagedThreadId);
+                    op.CompleteResponse(null);
+                }
+                catch (Exception ex)
+                {
+                    Volatile.Write(ref workerError, ex);
+                }
+            })
             {
-                Interlocked.Increment(ref invoked);
-                Volatile.Write(ref contTid, Environment.CurrentManagedThreadId);
-                contIsTp = Thread.CurrentThread.IsThreadPoolThread;
-                done.TrySetResult(awaiter.GetResult());
-            });
+                IsBackground = true
+            };
+            completer.Start();
+            try
+            {
+                if (!enteredCompleting.Wait(TimeSpan.FromSeconds(5)))
+                    throw new TimeoutException("Completer did not reach Completing barrier.");
 
-            allowFinish.Set();
-            completer.Join(TimeSpan.FromSeconds(5));
+                var awaiter = task.ConfigureAwait(false).GetAwaiter();
+                awaiter.UnsafeOnCompleted(() =>
+                {
+                    Interlocked.Increment(ref invoked);
+                    Volatile.Write(ref contTid, Environment.CurrentManagedThreadId);
+                    contIsTp = Thread.CurrentThread.IsThreadPoolThread;
+                    done.TrySetResult(awaiter.GetResult());
+                });
+            }
+            finally
+            {
+                allowFinish.Set();
+                if (!completer.Join(TimeSpan.FromSeconds(5)))
+                    throw new TimeoutException("Race 2 completer thread did not exit.");
+            }
+            if (Volatile.Read(ref workerError) is { } err2)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(err2).Throw();
 
             var result = await done.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
             if (result != 0 || Volatile.Read(ref invoked) != 1 || Volatile.Read(ref returned) != 1 ||

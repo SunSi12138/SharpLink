@@ -19,7 +19,7 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
     private readonly FlushSlot _slotA = new();
     private readonly FlushSlot _slotB = new();
     private readonly Task _writeLoopTask;
-    private CancellationTokenSource _cancelCts = new();
+    private CancellationTokenSource? _cancelCts = new();
     private CancellationToken _registeredToken;
     private CancellationTokenRegistration _registeredTokenHandle;
     private byte[]? _buffer;
@@ -27,6 +27,7 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
     private bool _completed;
     private bool _cancelRequested;
     private ReadOnlyMemory<byte> _pendingPayload;
+    private bool _pendingClearsBuffered;
     private CancellationToken _pendingCallerToken;
     private CancellationToken _pendingWriteToken;
     private FlushSlot? _pendingSlot;
@@ -59,6 +60,8 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
     }
 
     internal Action? BeforeSubmitWriteForTests { get; set; }
+    internal Action? BeforeCancelPendingFlushInvokeForTests { get; set; }
+    internal Action? BeforeDisposeOldRegistrationForTests { get; set; }
 
     public override ValueTask<FlushResult> WriteAsync(
         ReadOnlyMemory<byte> source,
@@ -71,15 +74,31 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
         if (source.IsEmpty)
             return FlushAsync(cancellationToken);
 
-        // Consume any pending CancelPendingFlush() before copying external source bytes
-        // into _buffer so rejected bytes are never buffered or flushed on a later write/Complete.
+        // Consume any pending CancelPendingFlush() before reading/copying external source bytes.
         if (!TryPrepareCancellation(cancellationToken, out var writeToken))
             return new ValueTask<FlushResult>(new FlushResult(isCanceled: true, isCompleted: false));
 
-        var previousBuffered = _buffered;
-        source.Span.CopyTo(GetSpan(source.Length));
-        Advance(source.Length);
-        return SubmitPreparedFlushAsync(cancellationToken, writeToken, previousBuffered);
+        if (_buffered == 0)
+        {
+            // Write external source directly without copying into _buffer so a pre-I/O or
+            // zero-byte cancellation can never leave unsubmitted external bytes in _buffer.
+            return SubmitPreparedFlushAsync(
+                source,
+                clearsBufferedOnSuccess: false,
+                cancellationToken,
+                writeToken);
+        }
+
+        // Preserve _buffered at prefixLength until physical WriteAsync succeeds so any
+        // pre-I/O or zero-byte cancellation keeps only the previously Advance'd prefix.
+        var prefixLength = _buffered;
+        EnsureWriteCapacity(source.Length);
+        source.Span.CopyTo(_buffer.AsSpan(prefixLength));
+        return SubmitPreparedFlushAsync(
+            _buffer.AsMemory(0, prefixLength + source.Length),
+            clearsBufferedOnSuccess: true,
+            cancellationToken,
+            writeToken);
     }
 
     public override ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
@@ -94,30 +113,35 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
         if (!TryPrepareCancellation(cancellationToken, out var writeToken))
             return new ValueTask<FlushResult>(new FlushResult(isCanceled: true, isCompleted: false));
 
-        return SubmitPreparedFlushAsync(cancellationToken, writeToken, rollbackBufferedOnPreIoCancel: _buffered);
+        return SubmitPreparedFlushAsync(
+            _buffer.AsMemory(0, _buffered),
+            clearsBufferedOnSuccess: true,
+            cancellationToken,
+            writeToken);
     }
 
     private ValueTask<FlushResult> SubmitPreparedFlushAsync(
+        ReadOnlyMemory<byte> payload,
+        bool clearsBufferedOnSuccess,
         CancellationToken cancellationToken,
-        CancellationToken writeToken,
-        int rollbackBufferedOnPreIoCancel)
+        CancellationToken writeToken)
     {
         BeforeSubmitWriteForTests?.Invoke();
-        if (writeToken.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        if (cancellationToken.IsCancellationRequested)
+            return ValueTask.FromCanceled<FlushResult>(cancellationToken);
+        if (writeToken.IsCancellationRequested)
         {
-            _buffered = rollbackBufferedOnPreIoCancel;
-            ReleaseBufferIfOversized();
             TakeCancelRequested();
             return new ValueTask<FlushResult>(new FlushResult(isCanceled: true, isCompleted: false));
         }
 
-        var payload = _buffer.AsMemory(0, _buffered);
         var slot = _slotA.TryAcquire() ? _slotA : _slotB.TryAcquire() ? _slotB : null;
         if (slot is null)
-            return FlushFallbackAsync(payload, cancellationToken, writeToken);
+            return FlushFallbackAsync(payload, clearsBufferedOnSuccess, cancellationToken, writeToken);
 
         var operation = slot.Prepare();
         _pendingPayload = payload;
+        _pendingClearsBuffered = clearsBufferedOnSuccess;
         _pendingCallerToken = cancellationToken;
         _pendingWriteToken = writeToken;
         _pendingSlot = slot;
@@ -128,15 +152,28 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
     public override void CancelPendingFlush()
     {
         CancellationTokenSource? toCancel;
+        CancellationTokenRegistration registrationToDispose = default;
         lock (_cancelGate)
         {
             if (_completed)
                 return;
             _cancelRequested = true;
+            // Detach the current CTS under the lock so no future flush can ever inherit
+            // a CTS that this CancelPendingFlush call is about to cancel after unlocking.
             toCancel = _cancelCts;
+            _cancelCts = null;
+            if (toCancel is not null)
+            {
+                registrationToDispose = _registeredTokenHandle;
+                _registeredTokenHandle = default;
+                _registeredToken = default;
+            }
         }
 
-        TryCancel(toCancel);
+        registrationToDispose.Dispose();
+        BeforeCancelPendingFlushInvokeForTests?.Invoke();
+        if (toCancel is not null)
+            TryCancel(toCancel);
     }
 
     public override void Complete(Exception? exception = null)
@@ -188,20 +225,22 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
                 return;
             _completed = true;
             ctsToDispose = _cancelCts;
+            _cancelCts = null;
             registrationToDispose = _registeredTokenHandle;
             _registeredTokenHandle = default;
             _registeredToken = default;
         }
 
         registrationToDispose.Dispose();
-        TryCancel(ctsToDispose);
+        if (ctsToDispose is not null)
+            TryCancel(ctsToDispose);
         _wake.Complete();
         if (waitForLoop)
         {
             try { _writeLoopTask.GetAwaiter().GetResult(); }
             catch { }
         }
-        ctsToDispose.Dispose();
+        ctsToDispose?.Dispose();
         if (_writeLoopTask.IsCompleted)
             ReturnBuffer();
     }
@@ -213,10 +252,12 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
             while (await _wake.WaitAsync().ConfigureAwait(false))
             {
                 var payload = _pendingPayload;
+                var clearsBuffered = _pendingClearsBuffered;
                 var callerToken = _pendingCallerToken;
                 var writeToken = _pendingWriteToken;
                 var slot = _pendingSlot;
                 _pendingPayload = default;
+                _pendingClearsBuffered = false;
                 _pendingCallerToken = default;
                 _pendingWriteToken = default;
                 _pendingSlot = null;
@@ -226,8 +267,11 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
                 try
                 {
                     await _stream.WriteAsync(payload, writeToken).ConfigureAwait(false);
-                    _buffered = 0;
-                    ReleaseBufferIfOversized();
+                    if (clearsBuffered)
+                    {
+                        _buffered = 0;
+                        ReleaseBufferIfOversized();
+                    }
                     slot.CompleteResult(new FlushResult(isCanceled: false, isCompleted: false));
                 }
                 catch (OperationCanceledException) when (!callerToken.IsCancellationRequested)
@@ -284,6 +328,8 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
 
     private bool TryPrepareCancellation(CancellationToken callerToken, out CancellationToken writeToken)
     {
+        CancellationTokenRegistration oldRegistration = default;
+
         lock (_cancelGate)
         {
             if (_cancelRequested)
@@ -293,18 +339,47 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
                 return false;
             }
 
-            if (_cancelCts.IsCancellationRequested)
+            // Fast path: steady-state reuse of the same caller token on an uncanceled CTS.
+            if (_cancelCts is { IsCancellationRequested: false } activeCts &&
+                callerToken == _registeredToken)
             {
-                _registeredTokenHandle.Dispose();
+                writeToken = activeCts.Token;
+                return true;
+            }
+
+            if (callerToken != _registeredToken || _cancelCts is null || _cancelCts.IsCancellationRequested)
+            {
+                oldRegistration = _registeredTokenHandle;
                 _registeredTokenHandle = default;
                 _registeredToken = default;
-                _cancelCts.Dispose();
+            }
+        }
+
+        // Dispose any prior caller-token registration OUTSIDE _cancelGate so an in-flight
+        // callback can finish before we check whether _cancelCts needs rotation.
+        if (oldRegistration != default)
+        {
+            BeforeDisposeOldRegistrationForTests?.Invoke();
+            oldRegistration.Dispose();
+        }
+
+        lock (_cancelGate)
+        {
+            if (_cancelRequested)
+            {
+                _cancelRequested = false;
+                writeToken = default;
+                return false;
+            }
+
+            if (_cancelCts is null || _cancelCts.IsCancellationRequested)
+            {
+                _cancelCts?.Dispose();
                 _cancelCts = new CancellationTokenSource();
             }
 
             if (callerToken != _registeredToken)
             {
-                _registeredTokenHandle.Dispose();
                 _registeredToken = callerToken;
                 _registeredTokenHandle = callerToken.CanBeCanceled
                     ? callerToken.UnsafeRegister(static state => TryCancel((CancellationTokenSource)state!), _cancelCts)
@@ -318,14 +393,18 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
 
     private async ValueTask<FlushResult> FlushFallbackAsync(
         ReadOnlyMemory<byte> payload,
+        bool clearsBufferedOnSuccess,
         CancellationToken callerToken,
         CancellationToken writeToken)
     {
         try
         {
             await _stream.WriteAsync(payload, writeToken).ConfigureAwait(false);
-            _buffered = 0;
-            ReleaseBufferIfOversized();
+            if (clearsBufferedOnSuccess)
+            {
+                _buffered = 0;
+                ReleaseBufferIfOversized();
+            }
             return new FlushResult(isCanceled: false, isCompleted: false);
         }
         catch (OperationCanceledException) when (!callerToken.IsCancellationRequested)

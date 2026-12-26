@@ -205,11 +205,13 @@ internal static class SharpLinkModuleRpcChannel
             throw new InvalidOperationException("A logical RPC stream can only be enumerated once.");
     }
 
-    private static ValueTask<bool> CanceledMoveNext(OperationCanceledException canceled)
-        => ValueTask.FromCanceled<bool>(
-            canceled.CancellationToken.IsCancellationRequested
-                ? canceled.CancellationToken
-                : new CancellationToken(canceled: true));
+#pragma warning disable CS1998 // Cold cancellation path preserves original OperationCanceledException instance and token.
+    private static async ValueTask<bool> CanceledMoveNext(OperationCanceledException canceled)
+    {
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(canceled).Throw();
+        return false;
+    }
+#pragma warning restore CS1998
 
     private sealed class StaticServerStreamingInvocation<TRequest, TResponse>(
         SharpLinkClient inner, RpcMethodDescriptor method, TRequest request,

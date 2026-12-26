@@ -260,29 +260,36 @@ public sealed class ClientEagerActivityTests
         Ensure(ReferenceEquals(Activity.Current, parentP), "exiting Q must return to P");
         Ensure(telemetry.Stops.Count == 1, "early disposal must stop the RPC Activity exactly once");
 
-        // Case 2: Start single-item stream under P, read item 1, enter Q, then advance to EOF under Q.
+        // Case 2 (N-06): Deterministic synchronous EOF under unrelated Activity Q (no wall-clock delay).
+        // Short-circuiting with a 1-item synchronous IAsyncEnumerable through the real generated proxy
+        // guarantees ObservedStream.MoveNextAsync() hits the synchronous EOF stop path under Q.
+        await using var syncHarness = await InterceptorHarness.CreateAsync(
+            clientInterceptor: new SyncSingleItemStreamClient(),
+            requestTimeout: TimeSpan.FromSeconds(30));
         var eofStream = duplex
-            ? proxy.Service.DuplexBytesAsync(OneInput())
-            : proxy.Service.DownloadBytesAsync(1, 1);
+            ? syncHarness.Service.FailDuplexAsync(Values(), ct)
+            : syncHarness.Service.WaitStreamAsync(ct);
         await using (var eofEnum = eofStream.GetAsyncEnumerator(ct))
         {
-            Ensure(await eofEnum.MoveNextAsync().AsTask().WaitAsync(ct), "single item under P");
+            var firstMove = eofEnum.MoveNextAsync();
+            Ensure(firstMove.IsCompletedSuccessfully && firstMove.Result && eofEnum.Current == 7,
+                "first synchronous item must complete under P");
             Ensure(ReferenceEquals(Activity.Current, parentP), "caller must remain in P after item 1");
-            // Give the transport a brief moment so EOF frame is already buffered (hitting synchronous EOF path).
-            await Task.Delay(20, ct);
 
             using (var unrelatedQ = new Activity("unrelated-Q-eof").SetIdFormat(ActivityIdFormat.W3C).Start())
             {
                 var eofMove = eofEnum.MoveNextAsync();
+                Ensure(eofMove.IsCompletedSuccessfully && !eofMove.Result,
+                    "second MoveNextAsync must deterministically hit the synchronous EOF path");
                 Ensure(ReferenceEquals(Activity.Current, unrelatedQ),
                     "synchronous EOF MoveNextAsync must not overwrite unrelated Activity Q with P");
-                Ensure(!await eofMove.AsTask().WaitAsync(ct), "second MoveNextAsync must reach EOF");
+                Ensure(!await eofMove.AsTask().WaitAsync(ct), "awaited synchronous EOF must return false");
                 Ensure(ReferenceEquals(Activity.Current, unrelatedQ),
                     "awaiting EOF MoveNextAsync must preserve unrelated Activity Q");
             }
         }
         Ensure(ReferenceEquals(Activity.Current, parentP), "exiting Q after EOF must return to P");
-        Ensure(telemetry.Stops.Count == 2, "normal EOF must stop the second RPC Activity exactly once");
+        Ensure(telemetry.Stops.Count == 2, "normal synchronous EOF must stop the second RPC Activity exactly once");
 
         static async IAsyncEnumerable<byte[]> TwoInputs(
             [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken inputCt = default)
@@ -291,12 +298,32 @@ public sealed class ClientEagerActivityTests
             await Task.Delay(TimeSpan.FromSeconds(5), inputCt);
             yield return [2];
         }
+    }
 
-        static async IAsyncEnumerable<byte[]> OneInput()
+    private sealed class SyncSingleItemStreamClient : ISharpLinkClientInterceptor
+    {
+        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
+            SharpLinkClientInvocationContext context,
+            SharpLinkClientInvocationDelegate next)
+            => ValueTask.FromResult(new SharpLinkClientInvocationResult(new SyncSingleItemStream()));
+    }
+
+    private sealed class SyncSingleItemStream : IAsyncEnumerable<int>, IAsyncEnumerator<int>
+    {
+        private int _state;
+        public int Current => 7;
+        public IAsyncEnumerator<int> GetAsyncEnumerator(CancellationToken cancellationToken = default) => this;
+        public ValueTask<bool> MoveNextAsync()
         {
-            yield return [1];
-            await Task.CompletedTask;
+            if (_state == 0)
+            {
+                _state = 1;
+                return ValueTask.FromResult(true);
+            }
+            _state = 2;
+            return ValueTask.FromResult(false);
         }
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     [Test]

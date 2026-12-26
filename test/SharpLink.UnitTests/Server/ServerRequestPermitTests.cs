@@ -577,13 +577,25 @@ public class ServerRequestPermitTests
         finally
         {
             allowFinishDetach.Set();
-            if (releaseTask is not null)
-                await releaseTask;
-            if (disposeTask is not null)
-                await disposeTask;
-            SetServerState(server, 3);
-            await connection.CloseAsync();
-            await connection.ServiceCleanupTask;
+            try
+            {
+                try
+                {
+                    if (releaseTask is not null)
+                        await releaseTask.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                finally
+                {
+                    if (disposeTask is not null)
+                        await disposeTask.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+            }
+            finally
+            {
+                SetServerState(server, 3);
+                await connection.CloseAsync();
+                await connection.ServiceCleanupTask;
+            }
         }
     }
 
