@@ -161,7 +161,7 @@ internal sealed partial class PreAdmissionStreamDispatcher(
                 return ValueTask.CompletedTask;
             }
 
-            IRpcByteBufferWriter owner;
+            IRpcByteBufferWriter? owner = null;
             try
             {
                 owner = buffers.Rent(retainedBytes);
@@ -170,6 +170,8 @@ internal sealed partial class PreAdmissionStreamDispatcher(
             }
             catch
             {
+                if (owner is not null)
+                    buffers.Return(owner);
                 policy.ReleaseBytes(retainedBytes);
                 throw;
             }
@@ -298,7 +300,7 @@ internal sealed partial class PreAdmissionStreamDispatcher(
                 return ValueTask.CompletedTask;
             }
 
-            IRpcByteBufferWriter owner;
+            IRpcByteBufferWriter? owner = null;
             try
             {
                 owner = buffers.Rent(retainedBytes);
@@ -307,6 +309,8 @@ internal sealed partial class PreAdmissionStreamDispatcher(
             }
             catch
             {
+                if (owner is not null)
+                    buffers.Return(owner);
                 policy.ReleaseBytes(retainedBytes);
                 throw;
             }
