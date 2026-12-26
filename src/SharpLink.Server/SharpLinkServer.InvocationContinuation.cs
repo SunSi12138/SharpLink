@@ -49,35 +49,38 @@ internal sealed partial class SharpLinkServer
 
         if (IsDeadlineExceeded(request.RpcDeadline))
         {
-            session.ReturnDecodedPayload(decodedRequestOwner);
-            decodedRequestOwner = null;
-            var exception = ResolveExpiredDispatchError(callState);
-            CompleteFailedRequestStreams(session, requestId, exception);
-            var responseSend = session.SendRpcErrorWithBackpressureAsync(
-                requestId, exception, connection.ConnectionToken);
+            ValueTask responseSend;
+            try
+            {
+                session.ReturnDecodedPayload(decodedRequestOwner);
+                var error = ResolveExpiredDispatchError(callState);
+                session.StreamManager.CompleteRequestStreams(requestId, error.Code, error.Message, error.DetailCode);
+                responseSend = session.SendRpcErrorWithBackpressureAsync(
+                    requestId, error.Code, error.DetailCode, error.Message, connection.ConnectionToken);
+            }
+            catch (Exception failure)
+            {
+                // The response owner must also release the permit when a stream fails to drain.
+                responseSend = ValueTask.FromException(failure);
+            }
             return ReleaseDispatchResourcesAfterResponseAsync(
-                responseSend,
-                callState,
-                requestId,
-                requestCancellationMap,
-                connection,
-                requestOwner);
+                responseSend, callState, requestId, requestCancellationMap, connection, requestOwner);
         }
 
         if (serverLoopToken.IsCancellationRequested)
         {
-            session.ReturnDecodedPayload(decodedRequestOwner);
-            decodedRequestOwner = null;
             var exception = new SharpLinkException(
                 SharpLinkErrorCode.ConnectionClosed,
                 "Connection closed before dispatch.");
-            CompleteFailedRequestStreams(session, requestId, exception);
-            ReleaseDispatchResources(
-                callState,
-                requestId,
-                requestCancellationMap,
-                connection,
-                requestOwner);
+            try
+            {
+                session.ReturnDecodedPayload(decodedRequestOwner);
+                CompleteFailedRequestStreams(session, requestId, exception);
+            }
+            finally
+            {
+                ReleaseDispatchResources(callState, requestId, requestCancellationMap, connection, requestOwner);
+            }
             return ValueTask.FromException(exception);
         }
 
@@ -444,15 +447,17 @@ internal sealed partial class SharpLinkServer
                 if (writer is not null)
                     _runtimeContext.Buffers.Return(writer);
             }
-            responseSend = TryClaimCallCompletion(callState, request.RpcDeadline, serverLoopToken)
-                ? session.SendRpcErrorWithBackpressureAsync(
+            if (!TryClaimCallCompletion(callState, request.RpcDeadline, serverLoopToken))
+                responseSend = TrySendModuleDrainError(callState, session, requestId, connection.ConnectionToken);
+            else if (exception is OperationCanceledException)
+                responseSend = SendServerCancellationAsync(
+                    session, requestId, callState, request.RpcDeadline, connection.ConnectionToken);
+            else
+                responseSend = session.SendRpcErrorWithBackpressureAsync(
                     requestId,
-                    exception is OperationCanceledException
-                        ? MapServerCancellationException(callState, request.RpcDeadline)
-                        : MapServiceException(exception, callContext, connection, request.RpcDeadline,
-                            request.Metadata, session, method, requestId, invokeToken),
-                    connection.ConnectionToken)
-                : TrySendModuleDrainError(callState, session, requestId, connection.ConnectionToken);
+                    MapServiceException(exception, callContext, connection, request.RpcDeadline,
+                        request.Metadata, session, method, requestId, invokeToken),
+                    connection.ConnectionToken);
         }
         catch (Exception failure)
         {

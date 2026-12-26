@@ -77,9 +77,10 @@ public sealed class StreamManagerRequestDrainTests
             ReferenceEquals(original, sibling.Error) && other.CompleteCount == 0 &&
             manager.ActiveStreamCount == 1, "all and only streams from this request receive the same error");
 
-        manager.CompleteRequestStreams(704, SharpLinkErrorCode.ResourceExhausted, message);
+        const ushort detail = SharpLinkErrorDetails.ResourceExhausted.ServerPreAdmissionStreamBytes;
+        manager.CompleteRequestStreams(704, SharpLinkErrorCode.ResourceExhausted, message, detail);
         manager.CompleteRequestStreams(703, SharpLinkErrorCode.ResourceExhausted, message);
-        Ensure(other.Error is SharpLinkException { Code: SharpLinkErrorCode.ResourceExhausted, Message: message } &&
+        Ensure(other.Error is SharpLinkException { Code: SharpLinkErrorCode.ResourceExhausted, DetailCode: detail, Message: message } &&
                !ReferenceEquals(first.Error, other.Error) && manager.ActiveStreamCount == 0 &&
                first.CompleteCount == 1 && sibling.CompleteCount == 1 && other.CompleteCount == 1,
             "the next request receives its own error and a drained request cannot be completed again");

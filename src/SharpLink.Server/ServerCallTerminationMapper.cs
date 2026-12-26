@@ -31,30 +31,39 @@ internal static class ServerCallTerminationMapper
     internal static SharpLinkException CreateServerCancellationException(
         ServerCallCancellationReason? reason,
         bool deadlineExceeded)
+    {
+        var error = GetServerCancellationError(reason, deadlineExceeded);
+        return new SharpLinkException(error.Code, error.DetailCode, error.Message);
+    }
+
+    // Only local consumers (streams, interceptors) need an exception instance.
+    internal static (SharpLinkErrorCode Code, ushort DetailCode, string Message) GetServerCancellationError(
+        ServerCallCancellationReason? reason,
+        bool deadlineExceeded)
         => (reason ?? (deadlineExceeded
             ? ServerCallCancellationReason.DeadlineExceeded
             : ServerCallCancellationReason.RemoteCancel)) switch
         {
-            ServerCallCancellationReason.DeadlineExceeded => new SharpLinkException(
-                SharpLinkErrorCode.DeadlineExceeded,
+            ServerCallCancellationReason.DeadlineExceeded => (
+                SharpLinkErrorCode.DeadlineExceeded, SharpLinkErrorDetails.Unspecified,
                 "Request deadline exceeded."),
-            ServerCallCancellationReason.ServerStopping => new SharpLinkException(
-                SharpLinkErrorCode.Unavailable,
+            ServerCallCancellationReason.ServerStopping => (
+                SharpLinkErrorCode.Unavailable, SharpLinkErrorDetails.Unspecified,
                 "Server is stopping."),
-            ServerCallCancellationReason.ModuleDraining => new SharpLinkException(
-                SharpLinkErrorCode.Unavailable,
+            ServerCallCancellationReason.ModuleDraining => (
+                SharpLinkErrorCode.Unavailable, SharpLinkErrorDetails.Unspecified,
                 "RPC module is draining"),
-            ServerCallCancellationReason.ConnectionClosed => new SharpLinkException(
-                SharpLinkErrorCode.ConnectionClosed,
+            ServerCallCancellationReason.ConnectionClosed => (
+                SharpLinkErrorCode.ConnectionClosed, SharpLinkErrorDetails.Unspecified,
                 "Connection closed."),
-            ServerCallCancellationReason.AdmissionResourceExhausted => new SharpLinkException(
-                SharpLinkErrorCode.ResourceExhausted,
+            ServerCallCancellationReason.AdmissionResourceExhausted => (
+                SharpLinkErrorCode.ResourceExhausted, SharpLinkErrorDetails.Unspecified,
                 "Admission queue retained-byte capacity was exhausted."),
-            ServerCallCancellationReason.PreAdmissionStreamResourceExhausted =>
-                SharpLinkResourceExhaustion.CreateWire(
-                    SharpLinkResourceExhaustion.ServerPreAdmissionStreamBytes,
-                    $"Pre-admission stream retained-byte capacity was exhausted " +
-                    $"({SharpLinkResourceExhaustion.ServerPreAdmissionStreamBytes})."),
-            _ => new SharpLinkException(SharpLinkErrorCode.Cancelled, "Request canceled.")
+            ServerCallCancellationReason.PreAdmissionStreamResourceExhausted => (
+                SharpLinkErrorCode.ResourceExhausted,
+                SharpLinkResourceExhaustion.GetDetailCode(SharpLinkResourceExhaustion.ServerPreAdmissionStreamBytes),
+                "Pre-admission stream retained-byte capacity was exhausted " +
+                $"({SharpLinkResourceExhaustion.ServerPreAdmissionStreamBytes})."),
+            _ => (SharpLinkErrorCode.Cancelled, SharpLinkErrorDetails.Unspecified, "Request canceled.")
         };
 }

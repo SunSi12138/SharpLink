@@ -483,9 +483,9 @@ internal sealed partial class SharpLinkServer
 
                 var rejectionSend = connection.Session.SendRpcErrorWithBackpressureAsync(
                     requestId,
-                    new SharpLinkException(
-                        SharpLinkErrorCode.Unavailable,
-                        "Server is draining."),
+                    SharpLinkErrorCode.Unavailable,
+                    SharpLinkErrorDetails.Unspecified,
+                    "Server is draining.",
                     connection.ConnectionToken);
                 payload = default;
                 if (!TryConsumeCompletedDispatch(rejectionSend))

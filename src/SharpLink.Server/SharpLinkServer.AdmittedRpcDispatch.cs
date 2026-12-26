@@ -33,10 +33,9 @@ internal sealed partial class SharpLinkServer
                 ValueTask responseSend;
                 try
                 {
+                    var error = ResolveExpiredDispatchError(admittedCallState);
                     responseSend = session.SendRpcErrorWithBackpressureAsync(
-                        requestId,
-                        ResolveExpiredDispatchError(admittedCallState),
-                        connection.ConnectionToken);
+                        requestId, error.Code, error.DetailCode, error.Message, connection.ConnectionToken);
                 }
                 finally
                 {
@@ -52,9 +51,9 @@ internal sealed partial class SharpLinkServer
                 {
                     responseSend = session.SendRpcErrorWithBackpressureAsync(
                         requestId,
-                        new SharpLinkException(
-                            SharpLinkErrorCode.Unavailable,
-                            "RPC module is draining"),
+                        SharpLinkErrorCode.Unavailable,
+                        SharpLinkErrorDetails.Unspecified,
+                        "RPC module is draining",
                         connection.ConnectionToken);
                 }
                 finally
@@ -187,10 +186,8 @@ internal sealed partial class SharpLinkServer
                 session.ReturnDecodedPayload(decodedRequestOwner);
                 decodedRequestOwner = null;
                 CompleteFailedRequestStreams(session, requestId, exception);
-                var responseSend = session.SendRpcErrorWithBackpressureAsync(
-                    requestId,
-                    MapServerCancellationException(admittedCallState, request.RpcDeadline),
-                    connection.ConnectionToken);
+                var responseSend = SendServerCancellationAsync(
+                    session, requestId, admittedCallState, request.RpcDeadline, connection.ConnectionToken);
                 return ReleaseDispatchResourcesAfterResponseAsync(
                     responseSend,
                     admittedCallState,
