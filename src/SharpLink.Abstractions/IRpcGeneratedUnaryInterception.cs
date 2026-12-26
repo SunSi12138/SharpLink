@@ -221,14 +221,12 @@ public sealed partial class RpcGeneratedUnaryInterceptors
             }
 
             var pending = terminal.InvokeAsync(request);
-            if (pending.IsCompletedSuccessfully)
+            // The operation may succeed between status reads. Consume the result exactly once,
+            // including for pooled sources and synchronously completed faults.
+            if (pending.IsCompleted)
             {
                 Result = new ValueTask<TResponse>(ApplyResponseOnlyStages(stages, pending.GetAwaiter().GetResult(), context));
                 return;
-            }
-            if (pending.IsCompleted)
-            {
-                pending.GetAwaiter().GetResult();
             }
             Result = AwaitServerResponseOnlyAsync(stages, pending, context);
         }
