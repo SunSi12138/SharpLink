@@ -22,7 +22,7 @@ internal sealed class FrameworkTaskRegistration
 
     internal FrameworkTaskSupervisor Supervisor { get; }
 
-    internal Task Task { get; private set; } = null!;
+    internal Task? Task { get; private set; }
 
     internal string Operation { get; private set; } = null!;
 
@@ -35,7 +35,7 @@ internal sealed class FrameworkTaskRegistration
     internal Action OnCompleted => _onCompleted;
 
     internal void Initialize(
-        Task task,
+        Task? task,
         string operation,
         TaskObservationMode observationMode,
         Func<Exception, bool> shutdownExpectedExceptionClassifier,
@@ -50,7 +50,7 @@ internal sealed class FrameworkTaskRegistration
 
     internal void Clear()
     {
-        Task = null!;
+        Task = null;
         Operation = null!;
         ObservationMode = default;
         ShutdownExpectedExceptionClassifier = null!;
@@ -58,7 +58,7 @@ internal sealed class FrameworkTaskRegistration
     }
 
     private void OnTaskCompleted()
-        => Supervisor.Complete(this, Task);
+        => Supervisor.Complete(this, Task!);
 }
 
 internal sealed record FrameworkTaskDiagnosticSnapshot(
@@ -88,7 +88,7 @@ internal sealed class FrameworkTaskSupervisor
     private const int MaximumRetainedRegistrations = 16;
 
     private readonly Lock _gate = new();
-    private readonly Dictionary<Task, FrameworkTaskRegistration> _active =
+    private readonly Dictionary<object, FrameworkTaskRegistration> _active =
         new(ReferenceEqualityComparer.Instance);
     private readonly List<ExceptionDispatchInfo> _failures = [];
     private readonly Action<string, Exception>? _unexpectedFaultObserver;
@@ -176,6 +176,110 @@ internal sealed class FrameworkTaskSupervisor
             task.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(registration.OnCompleted);
     }
 
+    internal void BeginTrackedOperation(
+        object key,
+        string operation,
+        TaskObservationMode observationMode,
+        Func<Exception, bool> shutdownExpectedExceptionClassifier)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        ArgumentException.ThrowIfNullOrWhiteSpace(operation);
+        ArgumentNullException.ThrowIfNull(shutdownExpectedExceptionClassifier);
+        if (!Enum.IsDefined(observationMode))
+            throw new ArgumentOutOfRangeException(nameof(observationMode));
+
+        lock (_gate)
+        {
+            if (_drainStarted && _active.Count == 0)
+            {
+                _rejectedRegistrations++;
+                throw new InvalidOperationException(
+                    $"Framework task '{operation}' cannot be registered after supervisor drain has completed.");
+            }
+            if (_active.ContainsKey(key))
+            {
+                throw new InvalidOperationException(
+                    $"Framework task '{operation}' is already registered with this supervisor.");
+            }
+
+            FrameworkTaskRegistration registration;
+            if (_registrationPool is { } pooled)
+            {
+                _registrationPool = pooled.NextPooled;
+                pooled.NextPooled = null;
+                _registrationPoolCount--;
+                registration = pooled;
+            }
+            else
+            {
+                registration = new FrameworkTaskRegistration(this);
+            }
+            registration.Initialize(
+                task: null,
+                operation,
+                observationMode,
+                shutdownExpectedExceptionClassifier,
+                ++_nextSequence);
+            _active.Add(key, registration);
+            _totalTracked++;
+            if (_sealed)
+                _lateRegistrations++;
+        }
+    }
+
+    internal void CompleteTrackedOperation(object key, Exception? fault = null)
+    {
+        List<Exception>? unexpected = null;
+        TaskCompletionSource<bool>? drained = null;
+        string operation;
+        lock (_gate)
+        {
+            if (!_active.Remove(key, out var registration))
+                return;
+
+            operation = registration.Operation;
+            if (fault is not null && registration.ObservationMode == TaskObservationMode.FrameworkOwned)
+            {
+                if (fault is AggregateException aggregate)
+                {
+                    foreach (var inner in aggregate.Flatten().InnerExceptions)
+                        RecordFailureLocked(registration, inner, ref unexpected);
+                }
+                else
+                {
+                    RecordFailureLocked(registration, fault, ref unexpected);
+                }
+            }
+
+            if (_sealed && _active.Count == 0)
+                drained = _drainSignal;
+
+            registration.Clear();
+            if (!_sealed && _registrationPoolCount < MaximumRetainedRegistrations)
+            {
+                registration.NextPooled = _registrationPool;
+                _registrationPool = registration;
+                _registrationPoolCount++;
+            }
+        }
+
+        if (unexpected is not null && _unexpectedFaultObserver is not null)
+        {
+            for (var index = 0; index < unexpected.Count; index++)
+            {
+                try
+                {
+                    _unexpectedFaultObserver(operation, unexpected[index]);
+                }
+                catch
+                {
+                    // Diagnostics must never fault the continuation that observes the operation.
+                }
+            }
+        }
+        drained?.TrySetResult(true);
+    }
+
     internal void Seal()
     {
         TaskCompletionSource<bool>? completed = null;
@@ -235,7 +339,7 @@ internal sealed class FrameworkTaskSupervisor
                 operations[index++] = new FrameworkTaskDiagnosticSnapshot(
                     registration.Operation,
                     registration.ObservationMode,
-                    registration.Task.Status);
+                    registration.Task?.Status ?? TaskStatus.Running);
             }
 
             return new FrameworkTaskSupervisorSnapshot(

@@ -44,6 +44,23 @@ public sealed class FrameworkTaskSupervisorTests
         var completed = supervisor.CaptureSnapshot();
         Ensure(completed.IsDrained && completed.ActiveTasks == 0, "drain must publish an empty terminal snapshot");
         Ensure(completed.TotalTracked == 2, "snapshot must preserve the total registration count");
+
+        // Manual non-Task operations must honor the same snapshot, drain, and fault contracts.
+        var manualSupervisor = new FrameworkTaskSupervisor();
+        var manualKey = new object();
+        manualSupervisor.BeginTrackedOperation(
+            manualKey, "manual-producer", TaskObservationMode.FrameworkOwned, static _ => false);
+        var activeManual = manualSupervisor.CaptureSnapshot();
+        Ensure(activeManual.ActiveTasks == 1 && activeManual.Operations.Count == 1 &&
+               activeManual.Operations[0].Operation == "manual-producer" &&
+               activeManual.Operations[0].Status == TaskStatus.Running,
+            "manual operation must appear as running in supervisor snapshot");
+        manualSupervisor.Seal();
+        var manualDrain = manualSupervisor.DrainAsync();
+        Ensure(!manualDrain.IsCompleted, "drain must wait for active manual operation");
+        manualSupervisor.CompleteTrackedOperation(manualKey);
+        await manualDrain;
+        Ensure(manualSupervisor.CaptureSnapshot().IsDrained, "completing manual operation must drain supervisor");
     }
 
     [Test]

@@ -57,7 +57,7 @@ public partial class RpcAnalyzerTests
                }) &&
                CountOccurrences(stub, "__UnaryResultPool<int>.WriteAsync(") == 4 &&
                CountOccurrences(stub, "private static class __UnaryResultPool<TResult>") == 1 &&
-               CountOccurrences(stub, "PoolingAsyncValueTaskMethodBuilder") == 2 &&
+               CountOccurrences(stub, "PoolingAsyncValueTaskMethodBuilder") == 3 &&
                stub.Contains("!typeof(__UnaryResultPool<TResult>).IsCollectible", StringComparison.Ordinal) &&
                stub.Contains("ManualResetValueTaskSourceCore<bool>", StringComparison.Ordinal) &&
                stub.Contains("SlotsPerShard = 8", StringComparison.Ordinal) &&
@@ -77,12 +77,13 @@ public partial class RpcAnalyzerTests
             "use one bounded private result owner per stub/result type, with explicit context and publication/consumption join; preserve collectible fallback");
         var eligibleUploads = dispatchBodies.Where(body =>
             body.ToString().Contains("__AwaitPooledClientStreamResultAsync_", StringComparison.Ordinal)).ToArray();
-        Ensure(eligibleUploads.Length == 1 &&
-               eligibleUploads[0].ToString().Contains("impl.Upload(", StringComparison.Ordinal) &&
-               CountOccurrences(eligibleUploads[0].ToString(), "if (__ClientStreamResultLifetime<int>.Poolable)") == 2 &&
-               CountOccurrences(stub, "__AwaitPooledClientStreamResultAsync_") == 3 &&
+        Ensure(eligibleUploads.Length == 2 &&
+               eligibleUploads.Any(body => body.ToString().Contains("impl.Upload(", StringComparison.Ordinal)) &&
+               eligibleUploads.Any(body => body.ToString().Contains("impl.MultiUpload(", StringComparison.Ordinal)) &&
+               eligibleUploads.All(body => CountOccurrences(body.ToString(), "if (__ClientStreamResultLifetime<int>.Poolable)") == 2) &&
+               CountOccurrences(stub, "__AwaitPooledClientStreamResultAsync_") == 6 &&
                stub.Contains("!typeof(__ClientStreamResultLifetime<TResult>).IsCollectible", StringComparison.Ordinal),
-            "only the pending single-input ValueTask response reuses the compiler box; keep the collectible fallback");
+            "pending client-stream ValueTask responses (single and multi-stream) reuse the compiler box; keep the collectible fallback");
         foreach (var body in eligible)
         {
             var branches = body.DescendantNodes().OfType<IfStatementSyntax>().ToArray();
