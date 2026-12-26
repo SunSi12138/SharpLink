@@ -165,6 +165,7 @@ public partial class SharpLinkServerInvocationTests
         internal Exception? OneWayLogFailure { get; init; }
         internal Exception? OneWayFailure { get; private set; }
         internal Action? OnResourceExhausted { get; init; }
+        internal Action<int, Exception?>? OnLog { get; init; }
 
         public ILogger CreateLogger(string categoryName) => new CaptureLogger(this);
         public void AddProvider(ILoggerProvider provider) { }
@@ -182,6 +183,7 @@ public partial class SharpLinkServerInvocationTests
                 Exception? exception,
                 Func<TState, Exception?, string> formatter)
             {
+                owner.OnLog?.Invoke(eventId.Id, exception);
                 if (eventId.Id == LogEvents.Rpc.OneWayDispatchFailed)
                 {
                     owner.OneWayFailure = exception;
@@ -307,7 +309,8 @@ public partial class SharpLinkServerInvocationTests
             => throw new InvalidOperationException("handler failed synchronously");
     }
 
-    private sealed class SynchronouslyRespondingStub(Func<ValueTask>? completion = null, bool canOmitCallContext = false) : IRpcStub
+    private sealed class SynchronouslyRespondingStub(
+        Func<ValueTask>? completion = null, bool canOmitCallContext = false, bool hasResponsePayload = true) : IRpcStub
     {
         internal const byte ResponseByte = 0x2A;
         public long InterfaceHash => 8;
@@ -315,7 +318,7 @@ public partial class SharpLinkServerInvocationTests
         public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
         {
             method = methodId == 1
-                ? new(new RpcMethodDescriptor(InterfaceHash, methodId, RpcMethodKind.Unary, true, false, false, null)
+                ? new(new RpcMethodDescriptor(InterfaceHash, methodId, RpcMethodKind.Unary, hasResponsePayload, false, false, null)
                 { SupportsCancellation = true }, Execute)
                 { CanOmitCallContext = canOmitCallContext }
                 : default;
@@ -325,7 +328,8 @@ public partial class SharpLinkServerInvocationTests
         private ValueTask Execute(object service, IRpcGeneratedServerBridge bridge, in RpcMethodDescriptor method,
             long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)
         {
-            output!.Write([ResponseByte]);
+            if (hasResponsePayload)
+                output!.Write([ResponseByte]);
             return completion?.Invoke() ?? ValueTask.CompletedTask;
         }
     }
@@ -387,7 +391,7 @@ public partial class SharpLinkServerInvocationTests
         internal ServerDispatchHarness(IRpcStub stub, PipeWriter output, int maxSendQueueBytes,
             TimeProvider? timeProvider = null, ILoggerFactory? loggerFactory = null,
             ISharpLinkCompressionProvider? compression = null,
-            long? maxPreAdmissionStreamBytes = null)
+            long? maxPreAdmissionStreamBytes = null, IRpcExceptionMapper? mapper = null)
         {
             _output = output;
             var builder = SharpLinkServerBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
@@ -401,6 +405,8 @@ public partial class SharpLinkServerInvocationTests
                         options.FlowControl.MaxPreAdmissionStreamBytesPerServer = maxPreAdmissionStreamBytes.Value;
                 })
                 .UseTransport(new IdleListener());
+            if (mapper is not null)
+                builder.UseExceptionMapper(mapper);
             if (timeProvider is not null)
                 builder.UseTimeProvider(timeProvider);
             if (loggerFactory is not null)
