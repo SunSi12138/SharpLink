@@ -12,32 +12,35 @@ public sealed class UnaryCompletionObserverTests
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_activeLogicalInvocations")]
     private static extern ref int LogicalCalls(SharpLinkClient client);
 
-    private static ValueTask<int> Observe(SharpLinkClient client, Task<int> source)
+    // Keep unrelated int RPCs from renting the observer between the two calls.
+    private readonly record struct LeaseResult(int Value);
+
+    private static ValueTask<T> Observe<T>(SharpLinkClient client, Task<T> source)
     {
         Interlocked.Increment(ref LogicalCalls(client));
-        return UnaryCompletionObserver<int>.ObserveLogical(new(source), client, consumeCompleted: true);
+        return UnaryCompletionObserver<T>.ObserveLogical(new(source), client, consumeCompleted: true);
     }
 
     [Test]
     public async Task InvalidConsumptionAndDuplicateRegistrationShouldLeaveTheCurrentObserverIntact()
     {
         await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory());
-        var first = new TaskCompletionSource<int>();
+        var first = new TaskCompletionSource<LeaseResult>();
         var original = Observe(client, first.Task);
         var oldAwaiter = original.GetAwaiter();
         ExpectInvalid(() => oldAwaiter.GetResult());
-        first.SetResult(10);
-        Ensure(await original == 10 && LogicalCalls(client) == 0, "only a completed result retires its observer");
+        first.SetResult(new(10));
+        Ensure((await original).Value == 10 && LogicalCalls(client) == 0, "only a completed result retires its observer");
 
-        var second = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var second = new TaskCompletionSource<LeaseResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         var current = Observe(client, second.Task);
         var currentAwaiter = current.GetAwaiter();
         var completion = current.AsTask();
         ExpectInvalid(() => oldAwaiter.GetResult());
         ExpectInvalid(() => currentAwaiter.UnsafeOnCompleted(static () => { }));
         Ensure(!completion.IsCompleted && LogicalCalls(client) == 1, "invalid access must not release the new call");
-        second.SetResult(20);
-        Ensure(await completion.WaitAsync(TimeSpan.FromSeconds(5)) == 20 && LogicalCalls(client) == 0,
+        second.SetResult(new(20));
+        Ensure((await completion.WaitAsync(TimeSpan.FromSeconds(5))).Value == 20 && LogicalCalls(client) == 0,
             "the sole valid registration still receives the new result");
 
         static void ExpectInvalid(Action action)
@@ -54,27 +57,27 @@ public sealed class UnaryCompletionObserverTests
         await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory());
         using var live = new CancellationTokenSource();
         foreach (var token in new[] { default, live.Token, new CancellationToken(canceled: true) })
-        foreach (var suspend in new[] { false, true })
-        {
-            var failure = new OperationCanceledException(token);
-            var source = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-            if (!suspend)
-                source.SetException(failure);
-            var invocation = Observe(client, source.Task);
-            if (suspend)
-                source.SetException(failure);
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            while (!invocation.IsCompleted)
-                await Task.Delay(1, timeout.Token);
-            Ensure(invocation.IsCanceled && LogicalCalls(client) == 0,
-                "cancellation and logical release must be published before consumption");
-            try
+            foreach (var suspend in new[] { false, true })
             {
-                await invocation;
-                throw new Exception("expected original cancellation");
+                var failure = new OperationCanceledException(token);
+                var source = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+                if (!suspend)
+                    source.SetException(failure);
+                var invocation = Observe(client, source.Task);
+                if (suspend)
+                    source.SetException(failure);
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                while (!invocation.IsCompleted)
+                    await Task.Delay(1, timeout.Token);
+                Ensure(invocation.IsCanceled && LogicalCalls(client) == 0,
+                    "cancellation and logical release must be published before consumption");
+                try
+                {
+                    await invocation;
+                    throw new Exception("expected original cancellation");
+                }
+                catch (OperationCanceledException actual) when (ReferenceEquals(actual, failure)) { }
             }
-            catch (OperationCanceledException actual) when (ReferenceEquals(actual, failure)) { }
-        }
     }
 
     [Test]
@@ -94,7 +97,8 @@ public sealed class UnaryCompletionObserverTests
         ambient.Value = "caller";
         var result = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, site).AsTask();
         ambient.Value = "outside";
-        var first = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
+        var first = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request)
+            .WaitAsync(TimeSpan.FromSeconds(5));
         await InjectErrorAsync(transport, first, SharpLinkErrorCode.Unavailable);
         var second = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request)
             .WaitAsync(TimeSpan.FromSeconds(5));
@@ -124,6 +128,7 @@ public sealed class UnaryCompletionObserverTests
             builder => ConfigureRetry(builder, RetryOptions(2, TimeSpan.Zero)));
         await client.ConnectAsync();
         var site = await ClientInvokerTestHelper.PrepareAsync(client, transport);
+        var ambient = new AsyncLocal<string?> { Value = "caller" };
         var counted = 0;
         var stopped = 0;
         using var listener = new ActivityListener
@@ -148,13 +153,16 @@ public sealed class UnaryCompletionObserverTests
         };
         meter.SetMeasurementEventCallback<long>((_, _, _, _) =>
         {
+            ambient.Value = "attempt";
             if (Interlocked.Increment(ref counted) == 1)
                 ActivitySource.AddActivityListener(listener);
         });
         meter.Start();
 
         var result = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, site).AsTask();
-        var request = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
+        Ensure(ambient.Value == "caller", "synchronous meter callbacks must not mutate the caller context");
+        var request = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request)
+            .WaitAsync(TimeSpan.FromSeconds(5));
         await transport.Connection.InjectInt32ResponseAsync(unchecked((long)request.RequestId), 12);
         Ensure(await result.WaitAsync(TimeSpan.FromSeconds(5)) == 12, "first attempt response");
         Ensure(counted == 1 && stopped == 1, "the first attempt is counted and traced once");
