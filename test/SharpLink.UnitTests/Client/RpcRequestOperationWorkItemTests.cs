@@ -132,6 +132,62 @@ public sealed class RpcRequestOperationWorkItemTests
     }
 
     [Test]
+    public async Task DuplicateRegistrationShouldPreserveFirstWaiterUntilConsumptionAndAllowReuse()
+    {
+        foreach (var completeFirst in new[] { false, true })
+        {
+            var returned = 0;
+            var op = new RpcRequestOperation<int>(_ => Interlocked.Increment(ref returned));
+            short token = 0;
+            foreach (var flags in new[] { ValueTaskSourceOnCompletedFlags.None, ValueTaskSourceOnCompletedFlags.FlowExecutionContext })
+            {
+                if (completeFirst)
+                    op.CompleteResponse(null);
+
+                var state = new object();
+                var invoked = 0;
+                var observed = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                op.OnCompleted(value =>
+                {
+                    Interlocked.Increment(ref invoked);
+                    observed.TrySetResult(value);
+                }, state, token, flags);
+
+                RejectDuplicateRegistrations(op, token);
+                if (!completeFirst)
+                    op.CompleteResponse(null);
+
+                var actual = await observed.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                // Execute has cleared the callback fields but this version is still claimed.
+                RejectDuplicateRegistrations(op, token);
+                if (!ReferenceEquals(actual, state) || Volatile.Read(ref invoked) != 1 ||
+                    op.GetResult(token) != 0 || Volatile.Read(ref returned) != token + 1)
+                    throw new InvalidOperationException("First waiter lost its state or was not completed exactly once.");
+
+                // A stale registration cannot reserve the next rental before its real waiter.
+                RejectDuplicateRegistrations(op, token);
+                token++;
+            }
+        }
+    }
+
+    private static void RejectDuplicateRegistrations(RpcRequestOperation<int> op, short token)
+    {
+        foreach (var flags in new[] { ValueTaskSourceOnCompletedFlags.None, ValueTaskSourceOnCompletedFlags.FlowExecutionContext })
+        {
+            try
+            {
+                op.OnCompleted(static _ => { }, null, token, flags);
+            }
+            catch (InvalidOperationException)
+            {
+                continue;
+            }
+            throw new InvalidOperationException($"Accepted a duplicate or stale {flags} continuation.");
+        }
+    }
+
+    [Test]
     public async Task ConcurrentCompletionAndUnsafeRegistrationShouldDispatchOnceOffCompletionThread()
     {
         // Race 1: OnCompleted pauses before CAS -> CompleteResponse finishes -> OnCompleted resumes and queues once.
@@ -183,6 +239,8 @@ public sealed class RpcRequestOperationWorkItemTests
                 if (!enteredBeforeCas.Wait(TimeSpan.FromSeconds(5)))
                     throw new TimeoutException("Registrar did not reach pre-CAS barrier.");
 
+                op.BeforeUnsafeRegisterCasForTests = null;
+                RejectDuplicateRegistrations(op, 0);
                 op.CompleteResponse(null);
             }
             finally
@@ -253,6 +311,7 @@ public sealed class RpcRequestOperationWorkItemTests
                     contIsTp = Thread.CurrentThread.IsThreadPoolThread;
                     done.TrySetResult(awaiter.GetResult());
                 });
+                RejectDuplicateRegistrations(op, 0);
             }
             finally
             {

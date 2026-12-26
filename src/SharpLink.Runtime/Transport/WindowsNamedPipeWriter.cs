@@ -127,11 +127,13 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
         CancellationToken writeToken)
     {
         BeforeSubmitWriteForTests?.Invoke();
-        if (cancellationToken.IsCancellationRequested)
-            return ValueTask.FromCanceled<FlushResult>(cancellationToken);
-        if (writeToken.IsCancellationRequested)
+        if (cancellationToken.IsCancellationRequested || writeToken.IsCancellationRequested)
         {
+            // A concurrent CancelPendingFlush belongs to this prepared write even when
+            // caller cancellation wins. Never forward it to the next write or completion.
             TakeCancelRequested();
+            if (cancellationToken.IsCancellationRequested)
+                return ValueTask.FromCanceled<FlushResult>(cancellationToken);
             return new ValueTask<FlushResult>(new FlushResult(isCanceled: true, isCompleted: false));
         }
 
@@ -199,7 +201,14 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
         try
         {
             if (exception is null && !_completed && _buffered > 0)
-                await FlushAsync().ConfigureAwait(false);
+            {
+                // Like Complete(), drain an advanced tail despite an idle cancellation.
+                // Once submitted, a canceled stream write may have made partial progress.
+                TakeCancelRequested();
+                var result = await FlushAsync().ConfigureAwait(false);
+                if (result.IsCanceled)
+                    throw new OperationCanceledException("The final pipe write was canceled.");
+            }
         }
         finally
         {
@@ -267,21 +276,16 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
                 try
                 {
                     await _stream.WriteAsync(payload, writeToken).ConfigureAwait(false);
-                    if (clearsBuffered)
-                    {
-                        _buffered = 0;
-                        ReleaseBufferIfOversized();
-                    }
+                    FinishSuccessfulWrite(clearsBuffered);
                     slot.CompleteResult(new FlushResult(isCanceled: false, isCompleted: false));
                 }
-                catch (OperationCanceledException) when (!callerToken.IsCancellationRequested)
+                catch (OperationCanceledException error)
                 {
                     TakeCancelRequested();
-                    slot.CompleteResult(new FlushResult(isCanceled: true, isCompleted: false));
-                }
-                catch (OperationCanceledException error) when (callerToken.IsCancellationRequested)
-                {
-                    slot.CompleteException(new OperationCanceledException(error.Message, error, callerToken));
+                    if (callerToken.IsCancellationRequested)
+                        slot.CompleteException(new OperationCanceledException(error.Message, error, callerToken));
+                    else
+                        slot.CompleteResult(new FlushResult(isCanceled: true, isCompleted: false));
                 }
                 catch (Exception error)
                 {
@@ -400,22 +404,27 @@ internal sealed class WindowsNamedPipeWriter : PipeWriter
         try
         {
             await _stream.WriteAsync(payload, writeToken).ConfigureAwait(false);
-            if (clearsBufferedOnSuccess)
-            {
-                _buffered = 0;
-                ReleaseBufferIfOversized();
-            }
+            FinishSuccessfulWrite(clearsBufferedOnSuccess);
             return new FlushResult(isCanceled: false, isCompleted: false);
         }
-        catch (OperationCanceledException) when (!callerToken.IsCancellationRequested)
+        catch (OperationCanceledException error)
         {
             TakeCancelRequested();
+            if (callerToken.IsCancellationRequested)
+                throw new OperationCanceledException(error.Message, error, callerToken);
             return new FlushResult(isCanceled: true, isCompleted: false);
         }
-        catch (OperationCanceledException error) when (callerToken.IsCancellationRequested)
-        {
-            throw new OperationCanceledException(error.Message, error, callerToken);
-        }
+    }
+
+    private void FinishSuccessfulWrite(bool clearsBuffered)
+    {
+        if (clearsBuffered)
+            _buffered = 0;
+        // A direct write can follow GetMemory(largeHint) and Advance(0).
+        ReleaseBufferIfOversized();
+        // The stream may have finished successfully despite a concurrent cancellation.
+        if (Volatile.Read(ref _cancelRequested))
+            TakeCancelRequested();
     }
 
     private void ReleaseBufferIfOversized()

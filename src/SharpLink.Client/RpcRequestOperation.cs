@@ -26,6 +26,8 @@ internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperatio
     private Action<object?>? _continuation;
     private object? _continuationState;
     private int _dispatchState;
+    // A short version is available once per rental. The claimed sentinel cannot alias a version.
+    private int _availableContinuationToken;
     private IRpcCodec<T>? _codec;
     private T? _response;
     private bool _hasResponsePayload;
@@ -89,11 +91,11 @@ internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperatio
     public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
     public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
     {
-        if (token != _core.Version || continuation is null)
-        {
-            _core.OnCompleted(continuation!, state, token, flags);
-            return;
-        }
+        ArgumentNullException.ThrowIfNull(continuation);
+        // Claim both registration paths before publishing any state. Keep the claim even
+        // after dispatch, until GetResult resets the core for the next consumer.
+        if (Interlocked.CompareExchange(ref _availableContinuationToken, int.MinValue, token) != token)
+            throw new InvalidOperationException("Invalid operation token or duplicate continuation.");
 
         if (flags != ValueTaskSourceOnCompletedFlags.None)
         {
@@ -132,8 +134,6 @@ internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperatio
             }
         }
 
-        _continuation = null;
-        _continuationState = null;
         throw new InvalidOperationException("Multiple continuations cannot be registered on the same operation.");
     }
 
@@ -283,6 +283,7 @@ internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperatio
         // process-wide generic pool. A continuation can close over request types
         // from a collectible AssemblyLoadContext even when T itself is static.
         _core.Reset();
+        Volatile.Write(ref _availableContinuationToken, _core.Version);
         _returnAction(this);
     }
 
