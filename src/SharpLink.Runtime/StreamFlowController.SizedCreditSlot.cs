@@ -89,7 +89,7 @@ internal sealed partial class StreamFlowController
         }
     }
 
-    private sealed class SizedCreditWaiter(StreamFlowController owner) : CreditWaiter(owner), IValueTaskSource
+    private sealed class SizedCreditWaiter(StreamFlowController owner) : CreditWaiter(owner), IValueTaskSource, IValueTaskSource<bool>
     {
         private const int Published = 1;
         private const int Consumed = 2;
@@ -99,7 +99,7 @@ internal sealed partial class StreamFlowController
         private bool _reuseRejected;
         internal SendState? Direction { get; private set; }
         internal long DirectionLease { get; private set; }
-        internal bool MayReuse => !Volatile.Read(ref _reuseRejected);
+        internal bool MayReuse => _source.Version != -1 && !Volatile.Read(ref _reuseRejected);
         internal bool CanDisplaceAfterConsumption => (Volatile.Read(ref _settlement) & Consumed) != 0 && MayReuse;
         internal bool DetachedForConsumedHandoff { get; private set; }
 
@@ -120,6 +120,7 @@ internal sealed partial class StreamFlowController
         }
         internal void ResetForIdle() => _source.Reset();
         protected override ValueTask Completion => new(this, _source.Version);
+        protected override ValueTask<bool> CompletionResult => new(this, _source.Version);
         protected override void RejectReuse() => Volatile.Write(ref _reuseRejected, true);
 
         public override void Complete(Exception? rejection)
@@ -139,7 +140,10 @@ internal sealed partial class StreamFlowController
         {
             RejectReuse();
             RetireRegistration();
-            _source.SetException(new TaskCanceledException(null, null, cancellationToken));
+            if (ReturnFalseOnCancel)
+                _source.SetResult(false);
+            else
+                _source.SetException(new TaskCanceledException(null, null, cancellationToken));
             Finish(Published);
         }
 
@@ -156,17 +160,22 @@ internal sealed partial class StreamFlowController
         void IValueTaskSource.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
             => _source.OnCompleted(continuation, state, token, flags);
 
-        void IValueTaskSource.GetResult(short token)
+        void IValueTaskSource.GetResult(short token) => Consume(token);
+
+        ValueTaskSourceStatus IValueTaskSource<bool>.GetStatus(short token) => _source.GetStatus(token);
+        void IValueTaskSource<bool>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => _source.OnCompleted(continuation, state, token, flags);
+
+        bool IValueTaskSource<bool>.GetResult(short token) => Consume(token);
+
+        private bool Consume(short token)
         {
-            try { _source.GetResult(token); }
-            catch
-            {
-                // A stale token or a premature read is not consumption of this lease.
-                if (_source.Version == token && _source.GetStatus(token) != ValueTaskSourceStatus.Pending)
-                    Finish(Consumed);
-                throw;
-            }
-            Finish(Consumed);
+            // A stale or premature read must never retire the current lease,
+            // even if publication races with the rejected read.
+            if (_source.GetStatus(token) == ValueTaskSourceStatus.Pending)
+                throw new InvalidOperationException("Send credit is still pending.");
+            try { return _source.GetResult(token); }
+            finally { Finish(Consumed); }
         }
     }
 }

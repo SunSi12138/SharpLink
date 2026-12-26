@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
@@ -221,7 +223,13 @@ internal sealed partial class SharpLinkServer
                         requestOwner);
                 }
                 if (invokeTask != ValueTask.CompletedTask)
+                {
+                    if (TryExtractCompletedFault(ref invokeTask, out var syncFault))
+                        return CompleteSyncInvocationFailure(
+                            syncFault!, session, requestId, callState, requestCancellationMap,
+                            connection, callContext, request, method, invokeToken, serverLoopToken, requestOwner);
                     invokeTask.GetAwaiter().GetResult();
+                }
                 if (callContext is SharpLinkServerInvocationContext
                     {
                         Status: SharpLinkInvocationStatus.Pending
@@ -394,6 +402,15 @@ internal sealed partial class SharpLinkServer
                         invokeToken,
                         requestOwner);
                 }
+                if (TryExtractCompletedFault(ref invokeTask, out var syncFault))
+                {
+                    CompleteDeferredServerMetrics(ref invocationHandoff.DeferredMetrics, syncFault);
+                    callState?.CompleteDeferredMetrics(syncFault!);
+                    ownsWriter = false;
+                    return CompleteSyncInvocationFailure(
+                        syncFault!, session, requestId, callState, requestCancellationMap,
+                        connection, responseCallContext, request, method, invokeToken, serverLoopToken, requestOwner, writer);
+                }
                 invokeTask.GetAwaiter().GetResult();
             }
             CompleteDeferredServerMetrics(ref invocationHandoff.DeferredMetrics);
@@ -512,5 +529,72 @@ internal sealed partial class SharpLinkServer
                 connection,
                 requestOwner);
         }
+    }
+
+    private static bool TryExtractCompletedFault(ref ValueTask task, out Exception? exception)
+    {
+        if (task.IsFaulted)
+        {
+            // AsTask consumes a source-backed receipt. Even an unexpected
+            // non-faulted conversion must be consumed through the replacement.
+            var faultTask = task.AsTask();
+            task = new ValueTask(faultTask);
+            if (faultTask.Exception is { InnerException: { } inner })
+            {
+                exception = inner;
+                return true;
+            }
+        }
+        exception = null;
+        return false;
+    }
+
+    private ValueTask CompleteSyncInvocationFailure(
+        Exception exception, RpcSession session, long requestId, ServerCallCancellationState? callState,
+        StripedLongMap<ServerCallCancellationState> requestCancellationMap, ServerConnectionState connection,
+        SharpLinkCallContextSnapshot? callContext, ServerRequestEnvelope request, RpcMethodDescriptor method,
+        CancellationToken invokeToken, CancellationToken serverLoopToken, ServerDispatchPermit requestOwner,
+        IRpcByteBufferWriter? writer = null)
+    {
+        try { CompleteFailedRequestStreams(session, requestId, exception); }
+        finally
+        {
+            if (writer is not null)
+                _runtimeContext.Buffers.Return(writer);
+        }
+        var responseSend = TryClaimCallCompletion(callState, request.RpcDeadline, serverLoopToken)
+            ? session.SendRpcErrorWithBackpressureAsync(
+                requestId,
+                exception is OperationCanceledException
+                    ? MapServerCancellationException(callState, request.RpcDeadline)
+                    : MapServiceException(exception, callContext, connection, request.RpcDeadline,
+                        request.Metadata, session, method, requestId, invokeToken),
+                connection.ConnectionToken)
+            : TrySendModuleDrainError(callState, session, requestId, connection.ConnectionToken);
+        return ReleaseDispatchResourcesAfterResponseAsync(
+            responseSend, callState, requestId, requestCancellationMap, connection, requestOwner);
+    }
+
+    internal static ValueTask FinishGeneratedInputInvocationAsync(
+        ValueTask invocation, ServerGeneratedBridge inputOwner, long requestId)
+        // Only default carries no source. A completed source must still be
+        // consumed before the inputs can be closed, including on success.
+        => invocation == ValueTask.CompletedTask
+            ? inputOwner.FinishGeneratedInputsAsync(requestId)
+            : AwaitInvocationAndFinishInputsAsync(invocation, inputOwner, requestId);
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private static async ValueTask AwaitInvocationAndFinishInputsAsync(
+        ValueTask invocation, ServerGeneratedBridge inputOwner, long requestId)
+    {
+        try { await invocation.ConfigureAwait(false); }
+        catch (Exception failure)
+        {
+            try { await inputOwner.FinishGeneratedInputsAsync(requestId).ConfigureAwait(false); }
+            catch (Exception cleanup) { throw new AggregateException(failure, cleanup); }
+            throw;
+        }
+
+        await inputOwner.FinishGeneratedInputsAsync(requestId).ConfigureAwait(false);
     }
 }

@@ -432,68 +432,60 @@ internal sealed class ClientConnection :
             var sizedCreditMode = RpcSession.ClientSizedCreditMode<T>.ForSerialGeneratedProducer(
                 poolPendingSizedCredit && exactSizeCodec is not null);
 
-            // Enumerator disposal belongs to production, not to cleanup after
-            // the successful wire terminal. A peer can answer as soon as it
-            // receives clean EOF; disposal failure must reach the error path
-            // before that frame is committed.
+            // Disposal belongs to production. The peer can answer as soon as it
+            // receives clean EOF, so finish disposal before committing that frame.
             await using (var enumerator = stream.GetAsyncEnumerator(cancellationToken))
             {
-                while (true)
+                while (!cancellationToken.IsCancellationRequested)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
                     if (!PendingCalls.TryAcceptProducerProgress(requestId, deadline))
                         throw new SharpLinkException(
                             SharpLinkErrorCode.DeadlineExceeded,
                             "RPC deadline exceeded during client stream production.");
-
-                    if (!await enumerator.MoveNextAsync().ConfigureAwait(false))
+                    if (!await enumerator.MoveNextAsync().ConfigureAwait(false) || cancellationToken.IsCancellationRequested)
                         break;
 
                     await Session.SendClientStreamChunkAsync(
                         requestId, streamId, enumerator.Current, codec, exactSizeCodec,
-                        deadline, _timeProvider, cancellationToken, sizedCreditMode).ConfigureAwait(false);
+                        deadline, _timeProvider, cancellationToken, sizedCreditMode,
+                        returnOnCancel: true).ConfigureAwait(false);
                 }
             }
 
-            // Disposal may itself suspend across the original deadline or
-            // another terminal claim. Recheck before publishing clean EOF.
+            // A credit wait can report cancellation without throwing. Notify the
+            // producer once, after disposal, and retain its cancellation as the terminal.
             cancellationToken.ThrowIfCancellationRequested();
             if (!PendingCalls.TryAcceptProducerProgress(requestId, deadline))
                 throw new SharpLinkException(
                     SharpLinkErrorCode.DeadlineExceeded,
                     "RPC deadline exceeded before client stream completion.");
-            Session.SendClientStreamComplete(
-                requestId,
-                streamId,
-                deadline,
-                _timeProvider,
-                cancellationToken);
+            Session.SendClientStreamComplete(requestId, streamId, deadline, _timeProvider, cancellationToken);
         }
         catch (Exception exception)
         {
+            // The same protocol error must reach local credit waiters even
+            // when publishing StreamComplete is no longer possible.
+            var protocolError = exception as SharpLinkException ?? new SharpLinkException(
+                SharpLinkErrorCode.Internal, "Internal client stream error.", exception);
+            var notified = false;
             try
             {
-                var protocolError = exception as SharpLinkException ?? new SharpLinkException(
-                    SharpLinkErrorCode.Internal,
-                    "Internal client stream error.",
-                    exception);
-                Session.SendClientStreamError(
-                    requestId,
-                    streamId,
-                    protocolError,
-                    deadline,
-                    _timeProvider,
-                    cancellationToken);
+                if (!cancellationToken.IsCancellationRequested && Session.IsConnected &&
+                    PendingCalls.Contains(requestId) && !deadline.IsExpired(_timeProvider))
+                {
+                    Session.SendClientStreamError(requestId, streamId, protocolError, deadline, _timeProvider, cancellationToken);
+                    notified = true;
+                }
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            catch
             {
+                // A secondary notification failure, including a custom clock
+                // throwing during arbitration, must not replace the producer fault.
             }
-            catch (SharpLinkException sendException) when (sendException.Code is
-                SharpLinkErrorCode.DeadlineExceeded or
-                SharpLinkErrorCode.ConnectionClosed or
-                SharpLinkErrorCode.ResourceExhausted or
-                SharpLinkErrorCode.Unavailable)
+            finally
             {
+                if (!notified)
+                    Session.CompleteSendStream(requestId, streamId, protocolError);
             }
             throw;
         }

@@ -182,6 +182,94 @@ public class ClientStreamProducerDeadlineTests
         await VerifyPublishedDisposalTerminalAsync(PendingCallCompletionReason.ConnectionClosed);
     }
 
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task FailedErrorNotificationPreservesTheProducerFaultAndRetiresCredit(bool cancelProducer)
+    {
+        var clock = new NotificationClock();
+        await using var owner = ClientBuilderTestHelper.Build(
+            new TestClientTransportFactory(), builder => builder.UseTimeProvider(clock));
+        var runtime = (SharpLinkRuntimeContext)owner.RuntimeContext;
+        var input = new Pipe();
+        var output = new Pipe();
+        await using var session = RpcSessionTestFixture.CreateSessionOverTestTransport(
+            "producer-notification-failure", input.Reader, output.Writer,
+            RpcSessionTestFixture.ClientOptions(runtime), completeHandshake: false);
+        RpcSessionTestFixture.CompleteHandshake(session, ProtocolV2Capabilities.FlowControl,
+            streamReceiveWindowBytes: 64, connectionReceiveWindowBytes: 64);
+        using var connectionCancellation = new CancellationTokenSource();
+        await using var connection = new ClientConnection(
+            owner, session, connectionCancellation, maxPendingCalls: 8, runtime);
+        var flow = ((RpcSessionProtocolState)typeof(RpcSession).GetField("_protocolState",
+            BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(session)!).FlowController!;
+        var codec = runtime.Codecs.GetCodec<int>();
+        var operation = connection.PendingCalls.Rent(codec, PendingCallKind.ClientStreaming,
+            RpcDeadline.Create(TimeSpan.FromMinutes(1), clock), CancellationToken.None,
+            out var requestId, hasResponsePayload: true, responseNullable: false);
+        var outcome = operation.AsValueTask().AsTask();
+        var producer = new GatedDisposalStream(emitItem: true);
+        using var producerCancellation = CancellationTokenSource.CreateLinkedTokenSource(
+            connection.PendingCalls.GetProducerCancellationToken(requestId));
+        var send = connection.SendClientStreamAsync(requestId, 1, producer, codec, producerCancellation.Token);
+        try
+        {
+            await producer.DisposalEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var before = await FlushAndReadDisposalFramesAsync(session, output);
+            Ensure(before.Count == 1 && before[0].Type == ProtocolV2FrameType.StreamData,
+                "data must own actual flow credit before disposal fails");
+            var waiter = flow.AcquireSendCreditAsync(requestId, 1, 64, CancellationToken.None).AsTask();
+            Ensure(!waiter.IsCompleted, "a second sender must be waiting on the same stream");
+            Exception error = cancelProducer
+                ? new SharpLinkException(SharpLinkErrorCode.Unavailable, "original protocol failure")
+                : new InvalidOperationException("original disposal failure");
+            if (cancelProducer)
+                producerCancellation.Cancel();
+            else
+                clock.Fail = true;
+            producer.Release.SetException(error);
+            var failure = await CaptureDisposalFailureAsync(send);
+            clock.Fail = false;
+            var rejection = await CaptureDisposalFailureAsync(waiter);
+            Ensure(ReferenceEquals(failure, error) && clock.Failures == (cancelProducer ? 0 : 1) &&
+                flow.ActiveSendStreamCount == 0 && flow.PendingSendCreditWaiterCount == 0,
+                "notification failure must preserve disposal failure and retire the direction");
+            Ensure(cancelProducer
+                ? ReferenceEquals(rejection, error)
+                : rejection is SharpLinkException { Code: SharpLinkErrorCode.Internal } &&
+                    ReferenceEquals(rejection.InnerException, error),
+                "same-stream credit waiters must receive the protocol failure even without a wire error");
+            var after = await FlushAndReadDisposalFramesAsync(session, output);
+            Ensure(after.Count == 0, "a failed notification cannot publish another terminal");
+            session.ApplyWindowUpdate(requestId, new ProtocolV2WindowUpdate(1, checked((uint)(64 - flow.SendConnectionCredit))));
+            Ensure(flow.SendConnectionCredit == 64 && flow.RetainedSendStreamCount == 0,
+                "delivered credit must drain after notification failure");
+        }
+        finally
+        {
+            clock.Fail = false;
+            producer.Release.TrySetResult();
+            _ = await CaptureDisposalFailureAsync(send);
+            connection.PendingCalls.TryComplete(requestId, PendingCallCompletionReason.ConsumerAbandoned);
+            _ = await CaptureDisposalFailureAsync(outcome);
+            await output.Reader.CompleteAsync();
+            await input.Writer.CompleteAsync();
+        }
+    }
+
+    private sealed class NotificationClock : TimeProvider
+    {
+        internal volatile bool Fail;
+        internal int Failures;
+        public override long GetTimestamp()
+        {
+            if (!Fail)
+                return base.GetTimestamp();
+            Interlocked.Increment(ref Failures);
+            throw new InvalidOperationException("notification clock failure");
+        }
+    }
+
     private static async Task VerifyDisposalBeforeTerminalAsync(bool fault, bool expire)
     {
         var clock = new ManualTimeProvider();
