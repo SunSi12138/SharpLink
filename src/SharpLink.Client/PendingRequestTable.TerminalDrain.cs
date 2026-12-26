@@ -17,7 +17,7 @@ internal sealed partial class PendingRequestTable
     }
 
     // Only transport-terminal paths use this fallback. Normal response/cancel/deadline races
-    // retain their authoritative clock sample and existing completion implementation.
+    // retain their authoritative clock sample before entering the shared drain.
     private bool TryTakeTransportFailure(ref PendingCall? slot, long? expectedId, out PendingCall? call,
         out bool deadlineExpired, ref List<Exception>? failures)
     {
@@ -64,8 +64,14 @@ internal sealed partial class PendingRequestTable
     private void CompleteTransportFailureCall(PendingCall call, PendingCallCompletionReason reason,
         Exception? exception, ref List<Exception>? failures)
     {
-        try { call.DisposeCancellationRegistration(); }
-        catch (Exception failure) { (failures ??= []).Add(failure); }
+        var emptyPayload = ReadOnlySequence<byte>.Empty;
+        DrainTakenCall(call, reason, exception, ref emptyPayload, ref failures);
+    }
+
+    private void DrainTakenCall(PendingCall call, PendingCallCompletionReason reason, Exception? exception,
+        ref ReadOnlySequence<byte> payload, ref List<Exception>? failures, IBuiltinWireRetryObserver? retry = null)
+    {
+        var reusable = call.DisposeCancellationRegistration(ref failures);
         try
         {
             var producerFailure = call.CancelProducer(reason);
@@ -77,21 +83,52 @@ internal sealed partial class PendingRequestTable
         }
         catch (Exception failure) { (failures ??= []).Add(failure); }
 
+        // Decode before reporting the attempt so a malformed response is never reported as a success.
+        var publishResponse = reason is
+            PendingCallCompletionReason.Response or PendingCallCompletionReason.LocalStreamComplete;
+        if (publishResponse && call.Operation is { } responseOperation)
+        {
+            exception = responseOperation.TryDeserializeResponse(ref payload);
+            if (exception is not null)
+                reason = PendingCallCompletionReason.RemoteError;
+        }
         exception ??= CreateCompletionException(call, reason);
         var completion = new PendingCallCompletion(call.Id, call.Kind, reason, call.Dispatcher, exception, call.RequestPublished);
         // AttemptOutcomeState can fail while sampling elapsed time before its policy catch.
         // An observer owns diagnostics, not permission to strand an already-removed operation.
         try { call.CompletionObserver?.OnPendingCallCompleted(in completion); }
         catch (Exception failure) { (failures ??= []).Add(failure); }
+
+        if (retry is not null)
+        {
+            // Admission observes the wire error. Only a reported retry wakes the loop with a default result.
+            try
+            {
+                retry.MarkReportedWireRetry();
+                publishResponse = true;
+                exception = null;
+            }
+            catch (Exception failure)
+            {
+                (failures ??= []).Add(failure);
+                exception ??= failure;
+            }
+        }
+
+        // Post can run the consumer inline and then throw. Never retry publication or touch the
+        // operation again, but still notify the connection (including any Cancel owed to the peer).
         try
         {
-            call.Operation?.SetError(exception ?? new SharpLinkException(SharpLinkErrorCode.Internal,
-                "A pending request completed without a result."));
+            if (publishResponse)
+                call.Operation?.CompleteResponse(exception);
+            else
+                call.Operation?.SetError(exception ?? new SharpLinkException(SharpLinkErrorCode.Internal,
+                    "A pending request completed without a result."));
         }
         catch (Exception failure) { (failures ??= []).Add(failure); }
         try { _owner.OnPendingCallCompleted(in completion); }
         catch (Exception failure) { (failures ??= []).Add(failure); }
-        try { call.ReturnCompleted(); }
+        try { call.ReturnCompleted(reusable); }
         catch (Exception failure) { (failures ??= []).Add(failure); }
         try { ReleaseSlot(); }
         catch (Exception failure) { (failures ??= []).Add(failure); }

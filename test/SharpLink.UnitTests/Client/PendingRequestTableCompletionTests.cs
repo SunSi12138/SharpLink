@@ -1,0 +1,419 @@
+using System.Buffers.Binary;
+using System.IO.Pipelines;
+using System.Reflection;
+using SharpLink.Client;
+using SharpLink.UnitTests.Runtime;
+
+namespace SharpLink.UnitTests.Client;
+
+public sealed class PendingRequestTableCompletionTests
+{
+    [Test]
+    public async Task PublishedUnaryCancellationShouldSendCancelWhenPostThrowsAfterConsumption()
+    {
+        await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory());
+        var context = (SharpLinkRuntimeContext)client.RuntimeContext;
+        var input = new Pipe();
+        var output = new Pipe();
+        await using var session = RpcSessionTestFixture.CreateSessionOverTestTransport("pending-post",
+            input.Reader, output.Writer, RpcSessionTestFixture.ClientOptions(context), completeHandshake: false);
+        RpcSessionTestFixture.CompleteHandshake(session, ProtocolV2Capabilities.CancellationReason);
+        using var lifetime = new CancellationTokenSource();
+        await using var connection = new ClientConnection(client, session, lifetime, 1, context);
+        var table = connection.PendingCalls;
+        using var cancellation = new CancellationTokenSource();
+        var operation = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, default, cancellation.Token, out var id);
+        var writer = session.RentFrameWriter();
+        using (writer.BeginPacketScope(ProtocolV2FrameType.Request,
+            ProtocolV2FrameFlags.HasReturn | ProtocolV2FrameFlags.Cancellable, (ulong)id))
+        {
+            var prefix = writer.GetSpan(ProtocolV2Constants.RequestPrefixBytes);
+            BinaryPrimitives.WriteInt64LittleEndian(prefix, 1);
+            BinaryPrimitives.WriteInt64LittleEndian(prefix[8..], 1);
+            writer.Advance(ProtocolV2Constants.RequestPrefixBytes);
+        }
+        var frame = session.PrepareOutboundFrame(writer, default);
+        if (!table.TryPublishRequest(id, session, frame, false, default, table, out _, out var rejection))
+        {
+            if (rejection is null)
+                context.Buffers.Return(frame);
+            throw new InvalidOperationException("The request was not published.", rejection);
+        }
+
+        var consumer = new ThrowAfterPostContext(operation);
+        try
+        {
+            cancellation.Cancel(throwOnFirstException: true);
+            throw new InvalidOperationException("Lost the original Post failure.");
+        }
+        catch (Exception error) when (ReferenceEquals(error, consumer.Failure)) { }
+
+        if (consumer.Calls != 1 || consumer.Error is not OperationCanceledException cancelled ||
+            cancelled.CancellationToken != cancellation.Token || table.Count != 0 || connection.ActiveCallCount != 0)
+            throw new InvalidOperationException("The caller and the pending slot must each finish once.");
+
+        // The Request is always present. Inspect the flushed bytes without waiting for a missing Cancel.
+        await session.FlushSendQueueAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        if (!output.Reader.TryRead(out var read))
+            throw new InvalidOperationException("The published Request was not flushed.");
+        var remaining = read.Buffer;
+        var valid = ProtocolV2FrameParser.TryReadFrame(ref remaining, context.Protocol, out var request, out _) &&
+            request.Type == ProtocolV2FrameType.Request && request.RequestId == (ulong)id &&
+            ProtocolV2FrameParser.TryReadFrame(ref remaining, context.Protocol, out var cancel, out var payload) &&
+            cancel.Type == ProtocolV2FrameType.Cancel && cancel.RequestId == (ulong)id &&
+            ProtocolV2PayloadCodec.ReadCancelReason(payload) == ProtocolV2CancelReason.UserCancellation &&
+            remaining.IsEmpty;
+        output.Reader.AdvanceTo(read.Buffer.End);
+        await input.Writer.CompleteAsync();
+        await output.Reader.CompleteAsync();
+        if (!valid)
+            throw new InvalidOperationException("Expected one published Request followed by its user Cancel.");
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public void ResponseShouldFinishEveryOwnerDespiteCallbackFailures(bool wireRetry)
+    {
+        var owner = new FailingOwner();
+        using var table = PendingRequestTableTestFixture.Create(1, owner);
+        var operation = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, default, default, out var id, owner);
+        var consumer = new ThrowAfterPostContext(operation);
+        try
+        {
+            if (wireRetry)
+            {
+                var writer = new ArrayBufferWriter<byte>();
+                ProtocolV2PayloadCodec.WriteError(writer, SharpLinkErrorCode.Unavailable, 0, "retry", 128, out _);
+                table.DispatchWireUnavailable(id, new ReadOnlySequence<byte>(writer.WrittenMemory), default, 128);
+            }
+            else
+            {
+                var payload = new ReadOnlySequence<byte>(BitConverter.GetBytes(42));
+                table.Dispatch(id, ref payload);
+            }
+            throw new InvalidOperationException("Lost terminal callback failures.");
+        }
+        catch (AggregateException errors)
+        {
+            if (errors.InnerExceptions is not [var observer, var post, var completion, var release, var idle] ||
+                observer != owner.ObserverFailure || post != consumer.Failure || completion != owner.OwnerFailure ||
+                release != owner.ReleaseFailure || idle != owner.IdleFailure)
+                throw new InvalidOperationException("Expected every original failure in completion order.", errors);
+        }
+        if (consumer.Calls != 1 || consumer.Error is not null || consumer.Result != (wireRetry ? 0 : 42) ||
+            owner.Retries != (wireRetry ? 1 : 0) || owner.References != 0 || table.ActiveCount != 0 || table.Count != 0)
+            throw new InvalidOperationException("Failed callbacks lost a result or stranded an owner.");
+    }
+
+    [Test]
+    public void DeadlineScanShouldReportThrowingPostAndRearmLaterRequests()
+    {
+        var clock = new ManualTimeProvider();
+        var owner = new RecordingOwner();
+        using var table = PendingRequestTableTestFixture.Create(4, owner, timeProvider: clock);
+        var now = RpcDeadline.Create(TimeSpan.FromSeconds(1), clock);
+        var later = RpcDeadline.Create(TimeSpan.FromSeconds(3), clock);
+        var first = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, now, default, out _);
+        var consumer = new ThrowAfterPostContext(first);
+        var second = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, now, default, out _);
+        var third = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, later, default, out _);
+
+        // Only this thread drives the timer. A failing Post must not escape a real timer callback.
+        clock.Advance(TimeSpan.FromSeconds(1));
+        if (consumer.Calls != 1 || consumer.Error is not SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded } ||
+            owner.Failures is not [var failure] || failure != consumer.Failure || owner.Completed != 2 ||
+            table.ActiveCount != 1 || third.AsValueTask().IsCompleted || !clock.HasActiveTimerAt(later.Timestamp))
+            throw new InvalidOperationException("A throwing notification interrupted the remaining deadline scan.");
+        ExpectDeadline(second);
+        clock.Advance(TimeSpan.FromSeconds(2));
+        ExpectDeadline(third);
+        if (owner.Completed != 3 || table.ActiveCount != 0 || table.Count != 0)
+            throw new InvalidOperationException("The later request lost its deadline.");
+    }
+
+    [Test]
+    public void DeadlineScanShouldPreserveClockFailureAndRetryUnclaimedSlot()
+    {
+        var clock = new FailingClock();
+        var owner = new RecordingOwner();
+        using var table = PendingRequestTableTestFixture.Create(2, owner, timeProvider: clock);
+        var deadline = RpcDeadline.Create(TimeSpan.FromSeconds(1), clock);
+        var first = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, deadline, default, out var id);
+        var second = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, deadline, default, out _);
+        clock.FailOnSample = 1;
+        try
+        {
+            clock.TimerClock.Advance(TimeSpan.FromSeconds(1));
+            throw new InvalidOperationException("Lost the application's clock failure.");
+        }
+        catch (Exception error) when (ReferenceEquals(error, clock.Failure)) { }
+
+        if (!table.Contains(id) || owner.Completed != 1 || owner.Failures.Count != 0 ||
+            !clock.TimerClock.HasActiveTimerAt(deadline.Timestamp))
+            throw new InvalidOperationException("A failed sample must leave the request live and retryable.");
+        ExpectDeadline(second);
+        clock.TimerClock.Advance(TimeSpan.Zero);
+        ExpectDeadline(first);
+        if (owner.Completed != 2 || table.ActiveCount != 0)
+            throw new InvalidOperationException("The unclaimed request never expired.");
+    }
+
+    [Test]
+    public void DeadlineScanShouldKeepEarlierWakeupWhenClockFailsDuringComparison()
+    {
+        var clock = new FailingClock();
+        var owner = new RecordingOwner();
+        using var table = PendingRequestTableTestFixture.Create(4, owner, timeProvider: clock);
+        var first = RpcDeadline.Create(TimeSpan.FromSeconds(1), clock);
+        var far = RpcDeadline.Create(TimeSpan.FromSeconds(100), clock);
+        var near = RpcDeadline.Create(TimeSpan.FromSeconds(2), clock);
+        var trigger = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, first, default, out _);
+        var last = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, far, default, out _);
+        var next = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, near, default, out _);
+
+        // Scan the inline 1s request (hint and claim), 100s (hint and arm), then 2s
+        // (hint and comparison). Fail only the comparison with the already armed 100s timer.
+        clock.FailOnSample = 6;
+        try
+        {
+            clock.TimerClock.Advance(TimeSpan.FromSeconds(1));
+            throw new InvalidOperationException("Lost the clock failure during deadline comparison.");
+        }
+        catch (Exception error) when (ReferenceEquals(error, clock.Failure)) { }
+
+        ExpectDeadline(trigger);
+        if (owner.Completed != 1 || owner.Failures.Count != 0 || table.ActiveCount != 2 ||
+            !clock.TimerClock.HasActiveTimerAt(near.Timestamp))
+            throw new InvalidOperationException("The 100s timer displaced the earlier 2s wake-up.");
+        clock.TimerClock.Advance(TimeSpan.FromSeconds(1));
+        ExpectDeadline(next);
+        if (last.AsValueTask().IsCompleted || !clock.TimerClock.HasActiveTimerAt(far.Timestamp))
+            throw new InvalidOperationException("The 100s request lost its independent deadline.");
+        clock.TimerClock.Advance(TimeSpan.FromSeconds(98));
+        ExpectDeadline(last);
+        if (owner.Completed != 3 || table.ActiveCount != 0 || table.Count != 0)
+            throw new InvalidOperationException("The deadline scan lost a request.");
+    }
+
+    [Test]
+    public void DeadlineScanShouldLeaveRegisteringCallLiveWhenItsWaitWouldBeInterrupted()
+    {
+        var clock = new ManualTimeProvider();
+        var owner = new RecordingOwner();
+        using var table = PendingRequestTableTestFixture.Create(1, owner, timeProvider: clock);
+        var deadline = RpcDeadline.Create(TimeSpan.FromSeconds(1), clock);
+        // An early completion leaves the old one-shot timer armed for the next registration.
+        var first = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, deadline, default, out var firstId);
+        table.TryComplete(firstId, PendingCallCompletionReason.DeadlineExceeded);
+        ExpectDeadline(first);
+
+        Exception? scanFailure = null;
+        var scanner = new Thread(() =>
+        {
+            try { clock.Advance(TimeSpan.FromSeconds(1)); }
+            catch (Exception error) { scanFailure = error; }
+        })
+        { IsBackground = true };
+        var timeout = TimeSpan.FromSeconds(5);
+        var returnedDuringRegistration = false;
+        owner.Registering = () =>
+        {
+            // Hold MarkRegistered until the scan returns. If it removes the slot and
+            // waits for this thread, interrupt that wait while registration is still paused.
+            scanner.Start();
+            if (SpinWait.SpinUntil(() => !scanner.IsAlive || table.Count == 0, timeout) && scanner.IsAlive)
+                scanner.Interrupt();
+            returnedDuringRegistration = scanner.Join(timeout);
+        };
+        var next = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, deadline, default, out var id, owner);
+        if (!returnedDuringRegistration)
+        {
+            scanner.Join(timeout);
+            throw new TimeoutException("The deadline scan waited for registration.");
+        }
+        if (!table.Contains(id) || table.ActiveCount != 1 || scanFailure is not null ||
+            !clock.HasActiveTimerAt(deadline.Timestamp))
+            throw new InvalidOperationException("The scan stranded an in-progress registration.", scanFailure);
+
+        clock.Advance(TimeSpan.Zero);
+        ExpectDeadline(next);
+        if (owner.Completed != 2 || owner.Observed != 1 || owner.References != 0 ||
+            table.ActiveCount != 0 || table.Count != 0)
+            throw new InvalidOperationException("The registered call did not expire exactly once.");
+    }
+
+    private static void ExpectDeadline(RpcRequestOperation<int> operation)
+    {
+        var result = operation.AsValueTask();
+        if (!result.IsCompleted)
+            throw new InvalidOperationException("Expected an already completed request.");
+        try { _ = result.GetAwaiter().GetResult(); }
+        catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.DeadlineExceeded) { return; }
+        throw new InvalidOperationException("Expected deadline expiry.");
+    }
+
+    [Test]
+    [NotInParallel]
+    public void InterruptedCancellationDisposalMustQuarantineThePendingCall()
+    {
+        using var cancellation = new CancellationTokenSource();
+        using var table = PendingRequestTableTestFixture.Create(1);
+        var observer = new RecordingOwner();
+        Exception? workerFailure = null;
+        CancellationTokenRegistration registration = default;
+        var worker = new Thread(() =>
+        {
+            try
+            {
+                var operation = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, default, default, out var id, observer);
+                var original = PendingRequestTableTestFixture.CaptureSinglePendingCall(table);
+                // Install a real registration whose callback cannot exit until this worker finishes.
+                // Its Dispose must wait just as it would for a preempted table cancellation callback.
+                original.GetType().GetField("_cancellationRegistration", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .SetValue(original, registration);
+                Thread.CurrentThread.Interrupt();
+                try
+                {
+                    table.TryComplete(id, PendingCallCompletionReason.DeadlineExceeded);
+                    throw new InvalidOperationException("Expected the registration wait to be interrupted.");
+                }
+                catch (ThreadInterruptedException) { }
+
+                ExpectDeadline(operation);
+                if (observer.References != 0 || observer.Observed != 1 || table.ActiveCount != 0)
+                    throw new InvalidOperationException("Quarantine leaked an observer or a capacity reservation.");
+
+                var next = table.Rent<int>(out var nextId);
+                var reused = ReferenceEquals(original, PendingRequestTableTestFixture.CaptureSinglePendingCall(table));
+                table.TryComplete(nextId, PendingCallCompletionReason.DeadlineExceeded);
+                ExpectDeadline(next);
+                if (reused)
+                    throw new InvalidOperationException("Reused an entry while its cancellation callback was running.");
+            }
+            catch (Exception error) { workerFailure = error; }
+        })
+        { IsBackground = true };
+
+        var timeout = TimeSpan.FromSeconds(5);
+        var timedOut = false;
+        registration = cancellation.Token.UnsafeRegister(_ =>
+        {
+            worker.Start();
+            timedOut = !worker.Join(timeout);
+        }, null);
+        cancellation.Cancel();
+        registration.Dispose();
+        if (timedOut)
+        {
+            worker.Join(timeout);
+            throw new TimeoutException("The isolated registration wait was not interrupted.");
+        }
+        if (workerFailure is not null)
+            throw new InvalidOperationException("Failed the cancellation registration lifetime check.", workerFailure);
+    }
+
+    private sealed class FailingClock : TimeProvider
+    {
+        internal readonly ManualTimeProvider TimerClock = new();
+        internal readonly Exception Failure = new InvalidOperationException("Clock read failed.");
+        internal int FailOnSample;
+        public override long TimestampFrequency => TimerClock.TimestampFrequency;
+        public override long GetTimestamp()
+        {
+            if (FailOnSample > 0 && --FailOnSample == 0)
+                throw Failure;
+            return TimerClock.GetTimestamp();
+        }
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+            => TimerClock.CreateTimer(callback, state, dueTime, period);
+    }
+
+    private sealed class RecordingOwner : IPendingCallOwner, IPendingCallCompletionObserver, IPendingCallObserverLifetime
+    {
+        internal readonly List<Exception> Failures = [];
+        internal int Completed;
+        internal int References;
+        internal int Observed;
+        internal Action? Registering;
+
+        public void OnPendingCallRegistered() => Registering?.Invoke();
+        public void OnProducerCancellationCallbackFailed(Exception exception) { }
+        public void OnDeadlineCompletionFailed(Exception exception)
+        {
+            Failures.Add(exception);
+            throw new InvalidOperationException("Diagnostics must not interrupt the timer.");
+        }
+
+        public void OnResponseObserved() { }
+        public void RetainPendingCall() => References++;
+        public void ReleasePendingCall() => References--;
+        void IPendingCallCompletionObserver.OnPendingCallCompleted(in PendingCallCompletion completion) => Observed++;
+        void IPendingCallOwner.OnPendingCallCompleted(in PendingCallCompletion completion) => Completed++;
+    }
+
+    private sealed class ThrowAfterPostContext : SynchronizationContext
+    {
+        private readonly int _thread = Environment.CurrentManagedThreadId;
+        internal readonly Exception Failure = new InvalidOperationException("Post failed after consumption.");
+        internal int Calls;
+        internal int Result;
+        internal Exception? Error;
+
+        internal ThrowAfterPostContext(RpcRequestOperation<int> operation)
+        {
+            var awaiter = operation.AsValueTask().GetAwaiter();
+            var previous = Current;
+            try
+            {
+                SetSynchronizationContext(this);
+                awaiter.UnsafeOnCompleted(() =>
+                {
+                    Calls++;
+                    try { Result = awaiter.GetResult(); }
+                    catch (Exception error) { Error = error; }
+                });
+            }
+            finally { SetSynchronizationContext(previous); }
+        }
+
+        public override void Post(SendOrPostCallback callback, object? state)
+        {
+            callback(state);
+            // Never throw on a background worker if dispatch ceases to be synchronous.
+            if (Environment.CurrentManagedThreadId == _thread)
+                throw Failure;
+        }
+    }
+
+    private sealed class FailingOwner : IPendingCallOwner, IPendingCallCompletionObserver,
+        IPendingCallObserverLifetime, IBuiltinWireRetryObserver
+    {
+        internal readonly Exception ObserverFailure = new InvalidOperationException("observer");
+        internal readonly Exception OwnerFailure = new InvalidOperationException("owner");
+        internal readonly Exception ReleaseFailure = new InvalidOperationException("release");
+        internal readonly Exception IdleFailure = new InvalidOperationException("idle");
+        internal int References;
+        internal int Retries;
+
+        public bool WireRetryIsArmed => true;
+        public bool RequiresRemoteException => false;
+        public void MarkReportedWireRetry() => Retries++;
+        public void OnResponseObserved() { }
+        public void OnPendingCallRegistered() { }
+        public void OnProducerCancellationCallbackFailed(Exception exception) { }
+        public void RetainPendingCall() => References++;
+        public void ReleasePendingCall()
+        {
+            References--;
+            throw ReleaseFailure;
+        }
+
+        void IPendingCallCompletionObserver.OnPendingCallCompleted(in PendingCallCompletion completion)
+            => throw ObserverFailure;
+        void IPendingCallOwner.OnPendingCallCompleted(in PendingCallCompletion completion)
+            => throw OwnerFailure;
+        public void OnPendingCallCapacityIdle() => throw IdleFailure;
+    }
+}

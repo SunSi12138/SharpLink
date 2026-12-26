@@ -342,14 +342,30 @@ partial class PendingRequestTable
             return call;
         }
 
-        public void DisposeCancellationRegistration() => _cancellationRegistration.Dispose();
+        public bool DisposeCancellationRegistration(ref List<Exception>? failures)
+        {
+            try
+            {
+                _cancellationRegistration.Dispose();
+                return true;
+            }
+            catch (Exception failure)
+            {
+                // Dispose can be interrupted while the callback still owns this object.
+                // It must never see a different rental's table or request ID.
+                (failures ??= []).Add(failure);
+                return false;
+            }
+        }
+
+        public bool IsRegistered => Volatile.Read(ref _registered) != 0;
 
         public void MarkRegistered() => Volatile.Write(ref _registered, 1);
 
         public void WaitUntilRegistered()
         {
             var spinner = new SpinWait();
-            while (Volatile.Read(ref _registered) == 0)
+            while (!IsRegistered)
                 spinner.SpinOnce();
         }
 
@@ -362,24 +378,16 @@ partial class PendingRequestTable
 
         public void ReturnUnused()
         {
-            _cancellationRegistration.Dispose();
-            InputProducer?.Release();
-            ReturnCore();
+            List<Exception>? failures = null;
+            var reusable = DisposeCancellationRegistration(ref failures);
+            try { InputProducer?.Release(); }
+            catch (Exception failure) { (failures ??= []).Add(failure); }
+            try { ReturnCompleted(reusable); }
+            catch (Exception failure) { (failures ??= []).Add(failure); }
+            ThrowTerminalCleanupFailures(failures);
         }
 
-        public void ReturnCompleted() => ReturnCore();
-
-        public void ReleaseObserverAfterFailedCompletion()
-        {
-            // The incomplete pending entry stays out of its pool, but it no longer owns the observer.
-            if (_completionObserver is IPendingCallObserverLifetime observer)
-            {
-                _completionObserver = null;
-                observer.ReleasePendingCall();
-            }
-        }
-
-        private void ReturnCore()
+        public void ReturnCompleted(bool reusable)
         {
             var observer = _completionObserver as IPendingCallObserverLifetime;
             _table = null;
@@ -394,6 +402,8 @@ partial class PendingRequestTable
             _cancellationRegistration = default;
             Volatile.Write(ref _registered, 0);
             observer?.ReleasePendingCall();
+            if (!reusable)
+                return;
 
             var home = Environment.CurrentManagedThreadId & ShardMask;
             var local = Shards[home];
