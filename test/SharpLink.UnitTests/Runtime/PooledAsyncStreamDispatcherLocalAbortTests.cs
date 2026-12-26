@@ -42,6 +42,56 @@ public class PooledAsyncStreamDispatcherLocalAbortTests
     }
 
     [Test]
+    public async Task DeadlineDuringDispatchShouldLeaveTheRouteToTheDrain()
+    {
+        const long requestId = 76;
+        var dispatcher = PooledAsyncStreamDispatcher<int>.Rent(default, Int32Codec.Instance);
+        await using var enumerator = dispatcher.GetAsyncEnumerator();
+        var registration = dispatcher.RetainForRegistration();
+        var localAbort = (IStreamLocalAbortDispatcher)dispatcher;
+        var deadline = new SharpLinkException(SharpLinkErrorCode.DeadlineExceeded, "test deadline");
+        var credited = 0;
+        var terminals = 0;
+        Task? drain = null;
+        StreamManager? manager = null;
+        manager = new StreamManager(
+            new RuntimeConcurrencyOptions(),
+            (id, stream, _) =>
+            {
+                // Acceptance runs inside the dispatch lease, before decoding.
+                localAbort.CompleteLocalAbort(deadline);
+                Ensure(!dispatcher.TryCloseAbortedRegistration(),
+                    "registration must not unregister a route with an acquired dispatch");
+                drain = manager!.CompleteStreamAfterDispatchesAsync(id, stream, deadline).AsTask();
+                Ensure(!drain.IsCompleted && terminals == 0, "the dispatch still owns receive credit");
+            },
+            (_, _, bytes) => credited += bytes,
+            (_, _) =>
+            {
+                Ensure(credited == sizeof(int), "the last dispatch must return credit before the terminal");
+                terminals++;
+            });
+        try
+        {
+            manager.Register(requestId, 0, dispatcher);
+            await manager.DispatchChunkAsync(requestId, 0, Encode(17));
+            await (drain ?? throw new Exception("dispatch was not admitted")).WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(manager.ActiveStreamCount == 0 && terminals == 1, "drain must retire the route");
+        }
+        finally
+        {
+            manager.Unregister(requestId, 0);
+            localAbort.RetireLocalAbortBuffer();
+            dispatcher.ReleaseRegistrationRetention(registration);
+        }
+
+        Ensure(manager.ActiveStreamCount == 0 && terminals == 1 && credited == sizeof(int),
+            "a repeated unregister and buffer retirement must not duplicate the terminal or the credit");
+        var failure = await CaptureFailureAsync(enumerator.MoveNextAsync().AsTask()).WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(ReferenceEquals(failure, deadline), "the original deadline must preempt the acquired item");
+    }
+
+    [Test]
     public async Task ConsumerDeliveryGateShouldClaimDeadlineBeforeBufferedItemPublishes()
     {
         PooledAsyncStreamDispatcher<int>.ClearPoolForTests();

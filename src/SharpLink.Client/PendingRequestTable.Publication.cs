@@ -70,7 +70,9 @@ partial class PendingRequestTable
             if (!ReferenceEquals(Volatile.Read(ref slot), current) || current.Id != id)
                 return false;
 
-            if (current.Deadline.IsExpired(_timeProvider))
+            if (!TrySampleDeadline(ref slot, current, id, out var expired))
+                return false;
+            if (expired)
             {
                 // The deadline boundary and the admission have to be decided together. Relying on
                 // the scheduler callback here would let a late callback publish a Request whose
