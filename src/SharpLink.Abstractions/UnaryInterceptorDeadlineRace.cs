@@ -1,4 +1,3 @@
-using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Threading.Tasks.Sources;
 
@@ -32,7 +31,7 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
         RunContinuationsAsynchronously = true,
     };
     private ITimer? _timer;
-    private Exception? _failure;
+    private ExceptionDispatchInfo? _failure;
     private Action<object?>? _directContinuation;
     private object? _directContinuationState;
     private bool _sourceCompleted;
@@ -55,10 +54,11 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
     // consumption never needs a Task bridge or a boxed response. Only the
     // matching closed receipt can be rented again, and only after its source
     // and timer have both released the previous lease.
-    internal sealed class Receipt<T> : UnaryInterceptorDeadlineRace, IValueTaskSource<T>
+    internal sealed class Receipt<T> : UnaryInterceptorDeadlineRace, IUnaryResultSource<T>, IUnaryInputObserver<T>
     {
         private Action? _sourceContinuation;
-        private ConfiguredValueTaskAwaitable<T>.ConfiguredValueTaskAwaiter _source;
+        private ValueTask<T> _source;
+        private UnaryFailureInput<T> _failedInput;
         private T _result = default!;
         private IDeadlineClaimSink? _deadlineSink;
         private CancellationToken _cancellationToken;
@@ -81,7 +81,7 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
             lock (_gate)
             {
                 _leaseVersion = unchecked(_leaseVersion + 1);
-                _source = invocation.ConfigureAwait(false).GetAwaiter();
+                _source = invocation;
                 _deadline = deadline;
                 _directContinuation = null;
                 _directContinuationState = null;
@@ -103,7 +103,7 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
             // Register the sole source observer before arming the timer, just as the
             // previous AsTask bridge did. A source may complete during registration.
             // Do not hold the gate while invoking its potentially user-defined code.
-            var source = _source;
+            var source = _source.ConfigureAwait(false).GetAwaiter();
             if (source.IsCompleted)
                 OnSourceCompleted();
             else
@@ -199,16 +199,28 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
             }
         }
 
+        void IUnaryInputObserver<T>.BindFailure(Action callback, IUnaryResultSource<T> source, short token)
+        {
+            if (ReferenceEquals(callback, _sourceContinuation))
+                _failedInput.Bind(_source, source, token);
+        }
+
         private void OnSourceCompleted()
         {
-            // Only this callback may consume/clear the original awaiter. In
+            // Only this callback may consume/clear the original input. In
             // particular Dispose after a timeout must leave it intact.
             var source = _source;
             _source = default;
             T result = default!;
-            Exception? failure = null;
-            try { result = source.GetResult(); }
-            catch (Exception exception) { failure = exception; }
+            ExceptionDispatchInfo? failure = null;
+            try
+            {
+                if (_failedInput.IsBound)
+                    failure = _failedInput.Consume();
+                else
+                    result = source.GetAwaiter().GetResult();
+            }
+            catch (Exception exception) { failure = ExceptionDispatchInfo.Capture(exception); }
 
             lock (_gate)
             {
@@ -219,6 +231,10 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
                 _result = result;
                 _failure = failure;
                 _sourceCompleted = true;
+                // A timer may already have queued the direct callback. Its state
+                // is detached under this same gate before the callback runs.
+                if (failure is not null && _directContinuationState is not null)
+                    UnaryFailureInput<T>.Offer(_directContinuationState, this, _readiness.Version);
                 PublishReadinessUnderGate();
             }
             // This gate is the source callback's last owner access. A successful
@@ -227,22 +243,29 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
 
         internal bool TryClaim(out T result, bool canReuse = true)
         {
-            Exception? failure;
+            if (!TryClaim(out result, canReuse, out var failure))
+                return false;
+            if (failure is not null)
+                failure.Throw();
+            return true;
+        }
+
+        private bool TryClaim(out T result, bool canReuse, out ExceptionDispatchInfo? failure)
+        {
             lock (_gate)
             {
                 if (!_sourceCompleted || _deadline.IsExpired(_timeProvider))
                 {
                     result = default!;
+                    failure = null;
                     return false;
                 }
 
                 result = _result;
                 failure = _failure;
                 _successfulClaim = canReuse && failure is null;
+                return true;
             }
-            if (failure is not null)
-                ExceptionDispatchInfo.Throw(failure);
-            return true;
         }
 
         protected override void ClearResult()
@@ -261,7 +284,7 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
                     return ValueTaskSourceStatus.Pending;
                 if (_deadline.IsExpired(_timeProvider))
                     return ValueTaskSourceStatus.Faulted;
-                if (_canceled || _failure is OperationCanceledException)
+                if (_canceled || _failure?.SourceException is OperationCanceledException)
                     return ValueTaskSourceStatus.Canceled;
                 return _failure is null ? ValueTaskSourceStatus.Succeeded : ValueTaskSourceStatus.Faulted;
             }
@@ -283,6 +306,8 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
                     return;
                 }
 
+                if (_failure is not null)
+                    UnaryFailureInput<T>.Offer(state, this, token);
                 _directContinuation = continuation;
                 _directContinuationState = state;
                 queueNow = _ready;
@@ -292,7 +317,15 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
                 ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: true);
         }
 
-        T IValueTaskSource<T>.GetResult(short token)
+        T IValueTaskSource<T>.GetResult(short token) => Consume(token, false, out _);
+
+        ExceptionDispatchInfo IUnaryResultSource<T>.ConsumeFailure(short token)
+        {
+            _ = Consume(token, true, out var failure);
+            return failure ?? throw new InvalidOperationException("No Unary failure to consume.");
+        }
+
+        private T Consume(short token, bool forwardFailure, out ExceptionDispatchInfo? failure)
         {
             CancellationTokenRegistration registration;
             IDeadlineClaimSink? deadlineSink;
@@ -318,8 +351,12 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
             var detached = registration == default || registration.Unregister();
             try
             {
-                if (TryClaim(out var response, detached))
+                if (TryClaim(out var response, detached, out failure))
+                {
+                    if (!forwardFailure && failure is not null)
+                        failure.Throw();
                     return response;
+                }
                 if (hasDeadline && (_deadline.IsExpired(_timeProvider) || !cancellationToken.IsCancellationRequested))
                 {
                     deadlineSink?.TryClaimDeadline();

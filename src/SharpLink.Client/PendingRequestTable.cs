@@ -64,6 +64,7 @@ internal interface IBuiltinWireRetryObserver
     bool WireRetryIsArmed { get; }
     bool RequiresRemoteException { get; }
     void MarkReportedWireRetry();
+    bool TryRecordTerminal(SharpLinkException error) => false;
 }
 
 /// <summary>Optionally keeps an observer alive until its pending entry releases it.</summary>
@@ -423,6 +424,12 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
             decodedError.Code,
             decodedError.DetailCode,
             decodedError.Message);
+        if (call.Kind == PendingCallKind.Unary && call.Operation is not null &&
+            call.CompletionObserver is IBuiltinWireRetryObserver observer && observer.TryRecordTerminal(exception))
+        {
+            CompleteTakenCall(call, PendingCallCompletionReason.RemoteError, exception, ref emptyPayload, observer);
+            return true;
+        }
         CompleteTakenCall(
             call,
             PendingCallCompletionReason.RemoteError,

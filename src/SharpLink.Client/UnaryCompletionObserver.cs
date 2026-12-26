@@ -1,11 +1,17 @@
+using System.Runtime.ExceptionServices;
 using System.Threading.Tasks.Sources;
 
 namespace SharpLink.Client;
 
 // Only closed, non-collectible shapes may enter this cross-thread pool.
+internal interface IUnaryRetryFailure
+{
+    void SetTerminalError(SharpLinkException error);
+}
+
 internal interface IUnaryCompletion<T>
 {
-    ValueTask<T> Complete(ValueTask<T> invocation);
+    ValueTask<T> Complete(ValueTask<T> invocation, IUnaryRetryFailure? relay);
 }
 
 internal readonly struct UnaryCompletionObserver<T>(SharpLinkTelemetry.CallScope scope) : IUnaryCompletion<T>
@@ -44,7 +50,13 @@ internal readonly struct UnaryCompletionObserver<T>(SharpLinkTelemetry.CallScope
         finally { logicalOwner.ReleaseDirectLogicalInvocation(); }
     }
 
-    public ValueTask<T> Complete(ValueTask<T> invocation)
+    internal void CompleteFailure(Exception failure)
+    {
+        var observed = scope;
+        observed.Complete(failure);
+    }
+
+    public ValueTask<T> Complete(ValueTask<T> invocation, IUnaryRetryFailure? relay = null)
     {
         var observed = scope;
         T response;
@@ -61,7 +73,7 @@ internal readonly struct UnaryCompletionObserver<T>(SharpLinkTelemetry.CallScope
 
 // One private observer consumes both the first operation and any retry loop. Release the
 // logical invocation at publication even when the public result is never consumed.
-internal sealed class UnaryCompletionSource<T, TCompletion> : IValueTaskSource<T>
+internal sealed class UnaryCompletionSource<T, TCompletion> : IUnaryResultSource<T>, IUnaryInputObserver<T>, IUnaryRetryFailure
     where TCompletion : struct, IUnaryCompletion<T>
 {
     private const int Capacity = 32;
@@ -72,9 +84,11 @@ internal sealed class UnaryCompletionSource<T, TCompletion> : IValueTaskSource<T
     private readonly Lock _gate = new();
     private readonly Action _resume;
     private readonly Action _finishRetry;
-    private ManualResetValueTaskSourceCore<T> _core;
+    private UnaryResultCore<T> _core;
+    private UnaryFailureInput<T> _failedInput;
     private ValueTask<T> _invocation;
     private TCompletion _completion;
+    private ExceptionDispatchInfo? _terminalError;
     private ExecutionContext? _context;
     private SharpLinkClient? _logicalOwner;
     private int _attached;
@@ -118,6 +132,14 @@ internal sealed class UnaryCompletionSource<T, TCompletion> : IValueTaskSource<T
         return new ValueTask<T>(source, version);
     }
 
+    void IUnaryInputObserver<T>.BindFailure(Action callback, IUnaryResultSource<T> source, short token)
+    {
+        // Physical first attempts and the retry loop retain their throwing
+        // GetResult. Only the logical observer can forward a terminal failure.
+        if (typeof(TCompletion) == typeof(UnaryCompletionObserver<T>) && ReferenceEquals(callback, _resume))
+            _failedInput.Bind(_invocation, source, token);
+    }
+
     private void Resume()
     {
         if (Interlocked.Exchange(ref _attached, 0) == 0)
@@ -143,6 +165,11 @@ internal sealed class UnaryCompletionSource<T, TCompletion> : IValueTaskSource<T
 
     private void Complete()
     {
+        if (typeof(TCompletion) == typeof(UnaryCompletionObserver<T>) && _failedInput.IsBound)
+        {
+            ForwardFailure();
+            return;
+        }
         var invocation = _invocation;
         var completion = _completion;
         _invocation = default;
@@ -150,7 +177,7 @@ internal sealed class UnaryCompletionSource<T, TCompletion> : IValueTaskSource<T
         T result;
         try
         {
-            var next = completion.Complete(invocation);
+            var next = completion.Complete(invocation, this);
             // Only the framework retry loop can suspend here. It owns its own async context.
             if (!next.IsCompleted)
             {
@@ -162,10 +189,25 @@ internal sealed class UnaryCompletionSource<T, TCompletion> : IValueTaskSource<T
         }
         catch (Exception exception)
         {
-            Publish(default!, exception);
+            Publish(default!, ExceptionDispatchInfo.Capture(exception));
             return;
         }
         Publish(result, null);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ForwardFailure()
+    {
+        var observer = (UnaryCompletionObserver<T>)(object)_completion;
+        _completion = default;
+        _invocation = default;
+        ExceptionDispatchInfo failure;
+        try { failure = _failedInput.Consume(); }
+        // A deadline can still win at claim time.
+        catch (Exception exception) { failure = ExceptionDispatchInfo.Capture(exception); }
+        try { observer.CompleteFailure(failure.SourceException); }
+        catch (Exception exception) { failure = ExceptionDispatchInfo.Capture(exception); }
+        Publish(default!, failure);
     }
 
     private void FinishRetry()
@@ -176,21 +218,29 @@ internal sealed class UnaryCompletionSource<T, TCompletion> : IValueTaskSource<T
         try { result = retry.GetAwaiter().GetResult(); }
         catch (Exception exception)
         {
-            Publish(default!, exception);
+            Publish(default!, ExceptionDispatchInfo.Capture(exception));
             return;
         }
         Publish(result, null);
     }
 
-    private void Publish(T result, Exception? failure)
+    // Only the suspended first attempt can lend its owner to the retry loop.
+    // FinishRetry consumes that loop even when its last wire error was relayed.
+    void IUnaryRetryFailure.SetTerminalError(SharpLinkException error)
+        => _terminalError = ExceptionDispatchInfo.Capture(error);
+
+    private void Publish(T result, ExceptionDispatchInfo? failure)
     {
+        // A fault in the loop's finally block still takes precedence.
+        failure ??= _terminalError;
+        _terminalError = null;
         _invocation = default;
         _logicalOwner?.ReleaseDirectLogicalInvocation();
         _logicalOwner = null;
         try
         {
             if (failure is null) _core.SetResult(result);
-            else _core.SetException(failure);
+            else _core.SetFailure(failure, _gate, this);
         }
         finally { Release(); }
     }
@@ -198,13 +248,18 @@ internal sealed class UnaryCompletionSource<T, TCompletion> : IValueTaskSource<T
     public T GetResult(short token)
     {
         lock (_gate)
-        {
-            if (_claimed || _core.GetStatus(token) == ValueTaskSourceStatus.Pending)
-                throw new InvalidOperationException("The Unary result cannot be consumed.");
-            _claimed = true;
-        }
+            _core.ClaimUnderGate(token, ref _claimed);
         try { return _core.GetResult(token); }
         finally { Release(); }
+    }
+
+    ExceptionDispatchInfo IUnaryResultSource<T>.ConsumeFailure(short token)
+    {
+        ExceptionDispatchInfo failure;
+        lock (_gate)
+            failure = _core.ClaimFailureUnderGate(token, ref _claimed);
+        Release();
+        return failure;
     }
 
     public ValueTaskSourceStatus GetStatus(short token)
@@ -221,6 +276,8 @@ internal sealed class UnaryCompletionSource<T, TCompletion> : IValueTaskSource<T
             if (token != _core.Version || _claimed || _registered)
                 throw new InvalidOperationException("Invalid Unary token or duplicate continuation.");
             _registered = true;
+            if (flags == ValueTaskSourceOnCompletedFlags.None)
+                _core.RegisterUnderGate(state, this);
             Interlocked.Increment(ref _references);
         }
         try { _core.OnCompleted(continuation, state, token, flags); }

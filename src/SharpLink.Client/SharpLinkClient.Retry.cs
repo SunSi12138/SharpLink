@@ -129,10 +129,11 @@ internal sealed partial class SharpLinkClient
                         outcome = CreateAttemptOutcome(method, control.RetryGeneration!);
                 }
                 var attemptScope = StartClientAttemptTelemetry(control, method, attempt, metricIdentity);
-                var eligibleBuiltinDeferral = outcome is not null &&
-                    attempt < control.RetryGeneration!.Settings.MaxAttempts &&
-                    control.RetryGeneration!.Policy is null &&
+                var canReportWireFailure = outcome is not null && control.RetryGeneration!.Policy is null &&
                     ReferenceEquals(_runtimeContext.TimeProvider, TimeProvider.System);
+                var eligibleBuiltinDeferral = canReportWireFailure && attempt < control.RetryGeneration!.Settings.MaxAttempts;
+                if (canReportWireFailure && !eligibleBuiltinDeferral && !attemptScope.HasActivity && outcome!.Relay is not null)
+                    outcome.ArmTerminalReceipt();
                 // A local denial has no wire outcome. Keep its exception path for sampled attempts.
                 var deferAdmissionDenial = _endpointAdmissionPolicy is not null && eligibleBuiltinDeferral &&
                     !attemptScope.HasActivity &&
@@ -150,6 +151,15 @@ internal sealed partial class SharpLinkClient
                         var response = await pending.ConfigureAwait(false);
                         if (outcome?.TryConsumeBuiltinWireRetry() == true)
                         {
+                            if (outcome.TerminalError is { } error)
+                            {
+                                // The original wire exception is already materialized. The
+                                // logical deadline can still win before we publish it.
+                                attemptScope.Complete(error);
+                                EnsureLogicalCallProgress(control);
+                                outcome.Relay!.SetTerminalError(error);
+                                return default!;
+                            }
                             // As in the exception path, stop the failed attempt before the
                             // logical deadline check. A listener may run past the deadline.
                             attemptScope.CompleteWireUnavailable();

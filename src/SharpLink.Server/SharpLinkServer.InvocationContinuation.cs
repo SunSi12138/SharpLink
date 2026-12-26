@@ -159,7 +159,7 @@ internal sealed partial class SharpLinkServer
                 var invokeTask = InvokeServiceWithResponseHandoffAsync(
                     connection, session, facts, binding, callState, requestId,
                     request.Arguments, output: null, invokeToken, callContext, out var acknowledgementHandoff,
-                    allowMetricsHandoff: false, request.RpcDeadline, request.Metadata,
+                    allowResponseHandoff: false, request.RpcDeadline, request.Metadata,
                     allowScopedContinuation: handoff.Enabled && method.Kind == RpcMethodKind.Unary &&
                         callContext is not (null or SharpLinkServerInvocationContext),
                     allowRuntimeScopedContinuation: handoff.MayDeferRuntimeScope &&
@@ -276,14 +276,15 @@ internal sealed partial class SharpLinkServer
             var invokeTask = InvokeServiceWithResponseHandoffAsync(
                 connection, session, facts, binding, callState, requestId,
                 request.Arguments, writer, invokeToken, responseCallContext, out invocationHandoff,
-                allowMetricsHandoff: true, request.RpcDeadline, request.Metadata,
+                allowResponseHandoff: true, request.RpcDeadline, request.Metadata,
                 allowScopedContinuation: handoff.Enabled &&
                     responseCallContext is not (null or SharpLinkServerInvocationContext),
                 allowRuntimeScopedContinuation: handoff.MayDeferRuntimeScope &&
                     method.Kind == RpcMethodKind.Unary &&
                     responseCallContext is not (null or SharpLinkServerInvocationContext));
-            // The generated inline response returns default. A suspended writer may already have
-            // finished by this check; consume its source before transferring ownership of the frame.
+            // Inline execution has no receipt, including when the tracked invocation
+            // caught a synchronous failure. Consume any actual source before handing off the frame.
+            var syncFailure = invocationHandoff.SynchronousFailure;
             if (invokeTask != ValueTask.CompletedTask)
             {
                 var serviceScope = invocationHandoff.DeferredServiceScope;
@@ -349,16 +350,17 @@ internal sealed partial class SharpLinkServer
                         invokeToken,
                         requestOwner);
                 }
-                if (TryExtractCompletedFault(ref invokeTask, out var syncFault))
-                {
-                    CompleteDeferredServerMetrics(ref invocationHandoff.DeferredMetrics, syncFault);
-                    callState?.CompleteDeferredMetrics(syncFault!);
-                    ownsWriter = false;
-                    return CompleteSyncInvocationFailure(
-                        syncFault!, session, requestId, callState, requestCancellationMap,
-                        connection, responseCallContext, request, method, invokeToken, serverLoopToken, requestOwner, writer);
-                }
-                invokeTask.GetAwaiter().GetResult();
+                if (!TryExtractCompletedFault(ref invokeTask, out syncFailure))
+                    invokeTask.GetAwaiter().GetResult();
+            }
+            if (syncFailure is not null)
+            {
+                CompleteDeferredServerMetrics(ref invocationHandoff.DeferredMetrics, syncFailure);
+                callState?.CompleteDeferredMetrics(syncFailure);
+                ownsWriter = false;
+                return CompleteSyncInvocationFailure(
+                    syncFailure, session, requestId, callState, requestCancellationMap,
+                    connection, responseCallContext, request, method, invokeToken, serverLoopToken, requestOwner, writer);
             }
             CompleteDeferredServerMetrics(ref invocationHandoff.DeferredMetrics);
             if (responseCallContext is SharpLinkServerInvocationContext

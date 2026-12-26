@@ -1,5 +1,8 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.IO.Pipelines;
+using System.Runtime.CompilerServices;
 
 namespace SharpLink.UnitTests.Server;
 
@@ -127,6 +130,100 @@ public partial class SharpLinkServerInvocationTests
     }
 
     [Test]
+    [NotInParallel]
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task DirectPayloadCancellationWithoutSnapshotSettlesOnce(bool cancellable, bool trace)
+    {
+        var measurements = new List<(string Name, long Value, string? Status)>();
+        using var meter = new MeterListener();
+        meter.InstrumentPublished = static (instrument, listener) =>
+        {
+            if (ReferenceEquals(instrument.Meter, SharpLinkTelemetry.Meter) && instrument.Name is
+                "sharplink.calls.started" or "sharplink.calls.active" or "sharplink.calls.failed" or "sharplink.calls.completed")
+                listener.EnableMeasurementEvents(instrument);
+        };
+        meter.SetMeasurementEventCallback<long>((instrument, value, tags, _) =>
+        {
+            string? status = null;
+            foreach (var tag in tags)
+                if (tag.Key == "rpc.sharplink.status")
+                    status = tag.Value as string;
+            measurements.Add((instrument.Name, value, status));
+        });
+        meter.Start();
+
+        var caller = Activity.Current;
+        var started = 0;
+        var stopped = new List<Activity>();
+        using var activityListener = new ActivityListener
+        {
+            ShouldListenTo = source => ReferenceEquals(source, SharpLinkTelemetry.ServerActivitySource),
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            SampleUsingParentId = static (ref ActivityCreationOptions<string> _) => ActivitySamplingResult.AllData,
+            ActivityStarted = _ => started++,
+            ActivityStopped = stopped.Add
+        };
+        if (trace)
+            ActivitySource.AddActivityListener(activityListener);
+
+        var stub = new DirectPayloadCancellationStub();
+        var output = new Pipe();
+        await using var harness = new ServerDispatchHarness(stub, output.Writer, maxSendQueueBytes: 1024);
+        var flags = ProtocolV2FrameFlags.HasReturn;
+        if (cancellable)
+            flags |= ProtocolV2FrameFlags.Cancellable;
+        var dispatch = harness.Dispatch(7, flags);
+        Ensure(stub.Calls == 1 && stub.Snapshot is null && stub.TokenCanBeCanceled == cancellable,
+            "the default mapper must allow synchronous entry without a call snapshot");
+        await dispatch.AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        await CheckSingleErrorResponseAsync(harness, output.Reader,
+            new(SharpLinkErrorCode.Cancelled, 0, "Request canceled.", false));
+        Ensure(harness.Connection.PreparedBindings.Snapshot().Users == 0, "the binding must be released");
+        Ensure(measurements is [
+            ("sharplink.calls.started", 1, null),
+            ("sharplink.calls.active", 1, null),
+            ("sharplink.calls.failed", 1, "Cancelled"),
+            ("sharplink.calls.active", -1, null)],
+            "a direct cancellation must record one failed call and balance the active count");
+        Ensure(ReferenceEquals(Activity.Current, caller) && (!trace ||
+            started == 1 && stopped is [{ Status: ActivityStatusCode.Error, StatusDescription: "Cancelled" }] &&
+            Equals(stopped[0].GetTagItem("error.type"), typeof(OperationCanceledException).FullName)),
+            "the cancellation span must stop once with the original failure type and restore the caller");
+    }
+
+    private sealed class DirectPayloadCancellationStub : IRpcStub
+    {
+        public long InterfaceHash => 8;
+        internal int Calls { get; private set; }
+        internal bool TokenCanBeCanceled { get; private set; }
+        internal SharpLinkCallContextSnapshot? Snapshot { get; private set; }
+
+        public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
+        {
+            method = methodId == 1
+                ? new(new RpcMethodDescriptor(InterfaceHash, methodId, RpcMethodKind.Unary, true, false, false, null)
+                { SupportsCancellation = true }, Execute)
+                { CanOmitCallContext = true }
+                : default;
+            return methodId == 1;
+        }
+
+        private ValueTask Execute(object service, IRpcGeneratedServerBridge bridge, in RpcMethodDescriptor method,
+            long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output,
+            CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)
+        {
+            Calls++;
+            Snapshot = entryDeadline.Snapshot;
+            TokenCanBeCanceled = cancellationToken.CanBeCanceled;
+            output!.Write<byte>([0x2A]);
+            throw new OperationCanceledException("private handler message", cancellationToken);
+        }
+    }
+
+    [Test]
     public async Task ServiceResourceErrorPreservesItsOwnDetailAndMessage()
     {
         var output = new Pipe();
@@ -138,6 +235,86 @@ public partial class SharpLinkServerInvocationTests
         await harness.Dispatch(7, ProtocolV2FrameFlags.HasReturn);
         await CheckSingleErrorResponseAsync(harness, output.Reader,
             new(failure.Code, failure.DetailCode, failure.Message, false));
+    }
+
+    [Test]
+    [NotInParallel]
+    [Arguments(false, false)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task SynchronousPayloadThrowPreservesFailureAndSettlesObserversBeforeMapping(bool meter, bool trace)
+    {
+        var failure = new SharpLinkException(SharpLinkErrorCode.Unavailable, 0x4321, "temporary service failure");
+        var ambient = new AsyncLocal<int> { Value = 1 };
+        var callerActivity = Activity.Current;
+        var failedCalls = 0L;
+        var stopped = 0;
+        ActivityStatusCode? status = null;
+        using var metrics = new MeterListener();
+        metrics.InstrumentPublished = (instrument, listener) =>
+        {
+            if (ReferenceEquals(instrument.Meter, SharpLinkTelemetry.Meter) && instrument.Name == "sharplink.calls.failed")
+                listener.EnableMeasurementEvents(instrument);
+        };
+        metrics.SetMeasurementEventCallback<long>((_, value, _, _) =>
+        {
+            failedCalls += value;
+            ambient.Value = 2;
+        });
+        if (meter)
+            metrics.Start();
+        using var activities = new ActivityListener
+        {
+            ShouldListenTo = source => ReferenceEquals(source, SharpLinkTelemetry.ServerActivitySource),
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            SampleUsingParentId = static (ref ActivityCreationOptions<string> _) => ActivitySamplingResult.AllData,
+            ActivityStopped = activity =>
+            {
+                stopped++;
+                status = activity.Status;
+            }
+        };
+        if (trace)
+            ActivitySource.AddActivityListener(activities);
+
+        var mapper = new PayloadFailureMapper(() =>
+            ambient.Value == 1 && ReferenceEquals(Activity.Current, callerActivity) &&
+            failedCalls == (meter ? 1 : 0) && stopped == (trace ? 1 : 0) &&
+            (!trace || status == ActivityStatusCode.Error));
+        var output = new Pipe();
+        await using var harness = new ServerDispatchHarness(
+            new SynchronouslyRespondingStub(ThrowInHandler, canOmitCallContext: true),
+            output.Writer, maxSendQueueBytes: 1024, mapper: mapper);
+
+        var dispatch = harness.Dispatch(7, ProtocolV2FrameFlags.HasReturn);
+        Ensure(mapper.Calls == 1 && mapper.ObserversSettled && ReferenceEquals(mapper.Failure, failure),
+            "the synchronous mapper must see the original failure after isolated telemetry callbacks");
+        Ensure(failure.StackTrace?.Contains(nameof(ThrowInHandler), StringComparison.Ordinal) == true,
+            "the service throw site must survive the handoff");
+        await dispatch.AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        await CheckSingleErrorResponseAsync(harness, output.Reader,
+            new(failure.Code, failure.DetailCode, failure.Message, false));
+        Ensure(mapper.Calls == 1 && failedCalls == (meter ? 1 : 0) && stopped == (trace ? 1 : 0),
+            "response completion must not report the failure twice");
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        ValueTask ThrowInHandler() => throw failure;
+    }
+
+    private sealed class PayloadFailureMapper(Func<bool> observersSettled) : IRpcExceptionMapper
+    {
+        internal int Calls { get; private set; }
+        internal bool ObserversSettled { get; private set; }
+        internal Exception? Failure { get; private set; }
+
+        public SharpLinkException Map(Exception exception, SharpLinkServerInvocationContext context)
+        {
+            Calls++;
+            ObserversSettled = observersSettled();
+            Failure = context.Status == SharpLinkInvocationStatus.Failed &&
+                ReferenceEquals(context.Exception, exception) ? exception : null;
+            return (SharpLinkException)exception;
+        }
     }
 
     private static async Task CheckSingleErrorResponseAsync(
