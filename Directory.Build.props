@@ -19,6 +19,49 @@
         <Nullable>enable</Nullable>
         <ImplicitUsings>disable</ImplicitUsings>
     </PropertyGroup>
+    <!-- Opt in per job. Keep explicit SDK ArtifactsPath builds separate.
+         Set both bases before Microsoft.Common.props chooses the NuGet extensions path.
+         Include the checkout and project file, even for projects with identical names. -->
+    <PropertyGroup Condition="'$(SharpLinkBuildRoot)' != '' and '$(ArtifactsPath)' == '' and '$(UseArtifactsOutput)' != 'true'">
+        <_SharpLinkCheckout>$(MSBuildThisFileDirectory)</_SharpLinkCheckout>
+        <_SharpLinkCheckout Condition="'$(OS)' == 'Windows_NT'">$(MSBuildThisFileDirectory.Replace(':', ''))</_SharpLinkCheckout>
+        <!-- Escape every underscore, so the final single-underscore component
+             cannot occur inside any encoded checkout (including nested worktrees). -->
+        <_SharpLinkCheckout>$(_SharpLinkCheckout.Replace('_', '__'))</_SharpLinkCheckout>
+        <SharpLinkTreeRoot>$([MSBuild]::NormalizeDirectory('$(SharpLinkBuildRoot)/trees-v2/$(_SharpLinkCheckout)_sharplink'))</SharpLinkTreeRoot>
+        <SharpLinkProjectKey>$([MSBuild]::MakeRelative('$(MSBuildThisFileDirectory)', '$(MSBuildProjectFullPath)'))</SharpLinkProjectKey>
+        <BaseOutputPath>$(SharpLinkTreeRoot)bin/$(SharpLinkProjectKey)/</BaseOutputPath>
+        <BaseIntermediateOutputPath>$(SharpLinkTreeRoot)obj/$(SharpLinkProjectKey)/</BaseIntermediateOutputPath>
+        <DefaultItemExcludes>$(DefaultItemExcludes);bin/**;obj/**</DefaultItemExcludes>
+        <NuGetLockFilePath Condition="'$(NuGetLockFilePath)' == ''">$(SharpLinkTreeRoot)locks/$(SharpLinkProjectKey)/packages.lock.json</NuGetLockFilePath>
+        <PackageOutputPath Condition="'$(PackageOutputPath)' == ''">$(SharpLinkTreeRoot)packages/$(SharpLinkProjectKey)/$(Configuration)/</PackageOutputPath>
+    </PropertyGroup>
+
+    <Target Name="ValidateSharpLinkBuildRoot" BeforeTargets="_GenerateRestoreGraphProjectEntry;Restore;PrepareForBuild;Pack;Publish;Run"
+            Condition="'$(SharpLinkBuildRoot)' != ''">
+        <Error Condition="'$(SharpLinkTreeRoot)' == ''"
+               Text="SharpLinkBuildRoot conflicts with ArtifactsPath or UseArtifactsOutput. Select one output layout." />
+        <Error Condition="!$([System.IO.Path]::IsPathFullyQualified('$(SharpLinkBuildRoot)'))"
+               Text="SharpLinkBuildRoot must be absolute. Use python3 eng/build_layout.py init." />
+        <!-- MSBuild normalizes paths lexically. Reject checkout aliases before writing
+             files that the canonical Python resolver would look up in another tree. -->
+        <Exec WorkingDirectory="$(MSBuildThisFileDirectory)"
+              EnvironmentVariables="SharpLinkBuildRoot=$(SharpLinkBuildRoot);SHARPLINK_EXPECTED_TREE=$(SharpLinkTreeRoot)"
+              Command="python3 -S eng/build_layout.py validate" />
+    </Target>
+
+    <!-- Configuration, target framework and effective RID are final by PrepareForBuild. -->
+    <Target Name="SetSharpLinkGeneratedDirectory" BeforeTargets="PrepareForBuild"
+            Condition="'$(SharpLinkTreeRoot)' != '' and '$(EmitCompilerGeneratedFiles)' == 'true'">
+        <PropertyGroup>
+            <CompilerGeneratedFilesOutputPath>$(SharpLinkTreeRoot)generated/$(SharpLinkProjectKey)/$([MSBuild]::MakeRelative('$(BaseIntermediateOutputPath)', '$(IntermediateOutputPath)'))/sources</CompilerGeneratedFilesOutputPath>
+        </PropertyGroup>
+    </Target>
+    <Target Name="CreateSharpLinkLockDirectory" BeforeTargets="_GenerateRestoreGraphProjectEntry;Restore"
+            Condition="'$(SharpLinkTreeRoot)' != '' and '$(RestorePackagesWithLockFile)' == 'true'">
+        <MakeDir Directories="$(SharpLinkTreeRoot)locks/$(SharpLinkProjectKey)" />
+    </Target>
+
     <!-- Nuget包信息 -->
     <PropertyGroup>
         <VersionPrefix>3.0.0</VersionPrefix>

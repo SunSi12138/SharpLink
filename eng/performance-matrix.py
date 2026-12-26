@@ -201,6 +201,16 @@ def capture(args):
     require(not git(root, "status", "--porcelain", "--untracked-files=normal"), "capture requires clean source")
     require(os.environ.get("SHARPLINK_COMMIT", source) == source, "configured source differs from checkout")
     require(binary.is_file(), f"executed binary missing: {binary}")
+    if args.runtime == "jit":
+        # Resolve the same project/configuration as dotnet run --no-build independently
+        # of the candidate's layout helper, before archiving any bytes.
+        require(args.project in ("SharpLink.LoadTest", "SharpLink.StreamLoadTest"), "unknown JIT project")
+        project = f"test/{args.project}/{args.project}.csproj"
+        target = Path(subprocess.check_output(
+            ["dotnet", "msbuild", project, "-nologo", "-p:Configuration=Release", "-getProperty:TargetPath"],
+            cwd=root, text=True).strip())
+        require(target.is_absolute() and target.resolve() == binary,
+                f"JIT capture differs from the evaluated TargetPath: {binary} != {target}")
     env = {k: v for k, v in os.environ.items() if k.startswith("SHARPLINK_MATRIX_") and
            k not in ("SHARPLINK_MATRIX_ROOT", "SHARPLINK_MATRIX_OUTPUT", "SHARPLINK_MATRIX_PROVENANCE")}
     # Capture actual bytes once after build/publish and immediately before first

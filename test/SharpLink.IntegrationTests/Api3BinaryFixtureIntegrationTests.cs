@@ -112,11 +112,7 @@ public sealed class Api3BinaryFixtureIntegrationTests
 
     private static string FindWorkspaceRoot()
     {
-        var directory = new DirectoryInfo(AppContext.BaseDirectory);
-        while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "Sharplink.slnx")))
-            directory = directory.Parent;
-        return directory?.FullName ??
-               throw new DirectoryNotFoundException("SharpLink workspace root was not found.");
+        return BuildPaths.SourceRoot();
     }
 
     private static ClientAssemblyRegistry GetClientAssemblyRegistry(ISharpLinkClient client)

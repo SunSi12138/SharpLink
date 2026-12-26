@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Every publish in this smoke uses its own explicit SDK artifacts path.
+unset SharpLinkBuildRoot
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RID="${SHARPLINK_AOT_RID:-}"
 OUTPUT="${SHARPLINK_AOT_OUTPUT:-$ROOT/artifacts/aot-shared-memory}"

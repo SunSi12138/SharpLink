@@ -30,6 +30,8 @@ This command **does run real load**. Do not run it concurrently with other workl
 
 The wrapper saves `runner.log` and `execution.json`, including actual exit status and source identity/cleanliness after execution. The shell's optional `SHARPLINK_MATRIX_PROVENANCE` hook captures `provenance.json` immediately after build/publish and before first execution of each runtime/project. It records actual SDK/runtime inventory, CPU, OS/architecture, input environment, original binary paths, and copies the executed entry binary (plus SharpLink DLLs for JIT) into `binaries/` with integrity identities. No identities are inferred from a report's assembly version. Do not hand-author sidecars for real runs.
 
+The scheduler checks the candidate shell, capture script and build_layout.py against the tool checkout. Before copying a JIT assembly, capture checks its path against the Release TargetPath evaluated by MSBuild for the same project.
+
 For NativeAOT, the binary identity and planned runtime kind are retained. The report's actual `.NET` runtime version must also appear in the captured installed toolchain inventory. If a cross-published/bundled runtime differs from that inventory, validation stops: inspect and arrange a matching toolchain before a new experiment rather than relabeling the old run. This is a supported-evidence constraint, not a performance conclusion.
 
 Direct legacy invocations of `run-performance-matrix.sh` remain unchanged unless the optional planning/provenance variables are supplied. They do not gain an execution receipt automatically; use `run-shard` for this acceptance tool.

@@ -22,7 +22,7 @@ commit="$(git rev-parse HEAD)"
 tree="$(git rev-parse "$commit^{tree}")"
 dotnet_host="${DOTNET:-dotnet}"
 project="test/SharpLink.Benchmarks/SharpLink.Benchmarks.csproj"
-binary="test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll"
+binary="$(python3 eng/build_layout.py bin "$project")/SharpLink.Benchmarks.dll"
 {
   echo "commit=$commit"
   echo "tree=$tree"

@@ -8,13 +8,15 @@ import math
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 from uuid import UUID
 
+build_dir = runpy.run_path(str(Path(__file__).with_name("build_layout.py")))["build_dir"]
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "eng/perf/feature-profiles.json"
-BENCHMARK = ROOT / "test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll"
+BENCHMARK = build_dir(ROOT, "test/SharpLink.Benchmarks") / "SharpLink.Benchmarks.dll"
 FAMILY_IDS = {f"F{i:02}" for i in range(1, 11)}
 EXPECTED_SHAPE = "prepared-generated-unary-int32-int32-to-int32"
 EXPECTED_TRANSPORT = "tcp-loopback-same-process"

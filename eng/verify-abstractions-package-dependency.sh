@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ARTIFACT_DIR="${1:-$ROOT/artifacts/nuget}"
 ARTIFACT_DIR="$(cd "$ARTIFACT_DIR" && pwd)"
 PROJECT="$ROOT/test/SharpLink.AbstractionsPackageSmoke/SharpLink.AbstractionsPackageSmoke.csproj"
-ASSETS="$ROOT/test/SharpLink.AbstractionsPackageSmoke/obj/project.assets.json"
+ASSETS="$(python3 "$ROOT/eng/build_layout.py" obj test/SharpLink.AbstractionsPackageSmoke)/project.assets.json"
 
 abstractions_packages=("$ARTIFACT_DIR"/SharpLink.Abstractions.*.nupkg)
 if [[ ${#abstractions_packages[@]} -ne 1 || ! -f "${abstractions_packages[0]}" ]]; then
@@ -31,6 +31,7 @@ NUGET_PACKAGES="$package_cache" dotnet restore "$PROJECT" \
   --source "$ARTIFACT_DIR" \
   --source https://api.nuget.org/v3/index.json \
   -p:SharpLinkPackageVersion="$version"
+test -f "$ASSETS"
 if grep -Fi 'Microsoft.Extensions.DependencyInjection.Abstractions/' "$ASSETS" >/dev/null; then
   echo "The Abstractions-only package graph still contains Microsoft.Extensions.DependencyInjection.Abstractions." >&2
   exit 1

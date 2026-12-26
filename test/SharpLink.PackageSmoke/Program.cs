@@ -589,20 +589,7 @@ public static class Program
 
     private static string FindReferenceRootingAssembly(string projectName, string assemblyName)
     {
-        var directory = new DirectoryInfo(AppContext.BaseDirectory);
-        while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "Sharplink.slnx")))
-            directory = directory.Parent;
-        if (directory is null)
-            throw new DirectoryNotFoundException("Could not locate the SharpLink repository root.");
-
-        var path = Path.Combine(
-            directory.FullName,
-            "test",
-            projectName,
-            "bin",
-            "Release",
-            "net10.0",
-            assemblyName);
+        var path = Path.Combine(BuildPaths.Output(projectName), assemblyName);
         if (!File.Exists(path))
             throw new FileNotFoundException("The reference-rooting package smoke assembly was not built.", path);
         return path;

@@ -3,4 +3,13 @@
   <PropertyGroup>
     <IsPackable>false</IsPackable>
   </PropertyGroup>
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'SharpLink.Generator.Tests' or
+                        '$(MSBuildProjectName)' == 'SharpLink.IntegrationTests' or
+                        '$(MSBuildProjectName)' == 'SharpLink.PackageSmoke'">
+    <Compile Include="$(MSBuildThisFileDirectory)Shared/BuildPaths.cs" Link="Testing/BuildPaths.cs" />
+    <AssemblyMetadata Include="SharpLinkSourceRoot" Value="$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)..'))"
+                      Condition="'$(SharpLinkTreeRoot)' != ''" />
+    <AssemblyMetadata Include="SharpLinkOutputRoot" Value="$(SharpLinkTreeRoot)bin"
+                      Condition="'$(SharpLinkTreeRoot)' != ''" />
+  </ItemGroup>
 </Project>
