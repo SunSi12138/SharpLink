@@ -205,7 +205,8 @@ public partial class SharpLinkServerInvocationTests
         {
             method = methodId == 1
                 ? new(new RpcMethodDescriptor(InterfaceHash, methodId, RpcMethodKind.Unary, true, false, false, null)
-                { SupportsCancellation = true }, Execute) { CanOmitCallContext = true }
+                { SupportsCancellation = true }, Execute)
+                { CanOmitCallContext = true }
                 : default;
             return methodId == 1;
         }
