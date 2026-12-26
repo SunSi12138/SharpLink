@@ -471,10 +471,14 @@ internal sealed class ClientConnection :
                         SharpLinkErrorCode.Internal, "Internal client stream error.", exception);
                     Session.SendClientStreamError(requestId, streamId, protocolError, deadline, _timeProvider, cancellationToken);
                 }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                }
                 catch (SharpLinkException sendException) when (sendException.Code is
                     SharpLinkErrorCode.DeadlineExceeded or SharpLinkErrorCode.ConnectionClosed or
-                    SharpLinkErrorCode.ResourceExhausted or SharpLinkErrorCode.Unavailable) { }
+                    SharpLinkErrorCode.ResourceExhausted or SharpLinkErrorCode.Unavailable)
+                {
+                }
             }
             throw;
         }
