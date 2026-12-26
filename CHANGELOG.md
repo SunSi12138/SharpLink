@@ -4,7 +4,7 @@
 
 ## [Unreleased]
 
-## [3.1.0]
+## [3.1.0] - 2026-12-26
 
 ### Changed
 
@@ -17,7 +17,7 @@
 
 - Protected pooled request continuations, stream activities and buffers from double completion and premature reuse. Preserved cancellation and execution context when work crosses asynchronous boundaries.
 - Kept outbound credit updates ahead of dependent stream cancellations while preserving normal-queue progress. Corrected the registration generation observed by the cancellation and drain regression test.
-- Released queued admission state when incoming streams exceed routing limits, including concurrent grants and cleanup failures.
+- Kept Windows named-pipe send buffers alive through pump shutdown and prevented a canceled, already-submitted batch from being sent again during cleanup.
 
 ## [3.0.0] - 2026-12-13
 
