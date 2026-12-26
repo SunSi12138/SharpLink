@@ -496,6 +496,24 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
         _flowControlStreamId = streamId;
     }
 
+    // The caller still holds the registration lease. Local abort snapshots
+    // receive credit before claiming the terminal, then looks up the route.
+    // If that lookup raced publication, close the bound entry before testing
+    // for dispatches. A busy entry was visible to the abort and its drain owns it.
+    internal bool TryCloseAbortedRegistration()
+    {
+        if (Volatile.Read(ref _consumerTerminal) != ConsumerTerminalLocalAbort)
+            return false;
+
+        lock (_dispatchStateGate)
+        {
+            if (Volatile.Read(ref _dispatchState) is not { } state || state.IsDetached)
+                return false;
+            CloseFirstTerminalDispatchState(state);
+            return !state.HasActiveDispatches;
+        }
+    }
+
     void IStreamLocalAbortDispatcher.CompleteLocalAbort(Exception? exception)
     {
         if (!TryAcquireDispatch(out var retentionLeaseState))
@@ -518,7 +536,9 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
 
         Volatile.Write(ref _localAbortRetentionLeaseState, retentionLeaseState);
 
-        var dispatchState = Volatile.Read(ref _dispatchState);
+        // Pair with BindDispatchState's CAS. Either this abort sees the binding
+        // or the late binder sees _completed and closes before publishing.
+        var dispatchState = Interlocked.CompareExchange(ref _dispatchState, null, null);
         if (dispatchState is null)
         {
             Signal();
