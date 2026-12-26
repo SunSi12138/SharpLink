@@ -35,9 +35,7 @@ internal sealed partial class SharpLinkServer
                 {
                     responseSend = session.SendRpcErrorWithBackpressureAsync(
                         requestId,
-                        new SharpLinkException(
-                            SharpLinkErrorCode.DeadlineExceeded,
-                            "Request deadline exceeded before dispatch."),
+                        ResolveExpiredDispatchError(admittedCallState),
                         connection.ConnectionToken);
                 }
                 finally

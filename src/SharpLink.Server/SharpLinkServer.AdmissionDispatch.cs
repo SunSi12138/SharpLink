@@ -122,8 +122,8 @@ internal sealed partial class SharpLinkServer
                 {
                     try
                     {
-                        LogOnewayRpcDispatchFailed(_logger, exception);
-                        DrainRejectedOneWayStreams(session, requestId, descriptor.ClientStreamCount);
+                        try { LogOnewayRpcDispatchFailed(_logger, exception); }
+                        finally { DrainRejectedOneWayStreams(session, requestId, descriptor.ClientStreamCount); }
                         return RejectAdmission(session, requestId,
                             AdmissionDecision.Reject("partition_selector", "partition", SharpLinkErrorCode.Internal),
                             oneWay: true);
@@ -211,18 +211,8 @@ internal sealed partial class SharpLinkServer
                 connection, mayDecode: isCompressed, reusePlainPermit, out var requestOwner);
             if (admission != ServerCallAdmissionResult.Acquired)
             {
-                DrainRejectedOneWayStreams(session, requestId, descriptor.ClientStreamCount);
-                if (admittedCallState is not null)
-                    ReleaseAdmissionCallState(requestCancellationMap, requestId, admittedCallState);
-                Interlocked.Increment(ref _rejectedOneWayCalls);
-                if (admission is ServerCallAdmissionResult.PerConnectionCapacityExhausted or
-                    ServerCallAdmissionResult.ServerCapacityExhausted)
-                {
-                    var reason = GetCallCapacityExhaustionReason(admission);
-                    SharpLinkTelemetry.RecordResourceExhausted("server", reason);
-                    LogOnewayRpcResourceExhausted(_logger, reason);
-                }
-                return ValueTask.CompletedTask;
+                return RejectOneWayReservation(admission, session, requestId, descriptor.ClientStreamCount,
+                    requestCancellationMap, admittedCallState);
             }
 
             IRpcByteBufferWriter? decodedRequestOwner = null;
@@ -246,16 +236,12 @@ internal sealed partial class SharpLinkServer
                             out var decodePermit,
                             out var resourceRejection))
                     {
-                        retainedAdmissionPayload?.Dispose();
-                        requestOwner.ReleaseDecodeResources();
                         var rejection = resourceRejection ?? throw new InvalidOperationException(
                             "Compressed one-way decode resource rejection is missing its error.");
-                        var reason = SharpLinkResourceExhaustion.GetReason(rejection);
-                        Interlocked.Increment(ref _rejectedOneWayCalls);
-                        LogOnewayRpcResourceExhausted(_logger, reason);
-                        DrainFailedOneWayStreams(session, requestId, descriptor.ClientStreamCount);
-                        return ReleaseInlineDispatchResources(
-                            admittedCallState, requestId, requestCancellationMap, connection, requestOwner, oneWay: true);
+                        return FinishUnactivatedOneWayDispatch(
+                            admittedCallState, requestId, requestCancellationMap, connection, requestOwner,
+                            descriptor.ClientStreamCount, retainedAdmissionPayload, decodedRequestOwner,
+                            exhaustionReason: SharpLinkResourceExhaustion.GetReason(rejection));
                     }
 
                     if ((flags & ProtocolV2FrameFlags.HasMetadata) == 0)
@@ -290,104 +276,38 @@ internal sealed partial class SharpLinkServer
                         decodePermit!.CompleteDecode();
                     }
                 }
-            }
-            catch (SharpLinkException exception) when (
-                exception.Code is SharpLinkErrorCode.DataLoss or SharpLinkErrorCode.Internal)
-            {
-                retainedAdmissionPayload?.Dispose();
-                session.ReturnDecodedPayload(decodedRequestOwner);
-                decodedRequestOwner = null;
-                requestOwner.ReleaseDecodeResources();
-                Interlocked.Increment(ref _rejectedOneWayCalls);
-                LogOnewayRpcDispatchFailed(_logger, exception);
-                DrainFailedOneWayStreams(session, requestId, descriptor.ClientStreamCount);
-                ReleaseOneWayDispatchResources(
-                    admittedCallState,
-                    requestId,
-                    requestCancellationMap,
-                    connection,
-                    requestOwner);
-                return ValueTask.CompletedTask;
-            }
-            catch (OperationCanceledException)
-            {
-                retainedAdmissionPayload?.Dispose();
-                session.ReturnDecodedPayload(decodedRequestOwner);
-                decodedRequestOwner = null;
-                requestOwner.ReleaseDecodeResources();
-                DrainFailedOneWayStreams(session, requestId, descriptor.ClientStreamCount);
-                ReleaseOneWayDispatchResources(
-                    admittedCallState,
-                    requestId,
-                    requestCancellationMap,
-                    connection,
-                    requestOwner);
-                return ValueTask.CompletedTask;
-            }
-            catch
-            {
-                retainedAdmissionPayload?.Dispose();
-                session.ReturnDecodedPayload(decodedRequestOwner);
-                decodedRequestOwner = null;
-                requestOwner.ReleaseDecodeResources();
-                DrainFailedOneWayStreams(session, requestId, descriptor.ClientStreamCount);
-                ReleaseOneWayDispatchResources(
-                    admittedCallState,
-                    requestId,
-                    requestCancellationMap,
-                    connection,
-                    requestOwner);
-                throw;
-            }
 
-            if (IsDeadlineExceeded(request.RpcDeadline) || serverLoopToken.IsCancellationRequested)
-            {
-                session.ReturnDecodedPayload(decodedRequestOwner);
-                decodedRequestOwner = null;
-                requestOwner.ReleaseDecodeResources();
-                DrainFailedOneWayStreams(session, requestId, descriptor.ClientStreamCount);
-                ReleaseOneWayDispatchResources(
-                    admittedCallState,
-                    requestId,
-                    requestCancellationMap,
-                    connection,
-                    requestOwner);
-                return ValueTask.CompletedTask;
-            }
-
-            if (admittedCallState is not null)
-            {
-                if (!admittedCallState.TryActivateRequest(requestOwner))
+                if (IsDeadlineExceeded(request.RpcDeadline) || serverLoopToken.IsCancellationRequested ||
+                    (admittedCallState is not null && !admittedCallState.TryActivateRequest(requestOwner)))
                 {
-                    session.ReturnDecodedPayload(decodedRequestOwner);
-                    decodedRequestOwner = null;
-                    requestOwner.ReleaseDecodeResources();
-                    DrainFailedOneWayStreams(session, requestId, descriptor.ClientStreamCount);
-                    ReleaseOneWayDispatchResources(
-                        admittedCallState,
-                        requestId,
-                        requestCancellationMap,
-                        connection,
-                        requestOwner);
-                    return ValueTask.CompletedTask;
+                    return FinishUnactivatedOneWayDispatch(
+                        admittedCallState, requestId, requestCancellationMap, connection, requestOwner,
+                        descriptor.ClientStreamCount, null, decodedRequestOwner);
                 }
             }
-            else
+            catch (Exception exception)
             {
-                requestOwner.Activate();
+                return FinishUnactivatedOneWayDispatch(
+                    admittedCallState, requestId, requestCancellationMap, connection, requestOwner,
+                    descriptor.ClientStreamCount, retainedAdmissionPayload, decodedRequestOwner,
+                    exception, queued: admissionGranted);
             }
+
+            if (admittedCallState is null)
+                requestOwner.Activate();
 
             var supportsCooperativeCancellation =
                 (isCancellable || moduleCancellation.CanBeCanceled) &&
                 facts.Descriptor.SupportsCancellation;
-            var callState = admittedCallState ?? CreateTrackedCallState(
+            var callState = admittedCallState ?? CreateActiveCallStateIfNeeded(
                 connection,
                 requestId,
                 request.RpcDeadline,
                 serverLoopToken,
                 moduleCancellation,
                 supportsCooperativeCancellation,
-                requestCancellationMap);
+                requestCancellationMap,
+                requestOwner);
             if (decodedRequestOwner is not null)
             {
                 callState = EnsureTrackedCallState(

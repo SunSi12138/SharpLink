@@ -58,6 +58,15 @@ internal sealed class PreparedServerDispatchFixture
         CancellationToken serverLoopToken = default, TimeSpan? timeBudget = null, bool detachResponse = false)
         => DispatchPreparedPayload(requestId, CreatePayload(timeBudget), flags, serverLoopToken, detachResponse);
 
+    internal Task DispatchOneWayInput(long requestId)
+    {
+        var payload = CreatePayload(null);
+        BinaryPrimitives.WriteInt64LittleEndian(payload, _binding);
+        BinaryPrimitives.WriteInt64LittleEndian(payload.AsSpan(sizeof(long)), _methodId);
+        return SDispatch(_server, _connection, requestId, ProtocolV2FrameFlags.OneWay,
+            new(payload), _connection.CallCancellations, default, oneWayInputCount: 1, detachResponse: false);
+    }
+
     internal Task DispatchPreparedPayload(long requestId, byte[] payload,
         ProtocolV2FrameFlags flags = ProtocolV2FrameFlags.None, CancellationToken serverLoopToken = default,
         bool detachResponse = false)

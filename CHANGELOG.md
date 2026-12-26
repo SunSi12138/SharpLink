@@ -15,6 +15,9 @@
 
 ### Fixed
 
+- Preserve the first cancellation or stream resource limit if a queued call reaches its deadline while waiting for dispatch.
+- Return call permits and remove request tracking when an exception mapper, logger, or deadline registration fails. A late OneWay cleanup can no longer release a subsequent call that reused its state.
+- Reserve the length prefix before writing a variable-length argument in generated requests. Rebuild the client proxies to pick up this fix for calls where the previous argument leaves fewer than four bytes in the buffer.
 - Protected pooled request continuations, stream activities and buffers from double completion and premature reuse. Preserved cancellation and execution context when work crosses asynchronous boundaries.
 - Kept outbound credit updates ahead of dependent stream cancellations while preserving normal-queue progress. Corrected the registration generation observed by the cancellation and drain regression test.
 - Fixed a deadline race where an unobserved waiter fault could keep a retired module alive. The server also observes faults on its optional shutdown notification when callers only await startup or disposal.
