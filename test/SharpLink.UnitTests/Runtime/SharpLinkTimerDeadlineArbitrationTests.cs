@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Threading;
 
 namespace SharpLink.UnitTests.Runtime;
@@ -60,6 +61,40 @@ public class SharpLinkTimerDeadlineArbitrationTests
             "a source task that faults after the deadline must not replace deadline expiry");
         Ensure(!await unary && provider.ActiveTimerCount == 0,
             "the direct Unary wait must preserve expiry at the boundary and release its timer");
+    }
+
+    [Test]
+    [NotInParallel]
+    public Task DeadlineWinnerShouldObserveTheSeparateFaultedWaiter()
+        => TaskFaultAssert.ObservedAsync(
+            new InvalidOperationException("source fault during deadline resumption"),
+            FaultOnDeadlineResumptionAsync);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task FaultOnDeadlineResumptionAsync(Exception fault)
+    {
+        var provider = new ManualTimeProvider();
+        var budget = TimeSpan.FromSeconds(5);
+        var deadline = RpcDeadline.Create(budget, provider);
+        var source = new TaskCompletionSource<bool>();
+        // Only the suspended timer wait captures this marker. Fault the source
+        // synchronously on re-entry, after WhenAny selected the deadline and
+        // before the winner inspects the source or cancels its private waiter.
+        var marker = new AsyncLocal<bool>(change =>
+        {
+            if (change.ThreadContextChanged && change.CurrentValue)
+                source.TrySetException(fault);
+        });
+        marker.Value = true;
+        var wait = SharpLinkTimer.WaitAsync(source.Task, deadline, provider);
+        marker.Value = false;
+        Ensure(!wait.IsCompleted && !source.Task.IsCompleted, "both tasks must start pending");
+
+        provider.Advance(budget);
+        Ensure(!await wait.AsTask().WaitAsync(TimeSpan.FromSeconds(5)),
+            "the deadline must win over the racing fault");
+        Ensure(ReferenceEquals(source.Task.Exception?.InnerException, fault) && provider.ActiveTimerCount == 0,
+            "the caller can independently observe the original fault after timer cleanup");
     }
 
     [Test]
