@@ -463,89 +463,89 @@ public class WindowsNamedPipeWriterTests
     public async Task DualCancellationDuringCopyShouldPreserveOnlyAdvancedPrefix()
     {
         foreach (var callerFirst in new[] { false, true })
-        foreach (var next in new[] { "write", "complete", "completeAsync" })
-        {
-            using var output = new MemoryStream();
-            var writer = new WindowsNamedPipeWriter(output);
-            try
+            foreach (var next in new[] { "write", "complete", "completeAsync" })
             {
-                writer.GetSpan(1)[0] = 0x50;
-                writer.Advance(1);
-                using var cts = new CancellationTokenSource();
-                using var manager = new CancelingMemoryManager(new byte[] { 0x41 },
-                    () => CancelBoth(writer, cts, callerFirst));
-                var source = manager.Memory;
-                await Assert.That(cts.IsCancellationRequested).IsFalse();
-                await ExpectCallerCancellationAsync(writer.WriteAsync(source, cts.Token), cts.Token);
-                await Assert.That(manager.SpanReads).IsEqualTo(1);
-                await Assert.That(writer.UnflushedBytes).IsEqualTo(1L);
-                await Assert.That(output.Length).IsEqualTo(0L);
+                using var output = new MemoryStream();
+                var writer = new WindowsNamedPipeWriter(output);
+                try
+                {
+                    writer.GetSpan(1)[0] = 0x50;
+                    writer.Advance(1);
+                    using var cts = new CancellationTokenSource();
+                    using var manager = new CancelingMemoryManager(new byte[] { 0x41 },
+                        () => CancelBoth(writer, cts, callerFirst));
+                    var source = manager.Memory;
+                    await Assert.That(cts.IsCancellationRequested).IsFalse();
+                    await ExpectCallerCancellationAsync(writer.WriteAsync(source, cts.Token), cts.Token);
+                    await Assert.That(manager.SpanReads).IsEqualTo(1);
+                    await Assert.That(writer.UnflushedBytes).IsEqualTo(1L);
+                    await Assert.That(output.Length).IsEqualTo(0L);
 
-                if (next == "write")
-                {
-                    var result = await writer.WriteAsync(new byte[] { 0x42 });
-                    await Assert.That(result.IsCanceled).IsFalse();
+                    if (next == "write")
+                    {
+                        var result = await writer.WriteAsync(new byte[] { 0x42 });
+                        await Assert.That(result.IsCanceled).IsFalse();
+                    }
+                    if (next == "complete")
+                    {
+                        writer.Complete();
+                        await Assert.That(output.ToArray().SequenceEqual(new byte[] { 0x50 })).IsTrue();
+                    }
+                    await writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+                    var expected = next == "write" ? new byte[] { 0x50, 0x42 } : new byte[] { 0x50 };
+                    await Assert.That(output.ToArray().SequenceEqual(expected)).IsTrue();
                 }
-                if (next == "complete")
-                {
-                    writer.Complete();
-                    await Assert.That(output.ToArray().SequenceEqual(new byte[] { 0x50 })).IsTrue();
-                }
-                await writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
-                var expected = next == "write" ? new byte[] { 0x50, 0x42 } : new byte[] { 0x50 };
-                await Assert.That(output.ToArray().SequenceEqual(expected)).IsTrue();
+                finally { await writer.CompleteAsync(); }
             }
-            finally { await writer.CompleteAsync(); }
-        }
     }
 
     [Test]
     public async Task DualCancellationInsideStreamWriteShouldNotCancelNextWrite()
     {
         foreach (var callerFirst in new[] { false, true })
-        foreach (var honorCancellation in new[] { false, true })
-        foreach (var fallback in new[] { false, true })
-        {
-            using var output = new CallbackWriteStream();
-            var writer = new WindowsNamedPipeWriter(output);
-            var (first, second) = HoldFlushSlotsIfNeeded(writer, output, fallback);
-            try
-            {
-                writer.GetSpan(1)[0] = 0x50;
-                writer.Advance(1);
-                using var cts = new CancellationTokenSource();
-                output.OnNextWrite = (_, token) =>
+            foreach (var honorCancellation in new[] { false, true })
+                foreach (var fallback in new[] { false, true })
                 {
-                    CancelBoth(writer, cts, callerFirst);
-                    if (honorCancellation)
-                        token.ThrowIfCancellationRequested();
-                };
-                var write = writer.WriteAsync(new byte[] { 0x41 }, cts.Token);
-                if (honorCancellation)
-                {
-                    await ExpectCallerCancellationAsync(write, cts.Token);
-                    await Assert.That(writer.UnflushedBytes).IsEqualTo(1L);
-                    await Assert.That(output.Length).IsEqualTo(0L);
-                }
-                else
-                {
-                    await Assert.That((await write).IsCanceled).IsFalse();
-                    await Assert.That(writer.UnflushedBytes).IsEqualTo(0L);
-                }
+                    using var output = new CallbackWriteStream();
+                    var writer = new WindowsNamedPipeWriter(output);
+                    var (first, second) = HoldFlushSlotsIfNeeded(writer, output, fallback);
+                    try
+                    {
+                        writer.GetSpan(1)[0] = 0x50;
+                        writer.Advance(1);
+                        using var cts = new CancellationTokenSource();
+                        output.OnNextWrite = (_, token) =>
+                        {
+                            CancelBoth(writer, cts, callerFirst);
+                            if (honorCancellation)
+                                token.ThrowIfCancellationRequested();
+                        };
+                        var write = writer.WriteAsync(new byte[] { 0x41 }, cts.Token);
+                        if (honorCancellation)
+                        {
+                            await ExpectCallerCancellationAsync(write, cts.Token);
+                            await Assert.That(writer.UnflushedBytes).IsEqualTo(1L);
+                            await Assert.That(output.Length).IsEqualTo(0L);
+                        }
+                        else
+                        {
+                            await Assert.That((await write).IsCanceled).IsFalse();
+                            await Assert.That(writer.UnflushedBytes).IsEqualTo(0L);
+                        }
 
-                var result = await writer.WriteAsync(new byte[] { 0x42 });
-                await Assert.That(result.IsCanceled).IsFalse();
-                await writer.CompleteAsync();
-                var expected = honorCancellation ? new byte[] { 0x50, 0x42 } : new byte[] { 0x50, 0x41, 0x42 };
-                await Assert.That(output.ToArray().SequenceEqual(expected)).IsTrue();
-            }
-            finally
-            {
-                await first;
-                await second;
-                await writer.CompleteAsync();
-            }
-        }
+                        var result = await writer.WriteAsync(new byte[] { 0x42 });
+                        await Assert.That(result.IsCanceled).IsFalse();
+                        await writer.CompleteAsync();
+                        var expected = honorCancellation ? new byte[] { 0x50, 0x42 } : new byte[] { 0x50, 0x41, 0x42 };
+                        await Assert.That(output.ToArray().SequenceEqual(expected)).IsTrue();
+                    }
+                    finally
+                    {
+                        await first;
+                        await second;
+                        await writer.CompleteAsync();
+                    }
+                }
     }
 
     [Test]
