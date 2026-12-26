@@ -5,6 +5,48 @@ namespace SharpLink.UnitTests.Runtime;
 public class PreAdmissionStreamDispatcherTests
 {
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task FailedSegmentCopyShouldReturnWriterAndReleaseReservedBytesOnce(bool compressed)
+    {
+        using var buffers = new SharpLinkBufferWriterPool(new BufferWriterPoolOptions());
+        var writer = buffers.Rent();
+        buffers.Return(writer);
+
+        using var tail = new ThrowingMemoryManager();
+        var first = new Segment(new byte[] { 1 });
+        var last = first.Append(tail.Memory);
+        var payload = new ReadOnlySequence<byte>(first, 0, last, last.Memory.Length);
+        var releases = new List<int>();
+        var mailbox = new PreAdmissionStreamDispatcher(
+            buffers,
+            bytes => bytes == payload.Length,
+            releases.Add,
+            static () => throw new InvalidOperationException("Unexpected capacity limit."),
+            decodeCompressed: static _ => throw new InvalidOperationException("Unexpected decode."));
+
+        Exception? observed = null;
+        try
+        {
+            if (compressed)
+                await mailbox.DispatchCompressedAsync(payload, originalByteCount: 32);
+            else
+                await mailbox.DispatchAsync(payload);
+        }
+        catch (InvalidOperationException exception)
+        {
+            observed = exception;
+        }
+
+        await Assert.That(ReferenceEquals(observed, tail.Failure)).IsTrue();
+        await Assert.That(releases.Count).IsEqualTo(1);
+        await Assert.That(releases[0]).IsEqualTo((int)payload.Length);
+        await Assert.That(mailbox.RetainedBytesForTests).IsEqualTo(0);
+        await Assert.That(buffers.RetainedCountForTests).IsEqualTo(1);
+        await Assert.That(buffers.CountRetainedCopiesForTests(writer)).IsEqualTo(1);
+    }
+
+    [Test]
     public async Task DeferredBufferShouldStopAt4096TinyItems()
     {
         const long requestId = 73;
@@ -165,6 +207,30 @@ public class PreAdmissionStreamDispatcherTests
         mailbox.Abandon(out _);
         await detached;
         await Assert.That(state.IsDetached).IsTrue();
+    }
+
+    private sealed class Segment : ReadOnlySequenceSegment<byte>
+    {
+        internal Segment(ReadOnlyMemory<byte> memory) => Memory = memory;
+
+        internal Segment Append(ReadOnlyMemory<byte> memory)
+        {
+            var next = new Segment(memory) { RunningIndex = RunningIndex + Memory.Length };
+            Next = next;
+            return next;
+        }
+    }
+
+    private sealed class ThrowingMemoryManager : MemoryManager<byte>
+    {
+        internal InvalidOperationException Failure { get; } = new("Failed to read the last segment.");
+
+        // Defer the failure until the dispatcher reads the segment during the copy.
+        public override Memory<byte> Memory => CreateMemory(1);
+        public override Span<byte> GetSpan() => throw Failure;
+        public override MemoryHandle Pin(int elementIndex = 0) => throw new NotSupportedException();
+        public override void Unpin() { }
+        protected override void Dispose(bool disposing) { }
     }
 
     private class RecordingDispatcher : IStreamDispatcher
