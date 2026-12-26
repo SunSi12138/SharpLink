@@ -29,6 +29,7 @@ public sealed class ServerRequestEnvelopeReaderTests
         const long monotonicNow = 123_456_789;
         await using var session = CreateSession(ProtocolV2Capabilities.Metadata);
 
+        AssertPlainRequestLayouts(session);
         var contiguous = Read(
             session,
             new ReadOnlySequence<byte>(payload),
@@ -85,6 +86,55 @@ public sealed class ServerRequestEnvelopeReaderTests
             "the resumed request borrows only the retained frame, never the old pipe buffer");
     }
 
+    private static void AssertPlainRequestLayouts(RpcSession session)
+    {
+        var clock = new FixedTimeProvider(UtcNow, long.MaxValue - 1);
+        var limits = new SharpLinkProtocolOptions();
+        ProtocolV2FrameFlags[] variants =
+        [
+            ProtocolV2FrameFlags.None, ProtocolV2FrameFlags.HasReturn, ProtocolV2FrameFlags.Cancellable,
+            ProtocolV2FrameFlags.HasReturn | ProtocolV2FrameFlags.Cancellable
+        ];
+        var cases = 0;
+        foreach (var budget in new long?[] { null, 0, 1, long.MaxValue })
+            foreach (var baseFlags in variants)
+                foreach (var size in new[] { 0, 1, 4, 256 })
+                {
+                    var flags = baseFlags | (budget.HasValue ? ProtocolV2FrameFlags.HasTimeBudget : 0);
+                    var arguments = new byte[size];
+                    for (var i = 0; i < size; i++)
+                        arguments[i] = (byte)i;
+                    var payload = CreatePayload(budget, null, arguments);
+                    using var writer = new PooledByteBufferWriter();
+                    using (writer.BeginPacketScope(ProtocolV2FrameType.Request, flags, ulong.MaxValue))
+                        writer.Write(payload);
+
+                    var wire = writer.WrittenSpan;
+                    Ensure(wire[0] == ProtocolV2Constants.Magic &&
+                           BinaryPrimitives.ReadInt32LittleEndian(wire[1..]) == payload.Length &&
+                           wire[5] == (byte)ProtocolV2FrameType.Request && wire[6] == (byte)flags &&
+                           BinaryPrimitives.ReadUInt64LittleEndian(wire[7..]) == ulong.MaxValue &&
+                           wire[ProtocolV2Constants.HeaderBytes..].SequenceEqual(payload), "plain wire bytes");
+                    var frame = new ReadOnlySequence<byte>(writer.WrittenMemory);
+                    Ensure(ProtocolV2FrameParser.TryReadFrame(ref frame, limits, out var header, out var contiguous) &&
+                           frame.IsEmpty && header == new ProtocolV2FrameHeader(ProtocolV2FrameType.Request, flags, ulong.MaxValue) &&
+                           contiguous.FirstSpan.SequenceEqual(payload), "plain wire request roundtrip");
+                    var actual = ServerRequestEnvelopeReader.Read(session, contiguous, header.Flags, 0, clock);
+                    var expected = ServerRequestEnvelopeReader.Read(session, CreateSegmented(payload, 1), flags, 0, clock);
+                    AssertEnvelope(actual, expected.RpcDeadline.Timestamp, arguments);
+                    Ensure(actual.RpcDeadline.Equals(expected.RpcDeadline) && actual.RpcDeadline.HasValue == budget.HasValue &&
+                           actual.Metadata is null && actual.Arguments.FirstSpan.SequenceEqual(expected.Arguments.ToArray()),
+                        $"plain request mismatch for {flags}, budget {budget}, size {size}");
+                    if (size > 0)
+                    {
+                        writer.WrittenSpan[^1] ^= 0xff;
+                        Ensure(actual.Arguments.FirstSpan[^1] == writer.WrittenSpan[^1], "plain arguments borrow the frame");
+                    }
+                    cases++;
+                }
+        Ensure(cases == 64, "plain request layout coverage");
+    }
+
     [Test]
     public async Task ReparseShouldConsumeWireBudgetWithoutRestartingResolvedDeadline()
     {
@@ -112,6 +162,13 @@ public sealed class ServerRequestEnvelopeReaderTests
             "reparse must retain the original process-local monotonic boundary");
         Ensure(reparsed.Arguments.ToArray().AsSpan().SequenceEqual(new byte[] { 1, 2, 3 }),
             "reparse still consumes the TimeBudget field before exposing arguments");
+
+        var invalidBudget = CreatePayload(long.MinValue, null, []);
+        var exception = CaptureSharpLinkException(() => ServerRequestEnvelopeReader.ReadRetainedAdmissionCopy(
+            session, new(invalidBudget), ProtocolV2FrameFlags.HasReturn | ProtocolV2FrameFlags.HasTimeBudget,
+            MaxMetadataBytes, laterProvider, first.RpcDeadline, null));
+        Ensure(exception.Message == "Request time budget cannot be negative.",
+            "retaining a deadline must not bypass validation of the wire budget");
     }
 
     [Test]
@@ -138,16 +195,21 @@ public sealed class ServerRequestEnvelopeReaderTests
     public async Task ReadShouldRejectTruncatedTimeBudget()
     {
         await using var session = CreateSession(ProtocolV2Capabilities.None);
-        var payload = CreateRoutingPayload(new byte[sizeof(long) - 1]);
-        var exception = CaptureSharpLinkException(() => Read(
-            session,
-            new ReadOnlySequence<byte>(payload),
-            ProtocolV2FrameFlags.HasTimeBudget,
-            MaxMetadataBytes,
-            UtcNow,
-            1));
-        Ensure(exception.Message == "Request time budget is truncated.",
-            "truncated TimeBudget message");
+        var payload = CreatePayload(1, null, []);
+        for (var length = 0; length < payload.Length; length++)
+        {
+            var prefix = payload[..length];
+            var message = length < ProtocolV2Constants.RequestPrefixBytes
+                ? "Request routing prefix is truncated."
+                : "Request time budget is truncated.";
+            foreach (var layout in new[] { new ReadOnlySequence<byte>(prefix), CreateSegmented(prefix, 1) })
+            {
+                var exception = CaptureSharpLinkException(() =>
+                    Read(session, layout, ProtocolV2FrameFlags.HasTimeBudget, MaxMetadataBytes, UtcNow, 1));
+                Ensure(exception.Message == message && exception.Code == SharpLinkErrorCode.ProtocolViolation,
+                    $"truncated request prefix at {length} bytes");
+            }
+        }
     }
 
     [Test]
