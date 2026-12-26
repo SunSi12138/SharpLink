@@ -94,7 +94,8 @@ internal sealed partial class RpcSession
     /// </summary>
     /// <remarks>
     /// This is the linearization point that a caller runs under its own completion gate, so it never
-    /// awaits and never invokes user code. The frame owns the packet on entry, so every rejected
+    /// awaits. Pending calls defer synchronous queue telemetry until after publication.
+    /// The frame owns the packet on entry, so every rejected
     /// result has already returned it through the pump. Only an accepted frame produces an
     /// <paramref name="emission"/> waiter.
     /// </remarks>
@@ -112,6 +113,8 @@ internal sealed partial class RpcSession
     /// <param name="useInputHeadReceipt">Uses the single-consumer receipt of a generated input pump.</param>
     /// <param name="directCompletion">Exclusive physical completion owner for a plain timed OneWay.
     /// The caller waits on that owner instead of the returned value.</param>
+    /// <param name="deferQueueMeasurement">The pending owner reports the positive byte delta
+    /// after a successful append and only after releasing its completion gate.</param>
     /// <returns><c>true</c> when the frame is in the send queue.</returns>
     internal bool TryEnqueuePreparedFrame(
         IRpcByteBufferWriter packet,
@@ -121,7 +124,8 @@ internal sealed partial class RpcSession
         out ValueTask emission,
         out Exception? rejection,
         bool useInputHeadReceipt = false,
-        IFrameFlushCompletion? directCompletion = null)
+        IFrameFlushCompletion? directCompletion = null,
+        bool deferQueueMeasurement = false)
     {
         emission = default;
         rejection = null;
@@ -150,7 +154,7 @@ internal sealed partial class RpcSession
             ? CreateFrame(packet, forceFlush: false, flushCompletion: completion, failureObserver, inputHead)
             : OwnedFrame.WithDirectCompletion(
                 packet, forceFlush: false, directCompletion, IsProtocolProgressFrame(packet.WrittenSpan));
-        var result = pump.TryEnqueue(frame);
+        var result = pump.TryEnqueue(frame, deferQueueMeasurement);
         if (result != SendEnqueueResult.Accepted)
         {
             rejection = CreateSendEnqueueFailure(result);

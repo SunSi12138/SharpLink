@@ -134,20 +134,20 @@ internal sealed partial class RpcSession
             }
         }
 
-        public SendEnqueueResult TryEnqueue(OwnedFrame frame)
-            => TryEnqueue(frame, returnFrameWhenFull: true);
+        public SendEnqueueResult TryEnqueue(OwnedFrame frame, bool deferQueueMeasurement = false)
+            => TryEnqueue(frame, returnFrameWhenFull: true, deferQueueMeasurement);
 
         public SendEnqueueResult TryEnqueueForBackpressure(OwnedFrame frame)
-            => TryEnqueue(frame, returnFrameWhenFull: false);
+            => TryEnqueue(frame, returnFrameWhenFull: false, deferQueueMeasurement: false);
 
-        private SendEnqueueResult TryEnqueue(OwnedFrame frame, bool returnFrameWhenFull)
+        private SendEnqueueResult TryEnqueue(OwnedFrame frame, bool returnFrameWhenFull, bool deferQueueMeasurement)
         {
             if (Volatile.Read(ref _stopped) != 0)
             {
                 ReturnUnreserved(frame, CreateTransportClosedException());
                 return SendEnqueueResult.Closed;
             }
-            if (!TryReserve(frame.Length, frame.IsProtocolProgress))
+            if (!TryReserve(frame.Length, frame.IsProtocolProgress, deferQueueMeasurement))
             {
                 if (returnFrameWhenFull)
                 {
@@ -164,7 +164,19 @@ internal sealed partial class RpcSession
                 return SendEnqueueResult.Accepted;
             }
 
-            CompleteReserved(frame, CreateTransportClosedException());
+            // A closed unbounded channel never accepted this frame. The caller
+            // owns the rejection and the stop path already wakes capacity waiters.
+            // In particular, a pending publisher still holds its completion gate.
+            // Reentering it here could wait on a cancellation blocked by that gate.
+            if (deferQueueMeasurement)
+            {
+                try { _returnBuffer(frame.Owner); }
+                finally { Interlocked.Add(ref _queuedBytes, -frame.Length); }
+            }
+            else
+            {
+                CompleteReserved(frame, exception: null, completeFlushWaiter: false);
+            }
             return SendEnqueueResult.Closed;
         }
 
@@ -509,7 +521,7 @@ internal sealed partial class RpcSession
             ReleaseFlushedBatch(pending);
         }
 
-        private bool TryReserve(int bytes, bool isProtocolProgress)
+        private bool TryReserve(int bytes, bool isProtocolProgress, bool deferQueueMeasurement = false)
         {
             if (bytes < 0)
                 return false;
@@ -536,7 +548,8 @@ internal sealed partial class RpcSession
                     return false;
                 if (Interlocked.CompareExchange(ref _queuedBytes, current + bytes, current) == current)
                 {
-                    SharpLinkTelemetry.AddSendQueueBytes(bytes);
+                    if (!deferQueueMeasurement)
+                        SharpLinkTelemetry.AddSendQueueBytes(bytes);
                     return true;
                 }
             }
