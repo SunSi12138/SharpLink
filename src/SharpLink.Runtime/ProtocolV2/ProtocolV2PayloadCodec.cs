@@ -438,27 +438,15 @@ public static partial class ProtocolV2PayloadCodec
         if (!IsDefinedErrorCode(code))
             throw ProtocolV2FrameParser.Violation($"Unknown error code {unchecked((ushort)codeBits)}.");
         var detailCode = unchecked((ushort)detailBits);
-        string message;
-        if (messageLength == 0)
-        {
-            message = string.Empty;
-        }
-        else
-        {
-            var messageSequence = reader.Sequence.Slice(reader.Position, messageLength);
-            if (code == SharpLinkErrorCode.ResourceExhausted &&
-                detailCode != SharpLinkErrorDetails.Unspecified &&
-                messageSequence.IsSingleSegment &&
-                SharpLinkResourceExhaustion.TryMatchCanonicalMessage(
-                    detailCode, messageSequence.FirstSpan, out var canonical))
-            {
-                message = canonical;
-            }
-            else
-            {
-                message = DecodeStrictUtf8(messageSequence, "Binary error message");
-            }
-        }
+        var messageSequence = reader.Sequence.Slice(reader.Position, messageLength);
+        var message = messageLength == 0
+            ? string.Empty
+            : code == SharpLinkErrorCode.ResourceExhausted &&
+              detailCode != SharpLinkErrorDetails.Unspecified &&
+              messageSequence.IsSingleSegment &&
+              SharpLinkResourceExhaustion.TryMatchCanonicalMessage(detailCode, messageSequence.FirstSpan, out var canonical)
+                ? canonical
+                : DecodeStrictUtf8(messageSequence, "Binary error message");
         return new ProtocolV2Error(
             code,
             detailCode,
