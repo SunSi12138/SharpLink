@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Threading.Tasks.Sources;
 using SharpLink.Client;
 using SharpLink.UnitTests.Runtime;
 using static SharpLink.UnitTests.Client.SharpLinkClientRetrySharedSupport;
@@ -25,8 +27,11 @@ public sealed class UnaryCompletionObserverTests
     public async Task InvalidConsumptionAndDuplicateRegistrationShouldLeaveTheCurrentObserverIntact()
     {
         await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory());
-        var first = new TaskCompletionSource<LeaseResult>();
-        var original = Observe(client, first.Task);
+        var first = new InlineSource<LeaseResult>();
+        Interlocked.Increment(ref LogicalCalls(client));
+        var original = UnaryCompletionObserver<LeaseResult>.ObserveLogical(first.Task, client, consumeCompleted: true);
+        var owner = typeof(ValueTask<LeaseResult>).GetField("_obj", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var originalOwner = owner.GetValue(original);
         var oldAwaiter = original.GetAwaiter();
         ExpectInvalid(() => oldAwaiter.GetResult());
         first.SetResult(new(10));
@@ -34,6 +39,8 @@ public sealed class UnaryCompletionObserverTests
 
         var second = new TaskCompletionSource<LeaseResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         var current = Observe(client, second.Task);
+        Ensure(originalOwner is UnaryCompletionSource<LeaseResult, UnaryCompletionObserver<LeaseResult>> &&
+            ReferenceEquals(originalOwner, owner.GetValue(current)), "the stale token must target the same rented observer");
         var currentAwaiter = current.GetAwaiter();
         var completion = current.AsTask();
         ExpectInvalid(() => oldAwaiter.GetResult());
@@ -49,6 +56,98 @@ public sealed class UnaryCompletionObserverTests
             catch (InvalidOperationException) { return; }
             throw new Exception("Invalid observer access was accepted.");
         }
+    }
+
+    // Drive the registered continuation directly on the producer's stack and context.
+    private sealed class InlineSource<T> : IValueTaskSource<T>
+    {
+        private ManualResetValueTaskSourceCore<T> _core;
+        private Action<object?>? _continuation;
+        private object? _state;
+        internal ValueTask<T> Task => new(this, _core.Version);
+
+        internal void SetResult(T value)
+        {
+            _core.SetResult(value);
+            _continuation!(_state);
+        }
+
+        public T GetResult(short token) => _core.GetResult(token);
+        public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+        {
+            Ensure(token == _core.Version && _continuation is null && flags == ValueTaskSourceOnCompletedFlags.None,
+                "the observer must own the only registration and dispatch its context");
+            _continuation = continuation;
+            _state = state;
+        }
+    }
+
+    private sealed class CompletionClock(AsyncLocal<string?> ambient) : TimeProvider
+    {
+        internal string? Seen;
+        public override long GetTimestamp()
+        {
+            Seen = ambient.Value;
+            ambient.Value = "clock";
+            return 0;
+        }
+    }
+
+    [Test]
+    [NotInParallel]
+    public async Task SuppressedFlowShouldIsolateInlineMeterAndFirstAttemptCallbacks()
+    {
+        await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory());
+        var ambient = new AsyncLocal<string?>();
+        string? meterSeen = null;
+        using var meter = new MeterListener
+        {
+            InstrumentPublished = static (instrument, owner) =>
+            {
+                if (ReferenceEquals(instrument.Meter, SharpLinkTelemetry.Meter) &&
+                    instrument.Name == "sharplink.calls.completed")
+                    owner.EnableMeasurementEvents(instrument);
+            }
+        };
+        meter.SetMeasurementEventCallback<long>((_, _, _, _) =>
+        {
+            meterSeen = ambient.Value;
+            ambient.Value = "meter";
+        });
+        meter.Start();
+
+        var clock = new CompletionClock(ambient);
+        var control = new SharpLinkClient.ResolvedCallControl(
+            RpcDeadline.FromTimestamp(1), null, null, TimeProvider: clock);
+        var attempt = new SharpLinkClient.FirstUnaryAttempt<RpcEmptyRequest, int>(
+            client, ClientInvokerTestHelper.SIdempotentUnaryMethod, default, RpcEmptyRequestCodec.Instance,
+            client.RuntimeContext.Codecs.GetCodec<int>(), control, null, default);
+        var observed = new InlineSource<int>();
+        var physical = new InlineSource<int>();
+        ValueTask<int> call, first;
+        ambient.Value = "launch";
+        using (ExecutionContext.SuppressFlow())
+        {
+            Interlocked.Increment(ref LogicalCalls(client));
+            var scope = SharpLinkTelemetry.CallScope.Start("client", ClientInvokerTestHelper.SIdempotentUnaryMethod, null);
+            call = UnaryCompletionObserver<int>.Observe(observed.Task, scope, client);
+            first = UnaryCompletionSource<int, SharpLinkClient.FirstUnaryAttempt<RpcEmptyRequest, int>>.Attach(
+                physical.Task, attempt, logicalOwner: null);
+        }
+
+        ambient.Value = "producer";
+        observed.SetResult(41);
+        var afterMeter = ambient.Value;
+        ambient.Value = "physical";
+        physical.SetResult(42);
+        var afterClock = ambient.Value;
+        Ensure(call.IsCompletedSuccessfully && first.IsCompletedSuccessfully &&
+            meterSeen == "producer" && afterMeter == "producer" && clock.Seen == "physical" && afterClock == "physical",
+            $"inline callbacks must preserve producer context (meter {meterSeen}/{afterMeter}, clock {clock.Seen}/{afterClock})");
+        Ensure(await call == 41 && await first == 42 && LogicalCalls(client) == 0,
+            "both inline completions retain their results and release the sole logical owner");
     }
 
     [Test]
@@ -83,9 +182,9 @@ public sealed class UnaryCompletionObserverTests
     [Test]
     [NotInParallel]
     public Task FirstRetryShouldRunInTheInvocationExecutionContext()
-        => VerifyDirectAndObservedAsync(VerifyRetryContextAsync);
+        => VerifyRetryPathsAsync(VerifyRetryContextAsync);
 
-    private static async Task VerifyRetryContextAsync()
+    private static async Task VerifyRetryContextAsync(RetryPath path)
     {
         var ambient = new AsyncLocal<string?>();
         var policy = new AmbientPolicy(ambient);
@@ -98,7 +197,7 @@ public sealed class UnaryCompletionObserverTests
         await client.ConnectAsync();
         var site = await ClientInvokerTestHelper.PrepareAsync(client, transport);
         ambient.Value = "caller";
-        var result = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, site).AsTask();
+        var result = InvokeRetry(client, site, path, SharpLinkTelemetryDetailMode.Basic).AsTask();
         ambient.Value = "outside";
         var first = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request)
             .WaitAsync(TimeSpan.FromSeconds(5));
@@ -111,10 +210,44 @@ public sealed class UnaryCompletionObserverTests
         Ensure(policy.Seen == "caller" && ambient.Value == "outside", "retry observes only its invocation context");
     }
 
-    private static async Task VerifyDirectAndObservedAsync(Func<Task> verify)
+    private enum RetryPath { Direct, FirstAttempt, Observed }
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "InvokeDirectUnaryRetryAndCompleteAsync")]
+    private static extern ValueTask<TResponse> InvokeDirect<TRequest, TResponse>(
+        SharpLinkClient client, in RpcMethodDescriptor method, in TRequest request,
+        IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
+        in SharpLinkClient.ResolvedCallControl control, CancellationToken cancellationToken);
+
+    private static ValueTask<int> InvokeRetry(SharpLinkClient client, SharpLinkClient.PreparedBindingSite site,
+        RetryPath path, SharpLinkTelemetryDetailMode detail)
     {
-        // The attempts counter alone does not enable logical call observation.
-        await verify();
+        if (path == RetryPath.Observed)
+            return ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, site);
+
+        // Probe each launch directly. Process-wide listeners can otherwise route both runs
+        // through the same loop. Basic detail keeps the policy probe on the suspended first
+        // attempt, while Detailed exercises its listener check after the counter callback.
+        var method = ClientInvokerTestHelper.SIdempotentUnaryMethod;
+        var control = client.ResolveCallControlForInvocation(
+            method, null, true, client.CaptureInterceptorGenerationForInvocation()) with
+        { PreparedSite = site, TelemetryDetailMode = detail };
+        var codec = client.RuntimeContext.Codecs.GetCodec<int>();
+        Interlocked.Increment(ref LogicalCalls(client));
+        if (path == RetryPath.Direct)
+            return InvokeDirect(client, method, default(RpcEmptyRequest), RpcEmptyRequestCodec.Instance, codec,
+                control, default);
+
+        var attempt = new SharpLinkClient.FirstUnaryAttempt<RpcEmptyRequest, int>(
+            client, method, default, RpcEmptyRequestCodec.Instance, codec, control, null, default);
+        var invocation = attempt.StartAsync().GetAwaiter().GetResult();
+        return UnaryCompletionObserver<int>.Observe(invocation, default, client);
+    }
+
+    private static async Task VerifyRetryPathsAsync(Func<RetryPath, Task> verify)
+    {
+        await verify(RetryPath.Direct);
+        await verify(RetryPath.FirstAttempt);
+        var started = 0;
         using var meter = new MeterListener
         {
             InstrumentPublished = static (instrument, owner) =>
@@ -124,10 +257,10 @@ public sealed class UnaryCompletionObserverTests
                     owner.EnableMeasurementEvents(instrument);
             }
         };
-        meter.SetMeasurementEventCallback<long>(static (_, _, _, _) => { });
+        meter.SetMeasurementEventCallback<long>((_, _, _, _) => Interlocked.Increment(ref started));
         meter.Start();
-        Ensure(SharpLinkTelemetry.ClientCallsEnabled, "the second run must observe logical calls");
-        await verify();
+        await verify(RetryPath.Observed);
+        Ensure(started == 1, "the end-to-end call must publish exactly one logical start");
     }
 
     private sealed class AmbientPolicy(AsyncLocal<string?> ambient) : ISharpLinkRetryPolicy
@@ -144,9 +277,9 @@ public sealed class UnaryCompletionObserverTests
     [Test]
     [NotInParallel]
     public Task ListenerAddedByAttemptCounterShouldStillObserveTheFirstAttempt()
-        => VerifyDirectAndObservedAsync(VerifyReentrantListenerAsync);
+        => VerifyRetryPathsAsync(VerifyReentrantListenerAsync);
 
-    private static async Task VerifyReentrantListenerAsync()
+    private static async Task VerifyReentrantListenerAsync(RetryPath path)
     {
         var transport = new TestClientTransportFactory();
         await using var client = ClientBuilderTestHelper.Build(transport,
@@ -184,7 +317,7 @@ public sealed class UnaryCompletionObserverTests
         });
         meter.Start();
 
-        var result = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, site).AsTask();
+        var result = InvokeRetry(client, site, path, SharpLinkTelemetryDetailMode.Detailed).AsTask();
         Ensure(ambient.Value == "caller", "synchronous meter callbacks must not mutate the caller context");
         var request = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request)
             .WaitAsync(TimeSpan.FromSeconds(5));

@@ -19,7 +19,7 @@ internal static class ClientInvokerTestHelper
         HasMethodTimeout: false,
         MethodTimeout: null);
 
-    private static readonly RpcMethodDescriptor SIdempotentUnaryMethod = new(
+    internal static readonly RpcMethodDescriptor SIdempotentUnaryMethod = new(
         FixtureContractId,
         4,
         RpcMethodKind.Unary,

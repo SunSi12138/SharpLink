@@ -25,7 +25,7 @@ internal sealed partial class SharpLinkClient
 
     // The outer call owns logical release. Only a suspended first attempt needs a shared
     // observer. The regular loop handles backoff, cancellation and outcome release on retry.
-    private struct FirstUnaryAttempt<TRequest, TResponse>(
+    internal struct FirstUnaryAttempt<TRequest, TResponse>(
         SharpLinkClient client, RpcMethodDescriptor method, TRequest request,
         IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
         ResolvedCallControl control, RpcMetricIdentity? metricIdentity, CancellationToken cancellationToken)

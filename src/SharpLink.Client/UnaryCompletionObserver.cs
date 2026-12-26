@@ -125,9 +125,20 @@ internal sealed class UnaryCompletionSource<T, TCompletion> : IValueTaskSource<T
         var context = _context;
         _context = null;
         if (context is null)
-            Complete();
+        {
+            // Suppressed flow leaves no launch context to restore. An inline source still
+            // owns its ambient state, even when the completing thread also suppresses flow.
+            var completion = new SuppressedFlowCompletion(this);
+            AsyncValueTaskMethodBuilder.Create().Start(ref completion);
+        }
         else
             ExecutionContext.Run(context, CompleteInContext, this);
+    }
+
+    private readonly struct SuppressedFlowCompletion(UnaryCompletionSource<T, TCompletion> source) : IAsyncStateMachine
+    {
+        public void MoveNext() => source.Complete();
+        public void SetStateMachine(IAsyncStateMachine stateMachine) => throw new InvalidOperationException();
     }
 
     private void Complete()
