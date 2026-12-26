@@ -463,29 +463,36 @@ public partial class TelemetryIntegrationTests
             Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded
         };
         ActivitySource.AddActivityListener(traces);
-        try
+        for (var i = 0; i < 2; i++)
         {
-            await service.FailAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(3));
-            throw new Exception("expected mapped synchronous service failure");
+            try
+            {
+                var failureTask = i == 0 ? service.FailAsync() : service.FailMappedAsync();
+                await failureTask.AsTask().WaitAsync(TimeSpan.FromSeconds(3));
+                throw new Exception("expected mapped synchronous service failure");
+            }
+            catch (SharpLinkException error)
+            {
+                Ensure(error.Code == SharpLinkErrorCode.FailedPrecondition, "mapped synchronous service failure");
+            }
+            Ensure(mapper.Calls == 2 + i && !mapper.SawMeterContext && !mapper.SawServerActivity &&
+                Volatile.Read(ref failed) == 2 + i && Volatile.Read(ref active) == 0 &&
+                Volatile.Read(ref duration) == 4 + i,
+                "faulted results and direct throws must restore the caller context and close one scope");
         }
-        catch (SharpLinkException error)
-        {
-            Ensure(error.Code == SharpLinkErrorCode.FailedPrecondition, "mapped synchronous service failure");
-        }
-        Ensure(mapper.Calls == 2 && !mapper.SawMeterContext && Volatile.Read(ref failed) == 2 &&
-            Volatile.Read(ref active) == 0 && Volatile.Read(ref duration) == 4,
-            "synchronous faults must isolate observer writes and close one scope");
     }
 
     private sealed class MetricsCompletionMapper(AsyncLocal<string?> ambient) : IRpcExceptionMapper
     {
         internal int Calls { get; private set; }
         internal bool SawMeterContext { get; private set; }
+        internal bool SawServerActivity { get; private set; }
 
         public SharpLinkException Map(Exception exception, SharpLinkServerInvocationContext context)
         {
             Calls++;
             SawMeterContext = ambient.Value == "meter callback";
+            SawServerActivity = ReferenceEquals(Activity.Current?.Source, SharpLinkTelemetry.ServerActivitySource);
             return new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "mapped pending failure", exception);
         }
     }

@@ -336,6 +336,13 @@ internal sealed partial class SharpLinkServer
                 telemetry.Complete();
                 return invocation;
             }
+            if (invocation.IsCompleted)
+            {
+                invocation.GetAwaiter().GetResult();
+                deferredMetrics = default;
+                telemetry.Complete();
+                return ValueTask.CompletedTask;
+            }
             // The static payload owner observes GetResult and closes telemetry before response
             // arbitration. Only the original, unmodified ambient can carry a sampled Activity.
             // A custom clock can run user code before the response owner captures that ambient.
@@ -353,7 +360,7 @@ internal sealed partial class SharpLinkServer
         }
         catch (Exception exception) when (!deferMetricFailure)
         {
-            CompleteDeferredServerMetrics(ref telemetry, exception);
+            telemetry.CompleteSynchronousServerFailure(exception);
             throw;
         }
     }
