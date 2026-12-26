@@ -11,13 +11,14 @@ public sealed class SharpLinkActivityTagTests
     [Arguments(true, true)]
     [Arguments(false, false)]
     [Arguments(false, true)]
-    public void RetryTagsRespectObserverTimingAndOwnership(bool full, bool collisions)
+    public void RetryTagsRespectObserverTimingAndOwnership(bool requestFull, bool collisions)
     {
         var method = new RpcMethodDescriptor(0x100000001, 0x200000002, RpcMethodKind.Unary, true, false, false, null);
         var identity = new RpcMetricIdentity(method);
         using var parent = new Activity("parent").SetIdFormat(ActivityIdFormat.W3C).Start();
         var sampled = new List<ActivityTagsCollection>();
         var started = new List<Activity>();
+        var fullAtStart = new List<bool>();
         var stopped = new List<Activity>();
         var valid = true;
         using var listener = new ActivityListener
@@ -25,13 +26,16 @@ public sealed class SharpLinkActivityTagTests
             ShouldListenTo = static source => ReferenceEquals(source, SharpLinkTelemetry.ClientActivitySource) ||
                 ReferenceEquals(source, SharpLinkTelemetry.ServerActivitySource),
             Sample = (ref ActivityCreationOptions<ActivityContext> options) =>
-                Sample(options.Tags, options.SamplingTags),
+                IsOurParent(Activity.Current) ? Sample(options.Tags, options.SamplingTags) : ActivitySamplingResult.None,
             SampleUsingParentId = (ref ActivityCreationOptions<string> options) =>
-                Sample(options.Tags, options.SamplingTags),
+                IsOurParent(Activity.Current) ? Sample(options.Tags, options.SamplingTags) : ActivitySamplingResult.None,
             ActivityStarted = activity =>
             {
+                if (!IsOurParent(activity.Parent))
+                    return;
                 // Record failures here. Exceptions from observers are deliberately isolated.
                 started.Add(activity);
+                fullAtStart.Add(activity.IsAllDataRequested);
                 valid &= activity.Status == ActivityStatusCode.Unset &&
                     activity.TagObjects.Count() == (collisions ? 2 : 0);
                 if (collisions)
@@ -47,7 +51,11 @@ public sealed class SharpLinkActivityTagTests
                         activity.SetTag("error.type", "started");
                 }
             },
-            ActivityStopped = stopped.Add
+            ActivityStopped = activity =>
+            {
+                if (IsOurParent(activity.Parent))
+                    stopped.Add(activity);
+            }
         };
         ActivitySource.AddActivityListener(listener);
 
@@ -65,10 +73,12 @@ public sealed class SharpLinkActivityTagTests
         server.Complete();
 
         Ensure(valid && sampled.Count == 4 && started.Count == 4 && stopped.Count == 4 &&
-            ReferenceEquals(Activity.Current, parent), "sampling, start, stop and parent restoration");
+            ReferenceEquals(Activity.Current, parent),
+            $"sampling={sampled.Count}, starts={started.Count}, stops={stopped.Count}, " +
+            $"callback values valid={valid}, parent restored={ReferenceEquals(Activity.Current, parent)}");
         Ensure(stopped.SequenceEqual(new[] { started[1], started[2], started[0], started[3] }), "stop order");
         var fromStart = collisions ? "started" : null;
-        Ensure(Equals(beforeFailure, fromStart) && Equals(firstNumber, full ? 1 : fromStart),
+        Ensure(Equals(beforeFailure, fromStart) && Equals(firstNumber, fullAtStart[1] ? 1 : fromStart),
             "attempt tags are available when Start returns and error.type changes only on failure");
         for (var index = 0; index < started.Count; index++)
         {
@@ -79,8 +89,11 @@ public sealed class SharpLinkActivityTagTests
                 "later tag writes must leave retained sampling tags intact");
             Ensure(span.TagObjects.Select(pair => pair.Key).Distinct().Count() == span.TagObjects.Count(),
                 "an observer-provided key must be updated in place");
-            Ensure(span.IsAllDataRequested == full &&
-                span.Status == (index == 1 ? ActivityStatusCode.Error : ActivityStatusCode.Ok), "terminal status");
+            // A process-wide listener can independently upgrade any of the four spans.
+            // The product must honor the actual decision from Start through completion.
+            var full = fullAtStart[index];
+            Ensure((!requestFull || full) && span.IsAllDataRequested == full, $"sampling on span {index}");
+            Ensure(span.Status == (index == 1 ? ActivityStatusCode.Error : ActivityStatusCode.Ok), "terminal status");
             var attempt = index is 1 or 2;
             var expectedParent = attempt ? started[0] : parent;
             Ensure(ReferenceEquals(span.Parent, expectedParent) && span.TraceId == expectedParent.TraceId &&
@@ -98,6 +111,11 @@ public sealed class SharpLinkActivityTagTests
                 => Ensure(Equals(span.GetTagItem(key), expected), $"unexpected {key} on span {index}");
         }
 
+        // Activity listeners are process-wide. Filter before reading SamplingTags or
+        // touching any callback-owned state, including when another test overlaps ours.
+        bool IsOurParent(Activity? candidate)
+            => ReferenceEquals(candidate, parent) || ReferenceEquals(candidate?.Parent, parent);
+
         ActivitySamplingResult Sample(IEnumerable<KeyValuePair<string, object?>>? initial, ActivityTagsCollection tags)
         {
             valid &= initial is null && tags.Count == 0;
@@ -107,7 +125,7 @@ public sealed class SharpLinkActivityTagTests
                 tags.Add("observer", sampled.Count);
                 tags.Add("rpc.system", "sampler");
             }
-            return full ? ActivitySamplingResult.AllDataAndRecorded : ActivitySamplingResult.PropagationData;
+            return requestFull ? ActivitySamplingResult.AllDataAndRecorded : ActivitySamplingResult.PropagationData;
         }
     }
 

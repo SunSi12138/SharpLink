@@ -37,6 +37,7 @@ internal static class ActivityTagAllocationProbe
         {
             var full = decision == ActivitySamplingResult.AllDataAndRecorded;
             int samples = 0, initial = 0, starts = 0, early = 0, stops = 0, tagCount = 0, errors = 0;
+            var unexpectedSampling = 0;
             using var listener = new ActivityListener
             {
                 ShouldListenTo = candidate => ReferenceEquals(candidate, source) || ReferenceEquals(candidate, client),
@@ -50,12 +51,17 @@ internal static class ActivityTagAllocationProbe
                 ActivityStarted = span =>
                 {
                     starts++;
+                    // Unlike a shared test host, this process must actually exercise both modes.
+                    if (span.IsAllDataRequested != full || span.Recorded != full)
+                        unexpectedSampling++;
                     if (span.EnumerateTagObjects().MoveNext())
                         early++;
                 },
                 ActivityStopped = span =>
                 {
                     stops++;
+                    if (span.IsAllDataRequested != full || span.Recorded != full)
+                        unexpectedSampling++;
                     var entries = span.EnumerateTagObjects();
                     while (entries.MoveNext())
                     {
@@ -125,15 +131,18 @@ internal static class ActivityTagAllocationProbe
                 const int count = 16_384;
                 for (var sample = -1; sample < 3; sample++)
                 {
-                    samples = initial = starts = early = stops = tagCount = errors = 0;
+                    samples = initial = starts = early = stops = tagCount = errors = unexpectedSampling = 0;
                     var before = GC.GetAllocatedBytesForCurrentThread();
                     for (var i = 0; i < count; i++)
                         run();
                     var bytes = GC.GetAllocatedBytesForCurrentThread() - before;
                     if (samples != count || starts != count || stops != count || initial != (upfront ? count : 0) ||
                         early != initial || tagCount != expectedTags * count || errors != (error ? count : 0) ||
-                        !ReferenceEquals(Activity.Current, parent))
-                        throw new InvalidOperationException($"Unexpected Activity callbacks or tags in {decision}/{mode}.");
+                        unexpectedSampling != 0 || !ReferenceEquals(Activity.Current, parent))
+                        throw new InvalidOperationException(
+                            $"Unexpected {decision}/{mode} callbacks {samples}/{starts}/{stops}, " +
+                            $"sampling mismatches={unexpectedSampling}, initial={initial}, early={early}, " +
+                            $"tags={tagCount}, errors={errors}.");
                     if (sample >= 0)
                         Console.WriteLine(FormattableString.Invariant(
                             $"[ActivityTags] mode={mode} sampling={decision} sample={sample} samples={samples} initial={initial} starts={starts} early={early} stops={stops} tags={tagCount} errors={errors} bytes={bytes} bytesPerOp={(double)bytes / count:F3}"));
