@@ -50,7 +50,7 @@ internal readonly struct UnaryCompletionObserver<T>(SharpLinkTelemetry.CallScope
         finally { logicalOwner.ReleaseDirectLogicalInvocation(); }
     }
 
-    internal void CompleteFailure(Exception failure)
+    internal void CompleteForwarded(Exception? failure)
     {
         var observed = scope;
         observed.Complete(failure);
@@ -167,7 +167,7 @@ internal sealed class UnaryCompletionSource<T, TCompletion> : IUnaryResultSource
     {
         if (typeof(TCompletion) == typeof(UnaryCompletionObserver<T>) && _failedInput.IsBound)
         {
-            ForwardFailure();
+            ForwardCompletion();
             return;
         }
         var invocation = _invocation;
@@ -196,18 +196,18 @@ internal sealed class UnaryCompletionSource<T, TCompletion> : IUnaryResultSource
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private void ForwardFailure()
+    private void ForwardCompletion()
     {
         var observer = (UnaryCompletionObserver<T>)(object)_completion;
         _completion = default;
         _invocation = default;
-        ExceptionDispatchInfo failure;
-        try { failure = _failedInput.Consume(); }
-        // A deadline can still win at claim time.
+        T result = default!;
+        ExceptionDispatchInfo? failure;
+        try { result = _failedInput.Consume(out failure); }
         catch (Exception exception) { failure = ExceptionDispatchInfo.Capture(exception); }
-        try { observer.CompleteFailure(failure.SourceException); }
+        try { observer.CompleteForwarded(failure?.SourceException); }
         catch (Exception exception) { failure = ExceptionDispatchInfo.Capture(exception); }
-        Publish(default!, failure);
+        Publish(result, failure);
     }
 
     private void FinishRetry()
@@ -253,13 +253,12 @@ internal sealed class UnaryCompletionSource<T, TCompletion> : IUnaryResultSource
         finally { Release(); }
     }
 
-    ExceptionDispatchInfo IUnaryResultSource<T>.ConsumeFailure(short token)
+    T IUnaryResultSource<T>.Consume(short token, out ExceptionDispatchInfo? failure)
     {
-        ExceptionDispatchInfo failure;
         lock (_gate)
             failure = _core.ClaimFailureUnderGate(token, ref _claimed);
         Release();
-        return failure;
+        return default!;
     }
 
     public ValueTaskSourceStatus GetStatus(short token)

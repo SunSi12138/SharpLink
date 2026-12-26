@@ -6,7 +6,7 @@ namespace SharpLink.Abstractions;
 
 internal interface IUnaryResultSource<T> : IValueTaskSource<T>
 {
-    ExceptionDispatchInfo ConsumeFailure(short token);
+    T Consume(short token, out ExceptionDispatchInfo? failure);
 }
 
 internal interface IUnaryInputObserver<T>
@@ -14,8 +14,9 @@ internal interface IUnaryInputObserver<T>
     void BindFailure(Action callback, IUnaryResultSource<T> source, short token);
 }
 
-// Only a faulting source offers a private receipt. Keep the normal ValueTask
-// intact: success and unrecognized registrations always use its GetResult.
+// Faults and direct cancellation/deadline notifications can offer a private
+// receipt. A notification leaves the actual result to claim time. Ordinary
+// success and unrecognized registrations always use ValueTask.GetResult.
 internal struct UnaryFailureInput<T>
 {
     private IUnaryResultSource<T>? _source;
@@ -42,11 +43,11 @@ internal struct UnaryFailureInput<T>
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    internal ExceptionDispatchInfo Consume()
+    internal T Consume(out ExceptionDispatchInfo? failure)
     {
         var source = _source!;
         var token = _token;
         this = default;
-        return source.ConsumeFailure(token);
+        return source.Consume(token, out failure);
     }
 }

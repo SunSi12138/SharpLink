@@ -113,7 +113,7 @@ internal sealed class ClientResponseOnlyObserver<TResponse> : IUnaryResultSource
     private void Consume()
     {
         if (_failedInput.IsBound)
-            _failure = _failedInput.Consume();
+            _result = _failedInput.Consume(out _failure);
         else
             _result = _input.GetAwaiter().GetResult();
     }
@@ -159,14 +159,14 @@ internal sealed class ClientResponseOnlyObserver<TResponse> : IUnaryResultSource
         }
     }
 
-    ExceptionDispatchInfo IUnaryResultSource<TResponse>.ConsumeFailure(short token)
+    TResponse IUnaryResultSource<TResponse>.Consume(short token, out ExceptionDispatchInfo? failure)
     {
         lock (_gate)
         {
-            var failure = _core.ClaimFailureUnderGate(token, ref _claimed);
+            failure = _core.ClaimFailureUnderGate(token, ref _claimed);
             _consumed = true;
             TryRecycle();
-            return failure;
+            return default!;
         }
     }
 
