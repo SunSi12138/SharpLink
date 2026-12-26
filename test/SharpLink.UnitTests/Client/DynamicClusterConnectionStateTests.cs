@@ -1,4 +1,5 @@
 using System.IO.Pipelines;
+using System.Reflection;
 using SharpLink.Client;
 
 namespace SharpLink.UnitTests.Client;
@@ -32,6 +33,50 @@ public sealed class DynamicClusterConnectionStateTests
             "an immediately detached connection must not consume retiring budget");
         Ensure(endpoint.ReadyConnections.Length == 0,
             "draining must remove the connection from the ready publication");
+    }
+
+    [Test]
+    public async Task PowerOfTwoShouldHandleDrainedConnectionsInACapturedEndpointSnapshot()
+    {
+        await using var client = ClientBuilderTestHelper.Build(DynamicClusterTransportPlaceholder.Instance);
+        await using var firstConnection = CreateConnection(client, "first", 1);
+        await using var secondConnection = CreateConnection(client, "second", 2);
+        var first = CreateEndpointState("first", 1);
+        var second = CreateEndpointState("second", 2);
+        var endpoints = new[] { first, second };
+        var connections = new SharpLinkClient.DynamicClusterConnectionState();
+        connections.Add(first, firstConnection);
+        connections.Add(second, secondConnection);
+        connections.PublishReadyConnections(endpoints);
+
+        // Exercise the private dynamic topology through its normal publication and selection methods.
+        var type = typeof(SharpLinkClient).GetNestedType("DynamicClusterTopologyState", BindingFlags.NonPublic)!;
+        var topology = Activator.CreateInstance(type, SharpLinkLoadBalancingStrategy.PowerOfTwoChoices, null)!;
+        var byId = new Dictionary<string, SharpLinkClient.DynamicEndpointState>
+        {
+            ["first"] = first,
+            ["second"] = second
+        };
+        type.GetMethod("CommitCurrent")!.Invoke(topology, [byId, endpoints, 1L]);
+        var publish = type.GetMethod("PublishReadySnapshot")!;
+        publish.Invoke(topology, [false]);
+        var captured = type.GetProperty("SelectionSnapshot")!.GetValue(topology)!;
+        var select = type.GetMethod("SelectEndpoint", [captured.GetType(), typeof(ulong)])!;
+        int Select(ulong excluded) => (int)select.Invoke(topology, [captured, excluded])!;
+
+        Ensure(connections.TryMarkDraining(firstConnection, out _, out _), "the first connection must drain");
+        connections.PublishReadyConnections(endpoints);
+        Ensure(Select(0) == 1, "the surviving dynamic endpoint must win regardless of draw order");
+
+        Ensure(connections.TryMarkDraining(secondConnection, out _, out _), "the second connection must drain");
+        connections.PublishReadyConnections(endpoints);
+        publish.Invoke(topology, [false]);
+        var selected = Select(0);
+        Ensure(selected is 0 or 1 &&
+            EndpointSelectionKernel.SelectConnection(endpoints[selected].ReadyConnections) is null,
+            "two drained dynamic candidates must reach the normal reservation miss");
+        Ensure(Select(1UL << selected) == 1 - selected,
+            "the caller must be able to exclude the drained dynamic draw");
     }
 
     [Test]
