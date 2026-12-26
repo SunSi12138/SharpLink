@@ -64,6 +64,10 @@ public class GeneratedMixedDtoListBenchmarks
         return _writer.WrittenCount;
     }
 
+    [Benchmark]
+    public List<GeneratedMixedDirectDto>? Deserialize()
+        => _codec.Deserialize(new ReadOnlySequence<byte>(_writer.WrittenMemory));
+
     [GlobalCleanup]
     public void Cleanup()
     {

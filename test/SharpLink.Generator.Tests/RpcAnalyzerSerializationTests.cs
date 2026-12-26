@@ -147,8 +147,13 @@ public interface IHelloService : SharpLink.Sdk.IService
             "each eligible DTO must gate whole-payload reservation on the SharpLink packet writer");
         Ensure(CountOccurrences(generated, "__rpcWriter.GetSpan(checked(__encodedSize + 4));") == 4,
             "each eligible DTO must make one capacity request including existing varuint request slack");
-        Ensure(CountOccurrences(generated, "__rpcWriter.Advance(0);") == 4,
-            "the discarded reservation must complete its buffer lease");
+        Ensure(CountOccurrences(generated, "__rpcWriter.Advance(0);") == 3 &&
+               CountOccurrences(generated, "__rpcWriter.Advance(__offset);") == 1,
+            "the four-field DTO must write into its reservation and all others must release theirs");
+        Ensure(CountOccurrences(generated, "reader.Advance(reader.UnreadSpan.Length - __fields.Length);") == 1,
+            "only the four-field DTO has multiple direct fields with single-byte keys");
+        Ensure(CountOccurrences(generated, "global::System.MemoryExtensions.AsSpan(__string_") == 4,
+            "the contiguous writer must not bind consumer-defined AsSpan extensions");
         Ensure(CountOccurrences(generated, "var __encodedSize =") == 4,
             "each eligible DTO must compute one checked encoded size");
         Ensure(!generated.Contains("RpcGeneratedCodecWire.WriteString(writer, value.Field", StringComparison.Ordinal),
