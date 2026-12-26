@@ -386,7 +386,8 @@ public partial class SharpLinkServerInvocationTests
 
         internal ServerDispatchHarness(IRpcStub stub, PipeWriter output, int maxSendQueueBytes,
             TimeProvider? timeProvider = null, ILoggerFactory? loggerFactory = null,
-            ISharpLinkCompressionProvider? compression = null)
+            ISharpLinkCompressionProvider? compression = null,
+            long? maxPreAdmissionStreamBytes = null)
         {
             _output = output;
             var builder = SharpLinkServerBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
@@ -396,6 +397,8 @@ public partial class SharpLinkServerInvocationTests
                     options.FlowControl.MaxSendQueueBytes = maxSendQueueBytes;
                     if (compression is not null)
                         options.Compression.Providers.Add(compression);
+                    if (maxPreAdmissionStreamBytes.HasValue)
+                        options.FlowControl.MaxPreAdmissionStreamBytesPerServer = maxPreAdmissionStreamBytes.Value;
                 })
                 .UseTransport(new IdleListener());
             if (timeProvider is not null)
