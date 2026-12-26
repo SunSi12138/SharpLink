@@ -22,11 +22,12 @@ public class ClientStreamLocalReceiveFailureTests
         var runtimeContext = (SharpLinkRuntimeContext)client.RuntimeContext;
         var input = new Pipe();
         var output = new Pipe();
+        var gate = new BackpressuredSendOwnershipTests.GatePipeWriter(output.Writer);
         await using var session = RpcSessionTestFixture.CreateSessionOverTestTransport(
             "local-receive-overflow-owner",
             input.Reader,
-            output.Writer,
-            RpcSessionTestFixture.ClientOptions(runtimeContext),
+            gate,
+            RpcSessionTestFixture.ClientOptions(runtimeContext, new RpcSessionFlushOptions(1, TimeSpan.FromMilliseconds(1))),
             completeHandshake: false);
         RpcSessionTestFixture.CompleteHandshake(
             session,
@@ -78,35 +79,47 @@ public class ClientStreamLocalReceiveFailureTests
             throw new Exception($"test Request was not published: {rejection}");
         }
 
-        for (var index = 0; index <= ReceiveBufferLimit; index++)
-            await session.StreamManager.DispatchChunkAsync(requestId, 0, Payload);
+        // Hold the Request flush inside the normal drain. Put more than one
+        // progress burst ahead of the final credit, then let the same drain
+        // pick up Cancel without returning to the pump's loop-top priority check.
+        try
+        {
+            await gate.FirstFlushEntered.Task.WaitAsync(RaceCoordinationTimeout);
+            for (var index = 0; index < 257; index++)
+                await session.SendPingWithBackpressureAsync();
 
-        Ensure(connection.PendingCalls.Contains(requestId) &&
-               connection.ActiveCallCount == 1 &&
-               session.StreamManager.ActiveStreamCount == 1,
-            "closing dispatch admission after local overflow must not be mistaken for removing pending ownership or the inbound route");
+            for (var index = 0; index <= ReceiveBufferLimit; index++)
+                await session.StreamManager.DispatchChunkAsync(requestId, 0, Payload);
 
-        var enumerator = dispatcher.GetAsyncEnumerator();
-        Ensure(await enumerator.MoveNextAsync() && enumerator.Current == 17,
-            "a previously accepted item must remain consumable after the local receive buffer fails");
-        await enumerator.DisposeAsync();
+            Ensure(connection.PendingCalls.Contains(requestId) &&
+                   connection.ActiveCallCount == 1 &&
+                   session.StreamManager.ActiveStreamCount == 1,
+                "closing dispatch admission after local overflow must not be mistaken for removing pending ownership or the inbound route");
 
-        Ensure(!connection.PendingCalls.Contains(requestId) &&
-               connection.PendingCalls.Count == 0 &&
-               connection.ActiveCallCount == 0 &&
-               session.StreamManager.ActiveStreamCount == 0,
-            "disposing a locally failed stream must retire both pending ownership and its actual StreamManager route");
+            var enumerator = dispatcher.GetAsyncEnumerator();
+            Ensure(await enumerator.MoveNextAsync() && enumerator.Current == 17,
+                "a previously accepted item must remain consumable after the local receive buffer fails");
+            await enumerator.DisposeAsync();
 
-        await enumerator.DisposeAsync();
-        Ensure(connection.ActiveCallCount == 0 && session.StreamManager.ActiveStreamCount == 0,
-            "repeated disposal must not release an owner or route twice");
+            Ensure(!connection.PendingCalls.Contains(requestId) &&
+                   connection.PendingCalls.Count == 0 &&
+                   connection.ActiveCallCount == 0 &&
+                   session.StreamManager.ActiveStreamCount == 0,
+                "disposing a locally failed stream must retire both pending ownership and its actual StreamManager route");
+
+            await enumerator.DisposeAsync();
+            Ensure(connection.ActiveCallCount == 0 && session.StreamManager.ActiveStreamCount == 0,
+                "repeated disposal must not release an owner or route twice");
+        }
+        finally
+        {
+            gate.Release();
+        }
 
         var requestFrames = await ReadRequestFramesAsync(session, output, requestId);
         var requestIndex = requestFrames.IndexOf(ProtocolV2FrameType.Request);
-        var creditIndex = requestFrames.IndexOf(ProtocolV2FrameType.WindowUpdate);
+        var creditIndex = requestFrames.LastIndexOf(ProtocolV2FrameType.WindowUpdate);
         var cancelIndex = requestFrames.IndexOf(ProtocolV2FrameType.Cancel);
-        // The send pump can prioritize WindowUpdate over Request, but both must enter
-        // the outbound stream before the local-abandonment Cancel.
         Ensure(requestIndex >= 0 && creditIndex >= 0 &&
                requestIndex < cancelIndex && creditIndex < cancelIndex,
             $"final receive-credit WindowUpdate and the published Request must precede ConsumerAbandoned Cancel; actual: [{string.Join(", ", requestFrames)}]");
@@ -256,15 +269,30 @@ public class ClientStreamLocalReceiveFailureTests
         var read = await output.Reader.ReadAsync().AsTask().WaitAsync(RaceCoordinationTimeout);
         var remaining = read.Buffer;
         var frames = new List<ProtocolV2FrameType>();
+        long credit = 0;
         while (ProtocolV2FrameParser.TryReadFrame(
                    ref remaining,
                    session.RuntimeContext.Protocol,
                    out var header,
-                   out _))
+                   out var payload))
         {
-            if (header.RequestId == unchecked((ulong)requestId))
-                frames.Add(header.Type);
+            if (header.RequestId != unchecked((ulong)requestId))
+                continue;
+            frames.Add(header.Type);
+            if (header.Type == ProtocolV2FrameType.WindowUpdate)
+            {
+                var update = ProtocolV2PayloadCodec.ReadWindowUpdate(payload);
+                Ensure(update.StreamId == 0, "credits must belong to the abandoned stream");
+                credit += update.Credit;
+            }
+            else if (header.Type == ProtocolV2FrameType.Cancel)
+            {
+                Ensure(ProtocolV2PayloadCodec.ReadCancelReason(payload) == ProtocolV2CancelReason.ConsumerAbandoned,
+                    "local abandonment must transmit the negotiated cancellation reason");
+            }
         }
+        Ensure(credit == (ReceiveBufferLimit + 1) * sizeof(int),
+            $"all accepted and rejected bytes must be credited exactly once; actual credit: {credit}");
         Ensure(remaining.IsEmpty, "the flushed send queue must contain complete frames");
         output.Reader.AdvanceTo(read.Buffer.End);
         return frames;

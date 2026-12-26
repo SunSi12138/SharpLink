@@ -202,40 +202,6 @@ internal sealed partial class RpcSession
         }
     }
 
-    internal void SendPacket(
-        IRpcByteBufferWriter packet,
-        IRequestEmissionFailureObserver? failureObserver = null)
-    {
-        ArgumentNullException.ThrowIfNull(packet);
-        if (Volatile.Read(ref _terminal) is { } terminal)
-        {
-            RuntimeContext.Buffers.Return(packet);
-            throw terminal.Exception;
-        }
-
-        try
-        {
-            packet = PrepareOutboundPacket(packet, CancellationToken.None);
-        }
-        catch
-        {
-            RuntimeContext.Buffers.Return(packet);
-            throw;
-        }
-        ValidateOutboundPacketOrReturn(packet, allowEmpty: false);
-
-        var result = GetOrCreatePumpOrReturn(packet)
-            .TryEnqueue(CreateFrame(packet, forceFlush: false, flushCompletion: null, failureObserver));
-        if (result == SendEnqueueResult.Full)
-        {
-            throw SharpLinkResourceExhaustion.Create(
-                SharpLinkResourceExhaustion.SendQueueCapacity,
-                $"Session send queue exceeded its {RuntimeContext.FlowControl.MaxSendQueueBytes}-byte limit (send_queue_capacity).");
-        }
-        if (result == SendEnqueueResult.Closed)
-            throw GetTerminalException();
-    }
-
     internal ValueTask SendPacketAndFlushAsync(
         IRpcByteBufferWriter packet,
         CancellationToken ct = default)
