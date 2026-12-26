@@ -130,7 +130,7 @@ public class RuntimeHotPathBenchmarks
         return writer.WrittenMemory.ToArray();
     }
 
-    private static ReadOnlySequence<byte> CreateSegmented(byte[] bytes, int segmentSize)
+    internal static ReadOnlySequence<byte> CreateSegmented(byte[] bytes, int segmentSize)
     {
         Segment? first = null;
         Segment? last = null;
@@ -157,6 +157,63 @@ public class RuntimeHotPathBenchmarks
             Next = next;
             return next;
         }
+    }
+}
+
+// The frame parser benchmarks stop at the payload. Measure the next server read
+// independently, with a split inside the routing token as a fallback control.
+[MemoryDiagnoser]
+public class ServerRequestEnvelopeBenchmarks
+{
+    private SharpLinkRuntimeContext _context = null!;
+    private RpcSession _session = null!;
+    private ReadOnlySequence<byte> _contiguous;
+    private ReadOnlySequence<byte> _segmented;
+    private ProtocolV2FrameFlags _flags;
+
+    [Params(false, true)]
+    public bool Timed { get; set; }
+
+    [GlobalSetup]
+    public void Setup()
+    {
+        _context = new SharpLinkRuntimeContextBuilder().Build(includeGeneratedAssemblyCatalog: false);
+        _session = new RpcSession(
+            new BenchmarkTransport("request-envelope"),
+            new RpcSessionCreationOptions(RpcSessionRole.Server, _context));
+        _flags = ProtocolV2FrameFlags.HasReturn;
+        var bytes = new byte[ProtocolV2Constants.RequestPrefixBytes + (Timed ? sizeof(long) : 0) + sizeof(int)];
+        BinaryPrimitives.WriteInt64LittleEndian(bytes, 11);
+        BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(sizeof(long)), 22);
+        if (Timed)
+        {
+            _flags |= ProtocolV2FrameFlags.HasTimeBudget | ProtocolV2FrameFlags.Cancellable;
+            BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(ProtocolV2Constants.RequestPrefixBytes),
+                TimeSpan.TicksPerSecond);
+        }
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(bytes.Length - sizeof(int)), 42);
+        _contiguous = new ReadOnlySequence<byte>(bytes);
+        _segmented = RuntimeHotPathBenchmarks.CreateSegmented(bytes, 7);
+    }
+
+    [GlobalCleanup]
+    public async Task Cleanup()
+    {
+        await _session.DisposeAsync().ConfigureAwait(false);
+        _context.Dispose();
+    }
+
+    [Benchmark]
+    public long Contiguous() => Read(_contiguous);
+
+    [Benchmark]
+    public long Segmented() => Read(_segmented);
+
+    private long Read(ReadOnlySequence<byte> payload)
+    {
+        var envelope = ServerRequestEnvelopeReader.Read(
+            _session, payload, _flags, SharpLinkProtocolOptions.DefaultMaxMetadataBytes, TimeProvider.System);
+        return envelope.InterfaceHash ^ envelope.MethodHash ^ envelope.Arguments.Length ^ (envelope.RpcDeadline.HasValue ? 1L : 0L);
     }
 }
 
