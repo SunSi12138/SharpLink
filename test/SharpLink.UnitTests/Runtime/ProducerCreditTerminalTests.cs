@@ -7,7 +7,7 @@ public sealed class ProducerCreditTerminalTests
     {
         foreach (var useSlot in new[] { false, true })
         {
-            var flow = new StreamFlowController(8, 8, 8);
+            var flow = new StreamFlowController(8, 8, maxFramePayloadBytes: 8 + sizeof(ushort));
             await flow.AcquireSendCreditAsync(1, 1, 8, default);
             using var cancellation = new CancellationTokenSource();
             var wait = flow.TryAcquireSendCreditAsync(1, 1, 8, cancellation.Token, useSlot);
@@ -35,7 +35,7 @@ public sealed class ProducerCreditTerminalTests
     {
         foreach (var useSlot in new[] { false, true })
         {
-            var flow = new StreamFlowController(8, 8, 8);
+            var flow = new StreamFlowController(8, 8, maxFramePayloadBytes: 8 + sizeof(ushort));
             await flow.AcquireSendCreditAsync(1, 1, 8, default);
             using var first = new CancellationTokenSource();
             var granted = flow.TryAcquireSendCreditAsync(1, 1, 8, first.Token, useSlot);
