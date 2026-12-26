@@ -127,9 +127,20 @@ public partial class StreamManagerTests
             var first = new RecordingDispatcher();
             var second = new RecordingDispatcher();
             manager.Register(7008, 0, output);
-            manager.Register(7008, 1, first);
             manager.Register(7008, 2, second);
+            var routes = NamedDictionaryRoutes(manager, 7008);
+            await manager.DispatchChunkAsync(7008, 1, default);
+            await manager.DispatchChunkAsync(7008, 2, default);
+            NamedDictionaryEnsure(second.DispatchCount == 1 && manager.DroppedStreamFrames == 1 &&
+                !NamedDictionaryExists(routes), "the second input alone must not occupy the first slot");
+            manager.Register(7008, 1, first);
+            await manager.DispatchChunkAsync(7008, 1, default);
             manager.Unregister(7008, 1);
+            await manager.DispatchChunkAsync(7008, 1, default);
+            await manager.DispatchChunkAsync(7008, 2, default);
+            NamedDictionaryEnsure(first.DispatchCount == 1 && second.DispatchCount == 2 &&
+                manager.DroppedStreamFrames == 2 && !NamedDictionaryExists(routes),
+                "reverse input registration or removal changed the surviving second route");
             if (terminate)
                 manager.CompleteAll(null);
             else

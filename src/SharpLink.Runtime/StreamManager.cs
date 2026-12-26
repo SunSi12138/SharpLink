@@ -101,9 +101,11 @@ internal sealed partial class StreamManager
         return requestDispatchers;
     }
 
-    private static DispatcherEntry BindNewRoute(IStreamDispatcher dispatcher)
+    private static DispatcherEntry BindNewRoute(ushort streamId, IStreamDispatcher dispatcher)
     {
-        var entry = new DispatcherEntry(dispatcher);
+        var entry = streamId == SecondInputStreamId
+            ? new SecondInputEntry(dispatcher)
+            : new DispatcherEntry(dispatcher);
         if (dispatcher is not IStreamDispatchLease lease)
             return entry;
         try
@@ -130,7 +132,7 @@ internal sealed partial class StreamManager
     {
         // Claim the lease before any rejection callback. A duplicate pooled
         // dispatcher must not be completed on behalf of the rejected request.
-        var entry = BindNewRoute(dispatcher);
+        var entry = BindNewRoute(streamId, dispatcher);
         if (Interlocked.Increment(ref _activeStreamCount) > _maxActiveStreams)
         {
             Interlocked.Decrement(ref _activeStreamCount);
@@ -775,7 +777,6 @@ internal sealed partial class StreamManager
         private int _registrations;
         private bool _removedEmpty;
         private bool _drained;
-        private Exception? _drainError;
 
         // A lookup may return a container just before its last sibling unregisters.
         // Retry only an empty eviction. A request drain instead owns the terminal
@@ -799,7 +800,7 @@ internal sealed partial class StreamManager
                 if (endRegistration)
                     _registrations--;
                 if (_registrations == 0 && !_drained && !_removedEmpty &&
-                    _defaultDispatcher is null && _secondNamedRoute is null &&
+                    _defaultDispatcher is null &&
                     _namedRoutes is null or Dictionary<ushort, DispatcherEntry> { Count: 0 })
                 {
                     // The map never enters a request gate while holding a stripe.
@@ -935,14 +936,20 @@ internal sealed partial class StreamManager
         }
     }
 
-    private sealed class DispatcherEntry : IStreamDispatchState
+    private class DispatcherEntry : IStreamDispatchState
     {
         private const int ClosedMask = int.MinValue;
         private const int CountMask = int.MaxValue;
         private int _state;
-        private int _detached;
-        private int _receiveTerminalPublished;
-        private int _peerTerminalReceived;
+
+        // Independent, monotonic signals. Never overwrite a concurrent terminal
+        // or detach notification, and leave the full dispatch count available.
+        private const int PeerTerminal = 1;
+        private const int ReceiveTerminalPublished = 2;
+        private const int Detached = 4;
+        private const int DrainedNotified = 8;
+        private int _signals;
+
         // Lazily shares the distinct drain/detach completions without growing common entries.
         private DispatcherEntryCompletions? _completions;
 
@@ -953,15 +960,15 @@ internal sealed partial class StreamManager
 
         public bool HasActiveDispatches => (Volatile.Read(ref _state) & CountMask) != 0;
 
-        public bool IsDetached => Volatile.Read(ref _detached) != 0;
+        public bool IsDetached => (Volatile.Read(ref _signals) & Detached) != 0;
 
-        internal bool PeerTerminalReceived => Volatile.Read(ref _peerTerminalReceived) != 0;
+        internal bool PeerTerminalReceived => (Volatile.Read(ref _signals) & PeerTerminal) != 0;
 
         internal void MarkPeerTerminalReceived()
-            => Volatile.Write(ref _peerTerminalReceived, 1);
+            => Interlocked.Or(ref _signals, PeerTerminal);
 
         internal bool TryPublishReceiveTerminal()
-            => Interlocked.CompareExchange(ref _receiveTerminalPublished, 1, 0) == 0;
+            => (Interlocked.Or(ref _signals, ReceiveTerminalPublished) & ReceiveTerminalPublished) == 0;
 
         internal bool TryAcquire()
         {
@@ -1043,7 +1050,7 @@ internal sealed partial class StreamManager
         internal void Detach()
         {
             Close();
-            if (Interlocked.CompareExchange(ref _detached, 1, 0) != 0)
+            if ((Interlocked.Or(ref _signals, Detached) & Detached) != 0)
                 return;
             Volatile.Read(ref _completions)?.SignalDetached();
             if (!HasActiveDispatches)
@@ -1055,7 +1062,7 @@ internal sealed partial class StreamManager
             // Detach and the last Release can both see a closed, idle entry. Only
             // one may notify the dispatcher, which could be rented again immediately.
             if (Dispatcher is IStreamDispatchLease lease &&
-                Interlocked.CompareExchange(ref _detached, 2, 1) == 1)
+                (Interlocked.Or(ref _signals, DrainedNotified) & DrainedNotified) == 0)
                 lease.OnDispatchesDrained();
         }
 

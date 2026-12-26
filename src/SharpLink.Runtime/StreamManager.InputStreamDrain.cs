@@ -63,7 +63,7 @@ internal sealed partial class StreamManager
         {
             lock (NamedRouteGate)
             {
-                if (_namedRoutes is null && _secondNamedRoute is null)
+                if (_drained || _namedRoutes is null)
                     return default;
                 var first = GetNamedUnderGate(FirstInputStreamId)?.Dispatcher as PreAdmissionStreamDispatcher;
                 first?.RequirePhysicalChildJoin();
