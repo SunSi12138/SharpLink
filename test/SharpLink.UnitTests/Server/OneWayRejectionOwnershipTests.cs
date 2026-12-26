@@ -200,7 +200,7 @@ public partial class SharpLinkServerInvocationTests
             OneWayLogFailure = failure,
             OnResourceExhausted = () => throw failure
         };
-        var stub = new OneWayRejectionStub();
+        var stub = new OneWayRejectionStub(hasInput: selectorFails);
         await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024, loggerFactory: logs);
         harness.Server.EnableAdmissionControl(options =>
         {
@@ -211,7 +211,16 @@ public partial class SharpLinkServerInvocationTests
         });
         var program = harness.Server.CurrentAdmissionProgramForTests!;
         using var holder = selectorFails ? null : program.Controller.GlobalConcurrencyStateForTests!.AttemptAcquire(1);
-        await harness.Dispatch(1, ProtocolV2FrameFlags.OneWay).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        var pending = selectorFails
+            ? harness.DispatchOneWayInput(1)
+            : harness.Dispatch(1, ProtocolV2FrameFlags.OneWay).AsTask();
+        await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        if (selectorFails)
+        {
+            var streams = harness.Session.StreamManager;
+            Ensure(streams.TryCompleteTerminalStream(1, 1, null) && !streams.TryCompleteTerminalStream(1, 1, null),
+                "a rejected OneWay input must keep its discard route through a logging failure until the peer completes");
+        }
         Ensure(ReferenceEquals(logs.OneWayFailure, selectorFails ? selectorFailure : null) &&
                logs.ErrorEntries.Count(entry => ReferenceEquals(entry.Exception, failure)) == 1 &&
                stub.Invocations == 0 && harness.Connection.CallCancellations.Count == 0 &&
@@ -221,7 +230,7 @@ public partial class SharpLinkServerInvocationTests
         await output.Reader.CompleteAsync();
     }
 
-    private sealed class OneWayRejectionStub(bool failFirst = false) : IRpcStub
+    private sealed class OneWayRejectionStub(bool failFirst = false, bool hasInput = false) : IRpcStub
     {
         public long InterfaceHash => 802;
         internal int Invocations { get; private set; }
@@ -229,7 +238,8 @@ public partial class SharpLinkServerInvocationTests
         public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
         {
             method = methodId == 1
-                ? new(new RpcMethodDescriptor(InterfaceHash, methodId, RpcMethodKind.OneWay, false, false, false, null)
+                ? new(new RpcMethodDescriptor(InterfaceHash, methodId, RpcMethodKind.OneWay,
+                    false, hasInput, false, null, ClientStreamCount: hasInput ? 1 : 0)
                 { SupportsCancellation = true }, Execute)
                 : default;
             return methodId == 1;

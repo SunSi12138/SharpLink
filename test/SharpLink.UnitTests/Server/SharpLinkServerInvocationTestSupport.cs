@@ -459,6 +459,8 @@ public partial class SharpLinkServerInvocationTests
         internal ValueTask Dispatch(long requestId, ProtocolV2FrameFlags flags, TimeSpan? timeBudget = null)
             => new(_dispatch.Dispatch(requestId, flags, timeBudget: timeBudget));
 
+        internal Task DispatchOneWayInput(long requestId) => _dispatch.DispatchOneWayInput(requestId);
+
         internal Task DispatchPreparedPayload(long requestId, byte[] payload, ProtocolV2FrameFlags flags)
             => _dispatch.DispatchPreparedPayload(requestId, payload, flags);
 
