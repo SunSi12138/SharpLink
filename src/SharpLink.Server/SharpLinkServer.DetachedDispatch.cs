@@ -21,9 +21,28 @@ internal sealed partial class SharpLinkServer
         internal Task Result = Task.CompletedTask;
 
         public void MoveNext()
-            => Result = server.DispatchRequestCore(
-                connection, requestId, flags, payload,
-                requestCancellationMap, serverLoopToken, oneWayInputCount, detachResponse);
+        {
+            try
+            {
+                Result = server.DispatchRequestCore(
+                    connection, requestId, flags, payload,
+                    requestCancellationMap, serverLoopToken, oneWayInputCount, detachResponse);
+            }
+            catch (Exception exception)
+            {
+                // Scope creation and disposal can throw outside the dispatch catch.
+                // Preserve the async entry boundary for both kinds of callers.
+                if (!detachResponse)
+                {
+                    var builder = AsyncTaskMethodBuilder.Create();
+                    builder.SetException(exception);
+                    Result = builder.Task;
+                    return;
+                }
+                try { LogRpcDispatchUnhandledException(server._logger, exception); }
+                catch (Exception) { } // A broken logger cannot stop the read loop.
+            }
+        }
 
         public void SetStateMachine(IAsyncStateMachine stateMachine)
             => throw new InvalidOperationException();

@@ -373,29 +373,40 @@ internal static class RpcSessionExtensions
         int maxMessageBytes,
         CancellationToken cancellationToken)
     {
-        var writer = session.RentFrameWriter();
-        var ownsWriter = true;
         try
         {
-            var token = writer.BeginPacket(
-                frameType, ProtocolV2FrameFlags.Error, unchecked((ulong)requestId));
-            ProtocolV2PayloadCodec.WriteError(
-                writer,
-                code,
-                detailCode,
-                message,
-                maxMessageBytes,
-                out var truncated);
-            writer.EndPacket(token);
-            if (truncated)
-                SetTruncatedFlag(writer, token);
-            ownsWriter = false;
-            return session.SendPacketWithBackpressureAsync(writer, cancellationToken);
+            var writer = session.RentFrameWriter();
+            var ownsWriter = true;
+            try
+            {
+                var token = writer.BeginPacket(
+                    frameType, ProtocolV2FrameFlags.Error, unchecked((ulong)requestId));
+                ProtocolV2PayloadCodec.WriteError(
+                    writer,
+                    code,
+                    detailCode,
+                    message,
+                    maxMessageBytes,
+                    out var truncated);
+                writer.EndPacket(token);
+                if (truncated)
+                    SetTruncatedFlag(writer, token);
+                ownsWriter = false;
+                return session.SendPacketWithBackpressureAsync(writer, cancellationToken);
+            }
+            finally
+            {
+                if (ownsWriter)
+                    session.RuntimeContext.Buffers.Return(writer);
+            }
         }
-        finally
+        catch (Exception exception)
         {
-            if (ownsWriter)
-                session.RuntimeContext.Buffers.Return(writer);
+            // Dispatch hands its owners to the response observer after this call.
+            // Keep synchronous frame errors on the receipt, including cancellation.
+            var builder = System.Runtime.CompilerServices.AsyncValueTaskMethodBuilder.Create();
+            builder.SetException(exception);
+            return builder.Task;
         }
     }
 

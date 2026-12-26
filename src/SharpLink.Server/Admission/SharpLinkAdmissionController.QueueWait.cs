@@ -6,6 +6,28 @@ namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkAdmissionController
 {
+    internal void GrantConcurrencyWaitersAfterTargetCommit()
+    {
+        foreach (var binding in _ruleStateBindings)
+            binding.ConcurrencyState?.GrantWaitersAfterTargetCommit();
+        _partitions?.GrantConcurrencyWaitersAfterTargetCommit();
+    }
+
+    // Immediate rejections never expose an invocation token. Once admission
+    // waits, use the same source for pre-admission streams and the handler.
+    private CancellationToken BeginQueuedInvocation(
+        ServerCallCancellationState deferredInvocation, AdmissionRequest? request, int retainedBytes)
+    {
+        try { return deferredInvocation.BeginDeferredAdmissionCancellation(); }
+        catch
+        {
+            // The queue wait does not own these resources until it starts.
+            try { _kernel.ReleaseQueue(retainedBytes); }
+            finally { request?.Dispose(); }
+            throw;
+        }
+    }
+
     private ValueTask<AdmissionDecision> WaitForAdmissionAsync(
         AdmissionRequest request, AdmissionLimiterSlot failedSlot, int retainedBytes, RpcDeadline deadline,
         CancellationToken caller, ServerCallCancellationState? deferredCaller = null)
@@ -348,7 +370,7 @@ internal sealed partial class SharpLinkAdmissionController
 
         internal readonly void Release()
         {
-            Exception? queueDurationClockFailure = null;
+            Exception? releaseFailure = null;
             try
             {
                 using var timeoutToDispose = _timeoutCancellation;
@@ -373,7 +395,7 @@ internal sealed partial class SharpLinkAdmissionController
                             }
                             catch (Exception exception) when (_acceptedLease is not null)
                             {
-                                queueDurationClockFailure = exception;
+                                releaseFailure = exception;
                                 throw;
                             }
 
@@ -390,13 +412,19 @@ internal sealed partial class SharpLinkAdmissionController
             {
                 // Initialization is already faulting. Keep that original fault.
             }
+            catch (Exception exception) when (_acceptedLease is not null)
+            {
+                // Disposing a user timer can fault after acceptance, too.
+                // A prior duration sampling failure remains the primary error.
+                releaseFailure ??= exception;
+            }
             finally
             {
-                if (queueDurationClockFailure is not null)
+                if (releaseFailure is not null)
                 {
                     // The fault prevents the pending return from publishing this lease.
                     try { _acceptedLease!.Dispose(); }
-                    finally { ExceptionDispatchInfo.Throw(queueDurationClockFailure); }
+                    finally { ExceptionDispatchInfo.Throw(releaseFailure); }
                 }
             }
         }

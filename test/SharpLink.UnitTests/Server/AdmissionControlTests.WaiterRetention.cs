@@ -6,6 +6,51 @@ namespace SharpLink.UnitTests.Server;
 
 public sealed partial class AdmissionControlTests
 {
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task RetainedWaiterFlowsOnlyTheRegisteringContext(bool publishFirst)
+    {
+        using var limiter = new ResizableConcurrencyState(1);
+        var ambient = new AsyncLocal<int>();
+        for (var generation = 1; generation <= 3; generation++)
+        {
+            using var holder = limiter.AttemptAcquire(1);
+            var pending = limiter.AcquireAsyncForAdmission(captureTargetVersion: false, CancellationToken.None);
+            Ensure(!pending.IsCompleted && limiter.RetainedAdmissionWaitersForTests == 0,
+                "each generation must rent a waiter and queue behind the holder");
+            var awaiter = pending.ConfigureAwait(false).GetAwaiter();
+            var observed = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            void Resume()
+            {
+                var value = ambient.Value;
+                ambient.Value = -1;
+                observed.TrySetResult(value);
+            }
+
+            ambient.Value = 77;
+            if (publishFirst)
+                holder.Dispose();
+            ambient.Value = generation;
+            if (generation == 2)
+                awaiter.UnsafeOnCompleted(Resume);
+            else
+                awaiter.OnCompleted(Resume);
+            ambient.Value = 77;
+            if (!publishFirst)
+                holder.Dispose();
+
+            var actual = await observed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            using var grant = awaiter.GetResult();
+            Ensure(actual == (generation == 2 ? 0 : generation) && ambient.Value == 77,
+                "only safe registration may flow the consumer context across a grant");
+            Ensure(grant.IsAcquired && limiter.RetainedAdmissionWaitersForTests == 1,
+                "the consumed grant must be ready for reuse by the next generation");
+        }
+        Ensure(limiter.ActiveCount == 0 && limiter.WaitingCount == 0,
+            "all physical permits must be returned");
+    }
+
     private static async Task VerifyAdmissionWaiterRetentionBoundariesAsync()
     {
         using var limiter = new ResizableConcurrencyState(1);

@@ -138,8 +138,7 @@ internal sealed partial class SharpLinkServer
                     request.RpcDeadline,
                     serverLoopToken,
                     moduleCancellation,
-                    requestCancellationMap,
-                    needsInvocationToken);
+                    requestCancellationMap);
                 admittedCallState.AttachAdmissionProgramUse(admissionProgram);
                 ownsAdmissionProgramUse = false;
                 if (descriptor.HasClientStreams)
@@ -152,8 +151,9 @@ internal sealed partial class SharpLinkServer
                         checked((int)payload.Length),
                         allowQueue: true,
                         deadline: request.RpcDeadline,
-                        cancellationToken: admittedCallState.InvocationToken,
-                        queuedPlainCall: canHandoffPlainQueue ? admittedCallState : null);
+                        cancellationToken: default,
+                        queuedPlainCall: canHandoffPlainQueue ? admittedCallState : null,
+                        deferredInvocation: needsInvocationToken ? admittedCallState : null);
                 }
                 catch (Exception exception)
                 {
@@ -183,36 +183,47 @@ internal sealed partial class SharpLinkServer
                 {
                     var canUsePlainOwner = !isCompressed && descriptor.Kind == RpcMethodKind.Unary &&
                         descriptor.ClientStreamCount == 0 && !admissionTask.IsCompleted;
-                    if (!TryCopyQueuedAdmissionPayload(payload, flags, canUsePlainOwner,
-                            canUsePlainOwner ? GetSmallQueuedMetadata(in request, payload.Length) : null,
-                            out var queuedRetainedPayload))
+                    QueuedAdmissionPayload queuedRetainedPayload;
+                    try
                     {
-                        admittedCallState.TryCancel(ServerCallCancellationReason.AdmissionResourceExhausted);
-                        return RejectQueuedAdmissionForRetainedBudgetAsync(
-                            admissionTask,
-                            connection,
-                            requestId,
-                            requestCancellationMap,
-                            admittedCallState,
-                            oneWay: false);
+                        if (!TryCopyQueuedAdmissionPayload(payload, flags, canUsePlainOwner,
+                                canUsePlainOwner ? GetSmallQueuedMetadata(in request, payload.Length) : null,
+                                out queuedRetainedPayload))
+                        {
+                            return RejectQueuedAdmissionForRetainedBudgetAsync(
+                                admissionTask,
+                                connection,
+                                requestId,
+                                requestCancellationMap,
+                                admittedCallState,
+                                oneWay: false);
+                        }
+                    }
+                    catch (Exception exception)
+                    {
+                        return FinishRejectedQueuedAdmissionAsync(admissionTask, connection, requestId,
+                            requestCancellationMap, admittedCallState, oneWay: false,
+                            RollBackQueuedSetup(admittedCallState, exception));
                     }
 
-                    ReserveQueuedAdmissionRequestStreams(
-                        connection,
-                        requestId,
-                        descriptor.ClientStreamCount,
-                        admittedCallState,
-                        queuedRetainedPayload);
+                    if (TryReserveQueuedAdmissionRequestStreams(
+                            connection, requestId, descriptor.ClientStreamCount, admittedCallState,
+                            queuedRetainedPayload) is { } reservationFailure)
+                    {
+                        return FinishRejectedQueuedAdmissionAsync(admissionTask, connection, requestId,
+                            requestCancellationMap, admittedCallState, oneWay: false, reservationFailure);
+                    }
                     if (handoff.Enabled && !isCompressed && descriptor.Kind == RpcMethodKind.Unary &&
                         !moduleCancellation.CanBeCanceled && !admissionTask.IsCompleted)
                     {
                         var work = new QueuedRpcDispatchWork(admissionTask, queuedRetainedPayload, connection, flags,
                             requestCancellationMap, serverLoopToken, admissionProgram, facts, moduleCancellation);
                         try { admittedCallState.PrepareQueuedRpcDispatch(in work); }
-                        catch
+                        catch (Exception exception)
                         {
-                            queuedRetainedPayload.Release(_runtimeContext.Buffers);
-                            throw;
+                            return FinishRejectedQueuedAdmissionAsync(admissionTask, connection, requestId,
+                                requestCancellationMap, admittedCallState, oneWay: false,
+                                RollBackQueuedSetup(admittedCallState, exception, queuedRetainedPayload));
                         }
                         handoff.State = admittedCallState;
                         handoff.QueuedAdmission = true;
@@ -255,6 +266,8 @@ internal sealed partial class SharpLinkServer
                 }
                 if (!decision.HasBoundLogicalPermit)
                     admittedCallState.AttachAdmissionLease(decision.Lease!);
+                if (needsInvocationToken)
+                    admittedCallState.BeginDeferredAdmissionCancellation();
             }
 
             if (!binding.CanPrepareDispatch())

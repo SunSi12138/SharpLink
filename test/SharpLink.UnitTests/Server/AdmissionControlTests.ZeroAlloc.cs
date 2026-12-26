@@ -148,7 +148,12 @@ public sealed partial class AdmissionControlTests
             "non-canonical ResourceExhausted messages must decode verbatim");
 
         // Invalid UTF-8 under a known detail code must still fail strict UTF-8 validation.
-        var badUtf8 = new byte[] { 0x05, 0x00, 0x04, 0x00, 0x02, 0xFF, 0xFE };
+        var badUtf8 = new byte[]
+        {
+            (byte)SharpLinkErrorCode.ResourceExhausted, 0,
+            (byte)SharpLinkErrorDetails.ResourceExhausted.AdmissionQueue, 0,
+            2, 0xFF, 0xFE
+        };
         var rejectedInvalidUtf8 = false;
         try
         {
@@ -160,6 +165,51 @@ public sealed partial class AdmissionControlTests
             rejectedInvalidUtf8 = true;
         }
         Ensure(rejectedInvalidUtf8, "invalid UTF-8 error payload must still throw ProtocolViolation");
+    }
+
+    [Test]
+    public async Task NativeAdmissionDefersTokenUntilQueueReservationAndPreservesPriorCancellation()
+    {
+        var options = new SharpLinkAdmissionControlOptions
+        {
+            MaxQueuedCalls = 1,
+            MaxQueuedBytes = 16,
+            MaxQueueDelay = TimeSpan.FromSeconds(5)
+        };
+        options.Global.UseConcurrency(1);
+        await using var controller = SharpLinkAdmissionController.Create(options, []);
+        var context = new AdmissionRequestContext(1, 2, RpcMethodKind.Unary, "conn-1", null, null);
+        var holder = await controller.AcquireAsync(context, 16, false, default, default);
+        using var lease = holder.Lease!;
+        using var rejected = RentCall(2);
+        var rejection = await controller.AcquireAsync(context, 17, true, default, default,
+            queuedPlainCall: rejected, deferredInvocation: rejected);
+        Ensure(rejection.Reason == "queue_bytes" && !rejected.InvocationToken.CanBeCanceled &&
+               controller.QueuedCalls == 0 && controller.QueuedBytes == 0,
+            "a queue budget rejection must not allocate a private invocation source");
+
+        using var canceled = RentCall(3);
+        Ensure(canceled.TryCancel(ServerCallCancellationReason.ModuleDraining),
+            "module drain can win before the queue reservation");
+        var sawCancellation = false;
+        try
+        {
+            _ = await controller.AcquireAsync(context, 16, true, default, default,
+                queuedPlainCall: canceled, deferredInvocation: canceled);
+        }
+        catch (OperationCanceledException)
+        {
+            sawCancellation = true;
+        }
+
+        Ensure(sawCancellation && canceled.InvocationToken.IsCancellationRequested &&
+               canceled.Reason == ServerCallCancellationReason.ModuleDraining &&
+               controller.QueuedCalls == 0 && controller.QueuedBytes == 0 && controller.ActivePermits == 1,
+            "the deferred token must reflect the original winner and unwind the native wait");
+
+        static ServerCallCancellationState RentCall(long id)
+            => ServerCallCancellationState.Rent(id, default, TimeProvider.System, default, default,
+                supportsCooperativeCancellation: false);
     }
 
     [Test]
