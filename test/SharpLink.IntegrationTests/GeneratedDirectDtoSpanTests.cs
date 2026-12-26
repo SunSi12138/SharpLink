@@ -136,6 +136,155 @@ public sealed class GeneratedDirectDtoSpanTests
         }
     }
 
+    [Test]
+    public void CollectionsShouldResumeAfterSegmentedOrTaggedItemsAtEveryBoundary()
+    {
+        using var context = new SharpLinkRuntimeContextBuilder().Build();
+        var list = context.Codecs.GetCodec<List<DirectSpanDto>>();
+        var array = context.Codecs.GetCodec<DirectSpanDto[]>();
+        var dto = context.Codecs.GetCodec<DirectSpanDto>();
+        var value = new DirectSpanDto
+        {
+            Text = "汉\uD800\0",
+            Flag = true,
+            Number = int.MinValue,
+            Ratio = BitConverter.Int64BitsToDouble(NaNBits),
+            Optional = false,
+            Tag = "",
+            Id = Guid.NewGuid(),
+            Code = (SpanCode)short.MinValue,
+            Status = SpanCode.Accepted
+        };
+        var ordered = EncodeItem(dto, value);
+        // An unknown field and a duplicate Boolean encoded with an overlong key.
+        byte[] extended = [.. ordered[..^1], 81, 99, 0x91, 0, 0, 0];
+        byte[] reordered = [1, 41, 1, 14, 0, 0, 0, 0, 0];
+        var last = EncodeItem(dto, new DirectSpanDto { Text = "last" });
+        ReadOnlyMemory<byte> bytes = Frame(ordered, [0], extended, reordered, last);
+        Verify(new ReadOnlySequence<byte>(bytes));
+        for (var offset = 0; offset <= bytes.Length; offset++)
+        {
+            var head = new Segment(bytes[..offset]);
+            var tail = head.Append(ReadOnlyMemory<byte>.Empty).Append(bytes[offset..]);
+            Verify(new ReadOnlySequence<byte>(head, 0, tail, tail.Memory.Length));
+        }
+
+        void Verify(ReadOnlySequence<byte> input)
+        {
+            Check(list.Deserialize(input));
+            Check(array.Deserialize(input));
+        }
+
+        void Check(IReadOnlyList<DirectSpanDto>? items)
+        {
+            if (items is not { Count: 5 } || items[1] is not null ||
+                items[2] is not { Flag: false } || items[2].Text != value.Text ||
+                items[3] is not { Optional: true, Text: "" } ||
+                items[4] is not { Text: "last", Optional: null, Tag: null, Status: null })
+                throw new InvalidOperationException("A framed DTO was lost or parsed outside its boundary.");
+            var first = items[0];
+            if (first is not { Flag: true, Optional: false, Number: int.MinValue, Tag: "" } ||
+                first.Text != value.Text || first.Id != value.Id || first.Code != value.Code ||
+                first.Status != value.Status || BitConverter.DoubleToInt64Bits(first.Ratio) != NaNBits)
+                throw new InvalidOperationException("The ordered collection item changed.");
+        }
+    }
+
+    [Test]
+    public void CollectionsShouldRejectMalformedItemsAndInvalidFrameLengths()
+    {
+        using var context = new SharpLinkRuntimeContextBuilder().Build();
+        var codec = context.Codecs.GetCodec<List<DirectSpanDto>>();
+        var valid = EncodeItem(context.Codecs.GetCodec<DirectSpanDto>(), new DirectSpanDto { Text = "" });
+        byte[][] malformed =
+        [
+            [], [2], [0, 0], [1, 0],
+            [1, 8, .. valid[6..]], // null required string
+            [1, 14, 1, 0, 0, 0, 0, .. valid[6..]], // odd length
+            [1, 14, 0xFE, 0xFF, 0xFF, 0xFF, 0],
+            [1, 14, 0, 0, 0, 4, 0], // larger than the string limit
+            [.. valid[..7], 2, .. valid[8..]], // Boolean
+            [.. valid[..22], 41, 2, .. valid[23..]], // nullable Boolean
+            [.. valid[..^1], 7, 0], // invalid key
+            [.. valid[..^1], 8, 0], // duplicate null required field
+            valid[..^1], [.. valid, 0]
+        ];
+        foreach (var body in malformed)
+            Reject(Frame(valid, body, valid));
+
+        var one = Frame(valid);
+        Reject([.. one, 0]);
+        Reject(one[..^1]);
+        Reject([2, 255, 255, 255, 255, .. valid]);
+        Reject([3, .. one[1..]]); // another item expected at end of input
+        Reject([3, .. one[1..], 0, 0, 0]);
+
+        void Reject(byte[] bytes)
+        {
+            try
+            {
+                _ = codec.Deserialize(new ReadOnlySequence<byte>(bytes));
+            }
+            catch (SharpLinkException exception) when (exception.Code == SharpLinkErrorCode.DataLoss)
+            {
+                return;
+            }
+            throw new InvalidOperationException($"Expected DataLoss for {Convert.ToHexString(bytes)}.");
+        }
+    }
+
+    [Test]
+    public void ValueItemsShouldUseTheSameConstructorAndSetterOrderAfterFallback()
+    {
+        using var context = new SharpLinkRuntimeContextBuilder().Build();
+        var codec = context.Codecs.GetCodec<Memory<DirectSpanValue>>();
+        byte[] ordered = [14, 2, 0, 0, 0, 65, 0, 19, 7, 0, 0, 0, 25, 1, 0];
+        byte[] duplicate = [.. ordered[..^1], 25, 0, 0];
+        var items = codec.Deserialize(new ReadOnlySequence<byte>(Frame(ordered, duplicate))).Span;
+        if (items.Length != 2 ||
+            items[0] is not { Text: "A", Number: 7, Flag: true, Order: 123 } ||
+            items[1] is not { Text: "A", Number: 7, Flag: false, Order: 123 })
+            throw new InvalidOperationException("Constructor and setter order must follow the DTO construction plan.");
+    }
+
+    [Test]
+    public void LateTaggedFallbackShouldMaterializeLongStringsOnlyOnce()
+    {
+        using var context = new SharpLinkRuntimeContextBuilder().Build();
+        var codec = context.Codecs.GetCodec<List<DirectSpanDto>>();
+        var value = new DirectSpanDto { Text = new string('汉', 32 * 1024) };
+        var ordered = EncodeItem(context.Codecs.GetCodec<DirectSpanDto>(), value);
+        byte[] extended = [.. ordered[..^1], 81, 99, 0];
+        var input = new ReadOnlySequence<byte>(Frame(extended));
+        _ = codec.Deserialize(input);
+        var start = GC.GetAllocatedBytesForCurrentThread();
+        var result = codec.Deserialize(input);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - start;
+        if (result is not { Count: 1 } || result[0].Text != value.Text ||
+            allocated >= value.Text.Length * sizeof(char) * 2)
+            throw new InvalidOperationException($"Unexpected fallback result or duplicate text allocation ({allocated} bytes).");
+    }
+
+    private static byte[] EncodeItem(IRpcCodec<DirectSpanDto> codec, DirectSpanDto value)
+    {
+        var writer = new ArrayBufferWriter<byte>();
+        codec.Serialize(value, writer);
+        return writer.WrittenSpan.ToArray();
+    }
+
+    private static byte[] Frame(params byte[][] items)
+    {
+        using var writer = new PooledByteBufferWriter();
+        RpcGeneratedCodecWire.WriteCollectionCount(writer, items.Length, false);
+        foreach (var item in items)
+        {
+            var token = RpcGeneratedCodecWire.BeginLength(writer);
+            writer.Write(item);
+            RpcGeneratedCodecWire.EndLength(writer, token);
+        }
+        return writer.WrittenSpan.ToArray();
+    }
+
     private sealed class Segment : ReadOnlySequenceSegment<byte>
     {
         internal Segment(ReadOnlyMemory<byte> memory) => Memory = memory;
@@ -164,3 +313,34 @@ public sealed class DirectSpanDto
 }
 
 public enum SpanCode : short { Accepted = 301 }
+
+[RpcSerializable]
+public sealed class DirectSpanCollections
+{
+    [RpcMember(1)] public List<DirectSpanDto> Rows { get; set; } = [];
+    [RpcMember(2)] public DirectSpanDto[] Array { get; set; } = [];
+    [RpcMember(3)] public Memory<DirectSpanValue> Values { get; set; }
+}
+
+public struct DirectSpanValue(string text)
+{
+    private int _number;
+    private bool _flag;
+
+    [RpcMember(1)] public string Text { get; } = text;
+    [RpcIgnore] public int Order { get; private set; } = 1;
+
+    [RpcMember(2)]
+    public int Number
+    {
+        get => _number;
+        set { _number = value; Order = Order * 10 + 2; }
+    }
+
+    [RpcMember(3)]
+    public bool Flag
+    {
+        get => _flag;
+        set { _flag = value; Order = Order * 10 + 3; }
+    }
+}

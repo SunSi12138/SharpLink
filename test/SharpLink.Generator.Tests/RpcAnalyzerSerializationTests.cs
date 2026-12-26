@@ -126,6 +126,41 @@ public interface IHelloService : SharpLink.Sdk.IService
     }
 
     [Test]
+    public Task CollectionsShouldShareAnOrderedReaderOnlyForDirectGeneratedDtoElements()
+    {
+        var source = BuildSource("""
+[SharpLink.Sdk.RpcSerializable]
+public sealed class Envelope
+{
+    public List<Row> Rows { get; init; } = new();
+    public Row[] Array { get; init; } = [];
+    public List<Validated> Dates { get; init; } = new();
+    public List<Custom> CustomRows { get; init; } = new();
+}
+
+public sealed record Row([property: SharpLink.Sdk.RpcMember(1)] string Name,
+    [property: SharpLink.Sdk.RpcMember(2)] int Id);
+public sealed record Validated([property: SharpLink.Sdk.RpcMember(1)] string Name,
+    [property: SharpLink.Sdk.RpcMember(2)] DateTime Date);
+[SharpLink.Sdk.RpcCodec(typeof(CustomCodec))]
+public sealed record Custom([property: SharpLink.Sdk.RpcMember(1)] string Name,
+    [property: SharpLink.Sdk.RpcMember(2)] int Id);
+[SharpLink.Sdk.RpcCodecImplementation("custom-wire/v1", "custom-schema/v1")]
+public sealed class CustomCodec : SharpLink.Abstractions.IRpcCodec<Custom> { }
+""");
+        var generated = string.Join("\n", RunGeneratorAndGetSources(source));
+        Ensure(CountOccurrences(generated, "internal bool TryDeserializeOrdered(") == 1 &&
+               CountOccurrences(generated, "__elementCodec.TryDeserializeOrdered(") == 2,
+            "the array and list should share the same direct DTO reader");
+        Ensure(CountOccurrences(generated, "reader.Advance(reader.UnreadSpan.Length - batch.Length);") == 2,
+            "the reader should advance once per contiguous run");
+        Ensure(generated.Contains("new global::CustomCodec()", StringComparison.Ordinal) &&
+               generated.Contains("RpcGeneratedCodecWire.ReadDateTime(ref reader)", StringComparison.Ordinal),
+            "custom and validating codecs must still own their formats");
+        return Task.CompletedTask;
+    }
+
+    [Test]
     public Task DirectStringDtosShouldCacheExactUtf16SizesAndPreReserveOnce()
     {
         var source = BuildDirectStringDtoSource(1, 4, 16, 64);

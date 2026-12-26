@@ -50,8 +50,14 @@ public partial class RpcGenerator
             }
         }
 
+        AppendDtoConstruction(sb, model, "return");
+        sb.AppendLine("    }");
+    }
+
+    private static void AppendDtoConstruction(StringBuilder sb, DtoCodecAnalysisModel model, string prefix)
+    {
         var memberByName = model.Members.ToDictionary(static member => member.Name, StringComparer.Ordinal);
-        sb.Append($"        return new {model.TypeName}(");
+        sb.Append($"        {prefix} new {model.TypeName}(");
         for (var index = 0; index < model.ConstructorMembers.Length; index++)
         {
             if (index != 0)
@@ -73,7 +79,6 @@ public partial class RpcGenerator
             sb.Append("        }");
         }
         sb.AppendLine(";");
-        sb.AppendLine("    }");
     }
 
     private static void AppendDtoMemberRead(
