@@ -424,6 +424,7 @@ internal sealed class ClientConnection :
         if (!PendingCalls.TryGetProducerDeadline(requestId, streamId, out var deadline, out var poolPendingSizedCredit))
             throw new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "The owning RPC call is no longer active.");
 
+        var canceled = false;
         try
         {
             var exactSizeCodec = codec as IRpcSizedCodec<T>;
@@ -432,71 +433,52 @@ internal sealed class ClientConnection :
             var sizedCreditMode = RpcSession.ClientSizedCreditMode<T>.ForSerialGeneratedProducer(
                 poolPendingSizedCredit && exactSizeCodec is not null);
 
-            // Enumerator disposal belongs to production, not to cleanup after
-            // the successful wire terminal. A peer can answer as soon as it
-            // receives clean EOF; disposal failure must reach the error path
-            // before that frame is committed.
             await using (var enumerator = stream.GetAsyncEnumerator(cancellationToken))
             {
                 while (true)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
+                    if (cancellationToken.IsCancellationRequested) { canceled = true; break; }
                     if (!PendingCalls.TryAcceptProducerProgress(requestId, deadline))
-                        throw new SharpLinkException(
-                            SharpLinkErrorCode.DeadlineExceeded,
-                            "RPC deadline exceeded during client stream production.");
-
+                        throw new SharpLinkException(SharpLinkErrorCode.DeadlineExceeded, "RPC deadline exceeded during client stream production.");
                     if (!await enumerator.MoveNextAsync().ConfigureAwait(false))
                         break;
-
-                    await Session.SendClientStreamChunkAsync(
-                        requestId, streamId, enumerator.Current, codec, exactSizeCodec,
-                        deadline, _timeProvider, cancellationToken, sizedCreditMode).ConfigureAwait(false);
+                    await Session.SendClientStreamChunkAsync(requestId, streamId, enumerator.Current,
+                        codec, exactSizeCodec, deadline, _timeProvider, cancellationToken, sizedCreditMode,
+                        returnOnCancel: true).ConfigureAwait(false);
+                    if (cancellationToken.IsCancellationRequested) { canceled = true; break; }
                 }
             }
 
-            // Disposal may itself suspend across the original deadline or
-            // another terminal claim. Recheck before publishing clean EOF.
-            cancellationToken.ThrowIfCancellationRequested();
-            if (!PendingCalls.TryAcceptProducerProgress(requestId, deadline))
-                throw new SharpLinkException(
-                    SharpLinkErrorCode.DeadlineExceeded,
-                    "RPC deadline exceeded before client stream completion.");
-            Session.SendClientStreamComplete(
-                requestId,
-                streamId,
-                deadline,
-                _timeProvider,
-                cancellationToken);
+            if (canceled || cancellationToken.IsCancellationRequested)
+                Session.CompleteSendStream(requestId, streamId);
+            else
+            {
+                if (!PendingCalls.TryAcceptProducerProgress(requestId, deadline))
+                    throw new SharpLinkException(SharpLinkErrorCode.DeadlineExceeded, "RPC deadline exceeded before client stream completion.");
+                Session.SendClientStreamComplete(requestId, streamId, deadline, _timeProvider, cancellationToken);
+                return;
+            }
         }
         catch (Exception exception)
         {
-            try
+            if (cancellationToken.IsCancellationRequested || (deadline.HasValue && deadline.IsExpired(_timeProvider)) || !Session.IsConnected)
+                Session.CompleteSendStream(requestId, streamId, exception);
+            else
             {
-                var protocolError = exception as SharpLinkException ?? new SharpLinkException(
-                    SharpLinkErrorCode.Internal,
-                    "Internal client stream error.",
-                    exception);
-                Session.SendClientStreamError(
-                    requestId,
-                    streamId,
-                    protocolError,
-                    deadline,
-                    _timeProvider,
-                    cancellationToken);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-            }
-            catch (SharpLinkException sendException) when (sendException.Code is
-                SharpLinkErrorCode.DeadlineExceeded or
-                SharpLinkErrorCode.ConnectionClosed or
-                SharpLinkErrorCode.ResourceExhausted or
-                SharpLinkErrorCode.Unavailable)
-            {
+                try
+                {
+                    var protocolError = exception as SharpLinkException ?? new SharpLinkException(
+                        SharpLinkErrorCode.Internal, "Internal client stream error.", exception);
+                    Session.SendClientStreamError(requestId, streamId, protocolError, deadline, _timeProvider, cancellationToken);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+                catch (SharpLinkException sendException) when (sendException.Code is
+                    SharpLinkErrorCode.DeadlineExceeded or SharpLinkErrorCode.ConnectionClosed or
+                    SharpLinkErrorCode.ResourceExhausted or SharpLinkErrorCode.Unavailable) { }
             }
             throw;
         }
+        cancellationToken.ThrowIfCancellationRequested();
     }
 
     public ValueTask OnConsumerAbandonedAsync(

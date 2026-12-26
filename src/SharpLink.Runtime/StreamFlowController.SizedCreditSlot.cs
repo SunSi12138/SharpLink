@@ -89,7 +89,7 @@ internal sealed partial class StreamFlowController
         }
     }
 
-    private sealed class SizedCreditWaiter(StreamFlowController owner) : CreditWaiter(owner), IValueTaskSource
+    private sealed class SizedCreditWaiter(StreamFlowController owner) : CreditWaiter(owner), IValueTaskSource, IValueTaskSource<bool>
     {
         private const int Published = 1;
         private const int Consumed = 2;
@@ -120,6 +120,7 @@ internal sealed partial class StreamFlowController
         }
         internal void ResetForIdle() => _source.Reset();
         protected override ValueTask Completion => new(this, _source.Version);
+        protected override ValueTask<bool> CompletionResult => new(this, _source.Version);
         protected override void RejectReuse() => Volatile.Write(ref _reuseRejected, true);
 
         public override void Complete(Exception? rejection)
@@ -139,7 +140,10 @@ internal sealed partial class StreamFlowController
         {
             RejectReuse();
             RetireRegistration();
-            _source.SetException(new TaskCanceledException(null, null, cancellationToken));
+            if (ReturnFalseOnCancel)
+                _source.SetResult(false);
+            else
+                _source.SetException(new TaskCanceledException(null, null, cancellationToken));
             Finish(Published);
         }
 
@@ -167,6 +171,24 @@ internal sealed partial class StreamFlowController
                 throw;
             }
             Finish(Consumed);
+        }
+
+        ValueTaskSourceStatus IValueTaskSource<bool>.GetStatus(short token) => _source.GetStatus(token);
+        void IValueTaskSource<bool>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => _source.OnCompleted(continuation, state, token, flags);
+
+        bool IValueTaskSource<bool>.GetResult(short token)
+        {
+            bool granted;
+            try { granted = _source.GetResult(token); }
+            catch
+            {
+                if (_source.Version == token && _source.GetStatus(token) != ValueTaskSourceStatus.Pending)
+                    Finish(Consumed);
+                throw;
+            }
+            Finish(Consumed);
+            return granted;
         }
     }
 }

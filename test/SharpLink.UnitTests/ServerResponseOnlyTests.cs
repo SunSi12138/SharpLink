@@ -49,6 +49,45 @@ public sealed class ServerResponseOnlyTests
         var result = await Run(chain, new Terminal(() => new ValueTask<int>(source, 0)));
         Check(result == 42 && source.Reads == 1 && response.Hits == 1,
             "completion during launch must consume and transform the terminal once");
+        await VerifyClientResponseOnlyAsync();
+    }
+
+    private static async Task VerifyClientResponseOnlyAsync()
+    {
+        var ambient = new AsyncLocal<int> { Value = 11 };
+        var observedAmbient = 0;
+        var response = new Response(() => observedAmbient = ambient.Value);
+        var chain = new RpcGeneratedUnaryInterceptors([new(response)], detachedResults: true);
+        var method = new RpcMethodDescriptor(1, 1, RpcMethodKind.Unary, HasResponsePayload: true,
+            HasClientStreams: false, HasMethodTimeout: false, MethodTimeout: null);
+
+        var tcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = chain.InvokeAsync<int, int, Terminal>(0, new(method, default, default), new(() => new(tcs.Task)));
+        ambient.Value = 99;
+        tcs.SetResult(7);
+        Check(await pending.ConfigureAwait(false) == 7 && response.Hits == 1 && observedAmbient == 11,
+            "client response-only observer must transform async results in the entry ExecutionContext");
+
+        var expected = new SharpLinkException(SharpLinkErrorCode.Unavailable, "client-fault");
+        var faulted = chain.InvokeAsync<int, int, Terminal>(0, new(method, default, default),
+            new(() => ValueTask.FromException<int>(expected)));
+        try
+        {
+            await faulted.ConfigureAwait(false);
+            throw new InvalidOperationException("expected faulted client response-only call");
+        }
+        catch (SharpLinkException actual) when (ReferenceEquals(actual, expected))
+        {
+        }
+        Check(response.Hits == 1, "faulted client response-only call must bypass transform");
+
+        using var cts = new CancellationTokenSource();
+        var late = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var canceledWait = chain.InvokeAsync<int, int, Terminal>(0, new(method, default, cts.Token), new(() => new(late.Task)));
+        cts.Cancel();
+        late.SetResult(13);
+        Check(await canceledWait.ConfigureAwait(false) == 13 && response.Hits == 1,
+            "late physical success after cancellation must bypass client response-only transform");
     }
 
     [Test]

@@ -338,6 +338,14 @@ internal sealed partial class SharpLinkServer
             }
             if (invocation.IsCompleted)
             {
+                if (deferMetricFailure)
+                    return invocation;
+                if (TryExtractCompletedFault(invocation, out var fault))
+                {
+                    deferredMetrics = default;
+                    telemetry.CompleteSynchronousServerFailure(fault!);
+                    return invocation;
+                }
                 invocation.GetAwaiter().GetResult();
                 deferredMetrics = default;
                 telemetry.Complete();
@@ -365,18 +373,6 @@ internal sealed partial class SharpLinkServer
         }
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private static async ValueTask FinishGeneratedInputInvocationAsync(
-        ValueTask invocation, ServerGeneratedBridge inputOwner, long requestId)
-    {
-        Exception? failure = null;
-        try { await invocation.ConfigureAwait(false); }
-        catch (Exception exception) { failure = exception; }
-        try { await inputOwner.FinishGeneratedInputsAsync(requestId).ConfigureAwait(false); }
-        catch (Exception exception) { failure = CombineTerminalExceptions(failure, exception); }
-        if (failure is not null)
-            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
-    }
 
     private async ValueTask InvokeServiceWithLeaseAsync(
         RpcGeneratedMethodExecutor execute,
