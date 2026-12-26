@@ -96,8 +96,9 @@ internal sealed partial class SharpLinkServer
             var moduleCancellation = preparation.ModuleCancellation;
             if (admissionProgram is not null && !admissionGranted)
             {
-                admittedCallState = CreateAdmissionWaitState(
+                admittedCallState = EnsureTrackedCallState(
                     connection,
+                    callState: null,
                     requestId,
                     request.RpcDeadline,
                     serverLoopToken,
@@ -460,19 +461,9 @@ internal sealed partial class SharpLinkServer
             }
             catch (Exception ex)
             {
-                DrainFailedOneWayStreams(session, requestId, descriptor.ClientStreamCount);
-                if (TryClaimCallCompletion(callState, request.RpcDeadline, serverLoopToken))
-                {
-                    LogOnewayRpcDispatchFailed(_logger, MapServiceException(
-                        ex, callContext, session, descriptor, requestId, invokeToken));
-                }
-                ReleaseOneWayDispatchResources(
-                    callState,
-                    requestId,
-                    requestCancellationMap,
-                    connection,
-                    requestOwner);
-                return ValueTask.CompletedTask;
+                return FinishFailedOneWayDispatch(
+                    ex, callState, requestId, requestCancellationMap, connection, callContext, descriptor,
+                    request.RpcDeadline, serverLoopToken, invokeToken, requestOwner);
             }
         }
         finally
@@ -498,20 +489,26 @@ internal sealed partial class SharpLinkServer
 
         try
         {
-            var rejection = CreateRetainedCompressedResourceExhaustion();
+            // The budget check can race remote cancellation or cross a deadline.
+            // Only the winner of terminal arbitration determines the wire error.
+            var budgetWon = callState.Reason == ServerCallCancellationReason.AdmissionResourceExhausted;
             if (oneWay)
             {
                 Interlocked.Increment(ref _rejectedOneWayCalls);
                 DrainRejectedOneWayStreams(connection.Session, requestId, clientStreamCount);
-                LogOnewayRpcResourceExhausted(
-                    _logger,
-                    SharpLinkResourceExhaustion.ServerRetainedCompressedBytes);
+                if (budgetWon)
+                {
+                    const string reason = SharpLinkResourceExhaustion.ServerRetainedCompressedBytes;
+                    SharpLinkTelemetry.RecordResourceExhausted("server", reason);
+                    LogOnewayRpcResourceExhausted(_logger, reason);
+                }
             }
             else
             {
                 await connection.Session.SendRpcErrorWithBackpressureAsync(
                     requestId,
-                    rejection,
+                    budgetWon ? CreateRetainedCompressedResourceExhaustion()
+                        : MapServerCancellationException(callState, callState.Deadline),
                     connection.ConnectionToken).ConfigureAwait(false);
             }
         }
@@ -573,27 +570,6 @@ internal sealed partial class SharpLinkServer
             !(failure is SharpLinkException { Code: SharpLinkErrorCode.ResourceExhausted } &&
               ReferenceEquals(failure, connection.Session.PublishedFailure)))
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
-    }
-
-    private ServerCallCancellationState CreateAdmissionWaitState(
-        ServerConnectionState connection,
-        long requestId,
-        RpcDeadline deadline,
-        CancellationToken serverLoopToken,
-        CancellationToken moduleDrainingToken,
-        StripedLongMap<ServerCallCancellationState> requestCancellationMap)
-    {
-        var callState = ServerCallCancellationState.Rent(
-            requestId,
-            deadline,
-            _runtimeContext.TimeProvider,
-            serverLoopToken,
-            _forceStopCts.Token,
-            moduleDrainingToken,
-            supportsCooperativeCancellation: false);
-        requestCancellationMap.Set(requestId, callState);
-        connection.DeadlineScheduler.Register(callState);
-        return callState;
     }
 
     private static AdmissionRequestContext CreateAdmissionContext(

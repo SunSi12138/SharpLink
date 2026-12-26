@@ -4,6 +4,39 @@ namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
 {
+    private ValueTask FinishFailedOneWayDispatch(
+        Exception serviceFailure,
+        ServerCallCancellationState? callState,
+        long requestId,
+        StripedLongMap<ServerCallCancellationState> requestCancellationMap,
+        ServerConnectionState connection,
+        SharpLinkCallContextSnapshot callContext,
+        RpcMethodDescriptor method,
+        RpcDeadline deadline,
+        CancellationToken serverLoopToken,
+        CancellationToken invokeToken,
+        ServerDispatchPermit requestPermit)
+    {
+        Exception? failure = null;
+        try
+        {
+            var session = connection.Session;
+            DrainFailedOneWayStreams(session, requestId, method.ClientStreamCount);
+            if (TryClaimCallCompletion(callState, deadline, serverLoopToken))
+            {
+                LogOnewayRpcDispatchFailed(_logger, MapServiceException(
+                    serviceFailure, callContext, session, method, requestId, invokeToken));
+            }
+        }
+        catch (Exception exception) { failure = exception; }
+
+        // The queued caller transfers ownership when dispatch returns. Report
+        // faults on the receipt so that it cannot dispose this generation twice.
+        try { ReleaseOneWayDispatchResources(callState, requestId, requestCancellationMap, connection, requestPermit); }
+        catch (Exception exception) { failure = CombineTerminalExceptions(failure, exception); }
+        return failure is null ? ValueTask.CompletedTask : ValueTask.FromException(failure);
+    }
+
     private ValueTask AwaitOneWayDispatchAsync(
         ValueTask invokeTask,
         ServerCallCancellationState callState,

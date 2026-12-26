@@ -1,6 +1,7 @@
 using System.IO.Pipelines;
 using System.Linq;
 using SharpLink.Server;
+using SharpLink.UnitTests.Runtime;
 
 namespace SharpLink.UnitTests.Server;
 
@@ -104,7 +105,7 @@ public partial class SharpLinkServerInvocationTests
             await harness.Session.FlushSendQueueAsync().AsTask().WaitAsync(timeout);
             var read = await output.Reader.ReadAsync().AsTask().WaitAsync(timeout);
             EnsureResponseFrame(read.Buffer, harness.Session.RuntimeContext.Protocol, 2,
-                SharpLinkErrorCode.ResourceExhausted, null);
+                grantBeforeFailure ? SharpLinkErrorCode.Cancelled : SharpLinkErrorCode.ResourceExhausted, null);
             output.Reader.AdvanceTo(read.Buffer.End);
         }
         await output.Reader.CompleteAsync();
@@ -160,6 +161,140 @@ public partial class SharpLinkServerInvocationTests
         Ensure(stub.Invocations == 2 && stub.Follower.Consumptions == 1 && controller.ActivePermits == 0 &&
                calls.Count == 0 && program.ActiveUses == 0 && harness.GlobalActiveCalls == 0,
             "the same partition must accept another request after the fault");
+        await output.Reader.CompleteAsync();
+    }
+
+    [Test]
+    public async Task RetainedBudgetRejectionHonorsDeadlineCrossedDuringEnqueue()
+    {
+        var output = new Pipe();
+        var clock = new ManualTimeProvider();
+        var stub = new AdmissionProbeStub(oneWay: false);
+        await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024, clock, maxRetainedBytes: 1);
+        harness.Server.EnableAdmissionControl(options =>
+        {
+            options.Global.UseConcurrency(1);
+            options.MaxQueuedCalls = 1;
+            options.MaxQueuedBytes = 1024;
+            options.MaxQueueDelay = TimeSpan.FromSeconds(30);
+        });
+        var program = harness.Server.CurrentAdmissionProgramForTests!;
+        var controller = program.Controller;
+        var limiter = controller.GlobalConcurrencyStateForTests!;
+        using var holder = limiter.AttemptAcquire(1);
+        var budget = TimeSpan.FromSeconds(1);
+        var timeout = TimeSpan.FromSeconds(5);
+        const ProtocolV2FrameFlags flags = ProtocolV2FrameFlags.Cancellable |
+            ProtocolV2FrameFlags.Compressed | ProtocolV2FrameFlags.HasTimeBudget;
+        // Reach the exact deadline after reserving the queue. Neither timer has
+        // fired, so the budget rollback itself must arbitrate the terminal.
+        limiter.BeforeWaiterRegistrationForTests = () => clock.AdvanceWithoutRunningTimers(budget);
+        try { await harness.Dispatch(1, flags, budget).AsTask().WaitAsync(timeout); }
+        finally
+        {
+            limiter.BeforeWaiterRegistrationForTests = null;
+            holder.Dispose();
+        }
+        await harness.Session.FlushSendQueueAsync().AsTask().WaitAsync(timeout);
+        var read = await output.Reader.ReadAsync().AsTask().WaitAsync(timeout);
+        EnsureResponseFrame(read.Buffer, harness.Session.RuntimeContext.Protocol, 1, SharpLinkErrorCode.DeadlineExceeded, null);
+        output.Reader.AdvanceTo(read.Buffer.End);
+        Ensure(clock.GetTimestamp() == budget.Ticks && stub.Invocations == 0 && controller.ActivePermits == 0 &&
+               controller.QueuedCalls == 0 && controller.QueuedBytes == 0 && limiter.WaitingCount == 0 &&
+               limiter.ActiveCount == 0 && program.ActiveUses == 0 && program.DuplicateReleaseAttempts == 0 &&
+               harness.Connection.CallCancellations.Count == 0 && harness.Connection.PreparedBindings.Snapshot().Users == 0,
+            "expiry must cancel the waiter, return its charge and release the tracked call");
+        await output.Reader.CompleteAsync();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task AdmissionDeadlineRegistrationFailureRetractsPublishedCall(bool oneWay)
+    {
+        var output = new Pipe();
+        var clock = new AdmissionRollbackClock();
+        using var logs = new CaptureLoggerFactory();
+        var stub = new AdmissionProbeStub(oneWay);
+        await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024, clock, logs);
+        harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1));
+        var program = harness.Server.CurrentAdmissionProgramForTests!;
+        var calls = harness.Connection.CallCancellations;
+        ServerCallCancellationLease published = default;
+        clock.FailWhen = () =>
+        {
+            if (!calls.TryGetValue(1, out var state))
+                return false;
+            published = state.CaptureLease(1);
+            return true;
+        };
+        var flags = ProtocolV2FrameFlags.Cancellable | ProtocolV2FrameFlags.HasTimeBudget;
+        if (oneWay)
+            flags |= ProtocolV2FrameFlags.OneWay;
+        var timeout = TimeSpan.FromSeconds(5);
+        await harness.Dispatch(1, flags, TimeSpan.FromMinutes(1)).AsTask().WaitAsync(timeout);
+        Ensure(published.RequestId == 1 && !published.TryAcquire() && calls.Count == 0 && stub.Invocations == 0 &&
+               logs.ErrorEntries.Count(entry => ReferenceEquals(entry.Exception, clock.Failure)) == 1 &&
+               program.Controller.ActivePermits == 0 && program.ActiveUses == 0 &&
+               program.DuplicateReleaseAttempts == 0 && harness.Connection.PreparedBindings.Snapshot().Users == 0,
+            "failed deadline registration must retire the published generation and preserve the clock error");
+        stub.Holder.Complete();
+        await harness.Dispatch(2, flags, TimeSpan.FromSeconds(10)).AsTask().WaitAsync(timeout);
+        Ensure(stub.Invocations == 1 && stub.Holder.Consumptions == 1 && calls.Count == 0 && program.ActiveUses == 0,
+            "a subsequent timed request must still dispatch on this connection");
+        await harness.Session.FlushSendQueueAsync().AsTask().WaitAsync(timeout);
+        await output.Reader.CompleteAsync();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task SynchronousOneWayServiceAndLoggerFailureRetireAllOwners(bool queue)
+    {
+        var output = new Pipe();
+        var failure = new InvalidOperationException("one-way logger failed");
+        using var logs = new CaptureLoggerFactory { OneWayLogFailure = failure };
+        var attempts = 0;
+        var stub = new AdmissionProbeStub(oneWay: true, onInvoke: () =>
+        {
+            if (++attempts == 1)
+                throw new InvalidOperationException("synchronous service failure");
+        });
+        stub.Holder.Complete();
+        await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024, loggerFactory: logs);
+        harness.Server.EnableAdmissionControl(options =>
+        {
+            options.Global.UseConcurrency(1);
+            options.QueueOneWayCalls = true;
+            options.MaxQueuedCalls = 1;
+            options.MaxQueuedBytes = 1024;
+            options.MaxQueueDelay = TimeSpan.FromSeconds(30);
+        });
+        var program = harness.Server.CurrentAdmissionProgramForTests!;
+        var controller = program.Controller;
+        var limiter = controller.GlobalConcurrencyStateForTests!;
+        const ProtocolV2FrameFlags flags = ProtocolV2FrameFlags.OneWay | ProtocolV2FrameFlags.Cancellable;
+        using var holder = queue ? limiter.AttemptAcquire(1) : null;
+        var first = harness.Dispatch(1, flags);
+        if (queue)
+        {
+            Ensure(!first.IsCompleted && limiter.WaitingCount == 1 && controller.QueuedCalls == 1,
+                "the queued case must enter the admitted continuation");
+            holder!.Dispose();
+        }
+        var timeout = TimeSpan.FromSeconds(5);
+        await first.AsTask().WaitAsync(timeout);
+        Ensure(attempts == 1 && logs.ErrorEntries.Count(entry => ReferenceEquals(entry.Exception, failure)) == 1 &&
+               harness.GlobalActiveCalls == 0 && harness.Connection.ActiveCalls == 0 &&
+               harness.Connection.CallCancellations.Count == 0 && harness.Connection.PreparedBindings.Snapshot().Users == 0 &&
+               limiter.ActiveCount == 0 && limiter.WaitingCount == 0 && controller.ActivePermits == 0 &&
+               controller.QueuedCalls == 0 && controller.QueuedBytes == 0 && program.ActiveUses == 0 &&
+               program.DuplicateReleaseAttempts == 0,
+            "a logging failure must be observed after releasing each dispatch and admission owner exactly once");
+        await harness.Dispatch(2, flags).AsTask().WaitAsync(timeout);
+        Ensure(attempts == 2 && stub.Holder.Consumptions == 1 && controller.ActivePermits == 0 &&
+               harness.GlobalActiveCalls == 0 && program.ActiveUses == 0,
+            "a subsequent one-way request must be admitted and completed");
         await output.Reader.CompleteAsync();
     }
 

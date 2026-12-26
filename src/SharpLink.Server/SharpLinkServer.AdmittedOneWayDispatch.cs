@@ -301,19 +301,9 @@ internal sealed partial class SharpLinkServer
             }
             catch (Exception ex)
             {
-                DrainFailedOneWayStreams(session, requestId, descriptor.ClientStreamCount);
-                if (TryClaimCallCompletion(callState, request.RpcDeadline, serverLoopToken))
-                {
-                    LogOnewayRpcDispatchFailed(_logger, MapServiceException(
-                        ex, callContext, session, descriptor, requestId, invokeToken));
-                }
-                ReleaseOneWayDispatchResources(
-                    callState,
-                    requestId,
-                    requestCancellationMap,
-                    connection,
-                    requestOwner);
-                return ValueTask.CompletedTask;
+                return FinishFailedOneWayDispatch(
+                    ex, callState, requestId, requestCancellationMap, connection, callContext, descriptor,
+                    request.RpcDeadline, serverLoopToken, invokeToken, requestOwner);
             }
         }
         finally

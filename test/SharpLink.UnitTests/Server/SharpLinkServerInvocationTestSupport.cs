@@ -163,6 +163,7 @@ public partial class SharpLinkServerInvocationTests
         internal List<LogEntry> ErrorEntries { get; } = [];
         internal Func<long, IDisposable?>? RequestScope { get; init; }
         internal bool ThrowOnError { get; init; }
+        internal Exception? OneWayLogFailure { get; init; }
 
         public ILogger CreateLogger(string categoryName) => new CaptureLogger(this);
         public void AddProvider(ILoggerProvider provider) { }
@@ -189,6 +190,8 @@ public partial class SharpLinkServerInvocationTests
                 Exception? exception,
                 Func<TState, Exception?, string> formatter)
             {
+                if (eventId.Id == LogEvents.Rpc.OneWayDispatchFailed && owner.OneWayLogFailure is { } failure)
+                    throw failure;
                 if (logLevel != LogLevel.Error)
                     return;
                 lock (owner._gate)

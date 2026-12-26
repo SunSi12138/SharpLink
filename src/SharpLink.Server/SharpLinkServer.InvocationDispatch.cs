@@ -132,8 +132,9 @@ internal sealed partial class SharpLinkServer
                     (admissionProgram.Controller.CanQueueCalls || descriptor.Kind != RpcMethodKind.Unary ||
                         descriptor.HasClientStreams || isCompressed ||
                         (flags & ProtocolV2FrameFlags.Cancellable) != 0 || moduleCancellation.CanBeCanceled);
-                admittedCallState = CreateAdmissionWaitState(
+                admittedCallState = EnsureTrackedCallState(
                     connection,
+                    callState: null,
                     requestId,
                     request.RpcDeadline,
                     serverLoopToken,
