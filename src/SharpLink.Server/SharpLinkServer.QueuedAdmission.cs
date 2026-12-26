@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
@@ -58,7 +60,10 @@ internal sealed partial class SharpLinkServer
         kernel?.EndQueuedInput();
     }
 
-    private async Task AwaitOneWayAdmissionAsync(
+    // The request loop consumes this receipt exactly once, even when the
+    // queued dispatch has already completed by the time it checks the result.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask AwaitOneWayAdmissionAsync(
         ValueTask<AdmissionDecision> admissionTask,
         QueuedAdmissionPayload retainedPayload,
         ServerConnectionState connection,
@@ -130,6 +135,8 @@ internal sealed partial class SharpLinkServer
         }
     }
 
+    // Either the request loop or QueuedRpcResume owns this receipt.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal async ValueTask AwaitRpcAdmissionAsync(
         ValueTask<AdmissionDecision> admissionTask,
         QueuedAdmissionPayload retainedPayload,
