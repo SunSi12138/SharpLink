@@ -88,6 +88,109 @@ public partial class SharpLinkServerInvocationTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task QueuedStreamRouteExhaustionConsumesCancellationOrRacingGrant(bool grantBeforeFailure)
+    {
+        var output = new Pipe();
+        var stub = new QueuedStreamCapacityStub();
+        await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024, maxConcurrentStreams: 1);
+        harness.Server.EnableAdmissionControl(options =>
+        {
+            options.Global.UseConcurrency(1);
+            options.MaxQueuedCalls = 1;
+            options.MaxQueuedBytes = 1024;
+            options.MaxQueueDelay = TimeSpan.FromSeconds(30);
+        });
+        var program = harness.Server.CurrentAdmissionProgramForTests!;
+        var controller = program.Controller;
+        var limiter = controller.GlobalConcurrencyStateForTests!;
+        var calls = harness.Connection.CallCancellations;
+        var timeout = TimeSpan.FromSeconds(5);
+        var holder = harness.Dispatch(1, ProtocolV2FrameFlags.Cancellable).AsTask();
+        var publish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releasing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            Ensure(!holder.IsCompleted && harness.Session.StreamManager.ActiveStreamCount == 1 &&
+                   controller.ActivePermits == 1 && program.ActiveUses == 1,
+                "the first client stream must hold both the route and the admission permit");
+            if (grantBeforeFailure)
+            {
+                // Grant after enqueue but hold the receipt before publication. The
+                // first handler still owns the only route when registration fails.
+                limiter.BeforeWaiterRegistrationForTests = () =>
+                {
+                    limiter.Resize(2);
+                    limiter.GrantWaitersAfterTargetCommit();
+                };
+            }
+            program.Kernel.QueueReleaseForTests = released =>
+            {
+                if (released)
+                    return Task.CompletedTask;
+                releasing.TrySetResult();
+                return publish.Task;
+            };
+
+            var rejected = harness.Dispatch(2, ProtocolV2FrameFlags.Cancellable).AsTask();
+            Ensure(harness.Session.PublishedFailure is SharpLinkException { Code: SharpLinkErrorCode.ResourceExhausted },
+                "exceeding the route limit must still fault the peer");
+            await releasing.Task.WaitAsync(timeout);
+            Ensure(!rejected.IsCompleted && calls.TryGetValue(2, out var waiting) &&
+                   waiting.Reason == ServerCallCancellationReason.PreAdmissionStreamResourceExhausted &&
+                   controller.ActivePermits == (grantBeforeFailure ? 2 : 1) && program.ActiveUses == 2,
+                "the failed registration must join its own pending admission result");
+
+            publish.TrySetResult();
+            await rejected.WaitAsync(timeout);
+            Ensure(!calls.TryGetValue(2, out _) && controller.QueuedCalls == 0 && controller.QueuedBytes == 0 &&
+                   limiter.WaitingCount == 0 && limiter.ActiveCount == 1 && controller.ActivePermits == 1 &&
+                   program.ActiveUses == 1 && stub.Invocations == 1,
+                "the rejected request must release its queue charge, any racing grant and its program use");
+        }
+        finally
+        {
+            publish.TrySetResult();
+            limiter.BeforeWaiterRegistrationForTests = null;
+            program.Kernel.QueueReleaseForTests = null;
+            stub.Release.TrySetResult();
+            await holder.WaitAsync(timeout);
+        }
+        Ensure(calls.Count == 0 && limiter.ActiveCount == 0 && controller.ActivePermits == 0 &&
+               program.ActiveUses == 0 && program.DuplicateReleaseAttempts == 0 &&
+               harness.Session.StreamManager.ActiveStreamCount == 0 && harness.GlobalActiveCalls == 0 &&
+               harness.Connection.PreparedBindings.Snapshot().Users == 0,
+            "the disconnected session must release both requests exactly once");
+        await output.Reader.CompleteAsync();
+    }
+
+    private sealed class QueuedStreamCapacityStub : IRpcStub
+    {
+        public long InterfaceHash => 803;
+        internal int Invocations { get; private set; }
+        internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
+        {
+            method = methodId == 1
+                ? new(new RpcMethodDescriptor(InterfaceHash, methodId, RpcMethodKind.ClientStreaming,
+                    false, true, false, null, ClientStreamCount: 1) { SupportsCancellation = true }, Execute)
+                : default;
+            return methodId == 1;
+        }
+
+        private ValueTask Execute(object service, IRpcGeneratedServerBridge bridge, in RpcMethodDescriptor method,
+            long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output,
+            CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)
+        {
+            Invocations++;
+            _ = bridge.CreateInboundStream(requestId, 1, Int32Codec.Instance, false, cancellationToken);
+            return new ValueTask(Release.Task);
+        }
+    }
+
+    [Test]
     public void QueueBudgetRejectionsReuseExactWireMessages()
     {
         foreach (var reason in new[] { "queue_count", "queue_bytes" })

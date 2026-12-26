@@ -197,12 +197,13 @@ internal sealed partial class SharpLinkServer
                             oneWay: false);
                     }
 
-                    ReserveQueuedAdmissionRequestStreams(
-                        connection,
-                        requestId,
-                        descriptor.ClientStreamCount,
-                        admittedCallState,
-                        queuedRetainedPayload);
+                    if (TryReserveQueuedAdmissionRequestStreams(
+                            connection, requestId, descriptor.ClientStreamCount, admittedCallState,
+                            queuedRetainedPayload) is { } reservationFailure)
+                    {
+                        return FinishRejectedQueuedAdmissionAsync(admissionTask, connection, requestId,
+                            requestCancellationMap, admittedCallState, oneWay: false, reservationFailure);
+                    }
                     if (handoff.Enabled && !isCompressed && descriptor.Kind == RpcMethodKind.Unary &&
                         !moduleCancellation.CanBeCanceled && !admissionTask.IsCompleted)
                     {

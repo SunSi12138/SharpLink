@@ -373,12 +373,17 @@ public partial class SharpLinkServerInvocationTests
         private readonly PreparedServerDispatchFixture _dispatch;
 
         internal ServerDispatchHarness(IRpcStub stub, PipeWriter output, int maxSendQueueBytes,
-            TimeProvider? timeProvider = null, ILoggerFactory? loggerFactory = null)
+            TimeProvider? timeProvider = null, ILoggerFactory? loggerFactory = null, int? maxConcurrentStreams = null)
         {
             _output = output;
             var builder = SharpLinkServerBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
                 .DisableAutomaticServiceRegistration()
-                .UseRuntime(options => options.FlowControl.MaxSendQueueBytes = maxSendQueueBytes)
+                .UseRuntime(options =>
+                {
+                    options.FlowControl.MaxSendQueueBytes = maxSendQueueBytes;
+                    if (maxConcurrentStreams.HasValue)
+                        options.Protocol.MaxConcurrentStreamsPerConnection = maxConcurrentStreams.Value;
+                })
                 .UseTransport(new IdleListener());
             if (timeProvider is not null)
                 builder.UseTimeProvider(timeProvider);
@@ -395,10 +400,13 @@ public partial class SharpLinkServerInvocationTests
                 _input.Reader,
                 output,
                 RpcSessionTestFixture.ServerOptions(runtimeContext));
+            var calls = CreateCallCancellations(runtimeContext);
             Connection = new ServerConnectionState(
                 Session,
-                new RpcSessionGeneratedServerBridge(Session),
-                CreateCallCancellations(runtimeContext),
+                maxConcurrentStreams.HasValue
+                    ? new ServerGeneratedBridge(Server, Session, calls)
+                    : new RpcSessionGeneratedServerBridge(Session),
+                calls,
                 CancellationToken.None,
                 runtimeContext.TimeProvider);
             Ensure(Connection.MarkReady(null), "connection ready");

@@ -150,18 +150,12 @@ internal sealed partial class SharpLinkServer
                             descriptor.ClientStreamCount);
                     }
 
-                    try
-                    {
-                        ReserveQueuedAdmissionRequestStreams(
+                    if (TryReserveQueuedAdmissionRequestStreams(
                             connection, requestId, descriptor.ClientStreamCount, admittedCallState,
-                            retainedPayload, retainUntilLocalCompletion: true);
-                    }
-                    catch (SharpLinkException exception) when (exception.Code == SharpLinkErrorCode.ResourceExhausted)
+                            retainedPayload, retainUntilLocalCompletion: true) is { } reservationFailure)
                     {
-                        // The route capacity failure already closes this peer.
-                        admittedCallState.TryCancel(ServerCallCancellationReason.PreAdmissionStreamResourceExhausted);
                         return FinishRejectedQueuedAdmissionAsync(admissionTask, connection, requestId,
-                            requestCancellationMap, admittedCallState, oneWay: true);
+                            requestCancellationMap, admittedCallState, oneWay: true, reservationFailure);
                     }
                     return AwaitOneWayAdmissionAsync(
                         admissionTask,
@@ -532,7 +526,8 @@ internal sealed partial class SharpLinkServer
         long requestId,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         ServerCallCancellationState callState,
-        bool oneWay)
+        bool oneWay,
+        Exception? reservationFailure = null)
     {
         try
         {
@@ -547,11 +542,22 @@ internal sealed partial class SharpLinkServer
         }
         finally
         {
-            if (oneWay)
+            if (reservationFailure is not null)
+            {
+                // Multi-input registration may have installed a prefix of the routes.
+                try { CompleteFailedRequestStreams(connection.Session, requestId, reservationFailure); }
+                finally { ReleaseAdmissionCallState(requestCancellationMap, requestId, callState); }
+            }
+            else if (oneWay)
                 ReleaseAdmissionCallState(requestCancellationMap, requestId, callState);
             else
                 ReleasePendingAdmissionState(connection.Session, requestCancellationMap, requestId, callState);
         }
+
+        // Route exhaustion already faulted this peer. Surface other registration
+        // failures to the dispatch observer only after releasing all ownership.
+        if (reservationFailure is not null and not SharpLinkException { Code: SharpLinkErrorCode.ResourceExhausted })
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(reservationFailure);
     }
 
     private ServerCallCancellationState CreateAdmissionWaitState(
