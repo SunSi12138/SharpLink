@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 
 namespace SharpLink.Sdk;
 
@@ -42,18 +43,35 @@ public sealed class SharpLinkMetadata : IReadOnlyList<KeyValuePair<string, strin
         _remaining = remaining;
     }
 
+    // Preserve the internal entry point used by the 3.0.0 Runtime assembly.
+    internal static SharpLinkMetadata FromValidatedEntries(KeyValuePair<string, string>[] validatedEntries)
+        => new(validatedEntries);
+
     // The decoder transfers sole ownership of the validated tail.
     internal static SharpLinkMetadata FromValidatedEntries(
         KeyValuePair<string, string> first, KeyValuePair<string, string>[] remaining)
         => new(first, remaining);
 
     /// <summary>Gets the number of metadata entries.</summary>
-    public int Count => _first.Key is null ? 0 : _remaining.Length + 1;
+    public int Count => _remaining.Length + (_first.Key is null ? 0 : 1);
 
     /// <summary>Gets one metadata entry by insertion order.</summary>
     /// <param name="index">The zero-based entry index.</param>
     public KeyValuePair<string, string> this[int index]
-        => index == 0 && _first.Key is not null ? _first : _remaining[unchecked(index - 1)];
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get
+        {
+            // Let the test for a tail entry also prove the array access is in bounds.
+            var remaining = _remaining;
+            var tailIndex = unchecked(index - 1);
+            if (unchecked((uint)tailIndex) < (uint)remaining.Length)
+                return remaining[tailIndex];
+            if (index == 0 && _first.Key is not null)
+                return _first;
+            throw new IndexOutOfRangeException();
+        }
+    }
 
     /// <summary>Returns an enumerator over the immutable entries.</summary>
     public IEnumerator<KeyValuePair<string, string>> GetEnumerator()
