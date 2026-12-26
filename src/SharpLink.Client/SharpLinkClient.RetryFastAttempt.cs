@@ -95,8 +95,10 @@ internal sealed partial class SharpLinkClient
         }
 #pragma warning restore CS1998
 
-        public ValueTask<TResponse> Complete(ValueTask<TResponse> invocation)
+        public ValueTask<TResponse> Complete(ValueTask<TResponse> invocation, IUnaryRetryFailure? relay = null)
         {
+            if (relay is not null && _outcome is not null)
+                _outcome.Relay = relay;
             try
             {
                 TResponse response;

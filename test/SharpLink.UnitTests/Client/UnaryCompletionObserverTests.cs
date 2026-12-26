@@ -84,6 +84,275 @@ public sealed class UnaryCompletionObserverTests
         }
     }
 
+    private sealed class ResponseProbe : ISharpLinkResponseInterceptor
+    {
+        internal int Calls;
+        public T OnResponse<T>(T response, SharpLinkUnaryCallContext context)
+        {
+            Calls++;
+            return response;
+        }
+    }
+
+    private readonly struct PublishedFailure(Exception error) : IUnaryCompletion<int>
+    {
+        public ValueTask<int> Complete(ValueTask<int> input, IUnaryRetryFailure? relay)
+        {
+            _ = input.GetAwaiter().GetResult();
+            ThrowOriginal(error);
+            return default;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowOriginal(Exception error) => throw error;
+
+    private sealed class ThrowingResponse(Exception error) : ISharpLinkResponseInterceptor
+    {
+        public T OnResponse<T>(T response, SharpLinkUnaryCallContext context)
+        {
+            ThrowOriginal(error);
+            return response;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowElsewhere(Exception error) => throw error;
+
+    [Test]
+    public async Task ReusedApplicationExceptionShouldKeepItsPublishedDispatchState()
+    {
+        await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory());
+        using var caller = new CancellationTokenSource();
+        foreach (var error in new Exception[]
+        {
+            new InvalidOperationException("application failure"),
+            new OperationCanceledException(caller.Token)
+        })
+        {
+            // The response hook publishes the original throw. Reuse the same
+            // exception on entry to the next observer, before it reads its input.
+            var reused = false;
+            var ambient = new AsyncLocal<string?>(change =>
+            {
+                if (reused || !change.ThreadContextChanged || change.CurrentValue != "observer")
+                    return;
+                try { ThrowElsewhere(error); }
+                catch (Exception other) when (ReferenceEquals(other, error)) { reused = true; }
+            });
+            var trigger = new InlineSource<int>();
+            var response = ClientResponseOnlyObserver<int>.Attach(
+                new(new ThrowingResponse(error)), trigger.Task, default, ExecutionContext.Capture());
+            ambient.Value = "observer";
+            Interlocked.Increment(ref LogicalCalls(client));
+            var result = UnaryCompletionObserver<int>.Observe(response, default, client);
+            ambient.Value = null;
+            trigger.SetResult(42);
+
+            Ensure(reused && LogicalCalls(client) == 0, "the receiving context must run before public consumption");
+            Ensure(error is OperationCanceledException ? result.IsCanceled : result.IsFaulted,
+                "the application failure keeps its original public status");
+            try
+            {
+                await result;
+                throw new Exception("expected the application failure");
+            }
+            catch (Exception actual) when (ReferenceEquals(actual, error))
+            {
+                Ensure(actual.StackTrace is { } stack && stack.Contains(nameof(ThrowOriginal), StringComparison.Ordinal)
+                    && !stack.Contains(nameof(ThrowElsewhere), StringComparison.Ordinal),
+                    "a later throw of the same object must not replace the published stack");
+            }
+        }
+    }
+
+    [Test]
+    public async Task ResponseReceiptsShouldPreserveCancellationStatusAndRejectStaleTokens()
+    {
+        using var caller = new CancellationTokenSource();
+        var error = new OperationCanceledException(caller.Token);
+        var inline = ClientResponseOnlyObserver<LeaseResult>.Failed(error);
+        Ensure(inline.IsFaulted && !inline.IsCanceled, "inline hook cancellation is a fault");
+        var task = inline.AsTask();
+        Ensure(task.IsFaulted && ReferenceEquals(await EnsureThrows<OperationCanceledException>(task), error),
+            "AsTask must preserve an inline hook fault");
+
+        var trigger = new InlineSource<LeaseResult>();
+        var pending = ClientResponseOnlyObserver<LeaseResult>.Attach(
+            new(new ThrowingResponse(error)), trigger.Task, default, ExecutionContext.Capture());
+        ExpectInvalid(() => pending.GetAwaiter().GetResult());
+        trigger.SetResult(new(13));
+        Ensure(pending.IsCanceled && !pending.IsFaulted, "pending hook cancellation is canceled");
+        try
+        {
+            await pending;
+            throw new Exception("expected hook cancellation");
+        }
+        catch (OperationCanceledException actual) when (ReferenceEquals(actual, error)) { }
+        ExpectInvalid(() => pending.GetAwaiter().GetResult());
+        ExpectInvalid(() => _ = pending.IsCompleted);
+
+        var next = new InlineSource<LeaseResult>();
+        var success = ClientResponseOnlyObserver<LeaseResult>.Attach(
+            new(new ResponseProbe()), next.Task, default, ExecutionContext.Capture());
+        next.SetResult(new(19));
+        Ensure(success.IsCompletedSuccessfully && (await success).Value == 19, "a fresh lease must deliver its real response");
+
+        static void ExpectInvalid(Action operation)
+        {
+            try { operation(); }
+            catch (InvalidOperationException) { return; }
+            throw new Exception("a pending or retired response receipt was accepted");
+        }
+    }
+
+    [Test]
+    public async Task InternalUnaryObserversShouldForwardFailureUntilPublicConsumption()
+    {
+        await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory());
+        using var caller = new CancellationTokenSource();
+        var hook = new ResponseProbe();
+        foreach (var error in new Exception[]
+        {
+            new SharpLinkException(SharpLinkErrorCode.Unavailable, 7, "peer unavailable"),
+            new OperationCanceledException(caller.Token)
+        })
+        {
+            var trigger = new InlineSource<int>();
+            var first = UnaryCompletionSource<int, PublishedFailure>.Attach(
+                trigger.Task, new(error), logicalOwner: null);
+            // Snapshot the first throw on entry to the receiving context,
+            // before any internal observer can consume the published failure.
+            string? originalStack = null;
+            var terminal = new AsyncLocal<bool>(change =>
+            {
+                if (change.ThreadContextChanged && change.CurrentValue)
+                    originalStack ??= error.StackTrace;
+            });
+            terminal.Value = true;
+            var terminalContext = ExecutionContext.Capture();
+            terminal.Value = false;
+            var physical = ClientResponseOnlyObserver<int>.Attach(
+                new(hook), first, default, terminalContext);
+            var direct = UnaryInterceptorDeadlineRace.Rent(physical, default).StartDirectAsync(null, caller.Token);
+            Interlocked.Increment(ref LogicalCalls(client));
+            var result = UnaryCompletionObserver<int>.Observe(direct, default, client);
+            trigger.SetResult(0);
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (!result.IsCompleted)
+                await Task.Delay(1, timeout.Token);
+            Ensure(hook.Calls == 0 && LogicalCalls(client) == 0, "faults skip transforms and release before consumption");
+            Ensure(error is OperationCanceledException ? result.IsCanceled : result.IsFaulted,
+                "the public result must preserve fault and cancellation status");
+            Ensure(originalStack is not null && originalStack == error.StackTrace,
+                "internal consumers must not rethrow an observed failure");
+            try
+            {
+                await result;
+                throw new Exception("expected the original failure");
+            }
+            catch (Exception actual) when (ReferenceEquals(actual, error))
+            {
+                Ensure(actual.StackTrace?.Contains(nameof(ThrowOriginal), StringComparison.Ordinal) == true,
+                    "public consumption must retain the first throw site");
+            }
+        }
+    }
+
+    [Test]
+    public async Task ForwardedCancellationShouldCancelThePublicTask()
+    {
+        using var caller = new CancellationTokenSource();
+        var trigger = new InlineSource<int>();
+        var first = UnaryCompletionSource<int, PublishedFailure>.Attach(
+            trigger.Task, new(new OperationCanceledException(caller.Token)), logicalOwner: null);
+        var observed = UnaryCompletionSource<int, UnaryCompletionObserver<int>>.Attach(
+            first, default, logicalOwner: null).AsTask();
+        trigger.SetResult(1);
+        await EnsureThrows<OperationCanceledException>(observed.WaitAsync(TimeSpan.FromSeconds(5)));
+        Ensure(observed.IsCanceled && !observed.IsFaulted, "forwarding must preserve cancellation through AsTask");
+    }
+
+    [Test]
+    public async Task FailurePublishedBeforeRegistrationShouldStillReachTheMatchingObserver()
+    {
+        var error = new InvalidOperationException("already published");
+        try { ThrowOriginal(error); }
+        catch (Exception original) when (ReferenceEquals(original, error)) { }
+        var originalStack = error.StackTrace;
+        var first = ClientResponseOnlyObserver<int>.Failed(error);
+        // Drive the race after the initial pending check but before registration.
+        var observed = UnaryCompletionSource<int, UnaryCompletionObserver<int>>.Attach(
+            first, default, logicalOwner: null);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (!observed.IsCompleted)
+            await Task.Delay(1, timeout.Token);
+        Ensure(observed.IsFaulted && error.StackTrace == originalStack,
+            "late registration must consume the original dispatch state without throwing");
+        Ensure(ReferenceEquals(await EnsureThrows<InvalidOperationException>(observed.AsTask()), error),
+            "the public task must throw the original failure");
+    }
+
+    // A wrapper may register the very same callback on a framework source.
+    // It still owns its GetResult and may throw a different exception.
+    private sealed class ForwardingSource(ValueTask<int> inner, Exception? innerError, Exception error,
+        Action? onRegister) : IValueTaskSource<int>
+    {
+        internal int Consumptions;
+        public ValueTaskSourceStatus GetStatus(short token) =>
+            inner.IsCompleted ? ValueTaskSourceStatus.Faulted : ValueTaskSourceStatus.Pending;
+
+        public int GetResult(short token)
+        {
+            Consumptions++;
+            try { _ = inner.GetAwaiter().GetResult(); }
+            catch (Exception caught) when (ReferenceEquals(caught, innerError)) { }
+            ThrowOriginal(error);
+            return 0;
+        }
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+        {
+            onRegister?.Invoke();
+            inner.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(
+                state is Action action ? action : () => continuation(state));
+        }
+    }
+
+    [Test]
+    public async Task ForwardedRegistrationShouldNeverBypassUserGetResult()
+    {
+        await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory());
+        foreach (var timing in new[] { "inline", "registering", "pending" })
+            foreach (var innerError in new[] { null, new InvalidOperationException("inner") })
+            {
+                var error = new InvalidOperationException(timing);
+                var trigger = new InlineSource<int>();
+                var inner = innerError is null
+                    ? UnaryCompletionSource<int, UnaryCompletionObserver<int>>.Attach(trigger.Task, default, logicalOwner: null)
+                    : UnaryCompletionSource<int, PublishedFailure>.Attach(trigger.Task, new(innerError), logicalOwner: null);
+                var wrapper = new ForwardingSource(inner, innerError, error,
+                    timing == "registering" ? () => trigger.SetResult(1) : null);
+                if (timing == "inline")
+                    trigger.SetResult(1);
+                Interlocked.Increment(ref LogicalCalls(client));
+                var result = UnaryCompletionObserver<int>.Observe(new(wrapper, 0), default, client);
+                if (timing == "pending")
+                    trigger.SetResult(1);
+                try
+                {
+                    await result.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+                    throw new Exception("expected wrapper failure");
+                }
+                catch (InvalidOperationException actual) when (ReferenceEquals(actual, error))
+                {
+                    Ensure(wrapper.Consumptions == 1 && LogicalCalls(client) == 0,
+                        "the registered wrapper consumes its own result exactly once");
+                }
+            }
+    }
+
     private sealed class CompletionClock(AsyncLocal<string?> ambient) : TimeProvider
     {
         internal string? Seen;
@@ -208,6 +477,112 @@ public sealed class UnaryCompletionObserverTests
         Ensure(await result.WaitAsync(TimeSpan.FromSeconds(5)) == 27 && LogicalCalls(client) == 0,
             "the retry publishes its own response and releases the call");
         Ensure(policy.Seen == "caller" && ambient.Value == "outside", "retry observes only its invocation context");
+    }
+
+    private sealed class FailureProbe(ValueTask<int> result) : IUnaryInputObserver<int>
+    {
+        private UnaryFailureInput<int> _input;
+        internal readonly TaskCompletionSource<Exception> Received = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void BindFailure(Action callback, IUnaryResultSource<int> source, short token)
+            => _input.Bind(result, source, token);
+
+        internal void Finish()
+        {
+            try
+            {
+                if (!_input.IsBound)
+                {
+                    _ = result.GetAwaiter().GetResult();
+                    throw new InvalidOperationException("Expected the original remote failure.");
+                }
+                Received.SetResult(_input.Consume().SourceException);
+            }
+            catch (Exception error) { Received.SetException(error); }
+        }
+    }
+
+    [Test]
+    [Arguments(2)]
+    [Arguments(3)]
+    public async Task TerminalWireErrorShouldReachTheObserverBeforeItsFirstThrow(int attempts)
+    {
+        var transport = new TestClientTransportFactory();
+        await using var client = ClientBuilderTestHelper.Build(transport,
+            builder => ConfigureRetry(builder, RetryOptions(attempts, TimeSpan.Zero)));
+        await client.ConnectAsync();
+        var site = await ClientInvokerTestHelper.PrepareAsync(client, transport);
+        var result = InvokeRetry(client, site, RetryPath.FirstAttempt, SharpLinkTelemetryDetailMode.Basic);
+        var probe = new FailureProbe(result);
+        result.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(probe.Finish);
+        for (var i = 1; i <= attempts; i++)
+        {
+            var request = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request)
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            var payload = new ArrayBufferWriter<byte>();
+            ProtocolV2PayloadCodec.WriteError(payload, SharpLinkErrorCode.Unavailable, (ushort)i, $"peer {i}", 128, out _);
+            await transport.Connection.InjectFrameAsync(ProtocolV2FrameType.Response,
+                ProtocolV2FrameFlags.Error, request.RequestId, payload.WrittenMemory);
+        }
+        var failure = await probe.Received.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(failure is SharpLinkException { Code: SharpLinkErrorCode.Unavailable, StackTrace: null } remote &&
+            remote.DetailCode == attempts && remote.Message == $"peer {attempts}" && LogicalCalls(client) == 0,
+            "only the last error reaches the logical owner, without an internal throw");
+
+        var next = InvokeRetry(client, site, RetryPath.FirstAttempt, SharpLinkTelemetryDetailMode.Basic);
+        var first = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request).WaitAsync(TimeSpan.FromSeconds(5));
+        await InjectErrorAsync(transport, first, SharpLinkErrorCode.Unavailable);
+        var second = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request).WaitAsync(TimeSpan.FromSeconds(5));
+        await transport.Connection.InjectInt32ResponseAsync(unchecked((long)second.RequestId), 35);
+        Ensure(await next.AsTask().WaitAsync(TimeSpan.FromSeconds(5)) == 35 && LogicalCalls(client) == 0,
+            "a later successful retry cannot inherit the previous terminal error");
+    }
+
+    [Test]
+    public async Task ExhaustedRetryCannotLeaveARelayOnTheNextDirectLoop()
+    {
+        var transport = new TestClientTransportFactory();
+        await using var client = ClientBuilderTestHelper.Build(transport,
+            builder => ConfigureRetry(builder, RetryOptions(2, TimeSpan.Zero)));
+        await client.ConnectAsync();
+        var site = await ClientInvokerTestHelper.PrepareAsync(client, transport);
+        Ensure(client.GetVersionConnections()[0].TryGetConnection(out var connection), "prepared connection");
+        var table = connection.PendingCalls;
+        object? owner = null;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        foreach (var path in new[] { RetryPath.FirstAttempt, RetryPath.Direct })
+        {
+            var result = InvokeRetry(client, site, path, SharpLinkTelemetryDetailMode.Basic);
+            for (var attempt = 1; attempt <= 2; ++attempt)
+            {
+                var request = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request)
+                    .WaitAsync(timeout.Token);
+                var call = PendingRequestTableTestFixture.CaptureSinglePendingCall(table);
+                var current = call.GetType().GetProperty("CompletionObserver")!.GetValue(call);
+                owner ??= current;
+                Ensure(current is not null && ReferenceEquals(owner, current),
+                    "both loops must acquire the same physical attempt observer");
+                var payload = new ArrayBufferWriter<byte>();
+                ProtocolV2PayloadCodec.WriteError(payload, SharpLinkErrorCode.Unavailable, (ushort)attempt,
+                    $"{path} {attempt}", 128, out _);
+                await transport.Connection.InjectFrameAsync(ProtocolV2FrameType.Response,
+                    ProtocolV2FrameFlags.Error, request.RequestId, payload.WrittenMemory);
+            }
+            while (!result.IsCompleted || table.ActiveCount != 0)
+                await Task.Delay(1, timeout.Token);
+            Ensure(result.IsFaulted && LogicalCalls(client) == 0,
+                "a terminal failure cannot be mistaken for a default response");
+            try
+            {
+                _ = await result;
+                throw new Exception("expected the last error");
+            }
+            catch (SharpLinkException error)
+            {
+                Ensure(error.Code == SharpLinkErrorCode.Unavailable && error.DetailCode == 2 &&
+                    error.Message == $"{path} 2", "each logical call must throw its own terminal failure");
+            }
+        }
     }
 
     private enum RetryPath { Direct, FirstAttempt, Observed }

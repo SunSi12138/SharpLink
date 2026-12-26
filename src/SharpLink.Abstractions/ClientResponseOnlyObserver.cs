@@ -1,11 +1,12 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Threading.Tasks.Sources;
 
 namespace SharpLink.Abstractions;
 
 // A detached response hook owns one physical observation. Its public receipt can
 // be abandoned, consumed inline by a continuation, or held past the next call.
-internal sealed class ClientResponseOnlyObserver<TResponse> : IValueTaskSource<TResponse>
+internal sealed class ClientResponseOnlyObserver<TResponse> : IUnaryResultSource<TResponse>, IUnaryInputObserver<TResponse>
 {
     private const int PoolCapacity = 32;
     private static readonly bool CanPool = !typeof(ClientResponseOnlyObserver<TResponse>).IsCollectible;
@@ -18,8 +19,10 @@ internal sealed class ClientResponseOnlyObserver<TResponse> : IValueTaskSource<T
 
     private readonly Lock _gate = new();
     private readonly Action _onCompleted;
-    private ManualResetValueTaskSourceCore<TResponse> _core;
-    private ConfiguredValueTaskAwaitable<TResponse>.ConfiguredValueTaskAwaiter _awaiter;
+    private UnaryResultCore<TResponse> _core;
+    private ValueTask<TResponse> _input;
+    private UnaryFailureInput<TResponse> _failedInput;
+    private ExceptionDispatchInfo? _failure;
     private UnaryInterceptorStage _stage;
     private SharpLinkUnaryCallContext _context;
     private ExecutionContext? _terminalContext;
@@ -39,7 +42,8 @@ internal sealed class ClientResponseOnlyObserver<TResponse> : IValueTaskSource<T
         // No faulted Task to go unobserved if the detached result is dropped.
         var observer = Rent();
         observer._synchronousFailure = true;
-        observer.Publish(failure);
+        observer._failure = ExceptionDispatchInfo.Capture(failure);
+        observer.Publish();
         return new(observer, observer._core.Version);
     }
 
@@ -50,7 +54,7 @@ internal sealed class ClientResponseOnlyObserver<TResponse> : IValueTaskSource<T
         var observer = Rent();
         var version = observer._core.Version;
         var awaiter = pending.ConfigureAwait(false).GetAwaiter();
-        observer._awaiter = awaiter;
+        observer._input = pending;
         observer._stage = stage;
         observer._context = context;
         observer._terminalContext = terminalContext;
@@ -61,19 +65,23 @@ internal sealed class ClientResponseOnlyObserver<TResponse> : IValueTaskSource<T
 
     private void OnInnerCompleted()
     {
-        Exception? failure = null;
         try
         {
             RunInContext(_terminalContext, ConsumeInContext);
-            RunInContext(_responseContext, TransformInContext);
+            if (_failure is null)
+                RunInContext(_responseContext, TransformInContext);
         }
-        catch (Exception exception) { failure = exception; }
-        _awaiter = default;
+        catch (Exception exception)
+        {
+            _failedInput = default;
+            _failure = ExceptionDispatchInfo.Capture(exception);
+        }
+        _input = default;
         _terminalContext = null;
         _responseContext = null;
         _stage = default;
         _context = default;
-        Publish(failure);
+        Publish();
     }
 
     private void RunInContext(ExecutionContext? context, ContextCallback callback)
@@ -96,21 +104,35 @@ internal sealed class ClientResponseOnlyObserver<TResponse> : IValueTaskSource<T
         public void SetStateMachine(IAsyncStateMachine stateMachine) => throw new InvalidOperationException();
     }
 
-    private void Consume() => _result = _awaiter.GetResult();
+    void IUnaryInputObserver<TResponse>.BindFailure(Action callback, IUnaryResultSource<TResponse> source, short token)
+    {
+        if (ReferenceEquals(callback, _onCompleted))
+            _failedInput.Bind(_input, source, token);
+    }
+
+    private void Consume()
+    {
+        if (_failedInput.IsBound)
+            _failure = _failedInput.Consume();
+        else
+            _result = _input.GetAwaiter().GetResult();
+    }
 
     private void Transform()
         => _result = RpcGeneratedUnaryInterceptors.ApplyResponseOnlyStage(_stage, _result, _context);
 
-    private void Publish(Exception? failure)
+    private void Publish()
     {
+        var failure = _failure;
         var result = _result;
         _result = default!;
+        _failure = null;
         try
         {
             if (failure is null)
                 _core.SetResult(result);
             else
-                _core.SetException(failure);
+                _core.SetFailure(failure, _gate, this);
         }
         finally
         {
@@ -125,11 +147,7 @@ internal sealed class ClientResponseOnlyObserver<TResponse> : IValueTaskSource<T
     public TResponse GetResult(short token)
     {
         lock (_gate)
-        {
-            if (_claimed || _core.GetStatus(token) == ValueTaskSourceStatus.Pending)
-                throw new InvalidOperationException("The Unary result cannot be consumed.");
-            _claimed = true;
-        }
+            _core.ClaimUnderGate(token, ref _claimed);
         try { return _core.GetResult(token); }
         finally
         {
@@ -138,6 +156,17 @@ internal sealed class ClientResponseOnlyObserver<TResponse> : IValueTaskSource<T
                 _consumed = true;
                 TryRecycle();
             }
+        }
+    }
+
+    ExceptionDispatchInfo IUnaryResultSource<TResponse>.ConsumeFailure(short token)
+    {
+        lock (_gate)
+        {
+            var failure = _core.ClaimFailureUnderGate(token, ref _claimed);
+            _consumed = true;
+            TryRecycle();
+            return failure;
         }
     }
 
@@ -163,6 +192,8 @@ internal sealed class ClientResponseOnlyObserver<TResponse> : IValueTaskSource<T
             if (token != _core.Version || _registered || _claimed)
                 throw new InvalidOperationException("Invalid Unary result observer.");
             _registered = _registering = true;
+            if (flags == ValueTaskSourceOnCompletedFlags.None)
+                _core.RegisterUnderGate(state, this);
         }
         try { _core.OnCompleted(continuation, state, token, flags); }
         finally
