@@ -163,6 +163,7 @@ public partial class SharpLinkServerInvocationTests
         internal List<LogEntry> ErrorEntries { get; } = [];
         internal Func<long, IDisposable?>? RequestScope { get; init; }
         internal bool ThrowOnError { get; init; }
+        internal Action<int, Exception?>? OnLog { get; init; }
         internal Exception? OneWayLogFailure { get; init; }
         internal Exception? OneWayFailure { get; private set; }
         internal Action? OnResourceExhausted { get; init; }
@@ -192,6 +193,7 @@ public partial class SharpLinkServerInvocationTests
                 Exception? exception,
                 Func<TState, Exception?, string> formatter)
             {
+                owner.OnLog?.Invoke(eventId.Id, exception);
                 if (eventId.Id == LogEvents.Rpc.OneWayDispatchFailed)
                 {
                     owner.OneWayFailure = exception;
@@ -319,7 +321,8 @@ public partial class SharpLinkServerInvocationTests
             => throw new InvalidOperationException("handler failed synchronously");
     }
 
-    private sealed class SynchronouslyRespondingStub(Func<ValueTask>? completion = null, bool canOmitCallContext = false) : IRpcStub
+    private sealed class SynchronouslyRespondingStub(
+        Func<ValueTask>? completion = null, bool canOmitCallContext = false, bool hasResponsePayload = true) : IRpcStub
     {
         internal const byte ResponseByte = 0x2A;
         public long InterfaceHash => 8;
@@ -327,7 +330,7 @@ public partial class SharpLinkServerInvocationTests
         public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
         {
             method = methodId == 1
-                ? new(new RpcMethodDescriptor(InterfaceHash, methodId, RpcMethodKind.Unary, true, false, false, null)
+                ? new(new RpcMethodDescriptor(InterfaceHash, methodId, RpcMethodKind.Unary, hasResponsePayload, false, false, null)
                 { SupportsCancellation = true }, Execute)
                 { CanOmitCallContext = canOmitCallContext }
                 : default;
@@ -337,7 +340,8 @@ public partial class SharpLinkServerInvocationTests
         private ValueTask Execute(object service, IRpcGeneratedServerBridge bridge, in RpcMethodDescriptor method,
             long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)
         {
-            output!.Write([ResponseByte]);
+            if (hasResponsePayload)
+                output!.Write([ResponseByte]);
             return completion?.Invoke() ?? ValueTask.CompletedTask;
         }
     }
