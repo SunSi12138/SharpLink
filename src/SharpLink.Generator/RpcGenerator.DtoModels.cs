@@ -40,6 +40,8 @@ internal sealed record DtoGenerationResult(
         RpcGenerator.CreateDtoCodecAnalysisResult(Codecs, ContractCodecs);
     public ImmutableArray<GeneratedCodecHashModel> CodecHashes { get; init; } =
         ImmutableArray<GeneratedCodecHashModel>.Empty;
+    public ImmutableArray<GeneratedCodecHashModel> StandaloneEnumHashes { get; init; } =
+        ImmutableArray<GeneratedCodecHashModel>.Empty;
     public ImmutableArray<GeneratedCodecHashModel> ReferencedCodecHashes { get; init; } =
         ImmutableArray<GeneratedCodecHashModel>.Empty;
     public ImmutableArray<FinalCodecAutoLayoutDiagnosticModel> UnsafeBlitAutoLayoutDiagnostics { get; init; } =
@@ -81,7 +83,8 @@ internal sealed class DtoGenerationResultComparer : IEqualityComparer<DtoGenerat
             if (!CodecEquals(x.ContractCodecs[index], y.ContractCodecs[index]))
                 return false;
         }
-        if (!x.FinalCodecBoundTypes.SequenceEqual(y.FinalCodecBoundTypes, StringComparer.Ordinal))
+        if (!x.FinalCodecBoundTypes.SequenceEqual(y.FinalCodecBoundTypes, StringComparer.Ordinal) ||
+            !x.StandaloneEnumHashes.SequenceEqual(y.StandaloneEnumHashes))
             return false;
         for (var index = 0; index < x.CodecHashes.Length; index++)
         {
@@ -155,6 +158,8 @@ internal sealed class DtoGenerationResultComparer : IEqualityComparer<DtoGenerat
             hash = unchecked(hash * 31 + codecHash.Low.GetHashCode());
             hash = unchecked(hash * 31 + codecHash.IsReferenced.GetHashCode());
         }
+        foreach (var codecHash in obj.StandaloneEnumHashes)
+            hash = unchecked(hash * 31 + codecHash.GetHashCode());
         foreach (var codecHash in obj.ReferencedCodecHashes)
         {
             hash = unchecked(hash * 31 + StringComparer.Ordinal.GetHashCode(codecHash.TypeName));

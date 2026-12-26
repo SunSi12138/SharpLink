@@ -137,6 +137,15 @@ public partial class RpcGenerator
                 .Where(static plan => plan is FinalCustomCodecPlan or FinalAdapterCodecPlan)
                 .Select(static plan => plan.TypeName),
             StringComparer.Ordinal);
+        foreach (var plan in standaloneGraph.Plans.Values)
+        {
+            if (plan is FinalCustomCodecPlan or FinalAdapterCodecPlan &&
+                !currentContractTypes.Contains(plan.TypeName) &&
+                !standaloneState.HasInlineNullableEnum(plan.TypeName))
+            {
+                codecOwnedEnumTypes.Add(plan.TypeName);
+            }
+        }
         var enums = standalone.Enums
             .Concat(contractDefault.Enums.Where(item => currentContractTypes.Contains(item.TypeName)))
             .Concat(contractPolicy.Enums.Where(item => currentContractTypes.Contains(item.TypeName)))
@@ -146,6 +155,20 @@ public partial class RpcGenerator
             .OrderBy(static item => item.TypeName, StringComparer.Ordinal)
             .ToImmutableArray();
 
+        // The JSON manifest also describes standalone DTOs. Only supplement enum
+        // identities missing from the contract graph, keeping RPC identity policy-owned.
+        var standaloneEnumTypes = new HashSet<string>(
+            enums.Where(item => !currentContractTypes.Contains(item.TypeName))
+                .Select(static item => item.TypeName),
+            StringComparer.Ordinal);
+        var standaloneEnumHashes = standaloneEnumTypes.Count == 0
+            ? ImmutableArray<GeneratedCodecHashModel>.Empty
+            : standaloneHashes.Where(hash => standaloneEnumTypes.Contains(hash.TypeName))
+                .Select(hash => standaloneGraph.Plans[hash.TypeName] is FinalCustomCodecPlan or FinalAdapterCodecPlan
+                    ? standaloneState.GetInlineEnumDeclarationHash(hash.TypeName)
+                    : hash)
+                .ToImmutableArray();
+
         return new DtoGenerationResult(
             globalCodecs,
             contractCodecs,
@@ -154,6 +177,7 @@ public partial class RpcGenerator
             enums)
         {
             CodecHashes = codecHashes,
+            StandaloneEnumHashes = standaloneEnumHashes,
             ReferencedCodecHashes = referencedCodecHashes,
             UnsafeBlitAutoLayoutDiagnostics = unsafeBlitAutoLayoutDiagnostics,
             AssemblyLogicalIdentity = compilation.Assembly.Identity.Name
@@ -616,7 +640,7 @@ public partial class RpcGenerator
             return new DtoAnalysisPassResult(
                 finalizedCodecs,
                 _diagnostics.ToImmutableArray(),
-                _enums.Values.OrderBy(static item => item.TypeName, StringComparer.Ordinal).ToImmutableArray());
+                GetCollectedEnumModels());
         }
 
         private void RejectRuntimeSizedUnsafeBlitTypes()
