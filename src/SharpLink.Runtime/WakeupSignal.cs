@@ -344,9 +344,12 @@ internal sealed partial class WakeupSignal : IValueTaskSource<bool>, IThreadPool
 
         internal void Fail(Exception error)
         {
-            Failure = ExceptionDispatchInfo.Capture(error);
+            RecordFailure(error);
             Publish(Failed);
         }
+
+        internal void RecordFailure(Exception error)
+            => Failure = ExceptionDispatchInfo.Capture(error);
 
         private void Publish(int phase)
         {
@@ -488,7 +491,17 @@ internal sealed partial class WakeupSignal : IValueTaskSource<bool>, IThreadPool
             if (Volatile.Read(ref _cancelled) != 0)
             {
                 if (Interlocked.CompareExchange(ref _timer, null, timer) == timer)
-                    timer.Dispose();
+                {
+                    // A signal can claim the arm inside CreateTimer. The wait
+                    // has not yet escaped Start, so preserve this synchronous
+                    // failure for shutdown without publishing the signal twice.
+                    try { timer.Dispose(); }
+                    catch (Exception error) when ((ArmToken & PumpSourceBit) != 0)
+                    {
+                        _owner._pump.RecordFailure(error);
+                        throw;
+                    }
+                }
                 return;
             }
 
