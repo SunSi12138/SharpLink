@@ -21,10 +21,11 @@
     </PropertyGroup>
     <!-- Nuget包信息 -->
     <PropertyGroup>
-        <VersionPrefix>3.0.0</VersionPrefix>
-        <!-- The first 2.0 release is frozen by eng/public-api. Once published, every later
-             2.x package must also preserve the available 2.0.0 binary baseline. -->
+        <VersionPrefix>3.1.0</VersionPrefix>
+        <!-- After the first release of a major, validate shipping packages against
+             its published binary baseline as well as the reviewed API inventory. -->
         <PackageValidationBaselineVersion Condition="'$(PackageValidationBaselineVersion)' == '' and $([MSBuild]::VersionGreaterThan('$(VersionPrefix)', '2.0.0')) and $([MSBuild]::VersionLessThan('$(VersionPrefix)', '3.0.0'))">2.0.0</PackageValidationBaselineVersion>
+        <PackageValidationBaselineVersion Condition="'$(SharpLinkShippingLibrary)' == 'true' and '$(PackageValidationBaselineVersion)' == '' and $([MSBuild]::VersionGreaterThan('$(VersionPrefix)', '3.0.0')) and $([MSBuild]::VersionLessThan('$(VersionPrefix)', '4.0.0'))">3.0.0</PackageValidationBaselineVersion>
         <Authors>sunsi</Authors>
         <PackageLicenseExpression>MIT</PackageLicenseExpression>
         <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>

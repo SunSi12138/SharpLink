@@ -1,4 +1,4 @@
-"""Fail-closed input validation and review-only diff behavior for published API evidence."""
+"""Review historical differences and gate current releases against published package bytes."""
 
 import importlib.util
 import io
@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import warnings
 from zipfile import ZipFile
 
@@ -18,11 +18,11 @@ VERSION = "3.0.0"
 COMMIT = "a" * 40
 
 
-def package_bytes(package, version):
+def package_bytes(package, version, commit=COMMIT):
     data = io.BytesIO()
     with ZipFile(data, "w") as archive:
         archive.writestr(f"{package}.nuspec", '<package xmlns="urn:nuget"><metadata>'
-                         f'<id>{package}</id><version>{version}</version><repository commit="{COMMIT}" />'
+                         f'<id>{package}</id><version>{version}</version><repository commit="{commit}" />'
                          '</metadata></package>')
         targets = ["net10.0"] if version == COMPARE.PUBLISHED_VERSION else ["net11.0", "net10.0"]
         for tfm in targets:
@@ -276,6 +276,141 @@ class PublishedApiEvidenceTests(unittest.TestCase):
                 COMPARE.compare(self.root, output, VERSION, COMMIT, tool)
         self.assertFalse(output.exists())
         self.assertEqual(list(self.root.glob("sharplink-published-api-*")), [])
+
+
+class MinorReleaseGateTests(unittest.TestCase):
+    version = "3.1.0"
+    published_commit = "9b081c916e062c252767a556a8eda52b38ed8913"
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.output = self.root / "report"
+        self.tool = self.root / "tool.dll"
+        self.tool.write_bytes(b"tool")
+        (self.root / "eng").mkdir()
+        self.ledger = self.root / "eng/release-versions.json"
+        self.ledger.write_text(json.dumps({"release": self.version, "publishedBaseline": {
+            "version": VERSION, "commit": self.published_commit}}), encoding="utf-8")
+        for package in COMPARE.PACKAGES:
+            (self.root / f"{package}.{self.version}.nupkg").write_bytes(package_bytes(package, self.version))
+        self.drift = {}
+        self.identity_override = {}
+        self.metadata_override = {}
+        self.runtimes = []
+
+    def download(self, url, timeout):
+        package = next(name for name in COMPARE.PUBLISHED_PACKAGES if f"/{name.lower()}/" in url)
+        self.assertEqual(url, f"{COMPARE.NUGET_SOURCE}/{package.lower()}/3.0.0/{package.lower()}.3.0.0.nupkg")
+        response = io.BytesIO(package_bytes(package, VERSION, self.published_commit))
+        response.url = url
+        return response
+
+    def identity(self, path):
+        package = path.stem
+        version, commit = ((VERSION, self.published_commit) if path.parent.parent.name == "published"
+                           else (self.version, COMMIT))
+        return dict(Name=package, Version=version + ".0", InformationalVersion=f"{version}+{commit}",
+                    ModuleVersionId="48191395-a8c5-46f7-88c0-a8239138a47a",
+                    FullName=f"{package}, Version={version}.0, Culture=neutral, PublicKeyToken=null")
+
+    def emit(self, command, check, **kwargs):
+        if command[1:4] == ["nuget", "verify", "--all"]:
+            self.assertEqual({path.name for path in command[4:]},
+                             {f"{name.lower()}.3.0.0.nupkg" for name in COMPARE.PUBLISHED_PACKAGES})
+            self.runtimes.append("signed")
+            return
+        self.assertEqual(command[1:3], ["exec", "--runtimeconfig"])
+        assemblies, destination = map(Path, command[-2:])
+        runtime = json.loads(Path(command[3]).read_text(encoding="utf-8"))["runtimeOptions"]
+        tfm = destination.parent.name
+        self.assertEqual((runtime["tfm"], runtime["framework"]["version"]), (tfm, tfm[3:] + ".0"))
+        self.runtimes.append((destination.name, tfm))
+        destination.mkdir()
+        self.rows = []
+        for package in COMPARE.PACKAGES:
+            path = assemblies / f"{package}.dll"
+            self.assertEqual(path.read_bytes(), f"{package}:{tfm}".encode())
+            identity = self.identity(path)
+            if destination.name == "published" and tfm == "net11.0":
+                identity.update(self.identity_override)
+            (destination / f"{package}.assembly.json").write_text(json.dumps(identity), encoding="utf-8")
+            for suffix in ("api.txt", "forwarders.txt"):
+                filename = f"{package}.{suffix}"
+                content = "public class Api {}\n" if suffix == "api.txt" else ""
+                if destination.name == "candidate":
+                    content += self.drift.get((tfm, filename), "")
+                (destination / filename).write_text(content, encoding="utf-8")
+            row = dict(identity, TargetFramework=f".NETCoreApp,Version=v{tfm[3:]}",
+                       Forwarders=content.splitlines(), Sha256=COMPARE.sha256(path.read_bytes()))
+            if destination.name == "published" and tfm == "net11.0":
+                row.update(self.metadata_override)
+            self.rows.append(row)
+
+    def compare(self):
+        with patch.object(COMPARE, "ROOT", self.root), \
+                patch.object(COMPARE.urllib.request, "urlopen", side_effect=self.download) as downloads, \
+                patch.object(COMPARE.subprocess, "run", side_effect=self.emit), \
+                patch.object(COMPARE.subprocess, "check_output", side_effect=lambda _: json.dumps(self.rows)):
+            COMPARE.compare(self.root, self.output, self.version, COMMIT, self.tool)
+        self.assertEqual(downloads.call_count, 8)
+
+    def test_both_runtimes_compare_actual_packages_with_expected_assembly_versions(self):
+        self.compare()
+        self.assertEqual(self.runtimes, [("candidate", "net10.0"), ("candidate", "net11.0"), "signed",
+                                         ("published", "net10.0"), ("published", "net11.0")])
+        report = json.loads((self.output / "provenance.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["published_source_commit"], self.published_commit)
+        self.assertEqual(report["changed_inventories"], {"net10.0": [], "net11.0": []})
+        for target in ("net10.0", "net11.0"):
+            self.assertEqual(len(list((self.output / target / "diffs").glob("*.diff"))), 16)
+            for label, version in (("published", VERSION), ("candidate", self.version)):
+                records = report["packages"][label][target]
+                self.assertEqual(len(records), 8)
+                for record in records:
+                    self.assertEqual(record["assembly_identity"]["Version"], version + ".0")
+                    self.assertEqual(record["assembly_path"], f"lib/{target}/{record['id']}.dll")
+
+    def test_one_target_api_or_forwarder_drift_fails_and_retains_complete_report(self):
+        for tfm, filename in (("net10.0", "SharpLink.Sdk.forwarders.txt"),
+                              ("net11.0", "SharpLink.Runtime.api.txt"),
+                              ("net11.0", "SharpLink.Hosting.forwarders.txt")):
+            with self.subTest(tfm=tfm, filename=filename):
+                self.output = self.root / filename
+                self.drift = {(tfm, filename): "added line\n"}
+                with self.assertRaisesRegex(ValueError, "API or forwarder drift"):
+                    self.compare()
+                diff = self.output / tfm / "diffs" / f"{filename}.diff"
+                self.assertIn("+added line", diff.read_text(encoding="utf-8"))
+                self.assertEqual(len(list(self.output.glob("*/diffs/*.diff"))), 32)
+
+    def test_reject_stale_assembly_or_wrong_target_without_publishing_evidence(self):
+        for identity, metadata in (({"Version": "3.1.0.0"}, {}), ({"InformationalVersion": f"3.0.0+{COMMIT}"}, {}),
+                                   ({"FullName": "Unexpected"}, {}), ({}, {"Sha256": "0" * 64}),
+                                   ({}, {"TargetFramework": ".NETCoreApp,Version=v10.0"})):
+            with self.subTest(identity=identity, metadata=metadata):
+                self.identity_override, self.metadata_override = identity, metadata
+                with self.assertRaises(ValueError):
+                    self.compare()
+                self.assertFalse(self.output.exists())
+
+    def test_reject_unreviewed_baseline_and_extra_candidate_package(self):
+        (self.root / "Extra.nupkg").touch()
+        with self.assertRaisesRegex(ValueError, "Candidate package mismatch"):
+            self.compare()
+        self.ledger.write_text(self.ledger.read_text(encoding="utf-8").replace(self.published_commit, COMMIT),
+                               encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "published 3.0.0 source commit"):
+            self.compare()
+        self.assertFalse(self.runtimes)
+
+    def test_unsigned_baseline_stops_before_reflecting_over_its_assemblies(self):
+        with patch.dict(COMPARE.pairs, verify_signatures=Mock(side_effect=ValueError("unsigned"))), \
+                self.assertRaisesRegex(ValueError, "unsigned"):
+            self.compare()
+        self.assertEqual(self.runtimes, [("candidate", "net10.0"), ("candidate", "net11.0")])
+        self.assertFalse(self.output.exists())
 
 
 if __name__ == "__main__":

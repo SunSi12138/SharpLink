@@ -1,10 +1,11 @@
 import hashlib
+import io
 import json
 from pathlib import Path
 import runpy
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import warnings
 from zipfile import ZipFile
 
@@ -30,6 +31,23 @@ class PackedApiGateTests(unittest.TestCase):
     def compare(self, net11, update=False):
         TOOLS["compare_inventories"](
             {"net10.0": self.inventory, "net11.0": net11}, self.baseline, self.output, update)
+
+    def test_cli_reads_candidate_version_but_preserves_published_baseline(self):
+        main = TOOLS["main"]
+        script = self.root / "eng/verify-public-api.py"
+        script.parent.mkdir()
+        (script.parent / "release-versions.json").write_text('{"release":"3.1.0"}', encoding="utf-8")
+        extract = Mock(side_effect=FileNotFoundError)
+        args = [str(script), str(self.root), "--output", str(self.output)]
+        with patch.dict(main.__globals__, __file__=str(script), extract_assemblies=extract):
+            with patch("sys.argv", args), self.assertRaises(FileNotFoundError):
+                main()
+            self.assertEqual(extract.call_args.args[1], "3.1.0")
+            with patch("sys.argv", args + ["--update"]), patch("sys.stderr", new_callable=io.StringIO) as error, \
+                    self.assertRaises(SystemExit):
+                main()
+            self.assertIn("published 3.0.0 baseline is frozen", error.getvalue())
+            extract.assert_called_once()
 
     def test_matching_targets_pass(self):
         self.compare(dict(self.inventory))

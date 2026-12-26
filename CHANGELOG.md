@@ -4,6 +4,23 @@
 
 ## [Unreleased]
 
+## [3.1.0]
+
+### Changed
+
+- 3.1.0 keeps the 3.0.0 public API, Protocol v2 minor/floor 5/5 and generated API 5 identity. See the [upgrade notes](doc/migration.md).
+- Reduced per-call work for built-in retries, including intermediate remote errors and recovered calls. Terminal errors and endpoint admission policies still receive the full exception.
+- Reduced allocations in NamedPipe and SharedMemory I/O, queued admission, request decompression, and stream setup. Sharded frequently used pools and batched send-queue accounting.
+- Added an opt-in, per-worktree build output root. Builds without the option keep their existing paths.
+
+### Fixed
+
+- Protected pooled request continuations, stream activities and buffers from double completion and premature reuse. Preserved cancellation and execution context when work crosses asynchronous boundaries.
+- Kept outbound credit updates ahead of dependent stream cancellations while preserving normal-queue progress. Corrected the registration generation observed by the cancellation and drain regression test.
+- Released queued admission state when incoming streams exceed routing limits, including concurrent grants and cleanup failures.
+
+## [3.0.0] - 2026-12-13
+
 ### Fixed
 
 - Preserve client-stream snapshot and writer ownership when `ReleaseSnapshot` throws. Release each non-null snapshot once, return unpublished writers even if cleanup fails, and retain the original serialization or cancellation exception.
