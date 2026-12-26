@@ -525,7 +525,6 @@ public partial class SharpLinkClientInterceptorDeadlineTests
         Ensure(clock.ActiveTimerCount == shards, "all private timers have drained");
         scheduler.Dispose();
         Ensure(clock.ActiveTimerCount == 0, "shared timers drain after mixed traffic");
-        await VerifyDirectCombinedDeadlineAndCancellationAsync();
     }
 
     private sealed class SchedulerTestProvider : TimeProvider

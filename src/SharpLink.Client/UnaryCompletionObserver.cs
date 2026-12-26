@@ -2,197 +2,253 @@ using System.Threading.Tasks.Sources;
 
 namespace SharpLink.Client;
 
-// Cross-thread bounded pooled observer for non-collectible Unary completions.
-// Eliminates single-slot [ThreadStatic] PoolingAsyncValueTaskMethodBuilder misses across
-// caller/IO threads and concurrent waves, and fuses meter-only telemetry completion with
-// logical invocation release into one ValueTask source.
-internal sealed class UnaryCompletionObserver<T> : IValueTaskSource<T>
+// Only closed, non-collectible shapes may enter this cross-thread pool.
+internal interface IUnaryCompletion<T>
 {
-    private const int PoolCapacity = 32;
-    private static readonly UnaryCompletionObserver<T>?[] Pool = new UnaryCompletionObserver<T>?[PoolCapacity];
+    ValueTask<T> Complete(ValueTask<T> invocation);
+}
 
-    private readonly Action _onCompleted;
-    private ManualResetValueTaskSourceCore<T> _core;
-    private ConfiguredValueTaskAwaitable<T>.ConfiguredValueTaskAwaiter _awaiter;
-    private SharpLinkTelemetry.CallScope _scope;
-    private SharpLinkClient? _logicalOwner;
-    private bool _hasScope;
-
-    private UnaryCompletionObserver()
-    {
-        _onCompleted = OnInnerCompleted;
-    }
-
-    // Caller must ensure !typeof(T).IsCollectible and !scope.HasActivity.
-    internal static ValueTask<T> Observe(
-        ValueTask<T> invocation,
-        SharpLinkTelemetry.CallScope scope,
+internal readonly struct UnaryCompletionObserver<T>(SharpLinkTelemetry.CallScope scope) : IUnaryCompletion<T>
+{
+    internal static ValueTask<T> Observe(ValueTask<T> invocation, SharpLinkTelemetry.CallScope scope,
         SharpLinkClient logicalOwner)
-    {
-        if (invocation.IsCompleted)
-            return CompleteSynchronously(invocation, scope, hasScope: true, logicalOwner);
-        return AttachPending(invocation, scope, hasScope: true, logicalOwner);
-    }
+        => invocation.IsCompleted
+            ? ConsumeAsync(invocation, scope, logicalOwner)
+            : UnaryCompletionSource<T, UnaryCompletionObserver<T>>.Attach(invocation, new(scope), logicalOwner);
 
-    // Caller must ensure !typeof(T).IsCollectible.
-    internal static ValueTask<T> ObserveLogical(
-        ValueTask<T> invocation,
-        SharpLinkClient logicalOwner,
+    internal static ValueTask<T> ObserveLogical(ValueTask<T> invocation, SharpLinkClient logicalOwner,
         bool consumeCompleted)
     {
-        if (invocation.IsCompleted)
-        {
-            if (consumeCompleted)
-                return CompleteSynchronously(invocation, default, hasScope: false, logicalOwner);
-            logicalOwner.ReleaseDirectLogicalInvocation();
-            return invocation;
-        }
-        return AttachPending(invocation, default, hasScope: false, logicalOwner);
+        if (!invocation.IsCompleted)
+            return UnaryCompletionSource<T, UnaryCompletionObserver<T>>.Attach(invocation, default, logicalOwner);
+        if (consumeCompleted)
+            return ConsumeAsync(invocation, default, logicalOwner);
+        logicalOwner.ReleaseDirectLogicalInvocation();
+        return invocation;
     }
 
-    private static ValueTask<T> CompleteSynchronously(
-        ValueTask<T> invocation,
-        SharpLinkTelemetry.CallScope scope,
-        bool hasScope,
+    private static async ValueTask<T> ConsumeAsync(ValueTask<T> invocation, SharpLinkTelemetry.CallScope scope,
         SharpLinkClient logicalOwner)
     {
         try
         {
-            var result = invocation.GetAwaiter().GetResult();
-            if (hasScope)
-                scope.Complete();
-            return ValueTask.FromResult(result);
-        }
-        catch (OperationCanceledException exception)
-        {
-            if (hasScope)
-                scope.Complete(exception);
-            return exception.CancellationToken.IsCancellationRequested
-                ? ValueTask.FromCanceled<T>(exception.CancellationToken)
-                : ValueTask.FromException<T>(exception);
+            var result = await invocation.ConfigureAwait(false);
+            scope.Complete();
+            return result;
         }
         catch (Exception exception)
         {
-            if (hasScope)
-                scope.Complete(exception);
-            return ValueTask.FromException<T>(exception);
+            scope.Complete(exception);
+            throw;
         }
-        finally
-        {
-            logicalOwner.ReleaseDirectLogicalInvocation();
-        }
+        finally { logicalOwner.ReleaseDirectLogicalInvocation(); }
     }
 
-    private static ValueTask<T> AttachPending(
-        ValueTask<T> invocation,
-        SharpLinkTelemetry.CallScope scope,
-        bool hasScope,
-        SharpLinkClient logicalOwner)
+    public ValueTask<T> Complete(ValueTask<T> invocation)
     {
-        var observer = Rent();
-        var version = observer._core.Version;
-        var awaiter = invocation.ConfigureAwait(false).GetAwaiter();
-        observer._awaiter = awaiter;
-        observer._scope = scope;
-        observer._hasScope = hasScope;
-        observer._logicalOwner = logicalOwner;
+        var observed = scope;
+        T response;
+        try { response = invocation.GetAwaiter().GetResult(); }
+        catch (Exception exception)
+        {
+            observed.Complete(exception);
+            throw;
+        }
+        observed.Complete();
+        return ValueTask.FromResult(response);
+    }
+}
+
+// One private observer consumes both the first operation and any retry loop. Release the
+// logical invocation at publication even when the public result is never consumed.
+internal sealed class UnaryCompletionSource<T, TCompletion> : IValueTaskSource<T>
+    where TCompletion : struct, IUnaryCompletion<T>
+{
+    private const int Capacity = 32;
+    private static readonly UnaryCompletionSource<T, TCompletion>?[] Pool = new UnaryCompletionSource<T, TCompletion>?[Capacity];
+    private static readonly ContextCallback CompleteInContext = static state =>
+        ((UnaryCompletionSource<T, TCompletion>)state!).Complete();
+
+    private readonly Lock _gate = new();
+    private readonly Action _resume;
+    private readonly Action _finishRetry;
+    private ManualResetValueTaskSourceCore<T> _core;
+    private ValueTask<T> _invocation;
+    private TCompletion _completion;
+    private ExecutionContext? _context;
+    private SharpLinkClient? _logicalOwner;
+    private int _attached;
+    private int _references;
+    private bool _claimed;
+    private bool _registered;
+
+    private UnaryCompletionSource()
+    {
+        _resume = Resume;
+        _finishRetry = FinishRetry;
+    }
+
+    internal static ValueTask<T> Attach(ValueTask<T> invocation, TCompletion completion, SharpLinkClient? logicalOwner)
+    {
+        var source = Rent();
+        var version = source._core.Version;
+        source._references = 2; // Producer and consumer. Registration borrows another reference.
+        source._invocation = invocation;
+        source._completion = completion;
+        source._logicalOwner = logicalOwner;
+        source._context = ExecutionContext.Capture();
+        source._attached = 1;
         try
         {
-            awaiter.UnsafeOnCompleted(observer._onCompleted);
+            invocation.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(source._resume);
         }
         catch
         {
-            // Only let the outer launch catch clean up if OnInnerCompleted did not already run.
-            if (observer._logicalOwner is not null)
+            // A custom source can resume inline or concurrently before throwing. Only the winner
+            // may consume the operation or unwind the launch. Discard a failed registration.
+            if (Interlocked.Exchange(ref source._attached, 0) != 0)
             {
-                observer._awaiter = default;
-                observer._scope = default;
-                observer._hasScope = false;
-                observer._logicalOwner = null;
+                source._invocation = default;
+                source._completion = default;
+                source._logicalOwner = null;
+                source._context = null;
                 throw;
             }
-            return new ValueTask<T>(observer, version);
         }
-        return new ValueTask<T>(observer, version);
+        return new ValueTask<T>(source, version);
     }
 
-    private void OnInnerCompleted()
+    private void Resume()
     {
-        var awaiter = _awaiter;
-        var scope = _scope;
-        var hasScope = _hasScope;
-        var logicalOwner = _logicalOwner;
-        _awaiter = default;
-        _scope = default;
-        _hasScope = false;
-        _logicalOwner = null;
+        if (Interlocked.Exchange(ref _attached, 0) == 0)
+            return;
+        var context = _context;
+        _context = null;
+        if (context is null)
+            Complete();
+        else
+            ExecutionContext.Run(context, CompleteInContext, this);
+    }
 
-        T result = default!;
-        Exception? failure = null;
+    private void Complete()
+    {
+        var invocation = _invocation;
+        var completion = _completion;
+        _invocation = default;
+        _completion = default;
+        T result;
         try
         {
-            result = awaiter.GetResult();
-            if (hasScope)
-                scope.Complete();
+            var next = completion.Complete(invocation);
+            // Only the framework retry loop can suspend here. It owns its own async context.
+            if (!next.IsCompleted)
+            {
+                _invocation = next;
+                next.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(_finishRetry);
+                return;
+            }
+            result = next.GetAwaiter().GetResult();
         }
         catch (Exception exception)
         {
-            failure = exception;
-            if (hasScope)
-                scope.Complete(exception);
+            Publish(default!, exception);
+            return;
         }
-        finally
-        {
-            logicalOwner?.ReleaseDirectLogicalInvocation();
-        }
+        Publish(result, null);
+    }
 
-        if (failure is not null)
-            _core.SetException(failure);
-        else
-            _core.SetResult(result);
+    private void FinishRetry()
+    {
+        var retry = _invocation;
+        _invocation = default;
+        T result;
+        try { result = retry.GetAwaiter().GetResult(); }
+        catch (Exception exception)
+        {
+            Publish(default!, exception);
+            return;
+        }
+        Publish(result, null);
+    }
+
+    private void Publish(T result, Exception? failure)
+    {
+        _invocation = default;
+        _logicalOwner?.ReleaseDirectLogicalInvocation();
+        _logicalOwner = null;
+        try
+        {
+            if (failure is null) _core.SetResult(result);
+            else _core.SetException(failure);
+        }
+        finally { Release(); }
     }
 
     public T GetResult(short token)
     {
-        try
+        lock (_gate)
         {
-            return _core.GetResult(token);
+            if (_claimed || _core.GetStatus(token) == ValueTaskSourceStatus.Pending)
+                throw new InvalidOperationException("The Unary result cannot be consumed.");
+            _claimed = true;
         }
-        finally
-        {
-            _core.Reset();
-            Return(this);
-        }
+        try { return _core.GetResult(token); }
+        finally { Release(); }
     }
 
-    public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
+    public ValueTaskSourceStatus GetStatus(short token)
+    {
+        lock (_gate)
+            return _core.GetStatus(token);
+    }
 
     public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
-        => _core.OnCompleted(continuation, state, token, flags);
-
-    private static UnaryCompletionObserver<T> Rent()
     {
-        var home = Environment.CurrentManagedThreadId & (PoolCapacity - 1);
-        for (var offset = 0; offset < PoolCapacity; offset++)
+        ArgumentNullException.ThrowIfNull(continuation);
+        lock (_gate)
         {
-            ref var slot = ref Pool[(home + offset) & (PoolCapacity - 1)];
-            var candidate = Volatile.Read(ref slot);
-            if (candidate is not null &&
-                ReferenceEquals(Interlocked.CompareExchange(ref slot, null, candidate), candidate))
-                return candidate;
+            if (token != _core.Version || _claimed || _registered)
+                throw new InvalidOperationException("Invalid Unary token or duplicate continuation.");
+            _registered = true;
+            Interlocked.Increment(ref _references);
         }
-        return new UnaryCompletionObserver<T>();
+        try { _core.OnCompleted(continuation, state, token, flags); }
+        finally { Release(); }
     }
 
-    private static void Return(UnaryCompletionObserver<T> observer)
+    private void Release()
     {
-        var home = Environment.CurrentManagedThreadId & (PoolCapacity - 1);
-        for (var offset = 0; offset < PoolCapacity; offset++)
+        if (Interlocked.Decrement(ref _references) != 0)
+            return;
+        // An inline consumer may have exited inside SetResult or OnCompleted.
+        // Reset only after both have returned, and never issue a public token twice.
+        lock (_gate)
         {
-            ref var slot = ref Pool[(home + offset) & (PoolCapacity - 1)];
-            if (Volatile.Read(ref slot) is null &&
-                Interlocked.CompareExchange(ref slot, observer, null) is null)
+            var retire = _core.Version == -1;
+            _core.Reset();
+            if (retire)
+                return;
+            _claimed = _registered = false;
+        }
+        var home = Environment.CurrentManagedThreadId & (Capacity - 1);
+        for (var offset = 0; offset < Capacity; offset++)
+        {
+            ref var slot = ref Pool[(home + offset) & (Capacity - 1)];
+            if (Volatile.Read(ref slot) is null && Interlocked.CompareExchange(ref slot, this, null) is null)
                 return;
         }
+    }
+
+    private static UnaryCompletionSource<T, TCompletion> Rent()
+    {
+        var home = Environment.CurrentManagedThreadId & (Capacity - 1);
+        for (var offset = 0; offset < Capacity; offset++)
+        {
+            ref var slot = ref Pool[(home + offset) & (Capacity - 1)];
+            var candidate = Volatile.Read(ref slot);
+            if (candidate is not null && ReferenceEquals(Interlocked.CompareExchange(ref slot, null, candidate), candidate))
+                return candidate;
+        }
+        return new();
     }
 }

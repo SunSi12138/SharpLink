@@ -14,7 +14,8 @@ public partial class SharpLinkClientInterceptorDeadlineTests
         public void TryClaimDeadline() => Interlocked.Increment(ref Claims);
     }
 
-    private static async Task VerifyDirectCombinedDeadlineAndCancellationAsync()
+    [Test]
+    public async Task DirectCombinedDeadlineAndCancellationShouldRetireOnlyDrainedReceipts()
     {
         var clock = new ManualTimeProvider();
         using var scheduler = new UnaryInterceptorDeadlineScheduler(clock);
@@ -44,6 +45,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
         var receipt3 = pool.RentTyped(new ValueTask<int>(source3.Task), deadline);
         var wait3 = receipt3.StartDirectAsync(sink, cancelCts.Token);
         cancelCts.Cancel();
+        Ensure(wait3.IsCanceled, "caller cancellation must be visible before consumption");
         try
         {
             await wait3.ConfigureAwait(false);
@@ -62,6 +64,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
         // 3. Deadline wins before cancellation, claims sink, throws DeadlineExceeded, discards receipt.
         var wait4 = receipt4.StartDirectAsync(sink, liveCts.Token);
         clock.Advance(TimeSpan.FromSeconds(11));
+        Ensure(wait4.IsFaulted, "deadline expiry must be visible before consumption");
         try
         {
             await wait4.ConfigureAwait(false);
@@ -95,5 +98,36 @@ public partial class SharpLinkClientInterceptorDeadlineTests
         }
         Ensure(sink.Claims == 2, "pre-expired deadline claims sink even with canceled token");
         source6.SetResult(606);
+    }
+
+    [Test]
+    public async Task DirectWaitShouldConsumeLateFaultOnceAfterBothCancellationAndExpiry()
+    {
+        var clock = new ManualTimeProvider();
+        var pool = new UnaryInterceptorDeadlineRace.RetainedPool(clock);
+        foreach (var expire in new[] { false, true })
+        {
+            using var caller = new CancellationTokenSource();
+            var sink = new CountingDeadlineClaimSink();
+            var source = new PendingShortCircuitInterceptor(sourceBacked: true);
+            var deadline = RpcDeadline.Create(TimeSpan.FromSeconds(1), clock);
+            var receipt = pool.Rent(source.CreateInvocation(), deadline);
+            var pending = receipt.StartDirectAsync(sink, caller.Token).AsTask();
+            if (expire)
+                clock.Advance(TimeSpan.FromSeconds(1));
+            else
+                caller.Cancel();
+            try
+            {
+                await pending.WaitAsync(TimeSpan.FromSeconds(5));
+                throw new InvalidOperationException("expected cancellation or deadline");
+            }
+            catch (OperationCanceledException failure) when (!expire && failure.CancellationToken == caller.Token) { }
+            catch (SharpLinkException failure) when (expire && failure.Code == SharpLinkErrorCode.DeadlineExceeded) { }
+            Ensure(sink.Claims == (expire ? 1 : 0) && clock.ActiveTimerCount == 0, "terminal claim releases the timer");
+            source.Publish(1, new InvalidOperationException("late fault"), default);
+            await source.Consumed.WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(source.Consumptions == 1, "late fault has a single physical observer");
+        }
     }
 }

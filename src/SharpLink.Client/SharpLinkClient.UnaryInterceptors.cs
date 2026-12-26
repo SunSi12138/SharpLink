@@ -74,7 +74,9 @@ internal sealed partial class SharpLinkClient
                     in method, in request, requestCodec, responseCodec, in control, cancellationToken);
             else
                 invocation = InvokeUnaryCoreAsync(method, request, requestCodec, responseCodec, control, cancellationToken);
-            return CompleteLogicalInvocation(invocation);
+            return typeof(TResponse).IsCollectible
+                ? CompleteLogicalInvocation(invocation)
+                : UnaryCompletionObserver<TResponse>.ObserveLogical(invocation, this, consumeCompleted: false);
         }
         catch
         {
@@ -124,7 +126,9 @@ internal sealed partial class SharpLinkClient
         var deadline = deadlineEnforcedOutside ? default : control.Deadline;
         if (!deadline.HasValue && !cancellationToken.CanBeCanceled)
             return physical;
-        if (physical.IsCompletedSuccessfully)
+        var useOwner = !deadlineEnforcedOutside &&
+            CanUseTypedOwner<TRequest, TResponse>(deadline, clock, cancellationToken, lifetime);
+        if (useOwner && physical.IsCompletedSuccessfully)
         {
             var result = physical.Result;
             if (deadline.HasValue && deadline.IsExpired(clock))
@@ -134,8 +138,7 @@ internal sealed partial class SharpLinkClient
             }
             return ValueTask.FromResult(result);
         }
-        if (!deadlineEnforcedOutside && CanUseTypedOwner<TRequest, TResponse>(deadline, clock, cancellationToken, lifetime) &&
-            !physical.IsCompleted)
+        if (useOwner && !physical.IsCompleted)
             return UnaryInterceptorDeadlineRace.Rent(physical, deadline)
                 .StartDirectAsync(control.LogicalCall, cancellationToken);
         // AsTask consumes the private receipt once. Its physical completion and any module

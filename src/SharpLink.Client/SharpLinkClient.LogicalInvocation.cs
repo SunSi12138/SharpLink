@@ -42,7 +42,7 @@ internal sealed partial class SharpLinkClient
         // result would make the cache itself collectible (dotnet/runtime#134983).
         return typeof(T).IsCollectible
             ? AwaitLogicalInvocationAsync(invocation)
-            : UnaryCompletionObserver<T>.ObserveLogical(invocation, this, consumeCompleted: false);
+            : AwaitPooledLogicalInvocationAsync(invocation);
     }
 
     private ValueTask CompleteLogicalInvocation(ValueTask invocation)

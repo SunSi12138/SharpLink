@@ -51,6 +51,9 @@ internal sealed partial class SharpLinkClient
             {
                 // Only the result type closes the pooled state machine. A collectible result
                 // must not enter the builder's thread-static cache (dotnet/runtime#134983).
+                if (method.HasResponsePayload && !method.IsIdempotent && !typeof(TResponse).IsCollectible)
+                    return new(ObservePooledUnaryAsync(invocation, scope), ConsumeObserverBeforeHandoff: true);
+
                 if (method.HasResponsePayload && method.IsIdempotent && scope.HasAllActivityData &&
                     control.TypedInterceptors is null && unaryLifetime is null &&
                     control.RetryGeneration is { Enabled: true } &&

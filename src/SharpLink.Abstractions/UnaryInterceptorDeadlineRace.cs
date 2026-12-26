@@ -63,6 +63,8 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
         private IDeadlineClaimSink? _deadlineSink;
         private CancellationToken _cancellationToken;
         private CancellationTokenRegistration _cancellationRegistration;
+        private bool _directRegistered;
+        private bool _directClaimed;
 
         internal Receipt(TimeProvider timeProvider, RetainedPool? pool)
             : base(timeProvider, pool) { }
@@ -83,6 +85,8 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
                 _deadline = deadline;
                 _directContinuation = null;
                 _directContinuationState = null;
+                _directRegistered = false;
+                _directClaimed = false;
                 _sourceCompleted = false;
                 _ready = false;
                 _canceled = false;
@@ -116,46 +120,46 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
         // combined deadline+cancellation typed Unary waits without an async wrapper box.
         internal ValueTask<T> StartDirectAsync(IDeadlineClaimSink? deadlineSink, CancellationToken token)
         {
-            ObserveSource();
-            bool registerCancellation;
-            short version;
-            lock (_gate)
+            try
             {
-                _deadlineSink = deadlineSink;
-                _cancellationToken = token;
-                if (!_ready)
+                ObserveSource();
+                bool registerCancellation;
+                short version;
+                lock (_gate)
                 {
-                    if (_deadline.HasValue && _deadline.IsExpired(_timeProvider))
-                        PublishReadinessUnderGate();
-                    else if (token.IsCancellationRequested)
+                    _deadlineSink = deadlineSink;
+                    _cancellationToken = token;
+                    if (!_ready)
                     {
-                        _canceled = true;
-                        PublishReadinessUnderGate();
+                        if (_deadline.HasValue && _deadline.IsExpired(_timeProvider))
+                            PublishReadinessUnderGate();
+                        else if (token.IsCancellationRequested)
+                        {
+                            _canceled = true;
+                            PublishReadinessUnderGate();
+                        }
+                        else if (_deadline.HasValue)
+                            ArmDeadlineUnderGate();
                     }
-                    else if (_deadline.HasValue)
-                        ArmDeadlineUnderGate();
+                    registerCancellation = !_ready && token.CanBeCanceled;
+                    version = _readiness.Version;
                 }
 
-                registerCancellation = !_ready && token.CanBeCanceled;
-                version = _readiness.Version;
-            }
-
-            if (registerCancellation)
-            {
-                try
+                if (registerCancellation)
                 {
                     var registration = token.UnsafeRegister(static state => ((Receipt<T>)state!).CancelWait(), this);
                     lock (_gate)
                         _cancellationRegistration = registration;
                 }
-                catch
-                {
-                    Dispose();
-                    throw;
-                }
+                return new ValueTask<T>(this, version);
             }
-
-            return new ValueTask<T>(this, version);
+            catch
+            {
+                // The caller has no receipt yet. Retire even a partially armed timer,
+                // leaving the physical source with its sole observer.
+                Dispose();
+                throw;
+            }
         }
 
         // Caller cancellation ends the outer wait, not the physical interceptor.
@@ -252,23 +256,28 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
         ValueTaskSourceStatus IValueTaskSource<T>.GetStatus(short token)
         {
             lock (_gate)
-                return _readiness.GetStatus(token);
+            {
+                if (_readiness.GetStatus(token) == ValueTaskSourceStatus.Pending)
+                    return ValueTaskSourceStatus.Pending;
+                if (_deadline.IsExpired(_timeProvider))
+                    return ValueTaskSourceStatus.Faulted;
+                if (_canceled || _failure is OperationCanceledException)
+                    return ValueTaskSourceStatus.Canceled;
+                return _failure is null ? ValueTaskSourceStatus.Succeeded : ValueTaskSourceStatus.Faulted;
+            }
         }
 
         void IValueTaskSource<T>.OnCompleted(Action<object?> continuation, object? state,
             short token, ValueTaskSourceOnCompletedFlags flags)
         {
-            if (flags != ValueTaskSourceOnCompletedFlags.None)
-            {
-                lock (_gate)
-                    _readiness.OnCompleted(continuation, state, token, flags);
-                return;
-            }
-
+            ArgumentNullException.ThrowIfNull(continuation);
             bool queueNow;
             lock (_gate)
             {
-                if (token != _readiness.Version || _directContinuation is not null)
+                if (token != _readiness.Version || _directRegistered || _directClaimed)
+                    throw new InvalidOperationException("Invalid Unary receipt or duplicate continuation.");
+                _directRegistered = true;
+                if (flags != ValueTaskSourceOnCompletedFlags.None)
                 {
                     _readiness.OnCompleted(continuation, state, token, flags);
                     return;
@@ -291,7 +300,10 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
             bool hasDeadline;
             lock (_gate)
             {
+                if (_directClaimed || _directContinuation is not null)
+                    throw new InvalidOperationException("The Unary receipt cannot be consumed.");
                 _ = _readiness.GetResult(token);
+                _directClaimed = true;
                 registration = _cancellationRegistration;
                 _cancellationRegistration = default;
                 deadlineSink = _deadlineSink;
@@ -430,7 +442,7 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
             // A successful claim proves physical source consumption, and the
             // source callback has released this same gate at its last access.
             // In particular, never retain a deadline loser or an error path.
-            pool = _successfulClaim && _sourceCompleted ? _pool : null;
+            pool = _successfulClaim && _sourceCompleted && _readiness.Version != -1 ? _pool : null;
             timer = _timer;
             _timer = null;
             registration = _registration;
