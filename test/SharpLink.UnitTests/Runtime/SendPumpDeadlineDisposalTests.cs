@@ -63,7 +63,9 @@ public sealed class SendPumpDeadlineDisposalTests
     }
 
     [Test]
-    public async Task ShutdownMustJoinTimerDisposalFailureAfterDrainingTheStagedFrame()
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ShutdownMustJoinTimerDisposalFailureAfterDrainingTheStagedFrame(bool stopDuringCreation)
     {
         var clock = new ThrowingClock();
         using var context = new SharpLinkRuntimeContextBuilder()
@@ -77,6 +79,15 @@ public sealed class SendPumpDeadlineDisposalTests
         var frame = SendPumpPooledFlushTests.CreateFrame(progress: false, requestId: 1);
         var disconnects = 0;
         session.OnDisconnected += _ => Interlocked.Increment(ref disconnects);
+        if (stopDuringCreation)
+        {
+            clock.OnCreate = () =>
+            {
+                clock.OnCreate = null;
+                session.BeginShutdown();
+                clock.Armed.TrySetResult();
+            };
+        }
         try
         {
             session.SendPacket(frame);
@@ -172,6 +183,7 @@ public sealed class SendPumpDeadlineDisposalTests
         internal readonly TaskCompletionSource Armed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly InvalidOperationException Failure = new("batch timer disposal");
 
+        internal Action? OnCreate;
         internal Action? OnChange;
         internal Action? OnDispose;
 
@@ -179,7 +191,11 @@ public sealed class SendPumpDeadlineDisposalTests
         public override long GetTimestamp() => Inner.GetTimestamp();
 
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
-            => new ThrowingTimer(this, Inner.CreateTimer(callback, state, dueTime, period));
+        {
+            var timer = new ThrowingTimer(this, Inner.CreateTimer(callback, state, dueTime, period));
+            OnCreate?.Invoke();
+            return timer;
+        }
 
         private sealed class ThrowingTimer(ThrowingClock clock, ITimer inner) : ITimer
         {
