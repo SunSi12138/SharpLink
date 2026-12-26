@@ -6,6 +6,12 @@ internal sealed class DefaultRpcExceptionMapper(bool includeDetails) : IRpcExcep
     {
         ArgumentNullException.ThrowIfNull(exception);
         ArgumentNullException.ThrowIfNull(context);
+        return MapWithoutContext(exception);
+    }
+
+    internal SharpLinkException MapWithoutContext(Exception exception)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
 
         if (exception is SharpLinkException sharpLinkException)
             return sharpLinkException;
