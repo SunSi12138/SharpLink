@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks.Sources;
 using SharpLink.Client;
 
@@ -8,30 +9,88 @@ public sealed class RpcRequestOperationNotificationTests
     [Test]
     public void ReentrantContextFailureShouldReleaseTheConsumedOperation()
     {
-        var returns = 0;
-        var result = -1;
-        var op = new RpcRequestOperation<int>(_ => returns++);
-        op.Initialize(1, Int32Codec.Instance);
-        Decode(op, 59);
-        var failure = new InvalidOperationException("Failed to finish posting.");
-        var previous = SynchronizationContext.Current;
-        try
-        {
-            SynchronizationContext.SetSynchronizationContext(new ThrowAfterPostContext(failure));
-            op.OnCompleted(_ => result = op.GetResult(0), null, 0, ValueTaskSourceOnCompletedFlags.UseSchedulingContext);
-        }
-        finally
-        {
-            SynchronizationContext.SetSynchronizationContext(previous);
-        }
+        VerifyReentrantContextFailure(completeFirst: false);
+        VerifyReentrantContextFailure(completeFirst: true);
+    }
 
+    [Test]
+    [Arguments(true, ValueTaskSourceStatus.Succeeded)]
+    [Arguments(false, ValueTaskSourceStatus.Succeeded)]
+    [Arguments(false, ValueTaskSourceStatus.Faulted)]
+    [Arguments(false, ValueTaskSourceStatus.Canceled)]
+    public async Task ReentrantCompletionShouldPreserveTheOutcomeAndReleaseLogicalOwnerOnce(
+        bool completeFirst, ValueTaskSourceStatus status)
+    {
+        await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory());
+        Interlocked.Increment(ref LogicalCalls(client));
+        VerifyReentrantContextFailure(completeFirst, client, status);
+        if (LogicalCalls(client) != 0)
+            throw new InvalidOperationException("The logical call was not released exactly once.");
+    }
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_activeLogicalInvocations")]
+    private static extern ref int LogicalCalls(SharpLinkClient client);
+
+    private static void VerifyReentrantContextFailure(
+        bool completeFirst,
+        SharpLinkClient? owner = null,
+        ValueTaskSourceStatus status = ValueTaskSourceStatus.Succeeded)
+    {
+        Exception? responseError = status switch
+        {
+            ValueTaskSourceStatus.Succeeded => null,
+            ValueTaskSourceStatus.Faulted => new InvalidDataException("Response failed."),
+            ValueTaskSourceStatus.Canceled => new OperationCanceledException(new CancellationToken(canceled: true)),
+            _ => throw new ArgumentOutOfRangeException(nameof(status))
+        };
+        var returns = 0;
+        var calls = 0;
+        var op = new RpcRequestOperation<int>(_ => returns++);
+        op.SetLogicalOwner(owner);
+        op.Initialize(1, Int32Codec.Instance);
+        if (responseError is null)
+            Decode(op, 59);
+        if (owner is not null && LogicalCalls(owner) != 1)
+            throw new InvalidOperationException("The call was released before completion.");
+        var failure = new InvalidOperationException("Failed to finish posting.");
+        // Completing before context registration publishes directly. Registering first forces the core.
+        if (completeFirst)
+            op.CompleteResponse(responseError);
         try
         {
-            op.CompleteResponse(null);
+            var previous = SynchronizationContext.Current;
+            try
+            {
+                SynchronizationContext.SetSynchronizationContext(new ThrowAfterPostContext(failure));
+                op.OnCompleted(_ =>
+                {
+                    calls++;
+                    if (owner is not null && LogicalCalls(owner) != 0)
+                        throw new InvalidOperationException("The callback ran before logical completion.");
+                    if (op.GetStatus(0) != status)
+                        throw new InvalidOperationException("The callback observed the wrong completion status.");
+                    try
+                    {
+                        if (op.GetResult(0) != 59 || responseError is not null)
+                            throw new InvalidOperationException("The callback lost the response.");
+                    }
+                    catch (Exception error) when (ReferenceEquals(error, responseError)) { }
+                    if (returns != 0)
+                        throw new InvalidOperationException("The operation was reused during Post.");
+                    Reject(() => op.GetResult(0));
+                }, null, 0, ValueTaskSourceOnCompletedFlags.UseSchedulingContext);
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(previous);
+            }
+
+            if (!completeFirst)
+                op.CompleteResponse(responseError);
             throw new InvalidOperationException("Lost the context failure.");
         }
         catch (Exception error) when (ReferenceEquals(error, failure)) { }
-        if (result != 59 || returns != 1 || op.GetStatus(1) != ValueTaskSourceStatus.Pending)
+        if (calls != 1 || returns != 1 || op.GetStatus(1) != ValueTaskSourceStatus.Pending)
             throw new InvalidOperationException("Context failure stranded or returned a live operation.");
     }
 
