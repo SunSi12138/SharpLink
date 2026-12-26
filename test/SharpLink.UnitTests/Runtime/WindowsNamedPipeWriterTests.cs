@@ -307,7 +307,7 @@ public partial class WindowsNamedPipeWriterTests
     [Test]
     public async Task WriterOverRealNamedPipeLoopbackShouldPreserveExactBytesAcrossPreCanceledWrite()
     {
-        var pipeName = $"sharplink-wnpw-{Guid.NewGuid():N}";
+        var pipeName = NamedPipeName.Normalize($"sharplink-wnpw-{Guid.NewGuid():N}");
         await using var server = new System.IO.Pipes.NamedPipeServerStream(
             pipeName,
             System.IO.Pipes.PipeDirection.InOut,
