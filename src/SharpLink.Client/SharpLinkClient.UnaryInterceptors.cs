@@ -56,9 +56,9 @@ internal sealed partial class SharpLinkClient
                 // for synchronous results/errors; pending public results
                 // retain the existing pooled logical observer policy.
                 if (poolChain)
-                    return invocation.IsCompleted
+                    return typeof(TResponse).IsCollectible
                         ? AwaitLogicalInvocationAsync(invocation)
-                        : AwaitPooledLogicalInvocationAsync(invocation);
+                        : UnaryCompletionObserver<TResponse>.ObserveLogical(invocation, this, consumeCompleted: true);
             }
             else if (control.TypedInterceptors is not null)
             {
@@ -67,16 +67,16 @@ internal sealed partial class SharpLinkClient
                 // Consume the private owner frame even if its source won during launch.
                 if (CanUseTypedOwner<TRequest, TResponse>(control.Deadline,
                     _runtimeContext.TimeProvider, cancellationToken, unaryLifetime))
-                    return invocation.IsCompleted
-                        ? AwaitLogicalInvocationAsync(invocation)
-                        : AwaitPooledLogicalInvocationAsync(invocation);
+                    return UnaryCompletionObserver<TResponse>.ObserveLogical(invocation, this, consumeCompleted: true);
             }
             else if (HasEnabledUnaryRetryGeneration(in method, ref control))
                 return InvokeDirectUnaryRetryAndCompleteAsync(
                     in method, in request, requestCodec, responseCodec, in control, cancellationToken);
             else
                 invocation = InvokeUnaryCoreAsync(method, request, requestCodec, responseCodec, control, cancellationToken);
-            return CompleteLogicalInvocation(invocation);
+            return typeof(TResponse).IsCollectible
+                ? CompleteLogicalInvocation(invocation)
+                : UnaryCompletionObserver<TResponse>.ObserveLogical(invocation, this, consumeCompleted: false);
         }
         catch
         {
@@ -126,11 +126,21 @@ internal sealed partial class SharpLinkClient
         var deadline = deadlineEnforcedOutside ? default : control.Deadline;
         if (!deadline.HasValue && !cancellationToken.CanBeCanceled)
             return physical;
-        if (!deadlineEnforcedOutside && CanUseTypedOwner<TRequest, TResponse>(deadline, clock, cancellationToken, lifetime) &&
-            !physical.IsCompleted)
-            return deadline.HasValue
-                ? WaitForDirectTypedUnaryAsync(physical, deadline, control.LogicalCall)
-                : WaitForCancellableTypedUnaryAsync(physical, cancellationToken);
+        var useOwner = !deadlineEnforcedOutside &&
+            CanUseTypedOwner<TRequest, TResponse>(deadline, clock, cancellationToken, lifetime);
+        if (useOwner && physical.IsCompletedSuccessfully)
+        {
+            var result = physical.Result;
+            if (deadline.HasValue && deadline.IsExpired(clock))
+            {
+                control.LogicalCall?.TryClaimDeadline();
+                return ValueTask.FromException<TResponse>(CreateDeadlineExceededException());
+            }
+            return ValueTask.FromResult(result);
+        }
+        if (useOwner && !physical.IsCompleted)
+            return UnaryInterceptorDeadlineRace.Rent(physical, deadline)
+                .StartDirectAsync(control.LogicalCall, cancellationToken);
         // AsTask consumes the private receipt once. Its physical completion and any module
         // lease are independent of the caller's logical cancellation or timeout.
         return WaitForConfiguredUnaryAsync(physical.AsTask(), deadline, clock, control.LogicalCall, cancellationToken);
@@ -161,40 +171,9 @@ internal sealed partial class SharpLinkClient
     private static bool CanUseTypedOwner<TRequest, TResponse>(RpcDeadline deadline,
         TimeProvider clock, CancellationToken cancellationToken, UnaryModuleLifetime? lifetime)
         => lifetime is null && ReferenceEquals(clock, TimeProvider.System) &&
-            (deadline.HasValue ? !cancellationToken.CanBeCanceled : cancellationToken.CanBeCanceled) &&
+            (deadline.HasValue || cancellationToken.CanBeCanceled) &&
             !typeof(TRequest).IsCollectible && !typeof(TResponse).IsCollectible &&
             !RuntimeHelpers.IsReferenceOrContainsReferences<TResponse>() && Unsafe.SizeOf<TResponse>() <= 16;
-
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private static async ValueTask<TResponse> WaitForDirectTypedUnaryAsync<TResponse>(
-        ValueTask<TResponse> physical, RpcDeadline deadline, ClientLogicalCallState? logical)
-    {
-        using var race = UnaryInterceptorDeadlineRace.Rent(physical, deadline);
-        await race.WaitForReadyAsync().ConfigureAwait(false);
-        if (race.TryClaim(out var response))
-            return response;
-        logical?.TryClaimDeadline();
-        throw new SharpLinkException(SharpLinkErrorCode.DeadlineExceeded, "Request deadline exceeded.");
-    }
-
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private static async ValueTask<TResponse> WaitForCancellableTypedUnaryAsync<TResponse>(
-        ValueTask<TResponse> physical, CancellationToken cancellationToken)
-    {
-        using var race = UnaryInterceptorDeadlineRace.Rent(physical, default);
-        var ready = race.WaitForSourceOrCancellationAsync(cancellationToken, out var registration);
-        bool detached;
-        try { await ready.ConfigureAwait(false); }
-        finally
-        {
-            // A callback already running may still touch this lease. Never block
-            // on its exit and never return that owner to the shared stock.
-            detached = registration == default || registration.Unregister();
-        }
-        if (race.TryClaim(out var response, detached))
-            return response;
-        return await Task.FromCanceled<TResponse>(cancellationToken).ConfigureAwait(false);
-    }
 
     private static async ValueTask<TResponse> WaitForConfiguredUnaryAsync<TResponse>(Task<TResponse> physical,
         RpcDeadline deadline, TimeProvider clock, ClientLogicalCallState? logical, CancellationToken cancellationToken)
