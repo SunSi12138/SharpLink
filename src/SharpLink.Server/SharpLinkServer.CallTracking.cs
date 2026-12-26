@@ -132,6 +132,19 @@ internal sealed partial class SharpLinkServer
         return false;
     }
 
+    private SharpLinkException ResolveExpiredDispatchError(ServerCallCancellationState? callState)
+    {
+        // A queued grant or decode can resume after another terminal already won.
+        // Claim expiry at the same gate without sampling the clock a second time.
+        if (callState is not null && !callState.TryCancel(ServerCallCancellationReason.DeadlineExceeded) &&
+            callState.Reason != ServerCallCancellationReason.DeadlineExceeded)
+            return MapServerCancellationException(callState, callState.Deadline);
+
+        return new SharpLinkException(
+            SharpLinkErrorCode.DeadlineExceeded,
+            "Request deadline exceeded before dispatch.");
+    }
+
     private SharpLinkException MapServerCancellationException(
         ServerCallCancellationState? callState,
         RpcDeadline deadline)

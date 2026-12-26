@@ -399,7 +399,8 @@ public partial class SharpLinkServerInvocationTests
         internal ServerDispatchHarness(IRpcStub stub, PipeWriter output, int maxSendQueueBytes,
             TimeProvider? timeProvider = null, ILoggerFactory? loggerFactory = null, int? maxConcurrentStreams = null,
             long? maxRetainedBytes = null, int? maxFramePayloadBytes = null, IRpcExceptionMapper? mapper = null,
-            ISharpLinkCompressionProvider? compression = null)
+            ISharpLinkCompressionProvider? compression = null,
+            long? maxPreAdmissionStreamBytes = null)
         {
             _output = output;
             var builder = SharpLinkServerBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
@@ -413,6 +414,8 @@ public partial class SharpLinkServerInvocationTests
                         options.Protocol.MaxFramePayloadBytes = maxFramePayloadBytes.Value;
                     if (maxRetainedBytes.HasValue)
                         options.FlowControl.MaxRetainedCompressedBytesPerServer = maxRetainedBytes.Value;
+                    if (maxPreAdmissionStreamBytes.HasValue)
+                        options.FlowControl.MaxPreAdmissionStreamBytesPerServer = maxPreAdmissionStreamBytes.Value;
                     if (maxConcurrentStreams.HasValue)
                         options.Protocol.MaxConcurrentStreamsPerConnection = maxConcurrentStreams.Value;
                 })
