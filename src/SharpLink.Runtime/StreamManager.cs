@@ -61,14 +61,15 @@ internal sealed partial class StreamManager
     }
 
     /// <inheritdoc />
-    internal void Register(long requestId, ushort streamId, IStreamDispatcher dispatcher)
-        => Register(requestId, streamId, dispatcher, ignoreExisting: false);
+    internal void Register(long requestId, ushort streamId, IStreamDispatcher dispatcher, int inputCount = 0)
+        => Register(requestId, streamId, dispatcher, ignoreExisting: false, inputCount: inputCount);
 
     private void Register(
         long requestId,
         ushort streamId,
         IStreamDispatcher dispatcher,
-        bool ignoreExisting)
+        bool ignoreExisting,
+        int inputCount = 0)
     {
         ArgumentNullException.ThrowIfNull(dispatcher);
         var termination = Volatile.Read(ref _termination);
@@ -78,17 +79,39 @@ internal sealed partial class StreamManager
             return;
         }
 
-        var requestDispatchers = GetOrCreateDispatchersByRequestId().GetOrAdd(
-            requestId,
-            static _ => new RequestDispatchers());
-        if (dispatcher is not DiscardingStreamDispatcher &&
-            requestDispatchers.TryAttachPreAdmission(streamId, dispatcher, out var alreadyCompleted))
+        var routes = GetOrCreateDispatchersByRequestId();
+        RequestDispatchers requestDispatchers;
+        do
         {
-            if (alreadyCompleted)
-                Unregister(requestId, streamId);
-            return;
-        }
+            requestDispatchers = routes.GetOrAdd(requestId, static _ => new RequestDispatchers());
+        } while (!requestDispatchers.TryBeginRegistration());
 
+        try
+        {
+            if (dispatcher is not DiscardingStreamDispatcher &&
+                requestDispatchers.TryAttachPreAdmission(streamId, dispatcher, out var completed))
+            {
+                if (completed is not null)
+                    Unregister(requestId, streamId, requestDispatchers, completed);
+                return;
+            }
+
+            RegisterNewRoute(requestId, streamId, dispatcher, ignoreExisting, inputCount, requestDispatchers);
+        }
+        finally
+        {
+            requestDispatchers.RemoveIfEmpty(routes, requestId, endRegistration: true);
+        }
+    }
+
+    private void RegisterNewRoute(
+        long requestId,
+        ushort streamId,
+        IStreamDispatcher dispatcher,
+        bool ignoreExisting,
+        int inputCount,
+        RequestDispatchers requestDispatchers)
+    {
         var activeStreamCount = Interlocked.Increment(ref _activeStreamCount);
         if (activeStreamCount > _maxActiveStreams)
         {
@@ -102,7 +125,6 @@ internal sealed partial class StreamManager
             }
             finally
             {
-                RemoveEmptyRequest(requestId, requestDispatchers);
                 _activeStreamCapacityExceeded?.Invoke(exception);
             }
             if (ignoreExisting)
@@ -110,30 +132,44 @@ internal sealed partial class StreamManager
             throw exception;
         }
 
-        SharpLinkTelemetry.AddActiveStreams(1);
-        if (dispatcher is IStreamConsumptionAwareDispatcher consumptionAware)
-            consumptionAware.SetBytesConsumedCallback(_bytesConsumed, requestId, streamId);
-        if (!requestDispatchers.TryRegister(streamId, dispatcher))
+        var consumptionAware = dispatcher as IStreamConsumptionAwareDispatcher;
+        DispatcherEntry? entry = null;
+        var published = false;
+        var drained = false;
+        Exception? error = null;
+        try
         {
-            if (dispatcher is IStreamConsumptionAwareDispatcher failedRegistration)
-                failedRegistration.SetBytesConsumedCallback(null, 0, 0);
-            SharpLinkTelemetry.AddActiveStreams(-1);
-            Interlocked.Decrement(ref _activeStreamCount);
-            RemoveEmptyRequest(requestId, requestDispatchers);
-            if (ignoreExisting)
-                return;
-            throw new InvalidOperationException("The stream is already registered.");
+            SharpLinkTelemetry.AddActiveStreams(1);
+            // Configuration and lease binding may block or re-enter the manager.
+            // Keep the request pinned, but do not hold its registry lock here.
+            consumptionAware?.SetBytesConsumedCallback(_bytesConsumed, requestId, streamId);
+            entry = new DispatcherEntry(dispatcher);
+            published = requestDispatchers.TryRegister(streamId, entry, inputCount, out drained, out error);
+            if (!published && !drained && !ignoreExisting)
+                throw new InvalidOperationException("The stream is already registered.");
+        }
+        finally
+        {
+            if (!published)
+            {
+                Interlocked.Decrement(ref _activeStreamCount);
+                try
+                {
+                    SharpLinkTelemetry.AddActiveStreams(-1);
+                    // Release quota before a terminal callback can register a replacement.
+                    if (drained)
+                        dispatcher.Complete(error);
+                }
+                finally
+                {
+                    try { consumptionAware?.SetBytesConsumedCallback(null, 0, 0); }
+                    finally { entry?.Detach(); }
+                }
+            }
         }
 
-        termination = Volatile.Read(ref _termination);
-        if (termination is not null)
-        {
-            CompleteTerminatedRegistration(
-                requestId,
-                streamId,
-                requestDispatchers,
-                termination.Exception);
-        }
+        if (published && Volatile.Read(ref _termination) is { } termination)
+            CompleteTerminatedRegistration(requestId, streamId, requestDispatchers, entry!, termination.Exception);
     }
 
     /// <inheritdoc />
@@ -146,7 +182,13 @@ internal sealed partial class StreamManager
             return;
         }
 
-        if (requestDispatchers.TryRemove(streamId, out var entry))
+        Unregister(requestId, streamId, requestDispatchers, expected: null);
+    }
+
+    private void Unregister(long requestId, ushort streamId, RequestDispatchers requestDispatchers,
+        DispatcherEntry? expected)
+    {
+        if (requestDispatchers.TryRemove(streamId, out var entry, expected))
         {
             var dispatcher = entry.Dispatcher;
             SharpLinkTelemetry.AddActiveStreams(-1);
@@ -447,7 +489,9 @@ internal sealed partial class StreamManager
                     capacityExceeded,
                     decodeCompressed,
                     retainUntilLocalCompletion,
-                    retainedInputOwner: retainedInputOwner));
+                    retainedInputOwner: retainedInputOwner),
+                ignoreExisting: false,
+                inputCount: streamCount);
         }
     }
 
@@ -474,7 +518,8 @@ internal sealed partial class StreamManager
                 requestId,
                 streamId,
                 new DiscardingStreamDispatcher(),
-                ignoreExisting: true);
+                ignoreExisting: true,
+                inputCount: streamCount);
         }
     }
 
@@ -483,13 +528,13 @@ internal sealed partial class StreamManager
         var dispatchersByRequestId = Volatile.Read(ref _dispatchersByRequestId);
         if (dispatchersByRequestId is null ||
             !dispatchersByRequestId.TryGetValue(requestId, out var requestDispatchers) ||
-            !requestDispatchers.TryAbandonInboundRoute(streamId, out var peerTerminalReceived))
+            !requestDispatchers.TryAbandonInboundRoute(streamId, out var completed))
         {
             return false;
         }
 
-        if (peerTerminalReceived)
-            Unregister(requestId, streamId);
+        if (completed is not null)
+            Unregister(requestId, streamId, requestDispatchers, completed);
         return true;
     }
 
@@ -569,9 +614,10 @@ internal sealed partial class StreamManager
         long requestId,
         ushort streamId,
         RequestDispatchers requestDispatchers,
+        DispatcherEntry expected,
         Exception? exception)
     {
-        if (!requestDispatchers.TryRemove(streamId, out var entry))
+        if (!requestDispatchers.TryRemove(streamId, out var entry, expected))
             return;
 
         SharpLinkTelemetry.AddActiveStreams(-1);
@@ -633,8 +679,8 @@ internal sealed partial class StreamManager
     private void RemoveEmptyRequest(long requestId, RequestDispatchers requestDispatchers)
     {
         var dispatchersByRequestId = Volatile.Read(ref _dispatchersByRequestId);
-        if (requestDispatchers.IsEmpty && dispatchersByRequestId is not null)
-            dispatchersByRequestId.TryRemove(requestId, requestDispatchers);
+        if (dispatchersByRequestId is not null)
+            requestDispatchers.RemoveIfEmpty(dispatchersByRequestId, requestId);
     }
 
     private sealed class Termination(Exception? exception)
@@ -647,23 +693,79 @@ internal sealed partial class StreamManager
     private sealed partial class RequestDispatchers
     {
         private const ushort FirstInputStreamId = 1;
+        private const ushort SecondInputStreamId = 2;
         private DispatcherEntry? _defaultDispatcher;
         private object NamedRouteGate => this;
+        private int _registrations;
+        private bool _removedEmpty;
+        private bool _drained;
+        private Exception? _drainError;
 
-        // The first generated input is stream 1. Keep it in the existing field
-        // without a dictionary until another named route needs one. The default
-        // stream still uses its own lock-free slot; named routes use this monitor.
+        // A lookup may return a container just before its last sibling unregisters.
+        // Retry only an empty eviction. A request drain instead owns the terminal
+        // result of any registration already holding this exact container.
+        internal bool TryBeginRegistration()
+        {
+            lock (NamedRouteGate)
+            {
+                if (_removedEmpty)
+                    return false;
+                _registrations++;
+                return true;
+            }
+        }
+
+        internal void RemoveIfEmpty(StripedLongMap<RequestDispatchers> routes, long requestId,
+            bool endRegistration = false)
+        {
+            lock (NamedRouteGate)
+            {
+                if (endRegistration)
+                    _registrations--;
+                if (_registrations == 0 && !_drained && !_removedEmpty &&
+                    _defaultDispatcher is null &&
+                    _namedRoutes is null or Dictionary<ushort, DispatcherEntry> { Count: 0 })
+                {
+                    // The map never enters a request gate while holding a stripe.
+                    _removedEmpty = routes.TryRemove(requestId, this);
+                }
+            }
+        }
+
+        // Generated inputs start at 1. Neither a default nor a single-input request pays
+        // for sibling storage. A second generated input keeps both original entries here
+        // until a different ID requires promotion to the general map.
         private object? _namedRoutes;
 
-        private DispatcherEntry? GetNamedUnderGate(ushort streamId)
+        private sealed class InputPair(DispatcherEntry first, DispatcherEntry second)
         {
-            if (streamId == FirstInputStreamId && _namedRoutes is DispatcherEntry first)
-                return first;
-            return (_namedRoutes as Dictionary<ushort, DispatcherEntry>)?.GetValueOrDefault(streamId);
+            internal DispatcherEntry? First = first;
+            internal readonly DispatcherEntry Second = second;
         }
+
+        private DispatcherEntry? GetNamedUnderGate(ushort streamId)
+            => _namedRoutes switch
+            {
+                DispatcherEntry first when streamId == FirstInputStreamId => first,
+                InputPair pair when streamId == FirstInputStreamId => pair.First,
+                InputPair pair when streamId == SecondInputStreamId => pair.Second,
+                Dictionary<ushort, DispatcherEntry> named => named.GetValueOrDefault(streamId),
+                _ => null
+            };
 
         private DispatcherEntry? RemoveNamedUnderGate(ushort streamId, DispatcherEntry? expected = null)
         {
+            if (_namedRoutes is InputPair pair)
+            {
+                var entry = GetNamedUnderGate(streamId);
+                if (entry is null || (expected is not null && !ReferenceEquals(entry, expected)))
+                    return null;
+                if (streamId == FirstInputStreamId)
+                    pair.First = null;
+                else
+                    _namedRoutes = pair.First;
+                return entry;
+            }
             if (_namedRoutes is Dictionary<ushort, DispatcherEntry> named)
             {
                 if (expected is not null && !ReferenceEquals(named.GetValueOrDefault(streamId), expected))
@@ -678,29 +780,42 @@ internal sealed partial class StreamManager
             return first;
         }
 
-        public bool TryRegister(ushort streamId, IStreamDispatcher dispatcher)
+        public bool TryRegister(ushort streamId, DispatcherEntry entry, int inputCount,
+            out bool drained, out Exception? error)
         {
-            if (streamId == 0)
-            {
-                var entry = new DispatcherEntry(dispatcher);
-                return Interlocked.CompareExchange(ref _defaultDispatcher, entry, null) is null;
-            }
-
             lock (NamedRouteGate)
             {
+                drained = _drained;
+                error = _drainError;
+                if (drained)
+                    return false;
+                if (streamId == 0)
+                    return Interlocked.CompareExchange(ref _defaultDispatcher, entry, null) is null;
                 if (GetNamedUnderGate(streamId) is not null)
                     return false;
-                var entry = new DispatcherEntry(dispatcher);
                 if (_namedRoutes is null && streamId == FirstInputStreamId)
                 {
                     _namedRoutes = entry;
                     return true;
                 }
+                // Skip the intermediate pair if this reservation already needs a larger map.
+                if (inputCount <= 2 && streamId == SecondInputStreamId && _namedRoutes is DispatcherEntry first)
+                {
+                    _namedRoutes = new InputPair(first, entry);
+                    return true;
+                }
+                if (_namedRoutes is InputPair pair && streamId == FirstInputStreamId)
+                {
+                    pair.First = entry;
+                    return true;
+                }
                 if (_namedRoutes is not Dictionary<ushort, DispatcherEntry> named)
                 {
                     named = new();
-                    if (_namedRoutes is DispatcherEntry first)
-                        named.Add(FirstInputStreamId, first);
+                    if (GetNamedUnderGate(FirstInputStreamId) is { } existing)
+                        named.Add(FirstInputStreamId, existing);
+                    if (_namedRoutes is InputPair inputs)
+                        named.Add(SecondInputStreamId, inputs.Second);
                     named.Add(streamId, entry);
                     _namedRoutes = named;
                 }
@@ -715,104 +830,44 @@ internal sealed partial class StreamManager
         public bool TryAttachPreAdmission(
             ushort streamId,
             IStreamDispatcher dispatcher,
-            out bool alreadyCompleted)
+            out DispatcherEntry? completed)
         {
-            alreadyCompleted = false;
-            if (streamId == 0)
-            {
-                var entry = Volatile.Read(ref _defaultDispatcher);
-                if (entry?.Dispatcher is not PreAdmissionStreamDispatcher preAdmission ||
-                    !entry.TryAcquire())
-                {
-                    return false;
-                }
-                try
-                {
-                    if (!preAdmission.TryBeginAttach(dispatcher, out alreadyCompleted))
-                        return false;
-                    preAdmission.FinishAttach(dispatcher);
-                    return true;
-                }
-                finally
-                {
-                    entry.Release();
-                }
-            }
-
-            DispatcherEntry? acquiredEntry;
-            PreAdmissionStreamDispatcher? acquiredPreAdmission;
-            lock (NamedRouteGate)
-            {
-                var entry = GetNamedUnderGate(streamId);
-                if (entry?.Dispatcher is not PreAdmissionStreamDispatcher preAdmission ||
-                    !entry.TryAcquire())
-                {
-                    return false;
-                }
-                if (!preAdmission.TryBeginAttach(dispatcher, out alreadyCompleted))
-                {
-                    entry.Release();
-                    return false;
-                }
-                acquiredEntry = entry;
-                acquiredPreAdmission = preAdmission;
-            }
+            completed = null;
+            if (!TryAcquire(streamId, out var entry))
+                return false;
             try
             {
-                acquiredPreAdmission.FinishAttach(dispatcher);
+                if (entry.Dispatcher is not PreAdmissionStreamDispatcher preAdmission ||
+                    !preAdmission.TryBeginAttach(dispatcher, out var alreadyCompleted))
+                    return false;
+                preAdmission.FinishAttach(dispatcher);
+                if (alreadyCompleted)
+                    completed = entry;
                 return true;
             }
             finally
             {
-                acquiredEntry.Release();
+                entry.Release();
             }
         }
 
-        public bool TryAbandonInboundRoute(ushort streamId, out bool peerTerminalReceived)
+        public bool TryAbandonInboundRoute(ushort streamId, out DispatcherEntry? completed)
         {
-            peerTerminalReceived = false;
-            if (streamId == 0)
-            {
-                var entry = Volatile.Read(ref _defaultDispatcher);
-                if (entry?.Dispatcher is not PreAdmissionStreamDispatcher preAdmission ||
-                    !entry.TryAcquire())
-                {
-                    return false;
-                }
-                try
-                {
-                    preAdmission.Abandon(out _);
-                    peerTerminalReceived = entry.PeerTerminalReceived;
-                    return true;
-                }
-                finally
-                {
-                    entry.Release();
-                }
-            }
-
-            DispatcherEntry? acquiredEntry;
-            PreAdmissionStreamDispatcher? acquiredPreAdmission;
-            lock (NamedRouteGate)
-            {
-                var entry = GetNamedUnderGate(streamId);
-                if (entry?.Dispatcher is not PreAdmissionStreamDispatcher preAdmission ||
-                    !entry.TryAcquire())
-                {
-                    return false;
-                }
-                acquiredEntry = entry;
-                acquiredPreAdmission = preAdmission;
-            }
+            completed = null;
+            if (!TryAcquire(streamId, out var entry))
+                return false;
             try
             {
-                acquiredPreAdmission.Abandon(out _);
-                peerTerminalReceived = acquiredEntry.PeerTerminalReceived;
+                if (entry.Dispatcher is not PreAdmissionStreamDispatcher preAdmission)
+                    return false;
+                preAdmission.Abandon(out _);
+                if (entry.PeerTerminalReceived)
+                    completed = entry;
                 return true;
             }
             finally
             {
-                acquiredEntry.Release();
+                entry.Release();
             }
         }
 
@@ -858,30 +913,16 @@ internal sealed partial class StreamManager
             Exception? exception,
             out DispatcherEntry entry)
         {
-            if (streamId == 0)
-            {
-                var found = Volatile.Read(ref _defaultDispatcher);
-                if (found?.Dispatcher is PreAdmissionStreamDispatcher preAdmission &&
-                    preAdmission.TryCompleteAndRetain(exception))
-                {
-                    entry = found;
-                    return true;
-                }
-                entry = null!;
+            if (!TryAcquire(streamId, out entry))
                 return false;
+            try
+            {
+                return entry.Dispatcher is PreAdmissionStreamDispatcher preAdmission &&
+                    preAdmission.TryCompleteAndRetain(exception);
             }
-
-            lock (NamedRouteGate)
+            finally
             {
-                var found = GetNamedUnderGate(streamId);
-                if (found?.Dispatcher is PreAdmissionStreamDispatcher preAdmission &&
-                    preAdmission.TryCompleteAndRetain(exception))
-                {
-                    entry = found;
-                    return true;
-                }
-                entry = null!;
-                return false;
+                entry.Release();
             }
         }
 
@@ -951,12 +992,14 @@ internal sealed partial class StreamManager
             return false;
         }
 
-        public bool TryRemove(ushort streamId, out DispatcherEntry entry)
+        public bool TryRemove(ushort streamId, out DispatcherEntry entry, DispatcherEntry? expected = null)
         {
             if (streamId == 0)
             {
-                var removed = Interlocked.Exchange(ref _defaultDispatcher, null);
-                if (removed is null)
+                var removed = expected is null
+                    ? Interlocked.Exchange(ref _defaultDispatcher, null)
+                    : Interlocked.CompareExchange(ref _defaultDispatcher, null, expected);
+                if (removed is null || (expected is not null && !ReferenceEquals(removed, expected)))
                 {
                     entry = default!;
                     return false;
@@ -969,7 +1012,7 @@ internal sealed partial class StreamManager
 
             lock (NamedRouteGate)
             {
-                if (RemoveNamedUnderGate(streamId) is { } removed)
+                if (RemoveNamedUnderGate(streamId, expected) is { } removed)
                 {
                     removed.Close();
                     entry = removed;
@@ -980,25 +1023,33 @@ internal sealed partial class StreamManager
             }
         }
 
-        public RequestDrainEntry[] TakeAllForDrain()
+        public RequestDrainEntries TakeAllForDrain(Exception? error)
         {
-            var defaultDispatcher = Interlocked.Exchange(ref _defaultDispatcher, null);
-            defaultDispatcher?.Close();
-
             lock (NamedRouteGate)
             {
-                var first = _namedRoutes as DispatcherEntry;
+                _drained = true;
+                _drainError = error;
+                var defaultDispatcher = Interlocked.Exchange(ref _defaultDispatcher, null);
+                defaultDispatcher?.Close();
+                var inputs = _namedRoutes as InputPair;
+                var first = _namedRoutes as DispatcherEntry ?? inputs?.First;
                 var named = _namedRoutes as Dictionary<ushort, DispatcherEntry>;
-                var count = (defaultDispatcher is null ? 0 : 1) +
-                    (first is not null ? 1 : named?.Count ?? 0);
-                var entries = count == 0 ? [] : new RequestDrainEntry[count];
+                var count = (defaultDispatcher is null ? 0 : 1) + (first is null ? 0 : 1) +
+                    (inputs is null ? 0 : 1) + (named?.Count ?? 0);
+                var entries = new RequestDrainEntries(count);
                 var index = 0;
                 if (defaultDispatcher is not null)
                     entries[index++] = new RequestDrainEntry(0, defaultDispatcher);
                 if (first is not null)
                 {
                     first.Close();
-                    entries[index] = new RequestDrainEntry(FirstInputStreamId, first);
+                    entries[index++] = new RequestDrainEntry(FirstInputStreamId, first);
+                    _namedRoutes = null;
+                }
+                if (inputs is not null)
+                {
+                    inputs.Second.Close();
+                    entries[index] = new RequestDrainEntry(SecondInputStreamId, inputs.Second);
                     _namedRoutes = null;
                 }
                 else if (named is not null)
@@ -1016,41 +1067,10 @@ internal sealed partial class StreamManager
 
         public int CompleteAll(Exception? exception, ref List<Exception>? failures)
         {
-            var defaultDispatcher = Interlocked.Exchange(ref _defaultDispatcher, null);
-            if (defaultDispatcher is not null)
-            {
-                defaultDispatcher.Close();
-                CompleteEntry(defaultDispatcher, exception, ref failures);
-            }
-            var count = defaultDispatcher is null ? 0 : 1;
-
-            DispatcherEntry? first = null;
-            DispatcherEntry[] entries = [];
-            lock (NamedRouteGate)
-            {
-                if (_namedRoutes is DispatcherEntry inline)
-                {
-                    first = inline;
-                    _namedRoutes = null;
-                }
-                else if (_namedRoutes is Dictionary<ushort, DispatcherEntry> named)
-                {
-                    entries = [.. named.Values];
-                    named.Clear();
-                }
-            }
-            if (first is not null)
-            {
-                first.Close();
-                CompleteEntry(first, exception, ref failures);
-                count++;
-            }
-            foreach (var entry in entries)
-            {
-                entry.Close();
-                CompleteEntry(entry, exception, ref failures);
-            }
-            return count + entries.Length;
+            var entries = TakeAllForDrain(exception);
+            for (var index = 0; index < entries.Length; index++)
+                CompleteEntry(entries[index].Entry, exception, ref failures);
+            return entries.Length;
         }
 
         private static void CompleteEntry(
@@ -1073,18 +1093,6 @@ internal sealed partial class StreamManager
             catch (Exception detachException)
             {
                 (failures ??= []).Add(detachException);
-            }
-        }
-
-        public bool IsEmpty
-        {
-            get
-            {
-                if (Volatile.Read(ref _defaultDispatcher) is not null)
-                    return false;
-                lock (NamedRouteGate)
-                    return _defaultDispatcher is null &&
-                        _namedRoutes is null or Dictionary<ushort, DispatcherEntry> { Count: 0 };
             }
         }
     }

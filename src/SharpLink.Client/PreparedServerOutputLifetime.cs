@@ -9,7 +9,7 @@ internal sealed class PreparedServerOutputLifetime(
     private int _owners = 1;
     private bool _consumerClosed;
     private bool _dispatcherClaimed;
-    private Func<ValueTask>? _closeDispatcher;
+    private StreamPhysicalLease _closeDispatcher;
 
     internal void RetainTypedExecution()
     {
@@ -34,7 +34,7 @@ internal sealed class PreparedServerOutputLifetime(
         }
     }
 
-    internal void AttachDispatcher(Func<ValueTask> close)
+    internal void AttachDispatcher(StreamPhysicalLease close)
     {
         lock (_gate)
         {
@@ -49,16 +49,16 @@ internal sealed class PreparedServerOutputLifetime(
 
     internal void CloseConsumer()
     {
-        Func<ValueTask>? close;
+        StreamPhysicalLease close;
         lock (_gate)
         {
             if (_consumerClosed)
                 return;
             _consumerClosed = true;
             close = _closeDispatcher;
-            _closeDispatcher = null;
+            _closeDispatcher = default;
         }
-        if (close is not null)
+        if (close.IsPresent)
             _ = ObserveLateCloseAsync(close);
         Dispose();
     }
@@ -74,11 +74,11 @@ internal sealed class PreparedServerOutputLifetime(
         finally { lease.Dispose(); }
     }
 
-    private static async Task ObserveLateCloseAsync(Func<ValueTask> close)
+    private static async Task ObserveLateCloseAsync(StreamPhysicalLease close)
     {
         // Normal disposal is awaited by the consumer. Only an abandoned
         // dispatcher remains for this fallback to finish and observe.
-        try { await close().ConfigureAwait(false); }
+        try { await close.CloseAsync().ConfigureAwait(false); }
         catch { }
     }
 }
