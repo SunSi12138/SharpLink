@@ -449,6 +449,44 @@ public sealed class PendingRequestTableCompletionTests
     }
 
     [Test]
+    public void SuccessfulChangeMustRecheckAnOverlappingFailureForTheSameHint()
+    {
+        var clock = new FailingClock();
+        using var table = PendingRequestTableTestFixture.Create(2, timeProvider: clock);
+        var first = RpcDeadline.Create(TimeSpan.FromSeconds(1), clock);
+        var later = RpcDeadline.Create(TimeSpan.FromSeconds(2), clock);
+        FailRegistration(first);
+
+        // Reuse the failed hint. Before this successful Change returns, a nested
+        // attempt to repair that same hint disables the timer and fails twice.
+        clock.OverrideChange = inner =>
+        {
+            var changed = inner.Change(TimeSpan.FromSeconds(1), Timeout.InfiniteTimeSpan);
+            FailRegistration(later);
+            return changed;
+        };
+        var survivor = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, later, default, out _);
+        clock.TimerClock.Advance(TimeSpan.FromSeconds(2));
+        ExpectDeadline(survivor);
+
+        void FailRegistration(RpcDeadline deadline)
+        {
+            clock.OverrideChange = inner =>
+            {
+                inner.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+                clock.OnChange = () => throw clock.Failure;
+                throw clock.Failure;
+            };
+            try
+            {
+                table.Rent(Int32Codec.Instance, PendingCallKind.Unary, deadline, default, out _);
+                throw new InvalidOperationException("Expected both timer changes to fail.");
+            }
+            catch (Exception error) when (ReferenceEquals(error, clock.Failure)) { }
+        }
+    }
+
+    [Test]
     public void FinalArmShouldSkipTheTimerDisposedDuringItsClockSample()
     {
         var clock = new FailingClock();
