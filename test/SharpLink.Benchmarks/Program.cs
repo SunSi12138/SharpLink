@@ -40,6 +40,11 @@ public static class Program
             await RpcAdmissionCompressionFeatureRunner.RunAsync(args[1..]);
             return;
         }
+        if (args is ["--rpc-tcp-mixed", ..])
+        {
+            await RpcTcpMixedRunner.RunAsync(args[1..]);
+            return;
+        }
         if (args is ["--rpc-feature-unary-split", ..])
         {
             await RpcUnarySplitFeatureRunner.RunAsync(args[1..]);
