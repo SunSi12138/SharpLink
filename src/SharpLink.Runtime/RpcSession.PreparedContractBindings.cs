@@ -43,6 +43,11 @@ internal sealed partial class RpcSession
     {
         EnsureContractBindingReady(RpcSessionRole.Client);
         cancellationToken.ThrowIfCancellationRequested();
+        // A user-supplied clock can fail to create the timer. Acquire no binding
+        // control until the cancellation budget is fully constructed.
+        using var timer = new CancellationTokenSource(ContractBindingTimeout, RuntimeContext.TimeProvider);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(LifetimeToken, timer.Token, cancellationToken);
+        var ct = timeout.Token;
         var pending = new PendingContractBind(bind);
         ulong operation;
         lock (_preparedBindingGate)
@@ -68,9 +73,6 @@ internal sealed partial class RpcSession
             _pendingContractBind = pending;
         }
 
-        using var timer = new CancellationTokenSource(ContractBindingTimeout, RuntimeContext.TimeProvider);
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(LifetimeToken, timer.Token, cancellationToken);
-        var ct = timeout.Token;
         try
         {
             await SendContractBindAsync(operation, bind, ct).ConfigureAwait(false);

@@ -142,7 +142,8 @@ public sealed partial class StaticEndpointIntegrationTests
     {
         await using var first = await TcpServerScope.StartAsync("first");
         await using var second = await TcpServerScope.StartAsync("second");
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var clock = new FailingPreparationClock();
+        await using var client = SharpClientBuilder.Create().DisableRequestTimeout().UseTimeProvider(clock)
 
             .UseEndpoints(
                 [Endpoint("first", first.Port), Endpoint("second", second.Port)],
@@ -197,7 +198,10 @@ public sealed partial class StaticEndpointIntegrationTests
             site.BeforePublishingPreparationForTests = (_, token) =>
             {
                 if (Interlocked.Increment(ref attempts) == 1)
+                {
+                    clock.FailTimer(1);
                     throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "transient binding failure");
+                }
                 staged.TrySetResult();
                 return new(publish.Task.WaitAsync(token));
             };
@@ -228,8 +232,8 @@ public sealed partial class StaticEndpointIntegrationTests
                 "caller cancellation leaves the automatic waiter active");
             publish.TrySetResult();
             await WaitUntilAsync(() => implementation.ContractPrepareWaitersForDiagnostics == 0, TimeSpan.FromSeconds(3));
-            Ensure(attempts == 2 && await service.GetEndpointIdAsync() == "first-reconnected",
-                "automatic retry publishes the reconnected Session without another topology change");
+            Ensure(clock.Failed && attempts == 2 && await service.GetEndpointIdAsync() == "first-reconnected",
+                "automatic preparation recovers from both a temporary binding error and a failing clock");
             return;
         }
         Ensure(replacement.OpenBindings == 0 && await service.GetEndpointIdAsync() == "second",

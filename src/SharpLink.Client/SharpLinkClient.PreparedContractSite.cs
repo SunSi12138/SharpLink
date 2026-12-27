@@ -526,12 +526,16 @@ internal sealed partial class SharpLinkClient
         {
             PreparedBindingSite? ready = null;
             Exception? failure = null;
-            var clock = _client._runtimeContext.TimeProvider;
-            var deadline = RpcDeadline.Create(RpcSession.ContractBindingTimeout, clock);
-            using var timer = new CancellationTokenSource(RpcSession.ContractBindingTimeout, clock);
+            CancellationToken timerToken = default;
             try
             {
-                using var budget = CancellationTokenSource.CreateLinkedTokenSource(timer.Token, _client._shutdownCts.Token);
+                // A custom clock may throw even before the first await. Stop owns
+                // this operation already and must always see its completion.
+                var clock = _client._runtimeContext.TimeProvider;
+                var deadline = RpcDeadline.Create(RpcSession.ContractBindingTimeout, clock);
+                using var timer = new CancellationTokenSource(RpcSession.ContractBindingTimeout, clock);
+                timerToken = timer.Token;
+                using var budget = CancellationTokenSource.CreateLinkedTokenSource(timerToken, _client._shutdownCts.Token);
                 var ct = budget.Token;
                 EnsureLocalReady();
                 if (operation.Cohort is { } cohort)
@@ -546,7 +550,7 @@ internal sealed partial class SharpLinkClient
                     ready = new PreparedBindingSite(route);
                 }
             }
-            catch (OperationCanceledException) when (timer.IsCancellationRequested)
+            catch (OperationCanceledException) when (timerToken.IsCancellationRequested)
             {
                 failure = CreateDeadlineExceededException();
             }

@@ -48,8 +48,7 @@ internal sealed partial class SharpLinkClient
                 {
                     var delay = TimeSpan.FromMilliseconds(retryMilliseconds);
                     retryMilliseconds = Math.Min(30_000, retryMilliseconds * 2);
-                    try { await changed.WaitAsync(delay, _runtimeContext.TimeProvider, ct).ConfigureAwait(false); }
-                    catch (TimeoutException) { }
+                    await WaitForAutomaticRetryAsync(changed, delay, ct).ConfigureAwait(false);
                 }
                 else
                 {
@@ -59,6 +58,18 @@ internal sealed partial class SharpLinkClient
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+    }
+
+    private async Task WaitForAutomaticRetryAsync(Task changed, TimeSpan delay, CancellationToken ct)
+    {
+        try { await changed.WaitAsync(delay, _runtimeContext.TimeProvider, ct).ConfigureAwait(false); }
+        catch (TimeoutException) { }
+        catch (Exception error) when (!ct.IsCancellationRequested &&
+            error is not OutOfMemoryException and not StackOverflowException)
+        {
+            // A failing TimeProvider must not kill the only worker or spin without a timer.
+            await Task.Delay(delay, ct).ConfigureAwait(false);
+        }
     }
 
     // Keep snapshots out of the idle wait. Each Session admits just one binding
@@ -90,8 +101,7 @@ internal sealed partial class SharpLinkClient
             {
                 // A different manifest or a topology change will wake the loop.
             }
-            catch (Exception error) when (error is SharpLinkException or OperationCanceledException or
-                                          ObjectDisposedException or IOException or SocketException)
+            catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)
             {
                 retry = true;
             }
