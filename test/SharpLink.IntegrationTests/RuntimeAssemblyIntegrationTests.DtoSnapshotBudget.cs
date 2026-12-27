@@ -29,7 +29,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     public async Task CollectibleSnapshotPoolShouldReleaseBudgetWhileHostStaysAlive()
     {
         using var context = new SharpLinkRuntimeContextBuilder()
-            .Configure(options => options.MaxPooledDtoSnapshotBytes = 192).Build();
+            .Configure(options => options.MaxPooledDtoSnapshotBytes = 240).Build();
         var host = (IRpcSizedCodec<SnapshotChild>)context.Codecs.GetCodec<SnapshotChild>();
         var tracked = ExerciseCollectibleSnapshotOwner(context, host);
         await ExpectSnapshotCollectionAsync(tracked, "collectible snapshot owner");
@@ -93,7 +93,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
     [Test]
     [Arguments(0, 0, 0)]
-    [Arguments(192, 0, 1)]
+    [Arguments(240, 0, 1)]
     [Arguments(1024 * 1024, 8, 8)]
     public void GeneratedNestedSnapshotsShouldClearEvenWhenThePoolDropsThem(
         int budget, int parentCount, int childCount)
@@ -140,8 +140,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 Ensure(pool is null, "Disabled retention created a pool");
                 return;
             }
-            var slots = (IRpcSizedCodecSnapshot?[]?)ReadSnapshotField(
-                pool ?? throw new InvalidOperationException("Missing snapshot pool handle"), "_slots");
+            if (pool is null)
+                throw new InvalidOperationException("Missing snapshot pool handle");
+            var slots = ReadSnapshotField(pool, "_slots") is null ? null : SnapshotSlots(pool);
             Ensure((slots?.Length ?? 0) == expected &&
                 (slots?.Count(static item => item is not null) ?? 0) == expected,
                 "Generated pool exceeded its budget or skipped a reusable child");

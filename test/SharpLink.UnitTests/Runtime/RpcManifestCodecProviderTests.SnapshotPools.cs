@@ -13,7 +13,7 @@ public partial class RpcManifestCodecProviderTests
     [Test]
     public void SnapshotBudgetShouldBeSharedAcrossOwnersAndRefundedAtRetirement()
     {
-        var bytes = 128 + 32 + 16 + IntPtr.Size;
+        const int bytes = 128 + 64 + 32 + 16;
         using var context = new SharpLinkRuntimeContextBuilder()
             .Configure(options => options.MaxPooledDtoSnapshotBytes = bytes)
             .Build(includeGeneratedAssemblyCatalog: false);
@@ -54,8 +54,8 @@ public partial class RpcManifestCodecProviderTests
     [Test]
     public void SnapshotBudgetShouldAdmitOnlyOneConcurrentReservationAndIsolateContexts()
     {
-        using var provider = new RpcCodecProvider(192);
-        using var other = new RpcCodecProvider(192);
+        using var provider = new RpcCodecProvider(240);
+        using var other = new RpcCodecProvider(240);
         var pools = new RpcGeneratedSnapshotPool[64];
         Parallel.For(0, pools.Length, i =>
         {
@@ -70,6 +70,36 @@ public partial class RpcManifestCodecProviderTests
         var independent = RpcGeneratedSnapshotPool.Create(other, 16)!;
         independent.Return(new Shell());
         Ensure(independent.TryRent() is not null, "An independent context inherited a full budget");
+    }
+
+    [Test]
+    [Arguments(239, 0)]
+    [Arguments(240, 1)]
+    [Arguments(463, 2)]
+    [Arguments(464, 3)]
+    [Arguments(1024, 8)]
+    public void PaddedSlotsShouldChargeFullElementsAndRecycleAcrossThreads(int bytes, int expected)
+    {
+        using var provider = new RpcCodecProvider(bytes);
+        var pool = RpcGeneratedSnapshotPool.Create(provider, 16)!;
+        var offered = new HashSet<IRpcSizedCodecSnapshot>(ReferenceEqualityComparer.Instance);
+        for (var i = 0; i < 10; i++)
+        {
+            var shell = new Shell();
+            offered.Add(shell);
+            pool.Return(shell);
+        }
+        var rented = new List<IRpcSizedCodecSnapshot>();
+        var worker = new Thread(() =>
+        {
+            while (pool.TryRent() is { } shell)
+                rented.Add(shell);
+        });
+        worker.Start();
+        Ensure(worker.Join(TimeSpan.FromSeconds(5)), "Cross-thread rent did not finish");
+        Ensure(rented.Count == expected, "Partial budget or fallback scan lost a slot");
+        foreach (var shell in rented)
+            Ensure(offered.Remove(shell), "Unexpected or duplicate shell");
     }
 
     [Test]
@@ -101,7 +131,7 @@ public partial class RpcManifestCodecProviderTests
     public void ConcurrentActivationAndRetirementShouldNotLeakOrRepublishStorage()
     {
         using var context = new SharpLinkRuntimeContextBuilder()
-            .Configure(options => options.MaxPooledDtoSnapshotBytes = 192)
+            .Configure(options => options.MaxPooledDtoSnapshotBytes = 240)
             .Build(includeGeneratedAssemblyCatalog: false);
         for (var i = 0; i < 32; i++)
         {

@@ -184,15 +184,17 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 count++;
             }
             Ensure(count == SnapshotPeak, $"Expected {SnapshotPeak} {name} shells after drain, got {count}");
-            Ensure(slots.Length == 8 && seen.Add(slots), "Missing or shared bounded backing array");
-            owners?.Add(name + " backing", slots);
+            var backing = SnapshotField(pool, "_slots");
+            Ensure(slots.Length == 8 && seen.Add(backing), "Missing or shared bounded backing array");
+            owners?.Add(name + " backing", backing);
             Console.WriteLine($"DTO {arm} round={round} {name} shells={count} backingSlots={slots.Length}");
             return slots.Length;
         }
     }
 
     private static IRpcSizedCodecSnapshot?[] SnapshotSlots(object pool)
-        => (IRpcSizedCodecSnapshot?[])SnapshotField(pool, "_slots");
+        => ((Array)SnapshotField(pool, "_slots")).Cast<object>()
+            .Select(slot => (IRpcSizedCodecSnapshot?)ReadSnapshotField(slot, "Value")).ToArray();
 
     private static void EnsureEmptySnapshot(object shell)
     {
