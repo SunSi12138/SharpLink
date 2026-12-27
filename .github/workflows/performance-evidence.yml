@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Run the performance smoke or all supported allocation profiles
+        description: Select a performance or transport workload
         type: choice
-        options: [smoke, allocation]
+        options: [smoke, allocation, tcp-mixed, tls13, quic]
         default: smoke
         required: true
       repetitions:
-        description: Independent smoke repetitions (use 1 for allocation)
+        description: Independent repetitions (1 for allocation, 1 to 5 for transport workloads)
         required: true
         default: '1'
       source_sha:
@@ -53,6 +53,8 @@ jobs:
             if [[ -n "$SOURCE_SHA" ]]; then
               git switch --detach "$SOURCE_SHA"
             fi
+          elif [[ "$MODE" == tcp-mixed || "$MODE" == tls13 || "$MODE" == quic ]]; then
+            [[ -z "$SOURCE_SHA" && "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[1-5]$ ]]
           else
             [[ "$MODE" == smoke && -z "$SOURCE_SHA" ]]
           fi
@@ -87,6 +89,50 @@ jobs:
             | tee "$SHARPLINK_MATRIX_OUTPUT/build.log"
           python3 -B "$RUNNER_TEMP/run-feature-allocations.py" \
             --commit "${{ steps.source.outputs.sha }}" --output "$SHARPLINK_MATRIX_OUTPUT"
+
+      - name: Exercise the multi-connection RPC matrix
+        if: inputs.mode == 'tcp-mixed'
+        shell: bash
+        run: |
+          dotnet build test/SharpLink.Benchmarks -c Release --nologo
+          dll=test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll
+          sha256sum "$dll" > "$SHARPLINK_MATRIX_OUTPUT/benchmark.sha256"
+          for ((i=1; i<=SHARPLINK_MATRIX_REPETITIONS; i++)); do
+            dotnet "$dll" --rpc-tcp-mixed --matrix --warmup-ms 2000 --duration-ms 10000 \
+              > "$SHARPLINK_MATRIX_OUTPUT/mixed-$i.jsonl"
+          done
+
+      - name: Exercise TLS 1.3 and mutual TLS
+        if: inputs.mode == 'tls13'
+        shell: bash
+        run: |
+          dotnet build test/SharpLink.IntegrationTests -c Release --nologo
+          dotnet test/SharpLink.IntegrationTests/bin/Release/net10.0/SharpLink.IntegrationTests.dll \
+            --treenode-filter '/*/*/TlsTransportIntegrationTests/*' --timeout 180s
+          dotnet build test/SharpLink.Benchmarks -c Release --nologo
+          python3 -B eng/run-tls13-matrix.py \
+            --dll test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll \
+            --output "$SHARPLINK_MATRIX_OUTPUT/tls" --commit "$GITHUB_SHA" \
+            --repeat "$SHARPLINK_MATRIX_REPETITIONS"
+
+      - name: Compare independent QUIC streams with TCP over TLS
+        if: inputs.mode == 'quic'
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libmsquic ethtool iproute2
+          dpkg-query -W libmsquic ethtool iproute2 > "$SHARPLINK_MATRIX_OUTPUT/packages.txt"
+          project=experiments/SharpLink.Transport.Quic.Tests
+          dotnet build "$project" -c Release --nologo
+          for tfm in net10.0 net11.0; do
+            dll="$project/bin/Release/$tfm/SharpLink.Transport.Quic.Tests.dll"
+            sha256sum "$dll" >> "$SHARPLINK_MATRIX_OUTPUT/benchmark.sha256"
+            dotnet "$dll" smoke | tee "$SHARPLINK_MATRIX_OUTPUT/smoke-$tfm.log"
+          done
+          python3 -B "$project/run-netem.py" \
+            --dll "$GITHUB_WORKSPACE/$project/bin/Release/net10.0/SharpLink.Transport.Quic.Tests.dll" \
+            --output "$SHARPLINK_MATRIX_OUTPUT/quic" --mode p99 \
+            --rounds "$SHARPLINK_MATRIX_REPETITIONS"
 
       - name: Upload raw evidence
         if: always() && steps.source.outcome == 'success'
