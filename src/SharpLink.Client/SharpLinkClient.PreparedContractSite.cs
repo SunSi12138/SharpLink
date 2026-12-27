@@ -9,7 +9,8 @@ internal sealed partial class SharpLinkClient
         var metadata = ValidatePreparedFactory(options);
         var registration = _assemblyRegistry.ResolvePreparedLocalRegistration(typeof(T));
         var site = new PreparedContractSite<T>(this, registration, metadata, registration.ContractPreparationState.Get(),
-            balancePreparedEndpoints: options?.BalancePreparedEndpoints == true);
+            balancePreparedEndpoints: options?.BalancePreparedEndpoints == true,
+            autoPrepareNewConnections: options?.AutoPrepareNewConnections == true);
         return new(site.Service, site);
     }
 
@@ -32,11 +33,14 @@ internal sealed partial class SharpLinkClient
         var metadata = ValidatePreparedFactory(options);
         var registration = _assemblyRegistry.ResolvePreparedLocalContract(local);
         return new PreparedContractSite(this, registration, metadata, registration.ContractPreparationState.Get(),
-            balancePreparedEndpoints: options?.BalancePreparedEndpoints == true);
+            balancePreparedEndpoints: options?.BalancePreparedEndpoints == true,
+            autoPrepareNewConnections: options?.AutoPrepareNewConnections == true);
     }
 
     private SharpLinkMetadata? ValidatePreparedFactory(RpcProxyOptions? options)
     {
+        if (options is { AutoPrepareNewConnections: true, BalancePreparedEndpoints: false })
+            throw new ArgumentException("AutoPrepareNewConnections requires BalancePreparedEndpoints.", nameof(options));
         var metadata = options?.Metadata;
         if (metadata is { Count: > 0 } && ProtocolV2PayloadCodec.GetMetadataPayloadLength(metadata) > _protocolOptions.MaxMetadataBytes)
             throw new ArgumentOutOfRangeException(nameof(options), "Proxy metadata exceeds the client size limit.");
@@ -132,6 +136,14 @@ internal sealed partial class SharpLinkClient
         internal PreparedBindingSite AppendApprovedMember(PreparedRoute route)
             => new([.. _cohort!, route]);
 
+        internal bool ContainsConnection(ClientConnection connection)
+        {
+            foreach (var member in _cohort!)
+                if (member.TryGetConnection(out var original) && ReferenceEquals(original, connection))
+                    return true;
+            return false;
+        }
+
         internal void CopyCohortReceiptsTo(List<PreparedRoute> destination)
             => destination.AddRange(_cohort!);
 
@@ -188,6 +200,7 @@ internal sealed partial class SharpLinkClient
     {
         private ContractPreparation? _state;
         private FrozenDictionary<long, PreparedClientMethodFacts>? _methods;
+        internal PreparedContractSite? AutomaticSite;
 
         internal ContractPreparation Get() => LazyInitializer.EnsureInitialized(ref _state);
 
@@ -328,11 +341,13 @@ internal sealed partial class SharpLinkClient
         private readonly SharpLinkMetadata? _metadata;
         private readonly ContractPreparation _preparation;
         private readonly bool _balancePreparedEndpoints;
+        private readonly bool _autoPrepareNewConnections;
         private readonly FrozenDictionary<long, PreparedClientMethodFacts> _methods;
         private readonly StaticOneWayPath _plainOneWayPath;
 
         internal PreparedContractSite(SharpLinkClient client, ClientProxyRegistration registration,
-            SharpLinkMetadata? metadata, ContractPreparation preparation, bool balancePreparedEndpoints = false)
+            SharpLinkMetadata? metadata, ContractPreparation preparation, bool balancePreparedEndpoints = false,
+            bool autoPrepareNewConnections = false)
         {
             _client = client;
             _registration = registration;
@@ -340,6 +355,7 @@ internal sealed partial class SharpLinkClient
             _metadata = metadata;
             _preparation = preparation;
             _balancePreparedEndpoints = balancePreparedEndpoints;
+            _autoPrepareNewConnections = autoPrepareNewConnections;
             _methods = registration.ContractPreparationState.GetMethods(registration.Descriptor);
             _plainOneWayPath = this is IGeneratedProxySite ? StaticOneWayPath.GeneratedPlain : StaticOneWayPath.None;
         }
@@ -352,7 +368,11 @@ internal sealed partial class SharpLinkClient
             => PrepareAsync(timeout, cancellationToken, null);
 
         async ValueTask IRpcContractChannel.PrepareAsync(TimeSpan timeout, CancellationToken cancellationToken)
-            => _ = await PrepareAsync(timeout, cancellationToken).ConfigureAwait(false);
+        {
+            _ = await PrepareAsync(timeout, cancellationToken).ConfigureAwait(false);
+            if (_autoPrepareNewConnections)
+                _client.EnableAutomaticPreparation(_registration);
+        }
 
         internal ValueTask<ContractBindAck> PrepareExactAsync(ObservedVersionTarget observed, TimeSpan timeout,
             CancellationToken cancellationToken)
@@ -773,8 +793,9 @@ internal sealed partial class SharpLinkClient
     internal sealed class PreparedContractSite<T> : PreparedContractSite, IGeneratedProxySite where T : IService
     {
         internal PreparedContractSite(SharpLinkClient client, ClientProxyRegistration registration,
-            SharpLinkMetadata? metadata, ContractPreparation preparation, bool balancePreparedEndpoints = false)
-            : base(client, registration, metadata, preparation, balancePreparedEndpoints)
+            SharpLinkMetadata? metadata, ContractPreparation preparation, bool balancePreparedEndpoints = false,
+            bool autoPrepareNewConnections = false)
+            : base(client, registration, metadata, preparation, balancePreparedEndpoints, autoPrepareNewConnections)
             => Service = (T)registration.Descriptor.ProxyFactory(this, registration.Codecs);
 
         internal T Service { get; }
