@@ -3,14 +3,18 @@ using System.Linq;
 
 namespace SharpLink.Runtime;
 
-internal sealed class RpcCodecProvider : IRpcCodecProvider, IDisposable
+internal sealed class RpcCodecProvider : IRpcCodecProvider, IRpcSnapshotPoolProvider, IDisposable
 {
     private readonly ConcurrentDictionary<Type, ResolvedCodec> _resolvedCodecs = new();
     private GeneratedRegistrationSnapshot _generatedRegistrationSnapshot;
     private int _disposed;
 
-    internal RpcCodecProvider()
+    public RpcSnapshotPoolScope? SnapshotPools { get; }
+
+    internal RpcCodecProvider(int maxPooledDtoSnapshotBytes = SharpLinkRuntimeOptions.DefaultMaxPooledDtoSnapshotBytes)
     {
+        if (maxPooledDtoSnapshotBytes > 0)
+            SnapshotPools = new RpcSnapshotPoolScope(maxPooledDtoSnapshotBytes);
         _generatedRegistrationSnapshot = new GeneratedRegistrationSnapshot(
             new Dictionary<Type, RpcGeneratedCodecRegistration>());
     }
@@ -201,6 +205,7 @@ internal sealed class RpcCodecProvider : IRpcCodecProvider, IDisposable
             new GeneratedRegistrationSnapshot(
                 new Dictionary<Type, RpcGeneratedCodecRegistration>()));
         _resolvedCodecs.Clear();
+        SnapshotPools?.Dispose();
     }
 
     private sealed class ResolvedCodec(
@@ -244,6 +249,7 @@ internal sealed class RpcGeneratedManifestRegistration : IDisposable
         ContractCodecs = contractCodecs;
         Codecs = codecs;
         BaseProvider = baseProvider;
+        SnapshotPools = (baseProvider as IRpcSnapshotPoolProvider)?.SnapshotPools?.CreateChild();
         _scopes = scopes;
     }
 
@@ -257,6 +263,7 @@ internal sealed class RpcGeneratedManifestRegistration : IDisposable
     internal IReadOnlyDictionary<Type, RpcGeneratedCodecRegistration> Codecs { get; }
 
     internal IRpcCodecProvider BaseProvider { get; }
+    internal RpcSnapshotPoolScope? SnapshotPools { get; }
 
     internal bool HasContractCodecs => ContractCodecs.Count != 0;
 
@@ -294,6 +301,7 @@ internal sealed class RpcGeneratedManifestRegistration : IDisposable
         ArgumentNullException.ThrowIfNull(provider);
 
         var scopes = new List<IRpcCodecAdapterScope>();
+        var ownerBox = new OwnerBox();
         try
         {
             var scopeByAdapterId = new Dictionary<string, AdapterScopeRegistration>(StringComparer.Ordinal);
@@ -324,7 +332,6 @@ internal sealed class RpcGeneratedManifestRegistration : IDisposable
                     new AdapterScopeRegistration(adapter, scope));
             }
 
-            var ownerBox = new OwnerBox();
             var publishedCodecs = CreateRegistrations(
                 manifest.Codecs,
                 RpcGeneratedCodecResolutionScope.Global);
@@ -375,6 +382,7 @@ internal sealed class RpcGeneratedManifestRegistration : IDisposable
         }
         catch (Exception preparationException)
         {
+            ownerBox.Value?.SnapshotPools?.Dispose();
             List<Exception>? cleanupFailures = null;
             for (var index = scopes.Count - 1; index >= 0; index--)
             {
@@ -429,6 +437,7 @@ internal sealed class RpcGeneratedManifestRegistration : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
+        SnapshotPools?.Dispose();
         List<Exception>? failures = null;
         for (var index = _scopes.Length - 1; index >= 0; index--)
         {
