@@ -83,9 +83,9 @@ internal static partial class RpcTcpMixedRunner
             yield break;
         }
         foreach (var n in Connections)
-        foreach (var c in Concurrencies)
-        foreach (var m in Modes)
-            yield return Create(n, c, m);
+            foreach (var c in Concurrencies)
+                foreach (var m in Modes)
+                    yield return Create(n, c, m);
     }
 
     private static async Task<object> RunCellAsync(Cell cell)
