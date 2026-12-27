@@ -43,6 +43,7 @@ internal sealed class SharedMemoryControlChannel : IAsyncDisposable
     }
 
     public bool IsClosed => Volatile.Read(ref _closed) != 0;
+    internal bool IsFaulted => Volatile.Read(ref _terminalException) is not null;
 
     public void ThrowIfFaulted()
     {
@@ -97,7 +98,9 @@ internal sealed class SharedMemoryControlChannel : IAsyncDisposable
     // Neither wait needs another state machine in the control channel.
     internal CancellationTokenRegistration ArmDataWait(CancellationToken cancellationToken)
     {
-        CheckWait(cancellationToken);
+        // MarkClosed completes the pulse even for a late waiter. The reader
+        // must probe the final cursor before surfacing any control fault.
+        cancellationToken.ThrowIfCancellationRequested();
         return cancellationToken.CanBeCanceled
             ? RegisterWaitCancellation(_dataAvailable, cancellationToken)
             : default;
@@ -247,7 +250,7 @@ internal sealed class SharedMemoryControlChannel : IAsyncDisposable
             if (!IsClosed)
             {
                 waitForFinalCloseStart = _writerActive == 0 && _pendingOutboundSignals == 0;
-                wakeWriter = QueueSignalLocked(CloseBit, kind: null);
+                wakeWriter = QueueSignalLocked(CloseBit);
             }
         }
         if (wakeWriter)
@@ -325,8 +328,12 @@ internal sealed class SharedMemoryControlChannel : IAsyncDisposable
         {
             if (IsClosed)
                 return false;
-            queued = QueueSignalLocked(bit, kind);
+            queued = QueueSignalLocked(bit);
         }
+        // A listener can enter session disposal while another thread is
+        // closing the opposite half. Never call it under the signal lock.
+        if (kind is not null)
+            SharpLinkTelemetry.RecordSharedMemoryNotificationRequest(kind);
         if (queued)
             _outboundWake.Pulse();
         else if (kind is not null)
@@ -334,10 +341,8 @@ internal sealed class SharedMemoryControlChannel : IAsyncDisposable
         return queued;
     }
 
-    private bool QueueSignalLocked(int bit, string? kind)
+    private bool QueueSignalLocked(int bit)
     {
-        if (kind is not null)
-            SharpLinkTelemetry.RecordSharedMemoryNotificationRequest(kind);
         var previous = _pendingOutboundSignals;
         _pendingOutboundSignals |= bit;
         return (previous & bit) == 0;

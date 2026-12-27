@@ -512,6 +512,30 @@ internal sealed partial class RpcSession
             if (length == 0)
                 return;
 
+            if (_output is SharedMemoryPipeWriter shared)
+                CopySharedMemoryBatch(shared, pending, length);
+            else
+                CopyPendingBatch(pending, length);
+            SharpLinkTelemetry.RecordSentBytes(length);
+        }
+
+        private void CopySharedMemoryBatch(SharedMemoryPipeWriter writer, List<OwnedFrame> pending, int length)
+        {
+            // A read-side failure can start transport disposal before Stop has
+            // joined this pump, including during the handshake.
+            writer.EnterPumpCopy();
+            try
+            {
+                CopyPendingBatch(pending, length);
+            }
+            finally
+            {
+                writer.ExitPumpCopy();
+            }
+        }
+
+        private void CopyPendingBatch(List<OwnedFrame> pending, int length)
+        {
             var destination = _output.GetSpan(length);
             var offset = 0;
             for (var index = 0; index < pending.Count; index++)
@@ -523,7 +547,6 @@ internal sealed partial class RpcSession
                 offset += frame.Length;
             }
             _output.Advance(offset);
-            SharpLinkTelemetry.RecordSentBytes(offset);
         }
 
         // Every caller directly awaits once; ownership stays with pending until the

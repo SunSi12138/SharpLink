@@ -5,7 +5,7 @@ using System.Threading;
 
 namespace SharpLink.UnitTests.Runtime;
 
-public class SharedMemoryControlChannelTests
+public partial class SharedMemoryControlChannelTests
 {
     [Test]
     public async Task ConcurrentDataAndSpaceSignalsShouldShareControlWrites()
