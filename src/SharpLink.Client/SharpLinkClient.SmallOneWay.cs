@@ -6,17 +6,42 @@ internal sealed partial class SharpLinkClient
     // if its codec implements both interfaces used by generated requests.
     private interface IGeneratedProxySite { }
 
-    private static StaticOneWayPath GetStaticOneWayPath(PreparedContractSite site, int inputCount)
-        => inputCount switch
+    internal partial class PreparedContractSite
+    {
+        ValueTask IRpcContractChannel.InvokeOneWayAsync<TRequest, TStreams>(RpcMethodDescriptor method, in TRequest request,
+            IRpcCodec<TRequest> codec, in TStreams streams, SharpLinkMetadata? metadata, CancellationToken ct,
+            SharpLinkParentDeadline parentDeadline)
+            => InvokeOneWay(ValidateMethod(method), request, codec, streams, metadata, ct, parentDeadline);
+
+        private ValueTask InvokeOneWay<TRequest, TStreams>(PreparedClientMethodFacts facts, in TRequest request,
+            IRpcCodec<TRequest> codec, in TStreams streams, SharpLinkMetadata? metadata, CancellationToken ct,
+            SharpLinkParentDeadline parentDeadline)
+            where TStreams : struct, IRpcClientStreamWriter
         {
-            0 when site is IGeneratedProxySite => StaticOneWayPath.GeneratedPlain,
-            1 => StaticOneWayPath.SingleInput,
-            _ => StaticOneWayPath.None
-        };
+            ct.ThrowIfCancellationRequested();
+            var method = facts.Descriptor;
+            var prepared = CaptureSiteForCall(method, RpcMethodKind.OneWay);
+            return _registration.Module is { } module
+                ? SharpLinkModuleRpcChannel.InvokeOneWayWithModule(_client, module, method, request, codec, streams,
+                    metadata ?? _metadata, ct, prepared, facts.MetricIdentity, parent: in parentDeadline)
+                : _client.InvokeOneWay(method, request, codec, streams, metadata ?? _metadata, ct, prepared,
+                    facts.MetricIdentity, parent: in parentDeadline,
+                    oneWayPath: GetStaticOneWayPath(method.ClientStreamCount));
+        }
+
+        private StaticOneWayPath GetStaticOneWayPath(int inputCount)
+            => inputCount switch
+            {
+                0 => _plainOneWayPath,
+                1 => StaticOneWayPath.SingleInput,
+                _ => StaticOneWayPath.None
+            };
+    }
 
     // The generator advertises both interfaces for fixed OneWay payloads up to
     // 32 bytes. A custom proxy can also opt in. This is only an initial size hint,
     // so the writer can grow without calling user sizing code before serialization.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static bool CanSendSmallOneWay<TRequest>(IRpcCodec<TRequest> codec,
         StaticOneWayPath path, bool timed, SharpLinkMetadata? metadata)
         => path == StaticOneWayPath.GeneratedPlain && !timed && metadata is not { Count: > 0 } &&
@@ -37,12 +62,7 @@ internal sealed partial class SharpLinkClient
         var writer = RentSmallOneWayWriter(session);
         try
         {
-            using var packet = writer.BeginPacketScope(ProtocolV2FrameType.Request,
-                ProtocolV2FrameFlags.OneWay, unchecked((ulong)requestId));
-            var span = writer.GetSpan(ProtocolV2Constants.RequestPrefixBytes);
-            BinaryPrimitives.WriteInt64LittleEndian(span, binding.Token);
-            BinaryPrimitives.WriteInt64LittleEndian(span[8..], methodId);
-            writer.Advance(ProtocolV2Constants.RequestPrefixBytes);
+            using var packet = writer.BeginPlainOneWay(unchecked((ulong)requestId), binding.Token, methodId);
             codec.Serialize(request, writer);
         }
         catch

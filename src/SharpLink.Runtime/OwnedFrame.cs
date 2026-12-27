@@ -31,6 +31,15 @@ internal readonly struct OwnedFrame
     {
     }
 
+    // The sealed pool writer exposes the full frame in its written memory.
+    internal OwnedFrame(PooledByteBufferWriter owner, ReadOnlyMemory<byte> memory, bool isProtocolProgress)
+    {
+        Owner = owner;
+        Memory = memory;
+        Length = memory.Length;
+        IsProtocolProgress = isProtocolProgress;
+    }
+
     internal static OwnedFrame WithFailureObserver(
         IRpcByteBufferWriter owner, bool forceFlush, IRequestEmissionFailureObserver observer,
         bool isProtocolProgress, ReadOnlySpan<byte> header)

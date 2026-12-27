@@ -203,17 +203,26 @@ internal sealed partial class RpcSession
         if (!route.TryEnter(this))
         {
             emission = default;
-            rejection = new SharpLinkException(SharpLinkErrorCode.Unavailable, "This private binding is retired.");
-            try { RuntimeContext.Buffers.Return(writer); }
-            catch (Exception cleanup) { rejection = new AggregateException(rejection, cleanup); }
+            rejection = RejectRetiredRequest(writer);
             return false;
         }
         try
         {
+            if (!observeEmission && observer is null && directCompletion is null)
+            {
+                emission = default;
+                return TryEnqueueUnobservedFrame(writer, out rejection);
+            }
             return TryEnqueuePreparedFrame(writer, observeEmission, ct, observer, out emission, out rejection,
                 useInputHeadReceipt, directCompletion);
         }
         finally { route.Leave(); }
+    }
+
+    private Exception RejectRetiredRequest(IRpcByteBufferWriter writer)
+    {
+        var failure = new SharpLinkException(SharpLinkErrorCode.Unavailable, "This private binding is retired.");
+        return ReturnRejectedWriter(writer, failure);
     }
 
     internal void OnContractBindAck(ulong operation, ReadOnlySequence<byte> payload)
