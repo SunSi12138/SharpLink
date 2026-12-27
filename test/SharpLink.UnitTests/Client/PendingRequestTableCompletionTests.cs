@@ -388,6 +388,112 @@ public sealed class PendingRequestTableCompletionTests
     }
 
     [Test]
+    [Arguments("refuse")]
+    [Arguments("repeat")]
+    [Arguments("earlier")]
+    [Arguments("scan")]
+    public void FailedFinalArmShouldRepairTheLatestDeadlineAndKeepTheFirstFailure(string scenario)
+    {
+        var clock = new FailingClock();
+        using var table = PendingRequestTableTestFixture.Create(4, timeProvider: clock);
+        var first = RpcDeadline.Create(TimeSpan.FromSeconds(1), clock);
+        var earlier = RpcDeadline.Create(TimeSpan.FromSeconds(2), clock);
+        var later = RpcDeadline.Create(TimeSpan.FromSeconds(3), clock);
+        var last = RpcDeadline.Create(TimeSpan.FromSeconds(4), clock);
+        var trigger = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, first, default, out _);
+        var survivor = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, later, default, out _);
+        RpcRequestOperation<int>? nested = null;
+        var armFailure = new InvalidOperationException("Final timer change failed.");
+        if (scenario == "scan")
+            clock.FailOnSample = 3; // After the trigger's hint and claim, fail the survivor's hint.
+
+        // Allow the scanner's first arm. Its final Change can invalidate a successful
+        // earlier arm, including one installed by a registration inside Change itself.
+        var repairs = 0;
+        clock.OnChange = () => clock.OverrideChange = inner =>
+        {
+            if (scenario == "earlier")
+                nested = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, earlier, default, out _);
+            inner.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            clock.OnChange = () =>
+            {
+                repairs++;
+                if (scenario == "repeat")
+                    throw new InvalidOperationException("Repair failed.");
+            };
+            if (scenario == "refuse")
+                return false;
+            throw armFailure;
+        };
+
+        Exception? observed = null;
+        try { clock.TimerClock.Advance(TimeSpan.FromSeconds(1)); }
+        catch (Exception error) { observed = error; }
+        if (scenario == "refuse" ? observed is not InvalidOperationException :
+            !ReferenceEquals(observed, scenario == "scan" ? clock.Failure : armFailure))
+            throw new InvalidOperationException("The first scheduler failure was lost.", observed);
+        ExpectDeadline(trigger);
+        if (repairs != 1 || (nested is not null) != (scenario == "earlier") ||
+            (scenario == "repeat" ? clock.TimerClock.EarliestTimerTimestamp != long.MaxValue :
+                !clock.TimerClock.HasActiveTimerAt(nested is null ? later.Timestamp : earlier.Timestamp)))
+            throw new InvalidOperationException("The final arm did not retry the current revision exactly once.");
+
+        var followUp = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, last, default, out _);
+        clock.TimerClock.Advance(TimeSpan.FromSeconds(1));
+        if (nested is not null)
+            ExpectDeadline(nested);
+        clock.TimerClock.Advance(TimeSpan.FromSeconds(1));
+        ExpectDeadline(survivor);
+        clock.TimerClock.Advance(TimeSpan.FromSeconds(1));
+        ExpectDeadline(followUp);
+    }
+
+    [Test]
+    public void FinalArmShouldSkipTheTimerDisposedDuringItsClockSample()
+    {
+        var clock = new FailingClock();
+        using var table = PendingRequestTableTestFixture.Create(2, timeProvider: clock);
+        var first = RpcDeadline.Create(TimeSpan.FromSeconds(1), clock);
+        var later = RpcDeadline.Create(TimeSpan.FromSeconds(3), clock);
+        var trigger = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, first, default, out _);
+        var survivor = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, later, default, out _);
+        clock.OnChange = () => clock.OnSample = () =>
+        {
+            table.Dispose();
+            clock.OnChange = () => throw new InvalidOperationException("Changed a disposed timer.");
+        };
+
+        clock.TimerClock.Advance(TimeSpan.FromSeconds(1));
+        ExpectDeadline(trigger);
+        if (!survivor.AsValueTask().IsCompleted || table.ActiveCount != 0 || clock.TimerClock.ActiveTimerCount != 0)
+            throw new InvalidOperationException("Disposal did not drain the survivor.");
+        try { _ = survivor.AsValueTask().GetAwaiter().GetResult(); }
+        catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.ConnectionClosed) { return; }
+        throw new InvalidOperationException("The survivor did not observe disposal.");
+    }
+
+    [Test]
+    public void FailedClockDuringPostRegistrationDisposalShouldDrainTheLateSlot()
+    {
+        var clock = new FailingClock();
+        var owner = new RecordingOwner();
+        using var table = PendingRequestTableTestFixture.Create(1, owner, timeProvider: clock);
+        var deadline = RpcDeadline.Create(TimeSpan.FromSeconds(1), clock);
+        owner.Retaining = table.Dispose; // Capacity acquired, slot not yet published.
+        clock.FailOnSample = 1;
+        try
+        {
+            table.Rent(Int32Codec.Instance, PendingCallKind.Unary, deadline, default, out _, owner);
+            throw new InvalidOperationException("Expected the disposal clock failure.");
+        }
+        catch (Exception error) when (ReferenceEquals(error, clock.Failure)) { }
+
+        if (table.Count != 0 || table.ActiveCount != 0 || owner.Completed != 1 ||
+            owner.Observed != 1 || owner.References != 0)
+            throw new InvalidOperationException("A registration published after disposal was stranded.");
+    }
+
+    [Test]
     public void DeadlineScanShouldPreserveClockFailureAndRetryUnclaimedSlot()
     {
         var clock = new FailingClock();
@@ -574,6 +680,7 @@ public sealed class PendingRequestTableCompletionTests
         internal readonly Exception Failure = new InvalidOperationException("Clock read failed.");
         internal int FailOnSample;
         internal Action? OnChange;
+        internal Func<ITimer, bool>? OverrideChange;
         internal Action? OnSample;
         public override long TimestampFrequency => TimerClock.TimestampFrequency;
         public override long GetTimestamp()
@@ -591,6 +698,8 @@ public sealed class PendingRequestTableCompletionTests
         {
             public bool Change(TimeSpan dueTime, TimeSpan period)
             {
+                if (Interlocked.Exchange(ref clock.OverrideChange, null) is { } change)
+                    return change(inner);
                 Interlocked.Exchange(ref clock.OnChange, null)?.Invoke();
                 return inner.Change(dueTime, period);
             }
@@ -614,6 +723,7 @@ public sealed class PendingRequestTableCompletionTests
         internal int References;
         internal int Observed;
         internal Action? Registering;
+        internal Action? Retaining;
 
         public void OnPendingCallRegistered() => Registering?.Invoke();
         public void OnProducerCancellationCallbackFailed(Exception exception) { }
@@ -624,7 +734,11 @@ public sealed class PendingRequestTableCompletionTests
         }
 
         public void OnResponseObserved() { }
-        public void RetainPendingCall() => References++;
+        public void RetainPendingCall()
+        {
+            References++;
+            Retaining?.Invoke();
+        }
         public void ReleasePendingCall() => References--;
         void IPendingCallCompletionObserver.OnPendingCallCompleted(in PendingCallCompletion completion) => Observed++;
         void IPendingCallOwner.OnPendingCallCompleted(in PendingCallCompletion completion) => Completed++;
