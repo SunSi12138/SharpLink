@@ -79,6 +79,38 @@ public sealed class SendFrameConstructionTests
     }
 
     [Test]
+    public async Task AcceptedOneWayKeepsThePooledWriterAndByteChargeUntilFlush()
+    {
+        await using var fixture = new Fixture();
+        var session = fixture.Session;
+        var route = new PreparedContractRoute(session, default);
+        var pool = session.RuntimeContext.Buffers;
+        var writer = SharpLinkClient.RentSmallOneWayWriter(session);
+        using (writer.BeginPlainOneWay(1, 2, 3))
+        {
+            writer.GetSpan(1)[0] = 42;
+            writer.Advance(1);
+        }
+        var length = writer.WrittenCount;
+        var prepared = session.PrepareOutboundFrame(writer, default);
+        Ensure(session.TryEnqueuePreparedRequest(route, prepared, false, default, null,
+                out var emission, out var rejection) && emission == default && rejection is null,
+            "a plain OneWay is complete locally once the pump accepts it");
+        await fixture.Output.FirstFlushEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Ensure(route.Retire().IsCompletedSuccessfully, "route retirement can finish before the transport flushes");
+        Ensure(session.QueuedSendBytes == length && pool.CountRetainedCopiesForTests(writer) == 0,
+            "an in-flight OneWay must retain the exact encoded byte charge and its writer");
+
+        // Rent the flush marker before releasing the first write so it cannot reuse this writer.
+        var flushed = session.FlushSendQueueAsync();
+        fixture.Output.Release();
+        await flushed.AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        Ensure(session.QueuedSendBytes == 0 && pool.CountRetainedCopiesForTests(writer) == 1,
+            "flush must refund the charge and return the writer exactly once");
+        Ensure(await fixture.ReadRequestIdsAsync() is [1], "only the accepted request should be on the wire");
+    }
+
+    [Test]
     [Arguments("retired")]
     [Arguments("memory")]
     [Arguments("count")]
