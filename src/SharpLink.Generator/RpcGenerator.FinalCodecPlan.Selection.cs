@@ -387,6 +387,11 @@ public partial class RpcGenerator
                         break;
                     case GeneratedMemberKind.Fixed:
                     case GeneratedMemberKind.NullableFixed:
+                        if (!_contractMode && member.Kind == GeneratedMemberKind.NullableFixed &&
+                            member.FixedTypeName is { } fixedType && _enums.ContainsKey(fixedType))
+                        {
+                            _inlineNullableEnums.Add(fixedType);
+                        }
                         members.Add(CreateMember(
                             member,
                             member.Kind,

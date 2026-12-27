@@ -33,18 +33,27 @@ internal sealed partial class RpcSession
             if (Volatile.Read(ref _terminal) is not null)
                 throw GetTerminalException();
 
+            // A transport can call back into this session from its Output getter.
+            // The publication lock is reentrant. A nested send may already have
+            // started the pump, or a nested shutdown may have sealed the session.
+            var output = Output;
+            if (Volatile.Read(ref _terminal) is { } stopped)
+                throw stopped.Exception;
+            if (_pump is { } published)
+                return published;
+
             var flushPolicyState = _compressionSendPolicyState.GetOrCreateSessionFlushPolicyState(
                 _flushOptions,
                 RuntimeContext.PerformanceProfile);
             pump = new SendPump(
-                Output,
+                output,
                 _transport is StreamTransportConnection { IsWindowsNamedPipe: true },
                 flushPolicyState,
                 RuntimeContext.FlowControl.MaxSendQueueBytes,
                 RuntimeContext.TimeProvider,
                 _lifetimeToken,
                 ReturnBuffer,
-                FaultAfterSendPumpFailure);
+                this);
             if (_transport is StreamTransportConnection { Output: WindowsNamedPipeWriter pipe })
                 pipe.BindSendPump(_lifetimeToken, pump.Execution);
             Volatile.Write(ref _pump, pump);
@@ -65,9 +74,9 @@ internal sealed partial class RpcSession
                 throw terminal.Exception;
             return GetOrCreatePump();
         }
-        catch
+        catch (Exception failure)
         {
-            RuntimeContext.Buffers.Return(packet);
+            ReturnUnpublishedFrame(packet, failure);
             throw;
         }
     }

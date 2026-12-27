@@ -9,8 +9,7 @@ internal sealed partial class SharpLinkClient
         VersionSessionAuthority authority, CancellationToken ct)
     {
         session.ValidateVersionInventoryQueryAuthority(authority);
-        var snapshot = _assemblyRegistry.CaptureVersionInventory(authority,
-            ContractBindingWire.GetInventoryCapacity(session.NegotiatedMaxFramePayloadBytes));
+        var snapshot = _assemblyRegistry.CaptureVersionInventory(authority, session.VersionInventoryReplyCapacity);
         using var timer = new CancellationTokenSource(RpcSession.ContractBindingTimeout, _runtimeContext.TimeProvider);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct, timer.Token);
         await session.SendVersionInventoryReplyAsync(operation, snapshot, budget.Token).ConfigureAwait(false);

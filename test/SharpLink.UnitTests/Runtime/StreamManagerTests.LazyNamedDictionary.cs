@@ -51,24 +51,104 @@ public partial class StreamManagerTests
         var manager = new StreamManager();
         var defaultStream = new RecordingDispatcher();
         var first = new RecordingDispatcher();
+        var second = new RecordingDispatcher();
         var sibling = new RecordingDispatcher();
         manager.Register(7003, 0, defaultStream);
         var routes = NamedDictionaryRoutes(manager, 7003);
         NamedDictionaryEnsure(!NamedDictionaryExists(routes), "pre-named registry was not lazy");
         manager.Register(7003, 1, first);
         NamedDictionaryEnsure(!NamedDictionaryExists(routes), "a single generated input created a dictionary");
+        manager.Register(7003, 2, second);
+        NamedDictionaryEnsure(!NamedDictionaryExists(routes), "two generated inputs created a dictionary");
         await manager.DispatchChunkAsync(7003, 1, new ReadOnlySequence<byte>(new byte[] { 1 }));
+        await manager.DispatchChunkAsync(7003, 2, new ReadOnlySequence<byte>(new byte[] { 2 }));
         manager.Register(7003, 7, sibling);
-        NamedDictionaryEnsure(NamedDictionaryExists(routes), "a second named route did not create its map");
+        NamedDictionaryEnsure(NamedDictionaryExists(routes), "a third or non-contiguous named route did not create its map");
         await manager.DispatchChunkAsync(7003, 1, new ReadOnlySequence<byte>(new byte[] { 1 }));
+        await manager.DispatchChunkAsync(7003, 2, new ReadOnlySequence<byte>(new byte[] { 2 }));
         await manager.DispatchChunkAsync(7003, 7, new ReadOnlySequence<byte>(new byte[] { 7 }));
         await manager.DispatchChunkAsync(7003, 0, new ReadOnlySequence<byte>(new byte[] { 0 }));
-        NamedDictionaryEnsure(first.DispatchCount == 2 && sibling.DispatchCount == 1 && defaultStream.DispatchCount == 1,
+        NamedDictionaryEnsure(
+            first.DispatchCount == 2 && second.DispatchCount == 2 &&
+            sibling.DispatchCount == 1 && defaultStream.DispatchCount == 1,
             "promotion changed a default or named route identity");
         manager.Unregister(7003, 7);
+        manager.Unregister(7003, 2);
         manager.Unregister(7003, 1);
         manager.Unregister(7003, 0);
         manager.AssertAccountingInvariant();
+    }
+
+    [Test]
+    public async Task GeneratedInputPairKeepsBothRoutesThroughRemovalAndPromotion()
+    {
+        foreach (ushort removed in new ushort[] { 1, 2 })
+        {
+            const long requestId = 7007;
+            var manager = new StreamManager();
+            var inputs = new[] { new RecordingDispatcher(), new RecordingDispatcher() };
+            manager.Register(requestId, 1, inputs[0]);
+            manager.Register(requestId, 2, inputs[1]);
+            var routes = NamedDictionaryRoutes(manager, requestId);
+            NamedDictionaryEnsure(!NamedDictionaryExists(routes), "the generated input pair allocated a map");
+
+            var original = inputs[removed - 1];
+            manager.CompleteStream(requestId, removed, null);
+            await manager.DispatchChunkAsync(requestId, removed, default);
+            NamedDictionaryEnsure(manager.DroppedStreamFrames == 1 && original.CompleteCount == 1 &&
+                manager.ActiveStreamCount == 1, "removing one input changed the other route");
+            var sibling = (ushort)(3 - removed);
+            await manager.DispatchChunkAsync(requestId, sibling, default);
+            inputs[removed - 1] = new RecordingDispatcher();
+            manager.Register(requestId, removed, inputs[removed - 1]);
+            NamedDictionaryEnsure(!NamedDictionaryExists(routes), "replacing an input allocated a map");
+
+            var third = new RecordingDispatcher();
+            manager.Register(requestId, 3, third);
+            NamedDictionaryEnsure(NamedDictionaryExists(routes), "third input did not promote the pair");
+            await manager.DispatchChunkAsync(requestId, removed, default);
+            await manager.DispatchChunkAsync(requestId, sibling, default);
+            await manager.DispatchChunkAsync(requestId, 3, default);
+            manager.CompleteRequestStreams(requestId, null);
+            NamedDictionaryEnsure(inputs[removed - 1].DispatchCount == 1 && inputs[sibling - 1].DispatchCount == 2 &&
+                third.DispatchCount == 1 && original.DispatchCount == 0 && original.CompleteCount == 1 &&
+                inputs[0].CompleteCount == 1 && inputs[1].CompleteCount == 1 && third.CompleteCount == 1 &&
+                manager.ActiveStreamCount == 0, "map promotion lost or resurrected a route");
+        }
+    }
+
+    [Test]
+    public async Task InputPairDrainRetiresOnlyRemainingEntriesAlongsideDefault()
+    {
+        foreach (var terminate in new[] { false, true })
+        {
+            var manager = new StreamManager();
+            var output = new RecordingDispatcher();
+            var first = new RecordingDispatcher();
+            var second = new RecordingDispatcher();
+            manager.Register(7008, 0, output);
+            manager.Register(7008, 2, second);
+            var routes = NamedDictionaryRoutes(manager, 7008);
+            await manager.DispatchChunkAsync(7008, 1, default);
+            await manager.DispatchChunkAsync(7008, 2, default);
+            NamedDictionaryEnsure(second.DispatchCount == 1 && manager.DroppedStreamFrames == 1 &&
+                !NamedDictionaryExists(routes), "the second input alone must not occupy the first slot");
+            manager.Register(7008, 1, first);
+            await manager.DispatchChunkAsync(7008, 1, default);
+            manager.Unregister(7008, 1);
+            await manager.DispatchChunkAsync(7008, 1, default);
+            await manager.DispatchChunkAsync(7008, 2, default);
+            NamedDictionaryEnsure(first.DispatchCount == 1 && second.DispatchCount == 2 &&
+                manager.DroppedStreamFrames == 2 && !NamedDictionaryExists(routes),
+                "reverse input registration or removal changed the surviving second route");
+            if (terminate)
+                manager.CompleteAll(null);
+            else
+                await manager.CompleteRequestStreamsAfterDispatchesAsync(7008, null);
+            NamedDictionaryEnsure(first.CompleteCount == 0 && second.CompleteCount == 1 &&
+                output.CompleteCount == 1 && manager.ActiveStreamCount == 0,
+                "request drain did not preserve the surviving second input and default output");
+        }
     }
 
     [Test]

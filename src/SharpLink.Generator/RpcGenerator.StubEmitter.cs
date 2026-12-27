@@ -71,7 +71,7 @@ public partial class RpcGenerator
     private static bool CanPoolClientStreamStubResult(
         RpcMethodModel method, IReadOnlyDictionary<string, string> concreteCodecTypes)
         => StubWritesResponse(method) && method.ReturnsValueTask && !method.IsOneWay &&
-           method.Parameters.Count(static parameter => parameter.IsStream) == 1 &&
+           method.Parameters.Any(static parameter => parameter.IsStream) &&
            !concreteCodecTypes.ContainsKey(GetResponseCodecLookupType(method));
 
     private static void AppendStubResponseAwaitHelpers(
@@ -229,7 +229,6 @@ public partial class RpcGenerator
             sb.AppendLine($"    private ValueTask __Invoke_{GetMethodSuffix(method)}(object service, IRpcGeneratedServerBridge bridge, in RpcMethodDescriptor method, long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)");
             sb.AppendLine("    {");
             sb.AppendLine($"                var impl = ({model.FullName})service;");
-            sb.AppendLine("                var reader = new SequenceReader<byte>(args);");
             var indexedParameters = method.Parameters
                 .Select(static (parameter, index) => (Parameter: parameter, Index: index))
                 .ToArray();
@@ -259,29 +258,16 @@ public partial class RpcGenerator
                 sb.AppendLine($"                arg_{p.Name} = cancellationToken;");
             }
 
-
-            foreach (var p in blittableParams)
+            var fixedUnary = complexParams.Length == 0 && GetMethodKind(method) == "Unary" &&
+                TryAppendContiguousUnaryRead(sb, blittableParams);
+            if (fixedUnary)
             {
-                var sizeToken = GetSizeToken(p.Type);
-                if (IsBooleanType(p.Type))
-                {
-                    sb.AppendLine($"                if (!reader.TryRead(out var marker_{p.Name}) || marker_{p.Name} is not (0 or 1)) throw RpcGeneratedCodecWire.DataLoss(\"Request Boolean marker is missing or non-canonical.\");");
-                    sb.AppendLine($"                arg_{p.Name} = marker_{p.Name} == 1;");
-                    continue;
-                }
-                sb.AppendLine($"                if (reader.Remaining < {sizeToken}) throw RpcGeneratedCodecWire.DataLoss(\"Request fixed argument is truncated.\");");
-                sb.AppendLine($"                if (reader.UnreadSpan.Length >= {sizeToken})");
-                sb.AppendLine("                {");
-                sb.AppendLine($"                    arg_{p.Name} = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<{p.Type}>(in System.Runtime.InteropServices.MemoryMarshal.GetReference(reader.UnreadSpan));");
-                sb.AppendLine("                }");
                 sb.AppendLine("                else");
                 sb.AppendLine("                {");
-                sb.AppendLine($"                    Span<byte> tmp_{p.Name} = stackalloc byte[{sizeToken}];");
-                sb.AppendLine($"                    if (!reader.TryCopyTo(tmp_{p.Name})) throw RpcGeneratedCodecWire.DataLoss(\"Request fixed argument is truncated.\");");
-                sb.AppendLine($"                    arg_{p.Name} = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<{p.Type}>(in System.Runtime.InteropServices.MemoryMarshal.GetReference(tmp_{p.Name}));");
-                sb.AppendLine("                }");
-                sb.AppendLine($"                reader.Advance({sizeToken});");
             }
+            var indent = fixedUnary ? "                    " : "                ";
+            sb.AppendLine($"{indent}var reader = new SequenceReader<byte>(args);");
+            AppendStubFixedReads(sb, blittableParams, indent);
 
             foreach (var item in complexParams)
             {
@@ -302,7 +288,9 @@ public partial class RpcGenerator
                 sb.AppendLine($"                reader.Advance(len_{p.Name});");
             }
 
-            sb.AppendLine("                if (reader.Remaining != 0) throw RpcGeneratedCodecWire.DataLoss(\"Request contains trailing data.\");");
+            sb.AppendLine($"{indent}if (reader.Remaining != 0) throw RpcGeneratedCodecWire.DataLoss(\"Request contains trailing data.\");");
+            if (fixedUnary)
+                sb.AppendLine("                }");
 
             foreach (var item in streamParams)
             {
@@ -394,6 +382,74 @@ public partial class RpcGenerator
                 sb.AppendLine("                return ValueTask.CompletedTask;");
             sb.AppendLine("    }");
             AppendStubUnaryTerminal(sb, model, method);
+        }
+    }
+
+    // Keep segmented and malformed payloads on the existing reader so that the
+    // first failing field, including a missing Boolean marker, keeps its error.
+    private static bool TryAppendContiguousUnaryRead(StringBuilder sb, List<RpcParameterModel> parameters)
+    {
+        if (parameters.Count == 0)
+            return false;
+        var length = 0;
+        var offsets = new int[parameters.Count];
+        for (var i = 0; i < parameters.Count; i++)
+        {
+            if (!TryGetConstantSize(parameters[i].Type, out var size))
+                return false;
+            offsets[i] = length;
+            length += size;
+        }
+
+        sb.AppendLine($"                if (args.IsSingleSegment && args.FirstSpan is {{ Length: {length.ToString(InvariantCulture)} }} fixedArgs)");
+        sb.AppendLine("                {");
+        for (var i = 0; i < parameters.Count; i++)
+        {
+            var parameter = parameters[i];
+            var offset = offsets[i].ToString(InvariantCulture);
+            if (IsBooleanType(parameter.Type))
+            {
+                sb.AppendLine($"                    var marker_{parameter.Name} = fixedArgs[{offset}];");
+                AppendStubBooleanRead(sb, parameter.Name, "                    ", readMarker: false);
+            }
+            else
+            {
+                sb.AppendLine($"                    arg_{parameter.Name} = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<{parameter.Type}>(in fixedArgs[{offset}]);");
+            }
+        }
+        sb.AppendLine("                }");
+        return true;
+    }
+
+    private static void AppendStubBooleanRead(StringBuilder sb, string name, string indent, bool readMarker)
+    {
+        var read = readMarker ? $"!reader.TryRead(out var marker_{name}) || " : "";
+        sb.AppendLine($"{indent}if ({read}marker_{name} is not (0 or 1)) throw RpcGeneratedCodecWire.DataLoss(\"Request Boolean marker is missing or non-canonical.\");");
+        sb.AppendLine($"{indent}arg_{name} = marker_{name} == 1;");
+    }
+
+    private static void AppendStubFixedReads(StringBuilder sb, List<RpcParameterModel> blittableParams, string indent)
+    {
+        foreach (var p in blittableParams)
+        {
+            var sizeToken = GetSizeToken(p.Type);
+            if (IsBooleanType(p.Type))
+            {
+                AppendStubBooleanRead(sb, p.Name, indent, readMarker: true);
+                continue;
+            }
+            sb.AppendLine($"{indent}if (reader.Remaining < {sizeToken}) throw RpcGeneratedCodecWire.DataLoss(\"Request fixed argument is truncated.\");");
+            sb.AppendLine($"{indent}if (reader.UnreadSpan.Length >= {sizeToken})");
+            sb.AppendLine($"{indent}{{");
+            sb.AppendLine($"{indent}    arg_{p.Name} = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<{p.Type}>(in System.Runtime.InteropServices.MemoryMarshal.GetReference(reader.UnreadSpan));");
+            sb.AppendLine($"{indent}}}");
+            sb.AppendLine($"{indent}else");
+            sb.AppendLine($"{indent}{{");
+            sb.AppendLine($"{indent}    Span<byte> tmp_{p.Name} = stackalloc byte[{sizeToken}];");
+            sb.AppendLine($"{indent}    if (!reader.TryCopyTo(tmp_{p.Name})) throw RpcGeneratedCodecWire.DataLoss(\"Request fixed argument is truncated.\");");
+            sb.AppendLine($"{indent}    arg_{p.Name} = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<{p.Type}>(in System.Runtime.InteropServices.MemoryMarshal.GetReference(tmp_{p.Name}));");
+            sb.AppendLine($"{indent}}}");
+            sb.AppendLine($"{indent}reader.Advance({sizeToken});");
         }
     }
 

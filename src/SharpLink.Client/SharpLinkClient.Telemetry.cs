@@ -31,36 +31,28 @@ internal sealed partial class SharpLinkClient
                     method, request, requestCodec, responseCodec, interceptors, control, cancellationToken,
                     CanPoolUnaryInterceptorChain<TRequest, TResponse>(control.Deadline, _runtimeContext.TimeProvider),
                     unaryLifetime);
-                // ObserveCallAsync below always consumes the inner result, even
+                // The observer below always consumes the inner result, even
                 // if it has already completed or the public caller abandons it.
             }
             else
             {
                 var attemptMetricIdentity = scope.HasActivity && detailMode == SharpLinkTelemetryDetailMode.Detailed &&
-                    control.TypedInterceptors is null && unaryLifetime is null ? metricIdentity : null;
+                    unaryLifetime is null ? metricIdentity : null;
                 invocation = InvokeConfiguredUnaryAsync(
                     method, request, requestCodec, responseCodec, control, cancellationToken, unaryLifetime,
                     metricIdentity: attemptMetricIdentity);
-                // Only the result type closes the pooled state machine. A collectible result
-                // must not enter the builder's thread-static cache (dotnet/runtime#134983).
-                // Reuse the existing observer for an enabled retry with no actual Activity.
-                // Do not fuse it with logical invocation release or bypass it on listener detach.
-                if (method.HasResponsePayload &&
-                    (!method.IsIdempotent ||
-                     (control.RetryGeneration is { Enabled: true } && !scope.HasActivity &&
-                      !ReferenceEquals(control.SiteForDispatch, PreparedBindingSite.Unprepared))) &&
-                    !typeof(TResponse).IsCollectible)
-                    return new(ObservePooledUnaryAsync(invocation, scope));
-
-                if (method.HasResponsePayload && method.IsIdempotent && scope.HasAllActivityData &&
-                    control.TypedInterceptors is null && unaryLifetime is null &&
-                    control.RetryGeneration is { Enabled: true } &&
-                    !ReferenceEquals(control.SiteForDispatch, PreparedBindingSite.Unprepared) &&
-                    !typeof(TResponse).IsCollectible)
-                {
-                    return new(ObservePooledUnaryAsync(invocation, scope), ConsumeObserverBeforeHandoff: true);
-                }
             }
+
+            if (!scope.HasActivity && !typeof(TResponse).IsCollectible)
+                return new(UnaryCompletionObserver<TResponse>.Observe(invocation, scope, this),
+                    LogicalOwnershipTransferred: true);
+
+            // Keep the Activity in its original execution context and consume its
+            // private observer even if the invocation finished during launch.
+            if (interceptors.Count == 0 && method.HasResponsePayload && scope.HasActivity &&
+                unaryLifetime is null && !typeof(TResponse).IsCollectible)
+                return new(ObservePooledUnaryAsync(invocation, scope), ConsumeObserverBeforeHandoff: true);
+
             return new(ObserveCallAsync(invocation, scope));
         }
         catch (Exception exception)
@@ -300,7 +292,13 @@ internal sealed partial class SharpLinkClient
             {
                 var move = Enumerator.MoveNextAsync();
                 if (!move.IsCompletedSuccessfully)
-                    return AwaitMoveNextAsync(move);
+                {
+                    // As in LogicalInvocationAsyncEnumerable, only pool a pending move.
+                    // The builder caches must not retain collectible response types.
+                    return move.IsCompleted || typeof(T).IsCollectible
+                        ? AwaitMoveNextAsync(move)
+                        : AwaitPooledMoveNextAsync(move);
+                }
                 var hasNext = move.Result;
                 if (!hasNext)
                     Complete();
@@ -337,6 +335,23 @@ internal sealed partial class SharpLinkClient
         }
 
         private async ValueTask<bool> AwaitMoveNextAsync(ValueTask<bool> move)
+        {
+            try
+            {
+                var hasNext = await move.ConfigureAwait(false);
+                if (!hasNext)
+                    Complete();
+                return hasNext;
+            }
+            catch (Exception exception)
+            {
+                Complete(exception);
+                throw;
+            }
+        }
+
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        private async ValueTask<bool> AwaitPooledMoveNextAsync(ValueTask<bool> move)
         {
             try
             {

@@ -208,11 +208,8 @@ internal sealed partial class SharpLinkClient
             var second = SelectRandom(endpoints.Length, excluded | (1UL << first), availableCount - 1);
             if (second < 0)
                 return first;
-            var firstState = endpoints[first];
-            var secondState = endpoints[second];
-            return EndpointSelectionKernel.CompareNormalizedLoad(
-                firstState.ActiveCallCount, firstState.ReadyConnections.Length,
-                secondState.ActiveCallCount, secondState.ReadyConnections.Length) <= 0 ? first : second;
+            return EndpointSelectionKernel.SelectByNormalizedLoad(
+                first, endpoints[first].ReadyConnections, second, endpoints[second].ReadyConnections);
         }
 
         private static int SelectRandom(int length, ulong excluded, int availableCount)
@@ -298,14 +295,7 @@ internal sealed partial class SharpLinkClient
 
         private int GetReadyConnectionCount() => ReadyConnections.Length;
 
-        private int GetActiveCallCount()
-        {
-            var connections = ReadyConnections;
-            var count = 0;
-            for (var index = 0; index < connections.Length; index++)
-                count += connections[index].ActiveCallCount;
-            return count;
-        }
+        private int GetActiveCallCount() => EndpointSelectionKernel.CountActiveCalls(ReadyConnections);
 
         public void PublishReadyConnections(ClientConnection[] connections)
         {

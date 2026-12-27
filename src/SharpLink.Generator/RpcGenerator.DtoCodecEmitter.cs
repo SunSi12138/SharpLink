@@ -5,7 +5,8 @@ public partial class RpcGenerator
     private static void AppendDtoCodec(
         StringBuilder sb,
         DtoCodecAnalysisModel model,
-        IReadOnlyDictionary<string, string> concreteCodecTypes)
+        IReadOnlyDictionary<string, string> concreteCodecTypes,
+        bool directReadItem)
     {
         var complexMembers = model.Members
             .Where(static member => member.Kind == GeneratedMemberKind.Complex)
@@ -69,6 +70,8 @@ public partial class RpcGenerator
         AppendDtoEncodedSizeMethod(sb, model, complexIndexes);
         sb.AppendLine();
         AppendDtoDeserializeMethod(sb, model, complexIndexes);
+        if (directReadItem)
+            AppendDtoCollectionItemReader(sb, model);
         AppendDtoFactory(sb, model);
         sb.AppendLine("}");
         sb.AppendLine();

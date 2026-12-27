@@ -141,14 +141,7 @@ internal sealed class StaticClientRuntimeEndpointState
 
     private int GetReadyConnectionCount() => ReadyConnections.Length;
 
-    private int GetActiveCallCount()
-    {
-        var connections = ReadyConnections;
-        var count = 0;
-        for (var index = 0; index < connections.Length; index++)
-            count += connections[index].ActiveCallCount;
-        return count;
-    }
+    private int GetActiveCallCount() => EndpointSelectionKernel.CountActiveCalls(ReadyConnections);
 }
 
 /// <summary>Represents an already-bound resolver-backed Client topology.</summary>

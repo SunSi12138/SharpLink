@@ -198,19 +198,20 @@ internal sealed partial class RpcSession
     internal bool TryEnqueuePreparedRequest(PreparedContractRoute route, IRpcByteBufferWriter writer,
         bool observeEmission, CancellationToken ct, IRequestEmissionFailureObserver? observer,
         out ValueTask emission, out Exception? rejection, bool useInputHeadReceipt = false,
-        IFrameFlushCompletion? directCompletion = null, bool deferQueueMeasurement = false)
+        IFrameFlushCompletion? directCompletion = null)
     {
         if (!route.TryEnter(this))
         {
-            RuntimeContext.Buffers.Return(writer);
             emission = default;
             rejection = new SharpLinkException(SharpLinkErrorCode.Unavailable, "This private binding is retired.");
+            try { RuntimeContext.Buffers.Return(writer); }
+            catch (Exception cleanup) { rejection = new AggregateException(rejection, cleanup); }
             return false;
         }
         try
         {
             return TryEnqueuePreparedFrame(writer, observeEmission, ct, observer, out emission, out rejection,
-                useInputHeadReceipt, directCompletion, deferQueueMeasurement);
+                useInputHeadReceipt, directCompletion);
         }
         finally { route.Leave(); }
     }

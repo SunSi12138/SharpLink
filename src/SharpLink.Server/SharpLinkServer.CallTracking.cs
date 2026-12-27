@@ -122,16 +122,16 @@ internal sealed partial class SharpLinkServer
         return false;
     }
 
-    private SharpLinkException ResolveExpiredDispatchError(ServerCallCancellationState? callState)
+    private static (SharpLinkErrorCode Code, ushort DetailCode, string Message) ResolveExpiredDispatchError(
+        ServerCallCancellationState? callState)
     {
         // A queued grant or decode can resume after another terminal already won.
         // Claim expiry at the same gate without sampling the clock a second time.
         if (callState is not null && !callState.TryCancel(ServerCallCancellationReason.DeadlineExceeded) &&
             callState.Reason != ServerCallCancellationReason.DeadlineExceeded)
-            return MapServerCancellationException(callState, callState.Deadline);
+            return ServerCallTerminationMapper.GetServerCancellationError(callState.Reason, deadlineExceeded: false);
 
-        return new SharpLinkException(
-            SharpLinkErrorCode.DeadlineExceeded,
+        return (SharpLinkErrorCode.DeadlineExceeded, SharpLinkErrorDetails.Unspecified,
             "Request deadline exceeded before dispatch.");
     }
 
@@ -141,6 +141,20 @@ internal sealed partial class SharpLinkServer
         => ServerCallTerminationMapper.CreateServerCancellationException(
             callState?.Reason,
             callState is null && IsDeadlineExceeded(deadline));
+
+    private ValueTask SendServerCancellationAsync(
+        RpcSession session,
+        long requestId,
+        ServerCallCancellationState? callState,
+        RpcDeadline deadline,
+        CancellationToken cancellationToken)
+    {
+        var error = ServerCallTerminationMapper.GetServerCancellationError(
+            callState?.Reason,
+            callState is null && IsDeadlineExceeded(deadline));
+        return session.SendRpcErrorWithBackpressureAsync(
+            requestId, error.Code, error.DetailCode, error.Message, cancellationToken);
+    }
 
     private static ValueTask TrySendModuleDrainError(
         ServerCallCancellationState? callState,
@@ -152,9 +166,9 @@ internal sealed partial class SharpLinkServer
         {
             return session.SendRpcErrorWithBackpressureAsync(
                 requestId,
-                new SharpLinkException(
-                    SharpLinkErrorCode.Unavailable,
-                    "RPC module is draining"),
+                SharpLinkErrorCode.Unavailable,
+                SharpLinkErrorDetails.Unspecified,
+                "RPC module is draining",
                 cancellationToken);
         }
 

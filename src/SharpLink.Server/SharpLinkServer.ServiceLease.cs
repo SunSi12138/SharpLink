@@ -7,6 +7,7 @@ internal sealed partial class SharpLinkServer
     private struct ServiceInvocationHandoff
     {
         internal SharpLinkTelemetry.CallScope DeferredMetrics;
+        internal Exception? SynchronousFailure;
         internal PendingServiceScope DeferredServiceScope;
         internal bool HasStaticCallScope;
         internal bool HasRuntimeCallScope;
@@ -53,7 +54,7 @@ internal sealed partial class SharpLinkServer
         try
         {
             invocation = InvokeServiceTrackedAsync(execute, lease.Service, session, generatedBridge,
-                requestId, arguments, output, cancellationToken, context, method, out _);
+                requestId, arguments, output, cancellationToken, context, method, out _, out _);
             if (invocation.IsCompleted)
             {
                 invocation.GetAwaiter().GetResult();
@@ -133,7 +134,7 @@ internal sealed partial class SharpLinkServer
                 output,
                 cancellationToken,
                 context,
-                method, out _);
+                method, out _, out _);
         }
 
         if (!inputDrain.IsEmpty)
@@ -142,7 +143,7 @@ internal sealed partial class SharpLinkServer
             try
             {
                 invocation = InvokeServiceTrackedAsync(execute, lease.Service, session, generatedBridge,
-                    requestId, arguments, output, cancellationToken, context, method, out _);
+                    requestId, arguments, output, cancellationToken, context, method, out _, out _);
             }
             catch (Exception exception)
             {
@@ -193,7 +194,7 @@ internal sealed partial class SharpLinkServer
         try
         {
             invocation = InvokeServiceTrackedAsync(execute, lease.Service, session, generatedBridge,
-                requestId, arguments, output, cancellationToken, context, method, out _);
+                requestId, arguments, output, cancellationToken, context, method, out _, out _);
         }
         catch (Exception exception)
         {

@@ -4,6 +4,29 @@ namespace SharpLink.Runtime;
 // isolated from the dispatcher's hot data and pooling paths.
 internal sealed partial class PooledAsyncStreamDispatcher<T>
 {
+    // Kept for clients compiled against the 3.0.0 Runtime friend assembly.
+    internal Func<ValueTask> CapturePhysicalLeaseClose()
+    {
+        var captured = CapturePhysicalLeaseGeneration();
+        return () => DisposeCapturedLeaseAsync(captured);
+    }
+
+    internal StreamPhysicalLease CapturePhysicalLease()
+        => new(this, CapturePhysicalLeaseGeneration());
+
+    ValueTask IStreamPhysicalLeaseOwner.DisposeCapturedLeaseAsync(long generation)
+        => DisposeCapturedLeaseAsync(generation);
+
+    internal long CapturePhysicalLeaseGeneration() => Volatile.Read(ref _leaseState);
+
+    internal ValueTask DisposeCapturedLeaseAsync(long captured)
+    {
+        var observed = Volatile.Read(ref _leaseState);
+        return IsSameLeaseGeneration(captured, observed)
+            ? DisposeObservedLeaseAsync(observed)
+            : ValueTask.CompletedTask;
+    }
+
     /// <inheritdoc />
     public void Complete(bool isError, string? errorMessage)
     {
@@ -65,7 +88,9 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
             // NotInParallel constraint key in the test engine. Interlocked.CompareExchange
             // with equal operands is a full-fence read that returns the latest value and
             // writes nothing, so it cannot observe the field before the state store commits.
-            Interlocked.CompareExchange(ref _terminalPublication, null, null)?.TrySetResult();
+            var waiters = Interlocked.CompareExchange(ref _terminalWaiters, null, null);
+            if (waiters is not null)
+                Interlocked.CompareExchange(ref waiters.Publication, null, null)?.TrySetResult();
         }
     }
 
@@ -87,11 +112,12 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
 
         InvokeTestHook(2);
 
-        var completion = Volatile.Read(ref _terminalPublication);
+        var waiters = GetTerminalWaiters();
+        var completion = Volatile.Read(ref waiters.Publication);
         if (completion is null)
         {
             var created = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            completion = Interlocked.CompareExchange(ref _terminalPublication, created, null) ?? created;
+            completion = Interlocked.CompareExchange(ref waiters.Publication, created, null) ?? created;
         }
 
         InvokeTestHook(3);
@@ -123,48 +149,234 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
         }
     }
 
-    void IStreamLocalAbortDispatcher.CompleteLocalAbort(Exception? exception)
+    long IStreamLocalAbortDispatcher.CapturePhysicalLeaseGeneration() => CapturePhysicalLeaseGeneration();
+
+    void IStreamLocalAbortDispatcher.AllowLateAbandonment(long generation)
     {
-        if (!TryAcquireDispatch(out var retentionLeaseState))
-            return;
+        // Only the original route may gain permission. Read it before checking
+        // the rental so a delayed old owner cannot authorize a new request.
+        var state = Volatile.Read(ref _dispatchState);
+        if (IsSameLeaseGeneration(generation, Volatile.Read(ref _leaseState)))
+            state?.AllowLateAbandonment();
+    }
 
-        // Snapshot receive-credit ownership before publishing the local terminal. A racing
-        // consumer DisposeAsync may participate in the one-shot retirement as soon as the
-        // terminal becomes visible, so it must never observe an uninitialized credit snapshot.
-        _localAbortBytesConsumed = _bytesConsumed;
-        _localAbortRequestId = _flowControlRequestId;
-        _localAbortStreamId = _flowControlStreamId;
-        if (!TryClaimLocalAbort(exception))
+    void IStreamLocalAbortDispatcher.CompleteLocalAbort(Exception? exception)
+        => TryCompleteLocalAbort(CapturePhysicalLeaseGeneration(), exception);
+
+    StreamLocalAbortResult IStreamLocalAbortDispatcher.TryCompleteLocalAbort(long generation, Exception? exception)
+        => TryCompleteLocalAbort(generation, exception);
+
+    private StreamLocalAbortResult TryCompleteLocalAbort(long generation, Exception? exception)
+    {
+        var observed = Volatile.Read(ref _leaseState);
+        if (!IsSameLeaseGeneration(generation, observed))
+            return StreamLocalAbortResult.ConsumerOwnsCancellation;
+        if (!TryAcquireObservedDispatch(observed))
+            return ReserveExistingTerminalCancellation(generation);
+
+        if (Volatile.Read(ref _consumerTerminal) != 0 || !TryClaimLocalAbort(exception))
         {
-            _localAbortBytesConsumed = null;
-            _localAbortRequestId = 0;
-            _localAbortStreamId = 0;
-            ReleaseDispatch(retentionLeaseState);
-            return;
+            try { return ReserveExistingTerminalCancellation(generation); }
+            finally { ReleaseDispatch(observed); }
         }
 
-        Volatile.Write(ref _localAbortRetentionLeaseState, retentionLeaseState);
-
-        // Pair with BindDispatchState's CAS. Either this abort sees the binding
-        // or the late binder sees _completed and closes before publishing.
-        var dispatchState = Interlocked.CompareExchange(ref _dispatchState, null, null);
-        if (dispatchState is null)
+        Volatile.Write(ref _localAbortRetentionLeaseState, observed);
+        try
         {
-            Signal();
-            return;
+            // Pair with BindDispatchState's CAS. Either this abort sees the binding
+            // or the late binder sees _completed and closes before publishing.
+            if (Interlocked.CompareExchange(ref _dispatchState, null, null) is null)
+            {
+                Signal();
+            }
+            else
+            {
+                lock (_dispatchStateGate)
+                {
+                    if (Volatile.Read(ref _dispatchState) is { } boundDispatchState)
+                        CloseFirstTerminalDispatchState(boundDispatchState);
+                    Signal();
+                }
+            }
+            return StreamLocalAbortResult.Claimed;
         }
+        catch
+        {
+            Interlocked.Exchange(ref _localAbortRetentionLeaseState, 0);
+            ReleaseDispatch(observed);
+            throw;
+        }
+    }
 
+    private StreamLocalAbortResult ReserveExistingTerminalCancellation(long generation)
+    {
+        // A receive failure retains its original error. Its Dispose can still
+        // report abandonment after the pending slot was taken.
+        // Read the non-reusable route before rechecking the rental generation.
+        var state = Volatile.Read(ref _dispatchState);
+        if (!IsSameLeaseGeneration(generation, Volatile.Read(ref _leaseState)) ||
+            state?.TryClaimCancellation() == false)
+            return StreamLocalAbortResult.ConsumerOwnsCancellation;
+        return StreamLocalAbortResult.ExistingTerminal;
+    }
+
+    private const int DeliveryClosed = 0b0100;
+    private const int DeliveryObserved = 0b1000;
+    private const int LocalAbortDrainsBuffer = 1;
+    private const int DisposalDrainsBuffer = 2;
+
+    // Allocate only for a terminal join or a discard that can be joined.
+    // Ordinary dispatchers retain a single reference for all three cases.
+    private sealed class TerminalWaiters
+    {
+        internal TaskCompletionSource? Publication;
+        internal TaskCompletionSource? Delivery;
+        internal Task<Exception?>? DisposalCredit;
+    }
+
+    private TerminalWaiters GetTerminalWaiters()
+    {
+        if (Volatile.Read(ref _terminalWaiters) is { } current)
+            return current;
+        var created = new TerminalWaiters();
+        return Interlocked.CompareExchange(ref _terminalWaiters, created, null) ?? created;
+    }
+
+    // Only a reader already publishing Current or its receive credit needs a join.
+    // A suspended move with no delivery must remain free to resume after disposal.
+    private Task? ObserveDelivery()
+    {
         lock (_dispatchStateGate)
         {
-            if (Volatile.Read(ref _dispatchState) is { } boundDispatchState)
-                CloseFirstTerminalDispatchState(boundDispatchState);
-            Signal();
+            while (true)
+            {
+                var state = Volatile.Read(ref _localAbortDeliveryState);
+                if ((state & LocalAbortDelivery) == 0)
+                    return null;
+                var waiters = GetTerminalWaiters();
+                if (waiters.Delivery is not null)
+                    return waiters.Delivery.Task;
+                if (Interlocked.CompareExchange(ref _localAbortDeliveryState,
+                        state | DeliveryObserved, state) == state)
+                {
+                    waiters.Delivery = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    return waiters.Delivery.Task;
+                }
+            }
         }
+    }
+
+    private void FinishObservedDelivery()
+    {
+        // Dispose can close a delivery just before installing its waiter. Clear
+        // both bits under the same gate so it will either join or see the release.
+        TaskCompletionSource? completion;
+        lock (_dispatchStateGate)
+        {
+            var waiters = Volatile.Read(ref _terminalWaiters);
+            completion = waiters?.Delivery;
+            if (waiters is not null)
+                waiters.Delivery = null;
+            Interlocked.And(ref _localAbortDeliveryState, ~(LocalAbortDelivery | DeliveryObserved));
+        }
+        completion?.SetResult();
+    }
+
+    private async ValueTask AwaitDeliveryAndFinishDisposeAsync(Task delivery, bool notifyConsumerAbandoned,
+        IStreamDispatchState? dispatchState, long disposingLeaseState)
+    {
+        await delivery.ConfigureAwait(false);
+        await FinishDisposeAsync(notifyConsumerAbandoned, dispatchState, disposingLeaseState).ConfigureAwait(false);
+    }
+
+    ValueTask IStreamLocalAbortDispatcher.JoinDisposalAsync(long generation)
+    {
+        var observed = Volatile.Read(ref _leaseState);
+        if (!IsSameLeaseGeneration(generation, observed))
+            return ValueTask.CompletedTask;
+        // Only a subsequent strong local stop reaches this point. After overflow
+        // alone the consumer may still read every item accepted before the error.
+        if (Volatile.Read(ref _consumerTerminal) == ConsumerTerminalLocalReceiveFailure &&
+            TryAcquireObservedDispatch(observed))
+            return RetireFailedReceiveAsync(observed);
+        if ((Volatile.Read(ref _localAbortDeliveryState) & LocalAbortDelivery) != 0 &&
+            TryAcquireObservedDispatch(observed))
+        {
+            try
+            {
+                if (ObserveDelivery() is { } delivery)
+                    return AwaitDeliveryAndJoinDisposalAsync(delivery, generation);
+            }
+            finally { ReleaseDispatch(observed); }
+        }
+        return JoinCurrentDisposalAsync(generation);
+    }
+
+    private async ValueTask RetireFailedReceiveAsync(long generation)
+    {
+        // On Cancel the peer releases all remaining send credit immediately. A
+        // second stream can then use the full connection window. Retire unread
+        // items before that Cancel, preserving both Current and the first error.
+        try
+        {
+            if ((Interlocked.Or(ref _localAbortDeliveryState, DeliveryClosed) & LocalAbortDelivery) != 0 &&
+                ObserveDelivery() is { } delivery)
+                await delivery.ConfigureAwait(false);
+            if (BeginLocalAbortRetirement() is { } pending &&
+                await pending.ConfigureAwait(false) is { } failure)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+        }
+        finally { ReleaseDispatch(generation); }
+        await JoinCurrentDisposalAsync(generation).ConfigureAwait(false);
+    }
+
+    private async ValueTask AwaitDeliveryAndJoinDisposalAsync(Task delivery, long generation)
+    {
+        await delivery.ConfigureAwait(false);
+        await JoinCurrentDisposalAsync(generation).ConfigureAwait(false);
+    }
+
+    private ValueTask JoinCurrentDisposalAsync(long generation)
+    {
+        var observed = Volatile.Read(ref _leaseState);
+        return IsSameLeaseGeneration(generation, observed) && GetLeaseStatus(observed) == LeaseDisposing
+            ? AwaitConcurrentDisposeAsync(observed)
+            : ValueTask.CompletedTask;
     }
 
     void IStreamLocalAbortDispatcher.RetireLocalAbortBuffer()
     {
-        DrainLocalAbortBuffer();
-        ReleaseLocalAbortRetention();
+        var generation = Volatile.Read(ref _localAbortRetentionLeaseState);
+        if (generation == 0)
+            return;
+        // Legacy clients use synchronous retirement. A concurrent disposal owns
+        // its own lifetime through the last credit callback.
+        if (Interlocked.CompareExchange(ref _localAbortRetentionLeaseState, 0, generation) != generation)
+            return;
+        try { _ = BeginLocalAbortRetirement(); }
+        finally { ReleaseDispatch(generation); }
+    }
+
+    private Task<Exception?>? BeginLocalAbortRetirement()
+    {
+        var owner = Interlocked.CompareExchange(ref _localAbortBufferRetired, LocalAbortDrainsBuffer, 0);
+        if (owner == 0)
+            DrainLocalAbortBuffer();
+        // The dispatch lease prevents reuse until this owner has joined disposal.
+        return owner == DisposalDrainsBuffer ? Volatile.Read(ref _terminalWaiters)!.DisposalCredit : null;
+    }
+
+    async ValueTask IStreamLocalAbortDispatcher.RetireLocalAbortBufferAsync(long generation)
+    {
+        if (generation == 0 ||
+            Interlocked.CompareExchange(ref _localAbortRetentionLeaseState, 0, generation) != generation)
+            return;
+        try
+        {
+            if (BeginLocalAbortRetirement() is { } pending &&
+                await pending.ConfigureAwait(false) is { } failure)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+        }
+        finally { ReleaseDispatch(generation); }
     }
 }

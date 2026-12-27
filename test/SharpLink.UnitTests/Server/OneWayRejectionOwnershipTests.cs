@@ -8,6 +8,146 @@ namespace SharpLink.UnitTests.Server;
 public partial class SharpLinkServerInvocationTests
 {
     [Test]
+    [Arguments(ProtocolV2FrameFlags.None, false)]
+    [Arguments(ProtocolV2FrameFlags.Cancellable, false)]
+    [Arguments(ProtocolV2FrameFlags.Cancellable, true)]
+    [Arguments(ProtocolV2FrameFlags.Compressed, false)]
+    [Arguments(ProtocolV2FrameFlags.Compressed, true)]
+    public async Task OneWayContextFailureReleasesActiveDispatch(ProtocolV2FrameFlags flags, bool queue)
+    {
+        var output = new Pipe();
+        var failure = new IOException("transport endpoint unavailable");
+        var armed = false;
+        var mapper = new ThrowingMapper();
+        using var logs = new CaptureLoggerFactory();
+        var stub = new AdmissionProbeStub(oneWay: true);
+        stub.Holder.Complete();
+        var provider = flags == ProtocolV2FrameFlags.Compressed ? new TerminalLoopCompressionProvider() : null;
+        await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024,
+            loggerFactory: logs, mapper: mapper, compression: provider,
+            interceptedEndpoint: () => armed ? throw failure : null);
+        harness.Server.UpdateCallCapacity(1, 1);
+        var program = queue || provider is not null ? EnableQueuedOneWayAdmission(harness) : null;
+        using var holder = queue ? program!.Controller.GlobalConcurrencyStateForTests!.AttemptAcquire(1) : null;
+        var timeout = TimeSpan.FromSeconds(5);
+        var payload = new byte[ProtocolV2Constants.RequestPrefixBytes + (provider is null ? 0 : sizeof(uint) + 1)];
+        if (provider is not null)
+            BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(ProtocolV2Constants.RequestPrefixBytes), 64);
+        armed = true;
+        try
+        {
+            var pending = harness.DispatchPreparedPayload(1, payload, flags | ProtocolV2FrameFlags.OneWay);
+            if (queue)
+            {
+                Ensure(!pending.IsCompleted && program!.Controller.QueuedCalls == 1,
+                    "the endpoint must fail after the queued grant");
+                holder!.Dispose();
+            }
+            await pending.WaitAsync(timeout);
+        }
+        finally { armed = false; }
+
+        Ensure(stub.Invocations == 0 && mapper.Calls == 0 && logs.OneWayFailure is null &&
+               logs.ErrorEntries.Count(entry => ReferenceEquals(entry.Exception, failure)) == 1,
+            "the observer must see the original setup failure once without service exception mapping");
+        Ensure(harness.GlobalActiveCalls == 0 && harness.Connection.ActiveCalls == 0 &&
+               harness.Connection.CallCancellations.Count == 0 && harness.Connection.PreparedBindings.Snapshot().Users == 0,
+            "context failure must retire the active permit, tracked call and binding");
+        if (program is not null)
+        {
+            EnsureFailedDispatchReleased(harness, logs, failure);
+            Ensure(program.Controller.QueuedCalls == 0 && program.Controller.QueuedBytes == 0,
+                "context failure must release queued admission accounting");
+        }
+        if (provider is not null)
+            Ensure(provider.DecompressCount == 1 && provider.DecodedOwner is { } owner &&
+                   harness.Session.RuntimeContext.Buffers.CountRetainedCopiesForTests(owner) == 1 &&
+                   harness.Server.RetainedCompressedBytesForDiagnostics == 0 &&
+                   harness.Server.ActiveDecodeCountForDiagnostics == 0 && harness.Server.DecodedBytesInFlightForDiagnostics == 0,
+                "the decoded payload and byte permits must be returned exactly once");
+        await harness.Dispatch(2, ProtocolV2FrameFlags.OneWay).AsTask().WaitAsync(timeout);
+        Ensure(stub.Invocations == 1 && stub.Holder.Consumptions == 1 && harness.GlobalActiveCalls == 0,
+            "the next OneWay call must reuse the only dispatch slot on the same connection");
+        await harness.Session.FlushSendQueueAsync().AsTask().WaitAsync(timeout);
+        Ensure(!output.Reader.TryRead(out _), "neither OneWay call may send an acknowledgement or error");
+        await output.Reader.CompleteAsync();
+    }
+
+    [Test]
+    public async Task DirectOneWayContextProtocolViolationStillClosesConnection()
+    {
+        var output = new Pipe();
+        var failure = new SharpLinkException(SharpLinkErrorCode.ProtocolViolation, "endpoint protocol failure");
+        var armed = false;
+        var stub = new AdmissionProbeStub(oneWay: true);
+        await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024,
+            interceptedEndpoint: () => armed ? throw failure : null);
+        var writer = new ReservationWriter(fail: true);
+        harness.Server.EnableAdmissionControl(options => options.UsePartition(_ =>
+        {
+            Ensure(harness.Connection.CallCancellations.TryGetValue(1, out var state), "expected a tracked request");
+            state.AttachPayloadOwner(harness.Session.RuntimeContext.Buffers, writer);
+            return "test";
+        }, partition => partition.UseConcurrency(1)));
+        armed = true;
+        try { await harness.Dispatch(1, ProtocolV2FrameFlags.OneWay).AsTask().WaitAsync(TimeSpan.FromSeconds(5)); }
+        finally { armed = false; }
+
+        Ensure(harness.Connection.LifecycleState == ServerConnectionLifecycleState.Closed && writer.Returns == 1 &&
+               stub.Invocations == 0 && harness.Connection.CallCancellations.Count == 0 &&
+               harness.GlobalActiveCalls == 0 && harness.Connection.ActiveCalls == 0,
+            "a secondary cleanup failure must not hide the original direct protocol violation");
+        await output.Reader.CompleteAsync();
+    }
+
+    [Test]
+    [Arguments(false, false)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task OneWayContextFailureDrainsInputUntilPeerCompletion(bool queue, bool earlyCompletion)
+    {
+        var output = new Pipe();
+        var failure = new IOException("transport endpoint unavailable");
+        var armed = false;
+        using var logs = new CaptureLoggerFactory();
+        var stub = new AdmissionProbeStub(oneWay: true, hasInput: true);
+        await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024,
+            loggerFactory: logs, interceptedEndpoint: () => armed ? throw failure : null);
+        var program = EnableQueuedOneWayAdmission(harness);
+        var streams = harness.Session.StreamManager;
+        using var holder = queue ? program.Controller.GlobalConcurrencyStateForTests!.AttemptAcquire(1) : null;
+        armed = true;
+        try
+        {
+            var pending = harness.DispatchOneWayInput(1);
+            if (queue)
+            {
+                Ensure(!pending.IsCompleted && program.Controller.QueuedCalls == 1 && streams.ActiveStreamCount == 1,
+                    "the queued OneWay input must have a pre-admission route");
+                await streams.DispatchChunkAsync(1, 1, new ReadOnlySequence<byte>(new byte[sizeof(int)]));
+                Ensure(harness.Server.PreAdmissionStreamBytesForDiagnostics == sizeof(int),
+                    "the queued input must retain the buffered chunk before dispatch");
+                if (earlyCompletion)
+                    streams.CompletePeerStream(1, 1, null);
+                holder!.Dispose();
+            }
+            await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally { armed = false; }
+
+        EnsureFailedDispatchReleased(harness, logs, failure);
+        Ensure(stub.Invocations == 0 && program.Kernel.WaitForQueueCleanupAsync().IsCompletedSuccessfully &&
+               harness.Server.PreAdmissionStreamBytesForDiagnostics == 0,
+            "context failure must release queued input and its buffered bytes");
+        // A synchronous throw after cleanup would re-enter pre-transfer rejection
+        // and install a second discard route for an already completed input.
+        Ensure(streams.TryCompleteTerminalStream(1, 1, null) == !earlyCompletion &&
+               !streams.TryCompleteTerminalStream(1, 1, null) && streams.ActiveStreamCount == 0,
+            "the discard route must retire exactly once at peer completion");
+        await output.Reader.CompleteAsync();
+    }
+
+    [Test]
     [Arguments(false, SharpLinkErrorCode.DataLoss)]
     [Arguments(false, SharpLinkErrorCode.Internal)]
     [Arguments(true, SharpLinkErrorCode.DataLoss)]
@@ -20,7 +160,8 @@ public partial class SharpLinkServerInvocationTests
         var provider = new TerminalLoopCompressionProvider { FailDecode = true };
         if (expected == SharpLinkErrorCode.Internal)
             provider.BeforeOutput = () => throw new InvalidOperationException("provider failed");
-        var stub = new OneWayRejectionStub();
+        var stub = new AdmissionProbeStub(oneWay: true);
+        stub.Holder.Complete();
         await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024,
             loggerFactory: logs, compression: provider);
         var program = EnableQueuedOneWayAdmission(harness);
@@ -52,7 +193,7 @@ public partial class SharpLinkServerInvocationTests
                limiter.ActiveCount == 0 && program.ActiveUses == 0 && program.DuplicateReleaseAttempts == 0,
             "decoder rejection must release the permit, payload, call, binding and admission grant");
         await harness.Dispatch(2, flags).AsTask().WaitAsync(timeout);
-        Ensure(stub.Invocations == 1 && harness.GlobalActiveCalls == 0,
+        Ensure(stub.Invocations == 1 && stub.Holder.Consumptions == 1 && harness.GlobalActiveCalls == 0,
             "the same connection must dispatch another call after the failed decoder");
         await output.Reader.CompleteAsync();
     }
@@ -86,7 +227,7 @@ public partial class SharpLinkServerInvocationTests
                 throw failure;
             }
         };
-        var stub = new OneWayRejectionStub();
+        var stub = new AdmissionProbeStub(oneWay: true);
         await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024, loggerFactory: logs);
         harness.Server.UpdateCallCapacity(1, 1);
         var program = EnableQueuedOneWayAdmission(harness);
@@ -126,64 +267,40 @@ public partial class SharpLinkServerInvocationTests
     [Test]
     public async Task ImmediateOneWayMalformedCompressedEnvelopeStillClosesConnection()
     {
+        await AssertMalformedOneWayClosesConnection(failCleanup: false);
+        await AssertMalformedOneWayClosesConnection(failCleanup: true);
+    }
+
+    private static async Task AssertMalformedOneWayClosesConnection(bool failCleanup)
+    {
         var output = new Pipe();
-        var stub = new OneWayRejectionStub();
+        var stub = new AdmissionProbeStub(oneWay: true);
         await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024);
         var writer = new ReservationWriter(fail: true);
-        harness.Server.EnableAdmissionControl(options => options.UsePartition(_ =>
+        if (failCleanup)
         {
-            Ensure(harness.Connection.CallCancellations.TryGetValue(1, out var state),
-                "the admission selector must see the tracked request");
-            state.AttachPayloadOwner(harness.Session.RuntimeContext.Buffers, writer);
-            return "test";
-        }, partition => partition.UseConcurrency(1)));
-        var program = harness.Server.CurrentAdmissionProgramForTests!;
+            harness.Server.EnableAdmissionControl(options => options.UsePartition(_ =>
+            {
+                Ensure(harness.Connection.CallCancellations.TryGetValue(1, out var state),
+                    "the admission selector must see the tracked request");
+                state.AttachPayloadOwner(harness.Session.RuntimeContext.Buffers, writer);
+                return "test";
+            }, partition => partition.UseConcurrency(1)));
+        }
         // The fixture supplies only the routing prefix, without the original length.
         await harness.Dispatch(1, ProtocolV2FrameFlags.OneWay | ProtocolV2FrameFlags.Compressed)
             .AsTask().WaitAsync(TimeSpan.FromSeconds(5));
-        Ensure(writer.Returns == 1 && program.ActiveUses == 0 && program.Controller.ActivePermits == 0,
-            "a secondary writer failure must not mask the original protocol violation");
+        if (failCleanup)
+        {
+            var program = harness.Server.CurrentAdmissionProgramForTests!;
+            Ensure(writer.Returns == 1 && program.ActiveUses == 0 && program.Controller.ActivePermits == 0,
+                "a secondary writer failure must not mask the original protocol violation");
+        }
         Ensure(harness.Connection.LifecycleState == ServerConnectionLifecycleState.Closed &&
                harness.Connection.CallCancellations.Count == 0 && harness.GlobalActiveCalls == 0 &&
                harness.Connection.ActiveCalls == 0 && harness.Server.ActiveDecodeCountForDiagnostics == 0 &&
                stub.Invocations == 0,
             "the synchronous protocol violation must reach the connection-close boundary after cleanup");
-        await output.Reader.CompleteAsync();
-    }
-
-    [Test]
-    [Arguments(false)]
-    [Arguments(true)]
-    public async Task SynchronousOneWayServiceAndLoggerFailureRetireAllOwners(bool queue)
-    {
-        var output = new Pipe();
-        var failure = new InvalidOperationException("service logger failed");
-        using var logs = new CaptureLoggerFactory { OneWayLogFailure = failure };
-        var stub = new OneWayRejectionStub(failFirst: true);
-        await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024, loggerFactory: logs);
-        var program = EnableQueuedOneWayAdmission(harness);
-        var controller = program.Controller;
-        var limiter = controller.GlobalConcurrencyStateForTests!;
-        using var holder = queue ? limiter.AttemptAcquire(1) : null;
-        const ProtocolV2FrameFlags flags = ProtocolV2FrameFlags.OneWay | ProtocolV2FrameFlags.Cancellable;
-        var pending = harness.Dispatch(1, flags);
-        if (queue)
-        {
-            Ensure(!pending.IsCompleted && controller.QueuedCalls == 1 && limiter.WaitingCount == 1,
-                "the queued request must wait for a real admission grant");
-            holder!.Dispose();
-        }
-        var timeout = TimeSpan.FromSeconds(5);
-        await pending.AsTask().WaitAsync(timeout);
-        Ensure(stub.Invocations == 1 && logs.ErrorEntries.Count(entry => ReferenceEquals(entry.Exception, failure)) == 1 &&
-               harness.GlobalActiveCalls == 0 && harness.Connection.ActiveCalls == 0 &&
-               harness.Connection.CallCancellations.Count == 0 && harness.Connection.PreparedBindings.Snapshot().Users == 0 &&
-               controller.ActivePermits == 0 && controller.QueuedCalls == 0 && controller.QueuedBytes == 0 &&
-               limiter.ActiveCount == 0 && program.ActiveUses == 0 && program.DuplicateReleaseAttempts == 0,
-            "a synchronous service failure must release all owners even when its logger throws");
-        await harness.Dispatch(2, flags).AsTask().WaitAsync(timeout);
-        Ensure(stub.Invocations == 2 && harness.GlobalActiveCalls == 0 && program.ActiveUses == 0,
-            "the next request must still dispatch");
         await output.Reader.CompleteAsync();
     }
 
@@ -200,7 +317,7 @@ public partial class SharpLinkServerInvocationTests
             OneWayLogFailure = failure,
             OnResourceExhausted = () => throw failure
         };
-        var stub = new OneWayRejectionStub(hasInput: selectorFails);
+        var stub = new AdmissionProbeStub(oneWay: true, hasInput: selectorFails);
         await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024, loggerFactory: logs);
         harness.Server.EnableAdmissionControl(options =>
         {
@@ -230,31 +347,6 @@ public partial class SharpLinkServerInvocationTests
         await output.Reader.CompleteAsync();
     }
 
-    private sealed class OneWayRejectionStub(bool failFirst = false, bool hasInput = false) : IRpcStub
-    {
-        public long InterfaceHash => 802;
-        internal int Invocations { get; private set; }
-
-        public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
-        {
-            method = methodId == 1
-                ? new(new RpcMethodDescriptor(InterfaceHash, methodId, RpcMethodKind.OneWay,
-                    false, hasInput, false, null, ClientStreamCount: hasInput ? 1 : 0)
-                { SupportsCancellation = true }, Execute)
-                : default;
-            return methodId == 1;
-        }
-
-        private ValueTask Execute(object service, IRpcGeneratedServerBridge bridge, in RpcMethodDescriptor method,
-            long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output,
-            CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)
-        {
-            if (++Invocations == 1 && failFirst)
-                throw new InvalidOperationException("synchronous service failure");
-            return ValueTask.CompletedTask;
-        }
-    }
-
     private static AdmissionProgram EnableQueuedOneWayAdmission(ServerDispatchHarness harness)
     {
         harness.Server.EnableAdmissionControl(options =>
@@ -266,26 +358,5 @@ public partial class SharpLinkServerInvocationTests
             options.MaxQueueDelay = TimeSpan.FromSeconds(30);
         });
         return harness.Server.CurrentAdmissionProgramForTests!;
-    }
-
-    private sealed class ReservationWriter(bool fail) : IRpcByteBufferWriter
-    {
-        internal Exception Failure { get; } = new InvalidOperationException("reservation writer failed");
-        internal int Returns { get; private set; }
-        public int WrittenCount => 0;
-        public ReadOnlyMemory<byte> WrittenMemory => default;
-        public Span<byte> WrittenSpan => default;
-        public int Capacity => 0;
-        public void Advance(int count) => throw new NotSupportedException();
-        public Memory<byte> GetMemory(int sizeHint = 0) => throw new NotSupportedException();
-        public Span<byte> GetSpan(int sizeHint = 0) => throw new NotSupportedException();
-        public void Clear() => throw new NotSupportedException();
-
-        public void Dispose()
-        {
-            Returns++;
-            if (fail)
-                throw Failure;
-        }
     }
 }

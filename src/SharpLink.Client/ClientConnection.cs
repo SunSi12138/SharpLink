@@ -8,7 +8,7 @@ internal enum ClientConnectionState : byte
 }
 
 /// <summary>Owns all mutable call state associated with one physical RPC session.</summary>
-internal sealed class ClientConnection :
+internal sealed partial class ClientConnection :
     IPendingCallOwner,
     IRpcClientStreamSink,
     IStreamConsumerDeliveryGate,
@@ -418,8 +418,15 @@ internal sealed class ClientConnection :
         IRpcCodec<T> codec,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(stream);
-        ArgumentNullException.ThrowIfNull(codec);
+        if (stream is null || codec is null)
+        {
+            // Older writers can discover a missing input after publishing the Request.
+            // Their join may be waiting on another producer that needs this cancellation.
+            var failure = new ArgumentNullException(stream is null ? nameof(stream) : nameof(codec));
+            if (PendingCalls.TryGetProducerDeadline(requestId, out _))
+                PendingCalls.TryComplete(requestId, PendingCallCompletionReason.InvalidClientInput, failure);
+            throw failure;
+        }
         cancellationToken.ThrowIfCancellationRequested();
         if (!PendingCalls.TryGetProducerDeadline(requestId, streamId, out var deadline, out var poolPendingSizedCredit))
             throw new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "The owning RPC call is no longer active.");
@@ -432,92 +439,63 @@ internal sealed class ClientConnection :
             var sizedCreditMode = RpcSession.ClientSizedCreditMode<T>.ForSerialGeneratedProducer(
                 poolPendingSizedCredit && exactSizeCodec is not null);
 
-            // Enumerator disposal belongs to production, not to cleanup after
-            // the successful wire terminal. A peer can answer as soon as it
-            // receives clean EOF; disposal failure must reach the error path
-            // before that frame is committed.
+            // Disposal belongs to production. The peer can answer as soon as it
+            // receives clean EOF, so finish disposal before committing that frame.
             await using (var enumerator = stream.GetAsyncEnumerator(cancellationToken))
             {
-                while (true)
+                while (!cancellationToken.IsCancellationRequested)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
                     if (!PendingCalls.TryAcceptProducerProgress(requestId, deadline))
                         throw new SharpLinkException(
                             SharpLinkErrorCode.DeadlineExceeded,
                             "RPC deadline exceeded during client stream production.");
-
-                    if (!await enumerator.MoveNextAsync().ConfigureAwait(false))
+                    if (!await enumerator.MoveNextAsync().ConfigureAwait(false) || cancellationToken.IsCancellationRequested)
                         break;
 
                     await Session.SendClientStreamChunkAsync(
                         requestId, streamId, enumerator.Current, codec, exactSizeCodec,
-                        deadline, _timeProvider, cancellationToken, sizedCreditMode).ConfigureAwait(false);
+                        deadline, _timeProvider, cancellationToken, sizedCreditMode,
+                        returnOnCancel: true).ConfigureAwait(false);
                 }
             }
 
-            // Disposal may itself suspend across the original deadline or
-            // another terminal claim. Recheck before publishing clean EOF.
+            // A credit wait can report cancellation without throwing. Notify the
+            // producer once, after disposal, and retain its cancellation as the terminal.
             cancellationToken.ThrowIfCancellationRequested();
             if (!PendingCalls.TryAcceptProducerProgress(requestId, deadline))
                 throw new SharpLinkException(
                     SharpLinkErrorCode.DeadlineExceeded,
                     "RPC deadline exceeded before client stream completion.");
-            Session.SendClientStreamComplete(
-                requestId,
-                streamId,
-                deadline,
-                _timeProvider,
-                cancellationToken);
+            Session.SendClientStreamComplete(requestId, streamId, deadline, _timeProvider, cancellationToken);
         }
         catch (Exception exception)
         {
+            // The same protocol error must reach local credit waiters even
+            // when publishing StreamComplete is no longer possible.
+            var protocolError = exception as SharpLinkException ?? new SharpLinkException(
+                SharpLinkErrorCode.Internal, "Internal client stream error.", exception);
+            var notified = false;
             try
             {
-                var protocolError = exception as SharpLinkException ?? new SharpLinkException(
-                    SharpLinkErrorCode.Internal,
-                    "Internal client stream error.",
-                    exception);
-                Session.SendClientStreamError(
-                    requestId,
-                    streamId,
-                    protocolError,
-                    deadline,
-                    _timeProvider,
-                    cancellationToken);
+                if (!cancellationToken.IsCancellationRequested && Session.IsConnected &&
+                    PendingCalls.Contains(requestId) && !deadline.IsExpired(_timeProvider))
+                {
+                    Session.SendClientStreamError(requestId, streamId, protocolError, deadline, _timeProvider, cancellationToken);
+                    notified = true;
+                }
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            catch
             {
+                // A secondary notification failure, including a custom clock
+                // throwing during arbitration, must not replace the producer fault.
             }
-            catch (SharpLinkException sendException) when (sendException.Code is
-                SharpLinkErrorCode.DeadlineExceeded or
-                SharpLinkErrorCode.ConnectionClosed or
-                SharpLinkErrorCode.ResourceExhausted or
-                SharpLinkErrorCode.Unavailable)
+            finally
             {
+                if (!notified)
+                    Session.CompleteSendStream(requestId, streamId, protocolError);
             }
             throw;
         }
-    }
-
-    public ValueTask OnConsumerAbandonedAsync(
-        long requestId,
-        IStreamDispatchState? dispatchState)
-    {
-        if (PendingCalls.TryComplete(requestId, PendingCallCompletionReason.ConsumerAbandoned))
-            return ValueTask.CompletedTask;
-
-        Session.StreamManager.Unregister(requestId, 0);
-        if (dispatchState is null || dispatchState.IsDetached)
-        {
-            if (Session.IsConnected)
-                TrySendCancel(requestId, ProtocolV2CancelReason.ConsumerAbandoned);
-            return ValueTask.CompletedTask;
-        }
-
-        if (!Session.IsConnected)
-            return ValueTask.CompletedTask;
-
-        return AwaitRemoteCompletionAndSendCancelAsync(requestId, dispatchState);
     }
 
     void IPendingCallOwner.OnPendingCallRegistered()
@@ -525,141 +503,49 @@ internal sealed class ClientConnection :
         ReleaseCallAdmissionReservation();
     }
 
+    StreamLocalAbortResult IPendingCallOwner.OnDuplexLocalAbort(
+        IStreamLocalAbortDispatcher dispatcher, long generation, Exception? exception)
+    {
+        try { return dispatcher.TryCompleteLocalAbort(generation, exception); }
+        catch (Exception failure)
+        {
+            FailStreamCleanup(failure);
+            return StreamLocalAbortResult.ConsumerOwnsCancellation;
+        }
+    }
+
+    private void FailStreamCleanup(Exception exception)
+    {
+        try { Fail(exception); }
+        finally { _client.HandleConnectionFatalFailure(this, exception); }
+    }
+
     void IPendingCallOwner.OnPendingCallCompleted(in PendingCallCompletion completion)
     {
-        var shouldSendCancel = completion.Reason is
-            PendingCallCompletionReason.UserCancellation or
-            PendingCallCompletionReason.DeadlineExceeded or
-            PendingCallCompletionReason.ConsumerAbandoned;
-        // Local cleanup follows shouldSendCancel - a dispatcher must be torn down even when the
-        // Request never reached the peer. Only the transport cancel is gated on publication: a
-        // cancel for a Request the peer never received is discarded by it, and emitting one would
-        // also let the cancel overtake a Request this connection is still serializing.
-        var shouldNotifyPeer = shouldSendCancel && completion.RequestPublished;
-
-        if (completion.Kind is PendingCallKind.ServerStreaming or PendingCallKind.DuplexStreaming)
-        {
-            if (completion.Reason == PendingCallCompletionReason.ConsumerAbandoned)
-            {
-                Session.StreamManager.Unregister(completion.RequestId, 0);
-                completion.Dispatcher?.Complete(completion.Exception);
-            }
-            else if (shouldSendCancel)
-            {
-                var localAbort = completion.Dispatcher as IStreamLocalAbortDispatcher;
-                ValueTask drain;
-                try
-                {
-                    localAbort?.CompleteLocalAbort(completion.Exception);
-                    drain = Session.StreamManager.CompleteStreamAfterDispatchesAsync(
-                        completion.RequestId,
-                        0,
-                        completion.Exception);
-                    if (drain.IsCompletedSuccessfully)
-                        localAbort?.RetireLocalAbortBuffer();
-                }
-                catch (Exception exception)
-                {
-                    try
-                    {
-                        Fail(exception);
-                    }
-                    finally
-                    {
-                        _client.HandleConnectionFatalFailure(this, exception);
-                    }
-                    return;
-                }
-                if (!drain.IsCompletedSuccessfully)
-                {
-                    Interlocked.Increment(ref _auxiliaryActiveCallCount);
-                    try
-                    {
-                        _client.TrackFrameworkTask(
-                            FinishCancellationAfterDispatchesAsync(
-                                drain,
-                                completion.RequestId,
-                                GetCancelReason(completion.Reason),
-                                shouldNotifyPeer,
-                                localAbort),
-                            "CancellationDispatchCleanup");
-                    }
-                    catch
-                    {
-                        ReleaseAuxiliaryActiveCall();
-                        throw;
-                    }
-                    return;
-                }
-            }
-            else
-            {
-                Session.StreamManager.CompleteStream(
-                    completion.RequestId,
-                    0,
-                    completion.Exception);
-            }
-        }
-
-        if (shouldNotifyPeer)
+        if (completion.RequestPublished && ShouldSendCancel(in completion))
             TrySendCancel(completion.RequestId, GetCancelReason(completion.Reason));
     }
 
+    private static bool ShouldSendCancel(in PendingCallCompletion completion)
+        => completion.Reason is
+            PendingCallCompletionReason.UserCancellation or
+            PendingCallCompletionReason.DeadlineExceeded or
+            PendingCallCompletionReason.StreamDecodeFailure or
+            PendingCallCompletionReason.ConsumerAbandoned ||
+            // OneWay already sends a failure tail for each input on physical writer exit.
+            (completion.Reason == PendingCallCompletionReason.InvalidClientInput &&
+                completion.Kind != PendingCallKind.OneWayClientStreaming);
+
     void IPendingCallOwner.OnProducerCancellationCallbackFailed(Exception exception)
         => _client.ReportProducerCancellationCallbackFailure(exception);
+
+    void IPendingCallOwner.OnDeadlineCompletionFailed(Exception exception)
+        => _client.ReportDeadlineCompletionFailure(exception);
 
     void IPendingCallOwner.OnPendingCallCapacityIdle()
     {
         _client.TryAdvancePlannedSessionRefreshRetirement(this);
         _client.RetireDrainingConnectionIfIdle(this);
-    }
-
-    private async Task FinishCancellationAfterDispatchesAsync(
-        ValueTask drain,
-        long requestId,
-        ProtocolV2CancelReason reason,
-        bool notifyPeer,
-        IStreamLocalAbortDispatcher? localAbort)
-    {
-        try
-        {
-            await drain.ConfigureAwait(false);
-            localAbort?.RetireLocalAbortBuffer();
-            if (notifyPeer)
-                TrySendCancel(requestId, reason);
-        }
-        catch (Exception exception)
-        {
-            try
-            {
-                Fail(exception);
-            }
-            finally
-            {
-                _client.HandleConnectionFatalFailure(this, exception);
-            }
-        }
-        finally
-        {
-            ReleaseAuxiliaryActiveCall();
-        }
-    }
-
-    private async ValueTask AwaitRemoteCompletionAndSendCancelAsync(
-        long requestId,
-        IStreamDispatchState dispatchState)
-    {
-        try
-        {
-            await dispatchState.WaitForDetachedAsync(Session.LifetimeToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (!Session.IsConnected)
-        {
-            return;
-        }
-
-        if (Session.IsConnected)
-            TrySendCancel(requestId, ProtocolV2CancelReason.ConsumerAbandoned);
     }
 
     public async ValueTask DisposeAsync()
@@ -711,7 +597,9 @@ internal sealed class ClientConnection :
         {
             PendingCallCompletionReason.UserCancellation => ProtocolV2CancelReason.UserCancellation,
             PendingCallCompletionReason.DeadlineExceeded => ProtocolV2CancelReason.DeadlineExceeded,
-            PendingCallCompletionReason.ConsumerAbandoned => ProtocolV2CancelReason.ConsumerAbandoned,
+            PendingCallCompletionReason.ConsumerAbandoned or
+            PendingCallCompletionReason.StreamDecodeFailure or
+            PendingCallCompletionReason.InvalidClientInput => ProtocolV2CancelReason.ConsumerAbandoned,
             _ => throw new ArgumentOutOfRangeException(nameof(reason), reason, null)
         };
 
@@ -744,6 +632,9 @@ internal sealed partial class SharpLinkClient
 {
     internal void ReportConnectionCancellationCallbackFailure(Exception exception)
         => _logger.LogError(exception, "SharpLink connection cancellation callback failed during teardown.");
+
+    internal void ReportDeadlineCompletionFailure(Exception exception)
+        => _logger.LogError(exception, "SharpLink pending request completion failed during deadline processing.");
 
     internal void ReportProducerCancellationCallbackFailure(Exception exception)
         => _logger.LogError(exception, "SharpLink client-stream producer cancellation callback failed during teardown.");

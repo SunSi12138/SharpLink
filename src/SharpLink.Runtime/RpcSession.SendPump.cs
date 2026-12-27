@@ -28,7 +28,7 @@ internal sealed partial class RpcSession
         private readonly TimeProvider _timeProvider;
         private readonly CancellationToken _sessionCancellation;
         private readonly Action<IRpcByteBufferWriter> _returnBuffer;
-        private readonly Action<Exception> _onTransportFaulted;
+        private readonly RpcSession _session;
         private readonly Channel<OwnedFrame> _progressQueue;
         private readonly Channel<OwnedFrame> _normalQueue;
         private long _publishedWindowUpdates;
@@ -52,6 +52,9 @@ internal sealed partial class RpcSession
         internal bool IsStopRequested => Volatile.Read(ref _stopped) != 0;
         internal bool HasPendingIdleWait => _wakeup.HasPendingIdleWait;
 
+        // Without a progress reserve, an empty queue admits one oversized frame.
+        internal int MaxNormalFrameBytes => _normalQueueLimit == _maxQueuedBytes ? int.MaxValue : _normalQueueLimit;
+
         public SendPump(
             PipeWriter output,
             bool namedPipe,
@@ -60,7 +63,7 @@ internal sealed partial class RpcSession
             TimeProvider timeProvider,
             CancellationToken sessionCancellation,
             Action<IRpcByteBufferWriter> returnBuffer,
-            Action<Exception> onTransportFaulted)
+            RpcSession session)
         {
             ArgumentNullException.ThrowIfNull(output);
             ArgumentNullException.ThrowIfNull(flushPolicyState);
@@ -72,7 +75,7 @@ internal sealed partial class RpcSession
             _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
             _sessionCancellation = sessionCancellation;
             _returnBuffer = returnBuffer ?? throw new ArgumentNullException(nameof(returnBuffer));
-            _onTransportFaulted = onTransportFaulted ?? throw new ArgumentNullException(nameof(onTransportFaulted));
+            _session = session ?? throw new ArgumentNullException(nameof(session));
             _flushPolicyChanged = _wakeup.Signal;
             _flushPolicyState.RegisterChanged(_flushPolicyChanged);
 
@@ -134,48 +137,45 @@ internal sealed partial class RpcSession
             }
         }
 
-        public SendEnqueueResult TryEnqueue(OwnedFrame frame, bool deferQueueMeasurement = false)
-            => TryEnqueue(frame, returnFrameWhenFull: true, deferQueueMeasurement);
+        public SendEnqueueResult TryEnqueue(OwnedFrame frame)
+            => TryEnqueue(frame, returnFrameWhenFull: true);
 
         public SendEnqueueResult TryEnqueueForBackpressure(OwnedFrame frame)
-            => TryEnqueue(frame, returnFrameWhenFull: false, deferQueueMeasurement: false);
+            => TryEnqueue(frame, returnFrameWhenFull: false);
 
-        private SendEnqueueResult TryEnqueue(OwnedFrame frame, bool returnFrameWhenFull, bool deferQueueMeasurement)
+        private SendEnqueueResult TryEnqueue(OwnedFrame frame, bool returnFrameWhenFull)
+        {
+            var result = TryAppend(frame, pending: false);
+            if (result == SendEnqueueResult.Closed || result == SendEnqueueResult.Full && returnFrameWhenFull)
+                ReturnRejectedFrame(frame, result, reserved: false);
+            return result;
+        }
+
+        internal void SignalAfterQueued() => _wakeup.SignalAfterQueued();
+
+        // A pending publisher owns the wake and byte measurement on acceptance,
+        // or the writer on rejection. Both paths can run callbacks outside its gate.
+        internal SendEnqueueResult TryAppend(OwnedFrame frame, bool pending)
         {
             if (Volatile.Read(ref _stopped) != 0)
-            {
-                ReturnUnreserved(frame, CreateTransportClosedException());
                 return SendEnqueueResult.Closed;
-            }
-            if (!TryReserve(frame.Length, frame.IsProtocolProgress, deferQueueMeasurement))
-            {
-                if (returnFrameWhenFull)
-                {
-                    ReturnUnreserved(frame, SharpLinkResourceExhaustion.Create(
-                        SharpLinkResourceExhaustion.SendQueueCapacity,
-                        $"Session send queue exceeded its {_maxQueuedBytes}-byte limit (send_queue_capacity)."));
-                }
+            if (!TryReserve(frame.Length, frame.IsProtocolProgress, deferQueueMeasurement: pending))
                 return SendEnqueueResult.Full;
-            }
             var queue = frame.IsProtocolProgress ? _progressQueue : _normalQueue;
             if (frame.IsWindowUpdate ? TryPublishWindowUpdate(frame) : queue.Writer.TryWrite(frame))
             {
-                _wakeup.SignalAfterQueued();
+                if (!pending)
+                    SignalAfterQueued();
                 return SendEnqueueResult.Accepted;
             }
 
-            // A closed unbounded channel never accepted this frame. The caller
-            // owns the rejection and the stop path already wakes capacity waiters.
-            // In particular, a pending publisher still holds its completion gate.
-            // Reentering it here could wait on a cancellation blocked by that gate.
-            if (deferQueueMeasurement)
+            // The closed channel consumed neither the frame nor the reservation.
+            // Stop already wakes waiters when a pending publisher holds its gate.
+            Interlocked.Add(ref _queuedBytes, -frame.Length);
+            if (!pending)
             {
-                try { _returnBuffer(frame.Owner); }
-                finally { Interlocked.Add(ref _queuedBytes, -frame.Length); }
-            }
-            else
-            {
-                CompleteReserved(frame, exception: null, completeFlushWaiter: false);
+                SharpLinkTelemetry.AddSendQueueBytes(-frame.Length);
+                PulseCapacityWaiters();
             }
             return SendEnqueueResult.Closed;
         }
@@ -189,26 +189,28 @@ internal sealed partial class RpcSession
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (Volatile.Read(ref _stopped) != 0)
-                    throw CreateTransportClosedException();
+                    return FailUnreservedEnqueue(frame, _session.GetTerminalException());
                 reserved = TryReserve(frame.Length, frame.IsProtocolProgress);
             }
             catch (Exception exception)
             {
-                try
-                {
-                    ReturnUnreserved(frame);
-                }
-                catch (Exception cleanupException)
-                {
-                    return ValueTask.FromException<SendEnqueueResult>(cleanupException);
-                }
-                return ValueTask.FromException<SendEnqueueResult>(exception);
+                return FailUnreservedEnqueue(frame, exception);
             }
 
             try
             {
                 if (!reserved)
+                {
+                    // No capacity pulse can make this frame fit, even on an empty
+                    // queue. The normal oversized exception only applies without
+                    // a progress reserve. Cancellation and stop were checked first.
+                    if (!frame.IsProtocolProgress && frame.Length > MaxNormalFrameBytes)
+                    {
+                        ReturnRejectedFrame(frame, SendEnqueueResult.Full, reserved: false);
+                        return ValueTask.FromResult(SendEnqueueResult.Full);
+                    }
                     return EnqueueWhenFull(frame, cancellationToken);
+                }
 
                 if (Volatile.Read(ref _stopped) == 0 &&
                     (frame.IsProtocolProgress ? _progressQueue : _normalQueue).Writer.TryWrite(frame))
@@ -217,7 +219,7 @@ internal sealed partial class RpcSession
                     return ValueTask.FromResult(SendEnqueueResult.Accepted);
                 }
 
-                CompleteReserved(frame, exception: null, completeFlushWaiter: false);
+                ReturnRejectedFrame(frame, SendEnqueueResult.Closed, reserved: true);
                 return ValueTask.FromResult(SendEnqueueResult.Closed);
             }
             catch (Exception exception)
@@ -230,7 +232,7 @@ internal sealed partial class RpcSession
         {
             var pending = new List<OwnedFrame>(32);
             var pipeFlush = namedPipe ? new NamedPipeFlush(this, pending) : null;
-            Exception terminalException = CreateTransportClosedException();
+            var terminalException = CreateTransportClosedException();
             Exception? flushCleanupFailure = null;
             var bytesAccumulated = 0;
             var batchStartTimestamp = 0L;
@@ -242,7 +244,16 @@ internal sealed partial class RpcSession
                     if (!HasProgressFrames() && !HasNormalFrames())
                     {
                         if (Volatile.Read(ref _stopped) != 0)
+                        {
+                            // Either peek can predate a successful write. Stop publishes
+                            // its flag before closing the writers, so seal both here before
+                            // deciding whether the ordinary flush loop has finished.
+                            CompleteFrameQueues();
+                            if (!_sessionCancellation.IsCancellationRequested &&
+                                (HasProgressFrames() || HasNormalFrames()))
+                                continue;
                             break;
+                        }
 
                         // Arm the reusable wakeup signal and always await it. WaitForPumpAsync
                         // consumes any signal that arrived before the arm was published,
@@ -395,14 +406,28 @@ internal sealed partial class RpcSession
                     batchStartTimestamp = 0;
                 }
             }
+            catch (Exception ex) when (_wakeup.IsPumpTimerDisposalFailure(ex))
+            {
+                terminalException = NormalizeTransportException(ex);
+                // A prior shutdown or read fault already owns the disconnect.
+                // Join the timer failure after draining instead of losing it.
+                if (!ReportFaultOnce(terminalException))
+                    flushCleanupFailure = ex;
+            }
             catch (OperationCanceledException) when (_sessionCancellation.IsCancellationRequested)
             {
             }
             catch (FlushCleanupException ex)
             {
                 flushCleanupFailure = ex.Failure;
-                terminalException = NormalizeTransportException(ex.Failure);
-                ReportFaultOnce(terminalException);
+                terminalException = ex.PublishedCause ?? NormalizeTransportException(ex.Failure);
+                // A throwing lifetime callback must not bypass the joined writer
+                // failures or the errors collected by the terminal drain below.
+                try { ReportFaultOnce(terminalException, ex.PublishedCause is not null); }
+                catch (Exception callbackFailure)
+                {
+                    flushCleanupFailure = CombineCleanupExceptions(flushCleanupFailure, callbackFailure);
+                }
             }
             catch (Exception ex)
             {
@@ -411,12 +436,10 @@ internal sealed partial class RpcSession
             }
             finally
             {
-                // A concurrent Stop can publish its flag before closing either
-                // writer. Seal publication here before the final drain, so a
-                // producer that already reserved cannot enqueue behind it.
+                // Faults can bypass the graceful stop check. Seal publication
+                // before the terminal drain on every exit.
                 Interlocked.Exchange(ref _stopped, 1);
-                _progressQueue.Writer.TryComplete();
-                _normalQueue.Writer.TryComplete();
+                CompleteFrameQueues();
                 _flushPolicyState.UnregisterChanged(_flushPolicyChanged);
                 _wakeup.DisposeReusablePositiveWait();
                 try { DrainTerminalFrames(pending, terminalException); }
@@ -491,6 +514,30 @@ internal sealed partial class RpcSession
             if (length == 0)
                 return;
 
+            if (_output is SharedMemoryPipeWriter shared)
+                CopySharedMemoryBatch(shared, pending, length);
+            else
+                CopyPendingBatch(pending, length);
+            SharpLinkTelemetry.RecordSentBytes(length);
+        }
+
+        private void CopySharedMemoryBatch(SharedMemoryPipeWriter writer, List<OwnedFrame> pending, int length)
+        {
+            // A read-side failure can start transport disposal before Stop has
+            // joined this pump, including during the handshake.
+            writer.EnterPumpCopy();
+            try
+            {
+                CopyPendingBatch(pending, length);
+            }
+            finally
+            {
+                writer.ExitPumpCopy();
+            }
+        }
+
+        private void CopyPendingBatch(List<OwnedFrame> pending, int length)
+        {
             var destination = _output.GetSpan(length);
             var offset = 0;
             for (var index = 0; index < pending.Count; index++)
@@ -502,7 +549,6 @@ internal sealed partial class RpcSession
                 offset += frame.Length;
             }
             _output.Advance(offset);
-            SharpLinkTelemetry.RecordSentBytes(offset);
         }
 
         // Every caller directly awaits once; ownership stays with pending until the
@@ -537,153 +583,166 @@ internal sealed partial class RpcSession
             // oversized exception is preserved; progress frames keep the base
             // oversized semantics (admitted once when the queue is empty).
             var limit = isProtocolProgress ? _maxQueuedBytes : _normalQueueLimit;
-
-            while (true)
+            var maxCurrent = limit - bytes;
+            if (maxCurrent < 0)
             {
-                var current = Volatile.Read(ref _queuedBytes);
-                var canReserve = bytes <= limit
-                    ? current <= limit - bytes
-                    : current == 0 && (isProtocolProgress || _normalQueueLimit == _maxQueuedBytes);
-                if (!canReserve)
+                if (!isProtocolProgress && _normalQueueLimit != _maxQueuedBytes)
                     return false;
-                if (Interlocked.CompareExchange(ref _queuedBytes, current + bytes, current) == current)
+                maxCurrent = 0;
+            }
+
+            // A speculative addition can hide progress headroom and leave a waiter
+            // asleep after rollback. Retry with the count returned by the failed CAS
+            // so competing publishers need no second load or compensating release.
+            var current = Volatile.Read(ref _queuedBytes);
+            while (current <= maxCurrent)
+            {
+                var observed = Interlocked.CompareExchange(ref _queuedBytes, current + bytes, current);
+                if (observed == current)
                 {
                     if (!deferQueueMeasurement)
                         SharpLinkTelemetry.AddSendQueueBytes(bytes);
                     return true;
                 }
+                current = observed;
             }
+            return false;
         }
 
         private void ReleaseFlushedBatch(List<OwnedFrame> pending)
         {
             var count = pending.Count;
-            var index = 0;
+            var touched = 0;
             long releasedBytes = 0;
             var hasEmission = false;
-            for (; index < count; index++)
+            Exception? failure = null;
+            SharpLinkException? publishedCause = null;
+            try
             {
-                var frame = pending[index];
-                try
+                while (touched < count)
                 {
-                    _returnBuffer(frame.Owner);
-                }
-                catch (Exception error)
-                {
-                    // Settle all frames through index even when returning this owner throws.
-                    // Terminal drain owns only the untouched suffix.
+                    // Return may hand the writer to its next caller before it throws.
+                    // Even that owner must never be replayed by terminal drain.
+                    var frame = pending[touched++];
                     releasedBytes += frame.Length;
                     hasEmission |= frame.HasEmissionObservation;
-                    ReleaseQueuedBytesBatch(releasedBytes);
-                    if (hasEmission)
-                    {
-                        for (var i = 0; i <= index; i++)
-                        {
-                            if (pending[i].HasEmissionObservation)
-                                pending[i].CompleteEmission(null);
-                        }
-                    }
-                    pending.RemoveRange(0, index + 1);
-                    throw new FlushCleanupException(error);
+                    _returnBuffer(frame.Owner);
                 }
-
-                releasedBytes += frame.Length;
-                hasEmission |= frame.HasEmissionObservation;
             }
-
-            ReleaseQueuedBytesBatch(releasedBytes);
-            if (hasEmission)
+            catch (Exception error)
             {
-                for (var i = 0; i < count; i++)
+                failure = error;
+                // The output flush succeeded, but returning this owner failed.
+                // Seal admission before refunding bytes can promote a waiting
+                // producer. Settle flushed receipts before disconnect callbacks.
+                var terminal = NormalizeTransportException(error);
+                if (PublishFaultAndSeal(terminal))
+                    publishedCause = terminal;
+            }
+
+            var failedReturn = failure is not null;
+            try
+            {
+                try { ReleaseQueuedBytesBatch(releasedBytes, deferMeasurement: failedReturn); }
+                catch (Exception error) { failure = CombineCleanupExceptions(failure, error); }
+
+                // The transport already flushed this prefix. Deliver each receipt
+                // exactly once even if an earlier callback failed during cleanup.
+                if (hasEmission)
                 {
-                    if (pending[i].HasEmissionObservation)
-                        pending[i].CompleteEmission(null);
+                    for (var i = 0; i < touched; i++)
+                    {
+                        if (!pending[i].HasEmissionObservation)
+                            continue;
+                        try { pending[i].CompleteEmission(null); }
+                        catch (Exception error) { failure = CombineCleanupExceptions(failure, error); }
+                    }
                 }
             }
-            pending.Clear();
+            finally
+            {
+                if (touched == count)
+                    pending.Clear();
+                else
+                    pending.RemoveRange(0, touched);
+            }
+
+            // A synchronous refund listener can start disposal, canceling a
+            // lifetime-bound receipt or joining the drain from cancellation.
+            // On failed return, settle both before exposing the refund.
+            if (failedReturn && releasedBytes != 0)
+                SharpLinkTelemetry.AddSendQueueBytes(-releasedBytes);
+            if (failure is not null)
+                throw new FlushCleanupException(failure, publishedCause);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void ReleaseQueuedBytesBatch(long releasedBytes)
+        private void ReleaseQueuedBytesBatch(long releasedBytes, bool deferMeasurement)
         {
             if (releasedBytes != 0)
             {
                 Interlocked.Add(ref _queuedBytes, -releasedBytes);
-                SharpLinkTelemetry.AddSendQueueBytes(-releasedBytes);
+                if (!deferMeasurement)
+                    SharpLinkTelemetry.AddSendQueueBytes(-releasedBytes);
             }
             PulseCapacityWaiters();
         }
 
-        private sealed class FlushCleanupException(Exception failure) : Exception(null, failure)
+        private sealed class FlushCleanupException(Exception failure, SharpLinkException? published) : Exception(null, failure)
         {
             internal Exception Failure => InnerException!;
+            internal SharpLinkException? PublishedCause => published;
         }
 
         private void CompleteReserved(
             OwnedFrame frame,
             Exception? exception,
-            bool completeFlushWaiter = true)
+            bool completeFlushWaiter = true,
+            PendingEnqueue? reservation = null)
         {
             // Capture the identity before returning the writer: returning a pooled writer
             // invalidates its bytes and permits another producer to reuse that buffer.
-            var failureObserver = exception is not null && completeFlushWaiter
-                ? frame.FailureObserver
-                : null;
-            var failedRequestId = failureObserver is null
-                ? 0
-                : BinaryPrimitives.ReadInt64LittleEndian(frame.Memory.Span.Slice(7, sizeof(long)));
-            try
+            OwnedFrame.RequestFailure? failure = null;
+            Exception? cleanupFailure = null;
+            if (exception is not null && completeFlushWaiter)
             {
-                _returnBuffer(frame.Owner);
+                try { failure = frame.CaptureRequestFailure(); }
+                catch (Exception error) { cleanupFailure = error; }
             }
-            finally
-            {
-                Interlocked.Add(ref _queuedBytes, -frame.Length);
+
+            // Return and completion may both throw for the same frame. Settle each
+            // owner once and preserve both failures for the joined pump cleanup.
+            try { _returnBuffer(frame.Owner); }
+            catch (Exception error) { cleanupFailure = CombineCleanupExceptions(cleanupFailure, error); }
+
+            Interlocked.Add(ref _queuedBytes, -frame.Length);
+            if (reservation is null)
                 SharpLinkTelemetry.AddSendQueueBytes(-frame.Length);
-                if (completeFlushWaiter && frame.HasEmissionObservation)
-                    frame.CompleteEmission(exception);
-                PulseCapacityWaiters();
-                // This belongs to the pump's existing lifetime. There is no detached task,
-                // and no admission lock is held while the pending-call owner completes it.
-                failureObserver?.OnRequestEmissionFailure(failedRequestId, exception!);
+            else
+                reservation.RecordReservationOrRelease(frame.Length);
+            if (completeFlushWaiter && frame.HasEmissionObservation)
+            {
+                try { frame.CompleteEmission(exception); }
+                catch (Exception error) { cleanupFailure = CombineCleanupExceptions(cleanupFailure, error); }
             }
+            PulseCapacityWaiters();
+            // This belongs to the pump's existing lifetime. There is no detached task,
+            // and no admission lock is held while the pending-call owner completes it.
+            if (failure is { } request)
+            {
+                try { request.Observer.OnRequestEmissionFailure(request.RequestId, exception!); }
+                catch (Exception error) { cleanupFailure = CombineCleanupExceptions(cleanupFailure, error); }
+            }
+            if (cleanupFailure is not null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(cleanupFailure).Throw();
         }
 
-        private void ReturnUnreserved(OwnedFrame frame, Exception? exception = null)
+        private void ReturnUnreserved(OwnedFrame frame)
         {
             _returnBuffer(frame.Owner);
         }
 
         public long QueuedBytes => Volatile.Read(ref _queuedBytes);
-
-        public void Stop()
-        {
-            if (Interlocked.Exchange(ref _stopped, 1) != 0)
-                return;
-            _progressQueue.Writer.TryComplete();
-            _normalQueue.Writer.TryComplete();
-            _wakeup.Signal();
-            PulseCapacityWaiters();
-        }
-
-        private void ReportFaultOnce(Exception exception)
-        {
-            if (Interlocked.Exchange(ref _faulted, 1) != 0)
-                return;
-            Interlocked.Exchange(ref _stopped, 1);
-            _progressQueue.Writer.TryComplete(exception);
-            _normalQueue.Writer.TryComplete(exception);
-            _wakeup.Signal();
-            PulseCapacityWaiters();
-            _onTransportFaulted(exception);
-        }
-
-        private static SharpLinkException NormalizeTransportException(Exception exception)
-            => exception as SharpLinkException ??
-               new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "Transport output failed.", exception);
-
-        private static SharpLinkException CreateTransportClosedException()
-            => new(SharpLinkErrorCode.ConnectionClosed, "Transport output completed.");
 
         internal Task Execution
         {

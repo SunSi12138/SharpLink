@@ -266,13 +266,38 @@ public sealed class PooledAsyncStreamDispatcherSegmentPoolTests
     }
 
     [Test]
+    public async Task CapturingPhysicalCloseDoesNotAllocateAndClosesOnlyOnce()
+    {
+        var owner = new CountingOwner();
+        var dispatcher = Rent(owner);
+        try
+        {
+            _ = dispatcher.CapturePhysicalLease();
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            var lease = dispatcher.CapturePhysicalLease();
+            var bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+            Ensure(bytes == 0 && lease.IsPresent, $"capturing a dispatcher lease allocated {bytes} bytes");
+            dispatcher.Complete(exception: null);
+            await lease.CloseAsync();
+            await lease.CloseAsync();
+            Ensure(owner.Count == 1, "repeated lease close must release its physical owner once");
+        }
+        finally
+        {
+            await dispatcher.DisposeAsync();
+            PooledAsyncStreamDispatcher<SegmentItem>.ClearPoolForTests();
+        }
+    }
+
+    [Test]
     public async Task LocalAbortRecyclesSegmentsButKeepsPhysicalOwnershipUntilEveryRetentionExits()
     {
         PooledAsyncStreamDispatcher<SegmentItem>.ClearPoolForTests();
         var owner = new CountingOwner();
         var dispatcher = Rent(owner);
         var registration = dispatcher.RetainForRegistration();
-        var oldClose = dispatcher.CapturePhysicalLeaseClose();
+        var oldLease = dispatcher.CapturePhysicalLease();
+        Func<ValueTask> legacyClose = dispatcher.CapturePhysicalLeaseClose();
         var abort = (IStreamLocalAbortDispatcher)dispatcher;
         var registrationReleased = false;
         var credited = 0;
@@ -305,7 +330,8 @@ public sealed class PooledAsyncStreamDispatcherSegmentPoolTests
                 "the next lease must keep the cleaned below-threshold working set");
             enumerator = reused.GetAsyncEnumerator();
             await FillAsync(reused, 500, 65);
-            await oldClose();
+            await oldLease.CloseAsync();
+            await legacyClose();
             Ensure(nextOwner.Count == 0, "a captured old-generation close must not release the new physical owner");
             await ReadAsync(enumerator, 500, 65);
             reused.Complete(exception: null);

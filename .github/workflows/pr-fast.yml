@@ -16,16 +16,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  fast:
+  source-checks:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
       TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
       # Keep the same bounded test concurrency as the three-platform release gate.
       TUNIT_MAX_PARALLEL_TESTS: '8'
+    outputs:
+      started: ${{ steps.start.outputs.seconds }}
+      finished: ${{ steps.finish.outputs.seconds }}
     steps:
       - name: Start Fast validation timing
-        run: echo "FAST_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
+        id: start
+        run: echo "seconds=$(date +%s)" >> "$GITHUB_OUTPUT"
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -69,6 +73,35 @@ jobs:
       - name: Maintainability Debt Gate
         run: bash eng/check-maintainability.sh
 
+      - name: Record validation end
+        if: always()
+        id: finish
+        run: echo "seconds=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      TESTINGPLATFORM_TELEMETRY_OPTOUT: '1'
+      # Keep the same bounded test concurrency as the three-platform release gate.
+      TUNIT_MAX_PARALLEL_TESTS: '8'
+    outputs:
+      started: ${{ steps.start.outputs.seconds }}
+      finished: ${{ steps.finish.outputs.seconds }}
+    steps:
+      - name: Start Fast validation timing
+        id: start
+        run: echo "seconds=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup .NET CI environment
+        uses: ./.github/actions/setup-dotnet
+
+      - name: Restore
+        run: dotnet restore Sharplink.slnx
+
       - name: Build Release
         run: dotnet build Sharplink.slnx --no-restore -c Release -v minimal
 
@@ -98,23 +131,53 @@ jobs:
       - name: Stream Load Test Tests
         run: dotnet test --project test/SharpLink.StreamLoadTest.Tests/SharpLink.StreamLoadTest.Tests.csproj -c Release --no-build
 
+      - name: Record validation end
+        if: always()
+        id: finish
+        run: echo "seconds=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+  # Only this job publishes the existing required status. Never allow
+  # a failed, cancelled or skipped prerequisite to turn into a skipped gate.
+  fast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [source-checks, build-and-test]
+    if: always()
+    steps:
+      - name: Check both validation results
+        env:
+          SOURCE_RESULT: ${{ needs.source-checks.result }}
+          BUILD_RESULT: ${{ needs.build-and-test.result }}
+        run: |
+          echo "Source checks $SOURCE_RESULT"
+          echo "Build and tests $BUILD_RESULT"
+          [[ "$SOURCE_RESULT" == success && "$BUILD_RESULT" == success ]]
+
       - name: Record Fast validation steps elapsed
         if: always()
+        env:
+          SOURCE_START: ${{ needs.source-checks.outputs.started }}
+          BUILD_START: ${{ needs.build-and-test.outputs.started }}
+          SOURCE_END: ${{ needs.source-checks.outputs.finished }}
+          BUILD_END: ${{ needs.build-and-test.outputs.finished }}
         shell: bash
         run: |
-          now=$(date +%s)
-          elapsed=$((now - FAST_STARTED_AT))
-          minutes=$((elapsed / 60))
-          seconds=$((elapsed % 60))
+          for stamp in "$SOURCE_START" "$BUILD_START" "$SOURCE_END" "$BUILD_END"; do
+            if [[ ! "$stamp" =~ ^[0-9]+$ ]]; then
+              echo "Incomplete Fast validation timing" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+          done
+          start=$(( SOURCE_START < BUILD_START ? SOURCE_START : BUILD_START ))
+          end=$(( SOURCE_END > BUILD_END ? SOURCE_END : BUILD_END ))
+          elapsed=$((end - start))
           {
             echo "### PR Fast timing"
             echo
-            printf -- "- Fast validation steps elapsed: %dm %02ds\n" "$minutes" "$seconds"
-            echo "- Scope: first workflow step through the final validation step; runner setup and action post-cleanup are excluded"
-            echo "- Full Fast job target: <= 3m under normal hosted-runner conditions"
-            echo "- Hard timeout: 5m"
-            echo "- Previous PR Quick full active-duration median: 7m 03s (representative fresh-run range: 6m 47s to 7m 06s)"
-            echo "- Compare the completed Actions job timestamps for an exact like-for-like full-duration comparison"
+            printf -- "- Fast validation steps elapsed %dm %02ds\n" "$((elapsed / 60))" "$((elapsed % 60))"
+            echo "- From the first validation step in either job through the last validation step in both jobs"
+            echo "- Target <= 3m under normal hosted-runner conditions"
+            echo "- Hard timeout 5m per job"
           } >> "$GITHUB_STEP_SUMMARY"
 
   external-server-tcp-api:

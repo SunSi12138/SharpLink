@@ -161,11 +161,12 @@ public partial class SharpLinkServerInvocationTests
         private readonly Lock _gate = new();
 
         internal List<LogEntry> ErrorEntries { get; } = [];
-
+        internal Func<long, IDisposable?>? RequestScope { get; init; }
+        internal bool ThrowOnError { get; init; }
+        internal Action<int, Exception?>? OnLog { get; init; }
         internal Exception? OneWayLogFailure { get; init; }
         internal Exception? OneWayFailure { get; private set; }
         internal Action? OnResourceExhausted { get; init; }
-        internal Action<int, Exception?>? OnLog { get; init; }
 
         public ILogger CreateLogger(string categoryName) => new CaptureLogger(this);
         public void AddProvider(ILoggerProvider provider) { }
@@ -173,7 +174,16 @@ public partial class SharpLinkServerInvocationTests
 
         private sealed class CaptureLogger(CaptureLoggerFactory owner) : ILogger
         {
-            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull
+            {
+                if (owner.RequestScope is { } scope && state is IEnumerable<KeyValuePair<string, object?>> values)
+                {
+                    foreach (var pair in values)
+                        if (pair.Key == "RequestId" && pair.Value is long id)
+                            return scope(id);
+                }
+                return null;
+            }
             public bool IsEnabled(LogLevel logLevel) => true;
 
             public void Log<TState>(
@@ -196,6 +206,8 @@ public partial class SharpLinkServerInvocationTests
                     return;
                 lock (owner._gate)
                     owner.ErrorEntries.Add(new LogEntry(eventId, exception));
+                if (owner.ThrowOnError)
+                    throw new InvalidOperationException("secondary logging failure");
             }
         }
     }
@@ -310,7 +322,8 @@ public partial class SharpLinkServerInvocationTests
     }
 
     private sealed class SynchronouslyRespondingStub(
-        Func<ValueTask>? completion = null, bool canOmitCallContext = false, bool hasResponsePayload = true) : IRpcStub
+        Func<ValueTask>? completion = null, bool canOmitCallContext = false, bool hasResponsePayload = true,
+        int responseBytes = 1) : IRpcStub
     {
         internal const byte ResponseByte = 0x2A;
         public long InterfaceHash => 8;
@@ -329,7 +342,10 @@ public partial class SharpLinkServerInvocationTests
             long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)
         {
             if (hasResponsePayload)
-                output!.Write([ResponseByte]);
+            {
+                output!.GetSpan(responseBytes)[..responseBytes].Fill(ResponseByte);
+                output.Advance(responseBytes);
+            }
             return completion?.Invoke() ?? ValueTask.CompletedTask;
         }
     }
@@ -389,9 +405,11 @@ public partial class SharpLinkServerInvocationTests
         private readonly PreparedServerDispatchFixture _dispatch;
 
         internal ServerDispatchHarness(IRpcStub stub, PipeWriter output, int maxSendQueueBytes,
-            TimeProvider? timeProvider = null, ILoggerFactory? loggerFactory = null,
+            TimeProvider? timeProvider = null, ILoggerFactory? loggerFactory = null, int? maxConcurrentStreams = null,
+            long? maxRetainedBytes = null, int? maxFramePayloadBytes = null, IRpcExceptionMapper? mapper = null,
             ISharpLinkCompressionProvider? compression = null,
-            long? maxPreAdmissionStreamBytes = null, IRpcExceptionMapper? mapper = null)
+            long? maxPreAdmissionStreamBytes = null, int? negotiatedMaxFramePayloadBytes = null,
+            int? maxErrorMessageBytes = null, Func<System.Net.EndPoint?>? interceptedEndpoint = null)
         {
             _output = output;
             var builder = SharpLinkServerBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
@@ -401,10 +419,20 @@ public partial class SharpLinkServerInvocationTests
                     options.FlowControl.MaxSendQueueBytes = maxSendQueueBytes;
                     if (compression is not null)
                         options.Compression.Providers.Add(compression);
+                    if (maxFramePayloadBytes.HasValue)
+                        options.Protocol.MaxFramePayloadBytes = maxFramePayloadBytes.Value;
+                    if (maxErrorMessageBytes.HasValue)
+                        options.Protocol.MaxErrorMessageBytes = maxErrorMessageBytes.Value;
+                    if (maxRetainedBytes.HasValue)
+                        options.FlowControl.MaxRetainedCompressedBytesPerServer = maxRetainedBytes.Value;
                     if (maxPreAdmissionStreamBytes.HasValue)
                         options.FlowControl.MaxPreAdmissionStreamBytesPerServer = maxPreAdmissionStreamBytes.Value;
+                    if (maxConcurrentStreams.HasValue)
+                        options.Protocol.MaxConcurrentStreamsPerConnection = maxConcurrentStreams.Value;
                 })
                 .UseTransport(new IdleListener());
+            if (interceptedEndpoint is not null)
+                builder.AddInterceptor(new CallContextTestInterceptor());
             if (mapper is not null)
                 builder.UseExceptionMapper(mapper);
             if (timeProvider is not null)
@@ -417,18 +445,21 @@ public partial class SharpLinkServerInvocationTests
                     "_runtimeContext",
                     BindingFlags.Instance | BindingFlags.NonPublic)!
                 .GetValue(Server)!);
-            Session = RpcSessionTestFixture.CreateSessionOverTestTransport(
-                "response-capacity",
-                _input.Reader,
-                output,
-                RpcSessionTestFixture.ServerOptions(runtimeContext), completeHandshake: compression is null);
-            if (compression is not null)
-                RpcSessionTestFixture.CompleteHandshake(Session, ProtocolV2Capabilities.Compression,
-                    compressionBinding: runtimeContext.Compression.ProviderBindings[0]);
+            ITransportConnection transport = RpcSessionTestFixture.Transport("response-capacity", _input.Reader, output);
+            if (interceptedEndpoint is not null)
+                transport = new EndpointProbeTransport(transport, interceptedEndpoint);
+            Session = new RpcSession(transport, RpcSessionTestFixture.ServerOptions(runtimeContext));
+            RpcSessionTestFixture.CompleteHandshake(Session,
+                compression is null ? ProtocolV2Capabilities.None : ProtocolV2Capabilities.Compression,
+                maxFramePayloadBytes: negotiatedMaxFramePayloadBytes,
+                compressionBinding: compression is null ? null : runtimeContext.Compression.ProviderBindings[0]);
+            var calls = CreateCallCancellations(runtimeContext);
             Connection = new ServerConnectionState(
                 Session,
-                new RpcSessionGeneratedServerBridge(Session),
-                CreateCallCancellations(runtimeContext),
+                maxConcurrentStreams.HasValue
+                    ? new ServerGeneratedBridge(Server, Session, calls)
+                    : new RpcSessionGeneratedServerBridge(Session),
+                calls,
                 CancellationToken.None,
                 runtimeContext.TimeProvider);
             Ensure(Connection.MarkReady(null), "connection ready");

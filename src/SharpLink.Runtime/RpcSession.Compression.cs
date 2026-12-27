@@ -5,7 +5,9 @@ internal sealed partial class RpcSession
     internal string? CompressionProfile
         => Volatile.Read(ref _protocolState).Options?.CompressionBinding?.WireProfile;
 
-    private IRpcByteBufferWriter PrepareOutboundPacket(
+    // The caller retains the original throughout compression. Only a beneficial
+    // candidate transfers out of this method.
+    private IRpcByteBufferWriter? TryCompressOutboundPacket(
         IRpcByteBufferWriter packet,
         CancellationToken cancellationToken)
     {
@@ -13,23 +15,23 @@ internal sealed partial class RpcSession
         var compressionBinding = protocolState.Options?.CompressionBinding;
         var provider = compressionBinding?.Provider;
         if (provider is null)
-            return packet;
+            return null;
         var compressionProfile = compressionBinding?.WireProfile;
         var maxFramePayloadBytes = protocolState.Options!.MaxFramePayloadBytes;
 
         var written = packet.WrittenSpan;
         if (written.Length < ProtocolV2Constants.HeaderBytes)
-            return packet;
+            return null;
         var type = (ProtocolV2FrameType)written[5];
         var flags = (ProtocolV2FrameFlags)written[6];
         if ((flags & (ProtocolV2FrameFlags.Compressed | ProtocolV2FrameFlags.Error)) != 0)
-            return packet;
+            return null;
 
         var payloadMemory = packet.WrittenMemory[ProtocolV2Constants.HeaderBytes..];
         var payload = new ReadOnlySequence<byte>(payloadMemory);
         var prefixLength = GetBusinessPrefixLength(type, flags, payload);
         if (prefixLength < 0)
-            return packet;
+            return null;
         var originalLength = checked((int)payload.Length - prefixLength);
         if ((long)prefixLength + originalLength > maxFramePayloadBytes)
         {
@@ -39,14 +41,14 @@ internal sealed partial class RpcSession
         }
         var policy = _compressionSendPolicyState.Current;
         if (!policy.Enabled)
-            return packet;
+            return null;
         if (Role == RpcSessionRole.Server &&
             !Volatile.Read(ref _appliedResponseCompressionPreference).Allowed)
         {
-            return packet;
+            return null;
         }
         if (originalLength == 0 || originalLength < policy.MinimumPayloadBytes)
-            return packet;
+            return null;
 
         var candidate = RuntimeContext.Buffers.Rent(
             checked(ProtocolV2Constants.HeaderBytes + maxFramePayloadBytes));
@@ -81,33 +83,25 @@ internal sealed partial class RpcSession
                     exception);
             }
 
-            if (!compressed)
-            {
-                RuntimeContext.Buffers.Return(candidate);
-                return packet;
-            }
-
-            var actualWritten = candidate.WrittenCount - compressedStart;
-            if (!policy.IsBeneficial(
+            if (compressed && policy.IsBeneficial(
                     originalLength,
-                    checked(actualWritten + sizeof(uint))))
+                    checked(candidate.WrittenCount - compressedStart + sizeof(uint))))
             {
-                RuntimeContext.Buffers.Return(candidate);
-                return packet;
+                var candidatePayloadLength = candidate.WrittenCount - ProtocolV2Constants.HeaderBytes;
+                BinaryPrimitives.WriteInt32LittleEndian(
+                    candidate.WrittenSpan.Slice(1, sizeof(int)),
+                    candidatePayloadLength);
+                return candidate;
             }
-
-            var candidatePayloadLength = candidate.WrittenCount - ProtocolV2Constants.HeaderBytes;
-            BinaryPrimitives.WriteInt32LittleEndian(
-                candidate.WrittenSpan.Slice(1, sizeof(int)),
-                candidatePayloadLength);
-            RuntimeContext.Buffers.Return(packet);
-            return candidate;
         }
-        catch
+        catch (Exception failure)
         {
-            RuntimeContext.Buffers.Return(candidate);
+            ReturnUnpublishedFrame(candidate, failure);
             throw;
         }
+
+        RuntimeContext.Buffers.Return(candidate);
+        return null;
     }
 
     internal ReadOnlySequence<byte> DecodeInboundPayload(

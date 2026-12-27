@@ -155,6 +155,84 @@ public sealed class PendingMeterReentryTests
     }
 
     [Test]
+    public async Task BatchTimerDisposalCannotPublishIntoNextLease()
+    {
+        var clock = new SendPumpDeadlineDisposalTests.BatchClock { ThrowOnDispose = false };
+        await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory(),
+            builder => builder.UseTimeProvider(clock));
+        var context = (SharpLinkRuntimeContext)client.RuntimeContext;
+        var input = new Pipe();
+        var output = new Pipe();
+        var flush = new RpcSessionFlushOptions(1024, SendPumpDeadlineDisposalTests.BatchDelay);
+        await using var session = RpcSessionTestFixture.CreateSessionOverTestTransport("timer-publication",
+            input.Reader, output.Writer, RpcSessionTestFixture.ClientOptions(context, flush), completeHandshake: false);
+        RpcSessionTestFixture.CompleteHandshake(session, ProtocolV2Capabilities.CancellationReason);
+        using var lifetime = new CancellationTokenSource();
+        await using var connection = new ClientConnection(client, session, lifetime, 1, context);
+        var table = connection.PendingCalls;
+        using var cancellation = new CancellationTokenSource();
+        var first = new Observer();
+        var next = new Observer();
+        long balance = 0;
+        long positives = 0;
+        using var listener = Listen("sharplink.send.queue.bytes", delta =>
+        {
+            Interlocked.Add(ref balance, delta);
+            if (delta > 0)
+                Interlocked.Add(ref positives, delta);
+        });
+
+        // The manual clock never advances. Only the next enqueue can claim this batch timer.
+        Ensure(session.TryEnqueuePreparedFrame(PrepareRequest(session, long.MaxValue), false, default, null,
+            out _, out var error), $"failed to stage a frame: {error}");
+        await clock.Armed.Task.WaitAsync(Timeout);
+
+        // Rent and recycle on one thread so the same pool shard supplies both calls.
+        var operation = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, default,
+            cancellation.Token, out var id, first);
+        var original = PendingRequestTableTestFixture.CaptureSinglePendingCall(table);
+        var gate = (Lock)original.GetType().GetProperty("CompletionGate")!.GetValue(original)!;
+        RpcRequestOperation<int>? replacement = null;
+        long nextId = 0;
+        var held = true;
+        clock.OnDispose = () =>
+        {
+            clock.OnDispose = null;
+            held = gate.IsHeldByCurrentThread;
+            cancellation.Cancel();
+            replacement = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, default, default, out nextId, next);
+        };
+        var binding = new PreparedContractRoute(session,
+            new ContractBindAck(ContractBindStatus.Bound, 1, default, default, 1, default));
+        Ensure(table.TryPublishRequest(id, session, PrepareRequest(session, id), true, default, null,
+            out var emission, out var rejection, binding), $"unexpected publication rejection: {rejection}");
+        Ensure(!held && replacement is not null && nextId != id &&
+            ReferenceEquals(original, PendingRequestTableTestFixture.CaptureSinglePendingCall(table)),
+            "timer disposal must cancel and reuse the same pending call outside its gate before publication returns");
+        Ensure(table.TryComplete(nextId, PendingCallCompletionReason.UserCancellation), "lost replacement");
+        await ExpectCancellation(operation, cancellation.Token);
+        await ExpectCancellation(replacement!, default);
+        await session.FlushSendQueueAsync().AsTask().WaitAsync(Timeout);
+        await emission.AsTask().WaitAsync(Timeout);
+        var read = await output.Reader.ReadAsync().AsTask().WaitAsync(Timeout);
+        var remaining = read.Buffer;
+        Ensure(ProtocolV2FrameParser.TryReadFrame(ref remaining, context.Protocol, out var staged, out _) &&
+            staged.Type == ProtocolV2FrameType.Request && staged.RequestId == (ulong)long.MaxValue &&
+            ProtocolV2FrameParser.TryReadFrame(ref remaining, context.Protocol, out var request, out _) &&
+            request.Type == ProtocolV2FrameType.Request && request.RequestId == (ulong)id &&
+            ProtocolV2FrameParser.TryReadFrame(ref remaining, context.Protocol, out var cancel, out var payload) &&
+            cancel.Type == ProtocolV2FrameType.Cancel && cancel.RequestId == (ulong)id &&
+            ProtocolV2PayloadCodec.ReadCancelReason(payload) == ProtocolV2CancelReason.UserCancellation &&
+            remaining.IsEmpty, "only the published request may receive a Cancel, after its Request");
+        Ensure(first is { Count: 1, Last.RequestPublished: true } && next is { Count: 1, Last.RequestPublished: false } &&
+            positives == read.Buffer.Length && balance == 0 && session.QueuedSendBytes == 0 &&
+            table.Count == 0 && connection.ActiveCallCount == 0, "both pending leases and all bytes must drain");
+        output.Reader.AdvanceTo(read.Buffer.End);
+        await input.Writer.CompleteAsync();
+        await output.Reader.CompleteAsync();
+    }
+
+    [Test]
     public async Task RejectedReservedRequestBalancesQueueBytes()
     {
         var input = new Pipe();

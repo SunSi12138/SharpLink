@@ -168,15 +168,8 @@ internal sealed partial class SharpLinkClient
             var second = SelectRandom(endpoints.Length, excluded | (1UL << first), availableCount - 1);
             if (second < 0)
                 return first;
-            var firstState = endpoints[first];
-            var secondState = endpoints[second];
-            return EndpointSelectionKernel.CompareNormalizedLoad(
-                firstState.ActiveCallCount,
-                firstState.ReadyConnections.Length,
-                secondState.ActiveCallCount,
-                secondState.ReadyConnections.Length) <= 0
-                ? first
-                : second;
+            return EndpointSelectionKernel.SelectByNormalizedLoad(
+                first, endpoints[first].ReadyConnections, second, endpoints[second].ReadyConnections);
         }
 
         private static int SelectRandom(int length, ulong excluded, int availableCount)

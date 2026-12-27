@@ -78,7 +78,17 @@ internal sealed partial class PreAdmissionStreamDispatcher(
 
     internal bool TryCompleteAndRetain(Exception? exception)
     {
-        IStreamDispatcher? attached = null;
+        if (!TryBeginRetainedCompletion(exception, out var attached))
+            return false;
+        CompleteAttachedDispatcher(attached, exception);
+        return true;
+    }
+
+    // A non-null child carries one completion dispatch. The caller releases the
+    // parent route first and then forwards exactly once through CompleteAttachedDispatcher.
+    internal bool TryBeginRetainedCompletion(Exception? exception, out IStreamDispatcher? attached)
+    {
+        attached = null;
         lock (_gate)
         {
             if (_localAbandonRequested ||
@@ -95,7 +105,6 @@ internal sealed partial class PreAdmissionStreamDispatcher(
                 _ = TryAcquireCompletionDispatchLocked(out attached);
         }
 
-        CompleteAttachedDispatcher(attached, exception);
         return true;
     }
 
@@ -152,7 +161,7 @@ internal sealed partial class PreAdmissionStreamDispatcher(
                 return ValueTask.CompletedTask;
             }
 
-            IRpcByteBufferWriter owner;
+            IRpcByteBufferWriter? owner = null;
             try
             {
                 owner = buffers.Rent(retainedBytes);
@@ -161,6 +170,8 @@ internal sealed partial class PreAdmissionStreamDispatcher(
             }
             catch
             {
+                if (owner is not null)
+                    buffers.Return(owner);
                 policy.ReleaseBytes(retainedBytes);
                 throw;
             }
@@ -289,7 +300,7 @@ internal sealed partial class PreAdmissionStreamDispatcher(
                 return ValueTask.CompletedTask;
             }
 
-            IRpcByteBufferWriter owner;
+            IRpcByteBufferWriter? owner = null;
             try
             {
                 owner = buffers.Rent(retainedBytes);
@@ -298,6 +309,8 @@ internal sealed partial class PreAdmissionStreamDispatcher(
             }
             catch
             {
+                if (owner is not null)
+                    buffers.Return(owner);
                 policy.ReleaseBytes(retainedBytes);
                 throw;
             }
@@ -418,17 +431,14 @@ internal sealed partial class PreAdmissionStreamDispatcher(
                 dispatchesDrained = TakeDispatchesDrainedCompletionLocked();
         }
 
-        DiscardBufferedItems(discarded);
-        dispatchesDrained?.TrySetResult();
-        TryFinalizeChildDetach();
+        DiscardAndFinalize(discarded, dispatchesDrained);
     }
 
     internal bool TryBeginAttach(IStreamDispatcher dispatcher, out bool alreadyCompleted)
     {
         ArgumentNullException.ThrowIfNull(dispatcher);
-        if (dispatcher is PreAdmissionStreamDispatcher reconfiguration)
+        if (dispatcher is PreAdmissionStreamDispatcher)
         {
-            ReconfigureFrom(reconfiguration);
             alreadyCompleted = false;
             return true;
         }
@@ -459,8 +469,12 @@ internal sealed partial class PreAdmissionStreamDispatcher(
     internal void FinishAttach(IStreamDispatcher dispatcher)
     {
         ArgumentNullException.ThrowIfNull(dispatcher);
-        if (dispatcher is PreAdmissionStreamDispatcher)
+        if (dispatcher is PreAdmissionStreamDispatcher reconfiguration)
+        {
+            // Reconfiguration may release buffered credit synchronously.
+            ReconfigureFrom(reconfiguration);
             return;
+        }
 
         lock (_gate)
         {
@@ -468,14 +482,23 @@ internal sealed partial class PreAdmissionStreamDispatcher(
                 throw new InvalidOperationException("The generated stream dispatcher was not claimed for attachment.");
         }
 
+        bool bound;
         try
         {
-            ConfigureAttachedDispatcher(dispatcher);
+            bound = dispatcher is not IStreamDispatchLease lease || lease.TryBindDispatchState(this);
+            if (bound)
+                ConfigureAttachedDispatcher(dispatcher);
         }
         catch (Exception exception)
         {
             FailAttachment(dispatcher, exception);
             throw;
+        }
+
+        if (!bound)
+        {
+            RollbackUnboundAttachment();
+            throw new InvalidOperationException("Stream dispatcher is already registered.");
         }
 
         var replay = ReplayBufferedItemsAsync(dispatcher);
@@ -565,8 +588,7 @@ internal sealed partial class PreAdmissionStreamDispatcher(
             }
         }
 
-        DiscardBufferedItems(discarded);
-        TryFinalizeChildDetach();
+        DiscardAndFinalize(discarded);
     }
 
     bool IStreamDispatchState.HasActiveDispatches
@@ -630,9 +652,7 @@ internal sealed partial class PreAdmissionStreamDispatcher(
                 dispatchesDrained = TakeDispatchesDrainedCompletionLocked();
         }
 
-        DiscardBufferedItems(discarded);
-        dispatchesDrained?.TrySetResult();
-        TryFinalizeChildDetach();
+        DiscardAndFinalize(discarded, dispatchesDrained);
     }
 
     private void ReconfigureFrom(PreAdmissionStreamDispatcher replacement)
@@ -782,13 +802,17 @@ internal sealed partial class PreAdmissionStreamDispatcher(
             discarded = TakeBufferedItemsLocked();
         }
 
-        DiscardBufferedItems(discarded);
-        if (completionDispatcher is not null)
+        try { DiscardBufferedItems(discarded); }
+        catch (Exception cleanupFailure) { throw new AggregateException(exception, cleanupFailure); }
+        finally
         {
-            try { CompleteAttachedDispatcher(completionDispatcher, exception); }
-            catch { }
+            if (completionDispatcher is not null)
+            {
+                try { CompleteAttachedDispatcher(completionDispatcher, exception); }
+                catch { }
+            }
+            TryFinalizeChildDetach();
         }
-        TryFinalizeChildDetach();
     }
 
     private void FinalizeAttachmentEnd()
@@ -805,13 +829,11 @@ internal sealed partial class PreAdmissionStreamDispatcher(
             }
         }
 
-        DiscardBufferedItems(discarded);
-        TryFinalizeChildDetach();
+        DiscardAndFinalize(discarded);
     }
 
     private void ConfigureAttachedDispatcher(IStreamDispatcher dispatcher)
     {
-        var dispatchStateBound = false;
         while (true)
         {
             Action<long, ushort, int>? bytesConsumed;
@@ -833,11 +855,6 @@ internal sealed partial class PreAdmissionStreamDispatcher(
 
             if (dispatcher is IStreamConsumptionAwareDispatcher consumptionAware)
                 consumptionAware.SetBytesConsumedCallback(bytesConsumed, requestId, streamId);
-            if (!dispatchStateBound && dispatcher is IStreamDispatchLease dispatchLease)
-            {
-                dispatchLease.BindDispatchState(this);
-                dispatchStateBound = true;
-            }
 
             lock (_gate)
             {
@@ -904,6 +921,7 @@ internal sealed partial class PreAdmissionStreamDispatcher(
         ReadOnlySequence<byte> payload,
         int encodedByteCount)
     {
+        var pending = false;
         try
         {
             var dispatch = dispatcher is IStreamDispatchLease leased
@@ -913,15 +931,16 @@ internal sealed partial class PreAdmissionStreamDispatcher(
                     : dispatcher.DispatchAsync(payload);
             if (dispatch.IsCompletedSuccessfully)
             {
-                ReleaseChildDispatch();
+                dispatch.GetAwaiter().GetResult();
                 return ValueTask.CompletedTask;
             }
+            pending = true;
             return AwaitChildDispatchAsync(dispatch);
         }
-        catch
+        finally
         {
-            ReleaseChildDispatch();
-            throw;
+            if (!pending)
+                ReleaseChildDispatch();
         }
     }
 
@@ -1011,7 +1030,7 @@ internal sealed partial class PreAdmissionStreamDispatcher(
         }
     }
 
-    private void CompleteAttachedDispatcher(IStreamDispatcher? dispatcher, Exception? exception)
+    internal void CompleteAttachedDispatcher(IStreamDispatcher? dispatcher, Exception? exception)
     {
         if (dispatcher is null)
             return;
@@ -1050,15 +1069,12 @@ internal sealed partial class PreAdmissionStreamDispatcher(
                 throw new InvalidOperationException("Inbound stream mailbox retained-byte count underflowed.");
             }
         }
-        item.ReleaseBytes(item.RetainedBytes);
-        if (notifyBytesConsumed)
-            NotifyBytesConsumed(item.EncodedByteCount);
-    }
-
-    private void DiscardBufferedItems(IEnumerable<BufferedItem> items)
-    {
-        foreach (var item in items)
-            ReleaseBufferedItem(item, notifyBytesConsumed: true);
+        try { item.ReleaseBytes(item.RetainedBytes); }
+        finally
+        {
+            if (notifyBytesConsumed)
+                NotifyBytesConsumed(item.EncodedByteCount);
+        }
     }
 
     internal static PreAdmissionStreamDispatcher CreateUnbounded(

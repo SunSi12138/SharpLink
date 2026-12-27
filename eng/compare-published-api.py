@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gate both TFMs against NuGet 3.0.0. Retain review-only 2.0.3 evidence for 3.0.0 candidates."""
+"""Gate both TFMs against NuGet 3.1.0. Retain review-only 2.0.3 evidence for 3.0.0 candidates."""
 
 import argparse
 from datetime import datetime, timezone
@@ -28,7 +28,8 @@ PUBLISHED_PACKAGES = (
     "SharpLink.Hosting", "SharpLink.Sdk", "SharpLink.Serializer.SharpPack", "SharpLink.Compression.Zstd",
 )
 PUBLISHED_VERSION = "2.0.3"  # Historical review only.
-BASELINE = "3.0.0"
+HISTORICAL_CANDIDATE = "3.0.0"
+BASELINE = "3.1.0"
 NUGET_SOURCE = "https://api.nuget.org/v3-flatcontainer"
 
 
@@ -183,13 +184,14 @@ def download_published(staging, version):
 
 
 def release_boundary(current_version):
-    if current_version.split("-", 1)[0] == BASELINE:
+    candidate = current_version.split("-", 1)[0]
+    if candidate == HISTORICAL_CANDIDATE:
         return PUBLISHED_VERSION, None
     ledger = json.loads((ROOT / "eng/release-versions.json").read_text(encoding="utf-8"))
     baseline = ledger["publishedBaseline"]
-    if (current_version.split("-", 1)[0] != ledger["release"] or baseline["version"] != BASELINE
+    if (candidate != ledger["release"] or candidate == BASELINE or baseline["version"] != BASELINE
             or baseline["commit"] != pairs["PUBLISHED"][BASELINE]):
-        raise ValueError("Expected the reviewed candidate and published 3.0.0 source commit")
+        raise ValueError(f"Expected the reviewed candidate and published {BASELINE} source commit")
     if sorted(PACKAGES) != sorted(PUBLISHED_PACKAGES) or CANDIDATE_FRAMEWORKS != ("net10.0", "net11.0"):
         raise ValueError("Expected all eight published package IDs and both reviewed targets")
     return BASELINE, baseline["commit"]

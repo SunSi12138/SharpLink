@@ -9,6 +9,32 @@ internal sealed partial class RpcSession
         // without allocating a queue for an operation that recovers immediately.
         private static readonly PendingEnqueueQueue RegistrationInProgress = new(Task.CompletedTask);
 
+        private ValueTask<SendEnqueueResult> FailUnreservedEnqueue(OwnedFrame frame, Exception failure)
+        {
+            try { ReturnUnreserved(frame); }
+            catch (Exception cleanup) { failure = new AggregateException(failure, cleanup); }
+            return ValueTask.FromException<SendEnqueueResult>(failure);
+        }
+
+        // Preserve the ordinary rejection result when cleanup succeeds. Only a
+        // throwing return needs the admission failure materialized here.
+        private void ReturnRejectedFrame(OwnedFrame frame, SendEnqueueResult result, bool reserved)
+        {
+            try
+            {
+                if (reserved)
+                    CompleteReserved(frame, exception: null, completeFlushWaiter: false);
+                else
+                    ReturnUnreserved(frame);
+            }
+            catch (Exception cleanup)
+            {
+                // Use the same published terminal instance as the caller would
+                // observe from a plain Closed result.
+                throw new AggregateException(_session.CreateSendEnqueueFailure(result), cleanup);
+            }
+        }
+
         // Replaces the broadcast capacity signal with the pending operation's
         // own frame and completion. No second maintenance census is maintained.
         private ValueTask<SendEnqueueResult> EnqueueWhenFull(
@@ -19,14 +45,15 @@ internal sealed partial class RpcSession
             lock (_admissionGate)
             {
                 var queue = _pumpLifetime as PendingEnqueueQueue;
-                // Publish before the final capacity AND stop rechecks. A pulse
-                // may skip this gate only while the capacity slot is null.
-                Volatile.Write(ref _capacityChanged, queue ?? RegistrationInProgress);
+                // A full queue can fail the final reserve with a load alone.
+                // Order the marker store before that load and the stop recheck,
+                // paired with the pump's interlocked release before its pulse.
+                Interlocked.Exchange(ref _capacityChanged, queue ?? RegistrationInProgress);
                 if (cancellationToken.IsCancellationRequested)
                     failure = new OperationCanceledException(cancellationToken);
-                else if (Volatile.Read(ref _stopped) != 0)
-                    failure = CreateTransportClosedException();
-                else if (!TryReserve(frame.Length, frame.IsProtocolProgress))
+                else if (RejectingCapacity)
+                    failure = _session.GetTerminalException();
+                else if (!TryReserve(frame.Length, frame.IsProtocolProgress, deferQueueMeasurement: true))
                 {
                     if (queue is null)
                     {
@@ -39,29 +66,28 @@ internal sealed partial class RpcSession
                     pending.RegisterCancellation();
                     return new ValueTask<SendEnqueueResult>(pending.Task);
                 }
-                // A successful final reserve invokes telemetry synchronously;
-                // its listener can publish a new queue while this gate is held.
-                // Do not clear that queue's wake slot using the earlier snapshot.
-                queue = _pumpLifetime as PendingEnqueueQueue;
                 _capacityChanged = queue?.LastWaiting is null ? null : queue;
             }
 
             if (failure is not null)
-            {
-                ReturnUnreserved(frame);
-                return ValueTask.FromException<SendEnqueueResult>(failure);
-            }
-            if (Volatile.Read(ref _stopped) == 0 &&
+                return FailUnreservedEnqueue(frame, failure);
+            SharpLinkTelemetry.AddSendQueueBytes(frame.Length);
+            if (!RejectingCapacity &&
                 (frame.IsProtocolProgress ? _progressQueue : _normalQueue).Writer.TryWrite(frame))
             {
                 _wakeup.SignalAfterQueued();
                 return ValueTask.FromResult(SendEnqueueResult.Accepted);
             }
-            CompleteReserved(frame, exception: null, completeFlushWaiter: false);
+            ReturnRejectedFrame(frame, SendEnqueueResult.Closed, reserved: true);
             return ValueTask.FromResult(SendEnqueueResult.Closed);
         }
 
-        private void PulseCapacityWaiters()
+        // A read fault publishes its terminal before cancellation. Callbacks
+        // may need the waiting writers back before the pump can stop.
+        private bool RejectingCapacity
+            => Volatile.Read(ref _stopped) != 0 || Volatile.Read(ref _session._terminal) is not null;
+
+        internal void PulseCapacityWaiters()
         {
             if (Volatile.Read(ref _capacityChanged) is null)
                 return;
@@ -71,61 +97,79 @@ internal sealed partial class RpcSession
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void ResumePendingEnqueues()
         {
-            PendingEnqueue? ready = null;
-            lock (_admissionGate)
+            PendingEnqueue? measured = null;
+            while (true)
             {
-                var queue = _capacityChanged;
-                var pending = queue?.Head;
-                while (pending is not null && !pending.Completing)
+                PendingEnqueue? ready = null;
+                var bytes = 0;
+                lock (_admissionGate)
                 {
-                    var next = pending.Next;
-                    if (Volatile.Read(ref _stopped) != 0)
+                    // A terminal pulse can retire this reservation while its
+                    // synchronous metric listener joins the entire drain.
+                    if (measured is { Completing: true })
+                        return;
+                    var queue = _capacityChanged;
+                    var pending = measured ?? queue?.Head;
+                    while (pending is not null && !pending.Completing)
                     {
-                        pending.Failure = CreateTransportClosedException();
-                    }
-                    else if (pending.CancellationToken.IsCancellationRequested)
-                    {
-                        pending.Failure = new OperationCanceledException(pending.CancellationToken);
-                    }
-                    else
-                    {
-                        var frame = pending.Frame;
-                        // TryReserve publishes synchronous telemetry. Claim the
-                        // node before a listener can reenter cancellation/Stop
-                        // and start a second cleanup owner. A failed reserve
-                        // publishes nothing, so it can safely remain waiting.
-                        pending.Completing = true;
-                        if (!TryReserve(frame.Length, frame.IsProtocolProgress))
+                        if (RejectingCapacity)
                         {
-                            pending.Completing = false;
-                            pending = next;
-                            continue;
+                            pending.Failure = _session.GetTerminalException();
                         }
-                        pending.Reserved = true;
-                        if ((frame.IsProtocolProgress ? _progressQueue : _normalQueue).Writer.TryWrite(frame))
+                        else if (pending.Reserved)
                         {
-                            pending.Accepted = true;
-                            // Ownership is already in FIFO before the producer
-                            // is made runnable. No reservation-to-enqueue gap.
-                            pending.Frame = default;
+                            // Only the original pulse may publish this frame.
+                            // It will also process the live successors in order.
+                            if (!ReferenceEquals(pending, measured))
+                                break;
+                            var frame = pending.Frame;
+                            if ((frame.IsProtocolProgress ? _progressQueue : _normalQueue).Writer.TryWrite(frame))
+                            {
+                                pending.Accepted = true;
+                                pending.Frame = default;
+                            }
                         }
+                        else if (pending.CancellationToken.IsCancellationRequested)
+                        {
+                            pending.Failure = new OperationCanceledException(pending.CancellationToken);
+                        }
+                        else
+                        {
+                            var frame = pending.Frame;
+                            if (!TryReserve(frame.Length, frame.IsProtocolProgress, deferQueueMeasurement: true))
+                            {
+                                pending = pending.Next;
+                                continue;
+                            }
+                            // Cancellation loses to a granted reservation, but
+                            // Stop can still reject it until FIFO publication.
+                            pending.Reserved = true;
+                            measured = pending;
+                            bytes = frame.Length;
+                            break;
+                        }
+                        var next = pending.Next;
+                        queue!.Retire(pending);
+                        pending.ReadyNext = ready;
+                        ready = pending;
+                        measured = null;
+                        pending = next;
                     }
-                    // This claimed node stays linked across telemetry, but a
-                    // listener may retire its successor or append a waiter.
-                    // Read the live successor before moving this node, without
-                    // rescanning earlier capacity-blocked waiters.
-                    next = pending.Next;
-                    queue!.Retire(pending);
-                    pending.ReadyNext = ready;
-                    ready = pending;
-                    pending = next;
+                    _capacityChanged = queue?.LastWaiting is null ? null : queue;
                 }
-                // Completed-capacity nodes are owned by the cold lifetime slot,
-                // not the wake slot. Held cleanup must not make every ordinary
-                // successful release acquire this gate or scan completed nodes.
-                _capacityChanged = queue?.LastWaiting is null ? null : queue;
-            }
 
+                // Publish earlier completions before invoking another listener.
+                // A nested disconnect must be able to join those producers too.
+                DispatchReadyEnqueues(ready);
+                if (measured is null)
+                    return;
+                SharpLinkTelemetry.AddSendQueueBytes(bytes);
+                measured.RecordReservationOrRelease(bytes);
+            }
+        }
+
+        private void DispatchReadyEnqueues(PendingEnqueue? ready)
+        {
             while (ready is not null)
             {
                 var pending = ready;
@@ -149,7 +193,7 @@ internal sealed partial class RpcSession
         {
             lock (_admissionGate)
             {
-                if (pending.Completing || !pending.CancellationRegistered)
+                if (pending.Completing || pending.Reserved || !pending.CancellationRegistered)
                     return;
                 pending.Failure = new OperationCanceledException(pending.CancellationToken);
                 pending.Queue.Retire(pending);
@@ -161,28 +205,28 @@ internal sealed partial class RpcSession
 
         private void CompletePendingEnqueue(PendingEnqueue pending)
         {
-            var failure = pending.Failure;
+            Exception? cleanupFailure = null;
             try
             {
                 pending.CancellationRegistration.Dispose();
             }
             catch (Exception exception)
             {
-                failure = exception;
+                cleanupFailure = exception;
             }
             try
             {
                 if (!pending.Accepted)
                 {
                     if (pending.Reserved)
-                        CompleteReserved(pending.Frame, exception: null, completeFlushWaiter: false);
+                        CompleteReserved(pending.Frame, exception: null, completeFlushWaiter: false, reservation: pending);
                     else
                         ReturnUnreserved(pending.Frame);
                 }
             }
             catch (Exception exception)
             {
-                failure = exception;
+                cleanupFailure = CombineCleanupExceptions(cleanupFailure, exception);
             }
             finally
             {
@@ -194,7 +238,16 @@ internal sealed partial class RpcSession
                         Volatile.Write(ref _pumpLifetime, pending.Queue.PumpTask);
                 }
             }
-            if (failure is OperationCanceledException && pending.CancellationToken.IsCancellationRequested)
+            var failure = pending.Failure;
+            if (cleanupFailure is not null)
+            {
+                // A lost channel write reports Closed through the result, so it
+                // has no stored exception. An accepted frame has no rejection.
+                pending.TrySetException(pending.Accepted
+                    ? cleanupFailure
+                    : new AggregateException(failure ?? _session.GetTerminalException(), cleanupFailure));
+            }
+            else if (failure is OperationCanceledException && pending.CancellationToken.IsCancellationRequested)
                 pending.TrySetCanceled(pending.CancellationToken);
             else if (failure is not null)
                 pending.TrySetException(failure);
@@ -301,6 +354,17 @@ internal sealed partial class RpcSession
             internal bool CancellationRegistered;
             internal Exception? Failure;
             internal CancellationTokenRegistration CancellationRegistration;
+
+            // Only rejected reservations can release their bytes concurrently
+            // with reporting the positive delta. Whichever path finishes last
+            // reports the negative delta, without delaying physical cleanup.
+            private int _reservationOrRelease;
+
+            internal void RecordReservationOrRelease(int bytes)
+            {
+                if (Interlocked.Exchange(ref _reservationOrRelease, 1) != 0)
+                    SharpLinkTelemetry.AddSendQueueBytes(-bytes);
+            }
 
             internal void RegisterCancellation()
             {

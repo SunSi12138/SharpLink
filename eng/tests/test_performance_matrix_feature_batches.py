@@ -4,6 +4,7 @@ import importlib.util
 import json
 from argparse import Namespace
 from pathlib import Path
+import runpy
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -14,6 +15,7 @@ spec = importlib.util.spec_from_file_location("batches", script)
 batches = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(batches)
 matrix = batches.matrix
+collect = runpy.run_path(str(script.with_name("run-feature-allocations.py")))["collect"]
 COMMIT = "a" * 40
 
 
@@ -57,6 +59,45 @@ class BatchEvidenceTests(unittest.TestCase):
                     patch.object(matrix.subprocess, "run", side_effect=synthetic), patch("builtins.print"):
                 self.assertEqual(0, matrix.run(Namespace(output=directory, dotnet="not-executed"), plan))
         self.plans = [path / "plan.json" for path, _ in self.batches]
+
+    def test_collect_all_supported_allocations_and_replay(self):
+        manifest = json.loads(matrix.MANIFEST.read_bytes())
+        plain, ack = [p["featureProfile"] for p in self.expected["profiles"]]
+        names = [plain, "tcp-unary-idempotent-off-split", ack]
+        manifest["profiles"] = {name: manifest["profiles"][name] for name in names}
+        source = self.root / "manifest.json"
+        source.write_text(json.dumps(manifest))
+        output = self.root / "all"
+        output.mkdir()
+        originals = {plain: self.batches[0][0], ack: self.batches[1][0]}
+
+        def synthetic(command, **kwargs):
+            build = json.loads((output / "build.json").read_bytes())
+            self.assertEqual({"checkoutCommit": COMMIT, "benchmarkDllSha256": self.batches[0][1]}, build)
+            raw = Path(command[-1])
+            name = raw.parent.name
+            raw.write_bytes((originals[name] / name / raw.name).read_bytes())
+            return Namespace(returncode=0)
+
+        with patch.object(matrix, "MANIFEST", source), patch.object(matrix, "BENCHMARK", self.root / "synthetic-0.txt"), \
+                patch.object(matrix.subprocess, "check_output", side_effect=[COMMIT, ""]), \
+                patch.object(matrix.subprocess, "run", side_effect=synthetic), patch("builtins.print"):
+            self.assertEqual(0, collect(vars(batches), COMMIT, output))
+        catalog = json.loads((output / "catalog.json").read_bytes())
+        self.assertEqual(["planned", "not-run", "planned"], [p["state"] for p in catalog["profiles"]])
+        verified = json.loads((output / "verified.json").read_bytes())
+        self.assertEqual([plain, ack], verified["profiles"])
+        self.assertEqual("receipts-replayed", verified["verification"])
+
+    def test_collect_rejects_empty_allocation_selection(self):
+        manifest = json.loads(matrix.MANIFEST.read_bytes())
+        name = "tcp-unary-idempotent-off-split"
+        manifest["profiles"] = {name: manifest["profiles"][name]}
+        source = self.root / "manifest.json"
+        source.write_text(json.dumps(manifest))
+        with patch.object(matrix, "MANIFEST", source), self.assertRaisesRegex(ValueError, "no supported"):
+            collect(vars(batches), COMMIT, self.root)
+        self.assertFalse((self.root / "batch").exists())
 
     def test_plans_are_a_frozen_partition(self):
         def check(paths):

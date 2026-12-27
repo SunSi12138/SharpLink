@@ -4,6 +4,26 @@
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-27
+
+### Changed
+
+- Kept the 3.1.0 public API, Protocol v2 minor/floor 5/5 and generated API 5. Update the SharpLink packages together and rebuild contracts, proxies and services to use the new generated code. See the [upgrade notes](doc/migration.md).
+- Generated codecs now read and write adjacent fields in a single span where possible and batch reads of contiguous collection elements. Generated Unary handlers can decode fixed arguments and invoke static methods directly.
+- Reduced allocations for queued calls by sharing deadline scheduling across concurrency waiters. Reduced intermediate exception handling in Unary retries, cancellation and remote errors while preserving the errors returned to callers.
+- Reduced setup work for small groups of input streams, deferred output streams and fixed-size OneWay requests.
+
+### Fixed
+
+- Returned receive credit for buffered and in-flight items before sending a stream cancellation, so the next call can use the full connection window. Preserved the original receive error if cancellation raced with it.
+- Prevented disposed output and duplex readers from starting a second RPC. Late cleanup of one stream leaves subsequent calls on the same connection intact.
+- Generated proxies now check all input streams for null before publishing the request or starting another input. Duplex calls still report the error on the first read.
+- Preserved the selected enum codec in generated contract manifests.
+- Handled endpoints that drain during load balancing. Kept pending calls alive until notification completes and released their resources even when callbacks throw.
+- Preserved capacity and deadline notifications when registration overlaps a wakeup. Returned server permits and stream buffers after dispatch, decoding or cleanup failures.
+- Rejected send reservations that can never fit and bounded oversized replies. Completed accepted sends and released each buffer once when a receipt, timer or writer fails during shutdown.
+- Kept shared memory mapped until active operations finished during disposal.
+
 ## [3.1.0] - 2026-12-26
 
 ### Changed

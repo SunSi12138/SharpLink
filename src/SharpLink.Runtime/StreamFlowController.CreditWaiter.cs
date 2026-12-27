@@ -13,6 +13,7 @@ internal sealed partial class StreamFlowController
         public StreamKey Key { get; private set; }
         public int EncodedBytes { get; private set; }
         public bool CanCreateState;
+        public bool ReturnFalseOnCancel;
         public CreditWaiter? Previous;
         public CreditWaiter? Next;
         public Exception? Rejection;
@@ -37,6 +38,18 @@ internal sealed partial class StreamFlowController
 
         public ValueTask WaitAsync(CancellationToken cancellationToken)
         {
+            RegisterCancellation(cancellationToken);
+            return Completion;
+        }
+
+        public ValueTask<bool> WaitResultAsync(CancellationToken cancellationToken)
+        {
+            RegisterCancellation(cancellationToken);
+            return CompletionResult;
+        }
+
+        private void RegisterCancellation(CancellationToken cancellationToken)
+        {
             if (cancellationToken.CanBeCanceled && Volatile.Read(ref _registrationState) == 0)
             {
                 var registration = cancellationToken.UnsafeRegister(
@@ -57,10 +70,10 @@ internal sealed partial class StreamFlowController
                         RejectReuse();
                 }
             }
-            return Completion;
         }
 
         protected virtual ValueTask Completion => new(_completion!.Task);
+        protected virtual ValueTask<bool> CompletionResult => new(_completion!.Task);
         protected virtual void RejectReuse() { }
 
         public virtual void Complete(Exception? rejection)
@@ -75,7 +88,10 @@ internal sealed partial class StreamFlowController
         public virtual void CompleteCanceled(CancellationToken cancellationToken)
         {
             RetireRegistration();
-            _completion!.TrySetCanceled(cancellationToken);
+            if (ReturnFalseOnCancel)
+                _completion!.TrySetResult(false);
+            else
+                _completion!.TrySetCanceled(cancellationToken);
         }
 
         protected void RetireRegistration()

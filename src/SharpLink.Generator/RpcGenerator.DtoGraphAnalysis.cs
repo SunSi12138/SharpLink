@@ -21,7 +21,7 @@ public partial class RpcGenerator
             return new DtoAnalysisPassResult(
                 _models.Values.OrderBy(static model => model.TypeName, StringComparer.Ordinal).ToImmutableArray(),
                 _diagnostics.ToImmutableArray(),
-                _enums.Values.OrderBy(static item => item.TypeName, StringComparer.Ordinal).ToImmutableArray());
+                GetCollectedEnumModels());
         }
 
         private void CollectCurrentAssemblyRoots(
@@ -268,6 +268,11 @@ public partial class RpcGenerator
                 CollectAssemblyDependencies(argument, identities);
         }
 
+        private ImmutableArray<GeneratedEnumModel> GetCollectedEnumModels()
+            => _enums.Values.Select(static item => item.Model)
+                .OrderBy(static item => item.TypeName, StringComparer.Ordinal)
+                .ToImmutableArray();
+
         private void CollectEnums(ITypeSymbol type)
         {
             if (type is IArrayTypeSymbol array)
@@ -282,10 +287,11 @@ public partial class RpcGenerator
                 var typeName = GetTypeName(named);
                 if (!_enums.ContainsKey(typeName))
                 {
-                    _enums.Add(typeName, new GeneratedEnumModel(
+                    var model = new GeneratedEnumModel(
                         typeName,
                         GetTypeName(underlying),
-                        named.Locations.FirstOrDefault()));
+                        named.Locations.FirstOrDefault());
+                    _enums.Add(typeName, (model, underlying.SpecialType, GetEnumDeclarationSemanticIdentity(named)));
                 }
                 return;
             }

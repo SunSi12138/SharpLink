@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer : ISharpLinkTelemetryDetailControl
@@ -55,5 +57,40 @@ internal sealed partial class SharpLinkServer : ISharpLinkTelemetryDetailControl
             method,
             detail == SharpLinkTelemetryDetailMode.Detailed ? requestId : 0,
             metricIdentity);
+    }
+
+    // The old observer had its own async ExecutionContext boundary. Keep that isolation
+    // when completing a transferred scope: synchronous application Meter callbacks must
+    // not change the context used by response dispatch or exception mapping.
+    internal static void CompleteDeferredServerMetrics(ref SharpLinkTelemetry.CallScope telemetry, Exception? exception = null)
+    {
+        if (!telemetry.IsEnabled)
+            return;
+        var scope = telemetry;
+        telemetry = default;
+        CompleteDeferredServerMetricsInContext(scope, exception).GetAwaiter().GetResult();
+    }
+
+#pragma warning disable CS1998 // Synchronous async entry restores ExecutionContext on exit.
+    private static async ValueTask CompleteDeferredServerMetricsInContext(
+        SharpLinkTelemetry.CallScope telemetry, Exception? exception)
+        => telemetry.Complete(exception);
+#pragma warning restore CS1998
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private static async ValueTask ObserveServerCallAsync(
+        ValueTask invocation,
+        SharpLinkTelemetry.CallScope telemetry)
+    {
+        try
+        {
+            await invocation.ConfigureAwait(false);
+            telemetry.Complete();
+        }
+        catch (Exception exception)
+        {
+            telemetry.Complete(exception);
+            throw;
+        }
     }
 }

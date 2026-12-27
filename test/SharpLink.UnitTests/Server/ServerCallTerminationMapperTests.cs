@@ -83,10 +83,17 @@ public sealed class ServerCallTerminationMapperTests
         int expectedCodeValue,
         string expectedMessage)
     {
-        var exception = ServerCallTerminationMapper.CreateServerCancellationException(
-            (ServerCallCancellationReason)reasonValue,
-            deadlineExceeded: true);
+        var reason = (ServerCallCancellationReason)reasonValue;
+        var wire = ServerCallTerminationMapper.GetServerCancellationError(reason, deadlineExceeded: true);
+        var exception = ServerCallTerminationMapper.CreateServerCancellationException(reason, deadlineExceeded: true);
+        var detail = reason == ServerCallCancellationReason.PreAdmissionStreamResourceExhausted
+            ? SharpLinkErrorDetails.ResourceExhausted.ServerPreAdmissionStreamBytes
+            : SharpLinkErrorDetails.Unspecified;
 
+        await Assert.That(wire.Code).IsEqualTo((SharpLinkErrorCode)expectedCodeValue);
+        await Assert.That(wire.DetailCode).IsEqualTo(detail);
+        await Assert.That(wire.Message).IsEqualTo(expectedMessage);
+        await Assert.That(exception.DetailCode).IsEqualTo(detail);
         await Assert.That(exception.Code).IsEqualTo((SharpLinkErrorCode)expectedCodeValue);
         await Assert.That(exception.Message).IsEqualTo(expectedMessage);
     }

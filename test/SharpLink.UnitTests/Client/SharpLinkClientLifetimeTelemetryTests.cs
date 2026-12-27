@@ -192,7 +192,7 @@ public class SharpLinkClientLifetimeTelemetryTests
             }
         };
         ActivitySource.AddActivityListener(activities);
-        var measurements = new List<string>();
+        var measurements = new List<(string Name, string? Status)>();
         using var meter = new MeterListener
         {
             InstrumentPublished = static (instrument, observer) =>
@@ -203,9 +203,17 @@ public class SharpLinkClientLifetimeTelemetryTests
         };
         meter.SetMeasurementEventCallback<long>((instrument, _, tags, _) =>
         {
+            var matches = false;
+            string? status = null;
             foreach (var tag in tags)
-                if (tag.Key == "rpc.sharplink.method_id" && Equals(tag.Value, method.MethodId))
-                    measurements.Add(instrument.Name);
+            {
+                if (tag.Key == "rpc.sharplink.method_id")
+                    matches = Equals(tag.Value, method.MethodId);
+                if (tag.Key == "rpc.sharplink.status")
+                    status = tag.Value as string;
+            }
+            if (matches)
+                measurements.Add((instrument.Name, status));
         });
 
         var transport = new TestClientTransportFactory(ProtocolV2Capabilities.CancellationReason);
@@ -215,7 +223,9 @@ public class SharpLinkClientLifetimeTelemetryTests
         await VerifyAsync(null);
         await VerifyAsync(SharpLinkErrorCode.Unavailable);
         await VerifyAsync(SharpLinkErrorCode.Cancelled);
+        await VerifyTypedCancellationAsync(withActivity: true);
         activities.Dispose();
+        await VerifyTypedCancellationAsync(withActivity: false);
         meter.Dispose();
         await VerifyMetricsOnlyRetryAsync();
 
@@ -251,8 +261,82 @@ public class SharpLinkClientLifetimeTelemetryTests
                    stopped[previous] == (outcome is null ? ActivityStatusCode.Ok : ActivityStatusCode.Error, outcome?.ToString()),
                 "the logical activity must stop once with the corresponding status before the result is delivered");
             Ensure(measurements.Count == previous + 1 &&
-                   measurements[previous] == (outcome is null ? "sharplink.calls.completed" : "sharplink.calls.failed"),
+                   measurements[previous].Name == (outcome is null ? "sharplink.calls.completed" : "sharplink.calls.failed"),
                 "the current meter listener must receive exactly one matching terminal measurement");
+        }
+
+        async Task VerifyTypedCancellationAsync(bool withActivity)
+        {
+            var spans = stopped.Count;
+            var metrics = measurements.Count;
+            using var parent = new Activity("typed caller").Start();
+            var hold = new HeldResponse();
+            var id = client.TypedInterceptors.Add(SharpLinkInterceptorRegistration.Around(hold));
+            using var caller = new CancellationTokenSource();
+            try
+            {
+                // A process-wide listener can upgrade any other listener's None.
+                // Exercise the isolated no-Activity path deterministically by
+                // failing sampling only for this synchronous client launch.
+                var rejected = 0;
+                ActivitySamplingResult Reject()
+                {
+                    if (!ReferenceEquals(Activity.Current, parent))
+                        return ActivitySamplingResult.None;
+                    Interlocked.Increment(ref rejected);
+                    throw new InvalidOperationException("client sampling failed");
+                }
+
+                using var sampler = withActivity ? null : new ActivityListener
+                {
+                    ShouldListenTo = static source => ReferenceEquals(source, SharpLinkTelemetry.ClientActivitySource),
+                    Sample = (ref ActivityCreationOptions<ActivityContext> _) => Reject(),
+                    SampleUsingParentId = (ref ActivityCreationOptions<string> _) => Reject()
+                };
+                if (sampler is not null)
+                    ActivitySource.AddActivityListener(sampler);
+                var pending = client.InvokeUnary(method, default(RpcEmptyRequest), RpcEmptyRequestCodec.Instance,
+                    client.RuntimeContext.Codecs.GetCodec<int>(), metadata: null, caller.Token, prepared);
+                Ensure(rejected == (withActivity ? 0 : 1), "one isolated launch sampling failure");
+                Ensure(hold.Entered && !pending.IsCompleted && ReferenceEquals(Activity.Current, parent),
+                    $"expected an isolated pending interceptor (entered={hold.Entered}, pending={!pending.IsCompleted}, activity={withActivity})");
+                Ensure(withActivity
+                    ? ReferenceEquals(hold.Observed?.Source, SharpLinkTelemetry.ClientActivitySource) &&
+                      ReferenceEquals(hold.Observed?.Parent, parent)
+                    : ReferenceEquals(hold.Observed, parent),
+                    $"unexpected interceptor activity (sampled={withActivity}, actual={hold.Observed?.OperationName}, source={hold.Observed?.Source.Name})");
+                var completion = pending.AsTask();
+                caller.Cancel();
+                var error = await SharpLinkClientRetrySharedSupport.EnsureThrows<OperationCanceledException>(
+                    completion.WaitAsync(TimeSpan.FromSeconds(5)));
+                Ensure(completion.IsCanceled && error.CancellationToken == caller.Token,
+                    "the typed call must cancel with the caller token");
+                Ensure(measurements.Count == metrics + 1 && measurements[metrics] == ("sharplink.calls.failed", "Cancelled"),
+                    "the pending typed call must publish one cancellation metric before the interceptor returns");
+                Ensure(stopped.Count == spans + (withActivity ? 1 : 0) &&
+                    (!withActivity || stopped[spans] == (ActivityStatusCode.Error, "Cancelled")),
+                    "only a sampled typed call must stop a cancelled activity");
+            }
+            finally
+            {
+                hold.Reply.SetResult(73);
+                client.TypedInterceptors.Remove(id);
+            }
+        }
+    }
+
+    private sealed class HeldResponse : ISharpLinkInterceptor<RpcEmptyRequest, int>
+    {
+        internal readonly TaskCompletionSource<int> Reply = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal bool Entered;
+        internal Activity? Observed;
+
+        public ValueTask<int> InvokeAsync(RpcEmptyRequest request, SharpLinkUnaryCallContext context,
+            SharpLinkUnaryNext<RpcEmptyRequest, int> next)
+        {
+            Entered = true;
+            Observed = Activity.Current;
+            return new(Reply.Task);
         }
     }
 

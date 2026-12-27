@@ -271,6 +271,15 @@ internal sealed partial class SharpLinkClient :
         TaskObservationMode observationMode = TaskObservationMode.FrameworkOwned)
         => _frameworkTasks.Track(task, operation, observationMode, IsExpectedStopException);
 
+    internal void BeginFrameworkOperation(
+        object key,
+        string operation,
+        TaskObservationMode observationMode = TaskObservationMode.FrameworkOwned)
+        => _frameworkTasks.BeginTrackedOperation(key, operation, observationMode, IsExpectedStopException);
+
+    internal void CompleteFrameworkOperation(object key, Exception? fault = null)
+        => _frameworkTasks.CompleteTrackedOperation(key, fault);
+
     internal FrameworkTaskSupervisorSnapshot FrameworkTaskSnapshotForDiagnostics
         => _frameworkTasks.CaptureSnapshot();
 

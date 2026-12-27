@@ -56,9 +56,9 @@ internal sealed partial class SharpLinkServer
                 {
                     responseSend = session.SendRpcErrorWithBackpressureAsync(
                         requestId,
-                        new SharpLinkException(
-                            SharpLinkErrorCode.DeadlineExceeded,
-                            "Request deadline exceeded before dispatch."),
+                        SharpLinkErrorCode.DeadlineExceeded,
+                        SharpLinkErrorDetails.Unspecified,
+                        "Request deadline exceeded before dispatch.",
                         connection.ConnectionToken);
                 }
                 finally
@@ -75,9 +75,9 @@ internal sealed partial class SharpLinkServer
                 {
                     responseSend = session.SendRpcErrorWithBackpressureAsync(
                         requestId,
-                        new SharpLinkException(
-                            SharpLinkErrorCode.Unavailable,
-                            "The exact private binding is no longer available."),
+                        SharpLinkErrorCode.Unavailable,
+                        SharpLinkErrorDetails.Unspecified,
+                        "The exact private binding is no longer available.",
                         connection.ConnectionToken);
                 }
                 finally
@@ -94,9 +94,9 @@ internal sealed partial class SharpLinkServer
                 {
                     responseSend = session.SendRpcErrorWithBackpressureAsync(
                         requestId,
-                        new SharpLinkException(
-                            SharpLinkErrorCode.Unavailable,
-                            "RPC module is draining"),
+                        SharpLinkErrorCode.Unavailable,
+                        SharpLinkErrorDetails.Unspecified,
+                        "RPC module is draining",
                         connection.ConnectionToken);
                 }
                 finally
@@ -132,14 +132,14 @@ internal sealed partial class SharpLinkServer
                     (admissionProgram.Controller.CanQueueCalls || descriptor.Kind != RpcMethodKind.Unary ||
                         descriptor.HasClientStreams || isCompressed ||
                         (flags & ProtocolV2FrameFlags.Cancellable) != 0 || moduleCancellation.CanBeCanceled);
-                admittedCallState = CreateAdmissionWaitState(
+                admittedCallState = EnsureTrackedCallState(
                     connection,
+                    callState: null,
                     requestId,
                     request.RpcDeadline,
                     serverLoopToken,
                     moduleCancellation,
-                    requestCancellationMap,
-                    needsInvocationToken);
+                    requestCancellationMap);
                 admittedCallState.AttachAdmissionProgramUse(admissionProgram);
                 ownsAdmissionProgramUse = false;
                 if (descriptor.HasClientStreams)
@@ -152,8 +152,9 @@ internal sealed partial class SharpLinkServer
                         checked((int)payload.Length),
                         allowQueue: true,
                         deadline: request.RpcDeadline,
-                        cancellationToken: admittedCallState.InvocationToken,
-                        queuedPlainCall: canHandoffPlainQueue ? admittedCallState : null);
+                        cancellationToken: default,
+                        queuedPlainCall: canHandoffPlainQueue ? admittedCallState : null,
+                        deferredInvocation: needsInvocationToken ? admittedCallState : null);
                 }
                 catch (Exception exception)
                 {
@@ -183,36 +184,47 @@ internal sealed partial class SharpLinkServer
                 {
                     var canUsePlainOwner = !isCompressed && descriptor.Kind == RpcMethodKind.Unary &&
                         descriptor.ClientStreamCount == 0 && !admissionTask.IsCompleted;
-                    if (!TryCopyQueuedAdmissionPayload(payload, flags, canUsePlainOwner,
-                            canUsePlainOwner ? GetSmallQueuedMetadata(in request, payload.Length) : null,
-                            out var queuedRetainedPayload))
+                    QueuedAdmissionPayload queuedRetainedPayload;
+                    try
                     {
-                        admittedCallState.TryCancel(ServerCallCancellationReason.AdmissionResourceExhausted);
-                        return RejectQueuedAdmissionForRetainedBudgetAsync(
-                            admissionTask,
-                            connection,
-                            requestId,
-                            requestCancellationMap,
-                            admittedCallState,
-                            oneWay: false);
+                        if (!TryCopyQueuedAdmissionPayload(payload, flags, canUsePlainOwner,
+                                canUsePlainOwner ? GetSmallQueuedMetadata(in request, payload.Length) : null,
+                                out queuedRetainedPayload))
+                        {
+                            return RejectQueuedAdmissionForRetainedBudgetAsync(
+                                admissionTask,
+                                connection,
+                                requestId,
+                                requestCancellationMap,
+                                admittedCallState,
+                                oneWay: false);
+                        }
+                    }
+                    catch (Exception exception)
+                    {
+                        return FinishRejectedQueuedAdmissionAsync(admissionTask, connection, requestId,
+                            requestCancellationMap, admittedCallState, oneWay: false,
+                            RollBackQueuedSetup(admittedCallState, exception));
                     }
 
-                    ReserveQueuedAdmissionRequestStreams(
-                        connection,
-                        requestId,
-                        descriptor.ClientStreamCount,
-                        admittedCallState,
-                        queuedRetainedPayload);
+                    if (TryReserveQueuedAdmissionRequestStreams(
+                            connection, requestId, descriptor.ClientStreamCount, admittedCallState,
+                            queuedRetainedPayload) is { } reservationFailure)
+                    {
+                        return FinishRejectedQueuedAdmissionAsync(admissionTask, connection, requestId,
+                            requestCancellationMap, admittedCallState, oneWay: false, reservationFailure);
+                    }
                     if (handoff.Enabled && !isCompressed && descriptor.Kind == RpcMethodKind.Unary &&
                         !moduleCancellation.CanBeCanceled && !admissionTask.IsCompleted)
                     {
                         var work = new QueuedRpcDispatchWork(admissionTask, queuedRetainedPayload, connection, flags,
                             requestCancellationMap, serverLoopToken, admissionProgram, facts, moduleCancellation);
                         try { admittedCallState.PrepareQueuedRpcDispatch(in work); }
-                        catch
+                        catch (Exception exception)
                         {
-                            queuedRetainedPayload.Release(_runtimeContext.Buffers);
-                            throw;
+                            return FinishRejectedQueuedAdmissionAsync(admissionTask, connection, requestId,
+                                requestCancellationMap, admittedCallState, oneWay: false,
+                                RollBackQueuedSetup(admittedCallState, exception, queuedRetainedPayload));
                         }
                         handoff.State = admittedCallState;
                         handoff.QueuedAdmission = true;
@@ -255,6 +267,8 @@ internal sealed partial class SharpLinkServer
                 }
                 if (!decision.HasBoundLogicalPermit)
                     admittedCallState.AttachAdmissionLease(decision.Lease!);
+                if (needsInvocationToken)
+                    admittedCallState.BeginDeferredAdmissionCancellation();
             }
 
             if (!binding.CanPrepareDispatch())
@@ -325,16 +339,8 @@ internal sealed partial class SharpLinkServer
                         retainedAdmissionPayload?.Dispose();
                         var rejection = resourceRejection ?? throw new InvalidOperationException(
                             "Compressed request decode resource rejection is missing its error.");
-                        CompleteFailedRequestStreams(session, requestId, rejection);
-                        var responseSend = session.SendRpcErrorWithBackpressureAsync(
-                            requestId, rejection, connection.ConnectionToken);
-                        return ReleaseDispatchResourcesAfterResponseAsync(
-                            responseSend,
-                            admittedCallState,
-                            requestId,
-                            requestCancellationMap,
-                            connection,
-                            requestOwner);
+                        return CompleteDecodeFailureAsync(rejection, admittedCallState, request.RpcDeadline,
+                            requestId, requestCancellationMap, connection, requestOwner);
                     }
 
                     if ((flags & ProtocolV2FrameFlags.HasMetadata) == 0)
@@ -370,52 +376,19 @@ internal sealed partial class SharpLinkServer
                     }
                 }
             }
-            catch (SharpLinkException exception) when (
-                exception.Code is SharpLinkErrorCode.DataLoss or SharpLinkErrorCode.Internal)
+            catch (Exception exception) when (IsHandledDecodeFailure(exception))
             {
                 retainedAdmissionPayload?.Dispose();
                 session.ReturnDecodedPayload(decodedRequestOwner);
-                decodedRequestOwner = null;
-                CompleteFailedRequestStreams(session, requestId, exception);
-                var responseSend = session.SendRpcErrorWithBackpressureAsync(
-                    requestId, exception, connection.ConnectionToken);
-                return ReleaseDispatchResourcesAfterResponseAsync(
-                    responseSend,
-                    admittedCallState,
-                    requestId,
-                    requestCancellationMap,
-                    connection,
-                    requestOwner);
-            }
-            catch (OperationCanceledException exception)
-            {
-                retainedAdmissionPayload?.Dispose();
-                session.ReturnDecodedPayload(decodedRequestOwner);
-                decodedRequestOwner = null;
-                CompleteFailedRequestStreams(session, requestId, exception);
-                var responseSend = session.SendRpcErrorWithBackpressureAsync(
-                    requestId,
-                    MapServerCancellationException(admittedCallState, request.RpcDeadline),
-                    connection.ConnectionToken);
-                return ReleaseDispatchResourcesAfterResponseAsync(
-                    responseSend,
-                    admittedCallState,
-                    requestId,
-                    requestCancellationMap,
-                    connection,
-                    requestOwner);
+                return CompleteDecodeFailureAsync(exception, admittedCallState, request.RpcDeadline,
+                    requestId, requestCancellationMap, connection, requestOwner);
             }
             catch (Exception exception)
             {
                 retainedAdmissionPayload?.Dispose();
                 session.ReturnDecodedPayload(decodedRequestOwner);
-                CompleteFailedRequestStreams(session, requestId, exception);
-                ReleaseDispatchResources(
-                    admittedCallState,
-                    requestId,
-                    requestCancellationMap,
-                    connection,
-                    requestOwner);
+                ReleaseFailedInvocationSetup(exception, null, admittedCallState, requestId,
+                    requestCancellationMap, connection, requestOwner);
                 throw;
             }
 
@@ -445,6 +418,38 @@ internal sealed partial class SharpLinkServer
         }
     }
 
+    private static bool IsHandledDecodeFailure(Exception failure)
+        => failure is OperationCanceledException or
+            SharpLinkException { Code: SharpLinkErrorCode.DataLoss or SharpLinkErrorCode.Internal };
+
+    // The request permit stays reserved through stream completion. A failed
+    // callback must not start a response or re-enter the surrounding decoder catch.
+    private ValueTask CompleteDecodeFailureAsync(
+        Exception failure, ServerCallCancellationState? callState, RpcDeadline deadline,
+        long requestId, StripedLongMap<ServerCallCancellationState> requestCancellationMap,
+        ServerConnectionState connection, ServerDispatchPermit requestOwner)
+    {
+        var session = connection.Session;
+        ValueTask responseSend;
+        try
+        {
+            CompleteFailedRequestStreams(session, requestId, failure);
+            responseSend = failure is SharpLinkException error
+                ? session.SendRpcErrorWithBackpressureAsync(requestId, error, connection.ConnectionToken)
+                : SendServerCancellationAsync(session, requestId, callState, deadline, connection.ConnectionToken);
+        }
+        catch (Exception cleanup)
+        {
+            // No response was started. A second teardown fault must not replace
+            // either the decoder failure or the stream completion failure.
+            try { ReleaseDispatchResources(callState, requestId, requestCancellationMap, connection, requestOwner); }
+            catch (Exception release) { return ValueTask.FromException(new DispatchCleanupFailures([failure, cleanup, release])); }
+            return ValueTask.FromException(new DispatchCleanupFailures([failure, cleanup]));
+        }
+        return ReleaseDispatchResourcesAfterResponseAsync(
+            responseSend, callState, requestId, requestCancellationMap, connection, requestOwner);
+    }
+
     private static bool IsSupportedPreparedTwoWayShape(RpcMethodDescriptor method, ProtocolV2FrameFlags flags)
     {
         var hasReturn = (flags & ProtocolV2FrameFlags.HasReturn) != 0;
@@ -457,6 +462,74 @@ internal sealed partial class SharpLinkServer
             RpcMethodKind.DuplexStreaming => method.HasClientStreams && method.ClientStreamCount > 0 && !hasReturn,
             _ => false
         };
+    }
+
+    // Only a failed invocation transfers its permit here. Collect the physical
+    // release failure last, after metrics, input streams and any owned writer.
+    private async ValueTask FinishFailedInvocationAsync(
+        RpcSession session, long requestId, Exception failure, ServerCallCancellationState callState,
+        StripedLongMap<ServerCallCancellationState> requestCancellationMap, ServerConnectionState connection,
+        SharpLinkCallContextSnapshot? callContext, SharpLinkMetadata? metadata, RpcMethodDescriptor method,
+        CancellationToken cancellationToken, ServerDispatchPermit requestPermit,
+        IRpcByteBufferWriter? writer = null, bool responseTransferred = false)
+    {
+        List<Exception>? failures = null;
+        try { callState.CompleteDeferredMetrics(failure); }
+        catch (Exception error) { (failures ??= [failure]).Add(error); }
+        try { CompleteFailedRequestStreams(session, requestId, failure); }
+        catch (Exception error) { (failures ??= [failure]).Add(error); }
+        if (writer is not null)
+        {
+            try { _runtimeContext.Buffers.Return(writer); }
+            catch (Exception error) { (failures ??= [failure]).Add(error); }
+        }
+
+        Exception? responseFailure = null;
+        if (failures is null)
+        {
+            try
+            {
+                if (responseTransferred)
+                {
+                    if (failure is SharpLinkCompressionProviderException compressionException)
+                        await session.SendRpcErrorWithBackpressureAsync(
+                            requestId, compressionException, connection.ConnectionToken).ConfigureAwait(false);
+                    else
+                        responseFailure = failure;
+                }
+                else if (!TryClaimCallCompletion(callState))
+                    await TrySendModuleDrainError(
+                        callState, session, requestId, connection.ConnectionToken).ConfigureAwait(false);
+                else if (failure is OperationCanceledException)
+                    await SendServerCancellationAsync(
+                        session, requestId, callState, callState.Deadline, connection.ConnectionToken).ConfigureAwait(false);
+                else
+                    await session.SendRpcErrorWithBackpressureAsync(
+                        requestId,
+                        MapServiceException(
+                            failure,
+                            callContext ?? connection.GetCallContextSnapshot(callState.Deadline, metadata),
+                            session,
+                            method,
+                            requestId,
+                            cancellationToken),
+                        connection.ConnectionToken).ConfigureAwait(false);
+            }
+            catch (Exception error) { responseFailure = error; }
+        }
+
+        try { ReleaseDispatchResources(callState, requestId, requestCancellationMap, connection, requestPermit); }
+        catch (Exception error)
+        {
+            failures ??= [failure];
+            if (responseFailure is not null && !ReferenceEquals(responseFailure, failure))
+                failures.Add(responseFailure);
+            failures.Add(error);
+        }
+        if (failures is not null)
+            throw new DispatchCleanupFailures(failures);
+        if (responseFailure is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(responseFailure);
     }
 
     private ValueTask AwaitDispatchRpcNoReturnAsync(
@@ -518,53 +591,16 @@ internal sealed partial class SharpLinkServer
                     callState, session, requestId, connection.ConnectionToken).ConfigureAwait(false);
             }
         }
-        catch (OperationCanceledException exception)
+        catch (Exception failure)
         {
-            CompleteFailedRequestStreams(session, requestId, exception);
-            if (TryClaimCallCompletion(callState))
-            {
-                await session.SendRpcErrorWithBackpressureAsync(
-                    requestId,
-                    MapServerCancellationException(callState, callState.Deadline),
-                    connection.ConnectionToken).ConfigureAwait(false);
-            }
-            else
-            {
-                await TrySendModuleDrainError(
-                    callState, session, requestId, connection.ConnectionToken).ConfigureAwait(false);
-            }
+            await FinishFailedInvocationAsync(
+                session, requestId, failure, callState, requestCancellationMap, connection,
+                callContext, metadata, method, cancellationToken, requestPermit.AsDispatchPermit()).ConfigureAwait(false);
+            return;
         }
-        catch (Exception e)
-        {
-            CompleteFailedRequestStreams(session, requestId, e);
-            if (TryClaimCallCompletion(callState))
-            {
-                await session.SendRpcErrorWithBackpressureAsync(
-                    requestId,
-                    MapServiceException(
-                        e,
-                        callContext ?? connection.GetCallContextSnapshot(callState.Deadline, metadata),
-                        session,
-                        method,
-                        requestId,
-                        cancellationToken),
-                    connection.ConnectionToken).ConfigureAwait(false);
-            }
-            else
-            {
-                await TrySendModuleDrainError(
-                    callState, session, requestId, connection.ConnectionToken).ConfigureAwait(false);
-            }
-        }
-        finally
-        {
-            ReleaseDispatchResources(
-                callState,
-                requestId,
-                requestCancellationMap,
-                connection,
-                requestPermit.AsDispatchPermit());
-        }
+
+        ReleaseDispatchResources(
+            callState, requestId, requestCancellationMap, connection, requestPermit.AsDispatchPermit());
     }
 
     private ValueTask AwaitDispatchRpcAsync(
@@ -620,84 +656,30 @@ internal sealed partial class SharpLinkServer
                 interceptorContext.Status = SharpLinkInvocationStatus.Succeeded;
             if (!TryClaimCallCompletion(callState))
             {
-                _runtimeContext.Buffers.Return(writer);
                 ownsWriter = false;
+                _runtimeContext.Buffers.Return(writer);
                 await TrySendModuleDrainError(
                     callState, session, requestId, connection.ConnectionToken).ConfigureAwait(false);
-                return;
-            }
-            writer.EndPacket(token);
-            ownsWriter = false;
-            await session
-                .SendPacketWithBackpressureAsync(writer, connection.ConnectionToken)
-                .ConfigureAwait(false);
-        }
-        catch (OperationCanceledException exception)
-        {
-            callState.CompleteDeferredMetrics(exception);
-            CompleteFailedRequestStreams(session, requestId, exception);
-            if (!ownsWriter)
-                throw;
-
-            _runtimeContext.Buffers.Return(writer);
-            if (TryClaimCallCompletion(callState))
-            {
-                await session.SendRpcErrorWithBackpressureAsync(
-                    requestId,
-                    MapServerCancellationException(callState, callState.Deadline),
-                    connection.ConnectionToken).ConfigureAwait(false);
             }
             else
             {
-                await TrySendModuleDrainError(
-                    callState, session, requestId, connection.ConnectionToken).ConfigureAwait(false);
+                writer.EndPacket(token);
+                ownsWriter = false;
+                await session
+                    .SendPacketWithBackpressureAsync(writer, connection.ConnectionToken, responseRequestId: requestId)
+                    .ConfigureAwait(false);
             }
         }
-        catch (Exception e)
+        catch (Exception failure)
         {
-            callState.CompleteDeferredMetrics(e);
-            CompleteFailedRequestStreams(session, requestId, e);
-            if (!ownsWriter)
-            {
-                if (e is SharpLinkCompressionProviderException compressionException)
-                {
-                    await session.SendRpcErrorWithBackpressureAsync(
-                        requestId,
-                        compressionException,
-                        connection.ConnectionToken).ConfigureAwait(false);
-                    return;
-                }
-                throw;
-            }
+            await FinishFailedInvocationAsync(
+                session, requestId, failure, callState, requestCancellationMap, connection,
+                callContext, metadata, method, cancellationToken, requestPermit.AsDispatchPermit(),
+                ownsWriter ? writer : null, responseTransferred: !ownsWriter).ConfigureAwait(false);
+            return;
+        }
 
-            _runtimeContext.Buffers.Return(writer);
-            if (TryClaimCallCompletion(callState))
-            {
-                await session.SendRpcErrorWithBackpressureAsync(
-                    requestId,
-                    MapServiceException(
-                        e,
-                        callContext ?? connection.GetCallContextSnapshot(callState.Deadline, metadata),
-                        session,
-                        method,
-                        requestId,
-                        cancellationToken),
-                    connection.ConnectionToken).ConfigureAwait(false);
-            }
-            else
-            {
-                await TrySendModuleDrainError(
-                    callState, session, requestId, connection.ConnectionToken).ConfigureAwait(false);
-            }
-        }
-        finally
-        {
-            ReleaseDispatchResources(
-                callState,
-                requestId,
-                requestCancellationMap,
-                connection,
-                requestPermit.AsDispatchPermit());
-        }
+        ReleaseDispatchResources(
+            callState, requestId, requestCancellationMap, connection, requestPermit.AsDispatchPermit());
     }
 }

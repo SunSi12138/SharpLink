@@ -13,10 +13,13 @@ internal sealed partial class SharpLinkClient
 
     private readonly record struct ObservedUnaryLaunch<T>(
         ValueTask<T> Invocation,
-        bool ConsumeObserverBeforeHandoff = false);
+        bool ConsumeObserverBeforeHandoff = false,
+        bool LogicalOwnershipTransferred = false);
 
     private ValueTask<T> CompleteObservedLogicalInvocation<T>(ObservedUnaryLaunch<T> launch)
     {
+        if (launch.LogicalOwnershipTransferred)
+            return launch.Invocation;
         if (!launch.ConsumeObserverBeforeHandoff)
             return CompleteLogicalInvocation(launch.Invocation);
 

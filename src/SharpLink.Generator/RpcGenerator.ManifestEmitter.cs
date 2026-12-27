@@ -99,6 +99,36 @@ public partial class RpcGenerator
             sb.AppendLine("        => _ = await pending.ConfigureAwait(false);");
             sb.AppendLine();
         }
+        if (contracts.Any(static contract => contract.Methods.Any(static method =>
+            method.IsStreamReturn && method.Parameters.Any(static parameter => parameter.IsStream))))
+        {
+            // Keep duplex failures lazy and single-use, with one cold implementation per assembly.
+            sb.AppendLine("""
+                    private sealed class __MissingInput<T> : global::System.Collections.Generic.IAsyncEnumerable<T>
+                    {
+                        private readonly string _name;
+                        private readonly global::System.Threading.CancellationToken _call;
+                        private int _claimed;
+
+                        internal __MissingInput(string name, global::System.Threading.CancellationToken call)
+                            => (_name, _call) = (name, call);
+
+                        public global::System.Collections.Generic.IAsyncEnumerator<T> GetAsyncEnumerator(global::System.Threading.CancellationToken cancellationToken = default)
+                        {
+                            if (global::System.Threading.Interlocked.Exchange(ref _claimed, 1) != 0)
+                                throw new global::System.InvalidOperationException("A logical RPC stream can only be enumerated once.");
+                            return Fail(cancellationToken);
+                        }
+
+                        private async global::System.Collections.Generic.IAsyncEnumerator<T> Fail(global::System.Threading.CancellationToken enumeration)
+                        {
+                            _call.ThrowIfCancellationRequested();
+                            enumeration.ThrowIfCancellationRequested();
+                            yield return await global::System.Threading.Tasks.ValueTask.FromException<T>(new global::System.ArgumentNullException(_name));
+                        }
+                    }
+                """);
+        }
         AppendContractArtifactFactories(sb, contracts);
         AppendIdentifiedCodecFactory(sb);
         AppendContractManifestArray(sb, contracts);

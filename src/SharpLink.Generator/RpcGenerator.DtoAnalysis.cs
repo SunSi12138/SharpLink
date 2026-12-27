@@ -41,7 +41,8 @@ public partial class RpcGenerator
         private readonly Dictionary<ITypeSymbol, CustomCodecRegistration> _customCodecBindings =
             new(SymbolEqualityComparer.Default);
         private readonly Dictionary<string, GeneratedCodecModel> _models = new(StringComparer.Ordinal);
-        private readonly Dictionary<string, GeneratedEnumModel> _enums = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, (GeneratedEnumModel Model, SpecialType Underlying, string Declaration)>
+            _enums = new(StringComparer.Ordinal);
         private readonly HashSet<string> _failed = new(StringComparer.Ordinal);
         private readonly HashSet<string> _diagnosticKeys = new(StringComparer.Ordinal);
         private readonly List<DtoDiagnosticModel> _diagnostics = [];
