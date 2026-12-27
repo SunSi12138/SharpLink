@@ -74,9 +74,10 @@ internal sealed partial class ResizableConcurrencyState
     // The single-slot publisher is itself the FIFO node. It needs the same
     // cancellation fencing as other waiters but no intermediate lease receipt.
     internal RateLimitLease? TryAcquireOrQueueReserved(
-        IWaiter waiter, CancellationToken token, out Exception? registrationFailure)
+        IReservedWaiter waiter, CancellationToken token, out Exception? registrationFailure, out bool drained)
     {
         registrationFailure = null;
+        drained = false;
         System.Diagnostics.Debug.Assert(_targetVersionOwner is not null);
         lock (_gate)
         {
@@ -85,12 +86,29 @@ internal sealed partial class ResizableConcurrencyState
             if (TryReserveImmediatePermitLocked())
                 return ReservedPermitLease.Instance;
 
+            if (waiter.NativeDeadline is { HasValue: true } deadline)
+            {
+                var deadlines = _reservedDeadlines ??= new ReservedDeadlines(this);
+                if (OwnerKernel.IsDraining)
+                {
+                    // Match the drain callback so an already canceled caller still wins.
+                    drained = true;
+                    return null;
+                }
+                deadlines.RegisterLocked(deadline);
+            }
             waiter.State = new WaiterState(this);
             waiter.State.Begin(token, captureTargetVersion: false, useReservedSentinel: true);
             EnqueueWaiterLocked(waiter);
         }
 
-        try { InstallCancellation(waiter); }
+        try
+        {
+            if (token.CanBeCanceled)
+                InstallCancellation(waiter);
+            else
+                BeforeWaiterRegistrationForTests?.Invoke();
+        }
         catch (Exception exception)
         {
             // A simultaneous grant may already own publication. In that case
@@ -171,6 +189,16 @@ internal sealed partial class ResizableConcurrencyState
 
         internal bool TryRetireRegistration(out bool ready)
         {
+            // Only the thread that removed the waiter under _gate may publish
+            // it. Without a token there is no concurrent registration installer
+            // to fence. Deferred caller notifications have their own handshake.
+            if (!CancellationToken.CanBeCanceled)
+            {
+                ready = _registrationState == Installed;
+                _registrationState = Retired;
+                return ready;
+            }
+
             int previous = Interlocked.Exchange(ref _registrationState, Retired);
             ready = previous == Installed;
             if (ready)
