@@ -21,6 +21,7 @@ public interface IProbeService : IService
 public sealed class ProbeReply
 {
     public int Operation { get; init; }
+    public bool Authenticated { get; init; }
     public string SessionId { get; init; } = string.Empty;
     public byte[] Data { get; init; } = [];
 }
@@ -32,6 +33,7 @@ public sealed class ProbeService : IProbeService
         => new()
         {
             Operation = operation,
+            Authenticated = context.Authentication?.Subject == ProbeCredential.Subject,
             SessionId = context.SessionId ?? throw new InvalidDataException("Missing server session."),
             Data = data ?? []
         };
@@ -113,10 +115,13 @@ internal static class Payload
         VerifyCount(sequence);
     }
 
-    internal static async Task<string> InvokeAsync(IProbeService service, string operation, int id, CancellationToken token)
+    internal static async Task<string> InvokeAsync(IProbeService service, string operation, int id,
+        bool authenticated, CancellationToken token)
     {
-        static string Session(ProbeReply reply, int expected)
+        string Session(ProbeReply reply, int expected)
         {
+            if (reply.Authenticated != authenticated)
+                throw new InvalidDataException("Unexpected server authentication state.");
             if (reply.Operation != expected || string.IsNullOrWhiteSpace(reply.SessionId))
                 throw new InvalidDataException("Missing server session or wrong operation ID.");
             return reply.SessionId;

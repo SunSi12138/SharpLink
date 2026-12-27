@@ -29,8 +29,10 @@ internal static class Program
         var endpoint = new IPEndPoint(IPAddress.Parse(args[2]), int.Parse(args[3]));
         if (args[0] == "server" && args.Length == 5)
         {
+            using var credential = ProbeCredential.ReadForEndpoint(endpoint);
             using var certificates = new TestCertificates();
-            await using var server = await StartAsync(args[1], endpoint, certificates.Server, CancellationToken.None);
+            await using var server = await StartAsync(args[1], endpoint, certificates.Server, credential,
+                CancellationToken.None);
             using (var file = new FileStream(args[4], FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 file.Write(certificates.Root.RawData);
             Console.WriteLine($"READY {((IPEndPoint)server.Endpoint).Port}");
@@ -42,10 +44,11 @@ internal static class Program
         }
         if (args[0] == "client" && args.Length is 9 or 10)
         {
+            using var credential = ProbeCredential.ReadForEndpoint(endpoint);
             using var root = X509CertificateLoader.LoadCertificateFromFile(args[4]);
             using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(30));
             return await RunClientAsync(args[1], endpoint, root, int.Parse(args[5]), int.Parse(args[6]),
-                int.Parse(args[7]), args[8], args.Length == 10 ? int.Parse(args[9]) : 12, timeout.Token);
+                int.Parse(args[7]), args[8], args.Length == 10 ? int.Parse(args[9]) : 12, credential, timeout.Token);
         }
         throw new ArgumentException("Unexpected arguments (see README).");
     }
@@ -56,9 +59,13 @@ internal static class Program
     }
 
     internal static async Task<ServerHandle> StartAsync(string transport, IPEndPoint endpoint,
-        X509Certificate2 certificate, CancellationToken token)
+        X509Certificate2 certificate, ProbeCredential? credential, CancellationToken token)
     {
         var builder = SharpLinkServerBuilder.Create();
+        if (credential is not null)
+            builder.UseAuthenticator(credential.Server()).RequireAuthentication();
+        else if (!IPAddress.IsLoopback(endpoint.Address))
+            throw new InvalidOperationException("Missing non-loopback server authentication.");
         if (transport == "quic")
             builder.UseTransport(await QuicServerTransportListener.ListenAsync(endpoint, certificate, token));
         else
@@ -96,17 +103,23 @@ internal static class Program
     }
 
     internal static async Task<int> RunClientAsync(string transport, IPEndPoint endpoint, X509Certificate2 root,
-        int sessions, int concurrency, int count, string workload, int warmup, CancellationToken token)
+        int sessions, int concurrency, int count, string workload, int warmup,
+        ProbeCredential? credential, CancellationToken token)
     {
         if (sessions is < 1 or > 64 || concurrency < sessions || concurrency > 1024 || count < sessions || count > 1_000_000 ||
             warmup is < 0 or > 1_000_000 || workload is not ("unary" or "named" or "duplex" or "mixed"))
             throw new ArgumentException("Invalid workload or bounds (see README).");
 
+        var builder = SharpClientBuilder.Create();
+        if (credential is not null)
+            builder.UseAuthenticator(credential.Client());
+        else if (!IPAddress.IsLoopback(endpoint.Address))
+            throw new InvalidOperationException("Missing non-loopback client authentication.");
         var quic = transport == "quic" ? new QuicClientTransportFactory(endpoint, "localhost", root) : null;
         var factory = new ObservedFactory(quic is null
             ? new SocketClientTransportFactory(endpoint, tlsOptions: TestCertificates.ClientTls(root))
             : quic);
-        await using var client = SharpClientBuilder.Create().UseTransport(factory)
+        await using var client = builder.UseTransport(factory)
             .UseRequestTimeout(TimeSpan.FromSeconds(15))
             .UseConnectionPool(pool => pool.MinConnections = pool.MaxConnections = sessions).Build();
         var proxy = client.CreateProxy<IProbeService>(new RpcProxyOptions { BalancePreparedEndpoints = true });
@@ -120,12 +133,13 @@ internal static class Program
         await proxy.PrepareAsync(TimeSpan.FromSeconds(15), token);
         var prepareUs = timer.Elapsed.TotalMicroseconds;
         timer.Restart();
-        await Payload.InvokeAsync(proxy.Service, "unary", -1, token);
+        var authenticated = credential is not null;
+        await Payload.InvokeAsync(proxy.Service, "unary", -1, authenticated, token);
         var firstCallUs = timer.Elapsed.TotalMicroseconds;
 
         string[] kinds = workload == "mixed" ? ["unary", "named", "duplex"] : [workload];
         for (var i = 0; i < warmup; i++)
-            await Payload.InvokeAsync(proxy.Service, kinds[i % kinds.Length], -2 - i, token);
+            await Payload.InvokeAsync(proxy.Service, kinds[i % kinds.Length], -2 - i, authenticated, token);
 
         var operations = Enumerable.Range(0, count).Select(i => kinds[i % kinds.Length]).ToArray();
         var latencyUs = new double?[count];
@@ -145,7 +159,8 @@ internal static class Program
                 var start = Stopwatch.GetTimestamp();
                 try
                 {
-                    serverSessionIds[id] = await Payload.InvokeAsync(proxy.Service, operations[id], id, deadline.Token);
+                    serverSessionIds[id] = await Payload.InvokeAsync(proxy.Service, operations[id], id,
+                        authenticated, deadline.Token);
                     latencyUs[id] = Stopwatch.GetElapsedTime(start).TotalMicroseconds;
                 }
                 catch (Exception ex) when (!token.IsCancellationRequested)
@@ -172,7 +187,7 @@ internal static class Program
             (quic is null || MatchingStreams(sessionIds, callsPerServerSession.Keys));
         Console.WriteLine(JsonSerializer.Serialize(new
         {
-            transport, runtime = Environment.Version.ToString(), pid = Environment.ProcessId, sessions,
+            transport, runtime = Environment.Version.ToString(), pid = Environment.ProcessId, sessions, authenticated,
             physicalConnections, sessionIds, callsPerServerSession, topologyValid, concurrency, workload, warmup, count, errors,
             connectUs, prepareUs, firstCallUs, elapsedSeconds, throughput = sample.Length / elapsedSeconds,
             p50Us = Percentile(0.5), p95Us = Percentile(0.95), p99Us = Percentile(0.99), latencyUs, operations

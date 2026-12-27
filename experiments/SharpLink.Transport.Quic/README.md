@@ -46,6 +46,8 @@ dotnet "$probe11" smoke
 
 ## 双进程和跨版本
 
+下方独立命令用于回环互操作。使用非回环地址时，请通过[弱网对照脚本](../SharpLink.Transport.Quic.Tests/README.md)启动两端。两种传输都需要脚本通过独立 stdin 管道提供一次性应用凭据，缺失凭据会阻止启动。单进程 `smoke` 也启用应用认证，先验证错误凭据被明确拒绝，再验证正常 RPC。
+
 ```text
 server <quic|tcp> <bind-ip> <port> <ca.cer>
 client <quic|tcp> <server-ip> <port> <ca.cer> <sessions> <concurrency> <count> <unary|named|duplex|mixed> [warmup]

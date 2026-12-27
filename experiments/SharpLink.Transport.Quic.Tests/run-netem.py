@@ -48,7 +48,7 @@ def options():
     parser.add_argument("--concurrency", type=int)
     parser.add_argument("--delay-ms", type=int, default=20, help="Per direction")
     parser.add_argument("--loss-pct", type=float, default=0.1, help="Per direction, in percent")
-    parser.add_argument("--seed", type=int, help="Optional netem seed, requires kernel and tc support")
+    parser.add_argument("--seed", type=int, default=7331, help="Paired netem seed, requires kernel and tc support")
     parser.add_argument("--timeout-seconds", type=int, default=180, help="Per client process")
     args = parser.parse_args()
     smoke = args.mode == "smoke"
@@ -61,7 +61,7 @@ def options():
             and args.count >= (3 if smoke else 300) and args.count % 3 == 0
             and 0 <= args.warmup <= 10_000 and 1 <= args.delay_ms <= 250
             and 0.01 <= args.loss_pct <= 1 and 10 <= args.timeout_seconds <= 1800
-            and (args.seed is None or 1 <= args.seed <= 2**31 - 50)):
+            and 1 <= args.seed <= 2**31 - 50):
         parser.error("invalid bounds, see README.md")
     args.dll = args.dll.resolve(strict=True)
     args.output = args.output.resolve()
@@ -131,9 +131,9 @@ def network(folder):
         errors = []
         for name in reversed(created):
             try:
-                pids = ip("netns", "pids", name)
-                if pids:
-                    errors.append(f"{name} still has processes {pids}")
+                if ip("netns", "pids", name):
+                    stop_group(name)
+                    errors.append(f"{name} needed forced cleanup after its launcher exited")
             except Exception as exc:
                 errors.append(str(exc))
             try:
@@ -148,27 +148,28 @@ def configure(names, args, number, folder):
     config = {}
     for index, name in enumerate(names):
         params = ["limit", "10000", "delay", f"{args.delay_ms}ms", "loss", "random", f"{args.loss_pct:g}%"]
-        if args.seed is not None:
-            params += ["seed", str(args.seed + 2 * (number - 1) + index)]
+        params += ["seed", str(args.seed + 2 * (number - 1) + index)]
         run(*ns_command(name, "tc", "qdisc", "add", "dev", "rpc0", "root", "netem", *params))
         config[name] = params
     save(folder / "netem.json", config)
+    return config
 
 
-def counters(names, folder, phase):
+def counters(config, folder, phase):
     result = {}
-    for name in names:
+    for name, params in config.items():
         text = run(*ns_command(name, "tc", "-s", "qdisc", "show", "dev", "rpc0"))
         match = re.search(r"Sent (\d+) bytes (\d+) pkt \(dropped (\d+),", text)
         require(text.startswith("qdisc netem ") and "delay " in text and "loss " in text and match,
                 f"missing netem configuration or counters on {name}: {text}")
+        require(re.search(r"\bseed " + params[-1] + r"\b", text), f"unexpected netem seed on {name}: {text}")
         size, packets, dropped = map(int, match.groups())
         result[name] = dict(bytes=size, packets=packets, dropped=dropped, raw=text)
     save(folder / f"qdisc-{phase}.json", result)
     return result
 
 
-def stop_group(name, process):
+def stop_group(name, process=None):
     # Bind signals to live processes in *this* temporary namespace. Never signal a host PID
     # by number alone. The probes run under our own UID and do not need sudo to stop.
     for sig in (signal.SIGTERM, signal.SIGKILL):
@@ -182,16 +183,20 @@ def stop_group(name, process):
                     os.close(fd)
             except ProcessLookupError:
                 pass
-        try:
-            process.wait(timeout=4)
-            return
-        except subprocess.TimeoutExpired:
-            pass
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            if (process is None or process.poll() is not None) and not ip("netns", "pids", name):
+                return
+            time.sleep(0.1)
     raise RuntimeError(f"could not stop probe in {name}")
 
 
+def wipe(credential):
+    credential[:] = bytes(len(credential))
+
+
 @contextlib.contextmanager
-def probe(name, dotnet, args, role, transport, folder, ca, port):
+def probe(name, dotnet, args, role, transport, folder, ca, port, credential):
     # Only trusted system tools run elevated. Drop all groups and capabilities before
     # running dotnet, with no inherited runner environment or service credentials.
     command = ns_command(name, "setpriv", f"--reuid={os.getuid()}", f"--regid={os.getgid()}",
@@ -204,14 +209,19 @@ def probe(name, dotnet, args, role, transport, folder, ca, port):
     if role == "client":
         command += (str(args.sessions), str(args.concurrency), str(args.count), "mixed", str(args.warmup))
     with (folder / f"{role}.stdout").open("wb") as out, (folder / f"{role}.stderr").open("wb") as err:
-        proc = subprocess.Popen(command, stdin=subprocess.PIPE if role == "server" else subprocess.DEVNULL,
-                                stdout=out, stderr=err, cwd=ca.parent, start_new_session=True)
+        proc = subprocess.Popen(command, stdin=subprocess.PIPE, bufsize=0, stdout=out, stderr=err,
+                                cwd=ca.parent, start_new_session=True)
         try:
+            # One binary write well below PIPE_BUF. Nothing sensitive in argv, env or artifacts.
+            require(proc.stdin.write(credential) == len(credential), "incomplete credential pipe write")
+            if role == "client":
+                proc.stdin.close()
+                wipe(credential)
             yield proc
         finally:
-            if proc.stdin is not None:
+            proc.stdin.close()
+            if role == "server":
                 # EOF requests the ordinary server drain, even when the client failed.
-                proc.stdin.close()
                 try:
                     proc.wait(timeout=15)
                 except subprocess.TimeoutExpired:
@@ -234,12 +244,15 @@ def wait_ready(proc, folder):
 
 
 def run_pair(names, dotnet, args, transport, folder):
-    with tempfile.TemporaryDirectory(prefix="sharplink-ca-", dir="/tmp") as temp:
+    with contextlib.ExitStack() as cleanup:
+        temp = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="sharplink-ca-", dir="/tmp"))
+        credential = bytearray(secrets.token_bytes(32))
+        cleanup.callback(wipe, credential)
         ca = Path(temp) / "ca.cer"
-        with probe(names[0], dotnet, args, "server", transport, folder, ca, 0) as server:
+        with probe(names[0], dotnet, args, "server", transport, folder, ca, 0, credential) as server:
             port = wait_ready(server, folder)
             require(ca.is_file(), "server did not write a public root certificate")
-            with probe(names[1], dotnet, args, "client", transport, folder, ca, port) as client:
+            with probe(names[1], dotnet, args, "client", transport, folder, ca, port, credential) as client:
                 deadline = time.monotonic() + args.timeout_seconds + 10
                 while client.poll() is None:
                     check_signal()
@@ -263,7 +276,7 @@ def quantiles(samples, include_tail):
 
 def validate(data, args, transport, folder):
     expected = dict(transport=transport, count=args.count, sessions=args.sessions, concurrency=args.concurrency,
-                    warmup=args.warmup, workload="mixed", errors=0, topologyValid=True,
+                    warmup=args.warmup, workload="mixed", errors=0, topologyValid=True, authenticated=True,
                     physicalConnections=1 if transport == "quic" else args.sessions)
     for name, value in expected.items():
         require(data[name] == value, f"unexpected {name}={data[name]!r}, expected {value!r}")
@@ -285,7 +298,11 @@ def validate(data, args, transport, folder):
             "incomplete or reordered operation data")
     require(all(isinstance(x, (int, float)) and x > 0 and math.isfinite(x) for x in values),
             "failed, missing or nonfinite RPC sample")
-    require(data["p99Us"] == quantiles(values, True)["p99Us"], "mixed nearest-rank P99 mismatch")
+    require(data["authenticated"] is True and data["topologyValid"] is True, "missing authentication or coverage")
+    for key, value in quantiles(values, True).items():
+        require(data[key] == value, f"mixed nearest-rank {key} mismatch")
+    require(0 < data["elapsedSeconds"] < math.inf and
+            math.isclose(data["throughput"], args.count / data["elapsedSeconds"]), "invalid measured throughput")
     metrics = {}
     for offset, kind in enumerate(KINDS):
         subset = values[offset::3]
@@ -293,7 +310,7 @@ def validate(data, args, transport, folder):
         metrics[kind] = quantiles(subset, args.mode == "p99")
     return {key: data[key] for key in ("runtime", "transport", "physicalConnections", "callsPerServerSession",
                                       "elapsedSeconds", "throughput", "connectUs", "prepareUs", "firstCallUs",
-                                      "errors", "topologyValid")} | {"metrics": metrics}
+                                      "errors", "authenticated", "topologyValid")} | {"metrics": metrics}
 
 
 def measure(dotnet, args, number, transport):
@@ -301,16 +318,17 @@ def measure(dotnet, args, number, transport):
     folder.mkdir()
     print(f"Starting {folder.name}", flush=True)
     with network(folder) as names:
-        configure(names, args, number, folder)
-        before = counters(names, folder, "before")
+        config = configure(names, args, number, folder)
+        before = counters(config, folder, "before")
         try:
             data = run_pair(names, dotnet, args, transport, folder)
         finally:
-            after = counters(names, folder, "after")
+            after = counters(config, folder, "after")
         delta = {}
         for name, direction in zip(names, ("serverToClient", "clientToServer")):
             stats = {k: after[name][k] - before[name][k] for k in ("bytes", "packets", "dropped")}
-            require(stats["packets"] > 0 and stats["bytes"] > 0, f"no traffic on {name}")
+            require(stats["packets"] > 0 and stats["bytes"] > 0 and stats["dropped"] >= 0,
+                    f"no traffic or inconsistent counters on {name}")
             require(args.mode == "smoke" or stats["dropped"] > 0, f"no observed drops on {name}")
             delta[direction] = stats
     result = validate(data, args, transport, folder) | dict(round=number, network=delta)

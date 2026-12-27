@@ -8,18 +8,38 @@ internal static class Smoke
         await VerifyStreamsAsync(certs, token);
         await VerifyDisconnectAsync(certs, false, token);
         await VerifyDisconnectAsync(certs, true, token);
+        using var credential = ProbeCredential.Random();
         await using var host = await Program.StartAsync("quic", new IPEndPoint(IPAddress.Loopback, 0),
-            certs.Server, token);
+            certs.Server, credential, token);
         var endpoint = (IPEndPoint)host.Endpoint;
         using var wrong = new TestCertificates();
         await ExpectCertificateFailureAsync(endpoint, "localhost", wrong.Root, token);
         await ExpectCertificateFailureAsync(endpoint, "wrong.invalid", certs.Root, token);
         await ExpectProtocolFailureAsync(endpoint, certs.Root, token);
+        await ExpectCredentialRejectionAsync(endpoint, certs.Root, token);
         // A rejected peer must not terminate the SharpLink accept loop.
-        if (await Program.RunClientAsync("quic", endpoint, certs.Root, 3, 6, 24, "mixed", 3, token) != 0)
+        if (await Program.RunClientAsync("quic", endpoint, certs.Root, 3, 6, 24, "mixed", 3, credential, token) != 0)
             throw new InvalidDataException("The multiplexed RPC workload failed.");
         await host.Runtime.StopAsync(TimeSpan.FromSeconds(10), token);
         await host.Runtime.WaitForShutdownAsync(token);
+    }
+
+    private static async Task ExpectCredentialRejectionAsync(IPEndPoint endpoint, X509Certificate2 root,
+        CancellationToken token)
+    {
+        using var wrong = ProbeCredential.Random();
+        await using var client = SharpClientBuilder.Create()
+            .UseTransport(new QuicClientTransportFactory(endpoint, "localhost", root))
+            .UseAuthenticator(wrong.Client()).DisableRequestTimeout().Build();
+        try
+        {
+            await client.ConnectAsync(token);
+        }
+        catch (SharpLinkException ex) when (ex.Code == SharpLinkErrorCode.AuthenticationRejected)
+        {
+            return;
+        }
+        throw new InvalidDataException("The server accepted an incorrect application credential.");
     }
 
     private static async Task VerifyDisconnectAsync(TestCertificates certs, bool releaseLastOwner, CancellationToken token)
