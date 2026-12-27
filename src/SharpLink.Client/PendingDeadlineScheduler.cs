@@ -35,6 +35,24 @@ internal sealed class PendingDeadlineScheduler : IDisposable
 
     internal void Observe(RpcDeadline deadline)
     {
+        if (ReferenceEquals(_timeProvider, TimeProvider.System))
+        {
+            // The system clock cannot reenter. Keep a single lock on the common path.
+            lock (_gate)
+            {
+                if (Volatile.Read(ref _disposed) != 0 ||
+                    !UpdateHint(deadline, _hasApproximateEarliestDeadline ? TimeProvider.System.GetTimestamp() : 0))
+                    return;
+            }
+        }
+        else if (!ObserveCustomClock(deadline))
+            return;
+
+        ReconcileTimerWithRepair();
+    }
+
+    private bool ObserveCustomClock(RpcDeadline deadline)
+    {
         long? sampledRevision = null;
         long now = default;
         while (true)
@@ -42,23 +60,10 @@ internal sealed class PendingDeadlineScheduler : IDisposable
             lock (_gate)
             {
                 if (Volatile.Read(ref _disposed) != 0)
-                    return;
+                    return false;
 
                 if (!_hasApproximateEarliestDeadline || sampledRevision == _revision)
-                {
-                    if (_hasApproximateEarliestDeadline && _approximateEarliestDeadline.IsEarlierOrEqual(deadline, now))
-                    {
-                        if (!_armFailed)
-                            return;
-                    }
-                    else
-                    {
-                        _approximateEarliestDeadline = deadline;
-                        _hasApproximateEarliestDeadline = true;
-                        _revision++;
-                    }
-                    break;
-                }
+                    return UpdateHint(deadline, now);
 
                 sampledRevision = _revision;
             }
@@ -67,7 +72,22 @@ internal sealed class PendingDeadlineScheduler : IDisposable
             // Only compare with the hint for which this timestamp was requested.
             now = _timeProvider.GetTimestamp();
         }
+    }
 
+    // Called with _gate held. A failed arm leaves even an unchanged hint actionable.
+    private bool UpdateHint(in RpcDeadline deadline, long now)
+    {
+        if (_hasApproximateEarliestDeadline && _approximateEarliestDeadline.IsEarlierOrEqual(deadline, now))
+            return _armFailed;
+
+        _approximateEarliestDeadline = deadline;
+        _hasApproximateEarliestDeadline = true;
+        _revision++;
+        return true;
+    }
+
+    private void ReconcileTimerWithRepair()
+    {
         try { ReconcileTimer(); }
         catch
         {
@@ -78,7 +98,12 @@ internal sealed class PendingDeadlineScheduler : IDisposable
             catch
             {
                 lock (_gate)
+                {
                     _armFailed = true;
+                    // An overlapping Change may have armed the timer before this
+                    // failure disturbed it. Its return must recheck the wake-up.
+                    _revision++;
+                }
             }
             throw;
         }
@@ -107,6 +132,7 @@ internal sealed class PendingDeadlineScheduler : IDisposable
             return;
         }
 
+        var scanFailed = false;
         try
         {
             lock (_gate)
@@ -122,10 +148,16 @@ internal sealed class PendingDeadlineScheduler : IDisposable
             if (Volatile.Read(ref _disposed) == 0)
                 _scanExpiredDeadlines();
         }
+        catch
+        {
+            scanFailed = true;
+            throw;
+        }
         finally
         {
             Volatile.Write(ref _scanRunning, 0);
-            ReconcileTimer();
+            try { ReconcileTimerWithRepair(); }
+            catch when (scanFailed) { /* Preserve the first scan failure. */ }
         }
     }
 
@@ -164,6 +196,9 @@ internal sealed class PendingDeadlineScheduler : IDisposable
             return;
 
         var delay = deadline.GetRemaining(_timeProvider);
+        // The clock sample itself may have synchronously disposed the table.
+        if (Volatile.Read(ref _disposed) != 0)
+            return;
         if (delay > SharpLinkTimer.MaximumDelay)
             delay = SharpLinkTimer.MaximumDelay;
         try

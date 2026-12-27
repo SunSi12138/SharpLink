@@ -753,7 +753,6 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                     {
                         published = true;
                         OnRegistered(call, id, deadline, cancellationToken);
-                        CompleteRegistrationIfDisposed(id);
                         return true;
                     }
                     call.ReturnUnused();
@@ -785,7 +784,6 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                     {
                         published = true;
                         OnRegistered(call, id, deadline, cancellationToken);
-                        CompleteRegistrationIfDisposed(id);
                         return true;
                     }
 
@@ -847,7 +845,6 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                     {
                         published = true;
                         OnRegistered(call, id, deadline, cancellationToken);
-                        CompleteRegistrationIfDisposed(id);
                         return true;
                     }
                     call.ReturnUnused();
@@ -878,7 +875,6 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                     {
                         published = true;
                         OnRegistered(call, id, deadline, cancellationToken);
-                        CompleteRegistrationIfDisposed(id);
                         return true;
                     }
 
@@ -944,18 +940,16 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                 BeforePostRegistrationCancelForTests?.Invoke(id);
                 TryComplete(id, PendingCallCompletionReason.UserCancellation);
             }
+            // Disposal may have finished scanning before this slot was published.
+            // Its terminal clock sample needs the same fallback as cancellation.
+            if (Volatile.Read(ref _disposed) != 0)
+                TryComplete(id, PendingCallCompletionReason.ConnectionClosed);
         }
         catch (Exception failure)
         {
             AbortRegistration(id, failure);
             throw;
         }
-    }
-
-    private void CompleteRegistrationIfDisposed(long id)
-    {
-        if (Volatile.Read(ref _disposed) != 0)
-            TryComplete(id, PendingCallCompletionReason.ConnectionClosed);
 
         // Until registration returns, the invoking code releases its own selection
         // reservation on failure. Transferring it earlier can consume a second caller's.
