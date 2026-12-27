@@ -41,7 +41,12 @@ public partial class ClientStreamProducerDeadlineTests
         try
         {
             if (published)
+            {
                 PublishFixtureRequest(session, table, id, default, TimeProvider.System);
+                // A real peer cannot send StreamData before receiving the Request.
+                // Otherwise the progress queue can emit its credit before the Request.
+                await session.FlushSendQueueAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            }
 
             var returns = 0;
             var returnedInCallback = false;
@@ -85,7 +90,9 @@ public partial class ClientStreamProducerDeadlineTests
                 ? frames.Count == 3 && frames[0].Type == ProtocolV2FrameType.Request &&
                     frames[1].Type == ProtocolV2FrameType.WindowUpdate && frames[2].Type == ProtocolV2FrameType.Cancel &&
                     frames.TrueForAll(frame => frame.RequestId == unchecked((ulong)id)) && credit == sizeof(int)
-                : frames.Count == 0, "only a published request owes the accepted item's credit and one Cancel");
+                : frames.Count == 0,
+                $"expected one credit return before Cancel only for a published request (published={published}, " +
+                $"credit={credit}, frames={string.Join(", ", frames.ConvertAll(frame => frame.Type))})");
         }
         finally
         {
