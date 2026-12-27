@@ -148,6 +148,88 @@ public sealed partial class DynamicEndpointIntegrationTests
 
     [Test]
     [NotInParallel]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task AutoPrepareShouldRecheckAJoinedRejectionAfterSnapshotChange(bool manifestOnly)
+    {
+        await using var first = await TcpServerScope.StartAsync("first");
+        await using var second = await TcpServerScope.StartAsync("second");
+        var one = Endpoint("first", first.Port, "blue");
+        var two = Endpoint("second", second.Port, "green");
+        var resolver = new ControllableResolver(new SharpLinkEndpointSnapshot(1, [one]));
+        var clock = new ManualTimeProvider();
+        await using var client = SharpClientBuilder.Create().DisableRequestTimeout().UseTimeProvider(clock)
+            .UseReconnectPolicy(RefillPolicy)
+            .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
+            .UseEndpointSelector(new IdSelector("second"))
+            .Build();
+        var implementation = (SharpLinkClient)client;
+        var timeout = TimeSpan.FromSeconds(4);
+        var options = new RpcProxyOptions { BalancePreparedEndpoints = true, AutoPrepareNewConnections = true };
+        var proxy = client.CreateProxy<IConnectionBehaviorService>(options);
+        await client.ConnectAsync();
+        await proxy.PrepareAsync(timeout);
+
+        // Put the worker into backoff so the explicit caller owns the next operation.
+        var automatic = implementation.GetAutomaticSiteForTesting<IConnectionBehaviorService>()!;
+        automatic.BeforePublishingPreparationForTests = (_, _) =>
+            throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "busy");
+        await PublishAdditionAsync(resolver, clock, new(2, [one, two]));
+        var delay = TimeSpan.FromMilliseconds(250);
+        var due = clock.GetTimestamp() + delay.Ticks;
+        await WaitUntilAsync(() => clock.HasActiveTimerAt(due) && second.OpenBindings == 0, timeout);
+        var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        automatic.BeforePublishingPreparationForTests = (_, _) =>
+        {
+            recovered.TrySetResult();
+            return ValueTask.CompletedTask;
+        };
+
+        var channel = client.CreateContractChannel(client.GetLocalContract<IConnectionBehaviorService>(), options);
+        var staged = new TaskCompletionSource<ContractBindAck>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reject = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ((SharpLinkClient.PreparedContractSite)channel).BeforePublishingPreparationForTests = async (ack, token) =>
+        {
+            staged.TrySetResult(ack);
+            await reject.Task.WaitAsync(token);
+            throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "previous snapshot rejected");
+        };
+        var pending = channel.PrepareAsync(timeout).AsTask();
+        var binding = await staged.Task.WaitAsync(timeout);
+        if (manifestOnly)
+        {
+            Ensure(implementation.GetVersionConnections().Single(c => c.EndpointId == "second")
+                .TryGetConnection(out var peer), "the second Session is current");
+            PublishManifest(implementation, peer.Session,
+                new(long.MaxValue, [KeyValuePair.Create(binding.Contract, binding.Hash)]));
+            clock.Advance(delay);
+        }
+        else
+        {
+            clock.Advance(TimeSpan.FromMilliseconds(1));
+            await resolver.PublishAndWaitAsync(new(3, [two]));
+        }
+
+        // A distinct timer due at the worker's deadline proves that it has joined,
+        // beyond the point where it merely reserved a waiter slot.
+        var joinedDue = clock.GetTimestamp() + RpcSession.ContractBindingTimeout.Ticks;
+        await WaitUntilAsync(() => implementation.ContractPrepareWaitersForDiagnostics == 2 &&
+            clock.HasActiveTimerAt(joinedDue), timeout);
+        reject.TrySetResult();
+        Ensure((await CaptureSharpLinkException(pending).WaitAsync(timeout)).Code == SharpLinkErrorCode.FailedPrecondition,
+            "the explicit caller receives the original rejection");
+        await recovered.Task.WaitAsync(timeout);
+        await WaitUntilAsync(() => implementation.ContractPrepareWaitersForDiagnostics == 0 &&
+            second.OpenBindings == 1, timeout);
+        Ensure(await proxy.Service.GetEndpointIdAsync() == "second",
+            "the current snapshot recovers without another topology or manifest change");
+    }
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "PublishRemoteContractManifest")]
+    private static extern void PublishManifest(SharpLinkClient client, RpcSession session, ProtocolV2ContractManifest manifest);
+
+    [Test]
+    [NotInParallel]
     public async Task AutoPrepareShouldLetExplicitWaitersFinishALargerCohort()
     {
         await using var first = await TcpServerScope.StartAsync("first");

@@ -324,11 +324,15 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    internal sealed class PrepareOperation(ClientConnection? connection, ObservedVersionTarget? observation, ClientConnection[]? cohort)
+    internal sealed class PrepareOperation(ClientConnection? connection, ObservedVersionTarget? observation,
+        ClientConnection[]? cohort, object? manifest)
     {
         internal ClientConnection? FixedConnection { get; } = connection;
         internal ObservedVersionTarget? Observation { get; } = observation;
         internal ClientConnection[]? Cohort { get; } = cohort;
+        internal bool MatchesSnapshot(ClientConnection[] peers, object snapshot) =>
+            ReferenceEquals(manifest, snapshot) && Cohort is { } members && members.Length == peers.Length &&
+            Array.TrueForAll(peers, peer => Array.IndexOf(members, peer) >= 0);
         internal TaskCompletionSource<PreparedBindingSite> Completion { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
@@ -378,11 +382,12 @@ internal sealed partial class SharpLinkClient
             CancellationToken cancellationToken)
             => PrepareAsync(timeout, cancellationToken, observed);
 
-        internal ValueTask<ContractBindAck> PrepareAutomaticAsync(ClientConnection[] cohort, CancellationToken cancellationToken)
-            => PrepareAsync(RpcSession.ContractBindingTimeout, cancellationToken, null, cohort);
+        internal ValueTask<ContractBindAck> PrepareAutomaticAsync(ClientConnection[] cohort, object manifest,
+            CancellationToken cancellationToken)
+            => PrepareAsync(RpcSession.ContractBindingTimeout, cancellationToken, null, cohort, manifest);
 
         private ValueTask<ContractBindAck> PrepareAsync(TimeSpan timeout, CancellationToken cancellationToken,
-            ObservedVersionTarget? observed, ClientConnection[]? cohort = null)
+            ObservedVersionTarget? observed, ClientConnection[]? cohort = null, object? automaticManifest = null)
         {
             ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
             ArgumentOutOfRangeException.ThrowIfGreaterThan(timeout, SharpLinkTimer.MaximumDelay);
@@ -409,11 +414,11 @@ internal sealed partial class SharpLinkClient
             if (ReadPrepared() is { } current && CanReuse(current, connection, observed, cohort))
                 return ValueTask.FromResult(ConfirmWaiter(current, cohort, deadline, cancellationToken));
 
-            return AwaitPreparationAsync(connection, deadline, cancellationToken, observed, cohort);
+            return AwaitPreparationAsync(connection, deadline, cancellationToken, observed, cohort, automaticManifest);
         }
 
         private async ValueTask<ContractBindAck> AwaitPreparationAsync(ClientConnection? connection, RpcDeadline deadline,
-            CancellationToken cancellationToken, ObservedVersionTarget? observed, ClientConnection[]? cohort)
+            CancellationToken cancellationToken, ObservedVersionTarget? observed, ClientConnection[]? cohort, object? automaticManifest)
         {
             _client.ReserveContractPrepareWaiter();
             try
@@ -448,7 +453,8 @@ internal sealed partial class SharpLinkClient
                         }
                         else
                         {
-                            operation = _preparation.InFlight = new PrepareOperation(connection, observed, cohort);
+                            operation = _preparation.InFlight = new PrepareOperation(connection, observed, cohort,
+                                cohort is null ? null : Volatile.Read(ref _client._remoteContractManifestSnapshot));
                             start = true;
                         }
                     }
@@ -468,6 +474,15 @@ internal sealed partial class SharpLinkClient
                             .ConfigureAwait(false);
                     }
                     catch (TimeoutException) { throw CreateDeadlineExceededException(); }
+                    catch (SharpLinkException error) when (!start && automaticManifest is not null &&
+                        error.Code == SharpLinkErrorCode.FailedPrecondition &&
+                        !operation.MatchesSnapshot(cohort!, automaticManifest))
+                    {
+                        // A joined operation may still be rolling back a rejection from an
+                        // earlier manifest or a removed peer. Validate our own snapshot
+                        // before deferring it indefinitely. Explicit callers keep the error.
+                        continue;
+                    }
                     // Another caller can capture a larger cohort while this operation is
                     // binding. Join its work, then acquire any missing peers under the
                     // original waiter reservation, cancellation token and deadline.

@@ -147,7 +147,7 @@ internal sealed partial class SharpLinkClient
             {
                 try
                 {
-                    await automatic.Site.PrepareAutomaticAsync(connections, ct).ConfigureAwait(false);
+                    await automatic.Site.PrepareAutomaticAsync(connections, manifest, ct).ConfigureAwait(false);
                     automatic.Reset();
                 }
                 catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)
