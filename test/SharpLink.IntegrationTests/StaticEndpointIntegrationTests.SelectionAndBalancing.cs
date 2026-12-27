@@ -81,7 +81,13 @@ public sealed partial class StaticEndpointIntegrationTests
     public Task ResolverClusterShouldExpandWithinGlobalAndPerEndpointBudgets()
         => VerifyClusterExpansionAsync(useResolver: true);
 
-    private static async Task VerifyClusterExpansionAsync(bool useResolver)
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public Task AutoPrepareShouldBindExpandedConnections(bool useResolver)
+        => VerifyClusterExpansionAsync(useResolver, autoPrepare: true);
+
+    private static async Task VerifyClusterExpansionAsync(bool useResolver, bool autoPrepare = false)
     {
         await using var first = await TcpServerScope.StartAsync("first");
         await using var second = await TcpServerScope.StartAsync("second");
@@ -115,7 +121,7 @@ public sealed partial class StaticEndpointIntegrationTests
             targetReadyEndpoints: 2,
             meetsTarget: true,
             "initial two-endpoint pool readiness");
-        var proxy = await PrepareBalancedProxyAsync(client);
+        var proxy = await PrepareBalancedProxyAsync(client, autoPrepare);
         Ensure(first.OpenBindings == 1 && second.OpenBindings == 1,
             "initial readiness and preparation give exactly one prepared Session per endpoint");
         var service = proxy.Service;
@@ -140,6 +146,13 @@ public sealed partial class StaticEndpointIntegrationTests
             targetReadyEndpoints: 2,
             meetsTarget: true,
             "expanded connection pool readiness");
+        if (autoPrepare)
+        {
+            await WaitUntilAsync(() => first.OpenBindings == 2 && second.OpenBindings == 2 &&
+                implementation.ContractPrepareWaitersForDiagnostics == 0, TimeSpan.FromSeconds(5));
+            Ensure(await service.PingAsync(23) == 24, "background preparation covers both expanded pools");
+            return;
+        }
         Ensure(await service.PingAsync(23) == 24 && first.OpenBindings == 1 && second.OpenBindings == 1,
             "the additional Ready Sessions carry no business until explicitly prepared");
         await proxy.PrepareAsync(TimeSpan.FromSeconds(4));

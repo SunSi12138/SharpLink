@@ -48,7 +48,29 @@ var readiness = await client.WaitForReadinessAsync(
 
 收到服务端 `GoAway` 时，只有旧物理连接进入排空；如果没有剩余可用连接，客户端进入 `Reconnecting`。`WaitForReadinessAsync` 等待已有的重连流程，不另起拨号。主动 `StopAsync` 仍结束等待。
 
-在 #999 的准备式代理上，`Ready` 只表示连接可用，`PrepareAsync` 才让指定契约可以使用它。设置 `RpcProxyOptions.BalancePreparedEndpoints` 后，策略在已准备的连接之间选路；仍可按原有配额扩连接池，但扩容或重连得到的新连接要在下一次显式准备后才加入。有已准备且仍健康的连接时，不必等待新连接准备就能继续处理调用。
+`Ready` 只表示连接可用。`PrepareAsync` 校验契约并绑定路由。默认代理固定使用一条连接。设置 `RpcProxyOptions.BalancePreparedEndpoints` 后，策略在已准备的连接之间选路。扩容、重连或 resolver 更新得到的新连接默认要等下一次显式准备后才加入。
+
+## 自动准备新连接
+
+要在后台准备后续新增的连接，可在创建代理或契约通道时同时开启两个选项。首次准备仍需显式调用。
+
+```csharp
+var proxy = client.CreateProxy<IGreetingService>(new RpcProxyOptions
+{
+    BalancePreparedEndpoints = true,
+    AutoPrepareNewConnections = true
+});
+await client.ConnectAsync(cancellationToken);
+await proxy.PrepareAsync(TimeSpan.FromSeconds(5), cancellationToken);
+```
+
+`AutoPrepareNewConnections` 默认关闭。单独开启它会在创建代理或通道时抛出 `ArgumentException`。首次显式准备成功后，同一客户端、同一本地契约注册的所有负载均衡代理和通道共享这一设置和准备结果。固定连接的代理仍使用自己的绑定。替换本地注册或多集群 child 后，需要在新注册或新 child 上重新创建并准备代理。
+
+后台准备复用已绑定的健康连接，按物理会话识别新连接，即使 endpoint ID 和地址都没变也会重新校验。整组准备成功后，新调用才可选中新连接。准备期间，已准备且健康的连接继续处理请求。如果一条都没有，调用会收到 `Unavailable`，不会等待后台准备。已开始的调用和流保留原路由。
+
+准备失败时保留上一次发布的连接组，并回收本轮新取得的绑定。每个契约独立退避，从 250 毫秒开始逐次加倍，最长 30 秒。契约清单不兼容时等待远端清单或就绪连接组变化。其他契约的加入和重试不会提前触发本契约的重试。
+
+应用可随时显式调用 `PrepareAsync` 等待结果或查看错误，无需等待后台退避结束。如果已有准备任务只覆盖了部分目标连接，显式调用会先等待它成功，再补齐本次调用快照中缺少的连接。两段等待共用原截止时间和取消令牌。取消只结束该调用方的等待。`StopAsync` 会取消并等待后台任务退出。
 
 ## Retry
 

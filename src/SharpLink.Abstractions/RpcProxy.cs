@@ -7,8 +7,14 @@ public sealed class RpcProxyOptions
     public SharpLinkMetadata? Metadata { get; init; }
 
     /// <summary>Prepares the current Ready Sessions of the client and balances calls only among them.</summary>
-    /// <remarks>New Sessions remain ineligible until another explicit Prepare. The default pins one Session.</remarks>
+    /// <remarks>By default, new Sessions require another explicit Prepare. Leaving this option off pins one Session.</remarks>
     public bool BalancePreparedEndpoints { get; init; }
+
+    /// <summary>After a successful explicit Prepare, prepares new Ready connections in the background.</summary>
+    /// <remarks>Defaults to false and requires <see cref="BalancePreparedEndpoints"/>. Balanced proxies and
+    /// channels share this opt-in for the lifetime of the local contract registration on this client.
+    /// Calls continue using the last successfully published routes until preparation succeeds.</remarks>
+    public bool AutoPrepareNewConnections { get; init; }
 }
 
 /// <summary>A generated service and the explicit preparation for its own calls.</summary>
